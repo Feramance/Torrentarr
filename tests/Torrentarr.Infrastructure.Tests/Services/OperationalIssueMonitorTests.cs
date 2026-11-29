@@ -12,6 +12,42 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class OperationalIssueMonitorTests
 {
+    [Theory]
+    [InlineData("fresh", true)]
+    [InlineData("failed", false)]
+    [InlineData("stale", false)]
+    [InlineData("missing-torrent", false)]
+    [InlineData("other-client", false)]
+    [InlineData("unexpected-blocker", false)]
+    [InlineData("malformed", false)]
+    [InlineData("null-code", false)]
+    public void OldHnrDeferralsRequireFreshMatchingInspectionAndNoUnexpectedBlockers(string scenario, bool expected)
+    {
+        var when = DateTimeOffset.UtcNow;
+        List<RemovalBlocker> blockers = [new("hnr.unknown.deadline-unachievable", "Tracker credit unverified", "Keep protected"),
+            new("seeding.limit", "Seeding limits unmet", "Keep seeding")];
+        if (scenario == "unexpected-blocker") blockers.Add(new("storage.mapping", "Mapping unavailable", "Fix mapping"));
+        if (scenario == "null-code") blockers.Add(new(null!, "Invalid evidence", "Refresh evidence"));
+        var issue = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        {
+            Code = "torrent.removal.SeedingLimit",
+            ClientInstance = "client",
+            SubjectType = "torrent",
+            SubjectId = "hash",
+            LastObserved = when.AddMinutes(-1).UtcDateTime,
+            EvidenceJson = scenario == "malformed" ? "{" : System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(
+                Removal: new("torrent", "category", "SeedingLimit", null, blockers)))
+        };
+        var state = new Torrentarr.Core.Models.TorrentAutomationStatus
+        {
+            Inspections = [new() { ClientInstanceId = "client", LastSucceededAt = scenario == "stale" ? when.AddMinutes(-2) : when,
+                ConsecutiveFailures = scenario == "failed" ? 1 : 0 }],
+            Protection = scenario == "missing-torrent" ? [] : [new() { ClientInstanceId = scenario == "other-client" ? "other" : "client",
+                TorrentHash = "hash", State = "unknown", DeadlineRisk = "unachievable" }]
+        };
+        OperationalIssueMonitor.CanResolveHnrDeferral(issue, state).Should().Be(expected);
+    }
+
     [Fact]
     public void TrackerAccountingFailuresAreGroupedAndSanitized_AndHealthyEvidenceClearsTheGroup()
     {

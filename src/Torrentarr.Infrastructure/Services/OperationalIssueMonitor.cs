@@ -7,6 +7,7 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -41,6 +42,23 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 "Check DNS, VPN/proxy and network settings on the torrent-client host, then verify successful tracker announces. Keep torrents protected.",
                 ClientInstance: group.Key.ClientInstanceId, SubjectType: "tracker", SubjectId: group.Key.Tracker,
                 Severity: "warning", Target: "maintenance"));
+
+    internal static bool CanResolveHnrDeferral(OperationalIssue issue, TorrentAutomationStatus status)
+    {
+        if (!issue.Code.StartsWith("torrent.removal.", StringComparison.Ordinal) || issue.SubjectType != "torrent"
+            || !status.Inspections.Any(i => i.ClientInstanceId == issue.ClientInstance && i.ConsecutiveFailures == 0
+                && i.LastSucceededAt > new DateTimeOffset(issue.LastObserved, TimeSpan.Zero))
+            || !status.Protection.Any(p => p.ClientInstanceId == issue.ClientInstance && p.TorrentHash == issue.SubjectId))
+            return false;
+        try
+        {
+            var blockers = issue.Evidence?.Removal?.Blockers;
+            return blockers is { Count: > 0 } && blockers.All(b => b != null && !string.IsNullOrEmpty(b.Code))
+                && blockers.Any(b => b.Code.StartsWith("hnr.", StringComparison.Ordinal))
+                && new RemovalDecision(blockers).IsExpectedPolicyDeferral();
+        }
+        catch (System.Text.Json.JsonException) { return false; }
+    }
 
     internal async Task InspectAsync(CancellationToken ct)
     {
@@ -127,6 +145,11 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             // Clear only clients whose latest complete protection inspection succeeded.
             var inspected = state.Inspections.Where(i => i.ConsecutiveFailures == 0 && i.LastSucceededAt.HasValue).Select(i => i.ClientInstanceId).ToList();
             var db = services.GetRequiredService<TorrentarrDbContext>();
+            var removalDeferrals = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null
+                && inspected.Contains(i.ClientInstance) && i.Code.StartsWith("torrent.removal.")).ToListAsync(ct);
+            foreach (var old in removalDeferrals.Where(i => CanResolveHnrDeferral(i, state)))
+                await issues.ResolveAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation,
+                    old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target), ct);
             var previous = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && inspected.Contains(i.ClientInstance) && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.protection" || i.Code == "automation.tracker-accounting")).ToListAsync(ct);
             foreach (var old in previous.Where(i => state.Inspections.Any(s => s.ClientInstanceId == i.ClientInstance && s.LastSucceededAt > new DateTimeOffset(i.LastObserved, TimeSpan.Zero)) && !current.Any(r => r.Code == i.Code && r.ClientInstance == i.ClientInstance && r.SubjectId == i.SubjectId)))
                 await issues.ResolveAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation, old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target), ct);
