@@ -553,13 +553,17 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [Theory]
     [InlineData("hnr.protected", LogLevel.Information)]
     [InlineData("hnr.unknown", LogLevel.Information)]
+    [InlineData("hnr.unknown.deadline-unachievable,seeding.limit", LogLevel.Information)]
+    [InlineData("hnr.protected.deadline-critical,seeding.limit", LogLevel.Information)]
+    [InlineData("hnr.unknown.native-stop-risk.deadline-warning", LogLevel.Information)]
+    [InlineData("hnr.protected.deadline-critical,client.disconnected", LogLevel.Warning)]
     [InlineData("hnr.protected.native-stop-risk", LogLevel.Information)]
     [InlineData("hnr.protected,seeding.limit", LogLevel.Information)]
     [InlineData("stalled.grace", LogLevel.Information)]
     [InlineData("torrent.minimum-age,seeding.minimum,seeding.removal-disabled", LogLevel.Information)]
     [InlineData("hnr.unknown,seeding.limit", LogLevel.Information)]
     [InlineData("torrent.changed", LogLevel.Information)]
-    [InlineData("hnr.protected.deadline-warning,stalled.grace", LogLevel.Warning)]
+    [InlineData("hnr.protected.deadline-warning,stalled.grace", LogLevel.Information)]
     [InlineData("storage.mapping", LogLevel.Warning)]
     public async Task RemovalDiagnostics_ReportIssuesIndependentlyOfLogSuppression(string code, LogLevel firstLevel)
     {
