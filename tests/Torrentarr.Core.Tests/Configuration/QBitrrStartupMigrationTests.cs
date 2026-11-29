@@ -98,35 +98,20 @@ public sealed class QBitrrStartupMigrationTests : IDisposable
         client.DownloadPath.Should().Be(_directory);
         client.FreeSpace.Should().ContainSingle().Which.Should().BeEquivalentTo(
             new FreeSpaceMonitorConfig { Path = _directory, Enabled = true, Limit = "20G" });
-        client.CategorySeeding.HitAndRunMode.Should().Be("and");
-        client.CategorySeeding.MinSeedRatio.Should().Be(2.5);
-        client.CategorySeeding.MinSeedingTimeDays.Should().Be(3);
+        client.CategorySeeding.Protection!.CompletionMode.Should().Be("and");
+        client.CategorySeeding.Protection!.MinimumRatio.Should().Be(2.5);
+        client.CategorySeeding.Protection!.MinimumSeedHours.Should().Be(72);
         client.CategorySeeding.StalledDelay.Should().Be(stalledDelay);
-        TrackerRules.ForClient(config, "qBit").Should().ContainSingle().Which.Should().BeEquivalentTo(new TrackerConfig
-        {
-            Uri = "https://tracker.example/announce",
-            HitAndRunMode = "or",
-            Protection = new() { MinimumSeedHours = 0, RequireLegacyClearance = true },
-            MaxSeedingTime = 1209600,
-            MinSeedRatio = 3,
-            MinSeedingTimeDays = 0,
-            HitAndRunMinimumDownloadPercent = 10,
-            HitAndRunPartialSeedRatio = 1,
-            TrackerUpdateBuffer = 0
-        });
-        TrackerRules.ForIntegration(config, "Sonarr-TV", config.ArrInstances["Sonarr-TV"]).Should().ContainSingle().Which.Should()
-            .BeEquivalentTo(new TrackerConfig
-            {
-                Uri = "https://tracker.example/announce",
-                HitAndRunMode = "and",
-                Protection = new() { MinimumSeedHours = 0, RequireLegacyClearance = true },
-                MaxETA = 7200,
-                MinSeedRatio = 4,
-                MinSeedingTimeDays = 0,
-                HitAndRunMinimumDownloadPercent = 10,
-                HitAndRunPartialSeedRatio = 1,
-                TrackerUpdateBuffer = 0
-            });
+        var clientRule = TrackerRules.ForClient(config, "qBit").Should().ContainSingle().Subject;
+        clientRule.Uri.Should().Be("https://tracker.example/announce");
+        clientRule.Protection!.CompletionMode.Should().Be("or");
+        clientRule.Protection.MinimumRatio.Should().Be(3);
+        clientRule.MaxSeedingTime.Should().Be(1209600);
+        var arrRule = TrackerRules.ForIntegration(config, "Sonarr-TV", config.ArrInstances["Sonarr-TV"]).Should().ContainSingle().Subject;
+        arrRule.Uri.Should().Be("https://tracker.example/announce");
+        arrRule.Protection!.CompletionMode.Should().Be("and");
+        arrRule.Protection.MinimumRatio.Should().Be(4);
+        arrRule.MaxETA.Should().Be(7200);
         config.WebUI.Token.Should().Be("fixture-token");
         config.WebUI.AuthDisabled.Should().BeFalse();
         config.WebUI.LocalAuthEnabled.Should().BeTrue();
@@ -150,8 +135,8 @@ public sealed class QBitrrStartupMigrationTests : IDisposable
         };
         var config = MigrateTwice(TomlSerializer.Serialize(root));
         config.QBitInstances.Should().HaveCount(2);
-        config.QBitInstances["qBit"].CategorySeeding.MinSeedRatio.Should().Be(1);
-        config.QBitInstances["qBit-seedbox"].CategorySeeding.MinSeedRatio.Should().Be(5);
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1);
+        config.QBitInstances["qBit-seedbox"].CategorySeeding.Protection!.MinimumRatio.Should().Be(5);
         foreach (var client in config.QBitInstances.Values)
         {
             client.DownloadPath.Should().BeNull();

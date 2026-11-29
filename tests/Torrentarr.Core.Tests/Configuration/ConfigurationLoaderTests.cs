@@ -200,7 +200,7 @@ public class ConfigurationLoaderTests : IDisposable
         config.QBitInstances["qBit"].Host.Should().Be("192.168.1.100");
         config.QBitInstances["qBit"].Port.Should().Be(8090);
         config.QBitInstances["qBit"].CategorySeeding.MaxUploadRatio.Should().BeApproximately(2.5, 0.001);
-        config.QBitInstances["qBit"].CategorySeeding.HitAndRunMode.Should().Be("and"); // legacy true → "and"
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("and"); // legacy true → "and"
     }
 
     [Fact]
@@ -318,7 +318,7 @@ public class ConfigurationLoaderTests : IDisposable
         category.Name.Should().Be("movies");
         category.MaxUploadRatio.Should().Be(3.5);
         category.MaxSeedingTime.Should().Be(7200);
-        category.HitAndRunMode.Should().Be("or");
+        category.Protection!.CompletionMode.Should().Be("or");
 
         loader.SaveConfig(config);
         var reloaded = loader.Load().QBitInstances["qBit"].CategorySeeding.Categories.Should().ContainSingle().Subject;
@@ -367,11 +367,11 @@ public class ConfigurationLoaderTests : IDisposable
 
         var saved = File.ReadAllText(_tempFilePath);
         saved.Should().Contain("MaxUploadRatio = 3.5");
-        saved.Should().Contain("MinSeedRatio = 1.25");
-        saved.Should().Contain("HitAndRunPartialSeedRatio = 0.75");
+        saved.Should().Contain("MinimumRatio = 1.25");
+        saved.Should().NotContain("HitAndRunPartialSeedRatio");
         var loaded = loader.Load();
         loaded.QBitInstances["qBit"].Password.Should().Be("a\"b\\c");
-        loaded.QBitInstances["qBit"].CategorySeeding.MinSeedRatio.Should().Be(1.5);
+        loaded.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1.5);
         loaded.QBitInstances["qBit"].CategorySeeding.Categories.Should().ContainSingle();
         var torrent = loaded.ArrInstances["Radarr-Movies"].Torrent;
         torrent.MaximumDeletablePercentage.Should().Be(0.85);
@@ -513,8 +513,8 @@ public class ConfigurationLoaderTests : IDisposable
 
         config.QBitInstances["qBit"].ManagedCategories.Should().NotBeNull();
         config.QBitInstances["qBit"].CategorySeeding.Should().NotBeNull();
-        config.QBitInstances["qBit"].CategorySeeding.HitAndRunMode.Should().Be("disabled");
-        config.QBitInstances["qBit"].CategorySeeding.MinSeedRatio.Should().Be(1.0);
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.Enabled.Should().BeFalse();
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1.0);
     }
 
     [Fact]
@@ -613,7 +613,7 @@ public class ConfigurationLoaderTests : IDisposable
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
         // HitAndRunClearMode should take priority and be consolidated into HitAndRunMode
-        config.QBitInstances["qBit"].CategorySeeding.HitAndRunMode.Should().Be("or");
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("or");
     }
 
     [Fact]
@@ -629,7 +629,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.HitAndRunMode.Should().Be("and");
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("and");
     }
 
     [Fact]
@@ -645,7 +645,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.HitAndRunMode.Should().Be("disabled");
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.Enabled.Should().BeFalse();
     }
 
     [Fact]
@@ -668,7 +668,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.Trackers.Single(t => t.ArrInstances != null).HitAndRunMode.Should().Be("and");
+        config.Trackers.Single(t => t.ArrInstances != null).Protection!.CompletionMode.Should().Be("and");
     }
 
     // --- ValidateAndFillConfig ---
@@ -1094,8 +1094,8 @@ public class ConfigurationLoaderTests : IDisposable
         reloaded.Trackers[0].Uri.Should().Be("https://tracker.example.com/announce");
         reloaded.Trackers[0].SortTorrents.Should().BeTrue();
         reloaded.Trackers[0].Priority.Should().Be(10);
-        reloaded.Trackers[0].HitAndRunMode.Should().Be("and");
-        reloaded.Trackers[0].MinSeedRatio.Should().Be(2.0);
+        reloaded.Trackers[0].Protection!.CompletionMode.Should().Be("and");
+        reloaded.Trackers[0].Protection!.MinimumRatio.Should().Be(2.0);
         reloaded.Settings.LoopSleepTimer.Should().Be(10);
     }
 
@@ -1119,9 +1119,9 @@ public class ConfigurationLoaderTests : IDisposable
         loader.SaveConfig(config);
 
         var content = File.ReadAllText(_tempFilePath);
-        content.Should().Contain("MinSeedingTimeDays = 2");
+        content.Should().Contain("MinimumSeedHours = 48");
         new ConfigurationLoader(_tempFilePath).Load()
-            .Trackers[0].MinSeedingTimeDays.Should().Be(2);
+            .Trackers[0].Protection!.MinimumSeedHours.Should().Be(48);
     }
 
     [Fact]
@@ -1602,7 +1602,7 @@ public class ConfigurationLoaderTests : IDisposable
             """);
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
-        config.Trackers[0].MinSeedingTimeDays.Should().Be(4);
+        config.Trackers[0].Protection!.MinimumSeedHours.Should().Be(96);
     }
 
     [Fact]
@@ -1621,7 +1621,7 @@ public class ConfigurationLoaderTests : IDisposable
             """);
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
-        config.Trackers[0].MinSeedingTimeDays.Should().Be(2);
+        config.Trackers[0].Protection!.MinimumSeedHours.Should().Be(48);
     }
 
     [Fact]
@@ -1641,7 +1641,7 @@ public class ConfigurationLoaderTests : IDisposable
         var loader = new ConfigurationLoader(_tempFilePath);
         var config = loader.Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.MinSeedingTimeDays.Should().Be(1);
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(24);
         File.ReadAllText(_tempFilePath).Should().NotContain("MinSeedingTimeDays = 0");
     }
 
@@ -1661,7 +1661,7 @@ public class ConfigurationLoaderTests : IDisposable
             """);
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
-        config.QBitInstances["qBit"].CategorySeeding.MinSeedingTimeDays.Should().Be(0);
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(0);
     }
 
     [Fact]
@@ -1679,7 +1679,7 @@ public class ConfigurationLoaderTests : IDisposable
             """);
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
-        config.QBitInstances["qBit"].CategorySeeding.MinSeedingTimeDays.Should().Be(3);
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(72);
     }
 
     [Fact]

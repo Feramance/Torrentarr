@@ -4,6 +4,11 @@ import type { TorrentAutomationStatus } from "../api/types";
 import { useInterval } from "../hooks/useInterval";
 
 const unknownReasons = {
+  "invalid-protection-evidence": {
+    label: "Protection evidence needs review",
+    guidance:
+      "Keep this torrent running and inspect its protection history before permitting removal.",
+  },
   "tracker-accounting-unconfirmed": {
     label: "Tracker accounting unconfirmed",
   },
@@ -52,7 +57,13 @@ export function TorrentAutomationIssues({ clientId }: { clientId: string }) {
       ) ?? [];
   const recovery = status?.recovery?.filter(selected) ?? [];
   const trackerIssues = status?.trackerIssues?.filter(selected) ?? [];
+  const failedTrackers = new Set(
+    protection
+      .filter((p) => p.state === "unknown" && p.trackerStatus === 4)
+      .map((p) => `${p.clientInstanceId}|${p.tracker}`),
+  ).size;
   const issueCount =
+    failedTrackers +
     protection.filter(
       (item) =>
         item.nativeStopLimitRisk ||
@@ -94,6 +105,9 @@ export function TorrentAutomationIssues({ clientId }: { clientId: string }) {
               </>
             )}
             {item.reason}
+            {"trackerMessage" in item &&
+              item.trackerMessage &&
+              ` ${item.trackerMessage}`}
             {explanation &&
               "guidance" in explanation &&
               ` ${explanation.guidance}`}

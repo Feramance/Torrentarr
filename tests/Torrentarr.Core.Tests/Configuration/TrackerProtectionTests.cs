@@ -37,7 +37,7 @@ public class TrackerProtectionTests
         => TrackerProtectionEvaluator.Evaluate(Torrent(), new() { Policy = "onlyencodes", AllowClientRatioClearance = true }, Observation(hours), Now, true).State.Should().Be(expected);
 
     [Theory]
-    [InlineData(0.1, "eligible")]
+    [InlineData(0.1, "protected")]
     [InlineData(0.1001, "protected")]
     [InlineData(0.55, "protected")]
     public void OnlyEncodes_PartialsCannotClearOnRatioOrTime(double progress, string expected)
@@ -160,7 +160,7 @@ public class TrackerProtectionTests
     public void NonFiniteRatiosNeverClearAnObligation()
     {
         var torrent = Torrent(.5); torrent.Ratio = double.PositiveInfinity;
-        TrackerProtectionEvaluator.Evaluate(torrent, new() { Policy = "torrentleech-power", AllowClientRatioClearance = true }, Observation(0), Now, true).State.Should().Be("protected");
+        TrackerProtectionEvaluator.Evaluate(torrent, new() { Policy = "torrentleech-power", AllowClientRatioClearance = true }, Observation(0), Now, true).State.Should().Be("unknown");
     }
     [Fact]
     public void ReaddedTorrentCannotInheritObservedSeedCredit()

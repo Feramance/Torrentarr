@@ -538,8 +538,6 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
 
     }
 
-
-
     internal async Task RunDueAsync(DateTimeOffset now, CancellationToken ct = default, long? expectedRevision = null)
     {
         using var configuration = _config.BeginOperation();
@@ -1320,8 +1318,6 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             && !policy.ExcludedTags.Any(SplitTags(torrent.Tags).Contains));
     }
 
-
-
     private bool IsInScope(TorrentInfo torrent, TorrentClientInstanceConfig cfg, TorrentarrConfig? effective = null)
     {
         if (torrent.AddedOn <= 0 || torrent.AddedOn > DateTimeOffset.UtcNow.ToUnixTimeSeconds() || DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn)
@@ -1367,7 +1363,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 (token[nameof(TorrentClientInstanceConfig.Maintenance)] as Newtonsoft.Json.Linq.JObject)?.Remove(nameof(MaintenanceConfig.Armed));
                 return token;
             });
-        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new { Clients = selected, Arr = _config.ArrInstances }))));
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(new { ProtectionVersion = 2, Clients = selected, Arr = _config.ArrInstances, Trackers = _config.Trackers }))));
     }
 
     private void PrunePlans()

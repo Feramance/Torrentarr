@@ -11,7 +11,7 @@ export const CONFIG_SCHEMA = {
         "key": "ConfigVersion",
         "label": "Config Version",
         "kind": "text",
-        "default": "7.0.0",
+        "default": "7.0.1",
         "comments": [
           "Internal config schema version - DO NOT MODIFY",
           "This is managed automatically by qBitrr for config migrations"
@@ -1071,121 +1071,6 @@ export const CONFIG_SCHEMA = {
         "section": "qBit",
         "path": [
           "CategorySeeding",
-          "HitAndRunMode"
-        ],
-        "key": "CategorySeeding.HitAndRunMode",
-        "label": "Hit and Run Mode",
-        "kind": "select",
-        "default": "disabled",
-        "comments": [
-          "Enabled Hit \u0026 Run rules use healthy observations to confirm clearance."
-        ],
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "options": [
-          "and",
-          "or",
-          "ratio",
-          "time",
-          "disabled"
-        ],
-        "description": "Choose the conditions that qualify for Hit \u0026 Run clearance. Healthy tracker observations confirm clearance."
-      },
-      {
-        "section": "qBit",
-        "path": [
-          "CategorySeeding",
-          "MinSeedRatio"
-        ],
-        "key": "CategorySeeding.MinSeedRatio",
-        "label": "Min Seed Ratio",
-        "kind": "number",
-        "default": 1,
-        "comments": "Minimum seed ratio before removal allowed (HnR protection)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
-      },
-      {
-        "section": "qBit",
-        "path": [
-          "CategorySeeding",
-          "MinSeedingTimeDays"
-        ],
-        "key": "CategorySeeding.MinSeedingTimeDays",
-        "label": "Min Seeding Time Days",
-        "kind": "number",
-        "default": 0,
-        "comments": "Minimum seeding time in days before removal allowed (HnR protection, 0 = ratio only)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
-      },
-      {
-        "section": "qBit",
-        "path": [
-          "CategorySeeding",
-          "HitAndRunMinimumDownloadPercent"
-        ],
-        "key": "CategorySeeding.HitAndRunMinimumDownloadPercent",
-        "label": "Hit and Run Minimum Download Percent",
-        "kind": "number",
-        "default": 10,
-        "comments": "Minimum download percentage before a torrent is considered for HnR (0-100, default 10)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "minimum": 0,
-        "maximum": 100
-      },
-      {
-        "section": "qBit",
-        "path": [
-          "CategorySeeding",
-          "HitAndRunPartialSeedRatio"
-        ],
-        "key": "CategorySeeding.HitAndRunPartialSeedRatio",
-        "label": "Hit and Run Partial Seed Ratio",
-        "kind": "number",
-        "default": 1,
-        "comments": "Minimum ratio for partial downloads (\u003E=HitAndRunMinimumDownloadPercent% but \u003C100% complete)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
-      },
-      {
-        "section": "qBit",
-        "path": [
-          "CategorySeeding",
-          "TrackerUpdateBuffer"
-        ],
-        "key": "CategorySeeding.TrackerUpdateBuffer",
-        "label": "Tracker Update Buffer",
-        "kind": "duration",
-        "default": 0,
-        "comments": "Extra seconds buffer for tracker stats lag (0 = disabled)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "nativeUnit": "seconds"
-      },
-      {
-        "section": "qBit",
-        "path": [
-          "CategorySeeding",
           "StalledDelay"
         ],
         "key": "CategorySeeding.StalledDelay",
@@ -1218,6 +1103,252 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "nativeUnit": "seconds"
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "Enabled"
+        ],
+        "key": "CategorySeeding.Protection.Enabled",
+        "label": "Enable Hit \u0026 Run protection",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Enable Hit \u0026 Run protection. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "CompletionMode"
+        ],
+        "key": "CategorySeeding.Protection.CompletionMode",
+        "label": "Completed torrent clearance",
+        "kind": "select",
+        "default": "or",
+        "comments": "Completed torrent clearance. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "time",
+          "ratio",
+          "and",
+          "or"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "Policy"
+        ],
+        "key": "CategorySeeding.Protection.Policy",
+        "label": "Tracker protection policy",
+        "kind": "select",
+        "default": "custom",
+        "comments": "Tracker protection policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "custom",
+          "torrentleech-power",
+          "onlyencodes"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "MinimumSeedHours"
+        ],
+        "key": "CategorySeeding.Protection.MinimumSeedHours",
+        "label": "Minimum completed seed time (hours)",
+        "kind": "number",
+        "default": 48,
+        "comments": "Minimum completed seed time (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 876000
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "MinimumRatio"
+        ],
+        "key": "CategorySeeding.Protection.MinimumRatio",
+        "label": "Minimum ratio",
+        "kind": "number",
+        "default": 1,
+        "comments": "Minimum ratio. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "AllowClientRatioClearance"
+        ],
+        "key": "CategorySeeding.Protection.AllowClientRatioClearance",
+        "label": "Allow client-estimated ratio clearance",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Allow client-estimated ratio clearance. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "DownloadThresholdPercent"
+        ],
+        "key": "CategorySeeding.Protection.DownloadThresholdPercent",
+        "label": "Download obligation threshold (%)",
+        "kind": "number",
+        "default": 10,
+        "comments": "Download obligation threshold (%). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 100
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "FulfillmentHours"
+        ],
+        "key": "CategorySeeding.Protection.FulfillmentHours",
+        "label": "Fulfillment window (hours)",
+        "kind": "number",
+        "default": null,
+        "comments": "Fulfillment window (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection.",
+        "minimum": 1,
+        "maximum": 876000
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "DeadlineStart"
+        ],
+        "key": "CategorySeeding.Protection.DeadlineStart",
+        "label": "Deadline starts at",
+        "kind": "select",
+        "default": "added",
+        "comments": "Deadline starts at. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "added",
+          "completed"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "AdditionalSeedHours"
+        ],
+        "key": "CategorySeeding.Protection.AdditionalSeedHours",
+        "label": "Extra seed-time margin (hours)",
+        "kind": "number",
+        "default": 6,
+        "comments": "Extra seed-time margin (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 876000
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "AccountingGraceMinutes"
+        ],
+        "key": "CategorySeeding.Protection.AccountingGraceMinutes",
+        "label": "Accounting grace (minutes)",
+        "kind": "number",
+        "default": 60,
+        "comments": "Accounting grace (minutes). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 52560000
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "RecoveryReserveHours"
+        ],
+        "key": "CategorySeeding.Protection.RecoveryReserveHours",
+        "label": "Recovery reserve (hours)",
+        "kind": "number",
+        "default": 6,
+        "comments": "Recovery reserve (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 876000
       },
       {
         "section": "qBit",
@@ -1294,36 +1425,95 @@ export const CONFIG_SCHEMA = {
           {
             "section": "TorrentClient",
             "path": [
-              "HitAndRunMode"
+              "Protection",
+              "Enabled"
             ],
-            "key": "HitAndRunMode",
-            "label": "Hit \u0026 Run mode",
+            "key": "Protection.Enabled",
+            "label": "Enable Hit \u0026 Run protection",
+            "kind": "checkbox",
+            "default": null,
+            "comments": "Enable Hit \u0026 Run protection. Off disables this behavior; operation enablement and authorization still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "CompletionMode"
+            ],
+            "key": "Protection.CompletionMode",
+            "label": "Completed torrent clearance",
             "kind": "select",
             "default": null,
-            "comments": "Hit \u0026 Run mode. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Completed torrent clearance. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
             "required": false,
             "secure": false,
             "uiExpose": true,
             "applyLive": true,
             "requiresRestart": false,
             "options": [
-              "and",
-              "or",
-              "ratio",
               "time",
-              "disabled"
+              "ratio",
+              "and",
+              "or"
             ]
           },
           {
             "section": "TorrentClient",
             "path": [
-              "MinSeedRatio"
+              "Protection",
+              "Policy"
             ],
-            "key": "MinSeedRatio",
-            "label": "Minimum seed ratio",
+            "key": "Protection.Policy",
+            "label": "Tracker protection policy",
+            "kind": "select",
+            "default": null,
+            "comments": "Tracker protection policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "options": [
+              "custom",
+              "torrentleech-power",
+              "onlyencodes"
+            ]
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "MinimumSeedHours"
+            ],
+            "key": "Protection.MinimumSeedHours",
+            "label": "Minimum completed seed time (hours)",
             "kind": "number",
             "default": null,
-            "comments": "Minimum seed ratio. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Minimum completed seed time (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "MinimumRatio"
+            ],
+            "key": "Protection.MinimumRatio",
+            "label": "Minimum ratio",
+            "kind": "number",
+            "default": null,
+            "comments": "Minimum ratio. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
             "required": false,
             "secure": false,
             "uiExpose": true,
@@ -1334,19 +1524,137 @@ export const CONFIG_SCHEMA = {
           {
             "section": "TorrentClient",
             "path": [
-              "MinSeedingTimeDays"
+              "Protection",
+              "AllowClientRatioClearance"
             ],
-            "key": "MinSeedingTimeDays",
-            "label": "Minimum seed days",
-            "kind": "number",
+            "key": "Protection.AllowClientRatioClearance",
+            "label": "Allow client-estimated ratio clearance",
+            "kind": "checkbox",
             "default": null,
-            "comments": "Minimum seed days. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Allow client-estimated ratio clearance. Off disables this behavior; operation enablement and authorization still apply.",
             "required": false,
             "secure": false,
             "uiExpose": true,
             "applyLive": true,
             "requiresRestart": false,
-            "minimum": 0
+            "description": "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio."
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "DownloadThresholdPercent"
+            ],
+            "key": "Protection.DownloadThresholdPercent",
+            "label": "Download obligation threshold (%)",
+            "kind": "number",
+            "default": null,
+            "comments": "Download obligation threshold (%). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 100
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "FulfillmentHours"
+            ],
+            "key": "Protection.FulfillmentHours",
+            "label": "Fulfillment window (hours)",
+            "kind": "number",
+            "default": null,
+            "comments": "Fulfillment window (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "description": "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection.",
+            "minimum": 1,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "DeadlineStart"
+            ],
+            "key": "Protection.DeadlineStart",
+            "label": "Deadline starts at",
+            "kind": "select",
+            "default": null,
+            "comments": "Deadline starts at. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "options": [
+              "added",
+              "completed"
+            ]
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "AdditionalSeedHours"
+            ],
+            "key": "Protection.AdditionalSeedHours",
+            "label": "Extra seed-time margin (hours)",
+            "kind": "number",
+            "default": null,
+            "comments": "Extra seed-time margin (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "AccountingGraceMinutes"
+            ],
+            "key": "Protection.AccountingGraceMinutes",
+            "label": "Accounting grace (minutes)",
+            "kind": "number",
+            "default": null,
+            "comments": "Accounting grace (minutes). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 52560000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "RecoveryReserveHours"
+            ],
+            "key": "Protection.RecoveryReserveHours",
+            "label": "Recovery reserve (hours)",
+            "kind": "number",
+            "default": null,
+            "comments": "Recovery reserve (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 876000
           },
           {
             "section": "TorrentClient",
@@ -4542,121 +4850,6 @@ export const CONFIG_SCHEMA = {
         "section": "TorrentClient",
         "path": [
           "CategorySeeding",
-          "HitAndRunMode"
-        ],
-        "key": "CategorySeeding.HitAndRunMode",
-        "label": "Hit and Run Mode",
-        "kind": "select",
-        "default": "disabled",
-        "comments": [
-          "Enabled Hit \u0026 Run rules use healthy observations to confirm clearance."
-        ],
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "options": [
-          "and",
-          "or",
-          "ratio",
-          "time",
-          "disabled"
-        ],
-        "description": "Choose the conditions that qualify for Hit \u0026 Run clearance. Healthy tracker observations confirm clearance."
-      },
-      {
-        "section": "TorrentClient",
-        "path": [
-          "CategorySeeding",
-          "MinSeedRatio"
-        ],
-        "key": "CategorySeeding.MinSeedRatio",
-        "label": "Min Seed Ratio",
-        "kind": "number",
-        "default": 1,
-        "comments": "Minimum seed ratio before removal allowed (HnR protection)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
-      },
-      {
-        "section": "TorrentClient",
-        "path": [
-          "CategorySeeding",
-          "MinSeedingTimeDays"
-        ],
-        "key": "CategorySeeding.MinSeedingTimeDays",
-        "label": "Min Seeding Time Days",
-        "kind": "number",
-        "default": 0,
-        "comments": "Minimum seeding time in days before removal allowed (HnR protection, 0 = ratio only)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
-      },
-      {
-        "section": "TorrentClient",
-        "path": [
-          "CategorySeeding",
-          "HitAndRunMinimumDownloadPercent"
-        ],
-        "key": "CategorySeeding.HitAndRunMinimumDownloadPercent",
-        "label": "Hit and Run Minimum Download Percent",
-        "kind": "number",
-        "default": 10,
-        "comments": "Minimum download percentage before a torrent is considered for HnR (0-100, default 10)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "minimum": 0,
-        "maximum": 100
-      },
-      {
-        "section": "TorrentClient",
-        "path": [
-          "CategorySeeding",
-          "HitAndRunPartialSeedRatio"
-        ],
-        "key": "CategorySeeding.HitAndRunPartialSeedRatio",
-        "label": "Hit and Run Partial Seed Ratio",
-        "kind": "number",
-        "default": 1,
-        "comments": "Minimum ratio for partial downloads (\u003E=HitAndRunMinimumDownloadPercent% but \u003C100% complete)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
-      },
-      {
-        "section": "TorrentClient",
-        "path": [
-          "CategorySeeding",
-          "TrackerUpdateBuffer"
-        ],
-        "key": "CategorySeeding.TrackerUpdateBuffer",
-        "label": "Tracker Update Buffer",
-        "kind": "duration",
-        "default": 0,
-        "comments": "Extra seconds buffer for tracker stats lag (0 = disabled)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "nativeUnit": "seconds"
-      },
-      {
-        "section": "TorrentClient",
-        "path": [
-          "CategorySeeding",
           "StalledDelay"
         ],
         "key": "CategorySeeding.StalledDelay",
@@ -4689,6 +4882,252 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "nativeUnit": "seconds"
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "Enabled"
+        ],
+        "key": "CategorySeeding.Protection.Enabled",
+        "label": "Enable Hit \u0026 Run protection",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Enable Hit \u0026 Run protection. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "CompletionMode"
+        ],
+        "key": "CategorySeeding.Protection.CompletionMode",
+        "label": "Completed torrent clearance",
+        "kind": "select",
+        "default": "or",
+        "comments": "Completed torrent clearance. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "time",
+          "ratio",
+          "and",
+          "or"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "Policy"
+        ],
+        "key": "CategorySeeding.Protection.Policy",
+        "label": "Tracker protection policy",
+        "kind": "select",
+        "default": "custom",
+        "comments": "Tracker protection policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "custom",
+          "torrentleech-power",
+          "onlyencodes"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "MinimumSeedHours"
+        ],
+        "key": "CategorySeeding.Protection.MinimumSeedHours",
+        "label": "Minimum completed seed time (hours)",
+        "kind": "number",
+        "default": 48,
+        "comments": "Minimum completed seed time (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 876000
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "MinimumRatio"
+        ],
+        "key": "CategorySeeding.Protection.MinimumRatio",
+        "label": "Minimum ratio",
+        "kind": "number",
+        "default": 1,
+        "comments": "Minimum ratio. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "AllowClientRatioClearance"
+        ],
+        "key": "CategorySeeding.Protection.AllowClientRatioClearance",
+        "label": "Allow client-estimated ratio clearance",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Allow client-estimated ratio clearance. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "DownloadThresholdPercent"
+        ],
+        "key": "CategorySeeding.Protection.DownloadThresholdPercent",
+        "label": "Download obligation threshold (%)",
+        "kind": "number",
+        "default": 10,
+        "comments": "Download obligation threshold (%). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 100
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "FulfillmentHours"
+        ],
+        "key": "CategorySeeding.Protection.FulfillmentHours",
+        "label": "Fulfillment window (hours)",
+        "kind": "number",
+        "default": null,
+        "comments": "Fulfillment window (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection.",
+        "minimum": 1,
+        "maximum": 876000
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "DeadlineStart"
+        ],
+        "key": "CategorySeeding.Protection.DeadlineStart",
+        "label": "Deadline starts at",
+        "kind": "select",
+        "default": "added",
+        "comments": "Deadline starts at. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "added",
+          "completed"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "AdditionalSeedHours"
+        ],
+        "key": "CategorySeeding.Protection.AdditionalSeedHours",
+        "label": "Extra seed-time margin (hours)",
+        "kind": "number",
+        "default": 6,
+        "comments": "Extra seed-time margin (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 876000
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "AccountingGraceMinutes"
+        ],
+        "key": "CategorySeeding.Protection.AccountingGraceMinutes",
+        "label": "Accounting grace (minutes)",
+        "kind": "number",
+        "default": 60,
+        "comments": "Accounting grace (minutes). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 52560000
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "RecoveryReserveHours"
+        ],
+        "key": "CategorySeeding.Protection.RecoveryReserveHours",
+        "label": "Recovery reserve (hours)",
+        "kind": "number",
+        "default": 6,
+        "comments": "Recovery reserve (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 876000
       },
       {
         "section": "TorrentClient",
@@ -4765,36 +5204,95 @@ export const CONFIG_SCHEMA = {
           {
             "section": "TorrentClient",
             "path": [
-              "HitAndRunMode"
+              "Protection",
+              "Enabled"
             ],
-            "key": "HitAndRunMode",
-            "label": "Hit \u0026 Run mode",
+            "key": "Protection.Enabled",
+            "label": "Enable Hit \u0026 Run protection",
+            "kind": "checkbox",
+            "default": null,
+            "comments": "Enable Hit \u0026 Run protection. Off disables this behavior; operation enablement and authorization still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "CompletionMode"
+            ],
+            "key": "Protection.CompletionMode",
+            "label": "Completed torrent clearance",
             "kind": "select",
             "default": null,
-            "comments": "Hit \u0026 Run mode. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Completed torrent clearance. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
             "required": false,
             "secure": false,
             "uiExpose": true,
             "applyLive": true,
             "requiresRestart": false,
             "options": [
-              "and",
-              "or",
-              "ratio",
               "time",
-              "disabled"
+              "ratio",
+              "and",
+              "or"
             ]
           },
           {
             "section": "TorrentClient",
             "path": [
-              "MinSeedRatio"
+              "Protection",
+              "Policy"
             ],
-            "key": "MinSeedRatio",
-            "label": "Minimum seed ratio",
+            "key": "Protection.Policy",
+            "label": "Tracker protection policy",
+            "kind": "select",
+            "default": null,
+            "comments": "Tracker protection policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "options": [
+              "custom",
+              "torrentleech-power",
+              "onlyencodes"
+            ]
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "MinimumSeedHours"
+            ],
+            "key": "Protection.MinimumSeedHours",
+            "label": "Minimum completed seed time (hours)",
             "kind": "number",
             "default": null,
-            "comments": "Minimum seed ratio. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Minimum completed seed time (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "MinimumRatio"
+            ],
+            "key": "Protection.MinimumRatio",
+            "label": "Minimum ratio",
+            "kind": "number",
+            "default": null,
+            "comments": "Minimum ratio. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
             "required": false,
             "secure": false,
             "uiExpose": true,
@@ -4805,19 +5303,137 @@ export const CONFIG_SCHEMA = {
           {
             "section": "TorrentClient",
             "path": [
-              "MinSeedingTimeDays"
+              "Protection",
+              "AllowClientRatioClearance"
             ],
-            "key": "MinSeedingTimeDays",
-            "label": "Minimum seed days",
-            "kind": "number",
+            "key": "Protection.AllowClientRatioClearance",
+            "label": "Allow client-estimated ratio clearance",
+            "kind": "checkbox",
             "default": null,
-            "comments": "Minimum seed days. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Allow client-estimated ratio clearance. Off disables this behavior; operation enablement and authorization still apply.",
             "required": false,
             "secure": false,
             "uiExpose": true,
             "applyLive": true,
             "requiresRestart": false,
-            "minimum": 0
+            "description": "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio."
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "DownloadThresholdPercent"
+            ],
+            "key": "Protection.DownloadThresholdPercent",
+            "label": "Download obligation threshold (%)",
+            "kind": "number",
+            "default": null,
+            "comments": "Download obligation threshold (%). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 100
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "FulfillmentHours"
+            ],
+            "key": "Protection.FulfillmentHours",
+            "label": "Fulfillment window (hours)",
+            "kind": "number",
+            "default": null,
+            "comments": "Fulfillment window (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "description": "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection.",
+            "minimum": 1,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "DeadlineStart"
+            ],
+            "key": "Protection.DeadlineStart",
+            "label": "Deadline starts at",
+            "kind": "select",
+            "default": null,
+            "comments": "Deadline starts at. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "options": [
+              "added",
+              "completed"
+            ]
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "AdditionalSeedHours"
+            ],
+            "key": "Protection.AdditionalSeedHours",
+            "label": "Extra seed-time margin (hours)",
+            "kind": "number",
+            "default": null,
+            "comments": "Extra seed-time margin (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "AccountingGraceMinutes"
+            ],
+            "key": "Protection.AccountingGraceMinutes",
+            "label": "Accounting grace (minutes)",
+            "kind": "number",
+            "default": null,
+            "comments": "Accounting grace (minutes). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 52560000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "RecoveryReserveHours"
+            ],
+            "key": "Protection.RecoveryReserveHours",
+            "label": "Recovery reserve (hours)",
+            "kind": "number",
+            "default": null,
+            "comments": "Recovery reserve (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 876000
           },
           {
             "section": "TorrentClient",
@@ -9407,6 +10023,44 @@ export const CONFIG_SCHEMA = {
       {
         "section": "TrackerProtection",
         "path": [
+          "Enabled"
+        ],
+        "key": "Enabled",
+        "label": "Enable Hit \u0026 Run protection",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Enable Hit \u0026 Run protection. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false
+      },
+      {
+        "section": "TrackerProtection",
+        "path": [
+          "CompletionMode"
+        ],
+        "key": "CompletionMode",
+        "label": "Completed torrent clearance",
+        "kind": "select",
+        "default": "or",
+        "comments": "Completed torrent clearance. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "time",
+          "ratio",
+          "and",
+          "or"
+        ]
+      },
+      {
+        "section": "TrackerProtection",
+        "path": [
           "Policy"
         ],
         "key": "Policy",
@@ -9480,43 +10134,6 @@ export const CONFIG_SCHEMA = {
       {
         "section": "TrackerProtection",
         "path": [
-          "RequireLegacyClearance"
-        ],
-        "key": "RequireLegacyClearance",
-        "label": "Use Hit \u0026 Run thresholds",
-        "kind": "checkbox",
-        "default": false,
-        "comments": "Use Hit \u0026 Run thresholds. Off disables this behavior; operation enablement and authorization still apply.",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "description": "Apply the Hit \u0026 Run mode with this accounting grace period."
-      },
-      {
-        "section": "TrackerProtection",
-        "path": [
-          "PartialPolicy"
-        ],
-        "key": "PartialPolicy",
-        "label": "Partial download policy",
-        "kind": "select",
-        "default": "preserve",
-        "comments": "Partial download policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "options": [
-          "preserve",
-          "ratio"
-        ]
-      },
-      {
-        "section": "TrackerProtection",
-        "path": [
           "DownloadThresholdPercent"
         ],
         "key": "DownloadThresholdPercent",
@@ -9531,22 +10148,6 @@ export const CONFIG_SCHEMA = {
         "requiresRestart": false,
         "minimum": 0,
         "maximum": 100
-      },
-      {
-        "section": "TrackerProtection",
-        "path": [
-          "ThresholdInclusive"
-        ],
-        "key": "ThresholdInclusive",
-        "label": "Include threshold boundary",
-        "kind": "checkbox",
-        "default": true,
-        "comments": "Include threshold boundary. Off disables this behavior; operation enablement and authorization still apply.",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
       },
       {
         "section": "TrackerProtection",

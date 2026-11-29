@@ -40,7 +40,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         var torrent = AddTorrent();
         ClientConfig.Maintenance.RecycleBin.Enabled = false;
-        ClientConfig.CategorySeeding.HitAndRunMode = "disabled";
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = false, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
         MaintenancePersistence.Write(_db, ImportRescueReceipt.Key(torrent), new ImportRescueReceipt
         {
             Stage = "pending",
@@ -64,7 +64,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         var torrent = AddTorrent();
         ClientConfig.Maintenance.RecycleBin.Enabled = false;
-        ClientConfig.CategorySeeding.HitAndRunMode = "disabled";
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = false, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
         torrent.Category = "parked";
         var receipt = new FailedTorrentReceipt(torrent.AddedOn, "server", "client", "SOURCE", "source", "parked",
             torrent.SavePath, torrent.ContentPath, "done", [7], false, false, []);
@@ -83,7 +83,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         var torrent = AddTorrent();
         torrent.State = "uploading";
-        ClientConfig.CategorySeeding.HitAndRunMode = "disabled";
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = false, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
         _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", Imported = true });
         await _db.SaveChangesAsync();
 
@@ -314,7 +314,6 @@ public sealed class MaintenanceSafetyTests : IDisposable
             NullLogger<MaintenanceCoordinator>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
     }
 
-
     [Theory]
     [InlineData("checked")]
     [InlineData("checking")]
@@ -397,7 +396,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.State = "uploading"; torrent.Ratio = 0;
         torrent.RatioLimit = 1; torrent.SeedingTimeLimit = 60; torrent.InactiveSeedingTimeLimit = 30;
-        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", HitAndRunMode = "or", MinSeedRatio = 2 }];
+        ClientConfig.Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true, MinimumRatio = 2 }, Uri = "https://tracker.example", }];
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
         _client.Setup(c => c.SetShareLimitsAsync(torrent.Hash, -1, -1, -1, It.IsAny<CancellationToken>())).ReturnsAsync(accepted);
@@ -460,8 +459,6 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
-
-
     [Fact]
     public void Recovery_RequiresConfirmedCompletionAndContinuousFailure()
     {
@@ -501,7 +498,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public void EveryApplicableTrackerCanBlockClearance()
     {
         var torrent = AddTorrent(); torrent.IsPrivate = true;
-        ClientConfig.Trackers = [new() { Uri = "https://first.example", HitAndRunMode = "or", MinSeedRatio = 1, Priority = 100 },
+        ClientConfig.Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true, MinimumRatio = 1 }, Uri = "https://first.example",   Priority = 100 },
             new() { Uri = "https://second.example", Protection = new() { Policy = "onlyencodes" }, Priority = 1 }];
         List<TorrentTracker> trackers = [new() { Url = "https://first.example/announce", Status = 2 }, new() { Url = "https://second.example/announce", Status = 2 }];
         ObserveHnrThroughGrace(torrent, trackers);
@@ -576,8 +573,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public async Task DeadTracker_HealthFailureNeverBypassesProtection(string url, bool allowed)
     {
         var torrent = AddTorrent();
-        ClientConfig.CategorySeeding = new() { HitAndRunMode = "and", MinSeedRatio = 10, MinSeedingTimeDays = 10 };
-        var tracker = new TrackerConfig { Uri = "https://example.org", HitAndRunMode = "and", MinSeedRatio = 10, MinSeedingTimeDays = 10 };
+        ClientConfig.CategorySeeding = new() { Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, MinimumRatio = 10, MinimumSeedHours = (10) * 24.0 }, };
+        var tracker = new TrackerConfig { Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, MinimumRatio = 10, MinimumSeedHours = (10) * 24.0 }, Uri = "https://example.org", };
         ClientConfig.Trackers = [tracker];
         var trackers = new List<TorrentTracker> { new() { Url = url, Msg = "unregistered torrent" } };
         _client.Setup(c => c.GetTorrentTrackersAsync("abc", It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
@@ -1045,8 +1042,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public void CategoryHnr_WithUnrelatedTracker_IsStillProtected()
     {
         var torrent = AddTorrent(); torrent.Ratio = 0.2;
-        ClientConfig.CategorySeeding.HitAndRunMode = "and";
-        ClientConfig.CategorySeeding.MinSeedRatio = 1;
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        ClientConfig.CategorySeeding.Protection!.MinimumRatio = 1;
         ClientConfig.Trackers = [new() { Uri = "https://unrelated.example/announce" }];
         _seeding.HnrAllowsDelete(torrent, []).Should().BeFalse();
     }
@@ -1057,13 +1054,13 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("disabled", 0, 0, 1, 10, true)]
     [InlineData("and", 0, 0, 0.01, 10, true)]
     [InlineData("and", 0.5, 0, 0.5, 10, false)]
-    [InlineData("and", 1, 86400, 1, 86401, true)]
+    [InlineData("and", 1, 86400, 1, 86401, false)]
     public void SharedHnrDecision_RespectsModesAndPartialThresholds(string mode, double ratio, long time, double progress, int seedTime, bool allowed)
     {
         var torrent = AddTorrent(); torrent.Ratio = ratio; torrent.SeedingTime = seedTime; torrent.Progress = progress;
-        ClientConfig.CategorySeeding.HitAndRunMode = mode;
-        ClientConfig.CategorySeeding.MinSeedRatio = 1;
-        ClientConfig.CategorySeeding.MinSeedingTimeDays = (int)(time / 86400);
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = mode != "disabled", CompletionMode = mode == "disabled" ? "or" : mode, AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        ClientConfig.CategorySeeding.Protection!.MinimumRatio = 1;
+        ClientConfig.CategorySeeding.Protection!.MinimumSeedHours = time / 3600.0;
         List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }];
         if (allowed) ObserveHnrThroughGrace(torrent, trackers);
         _seeding.HnrAllowsDelete(torrent, trackers).Should().Be(allowed);
@@ -1073,14 +1070,12 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public void TrackerUnsetValues_InheritCategoryAndBuffer()
     {
         var torrent = AddTorrent(); torrent.SeedingTime = 86400;
-        ClientConfig.CategorySeeding.HitAndRunMode = "and";
-        ClientConfig.CategorySeeding.MinSeedingTimeDays = 1;
-        ClientConfig.CategorySeeding.TrackerUpdateBuffer = 60;
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        ClientConfig.CategorySeeding.Protection!.MinimumSeedHours = 24;
+        ClientConfig.CategorySeeding.Protection!.AdditionalSeedHours = 60 / 3600.0;
         ClientConfig.Trackers = [new() { Uri = "https://tracker.example/announce", Priority = 1 }];
         _seeding.HnrAllowsDelete(torrent, [new() { Url = "https://tracker.example/announce" }]).Should().BeFalse();
     }
-
-
 
     [Theory]
     [InlineData(null)]
@@ -1089,13 +1084,10 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         var torrent = AddTorrent();
         torrent.Ratio = 0.2;
-        ClientConfig.CategorySeeding.HitAndRunMode = "and";
-        ClientConfig.CategorySeeding.MinSeedRatio = 1;
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        ClientConfig.CategorySeeding.Protection!.MinimumRatio = 1;
         _seeding.HnrAllowsDelete(torrent, [new() { Url = url!, Msg = "unregistered torrent" }]).Should().BeFalse();
     }
-
-
-
 
     [Theory]
     [InlineData(false)]
@@ -1617,12 +1609,6 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
     }
 
-
-
-
-
-
-
     [Fact]
     public async Task MultipleMovedFiles_AreRestoredOnCancellation()
     {
@@ -1649,9 +1635,6 @@ public sealed class MaintenanceSafetyTests : IDisposable
         other.Verify(c => c.AddTagsAsync(It.Is<List<string>>(h => h.SequenceEqual(new[] { "abc" })), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
         _client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
     }
-
-
-
 
     [Fact]
     public async Task UnmappedFiles_AreGroupedWithExactCountsAndBoundedExamples()
@@ -1693,13 +1676,6 @@ public sealed class MaintenanceSafetyTests : IDisposable
         inventory.IsComplete.Should().BeFalse();
     }
 
-
-
-
-
-
-
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1720,7 +1696,6 @@ public sealed class MaintenanceSafetyTests : IDisposable
         }
         finally { Directory.Delete(outside, true); }
     }
-
 
     [Fact]
     public async Task RetentionWithoutExpiredFiles_DoesNotProposeMutation()
@@ -1744,9 +1719,6 @@ public sealed class MaintenanceSafetyTests : IDisposable
         metadata.IsComplete.Should().BeFalse();
         metadata.Diagnostics.Should().Contain(d => d.Code == "ownership-not-inspected");
     }
-
-
-
 
     [Fact]
     public async Task RecycledOldMediaGetsFullRetention_AndPreviewDoesNotRegisterLegacyFiles()
@@ -1883,7 +1855,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public void SyntheticPeerDiscoveryEntries_DoNotBlockTrackerClearanceOrSupplyTrackerHealth(bool realTrackerHealthy)
     {
         var torrent = AddTorrent(); torrent.IsPrivate = true;
-        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", HitAndRunMode = "or", MinSeedRatio = 1, TrackerUpdateBuffer = 0 }];
+        ClientConfig.Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true, MinimumRatio = 1, AdditionalSeedHours = (0) / 3600.0 }, Uri = "https://tracker.example", }];
         var trackers = new List<TorrentTracker>
         {
             new() { Url = "https://tracker.example/announce", Tier = 0, Status = realTrackerHealthy ? 2 : 0 },
@@ -2188,7 +2160,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         var torrent = AddTorrent(); torrent.IsPrivate = null; torrent.Ratio = 0;
         torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1;
-        ClientConfig.Trackers = [new() { Uri = "tracker.example", HitAndRunMode = "disabled" }];
+        ClientConfig.Trackers = [new() { Protection = new() { Enabled = false }, Uri = "tracker.example", }];
         _client.Setup(c => c.GetTorrentPropertiesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(new TorrentPropertiesRecord { IsPrivate = true });
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
         using var automation = new TorrentAutomationService(_config, _registry.Object, _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
@@ -2224,7 +2196,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.Ratio = 0;
         torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1;
-        ClientConfig.Trackers = [new() { Uri = "tracker.example", HitAndRunMode = "or", MinSeedRatio = 1 }];
+        ClientConfig.Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true, MinimumRatio = 1 }, Uri = "tracker.example", }];
         var status = 1;
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => [new() { Url = "https://tracker.example/announce", Status = status }]);
@@ -2248,7 +2220,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public void TorrentLeechAlternateDomain_UsesTheConfiguredObligationsOnlyForTheKnownAlias(string alternate, bool alias)
     {
         var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.Ratio = 0;
-        ClientConfig.Trackers = [new() { Uri = "torrentleech.org", HitAndRunMode = "or", MinSeedRatio = 1 }];
+        ClientConfig.Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true, MinimumRatio = 1 }, Uri = "torrentleech.org", }];
         var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.torrentleech.org/announce", Status = 2 }, new() { Url = "https://" + alternate + "/announce", Status = 1 } };
         var decisions = _seeding.GetProtectionDecisions(torrent, trackers);
         decisions.Count.Should().Be(alias ? 1 : 2);
@@ -2428,10 +2400,10 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.SeedingTime = 200000; torrent.CompletionOn = 1;
         var policy = new TrackerProtectionConfig { Policy = "onlyencodes" };
-        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = policy }];
+        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { Policy = policy.Policy } }];
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
-        var fingerprint = JsonConvert.SerializeObject(policy);
+        var fingerprint = "protection-v2:" + JsonConvert.SerializeObject(policy);
         var policyId = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(fingerprint)));
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "protection:tracker.example:" + policyId), new ProtectionObservation
         {
@@ -2605,7 +2577,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public async Task RestoredOrganizationToolsApplyOnlyAfterReview(MaintenanceOperation operation, MaintenanceActionKind kind)
     {
         var torrent = AddTorrent(); torrent.IsPrivate = operation == MaintenanceOperation.PrivateTagging; torrent.AutoManaged = false;
-        ClientConfig.CategorySeeding.HitAndRunMode = "disabled";
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = false, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
         ClientConfig.Maintenance.Operations[operation.ToString()] = new() { Enabled = true, ExecutionMode = "manual" };
         ClientConfig.Maintenance.CategoryMappings = [new() { ClientPath = "/downloads", Category = "seed" }];
         ClientConfig.Maintenance.AutomaticManagement.PrivateTag = "private";
@@ -2641,7 +2613,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         AddTorrent("first", "first.mkv").IsPrivate = true;
         AddTorrent("second", "second.mkv").IsPrivate = true;
-        ClientConfig.CategorySeeding.HitAndRunMode = "disabled";
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = false, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
         ClientConfig.Maintenance.AutomaticManagement.PrivateTag = "private";
         var policy = new MaintenanceOperationPolicy { Enabled = true, ExecutionMode = "automatic" };
         ClientConfig.Maintenance.Operations["PrivateTagging"] = policy;
@@ -2747,10 +2719,10 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task OwnedFileCleanupRequiresHnrClearance(bool allowed)
+    public async Task OwnedFileCleanupRequiresCompletionAndHnrClearance(bool allowed)
     {
-        var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.Ratio = allowed ? 1 : .000249; torrent.Progress = .5416; torrent.LastActivity = 1;
-        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", HitAndRunMode = "and", MinSeedRatio = 1, HitAndRunPartialSeedRatio = 1 }];
+        var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.Ratio = 1; torrent.Progress = allowed ? 1 : .5416; torrent.LastActivity = 1;
+        ClientConfig.Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "ratio", AllowClientRatioClearance = true, MinimumRatio = 1 }, Uri = "https://tracker.example", }];
         _client.Setup(c => c.GetTorrentTrackersAsync("abc", It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
         if (allowed) ObserveHnrThroughGrace(torrent, [new() { Url = "https://tracker.example/announce", Status = 2 }]);
         var path = Path.Combine(_root, "movie.mkv");

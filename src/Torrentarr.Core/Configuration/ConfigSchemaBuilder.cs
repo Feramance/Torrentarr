@@ -42,7 +42,7 @@ public static class ConfigSchemaBuilder
                 }],
             ["qBit"] = TorrentClientFields().Where(f => f.key != "Type").Select(f => f with { section = "qBit" }).ToList(),
             ["TorrentClient"] = TorrentClientFields(),
-            ["Arr"] = [.. Qbitrr5146ConfigSchema.Arr.Select(ClarifyTrackerMessages).Select(ClarifySearchScope),
+            ["Arr"] = [.. Qbitrr5146ConfigSchema.Arr.Where(field => !UnifiedProtectionMigration.RemovedKeys.Contains(field.path.LastOrDefault())).Select(ClarifyTrackerMessages).Select(ClarifySearchScope),
                 RuntimeField(Field("EntrySearch.RecentGrabCooldownMinutes", "number", "Recent grab cooldown (minutes)", 0, minimum: 0)) with
                 { section = "Arr", description = "Defer proactive searches for items grabbed recently according to Arr history. Zero disables the cooldown." },
                 RuntimeField(Field("EntrySearch.ActiveDownloadCeiling", "number", "Active-download ceiling", 0, minimum: 0)) with
@@ -100,13 +100,6 @@ public static class ConfigSchemaBuilder
 
     private static ConfigSchemaField ClarifyTrackerMessages(ConfigSchemaField field)
     {
-        if (field.path.LastOrDefault() == "HitAndRunMode")
-            return field with
-            {
-                options = ["and", "or", "ratio", "time", "disabled"],
-                description = "Choose the conditions that qualify for Hit & Run clearance. Healthy tracker observations confirm clearance.",
-                comments = new[] { "Enabled Hit & Run rules use healthy observations to confirm clearance." }
-            };
         var description = field.path.LastOrDefault() switch
         {
             "RemoveDeadTrackers" => "Legacy compatibility setting: true preserves and reports matching tracker failures instead of directly deleting torrents. Tracker rejection never authorizes torrent removal.",
@@ -119,8 +112,10 @@ public static class ConfigSchemaBuilder
     private static IReadOnlyList<ConfigSchemaField> TorrentClientFields() =>
     [
         .. Qbitrr5146ConfigSchema.qBit
+            .Where(field => !UnifiedProtectionMigration.RemovedKeys.Contains(field.path.LastOrDefault()))
             .Where(field => field.key is not ("Disabled" or "Host" or "Port" or "UserName" or "Password" or "DownloadPath"))
             .Select(ClarifyTrackerMessages).Select(field => field with { section = "TorrentClient", applyLive = true, requiresRestart = false }),
+        .. ProtectionFields().Select(field => field with { key = "CategorySeeding.Protection." + field.key, path = new[] { "CategorySeeding", "Protection" }.Concat(field.path).ToArray(), section = "TorrentClient", applyLive = true, requiresRestart = false }),
         Field("CategorySeeding.MinimumReportedSeeders", "number", "Minimum reported seeders", 0, minimum: 0) with
         { description = "Require a fresh reported swarm seeder count at least this high for automatic retirement. Zero disables the guard." },
         Field("CategorySeeding.MinimumUploadInactivitySeconds", "number", "Minimum upload inactivity before retirement (seconds)", 0, minimum: 0) with
@@ -131,9 +126,7 @@ public static class ConfigSchemaBuilder
             itemFields =
             [
                 Field("Name", "text", "Category", "") with { required = true },
-                Field("HitAndRunMode", "select", "Hit & Run mode", null, options: ["and", "or", "ratio", "time", "disabled"]),
-                Field("MinSeedRatio", "number", "Minimum seed ratio", null, minimum: 0),
-                Field("MinSeedingTimeDays", "number", "Minimum seed days", null, minimum: 0),
+                .. ProtectionFields().Select(field => field with { key = "Protection." + field.key, path = new[] { "Protection" }.Concat(field.path).ToArray(), @default = null }),
                 Field("MinimumReportedSeeders", "number", "Minimum reported seeders", null, minimum: 0),
                 Field("MinimumUploadInactivitySeconds", "number", "Minimum upload inactivity before retirement (seconds)", null, minimum: 0)
             ]
@@ -264,14 +257,13 @@ public static class ConfigSchemaBuilder
     ];
 
     private static IEnumerable<ConfigSchemaField> ProtectionFields() => [
+        Field("Enabled", "checkbox", "Enable Hit & Run protection", true),
+        Field("CompletionMode", "select", "Completed torrent clearance", "or", options: ["time", "ratio", "and", "or"]),
         Field("Policy", "select", "Tracker protection policy", "custom", options: ["custom", "torrentleech-power", "onlyencodes"]),
         Field("MinimumSeedHours", "number", "Minimum completed seed time (hours)", 48, minimum: 0, maximum: 876000),
         Field("MinimumRatio", "number", "Minimum ratio", 1.0, minimum: 0),
         Field("AllowClientRatioClearance", "checkbox", "Allow client-estimated ratio clearance", false) with { description = "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio." },
-        Field("RequireLegacyClearance", "checkbox", "Use Hit & Run thresholds", false) with { description = "Apply the Hit & Run mode with this accounting grace period." },
-        Field("PartialPolicy", "select", "Partial download policy", "preserve", options: ["preserve", "ratio"]),
         Field("DownloadThresholdPercent", "number", "Download obligation threshold (%)", 10, minimum: 0, maximum: 100),
-        Field("ThresholdInclusive", "checkbox", "Include threshold boundary", true),
         Field("FulfillmentHours", "number", "Fulfillment window (hours)", null, minimum: 1, maximum: 876000) with { description = "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection." },
         Field("DeadlineStart", "select", "Deadline starts at", "added", options: ["added", "completed"]),
         Field("AdditionalSeedHours", "number", "Extra seed-time margin (hours)", 6, minimum: 0, maximum: 876000),

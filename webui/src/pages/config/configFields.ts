@@ -143,7 +143,9 @@ function fields(
             f.key === "EntrySearch.UnsuccessfulSearchRestMinutes" ||
             f.key === "CategorySeeding.MinimumReportedSeeders" ||
             f.key === "CategorySeeding.MinimumUploadInactivitySeconds" ||
-            (definitions && section !== "TrackerProtection")) &&
+            (definitions &&
+              section !== "TrackerProtection" &&
+              !f.key.includes("Protection."))) &&
           f.kind === "number" &&
           !Number.isInteger(Number(value))
         )
@@ -247,18 +249,17 @@ export function getSchemaDefaults(
 export function extractTooltipSummary(tooltip?: string): string | undefined {
   return tooltip?.split(/(?<=[.!?])\s/)[0];
 }
-const HIT_AND_RUN_MODE_LABELS: Record<string, string> = {
-  and: "Ratio and seeding time",
-  or: "Ratio or seeding time",
-  ratio: "Ratio only",
-  time: "Seeding time only",
-  disabled: "Disabled",
-};
-
-export function hitAndRunModeLabel(value: string): string | undefined {
-  return Object.hasOwn(HIT_AND_RUN_MODE_LABELS, value)
-    ? HIT_AND_RUN_MODE_LABELS[value]
-    : undefined;
+export function completionModeLabel(value: string): string {
+  return (
+    (
+      {
+        time: "Seeding time only",
+        ratio: "Ratio only",
+        and: "Ratio and seeding time",
+        or: "Ratio or seeding time",
+      } as Record<string, string>
+    )[value] ?? value
+  );
 }
 
 export const ARR_TRACKER_FIELDS: FieldDefinition[] = [
@@ -362,92 +363,6 @@ export const ARR_TRACKER_FIELDS: FieldDefinition[] = [
     label: "Add Tags",
     path: ["AddTags"],
     type: "tags",
-  },
-  {
-    label: "Hit and Run Mode",
-    path: ["HitAndRunMode"],
-    type: "select",
-    options: ["and", "or", "ratio", "time", "disabled"],
-    format: (v: unknown) =>
-      v === true ? "and" : v === false ? "disabled" : (v as string),
-    parse: (v: string | boolean) =>
-      typeof v === "string" ? v : v ? "and" : "disabled",
-  },
-  {
-    label: "Min Seed Ratio",
-    path: ["MinSeedRatio"],
-    type: "number",
-    required: false,
-    validate: (value) => {
-      if (value === null || value === undefined || value === "")
-        return undefined;
-      const num = typeof value === "number" ? value : Number(value);
-      if (!Number.isFinite(num) || num < 0) {
-        return "Min Seed Ratio must be 0 or greater.";
-      }
-      return undefined;
-    },
-  },
-  {
-    label: "Min Seeding Time (days)",
-    path: ["MinSeedingTimeDays"],
-    type: "number",
-    required: false,
-    validate: (value) => {
-      if (value === null || value === undefined || value === "")
-        return undefined;
-      const num = typeof value === "number" ? value : Number(value);
-      if (!Number.isFinite(num) || num < 0) {
-        return "Min Seeding Time must be 0 or greater.";
-      }
-      return undefined;
-    },
-  },
-  {
-    label: "Min Download % for HnR",
-    path: ["HitAndRunMinimumDownloadPercent"],
-    type: "number",
-    required: false,
-    validate: (value) => {
-      if (value === null || value === undefined || value === "")
-        return undefined;
-      const num = typeof value === "number" ? value : Number(value);
-      if (!Number.isFinite(num) || num < 0 || num > 100) {
-        return "Min Download % must be between 0 and 100.";
-      }
-      return undefined;
-    },
-  },
-  {
-    label: "Partial Download Seed Ratio",
-    path: ["HitAndRunPartialSeedRatio"],
-    type: "number",
-    required: false,
-    validate: (value) => {
-      if (value === null || value === undefined || value === "")
-        return undefined;
-      const num = typeof value === "number" ? value : Number(value);
-      if (!Number.isFinite(num) || num < 0) {
-        return "Partial Download Seed Ratio must be 0 or greater.";
-      }
-      return undefined;
-    },
-  },
-  {
-    label: "Tracker Update Buffer",
-    path: ["TrackerUpdateBuffer"],
-    type: "duration",
-    nativeUnit: "seconds",
-    required: false,
-    validate: (value) => {
-      if (value === null || value === undefined || value === "")
-        return undefined;
-      const total = parseDurationToSeconds(value, -1);
-      if (!Number.isFinite(total) || total < 0) {
-        return "Tracker Update Buffer must be 0 or greater.";
-      }
-      return undefined;
-    },
   },
 ];
 

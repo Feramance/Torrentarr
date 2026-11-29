@@ -37,7 +37,7 @@ import AddIcon from "../../icons/plus.svg";
 import DeleteIcon from "../../icons/trash.svg";
 import RefreshIcon from "../../icons/refresh-arrow.svg";
 import VisibilityIcon from "../../icons/visibility.svg";
-import { extractTooltipSummary, hitAndRunModeLabel } from "./configFields";
+import { extractTooltipSummary, completionModeLabel } from "./configFields";
 import {
   fieldErrorDataPath,
   findFieldErrorMessage,
@@ -688,8 +688,8 @@ export function FieldGroup({
             : "Use existing policy"
           : field.path?.at(-1) === "AuthMode" && value === "api-key"
             ? "API key"
-            : field.path?.at(-1) === "HitAndRunMode"
-              ? hitAndRunModeLabel(value) ?? value
+            : field.path?.at(-1) === "CompletionMode"
+              ? completionModeLabel(value)
               : field.path?.at(-1) === "SearchBySeries"
                 ? {
                     smart: "Smart",

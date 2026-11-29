@@ -37,7 +37,7 @@ public sealed class IssueAlertDispatcher(IServiceScopeFactory scopes, Torrentarr
     internal static string TypeFor(string code) => code switch
     {
         "worker.lifecycle" => "worker",
-        "automation.protection" => "tracker",
+        "automation.protection" or "automation.tracker-accounting" => "tracker",
         _ => "import"
     };
 

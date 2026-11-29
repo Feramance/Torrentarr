@@ -15,6 +15,20 @@ namespace Torrentarr.Host.Tests.Api;
 public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory>
 {
     [Theory]
+    [InlineData("/web/config", "Trackers.Protection.PartialPolicy")]
+    [InlineData("/api/config", "qBit.CategorySeeding.HitAndRunMode")]
+    public async Task RemovedProtectionKeysAreRejectedWithoutSaving(string endpoint, string key)
+    {
+        using var client = _factory.CreateClientWithApiToken();
+        var loader = _factory.Services.GetRequiredService<ConfigurationLoader>();
+        var before = File.ReadAllText(loader.ConfigPath);
+        using var response = await client.PostAsJsonAsync(endpoint, new { changes = new Dictionary<string, object> { [key] = "ratio" } });
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await response.Content.ReadAsStringAsync()).Should().Contain("removed").And.Contain("Protection");
+        File.ReadAllText(loader.ConfigPath).Should().Be(before);
+    }
+
+    [Theory]
     [InlineData("/web/config")]
     [InlineData("/api/config")]
     public async Task ConfigReadsExposeTheSavedWebhookDestination(string endpoint)
@@ -73,10 +87,10 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
                     new
                     {
                         Name = "Shared", URI = "https://tracker.example", ClientIds = new[] { first, second },
-                        HitAndRunMode = "ratio", MinSeedRatio = 1.5,
-                        Protection = new { RequireLegacyClearance = true, MinimumSeedHours = 48 }
+
+                        Protection = new { Enabled = true, CompletionMode = "ratio", AllowClientRatioClearance = true, MinimumRatio = 1.5,  MinimumSeedHours = 48 }
                     },
-                    new { Name = "Override", URI = "https://tracker.example", ArrInstances = new[] { firstArr, secondArr }, HitAndRunMode = "time", MinSeedingTimeDays = 2 }
+                    new { Protection = new { Enabled = true, CompletionMode = "time", AllowClientRatioClearance = true, MinimumSeedHours = (2) * 24.0 }, Name = "Override", URI = "https://tracker.example", ArrInstances = new[] { firstArr, secondArr },  }
                 }
             });
             (await save.Content.ReadAsStringAsync()).Should().Contain("applied");
@@ -85,9 +99,9 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
             using var document = JsonDocument.Parse(await client.GetStringAsync(endpoint));
             var rules = document.RootElement.GetProperty("Trackers");
             rules.GetArrayLength().Should().Be(2);
-            rules[0].GetProperty("HitAndRunMode").GetString().Should().Be("ratio");
-            rules[1].GetProperty("HitAndRunMode").GetString().Should().Be("time");
-            rules[0].GetProperty("Protection").GetProperty("RequireLegacyClearance").GetBoolean().Should().BeTrue();
+            rules[0].GetProperty("Protection").GetProperty("CompletionMode").GetString().Should().Be("ratio");
+            rules[1].GetProperty("Protection").GetProperty("CompletionMode").GetString().Should().Be("time");
+            rules[0].GetProperty("Protection").TryGetProperty("RequireLegacyClearance", out _).Should().BeFalse();
 
             var before = File.ReadAllText(loader.ConfigPath);
             using var invalid = await Save(new()

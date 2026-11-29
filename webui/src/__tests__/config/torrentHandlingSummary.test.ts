@@ -14,7 +14,7 @@ it("describes completion fractions as percentages", () => {
 
 it("explains mandatory completion-based protection without claiming legacy-off clearance", () => {
   const summary = getQbitTorrentHandlingSummary({
-    CategorySeeding: { HitAndRunMode: "disabled" },
+    CategorySeeding: { Protection: { Enabled: false } },
     Trackers: [{ Name: "OnlyEncodes", Protection: { Policy: "onlyencodes" } }],
   });
   const tracker = getTrackerSummary({
@@ -24,7 +24,7 @@ it("explains mandatory completion-based protection without claiming legacy-off c
   expect(tracker).toContain("48 mandatory completed seed hours");
   expect(tracker).toContain("Ratio never replaces mandatory time");
   expect(summary).not.toContain("OnlyEncodes");
-  expect(summary).toContain("unknown private obligations are preserved");
+  expect(summary).toContain("Other applicable tracker obligations still apply");
   expect(summary).not.toContain("may be removed as soon as");
 });
 
@@ -41,16 +41,20 @@ it("describes legacy tracker-message deletion as disabled", () => {
   expect(summary).not.toContain("can trigger removal");
 });
 
-it("describes observation confirmation of legacy OR clearance", () => {
+it("describes unified OR clearance and unconditional partial preservation", () => {
   const summary = getTrackerSummary({
-    HitAndRunMode: "or",
-    MinSeedRatio: 1,
-    MinSeedingTimeDays: 8,
-    Protection: { RequireLegacyClearance: true, MinimumSeedHours: 192 },
+    Protection: {
+      CompletionMode: "or",
+      MinimumRatio: 1,
+      AllowClientRatioClearance: true,
+      MinimumSeedHours: 192,
+    },
   });
-  expect(summary).toContain("ratio 1 or 8 days of seeding");
+  expect(summary).toContain("Completed clearance uses or requirements");
   expect(summary).toContain("60 minutes of accounting grace");
-  expect(summary).not.toContain("mandatory completed seed hours");
+  expect(summary).toContain(
+    "Incomplete torrents at or above 10% are always preserved",
+  );
 });
 
 it("shows retirement requirements with inherited and explicitly disabled settings", () => {

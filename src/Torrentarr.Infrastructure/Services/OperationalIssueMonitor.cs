@@ -4,6 +4,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 
@@ -28,6 +29,18 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             try { await Task.Delay(TimeSpan.FromSeconds(15), ct); } catch (OperationCanceledException) { break; }
         }
     }
+
+    internal static IEnumerable<OperationalIssueReport> TrackerAccountingIssues(IEnumerable<ProtectionDecision> decisions)
+        => decisions.Where(p => p.State == "unknown" && p.UnknownReason == "tracker-accounting-unconfirmed"
+                && !string.IsNullOrWhiteSpace(p.Tracker))
+            .GroupBy(p => new { p.ClientInstanceId, p.Tracker })
+            .Select(group => new OperationalIssueReport("automation.tracker-accounting", "automation", "Tracker accounting is unavailable",
+                $"Tracker={group.Key.Tracker}; affected torrents={group.Select(p => p.TorrentHash).Distinct().Count()}; "
+                    + string.Join("; ", group.Select(p => DiagnosticText.Safe(p.TrackerMessage)).Where(m => m.Length > 0).Distinct().Take(3))
+                    + ". Client seeding counters do not establish tracker credit while announces fail.",
+                "Check DNS, VPN/proxy and network settings on the torrent-client host, then verify successful tracker announces. Keep torrents protected.",
+                ClientInstance: group.Key.ClientInstanceId, SubjectType: "tracker", SubjectId: group.Key.Tracker,
+                Severity: "warning", Target: "maintenance"));
 
     internal async Task InspectAsync(CancellationToken ct)
     {
@@ -99,7 +112,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         if (services.GetService<TorrentAutomationService>() is { } automation)
         {
             var state = automation.GetStatus();
-            var current = new List<OperationalIssueReport>();
+            var current = TrackerAccountingIssues(state.Protection).ToList();
             foreach (var tracker in state.TrackerIssues.Where(t => t.RequiresAttention))
                 current.Add(new("automation.tracker", "automation", "Tracker reports a torrent problem", $"Torrent={tracker.TorrentName}; hash={tracker.TorrentHash}; client={tracker.ClientInstanceId}; added={tracker.AddedOn}; {tracker.Reason}", "Inspect tracker status and protection settings before taking action.", ClientInstance: tracker.ClientInstanceId, SubjectType: "torrent", SubjectId: tracker.TorrentHash, Severity: "warning", Target: "maintenance"));
             foreach (var recovery in state.Recovery.Where(r => r.Stage is not ("new" or "checked")))
@@ -114,7 +127,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             // Clear only clients whose latest complete protection inspection succeeded.
             var inspected = state.Inspections.Where(i => i.ConsecutiveFailures == 0 && i.LastSucceededAt.HasValue).Select(i => i.ClientInstanceId).ToList();
             var db = services.GetRequiredService<TorrentarrDbContext>();
-            var previous = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && inspected.Contains(i.ClientInstance) && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.protection")).ToListAsync(ct);
+            var previous = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && inspected.Contains(i.ClientInstance) && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.protection" || i.Code == "automation.tracker-accounting")).ToListAsync(ct);
             foreach (var old in previous.Where(i => state.Inspections.Any(s => s.ClientInstanceId == i.ClientInstance && s.LastSucceededAt > new DateTimeOffset(i.LastObserved, TimeSpan.Zero)) && !current.Any(r => r.Code == i.Code && r.ClientInstance == i.ClientInstance && r.SubjectId == i.SubjectId)))
                 await issues.ResolveAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation, old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target), ct);
             var listingFailures = await db.OperationalIssues.AsNoTracking()

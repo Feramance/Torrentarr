@@ -765,11 +765,14 @@ export interface MaintenanceStatus {
     tracker: string;
     state: string;
     unknownReason?:
+      | "invalid-protection-evidence"
       | "tracker-accounting-unconfirmed"
       | "no-tracker-reported"
       | "no-matching-tracker-rule"
       | null;
     reason: string;
+    trackerStatus?: number | null;
+    trackerMessage?: string | null;
     observedSeedSeconds: number;
     remainingSeedSeconds: number;
     deadline?: string;

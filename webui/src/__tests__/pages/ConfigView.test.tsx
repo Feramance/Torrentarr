@@ -2099,7 +2099,12 @@ it("edits tracker scopes with the keyboard and saves only the chosen scope", asy
     tracker.getByRole("textbox", { name: "URI" }),
     "https://tracker.example",
   );
-  await user.click(tracker.getByRole("combobox", { name: "Hit and Run Mode" }));
+  await user.click(
+    tracker.getByRole("checkbox", { name: "Override inherited protection" }),
+  );
+  await user.click(
+    tracker.getByRole("combobox", { name: "Completed torrent clearance" }),
+  );
   expect(
     screen.getByRole("option", { name: "Seeding time only" }),
   ).toBeVisible();
@@ -2109,7 +2114,7 @@ it("edits tracker scopes with the keyboard and saves only the chosen scope", asy
     expect(savedRules).toEqual([
       expect.objectContaining({
         ArrInstances: ["Radarr-1080", "Sonarr-TV"],
-        HitAndRunMode: "ratio",
+        Protection: expect.objectContaining({ CompletionMode: "ratio" }),
         URI: "https://tracker.example",
       }),
     ]),
@@ -2118,7 +2123,9 @@ it("edits tracker scopes with the keyboard and saves only the chosen scope", asy
     expect.objectContaining({ ClientIds: expect.anything() }),
   ]);
   expect(
-    tracker.getByText(/Healthy observations must confirm clearance/),
+    tracker.getByText(
+      /Incomplete torrents at or above 10% are always preserved/,
+    ),
   ).toBeInTheDocument();
 });
 
@@ -2140,7 +2147,10 @@ it("opens one tracker at a time and returns to an invalid draft on save", async 
             Name: "Second",
             URI: "https://second.example",
             ArrInstances: ["Radarr-1080"],
-            HitAndRunMode: "ratio",
+            Protection: {
+              CompletionMode: "ratio",
+              AllowClientRatioClearance: true,
+            },
           },
         ],
       }),

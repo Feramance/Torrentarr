@@ -89,7 +89,7 @@ public class ConfigSchemaBuilderTests
         fields.Should().Contain(field => field.section == "Arr" && field.key == "Torrent.FileExtensionAllowlist");
         fields.Should().Contain(field => field.section == "Arr" && field.arrKinds != null && field.arrKinds.Contains("readarr"));
         fields.Should().Contain(field => field.section == "WebUI" && field.key.StartsWith("OIDC.") && field.secure);
-        fields.Should().Contain(field => field.section == "qBit" && field.key == "CategorySeeding.HitAndRunMode");
+        fields.Should().Contain(field => field.section == "qBit" && field.key == "CategorySeeding.Protection.CompletionMode");
         fields.Should().Contain(field => field.section == "TorrentClient" && field.key == "Maintenance.Enabled");
     }
 

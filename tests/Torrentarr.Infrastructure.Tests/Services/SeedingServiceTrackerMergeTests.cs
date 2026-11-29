@@ -37,8 +37,8 @@ public class SeedingServiceTrackerMergeTests
 
     private static TrackerConfig Tracker(string uri, double? minRatio = null) => new()
     {
+        Protection = new() { MinimumRatio = minRatio ?? 1.0 },
         Uri = uri,
-        MinSeedRatio = minRatio ?? 1.0
     };
 
     private static TorrentInfo MakeTorrent(string qbitInstance, string category) => new()
@@ -131,7 +131,7 @@ public class SeedingServiceTrackerMergeTests
         var result = CallGetTrackerList(svc, torrent);
 
         result.Should().ContainSingle("same host → Arr overrides qBit entry");
-        result[0].MinSeedRatio.Should().Be(2.5, "Arr-level tracker wins on host collision");
+        result[0].Protection!.MinimumRatio.Should().Be(2.5, "Arr-level tracker wins on host collision");
     }
 
     // ── Arr-only trackers added ───────────────────────────────────────────────
@@ -190,7 +190,7 @@ public class SeedingServiceTrackerMergeTests
         var result = CallGetTrackerList(svc, torrent);
 
         result.Should().ContainSingle();
-        result[0].MinSeedRatio.Should().Be(1.0,
+        result[0].Protection!.MinimumRatio.Should().Be(1.0,
             "Arr instance category doesn't match torrent category → qBit value kept");
     }
 
@@ -260,7 +260,7 @@ public class SeedingServiceTrackerMergeTests
 
         var sharedTracker = result.FirstOrDefault(t => t.Uri?.Contains("shared-tracker") == true);
         sharedTracker.Should().NotBeNull();
-        sharedTracker!.MinSeedRatio.Should().Be(3.0, "Arr-level wins on shared host");
+        sharedTracker!.Protection!.MinimumRatio.Should().Be(3.0, "Arr-level wins on shared host");
 
         result.Should().Contain(t => t.Uri!.Contains("qbit-only"),
             "qBit-only tracker retained");

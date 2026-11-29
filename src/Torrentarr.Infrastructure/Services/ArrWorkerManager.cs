@@ -1133,9 +1133,6 @@ public class ArrWorkerManager : BackgroundService
             _logger.LogDebug("Script Config:  RemoveTorrent={Remove}", seeding.RemoveTorrent);
             _logger.LogDebug("Script Config:  UploadRateLimitPerTorrent={ULimit}", seeding.UploadRateLimitPerTorrent);
             _logger.LogDebug("Script Config:  DownloadRateLimitPerTorrent={DLimit}", seeding.DownloadRateLimitPerTorrent);
-            _logger.LogDebug("Script Config:  HitAndRunMode={HNR}", seeding.HitAndRunMode);
-            _logger.LogDebug("Script Config:  MinSeedRatio={MinRatio}", seeding.MinSeedRatio);
-            _logger.LogDebug("Script Config:  MinSeedingTimeDays={MinDays}", seeding.MinSeedingTimeDays);
         }
 
         _logger.LogDebug("Script Config:  Category={Category}", arrCfg.Category);

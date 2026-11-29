@@ -27,22 +27,89 @@ public class ErrorRecoveryConfig
     public int HealthyResetMinutes { get; set; } = 60;
 }
 
-public class TrackerProtectionConfig
+public record TrackerProtectionConfig
 {
     public string Policy { get; set; } = "custom";
     public double MinimumSeedHours { get; set; } = 48;
     public double MinimumRatio { get; set; } = 1;
     public bool AllowClientRatioClearance { get; set; }
-    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
-    public bool RequireLegacyClearance { get; set; }
-    public string PartialPolicy { get; set; } = "preserve";
+    public bool Enabled { get; set; } = true;
+    public string CompletionMode { get; set; } = "or";
     public double DownloadThresholdPercent { get; set; } = 10;
-    public bool ThresholdInclusive { get; set; } = true;
     public double? FulfillmentHours { get; set; }
     public string DeadlineStart { get; set; } = "added";
     public double AdditionalSeedHours { get; set; } = 6;
     public int AccountingGraceMinutes { get; set; } = 60;
     public double RecoveryReserveHours { get; set; } = 6;
+}
+
+public class ProtectionOverrideConfig
+{
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public string? Policy { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public double? MinimumSeedHours { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public double? MinimumRatio { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public bool? AllowClientRatioClearance { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public bool? Enabled { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public string? CompletionMode { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public double? DownloadThresholdPercent { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public double? FulfillmentHours { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public string? DeadlineStart { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public double? AdditionalSeedHours { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public int? AccountingGraceMinutes { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public double? RecoveryReserveHours { get; set; }
+
+    public TrackerProtectionConfig Resolve(TrackerProtectionConfig? inherited = null)
+    {
+        var defaults = inherited ?? new TrackerProtectionConfig();
+        return new()
+        {
+            Policy = Policy ?? defaults.Policy,
+            MinimumSeedHours = MinimumSeedHours ?? defaults.MinimumSeedHours,
+            MinimumRatio = MinimumRatio ?? defaults.MinimumRatio,
+            AllowClientRatioClearance = AllowClientRatioClearance ?? defaults.AllowClientRatioClearance,
+            Enabled = Enabled ?? defaults.Enabled,
+            CompletionMode = CompletionMode ?? defaults.CompletionMode,
+            DownloadThresholdPercent = DownloadThresholdPercent ?? defaults.DownloadThresholdPercent,
+            FulfillmentHours = FulfillmentHours ?? defaults.FulfillmentHours,
+            DeadlineStart = DeadlineStart ?? defaults.DeadlineStart,
+            AdditionalSeedHours = AdditionalSeedHours ?? defaults.AdditionalSeedHours,
+            AccountingGraceMinutes = AccountingGraceMinutes ?? defaults.AccountingGraceMinutes,
+            RecoveryReserveHours = RecoveryReserveHours ?? defaults.RecoveryReserveHours,
+        };
+    }
+
+    public static ProtectionOverrideConfig? Merge(ProtectionOverrideConfig? inherited, ProtectionOverrideConfig? overrides)
+    {
+        if (overrides == null) return inherited;
+        if (inherited == null) return overrides;
+        return new()
+        {
+            Policy = overrides.Policy ?? inherited.Policy,
+            MinimumSeedHours = overrides.MinimumSeedHours ?? inherited.MinimumSeedHours,
+            MinimumRatio = overrides.MinimumRatio ?? inherited.MinimumRatio,
+            AllowClientRatioClearance = overrides.AllowClientRatioClearance ?? inherited.AllowClientRatioClearance,
+            Enabled = overrides.Enabled ?? inherited.Enabled,
+            CompletionMode = overrides.CompletionMode ?? inherited.CompletionMode,
+            DownloadThresholdPercent = overrides.DownloadThresholdPercent ?? inherited.DownloadThresholdPercent,
+            FulfillmentHours = overrides.FulfillmentHours ?? inherited.FulfillmentHours,
+            DeadlineStart = overrides.DeadlineStart ?? inherited.DeadlineStart,
+            AdditionalSeedHours = overrides.AdditionalSeedHours ?? inherited.AdditionalSeedHours,
+            AccountingGraceMinutes = overrides.AccountingGraceMinutes ?? inherited.AccountingGraceMinutes,
+            RecoveryReserveHours = overrides.RecoveryReserveHours ?? inherited.RecoveryReserveHours,
+        };
+    }
 }
 
 public static class MaintenancePolicies

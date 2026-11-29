@@ -59,12 +59,6 @@ public interface ISeedingService
     /// </summary>
     Task<bool> IsTrackerDeadAsync(TorrentInfo torrent, TrackerConfig config, CancellationToken cancellationToken = default);
 
-    /// <summary>
-    /// Check if Hit and Run obligations are met for this torrent.
-    /// Matches qBitrr's _hnr_safe_to_remove() exactly.
-    /// </summary>
-    Task<bool> IsHnRSafeToRemoveAsync(TorrentInfo torrent, TrackerConfig config, CancellationToken cancellationToken = default);
-
     /// <summary>Evaluate ordinary seeding limits without H&amp;R deletion authorization.</summary>
     Task<bool> SeedingLimitsMetAsync(TorrentInfo torrent, CancellationToken cancellationToken = default) => Task.FromResult(false);
 

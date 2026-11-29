@@ -73,6 +73,7 @@ it.each(["none", "unknown-eta", "critical"])(
 );
 
 it.each([
+  ["invalid-protection-evidence", "Protection evidence needs review"],
   ["tracker-accounting-unconfirmed", "Tracker accounting unconfirmed"],
   ["no-tracker-reported", "No tracker reported"],
   ["no-matching-tracker-rule", "No matching tracker rule"],
@@ -107,3 +108,29 @@ it.each([
     );
   },
 );
+
+it("counts a failed tracker once and displays its network error", async () => {
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    protection: ["a", "b"].map((torrentHash) => ({
+      clientInstanceId: "client",
+      torrentHash,
+      torrentName: torrentHash,
+      tracker: "tracker.example",
+      state: "unknown" as const,
+      unknownReason: "tracker-accounting-unconfirmed" as const,
+      trackerStatus: 4,
+      trackerMessage: "Host not found",
+      reason: "Tracker accounting is unconfirmed.",
+      deadlineRisk: "none",
+      observedSeedSeconds: 0,
+      remainingSeedSeconds: 100,
+      localEstimate: true,
+    })),
+    recovery: [],
+    inspections: [],
+  });
+  render(<TorrentAutomationIssues clientId="client" />);
+  await screen.findByText("a");
+  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issues");
+  expect(screen.getAllByText(/Host not found/)).toHaveLength(2);
+});

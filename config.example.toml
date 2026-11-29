@@ -10,7 +10,7 @@
 # Optional reviewed exclusion lists shared by explicitly referencing Arr instances.
 # SharedFileFilters = [{ Name = "reviewed", Source = "filters/reviewed.txt" }]
 # Internal config schema version - managed automatically
-ConfigVersion = "7.0.0"
+ConfigVersion = "7.0.1"
 
 # Logging level: CRITICAL, ERROR, WARNING, NOTICE, INFO, DEBUG, TRACE
 ConsoleLevel = "INFO"
@@ -143,13 +143,8 @@ MaxSeedingTime = 604800
 RemoveTorrent = -1
 
 # Enable Hit & Run protection
-HitAndRunMode = "and"
-
-# Minimum seed ratio for HnR protection
-MinSeedRatio = 1.0
-
-# Minimum seed time for HnR protection (days)
-MinSeedingTimeDays = 1
+Protection = { Enabled = true, Policy = 'custom', CompletionMode = 'and', MinimumRatio = 1.0, AllowClientRatioClearance = true, MinimumSeedHours = 24.0, DownloadThresholdPercent = 10.0 }
+# Incomplete downloads at or above the threshold are always preserved.
 
 # Example Radarr instance for movies
 [Radarr-Movies]

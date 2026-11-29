@@ -42,6 +42,7 @@ public static class SeedingLimitMerge
 
     private static CategorySeedingConfig Clone(CategorySeedingConfig src) => new()
     {
+        Protection = src.Protection,
         MinimumReportedSeeders = src.MinimumReportedSeeders,
         MinimumUploadInactivitySeconds = src.MinimumUploadInactivitySeconds,
         DownloadRateLimitPerTorrent = src.DownloadRateLimitPerTorrent,
@@ -49,12 +50,6 @@ public static class SeedingLimitMerge
         MaxUploadRatio = src.MaxUploadRatio,
         MaxSeedingTime = src.MaxSeedingTime,
         RemoveTorrent = src.RemoveTorrent,
-        HitAndRunMode = src.HitAndRunMode,
-        MinSeedRatio = src.MinSeedRatio,
-        MinSeedingTimeDays = src.MinSeedingTimeDays,
-        HitAndRunMinimumDownloadPercent = src.HitAndRunMinimumDownloadPercent,
-        HitAndRunPartialSeedRatio = src.HitAndRunPartialSeedRatio,
-        TrackerUpdateBuffer = src.TrackerUpdateBuffer,
         StalledDelay = src.StalledDelay,
         IgnoreTorrentsYoungerThan = src.IgnoreTorrentsYoungerThan
     };
@@ -84,17 +79,5 @@ public static class SeedingLimitMerge
         if (tracker.RemoveTorrent is > 0 and var remove)
             result.RemoveTorrent = remove;
 
-        if (!string.IsNullOrWhiteSpace(tracker.HitAndRunMode))
-            result.HitAndRunMode = tracker.HitAndRunMode;
-        if (tracker.MinSeedRatio.HasValue)
-            result.MinSeedRatio = tracker.MinSeedRatio.Value;
-        if (tracker.MinSeedingTimeDays.HasValue)
-            result.MinSeedingTimeDays = tracker.MinSeedingTimeDays.Value;
-        if (tracker.HitAndRunMinimumDownloadPercent.HasValue)
-            result.HitAndRunMinimumDownloadPercent = tracker.HitAndRunMinimumDownloadPercent.Value;
-        if (tracker.HitAndRunPartialSeedRatio.HasValue)
-            result.HitAndRunPartialSeedRatio = tracker.HitAndRunPartialSeedRatio.Value;
-        if (tracker.TrackerUpdateBuffer.HasValue)
-            result.TrackerUpdateBuffer = tracker.TrackerUpdateBuffer.Value;
     }
 }

@@ -293,6 +293,7 @@ public class TrackerAssignmentConfig
 
 public class CategorySeedingConfig
 {
+    public ProtectionOverrideConfig? Protection { get; set; }
     public int MinimumReportedSeeders { get; set; }
     public int MinimumUploadInactivitySeconds { get; set; }
     public int DownloadRateLimitPerTorrent { get; set; } = -1;
@@ -300,12 +301,6 @@ public class CategorySeedingConfig
     public double MaxUploadRatio { get; set; } = -1;
     public int MaxSeedingTime { get; set; } = -1;
     public int? RemoveTorrent { get; set; }
-    public string HitAndRunMode { get; set; } = "disabled";
-    public double MinSeedRatio { get; set; } = 1.0;
-    public int MinSeedingTimeDays { get; set; }
-    public int HitAndRunMinimumDownloadPercent { get; set; } = 10;
-    public double HitAndRunPartialSeedRatio { get; set; } = 1.0;
-    public int TrackerUpdateBuffer { get; set; }
     public int StalledDelay { get; set; } = -1;
     public int IgnoreTorrentsYoungerThan { get; set; } = 180;
     public List<CategorySeedingCategoryOverride> Categories { get; set; } = new();
@@ -313,6 +308,7 @@ public class CategorySeedingConfig
 
 public class CategorySeedingCategoryOverride
 {
+    public ProtectionOverrideConfig? Protection { get; set; }
     public int? MinimumReportedSeeders { get; set; }
     public int? MinimumUploadInactivitySeconds { get; set; }
     public string Name { get; set; } = "";
@@ -321,19 +317,13 @@ public class CategorySeedingCategoryOverride
     public double? MaxUploadRatio { get; set; }
     public int? MaxSeedingTime { get; set; }
     public int? RemoveTorrent { get; set; }
-    public string? HitAndRunMode { get; set; }
-    public double? MinSeedRatio { get; set; }
-    public int? MinSeedingTimeDays { get; set; }
-    public int? HitAndRunMinimumDownloadPercent { get; set; }
-    public double? HitAndRunPartialSeedRatio { get; set; }
-    public int? TrackerUpdateBuffer { get; set; }
     public int? StalledDelay { get; set; }
     public int? IgnoreTorrentsYoungerThan { get; set; }
 }
 
 public class TrackerConfig
 {
-    public TrackerProtectionConfig? Protection { get; set; }
+    public ProtectionOverrideConfig? Protection { get; set; }
     public string? Name { get; set; }
     [TomlPropertyName("URI")]
     public string Uri { get; set; } = "";
@@ -342,15 +332,9 @@ public class TrackerConfig
     public double? MaxUploadRatio { get; set; }
     public int? MaxSeedingTime { get; set; }
     public int? RemoveTorrent { get; set; }
-    public string? HitAndRunMode { get; set; }
-    public double? MinSeedRatio { get; set; }
-    public int? MinSeedingTimeDays { get; set; }
-    public int? HitAndRunMinimumDownloadPercent { get; set; }
-    public double? HitAndRunPartialSeedRatio { get; set; }
     public int? DownloadRateLimit { get; set; }
     public int? UploadRateLimit { get; set; }
     public int? MaxETA { get; set; }
-    public int? TrackerUpdateBuffer { get; set; }
     public bool? SuperSeedMode { get; set; }
     public bool RemoveIfExists { get; set; }
     public bool AddTrackerIfMissing { get; set; }

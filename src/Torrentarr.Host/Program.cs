@@ -332,7 +332,6 @@ try
                 options.Scope.Add(s);
         });
 
-
     builder.Services.ConfigureHttpJsonOptions(options =>
         options.SerializerOptions.Converters.Add(new System.Text.Json.Serialization.JsonStringEnumConverter()));
 
@@ -928,7 +927,6 @@ try
         return Results.Ok(new { arr, ready = true, counts });
     });
 
-
     // Web Lidarr Albums — tracks populated from tracks table
     app.MapGet("/web/lidarr/{category}/albums", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, CatalogRollupService rollups, int? page, int? page_size, string? q, bool? monitored, bool? has_file, bool? quality_met, bool? is_request, bool? flat_mode) =>
     {
@@ -1184,6 +1182,8 @@ try
                 return Results.BadRequest(new { error = "Missing 'changes' field" });
 
             var changesObj = Newtonsoft.Json.Linq.JObject.Parse(changesEl.GetRawText());
+            if (UnifiedProtectionMigration.RemovedInputError(changesObj) is { } removedError)
+                return Results.BadRequest(new { error = removedError });
             var renames = payload.TryGetProperty("renames", out var renamesEl)
                 ? Newtonsoft.Json.Linq.JObject.Parse(renamesEl.GetRawText()) : null;
             ConfigRenameHelper.PreserveSecrets(cfg, changesObj, renames);
@@ -1591,8 +1591,6 @@ try
         return Results.Ok(new { success = instanceName != null, message = instanceName != null ? $"Restarted {instanceName}" : $"No worker found for category '{section}'" });
     });
 
-
-
     app.MapGet("/api/lidarr/{category}/albums", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, CatalogRollupService rollups, int? page, int? page_size, string? q, bool? monitored, bool? has_file, bool? quality_met, bool? is_request, bool? flat_mode) =>
     {
         var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
@@ -1806,6 +1804,8 @@ try
 
             TorrentarrConfig? updatedConfig;
             var changesObj = Newtonsoft.Json.Linq.JObject.Parse(changesEl.GetRawText());
+            if (UnifiedProtectionMigration.RemovedInputError(changesObj) is { } removedError)
+                return Results.BadRequest(new { error = removedError });
             var renames = payload.TryGetProperty("renames", out var renamesEl)
                 ? Newtonsoft.Json.Linq.JObject.Parse(renamesEl.GetRawText()) : null;
             ConfigRenameHelper.PreserveSecrets(cfg, changesObj, renames);
@@ -2211,12 +2211,10 @@ static async Task<IResult> SaveAndRespondConfigUpdate(
     if (passwordHashError != null)
         return Results.Json(new { error = passwordHashError }, statusCode: 403);
 
-
     var (reloadType, affectedInstancesList) = DetermineReloadType(cfg, updatedConfig);
     var reloader = services?.GetService<IConfigReloader>();
     var validation = reloader?.Validate(updatedConfig) ?? ConfigValidationHelper.ValidateAll(updatedConfig);
     if (!validation.Ok) return Results.BadRequest(new { error = validation.Error });
-
 
     var renameMap = renames?.Properties().ToDictionary(p => p.Name, p => p.Value.ToString());
     var applied = false;
@@ -2759,7 +2757,6 @@ class ProcessOrchestratorService : BackgroundService
             }
         }
     }
-
 
 }
 

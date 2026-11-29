@@ -249,9 +249,36 @@ authBuilder.AddOpenIdConnect(OpenIdConnectDefaults.AuthenticationScheme, options
             options.Scope.Add(s);
     });
 
-
 var liveWeb = new LiveWebConfiguration(builder.WebHost, configForDI.WebUI);
 var app = builder.Build();
+
+// Typed config binding would otherwise silently discard removed protection keys.
+app.Use(async (context, next) =>
+{
+    if (HttpMethods.IsPost(context.Request.Method) && context.Request.Path == "/web/config/save")
+    {
+        context.Request.EnableBuffering();
+        using var reader = new StreamReader(context.Request.Body, leaveOpen: true);
+        var json = await reader.ReadToEndAsync();
+        context.Request.Body.Position = 0;
+        try
+        {
+            if (UnifiedProtectionMigration.RemovedInputError(Newtonsoft.Json.Linq.JToken.Parse(json)) is { } error)
+            {
+                context.Response.StatusCode = 400;
+                await context.Response.WriteAsJsonAsync(new { error });
+                return;
+            }
+        }
+        catch (Newtonsoft.Json.JsonException)
+        {
+            context.Response.StatusCode = 400;
+            await context.Response.WriteAsJsonAsync(new { error = "Invalid configuration JSON." });
+            return;
+        }
+    }
+    await next(context);
+});
 app.MapGet("/web/config/status", (IConfigReloader reloader) => Results.Ok(reloader.GetStatus()));
 app.MapGet("/api/config/status", (IConfigReloader reloader) => Results.Ok(reloader.GetStatus()));
 
@@ -743,6 +770,9 @@ app.MapPost("/web/config", async (HttpContext ctx, TorrentarrConfig config, Conf
     var changesToken = body?["changes"] as Newtonsoft.Json.Linq.JObject;
     if (changesToken == null)
         return Results.BadRequest(new { error = "Missing 'changes' field" });
+
+    if (UnifiedProtectionMigration.RemovedInputError(changesToken) is { } removedError)
+        return Results.BadRequest(new { error = removedError });
 
     // Empty changes dict → nothing to do, report reloadType="none"
     if (!changesToken.HasValues && body?["keepFreeSpaceProtectionOff"] == null)

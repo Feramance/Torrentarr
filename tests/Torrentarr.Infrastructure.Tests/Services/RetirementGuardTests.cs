@@ -132,8 +132,8 @@ public sealed class RetirementGuardTests
         current.State = "checkingUP";
         Assert.False((await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.OrdinaryRetirement)).Allowed);
         current.State = "stoppedUP";
-        config.QBitInstances["qBit"].CategorySeeding.HitAndRunMode = "ratio";
-        config.QBitInstances["qBit"].CategorySeeding.MinSeedRatio = 3;
+        config.QBitInstances["qBit"].CategorySeeding.Protection = new() { Enabled = true, CompletionMode = "ratio", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio = 3;
         Assert.False((await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.OrdinaryRetirement)).Allowed);
     }
 

@@ -12,6 +12,27 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class OperationalIssueMonitorTests
 {
+    [Fact]
+    public void TrackerAccountingFailuresAreGroupedAndSanitized_AndHealthyEvidenceClearsTheGroup()
+    {
+        var failures = new[] { "a", "b" }.Select(hash => new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = hash,
+            Tracker = "tracker.example",
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed",
+            TrackerStatus = 4,
+            TrackerMessage = "Host not found https://tracker.example/announce/passkey?token=secret"
+        }).ToArray();
+        var issue = OperationalIssueMonitor.TrackerAccountingIssues(failures).Should().ContainSingle().Subject;
+        issue.SubjectId.Should().Be("tracker.example");
+        issue.Impact.Should().Contain("affected torrents=2").And.Contain("Host not found").And.NotContain("token=secret");
+        IssueAlertDispatcher.TypeFor(issue.Code).Should().Be("tracker");
+        foreach (var decision in failures) decision.State = "protected";
+        OperationalIssueMonitor.TrackerAccountingIssues(failures).Should().BeEmpty();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

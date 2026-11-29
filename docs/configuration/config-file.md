@@ -74,7 +74,7 @@ Use `IssueAlertsEnabled`, `IssueAlertsSecretUrl`, and `IssueAlertTypes` to confi
 ```toml
 [Settings]
 # Internal config schema version - DO NOT MODIFY
-ConfigVersion = "7.0.0"
+ConfigVersion = "7.0.1"
 
 # Logging
 ConsoleLevel = "INFO"
@@ -113,10 +113,18 @@ ProcessRestartDelay = 5
 
 ---
 
+### Migration to 7.0.1
+
+HnR uses only `Protection` settings. Historical fields are migrated and removed;
+incomplete downloads at or above their threshold are always preserved. Existing seed
+credit is observed afresh. Review the [migration and rollout details](seeding.md#unified-protection-and-migration-701)
+before resuming automatic maintenance. This schema intentionally supersedes exact
+qBitrr HnR field compatibility; old files can be imported but new writes use Protection.
+
 ### ConfigVersion
 
 ```toml
-ConfigVersion = "7.0.0"
+ConfigVersion = "7.0.1"
 ```
 
 **Type:** String
@@ -1123,7 +1131,7 @@ Absolute minimum configuration to get started:
 
 ```toml
 [Settings]
-ConfigVersion = "7.0.0"
+ConfigVersion = "7.0.1"
 
 [WebUI]
 Host = "0.0.0.0"

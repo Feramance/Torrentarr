@@ -11,7 +11,7 @@ namespace Torrentarr.Infrastructure.Services;
 
 /// <summary>
 /// Service for managing torrent seeding rules and Hit &amp; Run protection.
-/// Matches qBitrr's qbit_category_manager.py implementation exactly.
+/// Ordinary seeding limits remain separate from conservative tracker protection.
 /// </summary>
 public class SeedingService : ISeedingService
 {
@@ -86,14 +86,9 @@ public class SeedingService : ISeedingService
             MaxUploadRatio = categoryOverride.MaxUploadRatio ?? baseConfig.MaxUploadRatio,
             MaxSeedingTime = categoryOverride.MaxSeedingTime ?? baseConfig.MaxSeedingTime,
             RemoveTorrent = baseConfig.RemoveTorrent == -1 ? -1 : categoryOverride.RemoveTorrent ?? baseConfig.RemoveTorrent,
-            HitAndRunMode = categoryOverride.HitAndRunMode ?? baseConfig.HitAndRunMode,
-            MinSeedRatio = categoryOverride.MinSeedRatio ?? baseConfig.MinSeedRatio,
-            MinSeedingTimeDays = categoryOverride.MinSeedingTimeDays ?? baseConfig.MinSeedingTimeDays,
-            HitAndRunMinimumDownloadPercent = categoryOverride.HitAndRunMinimumDownloadPercent ?? baseConfig.HitAndRunMinimumDownloadPercent,
-            HitAndRunPartialSeedRatio = categoryOverride.HitAndRunPartialSeedRatio ?? baseConfig.HitAndRunPartialSeedRatio,
-            TrackerUpdateBuffer = categoryOverride.TrackerUpdateBuffer ?? baseConfig.TrackerUpdateBuffer,
             StalledDelay = categoryOverride.StalledDelay ?? baseConfig.StalledDelay,
             IgnoreTorrentsYoungerThan = categoryOverride.IgnoreTorrentsYoungerThan ?? baseConfig.IgnoreTorrentsYoungerThan,
+            Protection = ProtectionOverrideConfig.Merge(baseConfig.Protection, categoryOverride.Protection),
             Categories = baseConfig.Categories
         };
     }
@@ -354,89 +349,94 @@ public class SeedingService : ISeedingService
         var now = _clock.GetUtcNow();
         var maximumGap = TimeSpan.FromSeconds(2 * (_config.GetTorrentClient(torrent.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30));
         var peakKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "protection-progress");
-        var tracksProgress = matched.Any(rule => rule.Protection != null || IsHnREnabled(rule.HitAndRunMode))
-            || IsHnREnabled(GetSeedingConfig(torrent).HitAndRunMode);
+        var tracksProgress = matched.Any(rule => rule.Protection != null) || GetSeedingConfig(torrent).Protection != null;
         var peak = tracksProgress ? MaintenancePersistence.Read<ProtectionObservation>(_dbContext, peakKey) : new();
+        if (tracksProgress && peak.AddedOn != torrent.AddedOn)
+        {
+            peak = new ProtectionObservation { AddedOn = torrent.AddedOn };
+            // Preserve threshold evidence from old policies without importing their seeding credit.
+            var prefix = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "protection:");
+            var historical = _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(prefix))
+                .Select(row => row.Data).ToList();
+            foreach (var json in historical)
+            {
+                var previous = Newtonsoft.Json.JsonConvert.DeserializeObject<ProtectionObservation>(json)
+                    ?? throw new InvalidDataException("Invalid historical protection evidence.");
+                if (previous.AddedOn != torrent.AddedOn) continue;
+                if (!double.IsFinite(previous.MaximumDownloadPercent) || previous.MaximumDownloadPercent is < 0 or > 100)
+                    throw new InvalidDataException("Invalid historical download threshold evidence.");
+                peak.MaximumDownloadPercent = Math.Max(peak.MaximumDownloadPercent,
+                    previous.CompletionOn > 0 ? 100 : previous.MaximumDownloadPercent);
+            }
+            peak.AddedOn = torrent.AddedOn;
+        }
         var progress = Math.Max(torrent.Progress, peak.AddedOn == torrent.AddedOn ? peak.MaximumDownloadPercent / 100 : 0);
         if (observe && double.IsFinite(progress) && progress is >= 0 and <= 1 &&
             tracksProgress &&
-            (peak.AddedOn != torrent.AddedOn || progress * 100 > peak.MaximumDownloadPercent))
-            MaintenancePersistence.Write(_dbContext, peakKey, new ProtectionObservation { AddedOn = torrent.AddedOn, MaximumDownloadPercent = progress * 100 });
+            (peak.LastObserved == null || progress * 100 > peak.MaximumDownloadPercent))
+            MaintenancePersistence.Write(_dbContext, peakKey, new ProtectionObservation { AddedOn = torrent.AddedOn, MaximumDownloadPercent = progress * 100, LastObserved = now });
+        ProtectionDecision Decide(TrackerProtectionConfig policy, string host, bool healthy)
+        {
+            // Versioned observations never promote legacy client counters to trusted seeding credit.
+            var policyFingerprint = "protection-v2:" + Newtonsoft.Json.JsonConvert.SerializeObject(policy);
+            var key = ObservationKey(torrent, host, policyFingerprint);
+            using var transaction = observe ? _dbContext.Database.BeginTransaction() : null;
+            var observation = MaintenancePersistence.Read<ProtectionObservation>(_dbContext, key);
+            if (peak.AddedOn == torrent.AddedOn)
+                observation.MaximumDownloadPercent = Math.Max(observation.MaximumDownloadPercent, peak.MaximumDownloadPercent);
+            if (observe)
+            {
+                if (observation.LastObserved is not { } last || now < last || now - last > maximumGap || torrent.Ratio < observation.ClientRatio)
+                    observation.EligibleSince = null;
+                TrackerProtectionEvaluator.Observe(observation, torrent, healthy, now, maximumGap);
+                observation.MaximumDownloadPercent = Math.Max(observation.MaximumDownloadPercent, peak.MaximumDownloadPercent);
+                observation.ClientRatio = torrent.Ratio;
+                observation.PolicyFingerprint = policyFingerprint;
+                var checking = TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, now, healthy, checkingRequirements: true, maximumDownloadPercent: peak.MaximumDownloadPercent);
+                observation.EligibleSince = checking.State == "eligible" && healthy ? observation.EligibleSince ?? now : null;
+                MaintenancePersistence.Write(_dbContext, key, observation);
+                transaction!.Commit();
+            }
+            return TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, now, healthy, maximumGap, maximumDownloadPercent: peak.MaximumDownloadPercent);
+        }
+        var categoryPolicy = GetSeedingConfig(torrent).Protection;
         foreach (var cfg in matched)
         {
-            var effective = GetEffectiveSeedingConfig(torrent, cfg);
-            if (cfg.Protection is not { RequireLegacyClearance: false } && !IsHnREnabled(effective.HitAndRunMode))
-            {
-                decisions.Add(new()
-                {
-                    ClientInstanceId = torrent.ClientInstanceId,
-                    TorrentHash = torrent.Hash,
-                    TorrentName = torrent.Name,
-                    Tracker = TrackerLogHost(cfg.Uri),
-                    State = "eligible",
-                    Reason = "Configured tracker has no active clearance requirements."
-                });
-                continue;
-            }
             var host = ExtractTrackerHost(cfg.Uri);
             var healthy = torrentTrackers.Any(t => TrackerHostMatches(ExtractTrackerHost(t.Url), host)
                 && t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg));
-            ProtectionDecision decision;
-            if (cfg.Protection is { RequireLegacyClearance: false } policy)
+            var policy = ProtectionOverrideConfig.Merge(categoryPolicy, cfg.Protection)?.Resolve();
+            var decision = policy == null ? new ProtectionDecision
             {
-                var policyFingerprint = Newtonsoft.Json.JsonConvert.SerializeObject(policy);
-                var key = ObservationKey(torrent, host, policyFingerprint);
-                using var transaction = observe ? _dbContext.Database.BeginTransaction() : null;
-                var observation = MaintenancePersistence.Read<ProtectionObservation>(_dbContext, key);
-                if (observe)
-                {
-                    if (observation.LastObserved is not { } last || now < last || now - last > maximumGap || torrent.Ratio < observation.ClientRatio)
-                        observation.EligibleSince = null;
-                    if (observation.PolicyFingerprint != policyFingerprint) observation.EligibleSince = null;
-                    observation.PolicyFingerprint = policyFingerprint;
-                    TrackerProtectionEvaluator.Observe(observation, torrent, healthy, now, maximumGap);
-                    observation.ClientRatio = torrent.Ratio;
-                    if (peak.AddedOn == torrent.AddedOn)
-                        observation.MaximumDownloadPercent = Math.Max(observation.MaximumDownloadPercent, peak.MaximumDownloadPercent);
-                    var checking = TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, now, healthy, checkingRequirements: true);
-                    observation.EligibleSince = checking.State == "eligible" && healthy ? observation.EligibleSince ?? now : null;
-                    MaintenancePersistence.Write(_dbContext, key, observation);
-                    transaction!.Commit();
-                }
-                if (peak.AddedOn == torrent.AddedOn)
-                    observation.MaximumDownloadPercent = Math.Max(observation.MaximumDownloadPercent, peak.MaximumDownloadPercent);
-                decision = TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, now, healthy, maximumGap);
-            }
-            else
-            {
-                decision = ConfirmHnr(torrent, effective, host, healthy, now, observe, cfg.Protection?.AccountingGraceMinutes ?? 60, progress);
-            }
-            decision.ClientInstanceId = torrent.ClientInstanceId; decision.TorrentHash = torrent.Hash; decision.TorrentName = torrent.Name; decision.Tracker = TrackerLogHost(cfg.Uri);
+                State = "eligible",
+                Reason = "Configured tracker has no active clearance requirements."
+            } : Decide(policy, host, healthy);
+            var response = torrentTrackers.Where(t => TrackerHostMatches(ExtractTrackerHost(t.Url), host))
+                .OrderByDescending(t => t.Status == 4).FirstOrDefault();
+            decision.TrackerStatus = healthy ? 2 : response?.Status;
+            decision.TrackerMessage = healthy ? null : DiagnosticText.Safe(response?.Msg);
+            decision.ClientInstanceId = torrent.ClientInstanceId;
+            decision.TorrentHash = torrent.Hash; decision.TorrentName = torrent.Name; decision.Tracker = TrackerLogHost(cfg.Uri);
             decisions.Add(decision);
         }
         var unmatchedHosts = torrentTrackers.Select(t => ExtractTrackerHost(t.Url)).Distinct()
             .Where(host => !matched.Any(c => TrackerHostMatches(host, ExtractTrackerHost(c.Uri)))).ToArray();
         if (matched.Count == 0 || torrent.IsPrivate != false && unmatchedHosts.Length > 0)
         {
-            var category = GetEffectiveSeedingConfig(torrent, null);
             var knownPublic = torrent.IsPrivate == false;
-            var legacy = IsHnREnabled(category.HitAndRunMode);
-            var categoryConfigured = knownPublic && matched.Count == 0 && legacy;
             var healthy = torrentTrackers.Any(t => t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg));
-            var publicWithoutObligations = knownPublic && !legacy;
             var unidentified = !unmatchedHosts.Any(host => host.Length > 0);
-            var decision = categoryConfigured ? ConfirmHnr(torrent, category, "", healthy, now, observe, 60, progress) : new ProtectionDecision
+            var decision = knownPublic && categoryPolicy != null ? Decide(categoryPolicy.Resolve(), "", healthy) : new ProtectionDecision
             {
-                Tracker = string.Join(", ", unmatchedHosts.Where(host => host.Length > 0)),
-                State = publicWithoutObligations ? "eligible" : "unknown",
-                UnknownReason = publicWithoutObligations ? null : unidentified ? "no-tracker-reported" : "no-matching-tracker-rule",
-                Reason = publicWithoutObligations ? "Public torrent without configured HnR obligations."
+                State = knownPublic ? "eligible" : "unknown",
+                UnknownReason = knownPublic ? null : unidentified ? "no-tracker-reported" : "no-matching-tracker-rule",
+                Reason = knownPublic ? "Public torrent without configured HnR obligations."
                     : unidentified ? "The torrent client returned no identifiable tracker hostname for this decision."
                     : "No configured tracker rule applies to the listed hostname and this torrent."
             };
+            decision.Tracker = string.Join(", ", unmatchedHosts.Where(host => host.Length > 0));
             decision.ClientInstanceId = torrent.ClientInstanceId;
-            decision.TorrentHash = torrent.Hash;
-            decision.TorrentName = torrent.Name;
+            decision.TorrentHash = torrent.Hash; decision.TorrentName = torrent.Name;
             decisions.Add(decision);
         }
         foreach (var decision in decisions.Where(d => d.State != "eligible"))
@@ -523,151 +523,12 @@ public class SeedingService : ISeedingService
     /// Check if Hit and Run obligations are met for this torrent.
     /// Matches qBitrr's _hnr_safe_to_remove() exactly.
     /// </summary>
-    public Task<bool> IsHnRSafeToRemoveAsync(TorrentInfo torrent, TrackerConfig config, CancellationToken cancellationToken = default)
-        => Task.FromResult(IsHnRSafeToRemove(torrent, config));
-
     private static string ObservationKey(TorrentInfo torrent, string host, string fingerprint)
     {
         var id = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(fingerprint)));
         return MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "protection:" + host + ":" + id);
     }
 
-    private ProtectionDecision ConfirmHnr(TorrentInfo torrent, CategorySeedingConfig config, string host,
-        bool healthy, DateTimeOffset now, bool observe, int graceMinutes, double peakProgress)
-    {
-        var decision = HnrDecision(torrent, config, healthy, peakProgress);
-        var valid = double.IsFinite(torrent.Ratio) && torrent.Ratio >= 0
-            && double.IsFinite(torrent.Progress) && torrent.Progress is >= 0 and <= 1 && torrent.SeedingTime >= 0;
-        var exempt = valid && peakProgress < config.HitAndRunMinimumDownloadPercent / 100.0;
-        var qualifies = valid && !exempt && decision.State == "eligible";
-        var fingerprint = "hnr-confirmation:" + Newtonsoft.Json.JsonConvert.SerializeObject(new
-        {
-            config.HitAndRunMode,
-            config.MinSeedRatio,
-            config.MinSeedingTimeDays,
-            config.HitAndRunMinimumDownloadPercent,
-            config.HitAndRunPartialSeedRatio,
-            config.TrackerUpdateBuffer,
-            graceMinutes
-        });
-        var key = ObservationKey(torrent, host, fingerprint);
-        var maximumGap = TimeSpan.FromSeconds(2 * (_config.GetTorrentClient(torrent.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30));
-        var grace = TimeSpan.FromMinutes(graceMinutes);
-        ProtectionObservation observation;
-        if (observe)
-        {
-            using var transaction = _dbContext.Database.BeginTransaction();
-            observation = MaintenancePersistence.Read<ProtectionObservation>(_dbContext, key);
-            TrackerProtectionEvaluator.ConfirmLegacyClearance(observation, torrent, qualifies, now, maximumGap, grace, observe: true);
-            MaintenancePersistence.Write(_dbContext, key, observation);
-            transaction.Commit();
-        }
-        else observation = MaintenancePersistence.Read<ProtectionObservation>(_dbContext, key);
-
-        if (exempt)
-        {
-            decision.State = "eligible";
-            decision.UnknownReason = null;
-            decision.Reason += " Download threshold has not been reached.";
-        }
-        else if (decision.State == "eligible")
-        {
-            var confirmed = TrackerProtectionEvaluator.ConfirmLegacyClearance(observation, torrent, qualifies, now, maximumGap, grace, observe: false);
-            decision.State = confirmed ? "eligible" : "protected";
-            var elapsed = observation.EligibleSince is { } since && observation.LastObserved is { } last && now - last <= maximumGap
-                ? last - since : TimeSpan.Zero;
-            decision.Reason += confirmed ? " Clearance confirmed by healthy observations."
-                : $" Waiting for healthy confirmation ({Math.Max(0, Math.Ceiling((grace - elapsed).TotalMinutes))} minutes of accounting grace remaining).";
-        }
-        return decision;
-    }
-
-    private static ProtectionDecision HnrDecision(TorrentInfo torrent, CategorySeedingConfig config, bool healthy, double peakProgress)
-    {
-        var safe = IsHnRSafeToRemove(torrent, new TrackerConfig
-        {
-            HitAndRunMode = config.HitAndRunMode,
-            MinSeedRatio = config.MinSeedRatio,
-            MinSeedingTimeDays = config.MinSeedingTimeDays,
-            HitAndRunMinimumDownloadPercent = config.HitAndRunMinimumDownloadPercent,
-            HitAndRunPartialSeedRatio = config.HitAndRunPartialSeedRatio,
-            TrackerUpdateBuffer = config.TrackerUpdateBuffer
-        }, peakProgress);
-        var requiredSeconds = (long)config.MinSeedingTimeDays * 86400;
-        var timeApplies = IsHnREnabled(config.HitAndRunMode) && config.HitAndRunMode != "ratio" && torrent.Progress >= 1
-            && torrent.Progress >= config.HitAndRunMinimumDownloadPercent / 100.0 && requiredSeconds > 0;
-        return new()
-        {
-            State = safe && healthy ? "eligible" : healthy ? "protected" : "unknown",
-            UnknownReason = healthy ? null : "tracker-accounting-unconfirmed",
-            LocalEstimate = false,
-            ObservedSeedSeconds = torrent.SeedingTime,
-            RemainingSeedSeconds = timeApplies ? Math.Max(0, requiredSeconds + (double)config.TrackerUpdateBuffer - torrent.SeedingTime) : 0,
-            Reason = $"Hit & Run mode={config.HitAndRunMode}; ratio={torrent.Ratio:F3}/{config.MinSeedRatio}; client-reported seed={torrent.SeedingTime}s/{requiredSeconds}s; tracker update buffer={config.TrackerUpdateBuffer}s; minimum download={config.HitAndRunMinimumDownloadPercent}%; partial ratio={config.HitAndRunPartialSeedRatio}; tracker healthy={healthy}; requirements met={safe}."
-                + (!healthy && safe ? " Waiting for a healthy tracker response to confirm accounting." : "")
-        };
-    }
-
-    private static bool IsHnRSafeToRemove(TorrentInfo torrent, TrackerConfig config, double? peakProgress = null)
-    {
-        if (!double.IsFinite(torrent.Ratio) || !double.IsFinite(torrent.Progress)) return false;
-        var clearMode = (config.HitAndRunMode ?? "disabled").Trim().ToLowerInvariant();
-        if (clearMode == "disabled")
-        {
-            return true;
-        }
-
-        var minRatio = config.MinSeedRatio ?? 1.0;
-        var minTimeDays = config.MinSeedingTimeDays ?? 0;
-        var minTimeSeconds = (long)minTimeDays * 86400;
-        var minDownloadPercent = (config.HitAndRunMinimumDownloadPercent ?? 10) / 100.0;
-        var partialRatio = config.HitAndRunPartialSeedRatio ?? 1.0;
-        var bufferSeconds = config.TrackerUpdateBuffer ?? 0;
-
-        var progress = torrent.Progress;
-        var isPartial = progress < 1.0;
-        var effectiveSeedingTime = torrent.SeedingTime - bufferSeconds;
-
-        // Negligible download (<threshold% progress), no HnR obligation
-        if ((peakProgress ?? progress) < minDownloadPercent)
-        {
-            return true;
-        }
-
-        // Partial download: ratio only check
-        if (isPartial)
-        {
-            return clearMode != "time" && torrent.Ratio >= partialRatio;
-        }
-
-        var ratioMet = minRatio > 0 && torrent.Ratio >= minRatio;
-        var timeMet = minTimeSeconds > 0 && effectiveSeedingTime >= minTimeSeconds;
-
-        if (clearMode == "ratio") return ratioMet;
-        if (clearMode == "time") return timeMet;
-
-        if (clearMode == "and")
-        {
-            // Both ratio AND time must be met
-            if (minRatio > 0 && minTimeSeconds > 0) return ratioMet && timeMet;
-            if (minRatio > 0) return ratioMet;
-            if (minTimeSeconds > 0) return timeMet;
-            return true;
-        }
-
-        // "or" mode: either ratio OR time clears HnR
-        if (minRatio > 0 && minTimeSeconds > 0) return ratioMet || timeMet;
-        if (minRatio > 0) return ratioMet;
-        if (minTimeSeconds > 0) return timeMet;
-
-        return true;
-    }
-
-    /// <summary>
-    /// Check if HnR obligations allow deleting this torrent.
-    /// Uses matched tracker config when available, otherwise category seeding (same resolution as
-    /// <see cref="IsHitAndRunProtectedAsync"/>). Returns true if deletion is allowed.
-    /// </summary>
     public async Task<bool> HnrAllowsDeleteAsync(TorrentInfo torrent, string reason, CancellationToken cancellationToken = default)
     {
         var client = GetClient(torrent);
@@ -944,23 +805,13 @@ public class SeedingService : ISeedingService
         var effective = SeedingLimitMerge.Merge(category, arr?.Torrent.SeedingMode, tracker);
         _logger.LogTrace("Seeding policy for {Hash}: precedence=category -> positive Arr override -> positive tracker override; category={Category}; tracker={Tracker}; " +
             "categoryRatio={CategoryRatio}; categoryTime={CategoryTime}s; ArrRatio={ArrRatio}; ArrTime={ArrTime}s; trackerRatio={TrackerRatio}; trackerTime={TrackerTime}s; " +
-            "effectiveRatio={EffectiveRatio}; effectiveTime={EffectiveTime}s; removalMode={Mode}; HnRMode={HnrMode}; minimumRatio={MinRatio}; minimumSeedDays={MinDays}; " +
+            "effectiveRatio={EffectiveRatio}; effectiveTime={EffectiveTime}s; removalMode={Mode}; " +
             "clientRatioLimit={ClientRatio}; clientSeedLimit={ClientTime}min; clientInactiveLimit={InactiveTime}min",
             torrent.Hash, torrent.Category, tracker == null ? "category fallback" : TrackerLogHost(tracker.Uri),
             category.MaxUploadRatio, category.MaxSeedingTime, arr?.Torrent.SeedingMode?.MaxUploadRatio, arr?.Torrent.SeedingMode?.MaxSeedingTime,
             tracker?.MaxUploadRatio, tracker?.MaxSeedingTime, effective.MaxUploadRatio, effective.MaxSeedingTime, effective.RemoveTorrent,
-            effective.HitAndRunMode, effective.MinSeedRatio, effective.MinSeedingTimeDays, torrent.RatioLimit, torrent.SeedingTimeLimit, torrent.InactiveSeedingTimeLimit);
+             torrent.RatioLimit, torrent.SeedingTimeLimit, torrent.InactiveSeedingTimeLimit);
         return effective;
-    }
-
-    /// <summary>
-    /// Check if HitAndRunMode is enabled (not null and not "disabled").
-    /// </summary>
-    private static bool IsHnREnabled(string? mode)
-    {
-        if (string.IsNullOrEmpty(mode)) return false;
-        var lower = mode.Trim().ToLowerInvariant();
-        return lower is "and" or "or" or "ratio" or "time";
     }
 
     // Presentation only: policy matching keeps its existing normalization.
@@ -976,7 +827,6 @@ public class SeedingService : ISeedingService
     /// Matches qBitrr's _extract_tracker_host() function.
     /// </summary>
     public static string ExtractTrackerHost(string url) => TrackerRules.Host(url);
-
 
     public Task<RemovalResult> RemoveCompletedTorrentsAsync(string category, CancellationToken cancellationToken = default)
         => RemoveCompletedTorrentsAsync(category, null, cancellationToken);
@@ -1181,7 +1031,7 @@ public class SeedingService : ISeedingService
 
     internal bool HasConfiguredProtection(TorrentInfo torrent) =>
         TrackerRules.ForTorrent(_config, torrent)
-            .Any(t => t.Protection != null || IsHnREnabled(t.HitAndRunMode)) || IsHnREnabled(GetEffectiveSeedingConfig(torrent, null).HitAndRunMode);
+            .Any(t => t.Protection?.Resolve().Enabled == true) || GetSeedingConfig(torrent).Protection?.Resolve().Enabled == true;
 
     internal Task ReconcileProtectionLimitsAsync(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers, CancellationToken ct) =>
         ReconcileProtectionLimitsFromDecisionsAsync(torrent, GetProtectionDecisions(torrent, trackers, observe: true), ct);
@@ -1700,7 +1550,6 @@ public class SeedingService : ISeedingService
         }
 
         if (keywords.Count == 0) return;
-
 
         foreach (var tracker in trackers)
         {
