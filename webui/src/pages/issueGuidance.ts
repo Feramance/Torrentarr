@@ -143,6 +143,30 @@ const maintenance: Record<string, Guidance> = {
 };
 
 const guidance: Record<string, Guidance> = {
+  "automation.client-network": [
+    "Torrent client cannot reach multiple trackers",
+    "A shared DNS or network problem is blocking tracker accounting. Related HnR risks are included here; unmet obligations remain protected.",
+    [
+      "Check DNS, VPN/proxy settings and interface binding on the torrent-client host. A reachable WebUI does not prove the client can reach trackers.",
+    ],
+    "Confirm successful tracker announces. Any independent tracker or HnR problems will remain visible separately.",
+  ],
+  "automation.tracker-peer-limit": [
+    "Tracker peer limit is blocking announces",
+    "The tracker is responding but rejecting sessions. Accounting and related HnR risks are grouped here; this does not establish an internet outage.",
+    [
+      "Review duplicate sessions in other torrent clients and the tracker's peer limit. Preserve protected copies while resolving the session conflict.",
+    ],
+    "Verify a successful announce and fresh tracker accounting.",
+  ],
+  "automation.tracker-registration": [
+    "Tracker registration needs attention",
+    "The tracker reports deleted or unregistered torrents. Related accounting and HnR risks are included in this issue.",
+    [
+      "Review the affected torrents on their tracker. Do not delete protected data or assume HnR clearance from a rejection message alone.",
+    ],
+    "Verify registration and a fresh tracker response, or explicitly review the tracker's requirements.",
+  ],
   "worker.lifecycle": [
     "Worker is not making healthy progress",
     "Work for this Arr instance may be delayed.",
@@ -251,7 +275,7 @@ const guidance: Record<string, Guidance> = {
   ],
   "automation.protection": [
     "A tracker obligation may be at risk",
-    "A seeding deadline or limit may prevent this torrent from meeting tracker requirements.",
+    "Seeding deadlines or limits may prevent affected torrents from meeting tracker requirements.",
     [
       "Check the tracker, deadline and seeding limits in Manage. Keep the torrent available while the obligation remains.",
     ],

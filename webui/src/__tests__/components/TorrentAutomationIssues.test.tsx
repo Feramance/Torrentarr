@@ -8,6 +8,40 @@ vi.mock("../../api/client", async (importOriginal) => ({
   getTorrentAutomationStatus: vi.fn(),
 }));
 
+it("counts a shared client outage once across sixteen affected torrents", async () => {
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    protectionIssues: [
+      {
+        clientInstanceId: "client",
+        code: "automation.client-network",
+        subject: "client",
+        title: "Torrent client cannot reach multiple trackers",
+        affectedTorrents: 16,
+      },
+    ],
+    protection: Array.from({ length: 16 }, (_, i) => ({
+      clientInstanceId: "client",
+      torrentHash: String(i),
+      torrentName: `Affected torrent ${i}`,
+      tracker: "tracker.example",
+      state: "unknown" as const,
+      reason: "HnR protection remains active",
+      deadlineRisk: "unachievable",
+      nativeStopLimitRisk: false,
+      observedSeedSeconds: 0,
+      remainingSeedSeconds: 194400,
+      localEstimate: true,
+    })),
+    recovery: [],
+    inspections: [],
+  });
+  render(<TorrentAutomationIssues clientId="client" />);
+  await screen.findByText("Affected torrent 0");
+  expect(screen.getByText(/Torrent automation/)).toHaveTextContent(
+    /^Torrent automation · 1 issue$/,
+  );
+});
+
 it("counts an emergency storage pause that interrupts HnR obligations", async () => {
   vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
     protection: [
@@ -30,7 +64,7 @@ it("counts an emergency storage pause that interrupts HnR obligations", async ()
   });
   render(<TorrentAutomationIssues clientId="client" />);
   await screen.findByText("Protected torrent");
-  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issues");
+  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issue");
   expect(screen.getByText(/Emergency storage pause/)).toBeInTheDocument();
 });
 
@@ -58,7 +92,7 @@ it("shows handled tracker rejections without counting them as issues", async () 
   render(<TorrentAutomationIssues clientId="client" />);
   await screen.findByText("Managed torrent");
   expect(screen.getByText("Unmanaged torrent")).toBeInTheDocument();
-  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issues");
+  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issue");
 });
 
 it.each(["none", "unknown-eta", "critical"])(
@@ -92,7 +126,7 @@ it.each(["none", "unknown-eta", "critical"])(
     } else {
       await screen.findByText("Example");
       expect(screen.getByText(/Torrent automation/)).toHaveTextContent(
-        deadlineRisk === "critical" ? "1 issues" : "0 issues",
+        deadlineRisk === "critical" ? "1 issue" : "0 issues",
       );
     }
   },
@@ -157,6 +191,6 @@ it("counts a failed tracker once and displays its network error", async () => {
   });
   render(<TorrentAutomationIssues clientId="client" />);
   await screen.findByText("a");
-  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issues");
+  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issue");
   expect(screen.getAllByText(/Host not found/)).toHaveLength(2);
 });

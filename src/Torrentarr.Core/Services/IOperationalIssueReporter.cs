@@ -13,12 +13,13 @@ public sealed record OperationalIssueReport(string Code, string Category, string
     string Remediation, string ArrInstance = "", string ClientInstance = "", string SubjectType = "service",
     string SubjectId = "", string Severity = "error", string Target = "logs", IssueEvidence? Evidence = null);
 
-public sealed record PendingOperationalIssue(OperationalIssueReport Report, bool Resolved, DateTime ObservedAt, long ConfigurationRevision = 0, DateTime? FirstObserved = null);
+public sealed record PendingOperationalIssue(OperationalIssueReport Report, bool Resolved, DateTime ObservedAt, long ConfigurationRevision = 0, DateTime? FirstObserved = null, string? Resolution = null);
 
 public interface IOperationalIssueReporter
 {
     Task ReportAsync(OperationalIssueReport report, CancellationToken ct = default);
     Task ResolveAsync(OperationalIssueReport report, CancellationToken ct = default);
+    Task ConsolidateAsync(OperationalIssueReport report, CancellationToken ct = default) => ResolveAsync(report, ct);
     IReadOnlyList<PendingOperationalIssue> Pending { get; }
 }
 

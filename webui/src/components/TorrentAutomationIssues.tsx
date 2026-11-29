@@ -63,20 +63,26 @@ export function TorrentAutomationIssues({ clientId }: { clientId: string }) {
       .filter((p) => p.state === "unknown" && p.trackerStatus === 4)
       .map((p) => `${p.clientInstanceId}|${p.tracker}`),
   ).size;
-  const issueCount =
+  const protectionIssueCount =
+    status?.protectionIssues?.filter(selected).length ??
     failedTrackers +
-    protection.filter(
-      (item) =>
-        item.nativeStopLimitRisk ||
-        item.storagePauseRisk ||
-        ["warning", "critical", "unachievable"].includes(item.deadlineRisk),
-    ).length +
+      protection.filter(
+        (item) =>
+          item.nativeStopLimitRisk ||
+          item.storagePauseRisk ||
+          ["warning", "critical", "unachievable"].includes(item.deadlineRisk),
+      ).length;
+  const issueCount =
+    protectionIssueCount +
     recovery.filter((item) => item.stage !== "new" && item.stage !== "checked")
       .length +
     trackerIssues.filter((issue) => issue.requiresAttention !== false).length;
   return (
     <details className="config-section">
-      <summary>Torrent automation · {issueCount} issues</summary>
+      <summary>
+        Torrent automation · {issueCount}{" "}
+        {issueCount === 1 ? "issue" : "issues"}
+      </summary>
       {error && <p role="status">{error}</p>}
       {status?.inspections?.filter(selected).map((i) => (
         <p key={i.clientInstanceId}>

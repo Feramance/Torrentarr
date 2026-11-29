@@ -16,6 +16,37 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class IssueAlertDispatcherTests
 {
+    [Theory]
+    [InlineData("automation.client-network")]
+    [InlineData("automation.tracker-peer-limit")]
+    [InlineData("automation.tracker-registration")]
+    [InlineData("automation.tracker-accounting")]
+    public async Task RootCauseAlertsOpenOnce_AndConsolidationDoesNotAnnounceHnrRecovery(string rootCode)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        ManualSqliteMigrations.ApplyIssueAlertTriggers(db);
+        ManualSqliteMigrations.ApplyIssueAlertTriggers(db);
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, new());
+        var old = new OperationalIssueReport("automation.protection", "automation", "Deadline risk", "", "Keep protected",
+            ClientInstance: "client", SubjectType: "torrent", SubjectId: "hash");
+        await reporter.ReportAsync(old);
+        await reporter.ConsolidateAsync(old);
+        Assert.False(await db.IssueAlertEvents.AnyAsync(e => e.Code == old.Code && e.State == "resolved"));
+        var root = new OperationalIssueReport(rootCode, "automation", "Root cause", "Affected torrents are grouped here", "Keep protected",
+            ClientInstance: "client", SubjectType: "client", SubjectId: "client");
+        await reporter.ReportAsync(root);
+        await reporter.ReportAsync(root);
+        Assert.Equal(1, await db.IssueAlertEvents.CountAsync(e => e.Code == rootCode && e.State == "opened"));
+        await reporter.ResolveAsync(root);
+        Assert.Equal(1, await db.IssueAlertEvents.CountAsync(e => e.Code == rootCode && e.State == "resolved"));
+        Assert.Equal("tracker", IssueAlertDispatcher.TypeFor(rootCode));
+    }
+
     [Fact]
     public async Task ConcurrentReportersProduceOneOpening()
     {

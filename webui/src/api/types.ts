@@ -834,6 +834,13 @@ export interface LiveConfigurationEvent {
 }
 
 export interface TorrentAutomationStatus {
+  protectionIssues?: {
+    clientInstanceId: string;
+    code: string;
+    subject: string;
+    title: string;
+    affectedTorrents: number;
+  }[];
   trackerIssues?: {
     clientInstanceId: string;
     torrentHash: string;

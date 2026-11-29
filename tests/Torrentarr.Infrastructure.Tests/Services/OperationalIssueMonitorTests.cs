@@ -12,6 +12,137 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class OperationalIssueMonitorTests
 {
+    [Fact]
+    public void NetworkIncidentsIncludeDisabledPoliciesButKeepIndependentTrackerRejections()
+    {
+        var failures = new[] { "first.example", "second.example" }.Select(host => new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = host,
+            Tracker = host,
+            TrackerStatus = 4,
+            TrackerMessage = "Host not found",
+            State = "eligible"
+        }).ToList();
+        OperationalIssueMonitor.TrackerAccountingIssues(failures).Should().ContainSingle().Which.Code.Should().Be("automation.client-network");
+        failures.Add(new()
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "peer-conflict",
+            Tracker = "first.example",
+            TrackerStatus = 4,
+            TrackerMessage = "You already have 3 peers on this torrent",
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed"
+        });
+        OperationalIssueMonitor.TrackerAccountingIssues(failures).Select(r => r.Code)
+            .Should().BeEquivalentTo(["automation.client-network", "automation.tracker-peer-limit"]);
+    }
+
+    [Fact]
+    public void HealthyTrackerDeadlineRisks_AreOneTrackerIssueWithAllAffectedTorrents()
+    {
+        var decisions = Enumerable.Range(0, 16).Select(i => new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "hash-" + i,
+            Tracker = "tracker.example",
+            TrackerStatus = 2,
+            State = "protected",
+            DeadlineRisk = "unachievable"
+        }).ToArray();
+        var issue = OperationalIssueMonitor.ProtectionIssues(decisions).Should().ContainSingle().Subject;
+        issue.Code.Should().Be("automation.protection");
+        issue.SubjectType.Should().Be("tracker");
+        issue.SubjectId.Should().Be("tracker.example");
+        issue.Evidence!.AffectedTorrents.Should().Be(16);
+        decisions[0].State = "unknown";
+        decisions[0].UnknownReason = "tracker-accounting-unconfirmed";
+        decisions[0].NativeStopLimitRisk = true;
+        OperationalIssueMonitor.ProtectionIssues(decisions).Should().ContainSingle().Which.Evidence!.AffectedTorrents.Should().Be(16,
+            "independent native stop risks must not be hidden by tracker accounting failures");
+    }
+
+    [Fact]
+    public void SharedDnsFailure_IsOneClientIssueIncludingAllDeadlineConsequences()
+    {
+        var decisions = Enumerable.Range(0, 16).Select(i => new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "hash-" + i,
+            TorrentName = "Torrent " + i,
+            Tracker = i % 2 == 0 ? "first.example" : "second.example",
+            TrackerStatus = 4,
+            TrackerMessage = "Host not found",
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed",
+            DeadlineRisk = "unachievable",
+            RemainingSeedSeconds = 194400
+        }).ToArray();
+        var report = OperationalIssueMonitor.TrackerAccountingIssues(decisions).Should().ContainSingle().Subject;
+        report.Code.Should().Be("automation.client-network");
+        report.ClientInstance.Should().Be("client");
+        report.SubjectType.Should().Be("client");
+        report.Severity.Should().Be("error");
+        report.Evidence!.AffectedTorrents.Should().Be(16);
+        report.Evidence.Files.Should().HaveCount(5);
+        report.Impact.Should().Contain("first.example").And.Contain("second.example").And.Contain("16 torrent(s) have HnR deadline risks");
+        IssueAlertDispatcher.TypeFor(report.Code).Should().Be("tracker");
+        decisions.Should().OnlyContain(p => p.State == "unknown", "report consolidation never authorizes deletion");
+    }
+
+    [Theory]
+    [InlineData("You already have 3 peers on this torrent. Ignoring.", "automation.tracker-peer-limit")]
+    [InlineData("Torrent has been deleted.", "automation.tracker-registration")]
+    [InlineData("This torrent does not exist.", "automation.tracker-registration")]
+    [InlineData("Host not found", "automation.tracker-accounting")]
+    public void TrackerSpecificFailures_AreNotLabeledClientInternetOutages(string message, string code)
+    {
+        var decisions = new[] { "one", "two" }.Select(hash => new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = hash,
+            Tracker = "tracker.example",
+            TrackerStatus = 4,
+            TrackerMessage = message,
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed",
+            DeadlineRisk = "unachievable"
+        });
+        var report = OperationalIssueMonitor.TrackerAccountingIssues(decisions).Should().ContainSingle().Subject;
+        report.Code.Should().Be(code);
+        report.Evidence!.AffectedTorrents.Should().Be(2);
+        report.Severity.Should().Be("error");
+    }
+
+    [Fact]
+    public void UncontactedPausedTrackers_DoNotCreateAnOutage_AndClientFailuresStaySeparate()
+    {
+        var uncontacted = new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "paused",
+            TorrentHash = "hash",
+            Tracker = "tracker.example",
+            TrackerStatus = 0,
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed"
+        };
+        OperationalIssueMonitor.TrackerAccountingIssues([uncontacted]).Should().BeEmpty();
+        var failures = new[] { "client-a", "client-b" }.SelectMany(client => new[] { "first.example", "second.example" }
+            .Select(host => new Torrentarr.Core.Models.ProtectionDecision
+            {
+                ClientInstanceId = client,
+                TorrentHash = host,
+                Tracker = host,
+                TrackerStatus = 4,
+                TrackerMessage = "Host not found",
+                State = "unknown",
+                UnknownReason = "tracker-accounting-unconfirmed"
+            }));
+        OperationalIssueMonitor.TrackerAccountingIssues(failures).Should().HaveCount(2)
+            .And.OnlyContain(r => r.Code == "automation.client-network");
+    }
+
     [Theory]
     [InlineData("fresh", true)]
     [InlineData("failed", false)]

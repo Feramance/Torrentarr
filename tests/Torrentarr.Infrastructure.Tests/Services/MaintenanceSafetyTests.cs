@@ -20,6 +20,140 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public sealed class MaintenanceSafetyTests : IDisposable
 {
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TrackerCauseReplacesOldAccountingAndDeadlineAlertsWithoutClearingProtection(bool network)
+    {
+        var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.Ratio = 0;
+        torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
+        var hosts = network ? new[] { "first.example", "second.example" } : new[] { "first.example" };
+        ClientConfig.Trackers = hosts.Select(host => new TrackerConfig
+        {
+            Uri = host,
+            Protection = new() { Enabled = true, Policy = "onlyencodes" }
+        }).ToList();
+        var trackers = hosts.Select(host => new TorrentTracker
+        {
+            Url = "https://" + host + "/announce",
+            Status = 4,
+            Msg = network ? "Host not found" : "You already have 3 peers on this torrent. Ignoring."
+        }).ToList();
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
+        var since = DateTime.UtcNow.AddHours(-1);
+        _db.OperationalIssues.Add(new()
+        {
+            Code = "automation.protection",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "torrent",
+            SubjectId = torrent.Hash,
+            FirstObserved = since,
+            LastObserved = since
+        });
+        foreach (var host in hosts)
+            _db.OperationalIssues.Add(new()
+            {
+                Code = "automation.tracker-accounting",
+                Category = "automation",
+                ClientInstance = "one",
+                SubjectType = "tracker",
+                SubjectId = host,
+                FirstObserved = since,
+                LastObserved = since
+            });
+        await _db.SaveChangesAsync();
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await Inspect(automation, default);
+        automation.GetStatus().ProtectionIssues.Should().ContainSingle();
+        await monitor.InspectAsync(default);
+        var rootCode = network ? "automation.client-network" : "automation.tracker-peer-limit";
+        (await _db.OperationalIssues.AsNoTracking().CountAsync(i => i.Category == "automation" && i.ResolvedAt == null))
+            .Should().Be(hosts.Length + 2, "old alerts remain visible during the replacement's display grace period");
+        await _db.OperationalIssues.Where(i => i.Code == rootCode).ExecuteUpdateAsync(s => s.SetProperty(i => i.FirstObserved, since));
+        await monitor.InspectAsync(default);
+        var active = await _db.OperationalIssues.AsNoTracking().Where(i => i.Category == "automation" && i.ResolvedAt == null).ToListAsync();
+        active.Should().ContainSingle().Which.Code.Should().Be(rootCode);
+        active[0].Severity.Should().Be("error");
+        active[0].Evidence!.AffectedTorrents.Should().Be(1);
+        var history = await _db.OperationalIssues.AsNoTracking().Where(i => i.Category == "automation" && i.ResolvedAt != null).ToListAsync();
+        history.Should().HaveCount(hosts.Length + 1).And.OnlyContain(i => i.Resolution!.Contains("Consolidated"));
+        _seeding.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
+        foreach (var tracker in trackers) { tracker.Status = 2; tracker.Msg = ""; }
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+        await Inspect(automation, default);
+        await monitor.InspectAsync(default);
+        active = await _db.OperationalIssues.AsNoTracking().Where(i => i.Category == "automation" && i.ResolvedAt == null).ToListAsync();
+        active.Should().HaveCount(hosts.Length).And.OnlyContain(i => i.Code == "automation.protection",
+            "after announces recover, independent unmet tracker obligations must remain visible");
+        var recovered = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == rootCode);
+        recovered.Resolution.Should().Be("Verified recovery");
+        _seeding.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task ExpectedUncontactedTrackerReplacesOldOutageWithoutClaimingSeedingCredit()
+    {
+        var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.Ratio = 0;
+        torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
+        ClientConfig.Trackers = [new() { Uri = "tracker.example", Protection = new() { Enabled = true, MinimumSeedHours = 192 } }];
+        List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 0 }];
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
+        _db.OperationalIssues.Add(new()
+        {
+            Code = "automation.tracker-accounting",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = "tracker.example",
+            LastObserved = DateTime.UtcNow.AddMinutes(-1)
+        });
+        await _db.SaveChangesAsync();
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await Inspect(automation, default);
+        await monitor.InspectAsync(default);
+        var old = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.tracker-accounting");
+        old.ResolvedAt.Should().NotBeNull();
+        old.Resolution.Should().Contain("HnR protection remains active");
+        _seeding.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OldClientUnavailablePreviewRequiresSuccessfulFreshInventory(bool fails)
+    {
+        _db.OperationalIssues.Add(new()
+        {
+            Code = "maintenance.preview.client-unavailable",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "preview",
+            SubjectId = "OrphanScan",
+            LastObserved = DateTime.UtcNow.AddMinutes(-1)
+        });
+        await _db.SaveChangesAsync();
+        if (fails) _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("Client unavailable"));
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        var reporter = new Mock<IOperationalIssueReporter>();
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter.Object, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await Inspect(automation, default);
+        await monitor.InspectAsync(default);
+        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "maintenance.preview.client-unavailable"), It.IsAny<CancellationToken>()),
+            fails ? Times.Never() : Times.Once());
+    }
+
+    [Theory]
     [InlineData(MaintenanceOperation.CategoryReconcile)]
     [InlineData(MaintenanceOperation.AutomaticManagement)]
     public async Task OrganizationCannotBypassOutstandingTrackerObligations(MaintenanceOperation operation)

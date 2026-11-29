@@ -272,11 +272,14 @@ public sealed class MaintenanceInspectionStatus
 
 public sealed class TorrentAutomationStatus
 {
+    public List<ProtectionIssueSummary>? ProtectionIssues { get; init; }
     public List<TorrentAutomationIssue> TrackerIssues { get; init; } = [];
     public List<ProtectionDecision> Protection { get; init; } = [];
     public List<MaintenanceRecoveryStatus> Recovery { get; init; } = [];
     public List<MaintenanceInspectionStatus> Inspections { get; init; } = [];
 }
+
+public sealed record ProtectionIssueSummary(string ClientInstanceId, string Code, string Subject, string Title, int AffectedTorrents);
 
 public sealed record RecycleEntry(string Key, string ClientInstanceId, string Source, string Destination,
     DateTimeOffset RecycledAt, string State, string? TorrentHash = null);

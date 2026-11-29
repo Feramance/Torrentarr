@@ -31,17 +31,81 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         }
     }
 
+    private static bool AccountingBlocked(ProtectionDecision p) => p.State == "unknown"
+        && p.UnknownReason == "tracker-accounting-unconfirmed" && !string.IsNullOrWhiteSpace(p.Tracker);
+
+    private static bool DeadlineRisk(ProtectionDecision p) => p.DeadlineRisk is "warning" or "critical" or "unachievable";
+    private static bool SeparateProtectionRisk(ProtectionDecision p) => p.NativeStopLimitRisk || p.StoragePauseRisk
+        || DeadlineRisk(p) && !AccountingBlocked(p);
+    private static bool NeedsAccountingAttention(ProtectionDecision p) => p.TrackerStatus == 4
+        || !string.IsNullOrWhiteSpace(p.TrackerMessage) || DeadlineRisk(p);
+
+    private static bool NetworkFailure(ProtectionDecision p) => !string.IsNullOrWhiteSpace(p.Tracker) && p.TrackerStatus == 4 && new[]
+    {
+        "host not found", "could not resolve", "name or service not known", "name resolution",
+        "no such host", "network is unreachable", "no route to host", "timed out"
+    }.Any(message => p.TrackerMessage?.Contains(message, StringComparison.OrdinalIgnoreCase) == true);
+
+    private static bool NetworkDependent(ProtectionDecision p) => NetworkFailure(p)
+        || AccountingBlocked(p) && string.IsNullOrWhiteSpace(p.TrackerMessage);
+
     internal static IEnumerable<OperationalIssueReport> TrackerAccountingIssues(IEnumerable<ProtectionDecision> decisions)
-        => decisions.Where(p => p.State == "unknown" && p.UnknownReason == "tracker-accounting-unconfirmed"
-                && !string.IsNullOrWhiteSpace(p.Tracker))
+    {
+        foreach (var client in decisions.GroupBy(p => p.ClientInstanceId))
+        {
+            var networkHosts = client.Where(NetworkFailure).Select(p => p.Tracker).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            // A tracker outage alone does not establish a client-wide connectivity problem.
+            if (networkHosts.Count >= 2)
+                yield return AccountingIssue(client.Where(p => networkHosts.Contains(p.Tracker)
+                        && NetworkDependent(p)),
+                    "automation.client-network", "Torrent client cannot reach multiple trackers", "client", client.Key,
+                    "Check DNS, VPN/proxy and interface binding on the torrent-client host. Verify successful tracker announces; keep affected torrents protected.");
+            foreach (var tracker in client.Where(p => AccountingBlocked(p) && (networkHosts.Count < 2 || !networkHosts.Contains(p.Tracker)
+                || !NetworkDependent(p))).GroupBy(p => p.Tracker))
+            {
+                // Uncontacted/refreshing trackers on paused torrents are not evidence of an outage.
+                if (!tracker.Any(NeedsAccountingAttention)) continue;
+                var peerLimit = tracker.Any(p => p.TrackerMessage?.Contains("peers on this torrent", StringComparison.OrdinalIgnoreCase) == true
+                    || p.TrackerMessage?.Contains("peer limit", StringComparison.OrdinalIgnoreCase) == true);
+                var registration = tracker.Any(p => SeedingService.TrackerMessageIndicatesDead(p.TrackerMessage)
+                    || p.TrackerMessage?.Contains("torrent has been deleted", StringComparison.OrdinalIgnoreCase) == true
+                    || p.TrackerMessage?.Contains("torrent does not exist", StringComparison.OrdinalIgnoreCase) == true);
+                yield return AccountingIssue(tracker,
+                    peerLimit ? "automation.tracker-peer-limit" : registration ? "automation.tracker-registration" : "automation.tracker-accounting",
+                    peerLimit ? "Tracker peer limit is blocking announces" : registration ? "Tracker registration needs attention" : "Tracker accounting is unavailable",
+                    "tracker", tracker.Key,
+                    peerLimit ? "Review duplicate sessions in other torrent clients and tracker peer limits. Keep protected copies available; verify a successful announce before clearing HnR protection."
+                        : registration ? "Check the affected torrents on this tracker. Deleted or unregistered torrents need tracker-side review; do not remove protected data based on this message alone."
+                        : "Check the tracker response and client connectivity, then verify successful announces. Client seeding counters alone cannot establish tracker credit.");
+            }
+        }
+    }
+
+    internal static IEnumerable<OperationalIssueReport> ProtectionIssues(IEnumerable<ProtectionDecision> decisions)
+        => decisions.Where(SeparateProtectionRisk)
             .GroupBy(p => new { p.ClientInstanceId, p.Tracker })
-            .Select(group => new OperationalIssueReport("automation.tracker-accounting", "automation", "Tracker accounting is unavailable",
-                $"Tracker={group.Key.Tracker}; affected torrents={group.Select(p => p.TorrentHash).Distinct().Count()}; "
-                    + string.Join("; ", group.Select(p => DiagnosticText.Safe(p.TrackerMessage)).Where(m => m.Length > 0).Distinct().Take(3))
-                    + ". Client seeding counters do not establish tracker credit while announces fail.",
-                "Check DNS, VPN/proxy and network settings on the torrent-client host, then verify successful tracker announces. Keep torrents protected.",
-                ClientInstance: group.Key.ClientInstanceId, SubjectType: "tracker", SubjectId: group.Key.Tracker,
-                Severity: "warning", Target: "maintenance"));
+            .Select(group => AccountingIssue(group, "automation.protection", "Tracker obligation may be at risk",
+                group.Key.Tracker.Length > 0 ? "tracker" : "client", group.Key.Tracker.Length > 0 ? group.Key.Tracker : group.Key.ClientInstanceId,
+                "Review the affected torrents' tracker rules, deadlines, storage pauses and native seeding limits in Manage. Preserve them until their obligations are verified."));
+
+    private static OperationalIssueReport AccountingIssue(IEnumerable<ProtectionDecision> source, string code, string title,
+        string subjectType, string subjectId, string remediation)
+    {
+        var rows = source.ToArray();
+        var torrents = rows.Select(p => p.TorrentHash).Distinct(StringComparer.OrdinalIgnoreCase).Count();
+        var trackers = string.Join(", ", rows.Select(p => p.Tracker).Distinct(StringComparer.OrdinalIgnoreCase));
+        var messages = string.Join("; ", rows.Select(p => DiagnosticText.Safe(p.TrackerMessage)).Where(m => m.Length > 0).Distinct().Take(3));
+        var risks = rows.Where(DeadlineRisk).Select(p => p.TorrentHash).Distinct(StringComparer.OrdinalIgnoreCase).Count();
+        var examples = rows.OrderByDescending(p => p.DeadlineRisk is "critical" or "unachievable")
+            .DistinctBy(p => p.TorrentHash, StringComparer.OrdinalIgnoreCase).Take(5).ToArray();
+        return new(code, "automation", title,
+            $"Trackers={trackers}; affected torrents={torrents}; {messages}. {risks} torrent(s) have HnR deadline risks. Torrents with unmet or unverified HnR obligations remain protected.",
+            remediation, ClientInstance: rows[0].ClientInstanceId, SubjectType: subjectType, SubjectId: subjectId,
+            Severity: rows.Any(p => p.DeadlineRisk is "critical" or "unachievable") ? "error" : "warning", Target: "maintenance",
+            Evidence: new IssueEvidence(AffectedTorrents: torrents,
+                Files: examples.Select(p => new MaintenanceDiagnosticExample(p.TorrentHash, p.TorrentName, null, null)).ToArray(),
+                Detail: string.Join("\n", examples.Select(p => $"{p.TorrentName}: tracker={p.Tracker}; state={p.State}; {p.SeedAccountingDescription()}; deadline={p.Deadline:O}; risk={p.DeadlineRisk}; native stop risk={p.NativeStopLimitRisk}; storage pause={p.StoragePauseRisk}; {DiagnosticText.Safe(p.TrackerMessage)}"))));
+    }
 
     internal static bool CanResolveHnrDeferral(OperationalIssue issue, TorrentAutomationStatus status)
     {
@@ -135,9 +199,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 current.Add(new("automation.tracker", "automation", "Tracker reports a torrent problem", $"Torrent={tracker.TorrentName}; hash={tracker.TorrentHash}; client={tracker.ClientInstanceId}; added={tracker.AddedOn}; {tracker.Reason}", "Inspect tracker status and protection settings before taking action.", ClientInstance: tracker.ClientInstanceId, SubjectType: "torrent", SubjectId: tracker.TorrentHash, Severity: "warning", Target: "maintenance"));
             foreach (var recovery in state.Recovery.Where(r => r.Stage is not ("new" or "checked")))
                 current.Add(new("automation.recovery", "automation", "Torrent recovery is pending", $"Torrent={recovery.TorrentName}; hash={recovery.TorrentHash}; operation={recovery.Operation}; stage={recovery.Stage}; attempts={recovery.Attempts}; failure since={recovery.FailureSince:O}; {recovery.Reason}", "Inspect the recovery status and storage access; do not remove protection evidence.", ClientInstance: recovery.ClientInstanceId, SubjectType: "torrent", SubjectId: recovery.TorrentHash, Severity: "warning", Target: "maintenance"));
-            foreach (var group in state.Protection.Where(p => p.NativeStopLimitRisk || p.StoragePauseRisk || p.DeadlineRisk is "warning" or "critical" or "unachievable").GroupBy(p => new { p.ClientInstanceId, p.TorrentHash }))
-                current.Add(new("automation.protection", "automation", "Tracker obligation may be at risk", $"Hash={group.Key.TorrentHash}; {string.Join("; ", group.Select(p => $"{p.TorrentName}: tracker={p.Tracker}, state={p.State}, {p.SeedAccountingDescription()}, deadline={p.Deadline:O}, recovery deadline={p.LatestRecoveryStart:O}, risk={p.DeadlineRisk}, native stop risk={p.NativeStopLimitRisk}. {p.Reason}"))}", "Review tracker protection and seeding limits in Manage; preserve the torrent while obligations remain.", ClientInstance: group.Key.ClientInstanceId, SubjectType: "torrent", SubjectId: group.Key.TorrentHash,
-                    Severity: group.Any(p => p.DeadlineRisk is "critical" or "unachievable") ? "error" : "warning", Target: "maintenance"));
+            current.AddRange(ProtectionIssues(state.Protection));
             foreach (var inspection in state.Inspections)
                 if (inspection.ConsecutiveFailures > 0 || inspection.LastSucceededAt.HasValue)
                     await Observe(new("automation.inspection", "system", "Torrent protection inspection is unavailable", $"Client={inspection.ClientInstanceId}; consecutive inspection failures={inspection.ConsecutiveFailures}; last success={inspection.LastSucceededAt:O}; next attempt={inspection.NextAttempt:O}. Previous protection evidence is retained. Failure={inspection.LastError ?? "No failure detail supplied by this inspection implementation."}", "Check client connectivity and tracker access before retrying.", ClientInstance: inspection.ClientInstanceId, Target: "maintenance"), inspection.ConsecutiveFailures > 0, ct);
@@ -150,11 +212,42 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             foreach (var old in removalDeferrals.Where(i => CanResolveHnrDeferral(i, state)))
                 await issues.ResolveAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation,
                     old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target), ct);
-            var previous = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && inspected.Contains(i.ClientInstance) && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.protection" || i.Code == "automation.tracker-accounting")).ToListAsync(ct);
+            var previous = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && inspected.Contains(i.ClientInstance) && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.protection" || i.Code == "automation.tracker-accounting" || i.Code == "automation.client-network" || i.Code == "automation.tracker-peer-limit" || i.Code == "automation.tracker-registration")).ToListAsync(ct);
             foreach (var old in previous.Where(i => state.Inspections.Any(s => s.ClientInstanceId == i.ClientInstance && s.LastSucceededAt > new DateTimeOffset(i.LastObserved, TimeSpan.Zero)) && !current.Any(r => r.Code == i.Code && r.ClientInstance == i.ClientInstance && r.SubjectId == i.SubjectId)))
-                await issues.ResolveAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation, old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target), ct);
+            {
+                var report = new OperationalIssueReport(old.Code, old.Category, old.Title, old.Impact, old.Remediation, old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target);
+                var blocked = state.Protection.Where(p => p.ClientInstanceId == old.ClientInstance
+                    && (old.Code == "automation.protection"
+                        ? (old.SubjectType == "torrent" ? p.TorrentHash == old.SubjectId
+                            : old.SubjectType == "tracker" ? p.Tracker == old.SubjectId : p.Tracker.Length == 0)
+                            && (DeadlineRisk(p) || p.NativeStopLimitRisk || p.StoragePauseRisk)
+                        : old.Code is "automation.tracker-accounting" or "automation.tracker-peer-limit" or "automation.tracker-registration"
+                            && p.Tracker == old.SubjectId && AccountingBlocked(p))).ToArray();
+                if (blocked.Length > 0)
+                {
+                    var networkHosts = state.Protection.Where(p => p.ClientInstanceId == old.ClientInstance && NetworkFailure(p))
+                        .Select(p => p.Tracker).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                    var replacements = current.Where(r => r.ClientInstance == old.ClientInstance
+                        && (r.Code == "automation.protection" && blocked.Any(p => SeparateProtectionRisk(p)
+                                && (p.Tracker == r.SubjectId || p.Tracker.Length == 0 && r.SubjectType == "client"))
+                            || r.Code is "automation.tracker-accounting" or "automation.tracker-peer-limit" or "automation.tracker-registration"
+                                && blocked.Any(p => AccountingBlocked(p) && p.Tracker == r.SubjectId)
+                            || r.Code == "automation.client-network" && networkHosts.Length >= 2
+                                && blocked.Any(p => networkHosts.Contains(p.Tracker, StringComparer.OrdinalIgnoreCase) && NetworkDependent(p)))).ToArray();
+                    if (replacements.Length == 0 && !blocked.Any(NeedsAccountingAttention))
+                    {
+                        await issues.ConsolidateAsync(report, ct);
+                        continue;
+                    }
+                    // Keep old alerts visible until their replacement has passed the issue display grace period.
+                    if (!previous.Any(p => p.FirstObserved <= DateTime.UtcNow.AddSeconds(-30)
+                        && replacements.Any(r => r.Code == p.Code && r.ClientInstance == p.ClientInstance && r.SubjectId == p.SubjectId))) continue;
+                    await issues.ConsolidateAsync(report, ct);
+                }
+                else await issues.ResolveAsync(report, ct);
+            }
             var listingFailures = await db.OperationalIssues.AsNoTracking()
-                .Where(i => i.ResolvedAt == null && i.Code == "maintenance.preview.torrent-list-failed").ToListAsync(ct);
+                .Where(i => i.ResolvedAt == null && (i.Code == "maintenance.preview.torrent-list-failed" || i.Code == "maintenance.preview.client-unavailable")).ToListAsync(ct);
             foreach (var old in listingFailures.Where(i => automation.LastInventoryStartedAt(i.ClientInstance) > new DateTimeOffset(i.LastObserved, TimeSpan.Zero)))
                 await issues.ResolveAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation, old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target), ct);
         }

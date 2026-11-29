@@ -35,6 +35,23 @@ function subjectNoun(group: OperationalIssueGroup) {
   return "item";
 }
 
+function affectedLabel(group: OperationalIssueGroup) {
+  const trackerCause = [
+    "automation.client-network",
+    "automation.tracker-accounting",
+    "automation.protection",
+    "automation.tracker-peer-limit",
+    "automation.tracker-registration",
+  ].includes(group.code);
+  const torrents =
+    group.affected === 1
+      ? group.examples[0]?.evidence?.affectedTorrents
+      : undefined;
+  if (trackerCause)
+    return `${countLabel(group.affected, "issue")}${torrents ? ` · ${countLabel(torrents, "affected torrent")}` : ""}`;
+  return countLabel(group.affected, subjectNoun(group));
+}
+
 function subjectName(item: OperationalIssue) {
   switch (item.subjectType) {
     case "preview":
@@ -888,7 +905,7 @@ export function IssuesView({
                   {[group.arrInstance, group.clientInstance]
                     .filter(Boolean)
                     .join(" · ") || "Application"}{" "}
-                  · {countLabel(group.affected, subjectNoun(group))} ·{" "}
+                  · {affectedLabel(group)} ·{" "}
                   {state === "resolved" ? "Resolved" : "Active"}
                 </span>
                 <time dateTime={group.lastObserved}>

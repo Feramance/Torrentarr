@@ -340,7 +340,9 @@ public class SeedingServiceTests
         protection.RemainingSeedSeconds.Should().Be(54 * 3600);
         protection.DeadlineRisk.Should().Be("unachievable");
         var decision = await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.RejectedByAllowlist);
-        decision.IsExpectedPolicyDeferral().Should().BeFalse();
+        decision.IsExpectedPolicyDeferral().Should().BeTrue("refusing removal is expected; the tracker incident reports the deadline risk");
+        decision.Allowed.Should().BeFalse();
+        OperationalIssueMonitor.ProtectionIssues([protection]).Should().ContainSingle().Which.Severity.Should().Be("error");
         decision.Blockers.Should().Contain(b => b.Code == "hnr.protected.deadline-unachievable");
         decision.Reason.Should().Contain("Locally observed seed=0s").And.Contain("deadline risk=unachievable");
     }

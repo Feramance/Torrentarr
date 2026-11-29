@@ -72,6 +72,66 @@ afterEach(() => server.resetHandlers());
 afterAll(() => server.close());
 
 describe("Issues view", () => {
+  it("shows one shared network issue with affected torrents underneath", async () => {
+    const user = userEvent.setup();
+    const root = {
+      ...group,
+      id: 21,
+      code: "automation.client-network",
+      arrInstance: "",
+      clientInstance: "qBit-General",
+      title: "Torrent client cannot reach multiple trackers",
+      affected: 1,
+      impact:
+        "DNS failures affect first.example and second.example. All affected torrents remain protected.",
+    };
+    server.use(
+      http.get("/web/issues", () =>
+        HttpResponse.json({
+          available: true,
+          total: 1,
+          page: 0,
+          pageSize: 50,
+          pending: [],
+          items: [
+            {
+              ...root,
+              examples: [
+                {
+                  ...root,
+                  subjectType: "client",
+                  subjectId: "qBit-General",
+                  evidence: {
+                    affectedTorrents: 16,
+                    detail: "16 HnR deadlines remain unverified.",
+                    files: [
+                      { torrentHash: "hash", torrentName: "Torrent one" },
+                    ],
+                  },
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    render(<IssuesView />);
+    await screen.findByText("Torrent client cannot reach multiple trackers");
+    expect(
+      screen.getByText(/1 issue · 16 affected torrents/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/16 items/)).not.toBeInTheDocument();
+    await user.click(
+      screen.getByText("Torrent client cannot reach multiple trackers"),
+    );
+    expect(screen.getByText(/A shared DNS or network problem/)).toBeVisible();
+    await user.click(screen.getByText("Technical details"));
+    expect(screen.getByText("Torrent one")).toBeVisible();
+    expect(
+      screen.getByText(/16 HnR deadlines remain unverified/),
+    ).toBeVisible();
+  });
+
   it("groups issues, expands actionable details and switches inner tabs", async () => {
     const user = userEvent.setup();
     render(<IssuesView />);

@@ -252,10 +252,19 @@ public static class ManualSqliteMigrations
             CREATE UNIQUE INDEX IF NOT EXISTS IX_torrentarr_issue_alert_events_IssueId_OpenedAt_State
             ON torrentarr_issue_alert_events (IssueId, OpenedAt, State);
             """);
+        // Replace older trigger definitions atomically when incident classification changes.
+        using var transaction = db.Database.BeginTransaction();
+        db.Database.ExecuteSqlRaw("""
+            DROP TRIGGER IF EXISTS torrentarr_issue_alert_insert;
+            DROP TRIGGER IF EXISTS torrentarr_issue_alert_reopen;
+            DROP TRIGGER IF EXISTS torrentarr_issue_alert_resolve;
+            """);
         db.Database.ExecuteSqlRaw("""
             CREATE TRIGGER IF NOT EXISTS torrentarr_issue_alert_insert
             AFTER INSERT ON torrentarr_operational_issues
-            WHEN NEW.Code IN ('worker.lifecycle', 'automation.protection', 'import.scan', 'import.ownership', 'import.history')
+            WHEN NEW.Code IN ('worker.lifecycle', 'automation.protection', 'automation.tracker-accounting', 'automation.client-network',
+                'automation.tracker-peer-limit', 'automation.tracker-registration', 'import.scan', 'import.ownership', 'import.history')
+                AND COALESCE(NEW.Resolution, '') NOT LIKE 'Consolidated%'
             BEGIN
                 INSERT INTO torrentarr_issue_alert_events (IssueId, OpenedAt, ObservedAt, State, Code, Severity, Instance)
                 VALUES (NEW.Id, NEW.FirstObserved, NEW.FirstObserved, 'opened', NEW.Code, NEW.Severity,
@@ -269,7 +278,8 @@ public static class ManualSqliteMigrations
             CREATE TRIGGER IF NOT EXISTS torrentarr_issue_alert_reopen
             AFTER UPDATE ON torrentarr_operational_issues
             WHEN OLD.ResolvedAt IS NOT NULL AND NEW.ResolvedAt IS NULL
-                AND NEW.Code IN ('worker.lifecycle', 'automation.protection', 'import.scan', 'import.ownership', 'import.history')
+                AND NEW.Code IN ('worker.lifecycle', 'automation.protection', 'automation.tracker-accounting', 'automation.client-network',
+                    'automation.tracker-peer-limit', 'automation.tracker-registration', 'import.scan', 'import.ownership', 'import.history')
             BEGIN
                 INSERT OR IGNORE INTO torrentarr_issue_alert_events (IssueId, OpenedAt, ObservedAt, State, Code, Severity, Instance)
                 VALUES (NEW.Id, NEW.FirstObserved, NEW.FirstObserved, 'opened', NEW.Code, NEW.Severity,
@@ -280,6 +290,7 @@ public static class ManualSqliteMigrations
             CREATE TRIGGER IF NOT EXISTS torrentarr_issue_alert_resolve
             AFTER UPDATE ON torrentarr_operational_issues
             WHEN OLD.ResolvedAt IS NULL AND NEW.ResolvedAt IS NOT NULL
+                AND COALESCE(NEW.Resolution, '') NOT LIKE 'Consolidated%'
                 AND EXISTS (SELECT 1 FROM torrentarr_issue_alert_events
                     WHERE IssueId = NEW.Id AND OpenedAt = NEW.FirstObserved AND State = 'opened')
             BEGIN
@@ -289,6 +300,7 @@ public static class ManualSqliteMigrations
                     WHERE IssueId = NEW.Id AND OpenedAt = NEW.FirstObserved AND State = 'opened';
             END;
             """);
+        transaction.Commit();
     }
 
     private static void MigrateArrActivityOperations(TorrentarrDbContext db)
