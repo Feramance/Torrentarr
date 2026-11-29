@@ -92,7 +92,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             var failure = disk.Error ?? (allocation is { EnforcementFailed: true } ? allocation.BlockedReason : null);
             await Observe(new("storage.reserve", "system", "Download storage needs attention",
                 $"Client={disk.ClientInstanceId}; path={disk.Path}; free={disk.FreeBytes} bytes; reserve={disk.ThresholdBytes} bytes; failure={DiagnosticText.Safe(failure)}.",
-                "Check the monitored path, torrent client connectivity, and free space manager logs.",
+                "Check the monitored path, torrent client connectivity, and free space manager logs. Emergency storage pauses can interrupt tracker obligations; restore capacity promptly.",
                 ClientInstance: disk.ClientInstanceId, SubjectType: "storage", SubjectId: disk.Path, Severity: "warning", Target: "config"),
                 disk.Error != null || allocation is { EnforcementFailed: true }, ct);
         }
@@ -117,7 +117,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 current.Add(new("automation.tracker", "automation", "Tracker reports a torrent problem", $"Torrent={tracker.TorrentName}; hash={tracker.TorrentHash}; client={tracker.ClientInstanceId}; added={tracker.AddedOn}; {tracker.Reason}", "Inspect tracker status and protection settings before taking action.", ClientInstance: tracker.ClientInstanceId, SubjectType: "torrent", SubjectId: tracker.TorrentHash, Severity: "warning", Target: "maintenance"));
             foreach (var recovery in state.Recovery.Where(r => r.Stage is not ("new" or "checked")))
                 current.Add(new("automation.recovery", "automation", "Torrent recovery is pending", $"Torrent={recovery.TorrentName}; hash={recovery.TorrentHash}; operation={recovery.Operation}; stage={recovery.Stage}; attempts={recovery.Attempts}; failure since={recovery.FailureSince:O}; {recovery.Reason}", "Inspect the recovery status and storage access; do not remove protection evidence.", ClientInstance: recovery.ClientInstanceId, SubjectType: "torrent", SubjectId: recovery.TorrentHash, Severity: "warning", Target: "maintenance"));
-            foreach (var group in state.Protection.Where(p => p.NativeStopLimitRisk || p.DeadlineRisk is "warning" or "critical" or "unachievable").GroupBy(p => new { p.ClientInstanceId, p.TorrentHash }))
+            foreach (var group in state.Protection.Where(p => p.NativeStopLimitRisk || p.StoragePauseRisk || p.DeadlineRisk is "warning" or "critical" or "unachievable").GroupBy(p => new { p.ClientInstanceId, p.TorrentHash }))
                 current.Add(new("automation.protection", "automation", "Tracker obligation may be at risk", $"Hash={group.Key.TorrentHash}; {string.Join("; ", group.Select(p => $"{p.TorrentName}: tracker={p.Tracker}, state={p.State}, {p.SeedAccountingDescription()}, deadline={p.Deadline:O}, recovery deadline={p.LatestRecoveryStart:O}, risk={p.DeadlineRisk}, native stop risk={p.NativeStopLimitRisk}. {p.Reason}"))}", "Review tracker protection and seeding limits in Manage; preserve the torrent while obligations remain.", ClientInstance: group.Key.ClientInstanceId, SubjectType: "torrent", SubjectId: group.Key.TorrentHash,
                     Severity: group.Any(p => p.DeadlineRisk is "critical" or "unachievable") ? "error" : "warning", Target: "maintenance"));
             foreach (var inspection in state.Inspections)

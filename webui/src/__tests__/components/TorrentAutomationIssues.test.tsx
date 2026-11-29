@@ -8,6 +8,32 @@ vi.mock("../../api/client", async (importOriginal) => ({
   getTorrentAutomationStatus: vi.fn(),
 }));
 
+it("counts an emergency storage pause that interrupts HnR obligations", async () => {
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    protection: [
+      {
+        clientInstanceId: "client",
+        torrentHash: "abc",
+        torrentName: "Protected torrent",
+        tracker: "tracker.example",
+        state: "protected",
+        deadlineRisk: "none",
+        storagePauseRisk: true,
+        reason: "Emergency storage pause interrupts tracker obligations.",
+        observedSeedSeconds: 0,
+        remainingSeedSeconds: 3600,
+        localEstimate: true,
+      },
+    ],
+    recovery: [],
+    inspections: [],
+  });
+  render(<TorrentAutomationIssues clientId="client" />);
+  await screen.findByText("Protected torrent");
+  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issues");
+  expect(screen.getByText(/Emergency storage pause/)).toBeInTheDocument();
+});
+
 it("shows handled tracker rejections without counting them as issues", async () => {
   vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
     protection: [],

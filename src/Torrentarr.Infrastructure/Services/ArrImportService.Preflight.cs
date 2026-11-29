@@ -195,6 +195,7 @@ public partial class ArrImportService
                     return Held("An import command is already active for this download.");
                 foreach (var item in ready) { item.Decision.State = "pending"; item.Decision.SubmittedAt = now; }
             }
+            var importMode = ready.Length > 0 ? await ResolveProtectedImportModeAsync(torrent, arr, ct) : "Copy";
             SetPlanState(next);
             if (!await StoreImportPlanAsync(key, next, previous, ct)) return Held("Another observer owns this import decision.");
             await ObserveAsync("preflight", category, torrent.Hash, true, ct);
@@ -203,7 +204,7 @@ public partial class ArrImportService
             if (ready.Length == 0) return Held("No new eligible files: " + string.Join("; ", next.Files.Select(file => file.Reason).Where(reason => reason.Length > 0).Distinct()));
             // Claim first, then POST once. Any exception leaves a durable pending claim.
             var commandId = await client.SubmitImportAsync(new JArray(ready.Select(item => item.Payload!)),
-                arr.Torrent.RescueBlockedImports ? "Copy" : ResolveImportMode(arr, _config.Settings), ct);
+                importMode, ct);
             var claimed = JsonConvert.SerializeObject(next);
             foreach (var item in ready) item.Decision.CommandId = commandId;
             await StoreImportPlanAsync(key, next, claimed, ct);

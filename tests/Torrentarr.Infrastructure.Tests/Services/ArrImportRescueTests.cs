@@ -28,6 +28,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     private readonly Mock<ITorrentClient> _client = new();
     private readonly Mock<ITorrentClientRegistry> _registry = new();
     private readonly Mock<IOperationalIssueReporter> _issues = new();
+    private readonly Mock<ISeedingService> _protection = new();
     private readonly TestClock _clock = new();
     private readonly TorrentarrDbContext _db;
     private readonly ConcurrentQueue<JObject> _commands = new();
@@ -100,7 +101,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         { DataSource = Path.Combine(_directory, "rescue.db"), Pooling = false }.ToString()).Options);
     private ArrImportService Service(TorrentarrDbContext? db = null, SharedFileFilterService? filters = null) => new(
         NullLogger<ArrImportService>.Instance, _config, _registry.Object, db ?? _db,
-        issues: _issues.Object, sharedFilters: filters, clock: _clock);
+        issues: _issues.Object, sharedFilters: filters, clock: _clock, seedingService: _protection.Object);
     private JObject Candidate(string path, int movie, long size) => new()
     {
         ["path"] = path,
@@ -406,6 +407,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
 
     private void EnableParking()
     {
+        _protection.Setup(service => service.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), "failed torrent parking", It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var settings = _config.ArrInstances["Radarr-Movies"].Torrent;
         settings.RescueBlockedImports = false;
         settings.FailedTorrentAction = FailedTorrentRouting.Move;
@@ -416,6 +418,23 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
             new Dictionary<string, TorrentClientCategory> { ["parked"] = new() { Name = "parked" } });
         _client.Setup(client => client.SetCategoryAsync(It.IsAny<List<string>>(), "parked", It.IsAny<CancellationToken>()))
             .Callback(() => _torrent.Category = "parked").ReturnsAsync(true);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ParkingPreservesCategoryWhileHnrIsUnmetOrClearanceChanges(bool changes)
+    {
+        EnableParking();
+        if (changes)
+            _protection.SetupSequence(service => service.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), "failed torrent parking", It.IsAny<CancellationToken>()))
+                .ReturnsAsync(true).ReturnsAsync(false);
+        else
+            _protection.Setup(service => service.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), "failed torrent parking", It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+        _torrent.Category.Should().Be("movies");
+        _queueDeletes.Should().BeEmpty();
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Theory]

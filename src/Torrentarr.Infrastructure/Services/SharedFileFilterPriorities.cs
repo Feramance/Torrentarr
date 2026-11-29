@@ -1,4 +1,3 @@
-using System.Text.RegularExpressions;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
@@ -28,7 +27,6 @@ internal static class SharedFileFilterPriorities
         TorrentConfig cfg, IReadOnlyList<TorrentFileRecord> files, IReadOnlyList<TorrentFileRecord> excluded, CancellationToken ct)
     {
         var state = Read(db, torrent);
-        var options = cfg.CaseSensitiveMatches ? RegexOptions.None : RegexOptions.IgnoreCase;
         var excludedIds = excluded.Select(file => file.Index).ToHashSet();
         foreach (var owned in state.Entries.ToArray())
         {
@@ -42,7 +40,6 @@ internal static class SharedFileFilterPriorities
         }
 
         var newEntries = excluded.Where(file => file.Priority > 0
-            && FileFilterMatcher.LocalReason(file.Name, cfg, options) == null
             && !state.Entries.Any(owned => owned.Index == file.Index && owned.Name == file.Name)).ToArray();
         if (newEntries.Length > 0 && torrent.AddedOn <= 0) return false;
         state.Entries.AddRange(newEntries.Select(file => new Entry(file.Index, file.Name, file.Priority)));

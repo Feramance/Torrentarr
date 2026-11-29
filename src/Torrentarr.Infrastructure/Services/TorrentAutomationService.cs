@@ -204,8 +204,16 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                             {
                                 if (decision.State != "eligible" && (torrent.IsStopped || torrent.State.Contains("paused", StringComparison.OrdinalIgnoreCase)))
                                 {
+                                    decision.StoragePauseRisk = torrent.Tags.Split(',', StringSplitOptions.TrimEntries).Contains("qBitrr-free_space_paused")
+                                        || (_config.Settings.Tagless || !client.Capabilities.Tags)
+                                            && await db.TorrentLibrary.AsNoTracking().AnyAsync(t => t.QbitInstance == id && t.Hash == torrent.Hash && t.FreeSpacePaused, inspectionCt);
+                                    if (decision.StoragePauseRisk)
+                                        decision.Reason += " Emergency storage pause interrupts tracker obligations; restore capacity so coordinated allocation can resume the torrent.";
                                     var owner = MaintenancePersistence.Read<PauseOwnership>(db, MaintenancePersistence.Key(id, torrent.Hash, "routine-pause"));
-                                    if (!owner.Owned || owner.AddedOn != torrent.AddedOn) decision.Reason += " User/unknown pause ownership blocks automatic resume.";
+                                    if (!owner.Owned || owner.AddedOn != torrent.AddedOn)
+                                        decision.Reason += CategoryOwnershipHelper.ResolveOwningCategory(_config, torrent.Category, id) != null
+                                            ? " Protected pause will be resumed by monitored processing when storage permits."
+                                            : " Torrent is outside monitored categories; automatic resume is withheld.";
                                 }
                                 urgent |= NeedsFreshInspection(decision);
                             }
@@ -248,6 +256,6 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     }
 
     internal static bool NeedsFreshInspection(ProtectionDecision decision)
-        => decision.State == "unknown" || decision.DeadlineRisk is "warning" or "critical" or "unachievable" || decision.NativeStopLimitRisk;
+        => decision.State == "unknown" || decision.DeadlineRisk is "warning" or "critical" or "unachievable" || decision.NativeStopLimitRisk || decision.StoragePauseRisk;
 
 }

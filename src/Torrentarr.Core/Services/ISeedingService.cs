@@ -70,6 +70,9 @@ public interface ISeedingService
     /// </summary>
     Task<bool> ShouldRemoveTorrentAsync(TorrentInfo torrent, CancellationToken cancellationToken = default);
 
+    /// <summary>Structured tracker obligations; unavailable implementations cannot authorize activity changes.</summary>
+    List<ProtectionDecision> GetProtectionDecisions(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers, bool observe = false) => [];
+
     /// <summary>
     /// Check if HnR obligations allow deleting this torrent.
     /// Fetches tracker metadata and checks HnR. Returns true if deletion is allowed.

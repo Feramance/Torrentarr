@@ -81,6 +81,8 @@ public partial class ArrImportService
             if (!SameParkingPayload(expected, current) || !SeedingService.SameRemovalCandidate(expected, current!)
                 || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current!))
                 throw new IOException("The source torrent, its ownership, or its payload changed.");
+            if (_seedingService == null || !await _seedingService.HnrAllowsDeleteAsync(current!, "failed torrent parking", token))
+                throw new IOException("HnR obligations must clear before moving a torrent out of its monitored category.");
             var categories = await client.GetCategoriesAsync(token);
             if (!categories.Keys.Contains(destination, StringComparer.Ordinal))
                 throw new IOException("The configured destination does not exist on this client.");
@@ -118,6 +120,8 @@ public partial class ArrImportService
             if (!SameParkingPayload(expected, current) || current!.Category != receipt.Source
                 || !SeedingService.SameRemovalCandidate(expected, current))
                 throw new IOException("The torrent changed before the category update.");
+            if (_seedingService == null || !await _seedingService.HnrAllowsDeleteAsync(current!, "failed torrent parking", token))
+                throw new IOException("HnR clearance changed before the category update; preserving the source category.");
             if (!await client.SetCategoryAsync([expected.Hash], destination, token))
                 throw new IOException("The client rejected the category update.");
             await FinishParkingAsync(instance, arr, expected.ClientInstanceId, expected.Hash, receipt, queue, token);

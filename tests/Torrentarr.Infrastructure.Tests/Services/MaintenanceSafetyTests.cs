@@ -19,6 +19,52 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 [Collection(nameof(ConfigReloaderTests))]
 public sealed class MaintenanceSafetyTests : IDisposable
 {
+    [Theory]
+    [InlineData(MaintenanceOperation.CategoryReconcile)]
+    [InlineData(MaintenanceOperation.AutomaticManagement)]
+    public async Task OrganizationCannotBypassOutstandingTrackerObligations(MaintenanceOperation operation)
+    {
+        var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.Ratio = 0; torrent.AutoManaged = false;
+        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { MinimumSeedHours = 48 } }];
+        ClientConfig.Maintenance.Operations[operation.ToString()] = new() { Enabled = true, ExecutionMode = "manual" };
+        ClientConfig.Maintenance.CategoryMappings = [new() { ClientPath = "/downloads", Category = "seed" }];
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        var plan = await Preview(operation);
+        plan.Actions.Should().NotBeEmpty();
+        (await Apply(plan)).Applied.Should().Be(0);
+        _client.Verify(c => c.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        _client.Verify(c => c.SetAutomaticManagementAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EmergencyStoragePause_ReportsHnrRiskUntilActivityResumes(bool tagless)
+    {
+        _config.Settings.Tagless = tagless;
+        var torrent = AddTorrent();
+        torrent.IsPrivate = true;
+        torrent.Ratio = 0;
+        torrent.Tags = tagless ? "" : "qBitrr-free_space_paused";
+        if (tagless)
+        {
+            _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", FreeSpacePaused = true });
+            await _db.SaveChangesAsync();
+        }
+        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { MinimumSeedHours = 48 } }];
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        automation.GetStatus().Protection.Should().ContainSingle().Which.StoragePauseRisk.Should().BeTrue();
+        torrent.State = "uploading";
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+        await Inspect(automation, default);
+        automation.GetStatus().Protection.Should().ContainSingle().Which.StoragePauseRisk.Should().BeFalse();
+    }
+
     private readonly ITestOutputHelper _output;
     private readonly string _root = Path.Combine(TestPaths.TempPath, "maintenance-test-" + Guid.NewGuid().ToString("N"));
     private readonly TorrentarrConfig _config = new();
@@ -411,9 +457,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var issue = await _db.OperationalIssues.SingleOrDefaultAsync(i => i.Code == "automation.protection");
         if (accepted)
         {
-            issue.Should().BeNull();
-            automation.GetStatus().Protection.Should().ContainSingle().Which.NativeStopLimitRisk.Should().BeFalse();
-            return;
+            issue.Should().NotBeNull("an accepted request is not verified client state");
+            automation.GetStatus().Protection.Should().ContainSingle().Which.NativeStopLimitRisk.Should().BeTrue();
         }
         issue.Should().NotBeNull();
         issue!.ResolvedAt.Should().BeNull();

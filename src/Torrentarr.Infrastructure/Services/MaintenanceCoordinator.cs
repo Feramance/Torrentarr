@@ -858,6 +858,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             var item = inventory.Torrents.FirstOrDefault(i => i.Torrent.ClientInstanceId.Equals(action.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
                 && i.Torrent.Hash.Equals(action.TorrentHash, StringComparison.OrdinalIgnoreCase));
             if (item == null || !IsInScope(item.Torrent, cfg) || !IsOperationScope(item.Torrent, cfg.Maintenance, action.Operation)) return "Torrent no longer exists or is outside maintenance scope.";
+            if (action.Kind is MaintenanceActionKind.SetCategory or MaintenanceActionKind.SetAutomaticManagement or MaintenanceActionKind.ParkTorrent
+                && !await seeding.HnrAllowsDeleteAsync(item.Torrent, "maintenance interruption or policy change", ct))
+                return "HnR obligations must clear before maintenance can interrupt activity or change category protection.";
             if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent
                 && !await seeding.CanDeleteTorrentAsync(item.Torrent, "maintenance apply", ct))
                 return (await seeding.EvaluateRemovalAsync(item.Torrent, TorrentRemovalIntent.SeedingLimit, ct))?.Reason ?? "Protection service rejected removal without diagnostic evidence.";

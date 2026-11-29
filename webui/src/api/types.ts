@@ -782,6 +782,7 @@ export interface MaintenanceStatus {
     completionRisk?: string;
     deadlineRisk: string;
     nativeStopLimitRisk?: boolean;
+    storagePauseRisk?: boolean;
     localEstimate: boolean;
   }[];
   running: boolean;

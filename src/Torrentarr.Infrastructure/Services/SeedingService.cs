@@ -1054,18 +1054,14 @@ public class SeedingService : ISeedingService
         if (blocked && !unlimited)
         {
             state.AddedOn = torrent.AddedOn;
-            state.PreviousRatioLimit = torrent.RatioLimit;
-            state.PreviousTimeLimit = torrent.SeedingTimeLimit;
-            state.PreviousInactiveTimeLimit = torrent.InactiveSeedingTimeLimit;
+            // A partially applied request must not replace original limits with unlimited values.
+            if (!state.PreviousRatioLimit.HasValue || torrent.RatioLimit != -1) state.PreviousRatioLimit = torrent.RatioLimit;
+            if (!state.PreviousTimeLimit.HasValue || torrent.SeedingTimeLimit != -1) state.PreviousTimeLimit = torrent.SeedingTimeLimit;
+            if (!state.PreviousInactiveTimeLimit.HasValue || torrent.InactiveSeedingTimeLimit is not null and not -1) state.PreviousInactiveTimeLimit = torrent.InactiveSeedingTimeLimit;
             MaintenancePersistence.Write(_dbContext, key, state);
+            // Keep the risk until a subsequent client inventory confirms the requested limits.
             if (!await Set(-1, -1, torrent.InactiveSeedingTimeLimit.HasValue ? -1 : null))
                 _logger.LogWarning("Unable to clear conflicting native stop limits for {Hash}; protection remains active", torrent.Hash);
-            else
-            {
-                torrent.RatioLimit = -1;
-                torrent.SeedingTimeLimit = -1;
-                if (torrent.InactiveSeedingTimeLimit.HasValue) torrent.InactiveSeedingTimeLimit = -1;
-            }
         }
         else if (!blocked && state.PreviousRatioLimit.HasValue)
         {

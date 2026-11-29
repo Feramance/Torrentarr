@@ -14,6 +14,56 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class FreeSpaceReviewTests : IDisposable
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RoutineOwnedPause_AlsoUsesCoordinatedStorageAllocation(bool lowSpace)
+    {
+        var torrent = new TorrentInfo
+        {
+            Hash = "owned",
+            AddedOn = 1,
+            State = "pausedDL",
+            Category = "movies",
+            AmountLeft = lowSpace ? long.MaxValue : 1
+        };
+        var client = Client("one", true, torrent);
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "routine-pause"),
+            new PauseOwnership { Owned = true, AddedOn = 1 });
+        (await Service().ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(lowSpace ? 0 : 1);
+        client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), lowSpace ? Times.Never() : Times.Once());
+    }
+
+    [Theory]
+    [InlineData(false, "protected", "", true)]
+    [InlineData(true, "protected", "", false)]
+    [InlineData(false, "unknown", "", true)]
+    [InlineData(false, "eligible", "", false)]
+    [InlineData(false, "native-stop", "", false)]
+    [InlineData(false, "protected", "qBitrr-ignored", false)]
+    public async Task ProtectedUserPause_ResumesThroughSharedAllocation(bool lowSpace, string state, string tags, bool resumes)
+    {
+        var torrent = new TorrentInfo
+        {
+            Hash = "protected",
+            AddedOn = 1,
+            State = "pausedDL",
+            Category = "movies",
+            Tags = tags,
+            AmountLeft = lowSpace ? long.MaxValue : 1,
+            IsPrivate = true
+        };
+        var client = Client("one", true, torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var seeding = new Mock<Torrentarr.Core.Services.ISeedingService>();
+        seeding.Setup(s => s.GetProtectionDecisions(torrent, It.IsAny<IReadOnlyList<TorrentTracker>>(), false))
+            .Returns([new() { State = state == "native-stop" ? "protected" : state, NativeStopLimitRisk = state == "native-stop" }]);
+        var service = new FreeSpaceService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, seeding: seeding.Object);
+        var result = await service.ProcessAsync(new HashSet<string> { "movies" });
+        result.Resumed.Should().Be(resumes ? 1 : 0);
+        client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), resumes ? Times.Once() : Times.Never());
+    }
+
     private readonly TorrentarrConfig _config = new();
     private readonly Mock<ITorrentClientRegistry> _registry = new();
     private readonly Dictionary<string, ITorrentClient> _clients = new(StringComparer.OrdinalIgnoreCase);

@@ -53,7 +53,8 @@ export function TorrentAutomationIssues({ clientId }: { clientId: string }) {
         (p) =>
           p.state === "unknown" ||
           p.deadlineRisk !== "none" ||
-          p.nativeStopLimitRisk,
+          p.nativeStopLimitRisk ||
+          p.storagePauseRisk,
       ) ?? [];
   const recovery = status?.recovery?.filter(selected) ?? [];
   const trackerIssues = status?.trackerIssues?.filter(selected) ?? [];
@@ -67,6 +68,7 @@ export function TorrentAutomationIssues({ clientId }: { clientId: string }) {
     protection.filter(
       (item) =>
         item.nativeStopLimitRisk ||
+        item.storagePauseRisk ||
         ["warning", "critical", "unachievable"].includes(item.deadlineRisk),
     ).length +
     recovery.filter((item) => item.stage !== "new" && item.stage !== "checked")

@@ -13,6 +13,41 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class ProtectionLimitTests
 {
+    [Fact]
+    public async Task PartialLimitClear_PreservesOriginalLimitsUntilVerified()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new();
+        var (service, client, db) = Create(config);
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            IsPrivate = true,
+            RatioLimit = 2,
+            SeedingTimeLimit = 120,
+            InactiveSeedingTimeLimit = 30
+        };
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        torrent.RatioLimit.Should().Be(2);
+        torrent.SeedingTimeLimit.Should().Be(120, "an accepted request does not prove application");
+        service.GetProtectionDecisions(torrent, []).Should().ContainSingle().Which.NativeStopLimitRisk.Should().BeTrue();
+        // The next inventory confirms only one of the requested changes.
+        torrent.RatioLimit = -1;
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        var saved = MaintenancePersistence.Read<ProtectionObservation>(db, MaintenancePersistence.Key("client", "hash", "native-limits"));
+        saved.PreviousRatioLimit.Should().Be(2);
+        saved.PreviousTimeLimit.Should().Be(120);
+        saved.PreviousInactiveTimeLimit.Should().Be(30);
+        client.Verify(c => c.SetShareLimitsAsync("hash", -1, -1, -1, It.IsAny<CancellationToken>()), Times.Exactly(2));
+        // Risk clears only when a later inventory observes every native limit cleared.
+        torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
+        service.GetProtectionDecisions(torrent, []).Should().ContainSingle().Which.NativeStopLimitRisk.Should().BeFalse();
+        client.Verify(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>()), Times.Never());
+    }
+
     private static (SeedingService Service, Mock<ITorrentClient> Client, TorrentarrDbContext Db) Create(
         TorrentarrConfig? config = null, TimeProvider? clock = null)
     {

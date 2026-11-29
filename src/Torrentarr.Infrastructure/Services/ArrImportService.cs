@@ -1,5 +1,6 @@
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
@@ -19,6 +20,7 @@ public partial class ArrImportService : IArrImportService
     private readonly ISearchExecutor _searchExecutor;
     private readonly IOperationalIssueReporter? _issues;
     private readonly SharedFileFilterService? _sharedFilters;
+    private readonly ISeedingService? _seedingService;
     private readonly TimeProvider _rescueClock;
 
     public ArrImportService(
@@ -26,11 +28,13 @@ public partial class ArrImportService : IArrImportService
         TorrentarrConfig config,
         ITorrentClientRegistry qbitManager,
         TorrentarrDbContext dbContext,
-        ISearchExecutor? searchExecutor = null, IOperationalIssueReporter? issues = null, SharedFileFilterService? sharedFilters = null, TimeProvider? clock = null)
+        ISearchExecutor? searchExecutor = null, IOperationalIssueReporter? issues = null, SharedFileFilterService? sharedFilters = null, TimeProvider? clock = null,
+        ISeedingService? seedingService = null)
     {
         _logger = logger;
         _issues = issues;
         _sharedFilters = sharedFilters;
+        _seedingService = seedingService;
         _rescueClock = clock ?? TimeProvider.System;
         _config = config;
         _qbitManager = qbitManager;
@@ -530,9 +534,25 @@ public partial class ArrImportService : IArrImportService
     }
 
     /// <summary>
-    /// Per-Arr <c>ImportMode</c> wins; otherwise <see cref="SettingsConfig.ImportMode"/>; otherwise Auto.
+    /// Preserve source files until HnR clearance permits the configured import mode.
     /// Null/blank means the per-Arr TOML key was omitted — use Settings, not Auto.
     /// </summary>
+    internal async Task<string> ResolveProtectedImportModeAsync(TorrentInfo torrent, ArrInstanceConfig instance, CancellationToken ct)
+    {
+        var mode = ResolveImportMode(instance, _config.Settings);
+        if (instance.Torrent.RescueBlockedImports || mode.Equals("Copy", StringComparison.OrdinalIgnoreCase) || _seedingService == null)
+            return "Copy";
+        try
+        {
+            return await _seedingService.HnrAllowsDeleteAsync(torrent, "import source preservation", ct) ? mode : "Copy";
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Import will preserve source files for {Hash}: tracker clearance is unavailable", torrent.Hash);
+            return "Copy";
+        }
+    }
+
     internal static string ResolveImportMode(ArrInstanceConfig instance, SettingsConfig settings)
     {
         var perArr = instance.ImportMode?.Trim();
