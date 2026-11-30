@@ -9,6 +9,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Database.Models;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -231,18 +232,35 @@ public static class WorkerHistory
         return new(action, subject, id, label, details.ToString(Newtonsoft.Json.Formatting.None));
     }
 
-    internal static async Task<RestResponse> ExecuteAsync(RestRequest request, Func<Task<RestResponse>> execute, string? client = null)
+    private static string SafeOperation(RestRequest request)
+        => DiagnosticText.Safe($"{request.Method} {request.Resource.Split('?', '#')[0]}");
+
+    internal static async Task<RestResponse> ExecuteAsync(RestRequest request, Func<Task<RestResponse>> execute, string? client = null, CancellationToken ct = default)
     {
         var info = DescribeRequest(request, torrent: client != null);
         using var action = info == null ? null : Active(info.Summary);
         try
         {
             var response = await execute();
-            await RecordResponseAsync(info, response, client ?? "");
+            if (!ct.IsCancellationRequested && ResponseFailure.Diagnose(response, client == null ? "Arr" : "qBittorrent", SafeOperation(request)) is { } failure)
+            {
+                FailureObservation.Record(failure);
+                if (Current.Value == null) Serilog.Log.Warning("Dependency failure: {Dependency}; operation={Operation}; cause={Cause}; HTTP={Status}; transport={Transport}; retryAt={RetryAt}",
+                    failure.Dependency, failure.Operation, failure.Cause, failure.HttpStatus, failure.TransportStatus, failure.RetryAt);
+                (Current.Value?.Logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance).LogWarning("Dependency failure: {Dependency}; operation={Operation}; cause={Cause}; confidence={Confidence}; HTTP={Status}; transport={Transport}; retryAt={RetryAt}",
+                    failure.Dependency, failure.Operation, failure.Cause, failure.Confidence, failure.HttpStatus, failure.TransportStatus, failure.RetryAt);
+            }
+            else if (response.IsSuccessful) FailureObservation.Complete(client == null ? "Arr" : "qBittorrent", SafeOperation(request));
+            await RecordResponseAsync(info, response, client ?? "", ct.IsCancellationRequested, SafeOperation(request));
             return response;
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            var failure = ex is OperationCanceledException && ct.IsCancellationRequested ? null
+                : FailureDiagnostics.FromException(ex, client == null ? "Arr" : "qBittorrent", SafeOperation(request));
+            if (failure != null) FailureObservation.Record(failure);
+            var details = info == null ? null : JObject.Parse(info.Details);
+            if (failure != null && details != null) details["failure"] = JObject.FromObject(failure);
             if (info != null) await RecordAsync(new()
             {
                 Type = info.Type,
@@ -250,7 +268,7 @@ public static class WorkerHistory
                 SubjectId = CurrentSubject.Value?.Id ?? info.SubjectId,
                 RunId = CurrentSubject.Value?.RunId ?? "",
                 Summary = info.Summary,
-                Details = info.Details,
+                Details = details!.ToString(Newtonsoft.Json.Formatting.None),
                 Outcome = "unknown",
                 ClientInstance = client ?? ArrActivityTracking.ClientInstance
             });
@@ -258,7 +276,7 @@ public static class WorkerHistory
         }
     }
 
-    internal static async Task RecordResponseAsync(RequestInfo? info, RestResponse response, string client = "")
+    internal static async Task RecordResponseAsync(RequestInfo? info, RestResponse response, string client = "", bool cancelled = false, string? operation = null)
     {
         if (info == null) return;
         int? commandId = null;
@@ -273,6 +291,8 @@ public static class WorkerHistory
         if (info.Type == "torrent-add" && response.IsSuccessful && response.Content != "Ok.") outcome = "failed";
         var details = JObject.Parse(info.Details);
         details["httpStatus"] = (int)response.StatusCode;
+        if (!cancelled && ResponseFailure.Diagnose(response, client.Length == 0 ? "Arr" : "qBittorrent", operation ?? info.Type) is { } failure)
+            details["failure"] = JObject.FromObject(failure);
         if (outcome is "failed" or "unknown") details["responseStatus"] = response.ResponseStatus.ToString();
         await RecordAsync(new()
         {

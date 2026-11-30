@@ -855,7 +855,20 @@ export interface TorrentAutomationStatus {
   inspections: NonNullable<MaintenanceStatus["inspections"]>;
 }
 
+export interface FailureDiagnosis {
+  dependency: string;
+  operation: string;
+  cause: string;
+  confidence: string;
+  summary: string;
+  remediation: string;
+  httpStatus?: number | null;
+  transportStatus?: string | null;
+  retryAt?: string | null;
+}
+
 export interface IssueEvidence {
+  failure?: FailureDiagnosis | null;
   detail?: string | null;
   removal?: {
     name: string;

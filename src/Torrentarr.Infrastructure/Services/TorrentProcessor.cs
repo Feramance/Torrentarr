@@ -281,7 +281,7 @@ public class TorrentProcessor : ITorrentProcessor
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex, "Error processing torrents for category {Category}", category);
-            if (_issues != null) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(DiagnosticText.Error(ex)), cancellationToken);
+            if (_issues != null) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), cancellationToken);
             throw;
         }
     }
@@ -514,10 +514,12 @@ public class TorrentProcessor : ITorrentProcessor
             : null;
 
         var hasValidMedia = false;
+        FailureDiagnosis? validationFailure = null;
         if (Directory.Exists(contentPath))
         {
             var dirResult = await _mediaValidation.ValidateDirectoryAsync(contentPath, ct, allowlist);
             hasValidMedia = dirResult.HasValidMedia;
+            validationFailure = dirResult.Failure ?? dirResult.Results.Select(r => r.Failure).FirstOrDefault(f => f != null);
         }
         else if (File.Exists(contentPath))
         {
@@ -527,6 +529,7 @@ public class TorrentProcessor : ITorrentProcessor
             {
                 var fileResult = await _mediaValidation.ValidateFileAsync(contentPath, ct);
                 hasValidMedia = fileResult.IsValid;
+                validationFailure = fileResult.Failure;
             }
         }
         else
@@ -539,6 +542,21 @@ public class TorrentProcessor : ITorrentProcessor
 
         if (_safeDeletion == null) return;
         var removed = await _safeDeletion.RemoveTorrentAsync(torrent.ClientInstanceId, torrent.Hash, true, ct);
+        if (validationFailure != null)
+        {
+            _logger.LogWarning("Post-import cleanup for {Hash}: removed={Removed}; inspection cause={Cause}; {Summary}; existing AutoDelete policy applied",
+                torrent.Hash, removed.Success, validationFailure.Cause, validationFailure.Summary);
+            await WorkerHistory.RecordAsync(new()
+            {
+                Type = "media-validation",
+                SubjectType = "torrent",
+                SubjectId = torrent.Hash,
+                ClientInstance = torrent.ClientInstanceId,
+                Summary = removed.Success ? "Post-import cleanup removed torrent after failed inspection" : "Post-import cleanup was blocked after failed inspection",
+                Outcome = "unknown",
+                Details = System.Text.Json.JsonSerializer.Serialize(new { failure = validationFailure, cleanupSucceeded = removed.Success, policy = "AutoDelete" })
+            });
+        }
         if (!removed.Success)
         {
             _logger.LogInformation("Post-import cleanup blocked for {Hash}: {Reason}", torrent.Hash, removed.Error);
@@ -554,6 +572,7 @@ public class TorrentProcessor : ITorrentProcessor
 
     private async Task ProcessObservedTorrentAsync(TorrentInfo torrent, string category, TorrentProcessingStats stats, CancellationToken ct)
     {
+        using var failureObservation = FailureObservation.Begin();
         using var logScope = _logger.BeginScope(new Dictionary<string, object>
         {
             ["ClientInstance"] = torrent.ClientInstanceId,
@@ -583,7 +602,7 @@ public class TorrentProcessor : ITorrentProcessor
             }
             catch (Exception refreshError) when (refreshError is not OperationCanceledException)
             {
-                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(refreshError)), ct);
+                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(refreshError)).WithFailure(refreshError, "torrent client", "refresh inventory"), ct);
                 throw;
             }
             if (inventory != null && !inventory.Any(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)))
@@ -594,12 +613,12 @@ public class TorrentProcessor : ITorrentProcessor
                 if (_issues != null) await _issues.ResolveAsync(issue, ct);
                 return;
             }
-            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)), ct);
+            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
             throw;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)), ct);
+            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
             throw;
         }
     }
@@ -2062,7 +2081,7 @@ public class TorrentProcessor : ITorrentProcessor
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    _logger.LogWarning(ex, "qBittorrent rejected file filtering for [{Name}] ({Hash}); will retry", torrent.Name, torrent.Hash);
+                    _logger.LogWarning(ex, "qBittorrent file filtering could not complete for [{Name}] ({Hash}); will retry", torrent.Name, torrent.Hash);
                     return FileFilterResult.PendingResult;
                 }
 

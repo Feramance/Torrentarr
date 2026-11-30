@@ -37,6 +37,16 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                 Evidence = evidence == null ? null : evidence with
                 {
                     Detail = SafeOptional(evidence.Detail),
+                    Failure = evidence.Failure is { } failure ? failure with
+                    {
+                        Dependency = DiagnosticText.Safe(failure.Dependency),
+                        Operation = DiagnosticText.Safe(failure.Operation),
+                        Cause = DiagnosticText.Safe(failure.Cause),
+                        Confidence = DiagnosticText.Safe(failure.Confidence),
+                        Summary = DiagnosticText.Safe(failure.Summary),
+                        Remediation = DiagnosticText.Safe(failure.Remediation),
+                        TransportStatus = SafeOptional(failure.TransportStatus)
+                    } : null,
                     Removal = evidence.Removal is { } removal ? new TorrentRemovalEvidence(
                         DiagnosticText.Safe(removal.Name), DiagnosticText.Safe(removal.Category),
                         DiagnosticText.Safe(removal.Intent), SafeOptional(removal.Context),

@@ -92,6 +92,7 @@ public partial class ArrImportService
 
     public async Task<ImportResult> TriggerImportAsync(TorrentInfo torrent, string category, CancellationToken cancellationToken = default)
     {
+        using var failureObservation = FailureObservation.Begin();
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
         var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
@@ -237,7 +238,7 @@ public partial class ArrImportService
                 catch (Exception persistenceError) when (persistenceError is not OperationCanceledException)
                 { _logger.LogWarning("Import decision persistence unavailable: {Error}", DiagnosticText.Error(persistenceError)); }
             }
-            await ObserveAsync("preflight", category, torrent.Hash, false, cancellationToken, DiagnosticText.Error(ex));
+            await ObserveAsync("preflight", category, torrent.Hash, false, cancellationToken, DiagnosticText.Error(ex), error: ex);
             _logger.LogWarning("Import preflight held for {Hash}: {Error}", torrent.Hash, DiagnosticText.Error(ex));
             return Held("Import evidence or submission is unavailable; saved claims are retained.");
         }
@@ -513,6 +514,7 @@ public partial class ArrImportService
 
     private async Task<ImportRescueOutcome?> ReconcileImportPlanAsync(TorrentInfo torrent, string category, CancellationToken ct, bool allowMissing = false)
     {
+        using var failureObservation = FailureObservation.Begin();
         var key = ImportPlanReceipt.Key(torrent);
         var previous = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefaultAsync(ct);
         if (previous == null) return null;
@@ -581,7 +583,7 @@ public partial class ArrImportService
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            await ObserveAsync("confirmation", category, torrent.Hash, false, ct, DiagnosticText.Error(ex));
+            await ObserveAsync("confirmation", category, torrent.Hash, false, ct, DiagnosticText.Error(ex), error: ex);
             return ImportRescueOutcome.Pending;
         }
     }

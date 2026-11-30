@@ -41,6 +41,7 @@ public class MediaValidationResult
     public int? Width { get; set; }
     public int? Height { get; set; }
     public string? ErrorMessage { get; set; }
+    public FailureDiagnosis? Failure { get; set; }
 }
 
 public class DirectoryValidationResult
@@ -50,5 +51,6 @@ public class DirectoryValidationResult
     public int ValidFiles { get; set; }
     public int InvalidFiles { get; set; }
     public List<MediaValidationResult> Results { get; set; } = new();
+    public FailureDiagnosis? Failure { get; set; }
     public bool HasValidMedia => ValidFiles > 0;
 }

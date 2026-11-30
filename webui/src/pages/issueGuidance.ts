@@ -144,7 +144,7 @@ const maintenance: Record<string, Guidance> = {
 
 const guidance: Record<string, Guidance> = {
   "automation.client-network": [
-    "Torrent client cannot reach multiple trackers",
+    "Multiple tracker failures suggest a shared connectivity problem",
     "A shared DNS or network problem is blocking tracker accounting. Related HnR risks are included here; unmet obligations remain protected.",
     [
       "Check DNS, VPN/proxy settings and interface binding on the torrent-client host. A reachable WebUI does not prove the client can reach trackers.",
@@ -193,7 +193,7 @@ const guidance: Record<string, Guidance> = {
     "Wait for the next successful search cycle.",
   ],
   "network.internet": [
-    "Torrentarr could not verify internet connectivity",
+    "Configured connectivity checks failed",
     "Work that requires connectivity may wait.",
     [
       "Check DNS and reachability of the configured probe targets from the Torrentarr host or container.",

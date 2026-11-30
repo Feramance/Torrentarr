@@ -4,7 +4,7 @@ namespace Torrentarr.Core.Services;
 
 public sealed record IssueEvidence(string? Detail = null, string[]? Operations = null,
     int? AffectedFiles = null, int? AffectedTorrents = null, MaintenanceDiagnosticExample[]? Files = null,
-    TorrentRemovalEvidence? Removal = null);
+    TorrentRemovalEvidence? Removal = null, FailureDiagnosis? Failure = null);
 
 public sealed record TorrentRemovalEvidence(string Name, string Category, string Intent,
     string? Context, IReadOnlyList<RemovalBlocker> Blockers);
@@ -26,5 +26,16 @@ public interface IOperationalIssueReporter
 public static class OperationalIssueEvidence
 {
     public static OperationalIssueReport WithEvidence(this OperationalIssueReport report, string evidence)
-        => report with { Evidence = new IssueEvidence(Detail: evidence) };
+        => report with { Evidence = (report.Evidence ?? new IssueEvidence()) with { Detail = evidence } };
+
+    public static OperationalIssueReport WithFailure(this OperationalIssueReport report, FailureDiagnosis? failure)
+        => failure == null ? report : report with
+        {
+            Title = $"{failure.Dependency}: {failure.Summary}",
+            Remediation = failure.Remediation,
+            Evidence = (report.Evidence ?? new IssueEvidence()) with { Failure = failure }
+        };
+
+    public static OperationalIssueReport WithFailure(this OperationalIssueReport report, Exception error, string dependency, string operation)
+        => report.WithFailure(FailureDiagnostics.FromException(error, dependency, operation));
 }

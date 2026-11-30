@@ -52,11 +52,13 @@ public class MediaValidationService : IMediaValidationService
 
     public async Task<MediaValidationResult> ValidateFileAsync(string filePath, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var result = new MediaValidationResult { FilePath = filePath };
 
         if (!IsFFprobeAvailable)
         {
-            if (_issues != null) await _issues.ReportAsync(ProbeIssue.WithEvidence($"Required executable={_ffprobePath}; available={IsFFprobeAvailable}; affected media file={filePath}. Enable ffprobe auto-update or install an executable at the expected path."), cancellationToken);
+            result.Failure = FailureDiagnostics.Create("ffprobe", "validate media", "probe-execution");
+            if (_issues != null) await _issues.ReportAsync(ProbeIssue.WithFailure(result.Failure).WithEvidence($"Required executable={_ffprobePath}; available={IsFFprobeAvailable}; affected media file={filePath}. Enable ffprobe auto-update or install an executable at the expected path."), cancellationToken);
             result.IsValid = true;
             result.ErrorMessage = "ffprobe not available";
             _logger.LogTrace("ffprobe not available, skipping validation for {File}", filePath);
@@ -67,6 +69,7 @@ public class MediaValidationService : IMediaValidationService
         {
             result.IsValid = false;
             result.ErrorMessage = "File not found";
+            await ReportValidationFailureAsync(result, FailureDiagnostics.Create("storage", "read media", "storage-access"), cancellationToken);
             return result;
         }
 
@@ -110,6 +113,7 @@ public class MediaValidationService : IMediaValidationService
             {
                 result.IsValid = false;
                 result.ErrorMessage = "ffprobe returned no output";
+                await ReportValidationFailureAsync(result, FailureDiagnostics.Create("ffprobe", "validate media", "probe-execution"), cancellationToken);
                 return result;
             }
 
@@ -122,6 +126,7 @@ public class MediaValidationService : IMediaValidationService
             result.Height = probeResult.Streams?.FirstOrDefault()?.Height;
 
             if (_issues != null) await _issues.ResolveAsync(ProbeIssue, cancellationToken);
+            if (_issues != null) await _issues.ResolveAsync(FileIssue(filePath), cancellationToken);
             _probedFiles.Add(filePath);
             _logger.LogTrace("Validated media file: {File} (Format: {Format}, Duration: {Duration})",
                 filePath, result.Format, result.Duration);
@@ -131,6 +136,12 @@ public class MediaValidationService : IMediaValidationService
         {
             result.IsValid = false;
             result.ErrorMessage = ex.Message;
+            var failure = FailureDiagnostics.FromException(ex, "ffprobe", "validate media");
+            if (ex.Message.Contains("Invalid data found when processing input", StringComparison.OrdinalIgnoreCase))
+                failure = FailureDiagnostics.Create("ffprobe", "validate media", "media-rejected");
+            else if (failure.Cause == "unknown" || failure.Cause == "malformed-response")
+                failure = FailureDiagnostics.Create("ffprobe", "validate media", "probe-execution");
+            await ReportValidationFailureAsync(result, failure, cancellationToken);
 
             if (ex.Message.Contains("Invalid data found when processing input"))
             {
@@ -145,6 +156,19 @@ public class MediaValidationService : IMediaValidationService
         return result;
     }
 
+    private static OperationalIssueReport FileIssue(string path) => new("media.inspection", "automation",
+        "Media inspection could not complete", "Validation evidence is incomplete. Existing cleanup policy still applies; this failure alone does not establish torrent corruption.",
+        "Check ffprobe and storage access.", SubjectType: "file", SubjectId: path);
+
+    private async Task ReportValidationFailureAsync(MediaValidationResult result, FailureDiagnosis failure, CancellationToken ct)
+    {
+        result.Failure = failure;
+        _logger.LogWarning("Media inspection: {Summary}; cause={Cause}; file={File}; existing cleanup policy is unchanged",
+            failure.Summary, failure.Cause, DiagnosticText.Safe(result.FilePath));
+        if (_issues != null) await _issues.ReportAsync(FileIssue(result.FilePath).WithFailure(failure)
+            .WithEvidence($"File={DiagnosticText.Safe(result.FilePath)}; IsValid={result.IsValid}; {failure.Summary}"), ct);
+    }
+
     public async Task<DirectoryValidationResult> ValidateDirectoryAsync(
         string directoryPath,
         CancellationToken cancellationToken = default,
@@ -154,11 +178,21 @@ public class MediaValidationService : IMediaValidationService
 
         if (!Directory.Exists(directoryPath))
         {
+            result.Failure = FailureDiagnostics.Create("storage", "enumerate media", "storage-access");
+            if (_issues != null) await _issues.ReportAsync(FileIssue(directoryPath).WithFailure(result.Failure), cancellationToken);
             _logger.LogWarning("Directory not found: {Directory}", directoryPath);
             return result;
         }
 
-        var files = Directory.GetFiles(directoryPath, "*.*", SearchOption.AllDirectories);
+        string[] files;
+        try { files = Directory.GetFiles(directoryPath, "*.*", SearchOption.AllDirectories); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            if (_issues != null) await _issues.ReportAsync(FileIssue(directoryPath)
+                .WithFailure(ex, "storage", "enumerate media"), cancellationToken);
+            throw;
+        }
+        if (_issues != null) await _issues.ResolveAsync(FileIssue(directoryPath), cancellationToken);
         result.TotalFiles = files.Length;
 
         foreach (var file in files)
@@ -280,7 +314,7 @@ public class MediaValidationService : IMediaValidationService
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            if (_issues != null) await _issues.ReportAsync(UpdateIssue.WithEvidence($"Destination={_ffprobePath}; {DiagnosticText.Error(ex)}"), cancellationToken);
+            if (_issues != null) await _issues.ReportAsync(UpdateIssue.WithFailure(ex, "ffprobe download", "update").WithEvidence($"Destination={_ffprobePath}; {DiagnosticText.Error(ex)}"), cancellationToken);
             _logger.LogError(ex, "Failed to update ffprobe");
             return false;
         }
@@ -291,7 +325,7 @@ public class MediaValidationService : IMediaValidationService
         var startInfo = new ProcessStartInfo
         {
             FileName = _ffprobePath,
-            Arguments = $"-v quiet -print_format json -show_format -show_streams \"{filePath}\"",
+            Arguments = $"-v error -print_format json -show_format -show_streams \"{filePath}\"",
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
@@ -301,8 +335,11 @@ public class MediaValidationService : IMediaValidationService
         using var process = new Process { StartInfo = startInfo };
         process.Start();
 
-        var output = await process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var error = await process.StandardError.ReadToEndAsync(cancellationToken);
+        var outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
+        await Task.WhenAll(outputTask, errorTask);
+        var output = await outputTask;
+        var error = await errorTask;
 
         await process.WaitForExitAsync(cancellationToken);
 

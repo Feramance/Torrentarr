@@ -16,8 +16,13 @@ import {
   type NavigableTab,
 } from "../utils/navigateTab";
 
-const issueTitle = (issue: Pick<OperationalIssue, "code" | "title">) =>
-  issueGuidance(issue.code)?.[0] ?? issue.title;
+const issueTitle = (
+  issue: Pick<OperationalIssue, "code" | "title"> &
+    Partial<Pick<OperationalIssue, "evidence">>,
+) =>
+  issue.evidence?.failure
+    ? issue.title
+    : issueGuidance(issue.code)?.[0] ?? issue.title;
 
 const countLabel = (count: number, noun: string) =>
   `${count} ${noun}${count === 1 ? "" : "s"}`;
@@ -129,6 +134,7 @@ function IssueTechnicalDetails({
     item.impact,
     item.remediation,
     evidence?.detail,
+    evidence?.failure && JSON.stringify(evidence.failure),
     operations?.join(", "),
     ...Array.from(filesByTorrent, ([torrent, files]) =>
       [
@@ -144,6 +150,29 @@ function IssueTechnicalDetails({
 
   return (
     <>
+      {evidence?.failure && (
+        <div className="issue-failure">
+          <p>
+            <strong>
+              {evidence.failure.dependency}: {evidence.failure.summary}
+            </strong>
+          </p>
+          <p>
+            Operation: {evidence.failure.operation} · Cause:{" "}
+            {evidence.failure.cause} · Confidence: {evidence.failure.confidence}
+          </p>
+          <p>{evidence.failure.remediation}</p>
+          {evidence.failure.httpStatus != null && (
+            <p>HTTP status: {evidence.failure.httpStatus}</p>
+          )}
+          {evidence.failure.transportStatus && (
+            <p>Transport: {evidence.failure.transportStatus}</p>
+          )}
+          {evidence.failure.retryAt && (
+            <p>Advertised retry time: {evidence.failure.retryAt}</p>
+          )}
+        </div>
+      )}
       {!!operations?.length && (
         <p>
           <strong>Affected operations</strong> {operations.join(", ")}
@@ -346,10 +375,13 @@ function IssueDetails({
     if (loaded) void load(loaded.state, loaded.result.page);
   }, [loading, snapshot, loaded, load]);
 
-  const guidance = issueGuidance(group.code);
-  const description = guidance?.[1] ?? group.impact;
-  const checks =
-    guidance?.[2] ?? (group.remediation ? [group.remediation] : []);
+  const diagnosis =
+    group.affected === 1 ? group.examples[0]?.evidence?.failure : undefined;
+  const guidance = diagnosis ? undefined : issueGuidance(group.code);
+  const description = diagnosis?.summary ?? guidance?.[1] ?? group.impact;
+  const checks = diagnosis
+    ? [diagnosis.remediation]
+    : guidance?.[2] ?? (group.remediation ? [group.remediation] : []);
   const configAction = (issue: OperationalIssue, exactSubject: boolean) => {
     const destination: ConfigDestination = {
       client: issue.clientInstance || undefined,
@@ -866,9 +898,19 @@ export function IssuesView({
             .map((p, i) => (
               <div className="issue-row" key={`${p.report.code}-${i}`}>
                 <strong>{issueTitle(p.report)}</strong>
-                <p>{issueGuidance(p.report.code)?.[1] ?? p.report.impact}</p>
+                <p>
+                  {(p.report.evidence?.failure
+                    ? p.report.evidence.failure.summary
+                    : issueGuidance(p.report.code)?.[1]) ?? p.report.impact}
+                </p>
                 <ol>
-                  {(issueGuidance(p.report.code)?.[2] ?? [p.report.remediation])
+                  {(
+                    (p.report.evidence?.failure
+                      ? [p.report.evidence.failure.remediation]
+                      : issueGuidance(p.report.code)?.[2]) ?? [
+                      p.report.remediation,
+                    ]
+                  )
                     .filter(Boolean)
                     .map((step) => (
                       <li key={step}>{step}</li>
@@ -900,7 +942,13 @@ export function IssuesView({
                 >
                   {group.severity === "error" ? "Error" : "Warning"}
                 </span>
-                <strong>{issueTitle(group)}</strong>
+                <strong>
+                  {issueTitle(
+                    group.affected === 1 && group.examples[0]?.evidence?.failure
+                      ? group.examples[0]
+                      : group,
+                  )}
+                </strong>
                 <span>
                   {[group.arrInstance, group.clientInstance]
                     .filter(Boolean)

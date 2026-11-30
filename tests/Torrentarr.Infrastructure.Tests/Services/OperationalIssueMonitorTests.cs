@@ -81,6 +81,7 @@ public sealed class OperationalIssueMonitorTests
         }).ToArray();
         var report = OperationalIssueMonitor.TrackerAccountingIssues(decisions).Should().ContainSingle().Subject;
         report.Code.Should().Be("automation.client-network");
+        report.Evidence!.Failure!.Confidence.Should().Be("suspected");
         report.ClientInstance.Should().Be("client");
         report.SubjectType.Should().Be("client");
         report.Severity.Should().Be("error");
@@ -113,6 +114,28 @@ public sealed class OperationalIssueMonitorTests
         report.Code.Should().Be(code);
         report.Evidence!.AffectedTorrents.Should().Be(2);
         report.Severity.Should().Be("error");
+    }
+
+    [Theory]
+    [InlineData("Too many requests", "rate-limit")]
+    [InlineData("Invalid passkey", "authentication")]
+    public void TrackerAccountingRetainsIdentityAndReportsSpecificCause(string message, string cause)
+    {
+        var decision = new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "hash",
+            Tracker = "tracker.example",
+            TrackerStatus = 4,
+            TrackerMessage = message,
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed"
+        };
+        var issue = OperationalIssueMonitor.TrackerAccountingIssues([decision]).Should().ContainSingle().Subject;
+        issue.Code.Should().Be("automation.tracker-accounting");
+        issue.Evidence!.Failure!.Cause.Should().Be(cause);
+        issue.Evidence.Failure.Confidence.Should().Be("reported");
+        decision.State.Should().Be("unknown", "classification never changes protection decisions");
     }
 
     [Fact]

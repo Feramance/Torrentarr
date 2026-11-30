@@ -115,6 +115,7 @@ public static class MaintenanceRecovery
             state.Attempts++; state.RequestedAt = DateTimeOffset.UtcNow; state.RequestExpiresAt = DateTimeOffset.UtcNow.AddMinutes(cfg.RecheckTimeoutMinutes); state.TorrentName = torrent.Name; state.Stage = "requested";
             MaintenancePersistence.Write(db, key, state); transaction.Commit();
         }
+        using var failureObservation = FailureObservation.Begin();
         var accepted = await client.RecheckTorrentsAsync([torrent.Hash], ct);
         if (!accepted)
         {
@@ -122,7 +123,7 @@ public static class MaintenanceRecovery
             var state = Read(db, torrent, kind); state.Attempts--; state.Stage = "rejected";
             MaintenancePersistence.Write(db, key, state); transaction.Commit();
         }
-        return new(accepted, true, 0, accepted ? null : "Torrent client rejected the recheck.");
+        return new(accepted, true, 0, accepted ? null : "Torrent client did not confirm the recheck. " + failureObservation.Failure?.Summary);
     }
 
     public static bool IsErrorState(TorrentInfo torrent, ErrorRecoveryConfig config) => torrent.State.Equals("error", StringComparison.OrdinalIgnoreCase)

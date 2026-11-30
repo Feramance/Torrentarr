@@ -196,6 +196,7 @@ public class SearchExecutor : ISearchExecutor
 
         foreach (var plan in plans)
         {
+            using var failureObservation = FailureObservation.Begin();
             var cycle = Guid.NewGuid().ToString("N");
             var candidate = plan.Trigger;
             using var historySubject = WorkerHistory.ForSubject(candidate.Type, candidate.ArrId.ToString(), candidate.Title, candidate.Reason, cycle);
@@ -337,9 +338,9 @@ public class SearchExecutor : ISearchExecutor
                     {
                         submissionStopped = true;
                         drained = false;
-                        result.Errors.Add("Arr rejected a search submission.");
+                        result.Errors.Add(FailureObservation.Current?.Summary ?? "Search submission could not be confirmed.");
                         await history.RecordAsync(plan, "submission rejected", cycle, cancellationToken);
-                        if (_issues != null) await _issues.ReportAsync(SearchIssue(instanceName, "submission", candidate.ArrId.ToString()).WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; search API returned false; HTTP status was not supplied by the API adapter."), cancellationToken);
+                        if (_issues != null) await _issues.ReportAsync(SearchIssue(instanceName, "submission", candidate.ArrId.ToString()).WithFailure(FailureObservation.Current ?? FailureDiagnostics.Create("Arr", "search submission", "unknown")).WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; search API returned false; see structured dependency evidence when available."), cancellationToken);
                         _logger.LogInformation("SearchExecutor: search not triggered for {Title}", candidate.Title);
                     }
                 }
@@ -354,7 +355,7 @@ public class SearchExecutor : ISearchExecutor
                     if (!commandAccepted)
                         await history.RecordAsync(plan, "submission uncertain", cycle, cancellationToken);
                     if (_issues != null) await _issues.ReportAsync(SearchIssue(instanceName, commandAccepted ? "progress" : "submission", candidate.ArrId.ToString())
-                        .WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; commandAccepted={commandAccepted}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; {DiagnosticText.Error(ex)}"), cancellationToken);
+                        .WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; commandAccepted={commandAccepted}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; {DiagnosticText.Error(ex)}").WithFailure(ex, "Arr", "search"), cancellationToken);
                     break;
                 }
             }
@@ -598,13 +599,13 @@ public class SearchExecutor : ISearchExecutor
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "SearchExecutor: failed to get commands for {Name}", instanceName);
-            if (_issues != null) await _issues.ReportAsync(SearchIssue(instanceName, "capacity").WithEvidence(DiagnosticText.Error(ex)), cancellationToken);
+            if (_issues != null) await _issues.ReportAsync(SearchIssue(instanceName, "capacity").WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "search capacity"), cancellationToken);
             throw;
         }
     }
 
     private static OperationalIssueReport SearchIssue(string instance, string operation, string id = "") => new(
-        "search." + operation, "automation", operation == "capacity" ? "Search capacity could not be verified" : operation == "progress" ? "Accepted search progress could not be recorded" : "Arr rejected a search",
+        "search." + operation, "automation", operation == "capacity" ? "Search capacity could not be verified" : operation == "progress" ? "Accepted search progress could not be recorded" : "Arr search could not complete",
         operation == "progress" ? "Arr accepted the command, but local progress could not be recorded; a later retry may repeat it." : "Search submission is held back; affected candidates remain unsearched.", "Check Arr connectivity, command access and Logs before retrying.",
         ArrInstance: instance, SubjectType: "search", SubjectId: id);
 
@@ -650,7 +651,8 @@ public class SearchExecutor : ISearchExecutor
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "SearchExecutor: error triggering search for {Title}: {Message}", candidate.Title, ex.Message);
+            FailureObservation.Record(FailureDiagnostics.FromException(ex, "Arr", "search submission"));
+            _logger.LogWarning("Search submission unavailable for {Title}: {Diagnosis}", candidate.Title, DiagnosticText.Error(ex));
             return false;
         }
     }

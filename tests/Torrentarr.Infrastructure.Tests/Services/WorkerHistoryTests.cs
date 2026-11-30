@@ -9,6 +9,7 @@ using Newtonsoft.Json.Linq;
 using RestSharp;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Endpoints;
@@ -137,6 +138,29 @@ public sealed class WorkerHistoryTests : IDisposable
         var calls = 0;
         await WorkerHistory.ExecuteAsync(request, () => { calls++; return Task.FromResult(accepted); });
         calls.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task FailedMutationHistoryRetainsCauseAndRetryEvidenceWithoutResponseSecrets()
+    {
+        using var context = Begin();
+        using var observation = FailureObservation.Begin();
+        var request = new RestRequest("/api/v3/command", Method.Post).AddJsonBody(new { name = "MoviesSearch" });
+        await WorkerHistory.ExecuteAsync(request, () => Task.FromResult(new RestResponse
+        {
+            StatusCode = HttpStatusCode.TooManyRequests,
+            ResponseStatus = ResponseStatus.Completed,
+            Headers = [new HeaderParameter("Retry-After", "120")],
+            Content = "token=secret"
+        }));
+        using var db = Db();
+        var entry = await db.WorkerHistory.SingleAsync();
+        entry.Outcome.Should().Be("failed");
+        var details = JObject.Parse(entry.Details);
+        details["failure"]!["Cause"]!.Value<string>().Should().Be("rate-limit");
+        details["failure"]!["RetryAt"].Should().NotBeNull();
+        entry.Details.Should().NotContain("secret");
+        observation.Failure!.Cause.Should().Be("rate-limit");
     }
 
     [Fact]

@@ -10,7 +10,7 @@ internal static class ArrClientResponse
     internal static async Task<RestResponse> ExecuteAsync(RestClient client, RestRequest request, CancellationToken ct)
     {
         var response = await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
-            () => HttpRetryHelper.ExecuteArrAsync(client, request, ct));
+            () => HttpRetryHelper.ExecuteArrAsync(client, request, ct), ct: ct);
         await Torrentarr.Infrastructure.Services.ArrActivityTracking.RecordAcceptedAsync(request, response, ct);
         return response;
     }
@@ -24,7 +24,7 @@ internal static class ArrClientResponse
             RemoteCertificateValidationCallback = client.Options.RemoteCertificateValidationCallback
         });
         return await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
-            () => submission.ExecuteAsync(request, ct));
+            () => submission.ExecuteAsync(request, ct), ct: ct);
     }
 
     internal static void EnsureSuccess(RestResponse response, string operation)
@@ -34,7 +34,7 @@ internal static class ArrClientResponse
             throw new ArrApiException(
                 $"Arr API {operation} failed: {response.ResponseStatus}",
                 (int)response.StatusCode >= 400 ? response.StatusCode : null,
-                response.ErrorMessage);
+                response.ErrorMessage, ResponseFailure.Diagnose(response, "Arr", operation));
         }
 
         var statusCode = (int)response.StatusCode;
@@ -48,7 +48,7 @@ internal static class ArrClientResponse
         throw new ArrApiException(
             $"Arr API {operation} failed: HTTP {status}",
             statusCode != 0 ? (HttpStatusCode)statusCode : null,
-            response.ErrorMessage);
+            response.ErrorMessage, ResponseFailure.Diagnose(response, "Arr", operation));
     }
 
     internal static T DeserializeOrDefault<T>(string? content) where T : new()

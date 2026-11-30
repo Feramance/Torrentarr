@@ -80,7 +80,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                 response = await ExecuteAsync(request, ct, recordHistory: false);
             }
             return response;
-        }, Identity.InstanceId);
+        }, Identity.InstanceId, ct);
 
     private async Task<Version?> DetectVersionAsync(CancellationToken ct)
     {
@@ -95,7 +95,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                     @"^[vV]?(\d+\.\d+(?:\.\d+)?)(?:[-+].*|(?:alpha|beta|rc)\d*)?$",
                     System.Text.RegularExpressions.RegexOptions.IgnoreCase);
                 if (!match.Success || !Version.TryParse(match.Groups[1].Value, out var detectedVersion))
-                    throw new HttpRequestException("Unrecognized qBittorrent version.");
+                    throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "version probe", "malformed-response"));
                 _version = detectedVersion;
                 _versionAt = Clock.GetUtcNow();
             }
@@ -115,15 +115,18 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var response = await ExecuteAuthenticatedAsync(request, ct);
         ct.ThrowIfCancellationRequested();
         if (!response.IsSuccessful)
-            Serilog.Log.Warning("qBittorrent [{Instance}] {Operation} rejected for {Hash}: HTTP {Status}, {ResponseStatus}",
-                Identity.InstanceId, request.Resource, hash, (int)response.StatusCode, response.ResponseStatus);
+        {
+            var diagnosis = ResponseFailure.Diagnose(response, "qBittorrent", request.Resource)!;
+            Serilog.Log.Warning("qBittorrent [{Instance}] {Operation} unsuccessful for {Hash}: {Summary}; cause={Cause}; HTTP {Status}, {ResponseStatus}",
+                Identity.InstanceId, request.Resource, hash, diagnosis.Summary, diagnosis.Cause, (int)response.StatusCode, response.ResponseStatus);
+        }
         return response.IsSuccessful;
     }
 
     private static List<T> ReadInventoryList<T>(RestResponse response)
     {
         if (!response.IsSuccessful)
-            throw new HttpRequestException($"Torrent inventory request failed (HTTP {(int)response.StatusCode}).", null, response.StatusCode);
+            throw new DependencyHttpException(ResponseFailure.Diagnose(response, "qBittorrent", "inventory")!, response.ErrorException);
         try
         {
             return JsonConvert.DeserializeObject<List<T>>(response.Content ?? "")
@@ -131,7 +134,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         }
         catch (JsonException)
         {
-            throw new HttpRequestException("Torrent inventory response is not a valid array.");
+            throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "inventory", "malformed-response"));
         }
     }
 
@@ -256,12 +259,12 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
         var response = await ExecuteAuthenticatedAsync(request, ct);
         if (!response.IsSuccessful)
-            throw new HttpRequestException($"Torrent version request failed (HTTP {(int)response.StatusCode}).", null, response.StatusCode);
+            throw new DependencyHttpException(ResponseFailure.Diagnose(response, "qBittorrent", "version probe")!, response.ErrorException);
         var version = response.Content ?? "";
         if (_apiKey == null) return version;
         version = version.Trim();
         if (!IsVersionText(version))
-            throw new HttpRequestException("Unrecognized qBittorrent version.");
+            throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "version probe", "malformed-response"));
         return version;
     }
 
@@ -319,7 +322,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         // A retry could hide whether an earlier delete reached the server.
         using var scope = Serilog.Context.LogContext.PushProperty("ClientInstance", Identity.InstanceId);
         var response = await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
-            () => HttpRetryHelper.ExecuteQBitOnceAsync(_client, request, ct), Identity.InstanceId);
+            () => HttpRetryHelper.ExecuteQBitOnceAsync(_client, request, ct), Identity.InstanceId, ct);
         if (response.IsSuccessful) return true;
         ct.ThrowIfCancellationRequested();
         if ((int)response.StatusCode is >= 400 and < 500

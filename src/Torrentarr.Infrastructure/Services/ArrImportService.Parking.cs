@@ -123,13 +123,13 @@ public partial class ArrImportService
             if (_seedingService == null || !await _seedingService.HnrAllowsDeleteAsync(current!, "failed torrent parking", token))
                 throw new IOException("HnR clearance changed before the category update; preserving the source category.");
             if (!await client.SetCategoryAsync([expected.Hash], destination, token))
-                throw new IOException("The client rejected the category update.");
+                throw new IOException("The client did not confirm the category update.");
             await FinishParkingAsync(instance, arr, expected.ClientInstanceId, expected.Hash, receipt, queue, token);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)), ct);
+            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "failed torrent routing"), ct);
             _logger.LogWarning("Failed torrent category operation held for {Client}/{Hash}: {Reason}",
                 expected.ClientInstanceId, expected.Hash, DiagnosticText.Error(ex));
         }
@@ -178,7 +178,7 @@ public partial class ArrImportService
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 if (_issues != null)
-                    await _issues.ReportAsync(ParkingIssue(instance, clientId, hash).WithEvidence(DiagnosticText.Error(ex)), ct);
+                    await _issues.ReportAsync(ParkingIssue(instance, clientId, hash).WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "failed torrent routing"), ct);
             }
         }
         ct.ThrowIfCancellationRequested();

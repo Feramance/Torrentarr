@@ -7,6 +7,7 @@ import { SearchDecisionDetails } from "../components/SearchDecisionDetails";
 import { requestNavigateTab } from "../utils/navigateTab";
 
 const labels: Record<string, string> = {
+  "media-validation": "Media inspection",
   search: "Search",
   "torrent-removal": "Torrent removal",
   import: "Import",
@@ -64,6 +65,9 @@ function fieldLabel(key: string): string {
   const names: Record<string, string> = {
     httpStatus: "HTTP status",
     responseStatus: "Response status",
+    failure: "Failure diagnosis",
+    retryAt: "Advertised retry time",
+    confidence: "Diagnosis confidence",
     movieIds: "Movie IDs",
     episodeIds: "Episode IDs",
     seriesId: "Series ID",

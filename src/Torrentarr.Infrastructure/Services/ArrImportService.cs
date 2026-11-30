@@ -50,16 +50,20 @@ public partial class ArrImportService : IArrImportService
         "Check Arr connectivity, its queue, category ownership and application logs.",
         ArrInstance: CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "", SubjectType: "torrent", SubjectId: hash.ToUpperInvariant(), Target: "logs");
 
-    private async Task ObserveAsync(string operation, string category, string hash, bool success, CancellationToken ct, string? evidence = null)
+    private async Task ObserveAsync(string operation, string category, string hash, bool success, CancellationToken ct, string? evidence = null, Exception? error = null)
     {
         if (_issues == null) return;
         var issue = ImportIssue(operation, category, hash);
+        if (!success) issue = issue.WithFailure(error != null
+            ? FailureDiagnostics.FromException(error, "Arr", operation)
+            : FailureObservation.Current ?? FailureDiagnostics.Create("Arr", operation, "unknown"));
         if (success) await _issues.ResolveAsync(issue, ct); else await _issues.ReportAsync(issue.WithEvidence($"Operation={operation}; category={category}; torrent={hash}; {evidence ?? "Arr operation returned false without additional response details."}"), ct);
     }
 
     public async Task<ImportResult> TriggerImportAsync(
         string hash, string contentPath, string category, CancellationToken cancellationToken = default)
     {
+        using var failureObservation = FailureObservation.Begin();
         var arr = _config.ArrInstances.Values.FirstOrDefault(instance => instance.Category.Equals(category, StringComparison.OrdinalIgnoreCase));
         if (arr == null) return new() { Message = $"No Arr instance configured for category {category}" };
         if (arr.Type.ToLowerInvariant() is not ("radarr" or "sonarr" or "lidarr" or "readarr"))
@@ -74,6 +78,7 @@ public partial class ArrImportService : IArrImportService
     public async Task<bool> IsImportedAsync(string hash, string category, DateTimeOffset historySince,
         CancellationToken cancellationToken = default)
     {
+        using var failureObservation = FailureObservation.Begin();
         cancellationToken.ThrowIfCancellationRequested();
         var section = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
         if (section == null || !_config.ArrInstances.TryGetValue(section, out var arr)) return false;
@@ -106,7 +111,7 @@ public partial class ArrImportService : IArrImportService
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            await ObserveAsync("history", category, hash, false, cancellationToken, DiagnosticText.Error(ex));
+            await ObserveAsync("history", category, hash, false, cancellationToken, DiagnosticText.Error(ex), error: ex);
             _logger.LogWarning("Could not verify Arr import history for {Category} and {Hash}", category, hash);
             return false;
         }
@@ -136,6 +141,7 @@ public partial class ArrImportService : IArrImportService
 
     public async Task MarkAsImportedAsync(string instanceId, string hash, IEnumerable<string> tags, CancellationToken cancellationToken = default)
     {
+        using var failureObservation = FailureObservation.Begin();
         var client = _qbitManager.GetClient(instanceId);
         if (client == null || !client.Capabilities.Tags) return;
         var tagList = tags.ToList();
@@ -151,6 +157,7 @@ public partial class ArrImportService : IArrImportService
     /// </summary>
     public async Task<bool> IsCustomFormatUnmetAsync(string hash, string category, CancellationToken cancellationToken = default)
     {
+        using var failureObservation = FailureObservation.Begin();
         using var scope = _logger.BeginScope(new Dictionary<string, object>
         {
             ["Operation"] = "CustomFormatCheck",
@@ -319,6 +326,7 @@ public partial class ArrImportService : IArrImportService
     /// </summary>
     public async Task<bool> BlocklistAndReSearchAsync(string hash, string category, CancellationToken cancellationToken = default)
     {
+        using var failureObservation = FailureObservation.Begin();
         using var scope = _logger.BeginScope(new Dictionary<string, object>
         {
             ["Operation"] = "BlocklistReplacement",
@@ -361,7 +369,7 @@ public partial class ArrImportService : IArrImportService
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            await ObserveAsync("replacement", category, hash, false, cancellationToken, DiagnosticText.Error(ex));
+            await ObserveAsync("replacement", category, hash, false, cancellationToken, DiagnosticText.Error(ex), error: ex);
             _logger.LogError(ex, "Error blocklisting torrent {Hash} in {Category}", hash, category);
             return false;
         }

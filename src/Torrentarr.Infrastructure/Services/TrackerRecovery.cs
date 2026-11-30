@@ -1,6 +1,7 @@
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -22,6 +23,21 @@ internal static class TrackerRecovery
 
     internal static bool RateLimited(string? message) => Contains(message, ["rate limit", "too many requests", "too many announces"]);
 
+    internal static FailureDiagnosis Diagnose(string? message)
+    {
+        // Credential wording can contain "unregistered" without rejecting the torrent itself.
+        var cause = RateLimited(message) ? "rate-limit"
+            : Contains(message, ["passkey", "invalid auth", "invalid key", "invalid token", "authentication", "banned", "disabled account"])
+                || !RegistrationFailure(message) && Contains(message, ["unauthorized", "not authorized"]) ? "authentication"
+            : Contains(message, ["peer limit", "peers on this torrent"]) ? "peer-limit"
+            : RegistrationFailure(message) ? "registration"
+            : Contains(message, ["host not found", "could not resolve", "name or service not known", "name resolution", "no such host"]) ? "dns"
+            : Contains(message, ["timed out", "timeout"]) ? "timeout"
+            : Contains(message, ["certificate", "ssl", "tls"]) ? "tls"
+            : Contains(message, ["network is unreachable", "no route to host", "connection refused", "connection reset"]) ? "connection" : "unknown";
+        return FailureDiagnostics.Create("tracker", "announce", cause, confidence: cause == "unknown" ? "unknown" : "reported");
+    }
+
     private static DateTimeOffset? AnnounceTime(long? seconds) => seconds is > 0 and <= 253402300799
         ? DateTimeOffset.FromUnixTimeSeconds(seconds.Value) : null;
 
@@ -34,6 +50,7 @@ internal static class TrackerRecovery
         IReadOnlyList<TorrentTracker> trackers, IReadOnlyList<ProtectionDecision> decisions,
         DateTimeOffset now, bool withinBudget, CancellationToken ct)
     {
+        using var failureObservation = FailureObservation.Begin();
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-retry");
         var state = MaintenancePersistence.Read<TrackerRetryState>(db, key);
         if (state.AddedOn != torrent.AddedOn) state = new() { AddedOn = torrent.AddedOn };
@@ -110,7 +127,7 @@ internal static class TrackerRecovery
                 || config.Revision != config.LatestRevision)
             { Describe("Fresh torrent state does not permit automatic resume."); return false; }
             Describe(await client.ResumeTorrentAsync(torrent.Hash, ct)
-                ? "Resume requested; waiting for a fresh observation." : "Client rejected automatic resume.");
+                ? "Resume requested; waiting for a fresh observation." : "Client did not confirm automatic resume. " + failureObservation.Failure?.Summary);
             return false;
         }
         if (stopped || torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase)
@@ -137,10 +154,10 @@ internal static class TrackerRecovery
         try
         {
             if (!await client.ReannounceTorrentsAsync([torrent.Hash], ct))
-                state.Status = "Client rejected tracker retry; waiting for the next attempt.";
+                state.Status = "Client did not confirm tracker retry; waiting for the next attempt. " + failureObservation.Failure?.Summary;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex) { state.Status = $"Tracker retry failed ({ex.GetType().Name}); waiting for the next attempt."; }
+        catch (Exception ex) { state.Status = $"Tracker retry failed: {DiagnosticText.Error(ex)}; waiting for the next attempt."; }
         MaintenancePersistence.Write(db, key, state);
         Describe(state.Status);
         return true;

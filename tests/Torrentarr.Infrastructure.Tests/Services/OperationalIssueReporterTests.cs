@@ -35,10 +35,13 @@ public sealed class OperationalIssueReporterTests
     {
         await using var services = new ServiceCollection().BuildServiceProvider();
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, new());
-        await reporter.ReportAsync(new("test.failure", "system", "Failed", "GET https://user:secret@host/announce/passkey?token=secret", "password=secret"));
+        await reporter.ReportAsync(new("test.failure", "system", "Failed", "GET https://user:secret@host/announce/passkey?token=secret", "password=secret", Evidence: new IssueEvidence(Failure: new FailureDiagnosis(
+            "https://user:secret@host/private", "GET https://host/passkey?token=secret", "token=secret", "observed",
+            "password=secret", "cookie=secret", TransportStatus: "apikey=secret"))));
         var pending = reporter.Pending.Should().ContainSingle().Subject.Report;
         pending.Impact.Should().Contain("host").And.NotContain("secret").And.NotContain("/passkey");
         pending.Remediation.Should().NotContain("secret");
+        System.Text.Json.JsonSerializer.Serialize(pending.Evidence!.Failure).Should().NotContain("secret").And.NotContain("passkey");
     }
 
     [Fact]

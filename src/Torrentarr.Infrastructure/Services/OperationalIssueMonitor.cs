@@ -58,28 +58,29 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             if (networkHosts.Count >= 2)
                 yield return AccountingIssue(client.Where(p => networkHosts.Contains(p.Tracker)
                         && NetworkDependent(p)),
-                    "automation.client-network", "Torrent client cannot reach multiple trackers", "client", client.Key,
-                    "Check DNS, VPN/proxy and interface binding on the torrent-client host. Verify successful tracker announces; keep affected torrents protected.");
+                    "automation.client-network", "Multiple tracker failures suggest a shared connectivity problem", "client", client.Key,
+                    "Check DNS, VPN/proxy and interface binding on the torrent-client host. Verify successful tracker announces; keep affected torrents protected.").WithFailure(FailureDiagnostics.Create("tracker", "announce", "tracker-network", confidence: "suspected"));
             foreach (var tracker in client.Where(p => AccountingBlocked(p) && NeedsAccountingAttention(p) && (networkHosts.Count < 2 || !networkHosts.Contains(p.Tracker)
                 || !NetworkDependent(p))).GroupBy(p => new
                 {
                     p.Tracker,
-                    Cause = p.TrackerMessage?.Contains("peers on this torrent", StringComparison.OrdinalIgnoreCase) == true
-                        || p.TrackerMessage?.Contains("peer limit", StringComparison.OrdinalIgnoreCase) == true ? "peer-limit"
-                        : TrackerRecovery.RegistrationFailure(p.TrackerMessage) ? "registration" : "accounting"
+                    Cause = TrackerRecovery.Diagnose(p.TrackerMessage).Cause is "peer-limit" or "registration"
+                        ? TrackerRecovery.Diagnose(p.TrackerMessage).Cause : "accounting"
                 }))
             {
                 // Uncontacted/refreshing trackers on paused torrents are not evidence of an outage.
                 if (!tracker.Any(NeedsAccountingAttention)) continue;
                 var peerLimit = tracker.Key.Cause == "peer-limit";
                 var registration = tracker.Key.Cause == "registration";
+                var diagnoses = tracker.Select(p => TrackerRecovery.Diagnose(p.TrackerMessage)).DistinctBy(d => d.Cause).ToArray();
+                var diagnosis = diagnoses.Length == 1 ? diagnoses[0] : FailureDiagnostics.Create("tracker", "announce", "unknown", confidence: "unknown");
                 yield return AccountingIssue(tracker,
                     peerLimit ? "automation.tracker-peer-limit" : registration ? "automation.tracker-registration" : "automation.tracker-accounting",
                     peerLimit ? "Tracker peer limit is blocking announces" : registration ? "Tracker registration needs attention" : "Tracker accounting is unavailable",
                     "tracker", tracker.Key.Tracker,
                     peerLimit ? "Review duplicate sessions in other torrent clients and tracker peer limits. Keep protected copies available; verify a successful announce before clearing HnR protection."
                         : registration ? "Check the affected torrents on this tracker. Deleted or unregistered torrents need tracker-side review; do not remove protected data based on this message alone."
-                        : "Check the tracker response and client connectivity, then verify successful announces. Client seeding counters alone cannot establish tracker credit.");
+                        : "Check the tracker response and client connectivity, then verify successful announces. Client seeding counters alone cannot establish tracker credit.").WithFailure(diagnosis);
             }
         }
     }
@@ -142,10 +143,12 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             : [];
         await InspectConfigurationAsync(services, disks, ct);
         if (services.GetService<IConnectivityService>() is { LastChecked: not null } network)
-            await Observe(new("network.internet", "system", "Internet connectivity is unavailable", $"Last connectivity check={network.LastChecked:O}; connected={network.IsConnected}. {network.FailureReason ?? "Client reachability and configured HTTP/TCP probes did not establish connectivity; no further probe detail was supplied."}", "Check the host network, DNS and configured connectivity hosts."), !network.IsConnected, ct);
+            await Observe(new("network.internet", "system", "Configured connectivity checks failed", $"Last connectivity check={network.LastChecked:O}; connected={network.IsConnected}. {network.FailureReason ?? "Client reachability and configured HTTP/TCP probes did not establish connectivity; no further probe detail was supplied."}", "Check the host network, DNS and configured connectivity hosts."), !network.IsConnected, ct);
         if (services.GetService<ITorrentClientRegistry>() is { } clients)
             foreach (var (id, cfg) in config.GetAllTorrentClients().Where(p => !p.Value.Disabled && !string.IsNullOrWhiteSpace(p.Value.Host) && p.Value.Host != "CHANGE_ME"))
             {
+                using var failureObservation = FailureObservation.Begin();
+                FailureDiagnosis? connectionFailure = null;
                 var reachable = false;
                 var evidence = $"No registered session for '{id}'. " + ((clients as QBittorrentConnectionManager)?.GetConnectionErrors().GetValueOrDefault(id) ?? "No connection failure detail was recorded.");
                 try
@@ -160,8 +163,8 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     }
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch (Exception ex) { evidence = DiagnosticText.Error(ex); logger.LogWarning("Torrent client connectivity check failed for {Instance}: {Evidence}", id, evidence); }
-                await Observe(new("client.connection", "system", "Torrent client is disconnected", $"Client={id}; type={cfg.Type}; endpoint={DiagnosticText.Safe(cfg.Host)}:{cfg.Port}; operation=version probe; {evidence} Torrent management and ownership inspection are incomplete.", "Check the client address, credentials and network.", ClientInstance: id, Target: "config"), !reachable, ct);
+                catch (Exception ex) { connectionFailure = FailureDiagnostics.FromException(ex, "torrent client", "version probe"); evidence = DiagnosticText.Error(ex); logger.LogWarning("Torrent client connectivity check failed for {Instance}: {Evidence}", id, evidence); }
+                await Observe(new OperationalIssueReport("client.connection", "system", "Torrent client is disconnected", $"Client={id}; type={cfg.Type}; endpoint={DiagnosticText.Safe(cfg.Host)}:{cfg.Port}; operation=version probe; {evidence} Torrent management and ownership inspection are incomplete.", "Check the client address, credentials and network.", ClientInstance: id, Target: "config").WithFailure(connectionFailure ?? failureObservation.Failure), !reachable, ct);
             }
         if (services.GetService<WorkerProcessSupervisor>() is { } workers)
             foreach (var (id, state) in await workers.GetProcessStatusAsync())
@@ -178,7 +181,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             await Observe(new("storage.reserve", "system", "Download storage needs attention",
                 $"Client={disk.ClientInstanceId}; path={disk.Path}; free={disk.FreeBytes} bytes; reserve={disk.ThresholdBytes} bytes; failure={DiagnosticText.Safe(failure)}.",
                 "Check the monitored path, torrent client connectivity, and free space manager logs. Emergency storage pauses can interrupt tracker obligations; restore capacity promptly.",
-                ClientInstance: disk.ClientInstanceId, SubjectType: "storage", SubjectId: disk.Path, Severity: "warning", Target: "config"),
+                ClientInstance: disk.ClientInstanceId, SubjectType: "storage", SubjectId: disk.Path, Severity: "warning", Target: "config", Evidence: new IssueEvidence(Failure: disk.Error != null
+                    ? FailureDiagnostics.Create("storage", "measure reserve", "storage-access")
+                    : FailureDiagnostics.Create("storage", "enforce reserve", "unknown", confidence: "unknown"))),
                 disk.Error != null || allocation is { EnforcementFailed: true }, ct);
         }
         if (services.GetService<TorrentarrDbContext>() is { } storageDb)
@@ -199,7 +204,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             var state = automation.GetStatus();
             var current = TrackerAccountingIssues(state.Protection).ToList();
             foreach (var tracker in state.TrackerIssues.Where(t => t.RequiresAttention))
-                current.Add(new("automation.tracker", "automation", "Tracker reports a torrent problem", $"Torrent={tracker.TorrentName}; hash={tracker.TorrentHash}; client={tracker.ClientInstanceId}; added={tracker.AddedOn}; {tracker.Reason}", "Inspect tracker status and protection settings before taking action.", ClientInstance: tracker.ClientInstanceId, SubjectType: "torrent", SubjectId: tracker.TorrentHash, Severity: "warning", Target: "maintenance"));
+                current.Add(new("automation.tracker", "automation", "Tracker response needs attention", $"Torrent={tracker.TorrentName}; hash={tracker.TorrentHash}; client={tracker.ClientInstanceId}; added={tracker.AddedOn}; {tracker.Reason}", "Inspect tracker status and protection settings before taking action.", ClientInstance: tracker.ClientInstanceId, SubjectType: "torrent", SubjectId: tracker.TorrentHash, Severity: "warning", Target: "maintenance"));
             foreach (var recovery in state.Recovery.Where(r => r.Stage is not ("new" or "checked")))
                 current.Add(new("automation.recovery", "automation", "Torrent recovery is pending", $"Torrent={recovery.TorrentName}; hash={recovery.TorrentHash}; operation={recovery.Operation}; stage={recovery.Stage}; attempts={recovery.Attempts}; failure since={recovery.FailureSince:O}; {recovery.Reason}", "Inspect the recovery status and storage access; do not remove protection evidence.", ClientInstance: recovery.ClientInstanceId, SubjectType: "torrent", SubjectId: recovery.TorrentHash, Severity: "warning", Target: "maintenance"));
             current.AddRange(ProtectionIssues(state.Protection));

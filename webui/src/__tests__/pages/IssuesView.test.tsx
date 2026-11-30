@@ -80,7 +80,7 @@ describe("Issues view", () => {
       code: "automation.client-network",
       arrInstance: "",
       clientInstance: "qBit-General",
-      title: "Torrent client cannot reach multiple trackers",
+      title: "Multiple tracker failures suggest a shared connectivity problem",
       affected: 1,
       impact:
         "DNS failures affect first.example and second.example. All affected torrents remain protected.",
@@ -116,13 +116,17 @@ describe("Issues view", () => {
       ),
     );
     render(<IssuesView />);
-    await screen.findByText("Torrent client cannot reach multiple trackers");
+    await screen.findByText(
+      "Multiple tracker failures suggest a shared connectivity problem",
+    );
     expect(
       screen.getByText(/1 issue · 16 affected torrents/),
     ).toBeInTheDocument();
     expect(screen.queryByText(/16 items/)).not.toBeInTheDocument();
     await user.click(
-      screen.getByText("Torrent client cannot reach multiple trackers"),
+      screen.getByText(
+        "Multiple tracker failures suggest a shared connectivity problem",
+      ),
     );
     expect(screen.getByText(/A shared DNS or network problem/)).toBeVisible();
     await user.click(screen.getByText("Technical details"));
@@ -593,3 +597,43 @@ it.each([false, true])(
     }
   },
 );
+
+it("shows the observed dependency cause instead of static generic guidance", async () => {
+  const failure = {
+    dependency: "Arr",
+    operation: "POST command",
+    cause: "rate-limit",
+    confidence: "observed",
+    summary: "The dependency is throttling requests",
+    remediation: "Wait for the advertised retry time.",
+    httpStatus: 429,
+    transportStatus: "Completed",
+    retryAt: "2026-11-30T15:00:00Z",
+  };
+  const issue = {
+    ...group.examples[0],
+    code: "search.submission",
+    subjectType: "search",
+    subjectId: "42",
+    title: "Arr: The dependency is throttling requests",
+    evidence: { failure },
+  };
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: [{ ...group, code: issue.code, affected: 1, examples: [issue] }],
+      }),
+    ),
+  );
+  render(<IssuesView />);
+  await userEvent.click((await screen.findAllByText(issue.title))[0]);
+  expect(screen.getByText("HTTP status: 429")).toBeVisible();
+  expect(screen.getByText(/Confidence: observed/)).toBeVisible();
+  expect(screen.getByText(/Advertised retry time:/)).toBeVisible();
+  expect(screen.queryByText("Arr rejected a search")).not.toBeInTheDocument();
+});

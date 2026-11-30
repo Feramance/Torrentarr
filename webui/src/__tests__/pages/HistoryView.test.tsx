@@ -470,3 +470,31 @@ it("does not overlap live requests and keeps existing rows visible during loadin
   await act(async () => resolvePending(response));
   expect(screen.getAllByText(entry.summary)).toHaveLength(1);
 });
+
+it("renders structured dependency evidence while retaining the recorded outcome", async () => {
+  getHistory.mockResolvedValue({
+    ...response,
+    entries: [
+      {
+        ...entry,
+        outcome: "unknown",
+        details: JSON.stringify({
+          failure: {
+            Dependency: "qBittorrent",
+            Cause: "timeout",
+            Confidence: "observed",
+            Summary: "Completion is unconfirmed",
+          },
+        }),
+      },
+    ],
+  });
+  render(<HistoryView active />);
+  await screen.findByText("Example movie");
+  await userEvent.click(
+    screen.getByRole("button", { name: "Details", exact: true }),
+  );
+  expect(screen.getByText("Failure diagnosis")).toBeVisible();
+  expect(screen.getByText("Completion is unconfirmed")).toBeVisible();
+  expect(screen.getByText("timeout")).toBeVisible();
+});

@@ -1192,7 +1192,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task RecheckResult_DistinguishesDeferralFromClientRejection(bool busy)
+    public async Task RecheckResult_DistinguishesDeferralFromUnconfirmedResponse(bool busy)
     {
         var torrent = AddTorrent();
         if (busy) AddTorrent("checking", "checking.mkv").State = "checkingUP";
@@ -1201,7 +1201,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
         result.Success.Should().BeFalse();
         result.ContentPreserved.Should().BeTrue();
         result.Deferred.Should().Be(busy);
-        result.Error.Should().Contain(busy ? "active" : "rejected");
+        result.Error.Should().Contain(busy ? "active" : "did not confirm");
+        if (!busy) MaintenanceRecovery.Read(_db, torrent, "ErrorRecovery").Stage.Should().Be("rejected", "the workflow state is unchanged");
         MaintenanceRecovery.Read(_db, torrent, "ErrorRecovery").Attempts.Should().Be(0);
         _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), busy ? Times.Never() : Times.Once());
     }

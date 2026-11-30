@@ -56,6 +56,7 @@ public class ArrSyncService
 
     public async Task SyncAsync(string instanceName, CancellationToken ct = default)
     {
+        using var failureObservation = FailureObservation.Begin();
         using var logScope = _logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instanceName, ["Operation"] = "CatalogSync" });
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         using var history = WorkerHistory.ObserveCatalog();
@@ -113,7 +114,14 @@ public class ArrSyncService
             if (_db.Database.IsSqlite())
                 MaintenancePersistence.Write(_db, SearchCatalogState.ObservationKey(instanceName),
                     catalog with { Ready = true, At = DateTimeOffset.UtcNow.ToUnixTimeSeconds() });
-            if (_issues != null) await _issues.ResolveAsync(SyncIssue(instanceName, "catalog"), ct);
+            if (_issues != null)
+            {
+                if (failureObservation.Failure is { } failure)
+                    await _issues.ReportAsync(SyncIssue(instanceName, "catalog").WithFailure(failure)
+                        .WithEvidence("Sync finished with incomplete dependency observations; existing sync policy was applied.") with
+                    { Impact = "Synchronization finished with incomplete dependency evidence; inspect the affected operation before treating the catalog as current." }, ct);
+                else await _issues.ResolveAsync(SyncIssue(instanceName, "catalog"), ct);
+            }
             _logger.LogInformation("[{Instance}] Sync completed for {Name}; elapsed={ElapsedMs:F1}ms", instanceName, instanceName, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -122,7 +130,7 @@ public class ArrSyncService
         }
         catch (Exception ex)
         {
-            if (_issues != null) await _issues.ReportAsync(SyncIssue(instanceName, "catalog").WithEvidence(DiagnosticText.Error(ex)), ct);
+            if (_issues != null) await _issues.ReportAsync(SyncIssue(instanceName, "catalog").WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "sync"), ct);
             _logger.LogError(ex, "[{Instance}] ArrSyncService: error syncing {Type} instance {Name}", instanceName, arrConfig.Type, instanceName);
             throw;
         }
@@ -142,6 +150,7 @@ public class ArrSyncService
     /// </summary>
     public async Task SyncQueueAsync(string instanceName, CancellationToken ct = default)
     {
+        using var failureObservation = FailureObservation.Begin();
         using var logScope = _logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instanceName });
         if (!_config.ArrInstances.TryGetValue(instanceName, out var arrConfig))
         {
@@ -178,12 +187,19 @@ public class ArrSyncService
                     return;
             }
             _logger.LogInformation("Queue database sync completed for {Instance}", instanceName);
-            if (_issues != null) await _issues.ResolveAsync(SyncIssue(instanceName, "queue"), ct);
+            if (_issues != null)
+            {
+                if (failureObservation.Failure is { } failure)
+                    await _issues.ReportAsync(SyncIssue(instanceName, "queue").WithFailure(failure)
+                        .WithEvidence("Sync finished with incomplete dependency observations; existing sync policy was applied.") with
+                    { Impact = "Synchronization finished with incomplete dependency evidence; inspect the affected operation before treating the catalog as current." }, ct);
+                else await _issues.ResolveAsync(SyncIssue(instanceName, "queue"), ct);
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            if (_issues != null) await _issues.ReportAsync(SyncIssue(instanceName, "queue").WithEvidence(DiagnosticText.Error(ex)), ct);
+            if (_issues != null) await _issues.ReportAsync(SyncIssue(instanceName, "queue").WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "sync"), ct);
             _logger.LogError(ex, "ArrSyncService: error syncing queue for {Name}", instanceName);
         }
     }
