@@ -75,6 +75,50 @@ public sealed class TrackerRecoveryTests : IDisposable
         _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
     }
 
+    [Theory]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public async Task AllSupportedFailureStatusesAreRecoverable(int status)
+    {
+        _trackers[0].Status = status;
+        _trackers[0].Msg = "";
+        (await Recover(DateTimeOffset.UtcNow)).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task RateLimitHonorsAdvertisedTimeAndSharesCooldownAcrossTorrents()
+    {
+        var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        _trackers[0].Status = 2;
+        _trackers[0].Msg = "Rate limit exceeded. Please wait.; ";
+        _trackers[0].NextAnnounce = now.AddMinutes(30).ToUnixTimeSeconds();
+        _trackers[0].MinAnnounce = now.AddMinutes(5).ToUnixTimeSeconds();
+        (await Recover(now)).Should().BeFalse();
+        _decisions[0].NextTrackerRetry.Should().Be(now.AddMinutes(30));
+        (await Recover(now.AddMinutes(29))).Should().BeFalse();
+        (await Recover(now.AddMinutes(30))).Should().BeTrue();
+        _torrent.Hash = "another-torrent";
+        _trackers[0].Status = 6; _trackers[0].Msg = "Connection timed out";
+        _trackers[0].NextAnnounce = null; _trackers[0].MinAnnounce = null;
+        (await Recover(now.AddMinutes(31))).Should().BeFalse("the tracker-wide cooldown survives a different torrent and a new helper call");
+        _decisions[0].NextTrackerRetry.Should().Be(now.AddMinutes(40));
+        _torrent.ClientInstanceId = "another-client";
+        (await Recover(now.AddMinutes(31))).Should().BeTrue("clients retain independent announce cooldowns");
+    }
+
+    [Fact]
+    public async Task FailureRespectsClientMinimumAndNextAnnounceTimes()
+    {
+        var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        _trackers[0].Status = 6;
+        _trackers[0].NextAnnounce = now.AddMinutes(5).ToUnixTimeSeconds();
+        _trackers[0].MinAnnounce = now.AddMinutes(7).ToUnixTimeSeconds();
+        (await Recover(now)).Should().BeFalse();
+        _decisions[0].NextTrackerRetry.Should().Be(now.AddMinutes(7));
+        (await Recover(now.AddMinutes(7))).Should().BeTrue();
+    }
+
     [Fact]
     public async Task BudgetUnsupportedClientsAndExclusionsPreventRequests()
     {

@@ -36,18 +36,18 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
 
     private static bool DeadlineRisk(ProtectionDecision p) => p.DeadlineRisk is "warning" or "critical" or "unachievable";
     private static bool SeparateProtectionRisk(ProtectionDecision p) => p.NativeStopLimitRisk || p.StoragePauseRisk
-        || DeadlineRisk(p) && !AccountingBlocked(p);
-    private static bool NeedsAccountingAttention(ProtectionDecision p) => p.TrackerStatus == 4
-        || !string.IsNullOrWhiteSpace(p.TrackerMessage) || DeadlineRisk(p);
+        || DeadlineRisk(p) && (!AccountingBlocked(p) || !NeedsAccountingAttention(p));
+    private static bool NeedsAccountingAttention(ProtectionDecision p) => TorrentTracker.IsFailureStatus(p.TrackerStatus)
+        || !string.IsNullOrWhiteSpace(p.TrackerMessage);
 
-    private static bool NetworkFailure(ProtectionDecision p) => !string.IsNullOrWhiteSpace(p.Tracker) && p.TrackerStatus == 4 && new[]
+    private static bool NetworkFailure(ProtectionDecision p) => !string.IsNullOrWhiteSpace(p.Tracker) && (p.TrackerStatus == 6 || TorrentTracker.IsFailureStatus(p.TrackerStatus) && new[]
     {
         "host not found", "could not resolve", "name or service not known", "name resolution",
         "no such host", "network is unreachable", "no route to host", "timed out"
-    }.Any(message => p.TrackerMessage?.Contains(message, StringComparison.OrdinalIgnoreCase) == true);
+    }.Any(message => p.TrackerMessage?.Contains(message, StringComparison.OrdinalIgnoreCase) == true));
 
     private static bool NetworkDependent(ProtectionDecision p) => NetworkFailure(p)
-        || AccountingBlocked(p) && string.IsNullOrWhiteSpace(p.TrackerMessage);
+        || AccountingBlocked(p) && TorrentTracker.IsFailureStatus(p.TrackerStatus) && string.IsNullOrWhiteSpace(p.TrackerMessage);
 
     internal static IEnumerable<OperationalIssueReport> TrackerAccountingIssues(IEnumerable<ProtectionDecision> decisions)
     {
@@ -60,18 +60,23 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         && NetworkDependent(p)),
                     "automation.client-network", "Torrent client cannot reach multiple trackers", "client", client.Key,
                     "Check DNS, VPN/proxy and interface binding on the torrent-client host. Verify successful tracker announces; keep affected torrents protected.");
-            foreach (var tracker in client.Where(p => AccountingBlocked(p) && (networkHosts.Count < 2 || !networkHosts.Contains(p.Tracker)
-                || !NetworkDependent(p))).GroupBy(p => p.Tracker))
+            foreach (var tracker in client.Where(p => AccountingBlocked(p) && NeedsAccountingAttention(p) && (networkHosts.Count < 2 || !networkHosts.Contains(p.Tracker)
+                || !NetworkDependent(p))).GroupBy(p => new
+                {
+                    p.Tracker,
+                    Cause = p.TrackerMessage?.Contains("peers on this torrent", StringComparison.OrdinalIgnoreCase) == true
+                        || p.TrackerMessage?.Contains("peer limit", StringComparison.OrdinalIgnoreCase) == true ? "peer-limit"
+                        : TrackerRecovery.RegistrationFailure(p.TrackerMessage) ? "registration" : "accounting"
+                }))
             {
                 // Uncontacted/refreshing trackers on paused torrents are not evidence of an outage.
                 if (!tracker.Any(NeedsAccountingAttention)) continue;
-                var peerLimit = tracker.Any(p => p.TrackerMessage?.Contains("peers on this torrent", StringComparison.OrdinalIgnoreCase) == true
-                    || p.TrackerMessage?.Contains("peer limit", StringComparison.OrdinalIgnoreCase) == true);
-                var registration = tracker.Any(p => TrackerRecovery.RegistrationFailure(p.TrackerMessage));
+                var peerLimit = tracker.Key.Cause == "peer-limit";
+                var registration = tracker.Key.Cause == "registration";
                 yield return AccountingIssue(tracker,
                     peerLimit ? "automation.tracker-peer-limit" : registration ? "automation.tracker-registration" : "automation.tracker-accounting",
                     peerLimit ? "Tracker peer limit is blocking announces" : registration ? "Tracker registration needs attention" : "Tracker accounting is unavailable",
-                    "tracker", tracker.Key,
+                    "tracker", tracker.Key.Tracker,
                     peerLimit ? "Review duplicate sessions in other torrent clients and tracker peer limits. Keep protected copies available; verify a successful announce before clearing HnR protection."
                         : registration ? "Check the affected torrents on this tracker. Deleted or unregistered torrents need tracker-side review; do not remove protected data based on this message alone."
                         : "Check the tracker response and client connectivity, then verify successful announces. Client seeding counters alone cannot establish tracker credit.");

@@ -20,6 +20,56 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public sealed class MaintenanceSafetyTests : IDisposable
 {
     [Fact]
+    public void AccountingGroupsExcludeUncontactedTorrentsAndSeparateDifferentCausesOnTheSameTracker()
+    {
+        ProtectionDecision Row(string hash, int status, string? message = null) => new()
+        {
+            ClientInstanceId = "one",
+            TorrentHash = hash,
+            Tracker = "tracker.example",
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed",
+            TrackerStatus = status,
+            TrackerMessage = message
+        };
+        var uncontacted = Row("paused", 1);
+        var rows = new[] { Row("deleted", 5, "Torrent has been deleted."), Row("limited", 2, "Rate limit exceeded."), uncontacted };
+        var issues = OperationalIssueMonitor.TrackerAccountingIssues(rows).ToList();
+        issues.Should().HaveCount(2);
+        issues.Should().OnlyContain(i => i.Evidence!.AffectedTorrents == 1);
+        issues.Select(i => i.Code).Should().BeEquivalentTo(["automation.tracker-registration", "automation.tracker-accounting"]);
+        uncontacted.DeadlineRisk = "unachievable";
+        OperationalIssueMonitor.TrackerAccountingIssues([uncontacted]).Should().BeEmpty();
+        OperationalIssueMonitor.ProtectionIssues([uncontacted]).Should().ContainSingle();
+    }
+
+    [Fact]
+    public void NewUnreachableStatusGroupsActualFailuresWithoutUncontactedCopies()
+    {
+        var rows = new[] { "first.example", "second.example" }.Select(host => new ProtectionDecision
+        {
+            ClientInstanceId = "one",
+            TorrentHash = host,
+            Tracker = host,
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed",
+            TrackerStatus = 6
+        }).ToList();
+        rows.Add(new()
+        {
+            ClientInstanceId = "one",
+            TorrentHash = "paused",
+            Tracker = "first.example",
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed",
+            TrackerStatus = 1
+        });
+        var issue = OperationalIssueMonitor.TrackerAccountingIssues(rows).Should().ContainSingle().Subject;
+        issue.Code.Should().Be("automation.client-network");
+        issue.Evidence!.AffectedTorrents.Should().Be(2);
+    }
+
+    [Fact]
     public async Task TrackerRecoveryBudgetIsPerClientInspection()
     {
         for (var i = 0; i < 4; i++) { var torrent = AddTorrent("retry" + i, "retry" + i + ".mkv"); torrent.State = "stalledUP"; }

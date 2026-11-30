@@ -20,6 +20,11 @@ internal static class TrackerRecovery
     private static bool Contains(string? message, string[] terms) => terms.Any(term =>
         message?.Contains(term, StringComparison.OrdinalIgnoreCase) == true);
 
+    internal static bool RateLimited(string? message) => Contains(message, ["rate limit", "too many requests", "too many announces"]);
+
+    private static DateTimeOffset? AnnounceTime(long? seconds) => seconds is > 0 and <= 253402300799
+        ? DateTimeOffset.FromUnixTimeSeconds(seconds.Value) : null;
+
     internal static bool PermanentRejection(string? message) => RegistrationFailure(message)
         || Contains(message, ["unauthorized", "not authorized", "invalid passkey", "invalid auth", "invalid torrent pass",
             "unregistered passkey", "invalid key", "invalid token", "passkey is invalid", "authentication", "banned", "disabled account", "peer limit", "peers on this torrent"]);
@@ -32,9 +37,9 @@ internal static class TrackerRecovery
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-retry");
         var state = MaintenancePersistence.Read<TrackerRetryState>(db, key);
         if (state.AddedOn != torrent.AddedOn) state = new() { AddedOn = torrent.AddedOn };
-        void Describe(string text)
+        void Describe(string text, DateTimeOffset? next = null)
         {
-            foreach (var decision in decisions) { decision.RecoveryStatus = text; decision.NextTrackerRetry = state.NextAttempt; }
+            foreach (var decision in decisions) { decision.RecoveryStatus = text; decision.NextTrackerRetry = next ?? state.NextAttempt; }
         }
         var tags = torrent.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         if (!settings.TrackerRecoveryEnabled || settings.Disabled || config.Revision != config.LatestRevision
@@ -44,6 +49,24 @@ internal static class TrackerRecovery
         { Describe("Automatic tracker recovery is disabled or this torrent is excluded."); return false; }
 
         var real = trackers.Where(t => t.Tier >= 0).ToArray();
+        var hostClaims = new List<(string Key, TrackerRetryState State, bool Limited)>();
+        DateTimeOffset? notBefore = null;
+        foreach (var group in real.GroupBy(t => SeedingService.ExtractTrackerHost(t.Url)).Where(g => g.Key.Length > 0))
+        {
+            var hostKey = MaintenancePersistence.Key(torrent.ClientInstanceId, group.Key, "tracker-announce-cooldown");
+            var cooldown = MaintenancePersistence.Read<TrackerRetryState>(db, hostKey);
+            var limited = group.Any(t => RateLimited(t.Msg));
+            var advertised = group.SelectMany(t => new[] { AnnounceTime(t.MinAnnounce),
+                TorrentTracker.IsFailureStatus(t.Status) || RateLimited(t.Msg) ? AnnounceTime(t.NextAnnounce) : null }).Max();
+            if (limited && (cooldown.NextAttempt == null || advertised > cooldown.NextAttempt))
+            {
+                cooldown.NextAttempt = advertised > now.AddMinutes(10) ? advertised : now.AddMinutes(10);
+                MaintenancePersistence.Write(db, hostKey, cooldown);
+            }
+            var next = advertised > cooldown.NextAttempt || cooldown.NextAttempt == null ? advertised : cooldown.NextAttempt;
+            if (next > notBefore || notBefore == null) notBefore = next;
+            hostClaims.Add((hostKey, cooldown, limited));
+        }
         if (real.Length > 0 && real.All(t => t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg)))
         {
             await MaintenancePersistence.DeleteAsync(db, key, ct);
@@ -66,6 +89,8 @@ internal static class TrackerRecovery
 
         if (stopped && decisions.Any(d => d.State != "eligible"))
         {
+            if (notBefore > now)
+            { Describe("Waiting for the tracker announce cooldown before resuming.", notBefore); return false; }
             if (!owner.Owned || owner.AddedOn != torrent.AddedOn)
             { Describe("Paused torrent has no Torrentarr pause ownership; automatic resume withheld."); return false; }
             if ((torrent.Progress < 1 && settings.FreeSpace.Any(m => m.Enabled))
@@ -91,10 +116,11 @@ internal static class TrackerRecovery
         if (stopped || torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase)
             || MaintenanceRecovery.IsErrorState(torrent, settings.Maintenance.ErrorRecovery))
         { Describe("Tracker retry is waiting for an active torrent."); return false; }
-        var recoverable = real.Any(t => t.Status == 4 || t.Status == 0 && decisions.Any(d =>
-            d.UnknownReason == "tracker-accounting-unconfirmed"));
+        var recoverable = real.Any(t => TorrentTracker.IsFailureStatus(t.Status) || RateLimited(t.Msg));
         if (!recoverable) { Describe("No recoverable tracker failure observed."); return false; }
         if (!client.Capabilities.Reannounce) { Describe("Client does not support tracker reannounce."); return false; }
+        if (notBefore > now)
+        { Describe("Tracker announce cooldown is active; waiting without sending more announces.", notBefore); return false; }
         if (state.NextAttempt > now) { Describe(state.Status); return false; }
         if (!withinBudget) { Describe("Waiting for the next automatic tracker retry budget."); return false; }
         ct.ThrowIfCancellationRequested();
@@ -103,6 +129,11 @@ internal static class TrackerRecovery
         state.Status = "Announce requested; waiting for a fresh successful tracker response.";
         // Claim before the request: cancellation and an uncertain response must retain the cooldown.
         MaintenancePersistence.Write(db, key, state);
+        foreach (var claim in hostClaims.Where(h => h.Limited))
+        {
+            claim.State.NextAttempt = now.AddMinutes(10);
+            MaintenancePersistence.Write(db, claim.Key, claim.State);
+        }
         try
         {
             if (!await client.ReannounceTorrentsAsync([torrent.Hash], ct))

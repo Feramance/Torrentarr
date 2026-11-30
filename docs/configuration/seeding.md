@@ -105,13 +105,13 @@ Duration/ratio values must be finite and non-negative; a fulfillment window must
 positive. Zero extra margin, accounting grace or reserve disables that allowance.
 Minimum time, extra seed margin, accounting grace, recovery reserve, cleanup delay,
 and fulfillment deadline are different controls. Zero accounting grace still requires two distinct qualifying observations. Grace resets after
-an unhealthy observation or a gap longer than twice the configured scan interval.
+an unhealthy observation or a gap longer than the greater of three minutes and twice the configured scan interval.
 Extra seeding after fulfillment is permitted.
 
 ### Local observations and uncertainty
 
 Observations are durable by client, torrent and tracker/policy. Credit only accrues
-between healthy, complete, actively seeding observations no more than twice the client scan interval
+between healthy, complete, actively seeding observations no more than the greater of three minutes and twice the client scan interval
 apart, bounded by both wall time and client counter increases. Paused, queued,
 checking and errored periods earn no local credit. Counter rollback or changed
 completion resets accumulated credit; outages and restart gaps receive no invented

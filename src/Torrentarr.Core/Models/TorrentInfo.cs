@@ -181,6 +181,14 @@ public class TorrentInfo
 /// </summary>
 public class TorrentTracker
 {
+    public static bool IsFailureStatus(int? status) => status is 4 or 5 or 6;
+
+    [JsonProperty("next_announce")]
+    public long? NextAnnounce { get; set; }
+
+    [JsonProperty("min_announce")]
+    public long? MinAnnounce { get; set; }
+
     [JsonProperty("url")]
     public string Url { get; set; } = "";
 

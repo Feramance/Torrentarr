@@ -121,7 +121,12 @@ the reason in maintenance diagnostics. This tool performs tag changes only.
 recoverable tracker failures, including torrents outside Arr categories. Retries
 wait 10, 20, then 40 minutes, capped at once per hour, and request at most two torrents
 per client per protection inspection. Cooldowns survive restarts. Successful fresh
-tracker observations reset them. Registration, credential and peer-limit rejections
+tracker observations reset them. Client-provided minimum/next announce times are
+respected. Rate-limit messages impose a shared cooldown across torrents on the same
+tracker and client (at least ten minutes, or the advertised wait when longer),
+including when the client still labels the tracker working. Uncontacted copies are
+excluded from tracker-failure affected counts; actual deadline risks remain visible
+separately. Registration, credential and peer-limit rejections
 are retained for attention instead of repeatedly announced.
 
 Torrentarr resumes protected pauses only when it owns the pause and fresh inventory

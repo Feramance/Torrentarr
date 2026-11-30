@@ -149,6 +149,35 @@ public sealed class ProtectionLimitTests
         service.HnrAllowsDelete(torrent, trackers).Should().BeTrue();
     }
 
+    [Fact]
+    public void ShortScanIntervalCreditsHealthySeedingAcrossBudgetedInspectionSweepsButNotLongGaps()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { TorrentScanIntervalSeconds = 15 };
+        config.Trackers = [new() { ClientIds = ["client"], Uri = "tracker.example", Protection = new() { Policy = "onlyencodes" } }];
+        var clock = new TestClock();
+        var (service, _, db) = Create(config, clock);
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            CompletionOn = 2,
+            Progress = 1,
+            SeedingTime = 1000,
+            State = "stalledUP",
+            IsPrivate = true
+        };
+        List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }];
+        service.GetProtectionDecisions(torrent, trackers, observe: true);
+        clock.Advance(TimeSpan.FromSeconds(70)); torrent.SeedingTime += 70;
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Single().ObservedSeedSeconds.Should().Be(70);
+        clock.Advance(TimeSpan.FromMinutes(4)); torrent.SeedingTime += 240;
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Single().ObservedSeedSeconds.Should().Be(70);
+        service.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
+    }
+
     private sealed class TestClock : TimeProvider
     {
         private DateTimeOffset _now = DateTimeOffset.UnixEpoch.AddDays(1);

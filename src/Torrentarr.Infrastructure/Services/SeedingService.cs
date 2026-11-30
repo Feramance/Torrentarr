@@ -350,7 +350,8 @@ public class SeedingService : ISeedingService
         var matched = obligations.Where(cfg => MatchesTracker(cfg, torrentTrackers)).ToList();
         var decisions = new List<ProtectionDecision>();
         var now = _clock.GetUtcNow();
-        var maximumGap = TimeSpan.FromSeconds(2 * (_config.GetTorrentClient(torrent.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30));
+        // Urgent inspections run each minute and a large inventory can consume a 55-second sweep.
+        var maximumGap = TimeSpan.FromSeconds(Math.Max(180, 2 * (_config.GetTorrentClient(torrent.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30)));
         var peakKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "protection-progress");
         var tracksProgress = matched.Any(rule => rule.Protection != null) || GetSeedingConfig(torrent).Protection != null;
         var peak = tracksProgress ? MaintenancePersistence.Read<ProtectionObservation>(_dbContext, peakKey) : new();
@@ -415,7 +416,7 @@ public class SeedingService : ISeedingService
                 Reason = "Configured tracker has no active clearance requirements."
             } : Decide(policy, host, healthy);
             var response = torrentTrackers.Where(t => TrackerHostMatches(ExtractTrackerHost(t.Url), host))
-                .OrderByDescending(t => t.Status == 4).FirstOrDefault();
+                .OrderByDescending(t => TorrentTracker.IsFailureStatus(t.Status)).FirstOrDefault();
             decision.TrackerStatus = healthy ? 2 : response?.Status;
             decision.TrackerMessage = healthy ? null : DiagnosticText.Safe(response?.Msg);
             decision.ClientInstanceId = torrent.ClientInstanceId;
