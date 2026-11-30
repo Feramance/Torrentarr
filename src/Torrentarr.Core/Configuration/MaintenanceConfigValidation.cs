@@ -33,6 +33,7 @@ public static class MaintenanceConfigValidation
         {
             if (!Enum.TryParse<Torrentarr.Core.Models.MaintenanceOperation>(name, out var operation) || !Enum.IsDefined(operation) || policy == null)
                 return "Unknown maintenance operation policy.";
+            if (policy.Scope is not ("inherit" or "all" or "managed" or "explicit")) return "Invalid operation scope.";
             if (policy.ExecutionMode is not ("manual" or "automatic")) return "Invalid operation execution mode.";
             if (policy.Schedule == null || policy.Schedule.Length > 0 && !ValidSchedule(policy.Schedule)) return "Invalid operation schedule (UTC cron).";
             if (policy.MaxActionsPerRun < 0 || policy.IncludedCategories == null || policy.ExcludedCategories == null || policy.ExcludedTags == null)

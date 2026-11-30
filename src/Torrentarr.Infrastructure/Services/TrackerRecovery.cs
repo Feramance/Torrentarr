@@ -1,0 +1,117 @@
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
+using Torrentarr.Infrastructure.Database;
+
+namespace Torrentarr.Infrastructure.Services;
+
+internal sealed class TrackerRetryState
+{
+    public long AddedOn { get; set; }
+    public int Attempts { get; set; }
+    public DateTimeOffset? NextAttempt { get; set; }
+    public string Status { get; set; } = "";
+}
+
+internal static class TrackerRecovery
+{
+    internal static bool RegistrationFailure(string? message) => SeedingService.TrackerMessageIndicatesDead(message);
+
+    private static bool Contains(string? message, string[] terms) => terms.Any(term =>
+        message?.Contains(term, StringComparison.OrdinalIgnoreCase) == true);
+
+    internal static bool PermanentRejection(string? message) => RegistrationFailure(message)
+        || Contains(message, ["unauthorized", "not authorized", "invalid passkey", "invalid auth", "invalid torrent pass",
+            "unregistered passkey", "invalid key", "invalid token", "passkey is invalid", "authentication", "banned", "disabled account", "peer limit", "peers on this torrent"]);
+
+    internal static async Task<bool> RecoverAsync(TorrentarrDbContext db, TorrentarrConfig config,
+        TorrentClientInstanceConfig settings, ITorrentClient client, TorrentInfo torrent,
+        IReadOnlyList<TorrentTracker> trackers, IReadOnlyList<ProtectionDecision> decisions,
+        DateTimeOffset now, bool withinBudget, CancellationToken ct)
+    {
+        var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-retry");
+        var state = MaintenancePersistence.Read<TrackerRetryState>(db, key);
+        if (state.AddedOn != torrent.AddedOn) state = new() { AddedOn = torrent.AddedOn };
+        void Describe(string text)
+        {
+            foreach (var decision in decisions) { decision.RecoveryStatus = text; decision.NextTrackerRetry = state.NextAttempt; }
+        }
+        var tags = torrent.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (!settings.TrackerRecoveryEnabled || settings.Disabled || config.Revision != config.LatestRevision
+            || tags.Contains("qBitrr-ignored", StringComparer.OrdinalIgnoreCase)
+            || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
+            || settings.Maintenance.ExcludedTags.Intersect(tags, StringComparer.OrdinalIgnoreCase).Any())
+        { Describe("Automatic tracker recovery is disabled or this torrent is excluded."); return false; }
+
+        var real = trackers.Where(t => t.Tier >= 0).ToArray();
+        if (real.Length > 0 && real.All(t => t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg)))
+        {
+            await MaintenancePersistence.DeleteAsync(db, key, ct);
+            state = new() { AddedOn = torrent.AddedOn };
+        }
+        var stopped = torrent.IsStopped || torrent.State.Contains("paused", StringComparison.OrdinalIgnoreCase);
+        var ownerKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
+        var owner = MaintenancePersistence.Read<PauseOwnership>(db, ownerKey);
+        if (!stopped && owner.Owned)
+            await MaintenancePersistence.DeleteAsync(db, ownerKey, ct);
+        // Reannounce affects every tracker on the torrent, so never repeat a definitive rejection.
+        if (real.Any(t => PermanentRejection(t.Msg)))
+        {
+            var cleanup = MaintenanceCoordinator.IsAutomatic(config, settings, MaintenanceOperation.UnregisteredCleanup)
+                ? "Automatic cleanup is enabled; repair history and all removal protections must still clear."
+                : "Unregistered cleanup is disabled or manual; enable its automatic policy to allow eligible cleanup.";
+            Describe("Tracker rejected registration, credentials or peer limits; announce retries are withheld. " + cleanup);
+            return false;
+        }
+
+        if (stopped && decisions.Any(d => d.State != "eligible"))
+        {
+            if (!owner.Owned || owner.AddedOn != torrent.AddedOn)
+            { Describe("Paused torrent has no Torrentarr pause ownership; automatic resume withheld."); return false; }
+            if ((torrent.Progress < 1 && settings.FreeSpace.Any(m => m.Enabled))
+                || tags.Contains("qBitrr-free_space_paused", StringComparer.OrdinalIgnoreCase)
+                || db.TorrentLibrary.Any(t => t.QbitInstance == torrent.ClientInstanceId && t.Hash == torrent.Hash && t.FreeSpacePaused))
+            { Describe("Waiting for the free-space allocator before resuming."); return false; }
+            if (decisions.Any(d => d.NativeStopLimitRisk))
+            { Describe("Waiting for fresh inventory to confirm native stop limits are cleared."); return false; }
+            var current = (await client.GetTorrentsAsync(cancellationToken: ct)).FirstOrDefault(t =>
+                t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
+            if (current == null || !SeedingService.SameRemovalCandidate(torrent, current)
+                || !(current.IsStopped || current.State.Contains("paused", StringComparison.OrdinalIgnoreCase))
+                || current.RatioLimit != -1 || current.SeedingTimeLimit != -1 || current.InactiveSeedingTimeLimit is not (null or -1)
+                || current.Tags.Split(',', StringSplitOptions.TrimEntries).Intersect(
+                    new[] { "qBitrr-ignored", "qBitrr-free_space_paused" }, StringComparer.OrdinalIgnoreCase).Any()
+                || settings.Maintenance.ExcludedTags.Intersect(current.Tags.Split(',', StringSplitOptions.TrimEntries), StringComparer.OrdinalIgnoreCase).Any()
+                || config.Revision != config.LatestRevision)
+            { Describe("Fresh torrent state does not permit automatic resume."); return false; }
+            Describe(await client.ResumeTorrentAsync(torrent.Hash, ct)
+                ? "Resume requested; waiting for a fresh observation." : "Client rejected automatic resume.");
+            return false;
+        }
+        if (stopped || torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase)
+            || MaintenanceRecovery.IsErrorState(torrent, settings.Maintenance.ErrorRecovery))
+        { Describe("Tracker retry is waiting for an active torrent."); return false; }
+        var recoverable = real.Any(t => t.Status == 4 || t.Status == 0 && decisions.Any(d =>
+            d.UnknownReason == "tracker-accounting-unconfirmed"));
+        if (!recoverable) { Describe("No recoverable tracker failure observed."); return false; }
+        if (!client.Capabilities.Reannounce) { Describe("Client does not support tracker reannounce."); return false; }
+        if (state.NextAttempt > now) { Describe(state.Status); return false; }
+        if (!withinBudget) { Describe("Waiting for the next automatic tracker retry budget."); return false; }
+        ct.ThrowIfCancellationRequested();
+        state.Attempts = Math.Min(state.Attempts + 1, 4);
+        state.NextAttempt = now.AddMinutes(Math.Min(60, 10 * Math.Pow(2, state.Attempts - 1)));
+        state.Status = "Announce requested; waiting for a fresh successful tracker response.";
+        // Claim before the request: cancellation and an uncertain response must retain the cooldown.
+        MaintenancePersistence.Write(db, key, state);
+        try
+        {
+            if (!await client.ReannounceTorrentsAsync([torrent.Hash], ct))
+                state.Status = "Client rejected tracker retry; waiting for the next attempt.";
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { state.Status = $"Tracker retry failed ({ex.GetType().Name}); waiting for the next attempt."; }
+        MaintenancePersistence.Write(db, key, state);
+        Describe(state.Status);
+        return true;
+    }
+}

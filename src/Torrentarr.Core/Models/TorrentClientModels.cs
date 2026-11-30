@@ -15,7 +15,8 @@ public sealed record TorrentClientCapabilities(
     bool PerTorrentLimits,
     bool SuperSeeding,
     bool ResumeDataExport,
-    bool ContentDeletion)
+    bool ContentDeletion,
+    bool Reannounce = false)
 {
     public static TorrentClientCapabilities None { get; } = new(
         false, false, false, false, false, false, false, false, false, false, false);
@@ -31,7 +32,8 @@ public sealed record TorrentClientCapabilities(
         PerTorrentLimits: true,
         SuperSeeding: true,
         ResumeDataExport: false,
-        ContentDeletion: true);
+        ContentDeletion: true,
+        Reannounce: true);
 }
 
 public class TorrentClientCategory

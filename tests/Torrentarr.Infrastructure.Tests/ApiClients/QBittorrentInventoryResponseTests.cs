@@ -10,6 +10,29 @@ namespace Torrentarr.Infrastructure.Tests.ApiClients;
 public sealed class QBittorrentInventoryResponseTests
 {
     [Theory]
+    [InlineData(200, true)]
+    [InlineData(400, false)]
+    public async Task ReannouncePostsHashesAndReportsClientAcceptance(int status, bool accepted)
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var server = Task.Run(async () =>
+        {
+            var request = await listener.GetContextAsync().WaitAsync(timeout.Token);
+            request.Request.Url!.AbsolutePath.Should().Be("/api/v2/torrents/reannounce");
+            request.Request.HttpMethod.Should().Be("POST");
+            using var reader = new StreamReader(request.Request.InputStream);
+            Uri.UnescapeDataString(await reader.ReadToEndAsync(timeout.Token)).Should().Be("hashes=first|second");
+            request.Response.StatusCode = status;
+            request.Response.ContentLength64 = 0;
+            request.Response.Close();
+        });
+        using var client = new QBittorrentClient("127.0.0.1", port, "user", "password");
+        (await client.ReannounceTorrentsAsync(["first", "second"], timeout.Token)).Should().Be(accepted);
+        await server;
+    }
+
+    [Theory]
     [InlineData(200, "2.14.1", true, null)]
     [InlineData(200, "2.13.1", false, "support was not confirmed")]
     [InlineData(401, "secret-response", false, "rejected the API key")]

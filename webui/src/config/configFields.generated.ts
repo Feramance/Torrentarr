@@ -11,7 +11,7 @@ export const CONFIG_SCHEMA = {
         "key": "ConfigVersion",
         "label": "Config Version",
         "kind": "text",
-        "default": "7.0.1",
+        "default": "7.0.2",
         "comments": [
           "Internal config schema version - DO NOT MODIFY",
           "This is managed automatically by qBitrr for config migrations"
@@ -1831,6 +1831,23 @@ export const CONFIG_SCHEMA = {
       {
         "section": "qBit",
         "path": [
+          "TrackerRecoveryEnabled"
+        ],
+        "key": "TrackerRecoveryEnabled",
+        "label": "Automatic tracker recovery",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Automatic tracker recovery. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Retry recoverable tracker announces and resume Torrentarr-owned protected pauses when storage permits. Cleanup uses the separate unregistered-cleanup policy."
+      },
+      {
+        "section": "qBit",
+        "path": [
           "TorrentScanIntervalSeconds"
         ],
         "key": "TorrentScanIntervalSeconds",
@@ -2511,7 +2528,11 @@ export const CONFIG_SCHEMA = {
           "unregistered torrent",
           "torrent not registered",
           "torrent not found",
-          "torrent not authorized"
+          "torrent not authorized",
+          "torrent has been deleted",
+          "torrent does not exist",
+          "info hash is not authorized",
+          "torrent is not authorized"
         ],
         "comments": "Unregistered tracker messages. Empty applies no additional list entries; operation filters inherit client scope.",
         "required": false,
@@ -2677,6 +2698,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "OrphanScan",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.OrphanScan.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "OrphanScan",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.OrphanScan.ExecutionMode",
@@ -2813,6 +2859,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "HardlinkAudit",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.HardlinkAudit.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "qBit",
@@ -2963,6 +3034,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "UnregisteredCleanup",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.UnregisteredCleanup.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "UnregisteredCleanup",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.UnregisteredCleanup.ExecutionMode",
@@ -3099,6 +3195,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "CategoryReconcile",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.CategoryReconcile.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "qBit",
@@ -3249,6 +3370,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "AutomaticManagement",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.AutomaticManagement.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "AutomaticManagement",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.AutomaticManagement.ExecutionMode",
@@ -3385,6 +3531,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "PrivateTagging",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.PrivateTagging.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "qBit",
@@ -3535,6 +3706,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "TrackerErrorTagging",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.TrackerErrorTagging.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "TrackerErrorTagging",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.TrackerErrorTagging.ExecutionMode",
@@ -3671,6 +3867,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "RepairPaused",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.RepairPaused.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "qBit",
@@ -3821,6 +4042,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "RecycleRetention",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.RecycleRetention.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "RecycleRetention",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.RecycleRetention.ExecutionMode",
@@ -3957,6 +4203,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "ErrorRecovery",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.ErrorRecovery.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "qBit",
@@ -5626,6 +5897,23 @@ export const CONFIG_SCHEMA = {
       {
         "section": "TorrentClient",
         "path": [
+          "TrackerRecoveryEnabled"
+        ],
+        "key": "TrackerRecoveryEnabled",
+        "label": "Automatic tracker recovery",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Automatic tracker recovery. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Retry recoverable tracker announces and resume Torrentarr-owned protected pauses when storage permits. Cleanup uses the separate unregistered-cleanup policy."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
           "TorrentScanIntervalSeconds"
         ],
         "key": "TorrentScanIntervalSeconds",
@@ -6306,7 +6594,11 @@ export const CONFIG_SCHEMA = {
           "unregistered torrent",
           "torrent not registered",
           "torrent not found",
-          "torrent not authorized"
+          "torrent not authorized",
+          "torrent has been deleted",
+          "torrent does not exist",
+          "info hash is not authorized",
+          "torrent is not authorized"
         ],
         "comments": "Unregistered tracker messages. Empty applies no additional list entries; operation filters inherit client scope.",
         "required": false,
@@ -6472,6 +6764,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "OrphanScan",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.OrphanScan.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "OrphanScan",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.OrphanScan.ExecutionMode",
@@ -6608,6 +6925,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "HardlinkAudit",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.HardlinkAudit.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "TorrentClient",
@@ -6758,6 +7100,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "UnregisteredCleanup",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.UnregisteredCleanup.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "UnregisteredCleanup",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.UnregisteredCleanup.ExecutionMode",
@@ -6894,6 +7261,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "CategoryReconcile",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.CategoryReconcile.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "TorrentClient",
@@ -7044,6 +7436,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "AutomaticManagement",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.AutomaticManagement.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "AutomaticManagement",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.AutomaticManagement.ExecutionMode",
@@ -7180,6 +7597,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "PrivateTagging",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.PrivateTagging.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "TorrentClient",
@@ -7330,6 +7772,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "TrackerErrorTagging",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.TrackerErrorTagging.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "TrackerErrorTagging",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.TrackerErrorTagging.ExecutionMode",
@@ -7466,6 +7933,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "RepairPaused",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.RepairPaused.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "TorrentClient",
@@ -7616,6 +8108,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "RecycleRetention",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.RecycleRetention.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "RecycleRetention",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.RecycleRetention.ExecutionMode",
@@ -7752,6 +8269,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "ErrorRecovery",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.ErrorRecovery.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "TorrentClient",

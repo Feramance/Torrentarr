@@ -165,12 +165,12 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         {
             var cfg = allConfigs[id];
             var items = inventory.Torrents.Where(i => i.Torrent.ClientInstanceId.Equals(id, StringComparison.OrdinalIgnoreCase)
-                && IsInScope(i.Torrent, cfg, effective) && i.TrackersComplete).ToList();
+                && i.TrackersComplete).ToList();
             foreach (var op in operations.Where(op => op is MaintenanceOperation.UnregisteredCleanup or MaintenanceOperation.ErrorRecovery
                 && MaintenanceRequirements.Enabled(op, cfg.Maintenance)))
             {
-                var needsContent = (op == MaintenanceOperation.UnregisteredCleanup ? PlanUnregistered(id, cfg, items, seeding)
-                    : PlanRecovery(id, cfg, _registry.GetClient(id)!, items, seeding, false)).Any(a => a.Kind == MaintenanceActionKind.RecycleContent && a.BlockedReason == null);
+                var needsContent = (op == MaintenanceOperation.UnregisteredCleanup ? PlanUnregistered(id, cfg, items.Where(i => IsInScope(i.Torrent, cfg, effective, op) && IsOperationScope(i.Torrent, cfg.Maintenance, op)), seeding)
+                    : PlanRecovery(id, cfg, _registry.GetClient(id)!, items.Where(i => IsInScope(i.Torrent, cfg, effective, op) && IsOperationScope(i.Torrent, cfg.Maintenance, op)), seeding, false)).Any(a => a.Kind == MaintenanceActionKind.RecycleContent && a.BlockedReason == null);
                 if (!needsContent) continue;
                 var files = InventoryRequirements.Files | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
                 requirements[id] |= files;
@@ -244,7 +244,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     result.State = "blocked"; result.Reason = "Client cannot inspect torrent privacy.";
                     AddIssue("inspection-unsupported", result.Reason); continue;
                 }
-                var candidates = scoped.Where(i => IsOperationScope(i.Torrent, cfg.Maintenance, operation)).ToList();
+                var candidates = allItems.Where(i => IsInScope(i.Torrent, cfg, effective, operation) && IsOperationScope(i.Torrent, cfg.Maintenance, operation)).ToList();
                 if (operation == MaintenanceOperation.HardlinkAudit)
                     candidates = candidates.Where(i => (cfg.Maintenance.Hardlinks.Categories.Count == 0 || cfg.Maintenance.Hardlinks.Categories.Contains(i.Torrent.Category, StringComparer.OrdinalIgnoreCase))
                         && !cfg.Maintenance.Hardlinks.ExcludedTags.Any(SplitTags(i.Torrent.Tags).Contains)).ToList();
@@ -857,7 +857,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         {
             var item = inventory.Torrents.FirstOrDefault(i => i.Torrent.ClientInstanceId.Equals(action.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
                 && i.Torrent.Hash.Equals(action.TorrentHash, StringComparison.OrdinalIgnoreCase));
-            if (item == null || !IsInScope(item.Torrent, cfg) || !IsOperationScope(item.Torrent, cfg.Maintenance, action.Operation)) return "Torrent no longer exists or is outside maintenance scope.";
+            if (item == null || !IsInScope(item.Torrent, cfg, operation: action.Operation) || !IsOperationScope(item.Torrent, cfg.Maintenance, action.Operation)) return "Torrent no longer exists or is outside maintenance scope.";
             if (action.Kind is MaintenanceActionKind.SetCategory or MaintenanceActionKind.SetAutomaticManagement or MaintenanceActionKind.ParkTorrent
                 && !await seeding.HnrAllowsDeleteAsync(item.Torrent, "maintenance interruption or policy change", ct))
                 return "HnR obligations must clear before maintenance can interrupt activity or change category protection.";
@@ -1321,19 +1321,20 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             && !policy.ExcludedTags.Any(SplitTags(torrent.Tags).Contains));
     }
 
-    private bool IsInScope(TorrentInfo torrent, TorrentClientInstanceConfig cfg, TorrentarrConfig? effective = null)
+    private bool IsInScope(TorrentInfo torrent, TorrentClientInstanceConfig cfg, TorrentarrConfig? effective = null, MaintenanceOperation? operation = null)
     {
         if (torrent.AddedOn <= 0 || torrent.AddedOn > DateTimeOffset.UtcNow.ToUnixTimeSeconds() || DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn)
             < TimeSpan.FromSeconds(Math.Max(cfg.Maintenance.MinimumTorrentAgeMinutes * 60L, (effective ?? _config).Settings.IgnoreTorrentsYoungerThan))) return false;
-        return IsCategoryAndTagInScope(torrent, cfg, effective ?? _config);
+        return IsCategoryAndTagInScope(torrent, cfg, effective ?? _config, operation);
     }
 
-    internal static bool IsCategoryAndTagInScope(TorrentInfo torrent, TorrentClientInstanceConfig cfg, TorrentarrConfig config)
+    internal static bool IsCategoryAndTagInScope(TorrentInfo torrent, TorrentClientInstanceConfig cfg, TorrentarrConfig config, MaintenanceOperation? operation = null)
     {
         if (cfg.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)) return false;
         var tags = SplitTags(torrent.Tags);
-        if (cfg.Maintenance.ExcludedTags.Any(tags.Contains)) return false;
-        return cfg.Maintenance.Scope.ToLowerInvariant() switch
+        if (tags.Contains("qBitrr-ignored") || cfg.Maintenance.ExcludedTags.Any(tags.Contains)) return false;
+        var scope = operation.HasValue ? MaintenancePolicies.Get(cfg.Maintenance, operation.Value)?.Scope : null;
+        return (scope is null or "inherit" ? cfg.Maintenance.Scope : scope).ToLowerInvariant() switch
         {
             "all" => true,
             "explicit" => cfg.Maintenance.ExplicitCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase),

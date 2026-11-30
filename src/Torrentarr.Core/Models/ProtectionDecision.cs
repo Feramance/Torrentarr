@@ -12,6 +12,8 @@ public sealed class ProtectionDecision
     public string? TrackerMessage { get; set; }
     public string State { get; set; } = "unknown";
     public string? UnknownReason { get; set; }
+    public string? RecoveryStatus { get; set; }
+    public DateTimeOffset? NextTrackerRetry { get; set; }
     public string Reason { get; set; } = "Protection evidence is unavailable.";
     public double ObservedSeedSeconds { get; set; }
     public double RemainingSeedSeconds { get; set; }

@@ -74,17 +74,18 @@ public sealed class TorrentProcessorTests : IDisposable
     }
 
     [Theory]
-    [InlineData("pausedUP", "movies", "", "protected", false, true)]
-    [InlineData("stoppedUP", "movies", "", "unknown", false, true)]
-    [InlineData("pausedUP", "movies", "", "eligible", false, false)]
-    [InlineData("pausedUP", "movies", "", "native-stop", false, false)]
-    [InlineData("pausedUP", "outside", "", "protected", false, false)]
-    [InlineData("pausedUP", "movies", "qBitrr-ignored", "protected", false, false)]
-    [InlineData("pausedDL", "movies", "qBitrr-free_space_paused", "protected", false, false)]
-    [InlineData("pausedDL", "movies", "", "protected", true, false)]
-    [InlineData("pausedDL", "movies", "", "protected", false, true)]
-    public async Task ProtectedPause_ResumesOnlyMonitoredTorrentsWhenStoragePermits(
-        string state, string category, string tags, string protection, bool monitor, bool expected)
+    [InlineData("pausedUP", "movies", "", "protected", false, true, true)]
+    [InlineData("stoppedUP", "movies", "", "unknown", false, true, true)]
+    [InlineData("pausedUP", "movies", "", "eligible", false, false, true)]
+    [InlineData("pausedUP", "movies", "", "native-stop", false, false, true)]
+    [InlineData("pausedUP", "outside", "", "protected", false, false, true)]
+    [InlineData("pausedUP", "movies", "qBitrr-ignored", "protected", false, false, true)]
+    [InlineData("pausedDL", "movies", "qBitrr-free_space_paused", "protected", false, false, true)]
+    [InlineData("pausedDL", "movies", "", "protected", true, false, true)]
+    [InlineData("pausedDL", "movies", "", "protected", false, true, true)]
+    [InlineData("pausedUP", "movies", "", "protected", false, false, false)]
+    public async Task ProtectedPause_ResumesOnlyOwnedMonitoredTorrentsWhenStoragePermits(
+        string state, string category, string tags, string protection, bool monitor, bool expected, bool owned)
     {
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new()
@@ -103,6 +104,8 @@ public sealed class TorrentProcessorTests : IDisposable
             IsPrivate = true,
             Progress = state.EndsWith("DL") ? .5 : 1
         };
+        if (owned) MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", torrent.Hash, "routine-pause"),
+            new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn });
         var client = new Mock<ITorrentClient>();
         client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
         client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);

@@ -120,6 +120,7 @@ public class TorrentClientInstanceConfig
     public string APIKey { get; set; } = "";
     /// <summary>When true, do not verify TLS certificates for this qBittorrent WebUI (self-signed certs).</summary>
     public bool SkipTLSVerify { get; set; }
+    public bool TrackerRecoveryEnabled { get; set; } = true;
     [Newtonsoft.Json.JsonConverter(typeof(TorrentScanIntervalJsonConverter))]
     public int TorrentScanIntervalSeconds { get; set; } = 30;
     public List<FreeSpaceMonitorConfig> FreeSpace { get; set; } = new();
@@ -250,7 +251,8 @@ public class UnregisteredMaintenanceConfig
     public bool ParkIncomplete { get; set; }
     public List<string> Messages { get; set; } = new()
     {
-        "unregistered torrent", "torrent not registered", "torrent not found", "torrent not authorized"
+        "unregistered torrent", "torrent not registered", "torrent not found", "torrent not authorized",
+        "torrent has been deleted", "torrent does not exist", "info hash is not authorized", "torrent is not authorized"
     };
 }
 

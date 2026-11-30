@@ -506,6 +506,14 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     /// <summary>
     /// Recheck torrent
     /// </summary>
+    public async Task<bool> ReannounceTorrentsAsync(List<string> hashes, CancellationToken ct = default)
+    {
+        var request = new RestRequest("api/v2/torrents/reannounce", Method.Post);
+        AddAuthCookie(request);
+        request.AddParameter("hashes", string.Join("|", hashes));
+        return await ExecuteMutationAsync(request, string.Join("|", hashes), ct);
+    }
+
     public async Task<bool> RecheckTorrentsAsync(List<string> hashes, CancellationToken ct = default)
     {
         var request = new RestRequest("api/v2/torrents/recheck", Method.Post);

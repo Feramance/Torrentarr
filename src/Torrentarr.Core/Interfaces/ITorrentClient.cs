@@ -36,6 +36,7 @@ public interface ITorrentClient
     Task<List<TorrentTracker>> GetTorrentTrackersAsync(string hash, CancellationToken ct = default);
     Task<TorrentPropertiesRecord?> GetTorrentPropertiesAsync(string hash, CancellationToken ct = default);
     Task<List<TorrentFileRecord>> GetTorrentFilesAsync(string hash, CancellationToken ct = default);
+    Task<bool> ReannounceTorrentsAsync(List<string> hashes, CancellationToken ct = default) => Task.FromResult(false);
     Task<bool> RecheckTorrentsAsync(List<string> hashes, CancellationToken ct = default);
     Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, CancellationToken ct = default);
     Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, long inactiveSeedingTimeLimit, CancellationToken ct = default) => Task.FromResult(false);

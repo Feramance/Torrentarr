@@ -26,6 +26,8 @@ it("counts a shared client outage once across sixteen affected torrents", async 
       tracker: "tracker.example",
       state: "unknown" as const,
       reason: "HnR protection remains active",
+      recoveryStatus: "Announce requested; waiting for a fresh observation.",
+      nextTrackerRetry: "2026-11-30T08:00:00Z",
       deadlineRisk: "unachievable",
       nativeStopLimitRisk: false,
       observedSeedSeconds: 0,
@@ -37,6 +39,10 @@ it("counts a shared client outage once across sixteen affected torrents", async 
   });
   render(<TorrentAutomationIssues clientId="client" />);
   await screen.findByText("Affected torrent 0");
+  expect(
+    screen.getAllByText(/Announce requested; waiting for a fresh observation/),
+  ).toHaveLength(16);
+  expect(screen.getAllByText(/Next tracker retry:/)).toHaveLength(16);
   expect(screen.getByText(/Torrent automation/)).toHaveTextContent(
     /^Torrent automation · 1 issue$/,
   );

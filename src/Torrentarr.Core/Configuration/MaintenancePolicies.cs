@@ -6,6 +6,7 @@ namespace Torrentarr.Core.Configuration;
 public class MaintenanceOperationPolicy
 {
     public bool? Enabled { get; set; }
+    public string Scope { get; set; } = "inherit";
     public string ExecutionMode { get; set; } = "manual";
     public string Schedule { get; set; } = "";
     public List<string> IncludedCategories { get; set; } = [];

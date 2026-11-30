@@ -26,7 +26,10 @@ public class SeedingService : ISeedingService
         "torrent not registered",
         "info hash is not authorized",
         "torrent is not authorized",
-        "torrent not found"
+        "torrent not found",
+        "torrent not authorized",
+        "torrent has been deleted",
+        "torrent does not exist"
     };
 
     /// <summary>Returns true when a tracker status message indicates the torrent is unregistered/dead on that tracker.</summary>
@@ -1466,7 +1469,7 @@ public class SeedingService : ISeedingService
 
     private bool IsInAutomaticCleanupScope(TorrentInfo torrent, TorrentClientInstanceConfig client)
         => MaintenanceCoordinator.IsAutomatic(_config, client, MaintenanceOperation.UnregisteredCleanup)
-            && MaintenanceCoordinator.IsCategoryAndTagInScope(torrent, client, _config)
+            && MaintenanceCoordinator.IsCategoryAndTagInScope(torrent, client, _config, MaintenanceOperation.UnregisteredCleanup)
             && MaintenanceCoordinator.IsOperationScope(torrent, client.Maintenance, MaintenanceOperation.UnregisteredCleanup)
             && torrent.AddedOn > 0 && torrent.AddedOn <= _clock.GetUtcNow().ToUnixTimeSeconds();
 

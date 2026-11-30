@@ -67,9 +67,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 if (!tracker.Any(NeedsAccountingAttention)) continue;
                 var peerLimit = tracker.Any(p => p.TrackerMessage?.Contains("peers on this torrent", StringComparison.OrdinalIgnoreCase) == true
                     || p.TrackerMessage?.Contains("peer limit", StringComparison.OrdinalIgnoreCase) == true);
-                var registration = tracker.Any(p => SeedingService.TrackerMessageIndicatesDead(p.TrackerMessage)
-                    || p.TrackerMessage?.Contains("torrent has been deleted", StringComparison.OrdinalIgnoreCase) == true
-                    || p.TrackerMessage?.Contains("torrent does not exist", StringComparison.OrdinalIgnoreCase) == true);
+                var registration = tracker.Any(p => TrackerRecovery.RegistrationFailure(p.TrackerMessage));
                 yield return AccountingIssue(tracker,
                     peerLimit ? "automation.tracker-peer-limit" : registration ? "automation.tracker-registration" : "automation.tracker-accounting",
                     peerLimit ? "Tracker peer limit is blocking announces" : registration ? "Tracker registration needs attention" : "Tracker accounting is unavailable",
@@ -104,7 +102,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             Severity: rows.Any(p => p.DeadlineRisk is "critical" or "unachievable") ? "error" : "warning", Target: "maintenance",
             Evidence: new IssueEvidence(AffectedTorrents: torrents,
                 Files: examples.Select(p => new MaintenanceDiagnosticExample(p.TorrentHash, p.TorrentName, null, null)).ToArray(),
-                Detail: string.Join("\n", examples.Select(p => $"{p.TorrentName}: tracker={p.Tracker}; state={p.State}; {p.SeedAccountingDescription()}; deadline={p.Deadline:O}; risk={p.DeadlineRisk}; native stop risk={p.NativeStopLimitRisk}; storage pause={p.StoragePauseRisk}; {DiagnosticText.Safe(p.TrackerMessage)}"))));
+                Detail: string.Join("\n", examples.Select(p => $"{p.TorrentName}: tracker={p.Tracker}; state={p.State}; {p.SeedAccountingDescription()}; deadline={p.Deadline:O}; risk={p.DeadlineRisk}; native stop risk={p.NativeStopLimitRisk}; storage pause={p.StoragePauseRisk}; {DiagnosticText.Safe(p.TrackerMessage)}; recovery={p.RecoveryStatus}; next retry={p.NextTrackerRetry:O}"))));
     }
 
     internal static bool CanResolveHnrDeferral(OperationalIssue issue, TorrentAutomationStatus status)

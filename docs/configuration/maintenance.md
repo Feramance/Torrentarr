@@ -114,3 +114,34 @@ Complete coverage without a library link can propose the missing-hardlink tag.
 A verified library link can remove only a tag recorded as applied by Torrentarr,
 when `RemoveClearedTag` is enabled. Incomplete coverage preserves tags and shows
 the reason in maintenance diagnostics. This tool performs tag changes only.
+
+## Automatic tracker recovery
+
+`TrackerRecoveryEnabled = true` on each torrent client enables automatic retries for
+recoverable tracker failures, including torrents outside Arr categories. Retries
+wait 10, 20, then 40 minutes, capped at once per hour, and request at most two torrents
+per client per protection inspection. Cooldowns survive restarts. Successful fresh
+tracker observations reset them. Registration, credential and peer-limit rejections
+are retained for attention instead of repeatedly announced.
+
+Torrentarr resumes protected pauses only when it owns the pause and fresh inventory
+confirms native limits are cleared. Manual pauses and ignored/excluded torrents are
+preserved. Storage-managed downloads wait for the free-space allocator.
+
+Schema 7.0.2 enables automatic unregistered cleanup for existing clients, even when
+previously disabled or manual. Its operation scope becomes `all`; other operations
+retain their existing scope and previously inactive operations remain inactive.
+Existing exclusions, schedules, action caps, repair delays and recycle settings
+remain in force. Set `Maintenance.Operations.UnregisteredCleanup.ExecutionMode` to
+`manual`, or its `Enabled` to `false`, to stop automatic cleanup after migration.
+The migration runs once and subsequent configuration saves preserve those choices.
+
+An operation's `Scope` can be `inherit` (the default), `all`, `managed`, or `explicit`.
+It overrides shared category scope only for that operation. Shared and operation
+exclusions still apply. Unregistered cleanup first requires confirmed repair and
+sustained failure, then all ordinary removal and HnR checks. Unknown obligations
+continue to block deletion. Content goes to recycling when enabled; otherwise the
+client permanently deletes it only after the existing deletion checks pass.
+
+Issue technical details show recovery activity, next retry and unresolved blockers.
+Accepted requests alone never establish tracker credit or resolve an issue.

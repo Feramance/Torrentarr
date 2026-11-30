@@ -18,7 +18,7 @@ internal sealed class TorrentClientConfigDocument
 /// </summary>
 public class ConfigurationLoader
 {
-    private const string ReleaseConfigVersion = "7.0.1";
+    private const string ReleaseConfigVersion = "7.0.2";
     private static readonly Version ExpectedSchemaVersion = Version.Parse(ReleaseConfigVersion) < UnifiedProtectionMigration.SchemaVersion
         ? UnifiedProtectionMigration.SchemaVersion
         : Version.Parse(ReleaseConfigVersion);
@@ -421,6 +421,7 @@ public class ConfigurationLoader
 
         if (MaintenanceSimplificationMigration.Migrate(root)) changed = true;
         if (StorageConfigMigration.Migrate(root)) changed = true;
+        if (currentVersion < TrackerRecoveryMigration.SchemaVersion && TrackerRecoveryMigration.Migrate(root)) changed = true;
 
         // Validate and fill missing config values with defaults
         if (ValidateAndFillConfig(root))
@@ -1313,6 +1314,8 @@ public class ConfigurationLoader
     private QBitConfig ParseQBit(TomlTable table)
     {
         var qbit = new QBitConfig();
+        if (table.TryGetValue("TrackerRecoveryEnabled", out var recoveryEnabled))
+            qbit.TrackerRecoveryEnabled = Convert.ToBoolean(recoveryEnabled);
         if (table.TryGetValue("TorrentScanIntervalSeconds", out var scanInterval))
             qbit.TorrentScanIntervalSeconds = Convert.ToInt32(scanInterval);
 
@@ -2222,6 +2225,7 @@ public class ConfigurationLoader
             if (qbit.AuthMode != "legacy") sb.AppendLine($"AuthMode = \"{EscapeTomlString(qbit.AuthMode)}\"");
             if (!string.IsNullOrEmpty(qbit.APIKey)) sb.AppendLine($"APIKey = \"{EscapeTomlString(qbit.APIKey)}\"");
             sb.AppendLine($"SkipTLSVerify = {qbit.SkipTLSVerify.ToString().ToLower()}");
+            sb.AppendLine($"TrackerRecoveryEnabled = {qbit.TrackerRecoveryEnabled.ToString().ToLowerInvariant()}");
             sb.AppendLine($"TorrentScanIntervalSeconds = {qbit.TorrentScanIntervalSeconds}");
             if (!string.IsNullOrEmpty(qbit.DownloadPath))
                 sb.AppendLine($"DownloadPath = \"{EscapeTomlString(qbit.DownloadPath)}\"");

@@ -62,7 +62,12 @@ export function clientGroups(fields: FieldDefinition[]): ConfigFieldGroup[] {
     ],
     [
       "Torrent scope",
-      ["TorrentScanIntervalSeconds", "ManagedCategories", "MatchSubcategories"],
+      [
+        "TorrentScanIntervalSeconds",
+        "TrackerRecoveryEnabled",
+        "ManagedCategories",
+        "MatchSubcategories",
+      ],
     ],
     ["Download location", ["DownloadPath"]],
     ["Free-space monitors", ["FreeSpace"]],

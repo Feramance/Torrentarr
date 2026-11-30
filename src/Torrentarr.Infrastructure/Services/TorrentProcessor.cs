@@ -122,6 +122,11 @@ public class TorrentProcessor : ITorrentProcessor
             || HasTag(torrent, FreeSpacePausedTag) || _config.Revision != _config.LatestRevision
             || _config.GetTorrentClient(torrent.ClientInstanceId) is not { Disabled: false } settings
             || ResolveOwner(torrent) == null) return false;
+        var pause = MaintenancePersistence.Read<PauseOwnership>(_dbContext,
+            MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause"));
+        if (!settings.TrackerRecoveryEnabled || !pause.Owned || pause.AddedOn != torrent.AddedOn
+            || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
+            || settings.Maintenance.ExcludedTags.Intersect(torrent.Tags.Split(',', StringSplitOptions.TrimEntries), StringComparer.OrdinalIgnoreCase).Any()) return false;
         // Download resumes with storage monitors belong to the coordinated allocator.
         if (torrent.Progress < 1 && settings.FreeSpace.Any(m => m.Enabled)) return false;
         var current = (await client.GetTorrentsAsync(cancellationToken: ct))

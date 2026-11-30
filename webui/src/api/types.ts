@@ -781,6 +781,8 @@ export interface MaintenanceStatus {
     estimatedCompletion?: string;
     completionRisk?: string;
     deadlineRisk: string;
+    recoveryStatus?: string | null;
+    nextTrackerRetry?: string | null;
     nativeStopLimitRisk?: boolean;
     storagePauseRisk?: boolean;
     localEstimate: boolean;

@@ -118,6 +118,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
                 var seeding = scope.ServiceProvider.GetRequiredService<ISeedingService>() as SeedingService;
                 var urgent = false;
+                var trackerRetries = 0;
                 var full = _nextFullInspection.GetValueOrDefault(id) <= Clock.GetUtcNow();
                 var inspectionCt = inspection.Token;
                 var torrents = await client.GetTorrentsAsync(cancellationToken: inspectionCt);
@@ -142,7 +143,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 var hashes = allHashes;
                 foreach (var entry in _protection.Where(p => p.Value.Any(d => d.ClientInstanceId == id && !hashes.Contains(d.TorrentHash))).ToList()) _protection.TryRemove(entry.Key, out _);
                 var prefix = id.ToUpperInvariant() + "|";
-                var oldTrackerIssues = await db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix) && s.Key.EndsWith("|tracker-issue"))
+                var oldTrackerIssues = await db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix) && (s.Key.EndsWith("|tracker-issue") || s.Key.EndsWith("|tracker-retry")))
                     .Select(s => s.Key).ToListAsync(inspectionCt);
                 foreach (var stale in oldTrackerIssues.Where(k => !allHashes.Contains(k.Split('|')[1])))
                     await MaintenancePersistence.DeleteAsync(db, stale, inspectionCt);
@@ -216,12 +217,12 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                                         decision.Reason += " Emergency storage pause interrupts tracker obligations; restore capacity so coordinated allocation can resume the torrent.";
                                     var owner = MaintenancePersistence.Read<PauseOwnership>(db, MaintenancePersistence.Key(id, torrent.Hash, "routine-pause"));
                                     if (!owner.Owned || owner.AddedOn != torrent.AddedOn)
-                                        decision.Reason += CategoryOwnershipHelper.ResolveOwningCategory(_config, torrent.Category, id) != null
-                                            ? " Protected pause will be resumed by monitored processing when storage permits."
-                                            : " Torrent is outside monitored categories; automatic resume is withheld.";
+                                        decision.Reason += " Pause is not owned by Torrentarr; automatic resume is withheld.";
                                 }
                                 urgent |= NeedsFreshInspection(decision);
                             }
+                            if (await TrackerRecovery.RecoverAsync(db, _config, cfg, client, torrent, trackers, decisions,
+                                Clock.GetUtcNow(), trackerRetries < 2, inspectionCt)) trackerRetries++;
                             _protection[key] = decisions;
                         }
                         _trackerInspections[key] = (fetchedAt, trackers, torrent.IsPrivate, torrent.AddedOn);

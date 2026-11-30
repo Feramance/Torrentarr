@@ -19,6 +19,48 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 [Collection(nameof(ConfigReloaderTests))]
 public sealed class MaintenanceSafetyTests : IDisposable
 {
+    [Fact]
+    public async Task TrackerRecoveryBudgetIsPerClientInspection()
+    {
+        for (var i = 0; i < 4; i++) { var torrent = AddTorrent("retry" + i, "retry" + i + ".mkv"); torrent.State = "stalledUP"; }
+        _client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 4, Msg = "Connection timed out" }]);
+        _client.Setup(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CleanupScopeOverrideReachesPreviewAndApplyWithoutBroadeningOtherOperations(bool recycle)
+    {
+        var torrent = AddTorrent(); torrent.Category = "outside-arr";
+        ClientConfig.Maintenance.Unregistered.Enabled = true;
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        ClientConfig.Maintenance.Operations["UnregisteredCleanup"] = new() { Enabled = true, ExecutionMode = "automatic", Scope = "all" };
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 4, Msg = "torrent has been deleted" }]);
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "recovery:UnregisteredCleanup"), new RecoveryIncident
+        {
+            AddedOn = torrent.AddedOn,
+            Attempts = 1,
+            Stage = "recurring",
+            CompletedAt = DateTimeOffset.UtcNow.AddDays(-3),
+            FailureSince = DateTimeOffset.UtcNow.AddDays(-2),
+            LastObserved = DateTimeOffset.UtcNow
+        });
+        MaintenanceCoordinator.IsCategoryAndTagInScope(torrent, ClientConfig, _config).Should().BeFalse();
+        var plan = await Preview(MaintenanceOperation.UnregisteredCleanup);
+        plan.Actions.Should().ContainSingle().Which.Kind.Should().Be(recycle ? MaintenanceActionKind.RecycleContent : MaintenanceActionKind.DeleteContent);
+        plan.Actions[0].BlockedReason.Should().BeNull();
+        var run = await _maintenance.RunAsync(["one"], "scheduled", operations: [MaintenanceOperation.UnregisteredCleanup]);
+        run.Result.Should().Be("success");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.Is<List<string>>(h => h.Contains(torrent.Hash)), !recycle, It.IsAny<CancellationToken>()), Times.Once());
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

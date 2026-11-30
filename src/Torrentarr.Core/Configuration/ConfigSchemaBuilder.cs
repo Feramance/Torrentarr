@@ -142,6 +142,8 @@ public static class ConfigSchemaBuilder
         Field("APIKey", "password", "qBittorrent API key", "", secure: true),
         Field("DownloadPath", "text", "Download path", "") with
         { description = "Default download root as seen by this torrent client. Existing category paths are preserved.", applyLive = true, requiresRestart = false },
+        Field("TrackerRecoveryEnabled", "checkbox", "Automatic tracker recovery", true) with
+        { description = "Retry recoverable tracker announces and resume Torrentarr-owned protected pauses when storage permits. Cleanup uses the separate unregistered-cleanup policy." },
         Field("TorrentScanIntervalSeconds", "select", "Torrent scan interval (seconds)", 30,
             options: TorrentScanInterval.AllowedSeconds.Select(value => value.ToString(System.Globalization.CultureInfo.InvariantCulture)).ToArray()) with
         { description = "Regular torrent processing interval. Shared-storage free space checks use the fastest participating client. Safety checks and manual actions may run sooner." },
@@ -190,7 +192,7 @@ public static class ConfigSchemaBuilder
         {
             description = "Keep stopped incomplete torrents and their files. Pause active incomplete torrents only after a confirmed tracker rejection and protection clearance."
         },
-        Field("Maintenance.Unregistered.Messages", "tags", "Unregistered tracker messages", new[] { "unregistered torrent", "torrent not registered", "torrent not found", "torrent not authorized" }),
+        Field("Maintenance.Unregistered.Messages", "tags", "Unregistered tracker messages", new UnregisteredMaintenanceConfig().Messages.ToArray()),
         Field("Maintenance.RecycleBin.Enabled", "checkbox", "Enable recycle bin and retention", false),
         Field("Maintenance.RecycleBin.Path", "text", "Recycle bin path", "") with { description = "Absolute path visible to Torrentarr. Blank uses .torrentarr-recycle inside the first mapped local root." },
         Field("Maintenance.RecycleBin.RetentionDays", "number", "Recycle retention (days)", 30, minimum: 0) with { description = "Expired recycle files are permanently deleted after this many days." },
@@ -235,6 +237,7 @@ public static class ConfigSchemaBuilder
         {
             var prefix = "Maintenance.Operations." + operation + ".";
             yield return Field(prefix + "Enabled", "checkbox", "Enable operation", false) with { description = "Explicit operation override. Existing configs without an override retain their legacy enablement." };
+            yield return Field(prefix + "Scope", "select", "Operation scope", "inherit", options: ["inherit", "all", "managed", "explicit"]);
             yield return Field(prefix + "ExecutionMode", "select", "Execution mode", "manual", options: ["manual", "automatic"]) with { description = "Manual applies a reviewed preview once. Automatic runs on the saved schedule and remains enabled after restart." };
             yield return Field(prefix + "Schedule", "text", "Operation schedule (UTC)", MaintenancePolicies.SuggestedSchedule(operation)) with { description = "Five-field cron expression in UTC. Blank inherits the client schedule." };
             yield return Field(prefix + "IncludedCategories", "tags", "Included categories", Array.Empty<string>()) with { description = "Blank inherits client-wide scope. Entries narrow that scope." };

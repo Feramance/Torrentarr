@@ -1,0 +1,163 @@
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Moq;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
+using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Services;
+using Xunit;
+
+namespace Torrentarr.Infrastructure.Tests.Services;
+
+public sealed class TrackerRecoveryTests : IDisposable
+{
+    private readonly TorrentarrDbContext _db = new(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+    private readonly Mock<ITorrentClient> _client = new();
+    private readonly TorrentarrConfig _config = new();
+    private readonly TorrentClientInstanceConfig _settings = new();
+    private readonly TorrentInfo _torrent = new()
+    {
+        ClientInstanceId = "client",
+        Hash = "hash",
+        AddedOn = 1,
+        State = "stalledUP",
+        Progress = 1,
+        Category = "outside-arr",
+        RatioLimit = -1,
+        SeedingTimeLimit = -1,
+        InactiveSeedingTimeLimit = -1
+    };
+    private readonly List<TorrentTracker> _trackers = [new() { Url = "https://tracker.example/announce", Status = 4, Msg = "Connection timed out" }];
+    private readonly List<ProtectionDecision> _decisions = [new() { State = "unknown", UnknownReason = "tracker-accounting-unconfirmed" }];
+
+    public TrackerRecoveryTests()
+    {
+        _db.Database.OpenConnection(); _db.Database.EnsureCreated();
+        _client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        _client.Setup(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync([_torrent]);
+        _client.Setup(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+    }
+    private Task<bool> Recover(DateTimeOffset now, bool budget = true, CancellationToken ct = default) =>
+        TrackerRecovery.RecoverAsync(_db, _config, _settings, _client.Object, _torrent, _trackers, _decisions, now, budget, ct);
+
+    [Fact]
+    public async Task RetriesUseDurableExponentialCooldown_AndNeverClearProtection()
+    {
+        var now = DateTimeOffset.UtcNow;
+        foreach (var minutes in new[] { 0, 10, 30, 70, 130 })
+        {
+            (await Recover(now.AddMinutes(minutes))).Should().BeTrue();
+            (await Recover(now.AddMinutes(minutes + 1))).Should().BeFalse();
+        }
+        _decisions[0].State.Should().Be("unknown");
+        _decisions[0].NextTrackerRetry.Should().Be(now.AddMinutes(190));
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(5));
+        _trackers[0].Status = 2; _trackers[0].Msg = "";
+        await Recover(now.AddMinutes(131));
+        _db.MaintenanceState.Should().BeEmpty();
+        _trackers[0].Status = 4;
+        (await Recover(now.AddMinutes(132))).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("torrent has been deleted")]
+    [InlineData("torrent does not exist")]
+    [InlineData("unregistered torrent")]
+    [InlineData("Invalid passkey")]
+    [InlineData("You already have 3 peers on this torrent")]
+    [InlineData("Unauthorized")]
+    public async Task DefinitiveRejectionsAreNotRetried(string message)
+    {
+        _trackers[0].Msg = message;
+        (await Recover(DateTimeOffset.UtcNow)).Should().BeFalse();
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Fact]
+    public async Task BudgetUnsupportedClientsAndExclusionsPreventRequests()
+    {
+        var now = DateTimeOffset.UtcNow;
+        (await Recover(now, false)).Should().BeFalse();
+        _client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.None);
+        (await Recover(now)).Should().BeFalse();
+        _decisions[0].RecoveryStatus.Should().Contain("does not support");
+        _client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        _settings.TrackerRecoveryEnabled = false;
+        (await Recover(now)).Should().BeFalse();
+        _settings.TrackerRecoveryEnabled = true;
+        _torrent.Tags = "qBitrr-ignored";
+        (await Recover(now)).Should().BeFalse();
+        _torrent.Tags = ""; _settings.Maintenance.ExcludedCategories.Add("outside-arr");
+        (await Recover(now)).Should().BeFalse();
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RejectedOrUncertainRequestsRetainCooldown(bool throws)
+    {
+        if (throws) _client.Setup(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException());
+        else _client.Setup(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        var now = DateTimeOffset.UtcNow;
+        (await Recover(now)).Should().BeTrue();
+        (await Recover(now.AddMinutes(1))).Should().BeFalse();
+        _decisions[0].State.Should().Be("unknown");
+    }
+
+    [Fact]
+    public async Task OwnedPauseOutsideArrResumesOnlyAfterLimitsAndStoragePermit()
+    {
+        _torrent.State = "pausedUP";
+        await Recover(DateTimeOffset.UtcNow);
+        _client.Verify(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>()), Times.Never());
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", "hash", "routine-pause"), new PauseOwnership { Owned = true, AddedOn = 1 });
+        _decisions[0].NativeStopLimitRisk = true;
+        await Recover(DateTimeOffset.UtcNow);
+        _decisions[0].NativeStopLimitRisk = false; _torrent.Tags = "qBitrr-free_space_paused";
+        await Recover(DateTimeOffset.UtcNow);
+        _client.Verify(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>()), Times.Never());
+        _torrent.Tags = "";
+        await Recover(DateTimeOffset.UtcNow);
+        _client.Verify(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>()), Times.Once());
+        _decisions[0].State.Should().Be("unknown");
+    }
+
+    [Fact]
+    public async Task ObservedResumeReleasesPauseOwnershipBeforeALaterManualPause()
+    {
+        var key = MaintenancePersistence.Key("client", "hash", "routine-pause");
+        MaintenancePersistence.Write(_db, key, new PauseOwnership { Owned = true, AddedOn = 1 });
+        await Recover(DateTimeOffset.UtcNow);
+        MaintenancePersistence.Read<PauseOwnership>(_db, key).Owned.Should().BeFalse();
+        _torrent.State = "pausedUP";
+        await Recover(DateTimeOffset.UtcNow);
+        _client.Verify(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Fact]
+    public async Task ReaddedTorrentAndOtherClientsDoNotInheritCooldown()
+    {
+        var now = DateTimeOffset.UtcNow;
+        await Recover(now);
+        _torrent.AddedOn = 2;
+        (await Recover(now.AddMinutes(1))).Should().BeTrue();
+        _torrent.ClientInstanceId = "another-client";
+        (await Recover(now.AddMinutes(1))).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task CancelledRequestRetainsCooldown()
+    {
+        using var cts = new CancellationTokenSource();
+        _client.Setup(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .Returns<List<string>, CancellationToken>((_, _) => { cts.Cancel(); throw new OperationCanceledException(cts.Token); });
+        var now = DateTimeOffset.UtcNow;
+        await Assert.ThrowsAsync<OperationCanceledException>(() => Recover(now, ct: cts.Token));
+        (await Recover(now.AddMinutes(1))).Should().BeFalse();
+    }
+
+    public void Dispose() => _db.Dispose();
+}

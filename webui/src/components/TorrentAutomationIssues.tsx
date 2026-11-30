@@ -113,6 +113,12 @@ export function TorrentAutomationIssues({ clientId }: { clientId: string }) {
               </>
             )}
             {item.reason}
+            {"recoveryStatus" in item &&
+              item.recoveryStatus &&
+              ` ${item.recoveryStatus}`}
+            {"nextTrackerRetry" in item &&
+              item.nextTrackerRetry &&
+              ` Next tracker retry: ${new Date(item.nextTrackerRetry).toLocaleString()}.`}
             {"trackerMessage" in item &&
               item.trackerMessage &&
               ` ${item.trackerMessage}`}

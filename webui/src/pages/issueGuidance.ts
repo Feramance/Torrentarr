@@ -163,7 +163,7 @@ const guidance: Record<string, Guidance> = {
     "Tracker registration needs attention",
     "The tracker reports deleted or unregistered torrents. Related accounting and HnR risks are included in this issue.",
     [
-      "Review the affected torrents on their tracker. Do not delete protected data or assume HnR clearance from a rejection message alone.",
+      "Automatic unregistered cleanup checks repair history and protection before removal. Review Technical details for the remaining blocker; a tracker rejection does not clear HnR obligations.",
     ],
     "Verify registration and a fresh tracker response, or explicitly review the tracker's requirements.",
   ],
@@ -257,6 +257,14 @@ const guidance: Record<string, Guidance> = {
     ],
     "Save and confirm that the migration check clears.",
   ],
+  "automation.tracker-accounting": [
+    "Tracker accounting is unavailable",
+    "Torrentarr cannot confirm healthy tracker accounting, so affected torrents remain protected.",
+    [
+      "Automatic recovery retries recoverable announces with a persistent cooldown. Technical details show recovery status and the next retry; credentials and peer-limit rejections need attention.",
+    ],
+    "Wait for a fresh successful tracker response. An accepted retry alone does not clear protection.",
+  ],
   "automation.tracker": [
     "A tracker reported a torrent problem",
     "The torrent may need attention before it can continue normally.",
@@ -277,7 +285,7 @@ const guidance: Record<string, Guidance> = {
     "A tracker obligation may be at risk",
     "Seeding deadlines or limits may prevent affected torrents from meeting tracker requirements.",
     [
-      "Check the tracker, deadline and seeding limits in Manage. Keep the torrent available while the obligation remains.",
+      "Torrentarr reconciles conflicting native limits and resumes its own protected pauses when storage permits. Check Technical details for recovery status and any remaining deadline or storage blocker.",
     ],
     "Look for a fresh protection check that confirms the risk has cleared.",
   ],
