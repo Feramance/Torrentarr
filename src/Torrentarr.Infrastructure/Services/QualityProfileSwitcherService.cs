@@ -31,6 +31,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
     private async Task<bool> RunAsync(string instance, ArrInstanceConfig config, List<SearchCandidate>? candidates, DateTime? cutoff, CancellationToken ct)
     {
         var subject = candidates == null ? "restore" : "prepare";
+        using var history = WorkerHistory.ForProfileOperation(subject);
         var ownerIds = candidates?.Select(c => config.Type.ToLowerInvariant() switch
         {
             "sonarr" => c.SeriesId,
@@ -70,7 +71,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Profile {Operation} failed for {Instance}; recovery evidence retained", subject, instance);
-            if (issues != null) await issues.ReportAsync(Issue(instance, subject, failureSubject).WithEvidence(DiagnosticText.Error(ex)), ct);
+            if (issues != null) await issues.ReportAsync(Issue(instance, subject, failureSubject).WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "quality profile"), ct);
             return false;
         }
     }
@@ -89,6 +90,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         var ok = true;
         foreach (var row in rows)
         {
+            using var failureObservation = FailureObservation.Begin();
             var entry = db.Entry(row);
             var id = entry.Property<int>("ArrId").CurrentValue;
             using var logScope = logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instance, ["MediaId"] = id, ["Operation"] = ids == null ? "ProfileRestore" : "ProfilePrepare" });
@@ -108,7 +110,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                     if (ids == null)
                     {
                         if (observed != original.CurrentValue && !await RetryAsync(() => update(id, original.CurrentValue.Value, observed), config, ct))
-                            throw new IOException("Arr rejected profile restoration.");
+                            throw new IOException("Arr did not confirm profile restoration.");
                         temporary.CurrentValue = original.CurrentValue;
                         original.CurrentValue = null;
                         switchedAt.CurrentValue = null;
@@ -118,7 +120,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                     else if (observed == original.CurrentValue)
                     {
                         if (!temporary.CurrentValue.HasValue || !await RetryAsync(() => update(id, temporary.CurrentValue.Value, observed), config, ct))
-                            throw new IOException("Arr rejected temporary profile preparation.");
+                            throw new IOException("Arr did not confirm temporary profile preparation.");
                     }
                 }
                 else if (ids != null)
@@ -143,7 +145,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                     switchedAt.CurrentValue = DateTime.UtcNow;
                     // Commit intent first. A crash or uncertain PUT must never lose the original profile.
                     await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
-                    if (!await RetryAsync(() => update(id, target.Id, observed), config, ct)) throw new IOException("Arr rejected temporary profile preparation.");
+                    if (!await RetryAsync(() => update(id, target.Id, observed), config, ct)) throw new IOException("Arr did not confirm temporary profile preparation.");
                 }
                 logger.LogInformation("Profile operation completed for {Instance}/{Id}: operation={Operation}, observedProfile={Profile}", instance, id, ids == null ? "restore" : "prepare", observed);
                 if (issues != null) await issues.ResolveAsync(issue, ct);
@@ -155,7 +157,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                 // Discard uncommitted local changes, including a failed restoration save.
                 entry.State = EntityState.Detached;
                 logger.LogWarning(ex, "Profile operation failed for {Instance}/{Id}; search skipped and evidence preserved", instance, id);
-                if (issues != null) await issues.ReportAsync(issue.WithEvidence($"Subject={id}; operation={issue.Code}; {DiagnosticText.Error(ex)}"), ct);
+                if (issues != null) await issues.ReportAsync(issue.WithEvidence($"Subject={id}; operation={issue.Code}; {DiagnosticText.Error(ex)}").WithFailure(failureObservation.Failure ?? FailureDiagnostics.FromException(ex, "Arr", "quality profile")), ct);
             }
         }
         if (ok && issues != null) await issues.ResolveAsync(Issue(instance, ids == null ? "restore" : "prepare", ids == null ? "" : string.Join(",", ids.Order())), ct);

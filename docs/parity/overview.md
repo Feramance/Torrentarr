@@ -4,12 +4,13 @@ Torrentarr is a **C# port** of [qBitrr](https://github.com/Feramance/qBitrr) (Py
 
 ## What is shared
 
-- **Configuration:** The same `config.toml` format (Torrentarr also reads common paths used by qBitrr; see [Configuration](../configuration/config-file.md)).
+- **Configuration:** TOML configuration with automatic import of historical qBitrr settings. Since schema 7.0.1, HnR settings are saved only as `Protection`; see [Configuration](../configuration/config-file.md).
 - **Database:** The same **logical** schema for media/queue data; Torrentarr’s file is `torrentarr.db` (not `qbitrr.db`).
 - **Goal:** Match qBitrr’s automation behavior (qBittorrent + Radarr, Sonarr, Lidarr, Readarr) with compatible settings.
 
 ## What differs (by design)
 
+- **HnR protection:** All incomplete torrents at or above their configured threshold are preserved. Partial ratio clearance and the legacy evaluator are removed; see [seeding migration](../configuration/seeding.md#unified-protection-and-migration-701).
 - **Product release numbers:** Torrentarr’s **major** version is **one ahead** of qBitrr’s (e.g. qBitrr 5.x, Torrentarr 6.x) so the two products are not confused. Your `config.toml` `ConfigVersion` follows Torrentarr’s schema, not qBitrr’s tag.
 - **How it runs:** Torrentarr uses a .NET **Host** plus **Web UI** and **per-Arr in-process worker tasks** (search and torrent loops), not a single Python process and not OS-forked Arr workers.
 

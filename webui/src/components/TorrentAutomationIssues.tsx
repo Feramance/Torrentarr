@@ -4,6 +4,11 @@ import type { TorrentAutomationStatus } from "../api/types";
 import { useInterval } from "../hooks/useInterval";
 
 const unknownReasons = {
+  "invalid-protection-evidence": {
+    label: "Protection evidence needs review",
+    guidance:
+      "Keep this torrent running and inspect its protection history before permitting removal.",
+  },
   "tracker-accounting-unconfirmed": {
     label: "Tracker accounting unconfirmed",
   },
@@ -48,22 +53,36 @@ export function TorrentAutomationIssues({ clientId }: { clientId: string }) {
         (p) =>
           p.state === "unknown" ||
           p.deadlineRisk !== "none" ||
-          p.nativeStopLimitRisk,
+          p.nativeStopLimitRisk ||
+          p.storagePauseRisk,
       ) ?? [];
   const recovery = status?.recovery?.filter(selected) ?? [];
   const trackerIssues = status?.trackerIssues?.filter(selected) ?? [];
+  const failedTrackers = new Set(
+    protection
+      .filter((p) => p.state === "unknown" && p.trackerStatus === 4)
+      .map((p) => `${p.clientInstanceId}|${p.tracker}`),
+  ).size;
+  const protectionIssueCount =
+    status?.protectionIssues?.filter(selected).length ??
+    failedTrackers +
+      protection.filter(
+        (item) =>
+          item.nativeStopLimitRisk ||
+          item.storagePauseRisk ||
+          ["warning", "critical", "unachievable"].includes(item.deadlineRisk),
+      ).length;
   const issueCount =
-    protection.filter(
-      (item) =>
-        item.nativeStopLimitRisk ||
-        ["warning", "critical", "unachievable"].includes(item.deadlineRisk),
-    ).length +
+    protectionIssueCount +
     recovery.filter((item) => item.stage !== "new" && item.stage !== "checked")
       .length +
     trackerIssues.filter((issue) => issue.requiresAttention !== false).length;
   return (
     <details className="config-section">
-      <summary>Torrent automation · {issueCount} issues</summary>
+      <summary>
+        Torrent automation · {issueCount}{" "}
+        {issueCount === 1 ? "issue" : "issues"}
+      </summary>
       {error && <p role="status">{error}</p>}
       {status?.inspections?.filter(selected).map((i) => (
         <p key={i.clientInstanceId}>
@@ -94,6 +113,21 @@ export function TorrentAutomationIssues({ clientId }: { clientId: string }) {
               </>
             )}
             {item.reason}
+            {"deadlineMissed" in item &&
+              item.deadlineMissed &&
+              " The configured deadline has passed."}
+            {"estimatedLocalClearance" in item &&
+              item.estimatedLocalClearance &&
+              ` Estimated local clearance ${new Date(item.estimatedLocalClearance).toLocaleString()} if seeding continues.`}
+            {"recoveryStatus" in item &&
+              item.recoveryStatus &&
+              ` ${item.recoveryStatus}`}
+            {"nextTrackerRetry" in item &&
+              item.nextTrackerRetry &&
+              ` Next tracker retry: ${new Date(item.nextTrackerRetry).toLocaleString()}.`}
+            {"trackerMessage" in item &&
+              item.trackerMessage &&
+              ` ${item.trackerMessage}`}
             {explanation &&
               "guidance" in explanation &&
               ` ${explanation.guidance}`}

@@ -12,7 +12,8 @@ public enum TorrentRemovalIntent
     SeedingLimit,
     StalledDownload,
     RejectedByAllowlist,
-    RejectedByCustomFormat
+    RejectedByCustomFormat,
+    OrdinaryRetirement
 }
 
 public interface ISeedingService
@@ -58,12 +59,6 @@ public interface ISeedingService
     /// </summary>
     Task<bool> IsTrackerDeadAsync(TorrentInfo torrent, TrackerConfig config, CancellationToken cancellationToken = default);
 
-    /// <summary>
-    /// Check if Hit and Run obligations are met for this torrent.
-    /// Matches qBitrr's _hnr_safe_to_remove() exactly.
-    /// </summary>
-    Task<bool> IsHnRSafeToRemoveAsync(TorrentInfo torrent, TrackerConfig config, CancellationToken cancellationToken = default);
-
     /// <summary>Evaluate ordinary seeding limits without H&amp;R deletion authorization.</summary>
     Task<bool> SeedingLimitsMetAsync(TorrentInfo torrent, CancellationToken cancellationToken = default) => Task.FromResult(false);
 
@@ -74,6 +69,9 @@ public interface ISeedingService
     /// Includes HnR: when enabled, false until real seeding_time / ratio obligations are met.
     /// </summary>
     Task<bool> ShouldRemoveTorrentAsync(TorrentInfo torrent, CancellationToken cancellationToken = default);
+
+    /// <summary>Structured tracker obligations; unavailable implementations cannot authorize activity changes.</summary>
+    List<ProtectionDecision> GetProtectionDecisions(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers, bool observe = false) => [];
 
     /// <summary>
     /// Check if HnR obligations allow deleting this torrent.

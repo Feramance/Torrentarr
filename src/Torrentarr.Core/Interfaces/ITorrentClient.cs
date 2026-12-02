@@ -36,6 +36,7 @@ public interface ITorrentClient
     Task<List<TorrentTracker>> GetTorrentTrackersAsync(string hash, CancellationToken ct = default);
     Task<TorrentPropertiesRecord?> GetTorrentPropertiesAsync(string hash, CancellationToken ct = default);
     Task<List<TorrentFileRecord>> GetTorrentFilesAsync(string hash, CancellationToken ct = default);
+    Task<bool> ReannounceTorrentsAsync(List<string> hashes, CancellationToken ct = default) => Task.FromResult(false);
     Task<bool> RecheckTorrentsAsync(List<string> hashes, CancellationToken ct = default);
     Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, CancellationToken ct = default);
     Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, long inactiveSeedingTimeLimit, CancellationToken ct = default) => Task.FromResult(false);
@@ -51,6 +52,7 @@ public interface ITorrentClient
     Task<bool> EditCategoryAsync(string name, string savePath, CancellationToken ct = default);
     Task<bool> DeleteCategoryAsync(string name, CancellationToken ct = default);
     Task<TorrentTransferRecord?> GetTransferInfoAsync(CancellationToken ct = default);
+    Task<bool?> GetAlternateSpeedLimitsStateAsync(CancellationToken ct = default) => Task.FromResult<bool?>(null);
     Task<TorrentClientSnapshot?> GetMainDataAsync(long? revision = null, CancellationToken ct = default);
     Task<IReadOnlyDictionary<string, byte[]>> ExportResumeDataAsync(string hash, CancellationToken ct = default);
 }

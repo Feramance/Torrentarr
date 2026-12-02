@@ -11,7 +11,7 @@ export const CONFIG_SCHEMA = {
         "key": "ConfigVersion",
         "label": "Config Version",
         "kind": "text",
-        "default": "7.0.0",
+        "default": "7.0.2",
         "comments": [
           "Internal config schema version - DO NOT MODIFY",
           "This is managed automatically by qBitrr for config migrations"
@@ -366,6 +366,135 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "nativeUnit": "seconds"
+      },
+      {
+        "section": "Settings",
+        "path": [
+          "HistoryRetentionDays"
+        ],
+        "key": "HistoryRetentionDays",
+        "label": "History retention (days)",
+        "kind": "number",
+        "default": 30,
+        "comments": "History retention (days). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Keep worker action history for this many days.",
+        "minimum": 1
+      },
+      {
+        "section": "Settings",
+        "path": [
+          "SharedFileFilters"
+        ],
+        "key": "SharedFileFilters",
+        "label": "Shared file filter lists",
+        "kind": "collection",
+        "default": [],
+        "comments": "Shared file filter lists. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Named reviewed lists. Sources are relative files below the data directory or public HTTPS URLs. Refresh every five minutes.",
+        "itemFields": [
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Name"
+            ],
+            "key": "Name",
+            "label": "Name",
+            "kind": "text",
+            "default": "",
+            "comments": "Name. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": true,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": null,
+            "requiresRestart": null,
+            "description": "Unique case-sensitive list name.",
+            "placeholder": "reviewed"
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Source"
+            ],
+            "key": "Source",
+            "label": "Source",
+            "kind": "text",
+            "default": "",
+            "comments": "Source. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": true,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": null,
+            "requiresRestart": null,
+            "description": "Relative file path or public HTTPS URL.",
+            "placeholder": "filters/reviewed.txt"
+          }
+        ]
+      },
+      {
+        "section": "Settings",
+        "path": [
+          "IssueAlertsEnabled"
+        ],
+        "key": "IssueAlertsEnabled",
+        "label": "Issue webhook alerts",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Issue webhook alerts. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Send selected operational issue transitions from the Host."
+      },
+      {
+        "section": "Settings",
+        "path": [
+          "IssueAlertsSecretUrl"
+        ],
+        "key": "IssueAlertsSecretUrl",
+        "label": "Webhook destination",
+        "kind": "text",
+        "default": "",
+        "comments": "Webhook destination. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "HTTP or HTTPS destination. Use HTTPS over untrusted networks."
+      },
+      {
+        "section": "Settings",
+        "path": [
+          "IssueAlertTypes"
+        ],
+        "key": "IssueAlertTypes",
+        "label": "Issue types",
+        "kind": "tags",
+        "default": [],
+        "comments": "Issue types. Empty applies no additional list entries; operation filters inherit client scope.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "worker",
+          "import",
+          "tracker"
+        ],
+        "description": "Choose the issues that trigger notifications. Leave empty to send no automatic alerts."
       }
     ],
     "WebUI": [
@@ -942,121 +1071,6 @@ export const CONFIG_SCHEMA = {
         "section": "qBit",
         "path": [
           "CategorySeeding",
-          "HitAndRunMode"
-        ],
-        "key": "CategorySeeding.HitAndRunMode",
-        "label": "Hit and Run Mode",
-        "kind": "select",
-        "default": "disabled",
-        "comments": [
-          "Enabled Hit \u0026 Run rules use healthy observations to confirm clearance."
-        ],
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "options": [
-          "and",
-          "or",
-          "ratio",
-          "time",
-          "disabled"
-        ],
-        "description": "Choose the conditions that qualify for Hit \u0026 Run clearance. Healthy tracker observations confirm clearance."
-      },
-      {
-        "section": "qBit",
-        "path": [
-          "CategorySeeding",
-          "MinSeedRatio"
-        ],
-        "key": "CategorySeeding.MinSeedRatio",
-        "label": "Min Seed Ratio",
-        "kind": "number",
-        "default": 1,
-        "comments": "Minimum seed ratio before removal allowed (HnR protection)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
-      },
-      {
-        "section": "qBit",
-        "path": [
-          "CategorySeeding",
-          "MinSeedingTimeDays"
-        ],
-        "key": "CategorySeeding.MinSeedingTimeDays",
-        "label": "Min Seeding Time Days",
-        "kind": "number",
-        "default": 0,
-        "comments": "Minimum seeding time in days before removal allowed (HnR protection, 0 = ratio only)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
-      },
-      {
-        "section": "qBit",
-        "path": [
-          "CategorySeeding",
-          "HitAndRunMinimumDownloadPercent"
-        ],
-        "key": "CategorySeeding.HitAndRunMinimumDownloadPercent",
-        "label": "Hit and Run Minimum Download Percent",
-        "kind": "number",
-        "default": 10,
-        "comments": "Minimum download percentage before a torrent is considered for HnR (0-100, default 10)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "minimum": 0,
-        "maximum": 100
-      },
-      {
-        "section": "qBit",
-        "path": [
-          "CategorySeeding",
-          "HitAndRunPartialSeedRatio"
-        ],
-        "key": "CategorySeeding.HitAndRunPartialSeedRatio",
-        "label": "Hit and Run Partial Seed Ratio",
-        "kind": "number",
-        "default": 1,
-        "comments": "Minimum ratio for partial downloads (\u003E=HitAndRunMinimumDownloadPercent% but \u003C100% complete)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
-      },
-      {
-        "section": "qBit",
-        "path": [
-          "CategorySeeding",
-          "TrackerUpdateBuffer"
-        ],
-        "key": "CategorySeeding.TrackerUpdateBuffer",
-        "label": "Tracker Update Buffer",
-        "kind": "duration",
-        "default": 0,
-        "comments": "Extra seconds buffer for tracker stats lag (0 = disabled)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "nativeUnit": "seconds"
-      },
-      {
-        "section": "qBit",
-        "path": [
-          "CategorySeeding",
           "StalledDelay"
         ],
         "key": "CategorySeeding.StalledDelay",
@@ -1089,6 +1103,290 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "nativeUnit": "seconds"
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "Enabled"
+        ],
+        "key": "CategorySeeding.Protection.Enabled",
+        "label": "Enable Hit \u0026 Run protection",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Enable Hit \u0026 Run protection. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "CompletionMode"
+        ],
+        "key": "CategorySeeding.Protection.CompletionMode",
+        "label": "Completed torrent clearance",
+        "kind": "select",
+        "default": "or",
+        "comments": "Completed torrent clearance. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "time",
+          "ratio",
+          "and",
+          "or"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "Policy"
+        ],
+        "key": "CategorySeeding.Protection.Policy",
+        "label": "Tracker protection policy",
+        "kind": "select",
+        "default": "custom",
+        "comments": "Tracker protection policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "custom",
+          "torrentleech-power",
+          "onlyencodes"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "MinimumSeedHours"
+        ],
+        "key": "CategorySeeding.Protection.MinimumSeedHours",
+        "label": "Minimum completed seed time (hours)",
+        "kind": "number",
+        "default": 48,
+        "comments": "Minimum completed seed time (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 876000
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "MinimumRatio"
+        ],
+        "key": "CategorySeeding.Protection.MinimumRatio",
+        "label": "Minimum ratio",
+        "kind": "number",
+        "default": 1,
+        "comments": "Minimum ratio. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "AllowClientRatioClearance"
+        ],
+        "key": "CategorySeeding.Protection.AllowClientRatioClearance",
+        "label": "Allow client-estimated ratio clearance",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Allow client-estimated ratio clearance. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "DownloadThresholdPercent"
+        ],
+        "key": "CategorySeeding.Protection.DownloadThresholdPercent",
+        "label": "Download obligation threshold (%)",
+        "kind": "number",
+        "default": 10,
+        "comments": "Download obligation threshold (%). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 100
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "FulfillmentHours"
+        ],
+        "key": "CategorySeeding.Protection.FulfillmentHours",
+        "label": "Fulfillment window (hours)",
+        "kind": "number",
+        "default": null,
+        "comments": "Fulfillment window (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection.",
+        "minimum": 1,
+        "maximum": 876000
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "DeadlineStart"
+        ],
+        "key": "CategorySeeding.Protection.DeadlineStart",
+        "label": "Deadline starts at",
+        "kind": "select",
+        "default": "added",
+        "comments": "Deadline starts at. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "added",
+          "completed"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "AdditionalSeedHours"
+        ],
+        "key": "CategorySeeding.Protection.AdditionalSeedHours",
+        "label": "Extra seed-time margin (hours)",
+        "kind": "number",
+        "default": 6,
+        "comments": "Extra seed-time margin (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 876000
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "AccountingGraceMinutes"
+        ],
+        "key": "CategorySeeding.Protection.AccountingGraceMinutes",
+        "label": "Accounting grace (minutes)",
+        "kind": "number",
+        "default": 60,
+        "comments": "Accounting grace (minutes). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 52560000
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "RecoveryReserveHours"
+        ],
+        "key": "CategorySeeding.Protection.RecoveryReserveHours",
+        "label": "Recovery reserve (hours)",
+        "kind": "number",
+        "default": 6,
+        "comments": "Recovery reserve (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 876000
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "MinimumReportedSeeders"
+        ],
+        "key": "CategorySeeding.MinimumReportedSeeders",
+        "label": "Minimum reported seeders",
+        "kind": "number",
+        "default": 0,
+        "comments": "Minimum reported seeders. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Require a fresh reported swarm seeder count at least this high for automatic retirement. Zero disables the guard.",
+        "minimum": 0
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "MinimumUploadInactivitySeconds"
+        ],
+        "key": "CategorySeeding.MinimumUploadInactivitySeconds",
+        "label": "Minimum upload inactivity before retirement (seconds)",
+        "kind": "number",
+        "default": 0,
+        "comments": "Minimum upload inactivity before retirement (seconds). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Require a continuous verified window without payload uploads before automatic retirement. Zero disables the guard.",
+        "minimum": 0
       },
       {
         "section": "qBit",
@@ -1127,36 +1425,95 @@ export const CONFIG_SCHEMA = {
           {
             "section": "TorrentClient",
             "path": [
-              "HitAndRunMode"
+              "Protection",
+              "Enabled"
             ],
-            "key": "HitAndRunMode",
-            "label": "Hit \u0026 Run mode",
+            "key": "Protection.Enabled",
+            "label": "Enable Hit \u0026 Run protection",
+            "kind": "checkbox",
+            "default": null,
+            "comments": "Enable Hit \u0026 Run protection. Off disables this behavior; operation enablement and authorization still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "CompletionMode"
+            ],
+            "key": "Protection.CompletionMode",
+            "label": "Completed torrent clearance",
             "kind": "select",
             "default": null,
-            "comments": "Hit \u0026 Run mode. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Completed torrent clearance. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
             "required": false,
             "secure": false,
             "uiExpose": true,
             "applyLive": true,
             "requiresRestart": false,
             "options": [
-              "and",
-              "or",
-              "ratio",
               "time",
-              "disabled"
+              "ratio",
+              "and",
+              "or"
             ]
           },
           {
             "section": "TorrentClient",
             "path": [
-              "MinSeedRatio"
+              "Protection",
+              "Policy"
             ],
-            "key": "MinSeedRatio",
-            "label": "Minimum seed ratio",
+            "key": "Protection.Policy",
+            "label": "Tracker protection policy",
+            "kind": "select",
+            "default": null,
+            "comments": "Tracker protection policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "options": [
+              "custom",
+              "torrentleech-power",
+              "onlyencodes"
+            ]
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "MinimumSeedHours"
+            ],
+            "key": "Protection.MinimumSeedHours",
+            "label": "Minimum completed seed time (hours)",
             "kind": "number",
             "default": null,
-            "comments": "Minimum seed ratio. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Minimum completed seed time (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "MinimumRatio"
+            ],
+            "key": "Protection.MinimumRatio",
+            "label": "Minimum ratio",
+            "kind": "number",
+            "default": null,
+            "comments": "Minimum ratio. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
             "required": false,
             "secure": false,
             "uiExpose": true,
@@ -1167,13 +1524,165 @@ export const CONFIG_SCHEMA = {
           {
             "section": "TorrentClient",
             "path": [
-              "MinSeedingTimeDays"
+              "Protection",
+              "AllowClientRatioClearance"
             ],
-            "key": "MinSeedingTimeDays",
-            "label": "Minimum seed days",
+            "key": "Protection.AllowClientRatioClearance",
+            "label": "Allow client-estimated ratio clearance",
+            "kind": "checkbox",
+            "default": null,
+            "comments": "Allow client-estimated ratio clearance. Off disables this behavior; operation enablement and authorization still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "description": "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio."
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "DownloadThresholdPercent"
+            ],
+            "key": "Protection.DownloadThresholdPercent",
+            "label": "Download obligation threshold (%)",
             "kind": "number",
             "default": null,
-            "comments": "Minimum seed days. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Download obligation threshold (%). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 100
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "FulfillmentHours"
+            ],
+            "key": "Protection.FulfillmentHours",
+            "label": "Fulfillment window (hours)",
+            "kind": "number",
+            "default": null,
+            "comments": "Fulfillment window (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "description": "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection.",
+            "minimum": 1,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "DeadlineStart"
+            ],
+            "key": "Protection.DeadlineStart",
+            "label": "Deadline starts at",
+            "kind": "select",
+            "default": null,
+            "comments": "Deadline starts at. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "options": [
+              "added",
+              "completed"
+            ]
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "AdditionalSeedHours"
+            ],
+            "key": "Protection.AdditionalSeedHours",
+            "label": "Extra seed-time margin (hours)",
+            "kind": "number",
+            "default": null,
+            "comments": "Extra seed-time margin (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "AccountingGraceMinutes"
+            ],
+            "key": "Protection.AccountingGraceMinutes",
+            "label": "Accounting grace (minutes)",
+            "kind": "number",
+            "default": null,
+            "comments": "Accounting grace (minutes). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 52560000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "RecoveryReserveHours"
+            ],
+            "key": "Protection.RecoveryReserveHours",
+            "label": "Recovery reserve (hours)",
+            "kind": "number",
+            "default": null,
+            "comments": "Recovery reserve (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "MinimumReportedSeeders"
+            ],
+            "key": "MinimumReportedSeeders",
+            "label": "Minimum reported seeders",
+            "kind": "number",
+            "default": null,
+            "comments": "Minimum reported seeders. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "MinimumUploadInactivitySeconds"
+            ],
+            "key": "MinimumUploadInactivitySeconds",
+            "label": "Minimum upload inactivity before retirement (seconds)",
+            "kind": "number",
+            "default": null,
+            "comments": "Minimum upload inactivity before retirement (seconds). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
             "required": false,
             "secure": false,
             "uiExpose": true,
@@ -1268,6 +1777,43 @@ export const CONFIG_SCHEMA = {
       {
         "section": "qBit",
         "path": [
+          "AuthMode"
+        ],
+        "key": "AuthMode",
+        "label": "Authentication",
+        "kind": "select",
+        "default": "legacy",
+        "comments": "Authentication. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "legacy",
+          "api-key"
+        ],
+        "description": "Legacy uses the existing username/password or client-configured bypass. API key requires qBittorrent 5.2 or later."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "APIKey"
+        ],
+        "key": "APIKey",
+        "label": "qBittorrent API key",
+        "kind": "password",
+        "default": "",
+        "comments": "qBittorrent API key. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": true,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false
+      },
+      {
+        "section": "qBit",
+        "path": [
           "DownloadPath"
         ],
         "key": "DownloadPath",
@@ -1281,6 +1827,23 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Default download root as seen by this torrent client. Existing category paths are preserved."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "TrackerRecoveryEnabled"
+        ],
+        "key": "TrackerRecoveryEnabled",
+        "label": "Automatic tracker recovery",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Automatic tracker recovery. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Retry recoverable tracker announces and resume Torrentarr-owned protected pauses when storage permits. Cleanup uses the separate unregistered-cleanup policy."
       },
       {
         "section": "qBit",
@@ -1640,16 +2203,74 @@ export const CONFIG_SCHEMA = {
           "CountLinksInsideRoot"
         ],
         "key": "Maintenance.Hardlinks.CountLinksInsideRoot",
-        "label": "Count links inside root (unsupported)",
+        "label": "Find links inside library roots",
         "kind": "checkbox",
         "default": false,
-        "comments": "Count links inside root (unsupported). Off disables this behavior; operation enablement and authorization still apply.",
+        "comments": "Find links inside library roots. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Unsupported: leave disabled. Root-scoped hardlink inspection cannot currently run."
+        "description": "Audit mapped library roots using filesystem identity. Requires Linux local filesystems; incomplete coverage preserves tags."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Hardlinks",
+          "LibraryRoots"
+        ],
+        "key": "Maintenance.Hardlinks.LibraryRoots",
+        "label": "Library roots",
+        "kind": "tags",
+        "default": [],
+        "comments": "Library roots. Empty applies no additional list entries; operation filters inherit client scope.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Local library roots, each matching an explicit path mapping."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Hardlinks",
+          "IgnoredRoots"
+        ],
+        "key": "Maintenance.Hardlinks.IgnoredRoots",
+        "label": "Ignored hardlink roots",
+        "kind": "tags",
+        "default": [],
+        "comments": "Ignored hardlink roots. Empty applies no additional list entries; operation filters inherit client scope.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Mapped local roots excluded from library coverage, such as nested cross-seed folders."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Hardlinks",
+          "MaxInspectedEntriesPerRun"
+        ],
+        "key": "Maintenance.Hardlinks.MaxInspectedEntriesPerRun",
+        "label": "Maximum library entries per audit",
+        "kind": "number",
+        "default": 10000,
+        "comments": "Maximum library entries per audit. Zero permits no mutations for action/deletion caps; inspection budgets must be positive.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 1,
+        "maximum": 1000000
       },
       {
         "section": "qBit",
@@ -1907,7 +2528,11 @@ export const CONFIG_SCHEMA = {
           "unregistered torrent",
           "torrent not registered",
           "torrent not found",
-          "torrent not authorized"
+          "torrent not authorized",
+          "torrent has been deleted",
+          "torrent does not exist",
+          "info hash is not authorized",
+          "torrent is not authorized"
         ],
         "comments": "Unregistered tracker messages. Empty applies no additional list entries; operation filters inherit client scope.",
         "required": false,
@@ -2073,6 +2698,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "OrphanScan",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.OrphanScan.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "OrphanScan",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.OrphanScan.ExecutionMode",
@@ -2209,6 +2859,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "HardlinkAudit",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.HardlinkAudit.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "qBit",
@@ -2359,6 +3034,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "UnregisteredCleanup",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.UnregisteredCleanup.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "UnregisteredCleanup",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.UnregisteredCleanup.ExecutionMode",
@@ -2495,6 +3195,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "CategoryReconcile",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.CategoryReconcile.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "qBit",
@@ -2645,6 +3370,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "AutomaticManagement",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.AutomaticManagement.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "AutomaticManagement",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.AutomaticManagement.ExecutionMode",
@@ -2781,6 +3531,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "PrivateTagging",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.PrivateTagging.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "qBit",
@@ -2931,6 +3706,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "TrackerErrorTagging",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.TrackerErrorTagging.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "TrackerErrorTagging",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.TrackerErrorTagging.ExecutionMode",
@@ -3067,6 +3867,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "RepairPaused",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.RepairPaused.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "qBit",
@@ -3217,6 +4042,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "RecycleRetention",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.RecycleRetention.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "RecycleRetention",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.RecycleRetention.ExecutionMode",
@@ -3353,6 +4203,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "ErrorRecovery",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.ErrorRecovery.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "qBit",
@@ -4246,121 +5121,6 @@ export const CONFIG_SCHEMA = {
         "section": "TorrentClient",
         "path": [
           "CategorySeeding",
-          "HitAndRunMode"
-        ],
-        "key": "CategorySeeding.HitAndRunMode",
-        "label": "Hit and Run Mode",
-        "kind": "select",
-        "default": "disabled",
-        "comments": [
-          "Enabled Hit \u0026 Run rules use healthy observations to confirm clearance."
-        ],
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "options": [
-          "and",
-          "or",
-          "ratio",
-          "time",
-          "disabled"
-        ],
-        "description": "Choose the conditions that qualify for Hit \u0026 Run clearance. Healthy tracker observations confirm clearance."
-      },
-      {
-        "section": "TorrentClient",
-        "path": [
-          "CategorySeeding",
-          "MinSeedRatio"
-        ],
-        "key": "CategorySeeding.MinSeedRatio",
-        "label": "Min Seed Ratio",
-        "kind": "number",
-        "default": 1,
-        "comments": "Minimum seed ratio before removal allowed (HnR protection)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
-      },
-      {
-        "section": "TorrentClient",
-        "path": [
-          "CategorySeeding",
-          "MinSeedingTimeDays"
-        ],
-        "key": "CategorySeeding.MinSeedingTimeDays",
-        "label": "Min Seeding Time Days",
-        "kind": "number",
-        "default": 0,
-        "comments": "Minimum seeding time in days before removal allowed (HnR protection, 0 = ratio only)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
-      },
-      {
-        "section": "TorrentClient",
-        "path": [
-          "CategorySeeding",
-          "HitAndRunMinimumDownloadPercent"
-        ],
-        "key": "CategorySeeding.HitAndRunMinimumDownloadPercent",
-        "label": "Hit and Run Minimum Download Percent",
-        "kind": "number",
-        "default": 10,
-        "comments": "Minimum download percentage before a torrent is considered for HnR (0-100, default 10)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "minimum": 0,
-        "maximum": 100
-      },
-      {
-        "section": "TorrentClient",
-        "path": [
-          "CategorySeeding",
-          "HitAndRunPartialSeedRatio"
-        ],
-        "key": "CategorySeeding.HitAndRunPartialSeedRatio",
-        "label": "Hit and Run Partial Seed Ratio",
-        "kind": "number",
-        "default": 1,
-        "comments": "Minimum ratio for partial downloads (\u003E=HitAndRunMinimumDownloadPercent% but \u003C100% complete)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
-      },
-      {
-        "section": "TorrentClient",
-        "path": [
-          "CategorySeeding",
-          "TrackerUpdateBuffer"
-        ],
-        "key": "CategorySeeding.TrackerUpdateBuffer",
-        "label": "Tracker Update Buffer",
-        "kind": "duration",
-        "default": 0,
-        "comments": "Extra seconds buffer for tracker stats lag (0 = disabled)",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "nativeUnit": "seconds"
-      },
-      {
-        "section": "TorrentClient",
-        "path": [
-          "CategorySeeding",
           "StalledDelay"
         ],
         "key": "CategorySeeding.StalledDelay",
@@ -4393,6 +5153,290 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "nativeUnit": "seconds"
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "Enabled"
+        ],
+        "key": "CategorySeeding.Protection.Enabled",
+        "label": "Enable Hit \u0026 Run protection",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Enable Hit \u0026 Run protection. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "CompletionMode"
+        ],
+        "key": "CategorySeeding.Protection.CompletionMode",
+        "label": "Completed torrent clearance",
+        "kind": "select",
+        "default": "or",
+        "comments": "Completed torrent clearance. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "time",
+          "ratio",
+          "and",
+          "or"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "Policy"
+        ],
+        "key": "CategorySeeding.Protection.Policy",
+        "label": "Tracker protection policy",
+        "kind": "select",
+        "default": "custom",
+        "comments": "Tracker protection policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "custom",
+          "torrentleech-power",
+          "onlyencodes"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "MinimumSeedHours"
+        ],
+        "key": "CategorySeeding.Protection.MinimumSeedHours",
+        "label": "Minimum completed seed time (hours)",
+        "kind": "number",
+        "default": 48,
+        "comments": "Minimum completed seed time (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 876000
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "MinimumRatio"
+        ],
+        "key": "CategorySeeding.Protection.MinimumRatio",
+        "label": "Minimum ratio",
+        "kind": "number",
+        "default": 1,
+        "comments": "Minimum ratio. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "AllowClientRatioClearance"
+        ],
+        "key": "CategorySeeding.Protection.AllowClientRatioClearance",
+        "label": "Allow client-estimated ratio clearance",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Allow client-estimated ratio clearance. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "DownloadThresholdPercent"
+        ],
+        "key": "CategorySeeding.Protection.DownloadThresholdPercent",
+        "label": "Download obligation threshold (%)",
+        "kind": "number",
+        "default": 10,
+        "comments": "Download obligation threshold (%). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 100
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "FulfillmentHours"
+        ],
+        "key": "CategorySeeding.Protection.FulfillmentHours",
+        "label": "Fulfillment window (hours)",
+        "kind": "number",
+        "default": null,
+        "comments": "Fulfillment window (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection.",
+        "minimum": 1,
+        "maximum": 876000
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "DeadlineStart"
+        ],
+        "key": "CategorySeeding.Protection.DeadlineStart",
+        "label": "Deadline starts at",
+        "kind": "select",
+        "default": "added",
+        "comments": "Deadline starts at. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "added",
+          "completed"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "AdditionalSeedHours"
+        ],
+        "key": "CategorySeeding.Protection.AdditionalSeedHours",
+        "label": "Extra seed-time margin (hours)",
+        "kind": "number",
+        "default": 6,
+        "comments": "Extra seed-time margin (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 876000
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "AccountingGraceMinutes"
+        ],
+        "key": "CategorySeeding.Protection.AccountingGraceMinutes",
+        "label": "Accounting grace (minutes)",
+        "kind": "number",
+        "default": 60,
+        "comments": "Accounting grace (minutes). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 52560000
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
+          "RecoveryReserveHours"
+        ],
+        "key": "CategorySeeding.Protection.RecoveryReserveHours",
+        "label": "Recovery reserve (hours)",
+        "kind": "number",
+        "default": 6,
+        "comments": "Recovery reserve (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 0,
+        "maximum": 876000
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "MinimumReportedSeeders"
+        ],
+        "key": "CategorySeeding.MinimumReportedSeeders",
+        "label": "Minimum reported seeders",
+        "kind": "number",
+        "default": 0,
+        "comments": "Minimum reported seeders. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Require a fresh reported swarm seeder count at least this high for automatic retirement. Zero disables the guard.",
+        "minimum": 0
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "MinimumUploadInactivitySeconds"
+        ],
+        "key": "CategorySeeding.MinimumUploadInactivitySeconds",
+        "label": "Minimum upload inactivity before retirement (seconds)",
+        "kind": "number",
+        "default": 0,
+        "comments": "Minimum upload inactivity before retirement (seconds). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Require a continuous verified window without payload uploads before automatic retirement. Zero disables the guard.",
+        "minimum": 0
       },
       {
         "section": "TorrentClient",
@@ -4431,36 +5475,95 @@ export const CONFIG_SCHEMA = {
           {
             "section": "TorrentClient",
             "path": [
-              "HitAndRunMode"
+              "Protection",
+              "Enabled"
             ],
-            "key": "HitAndRunMode",
-            "label": "Hit \u0026 Run mode",
+            "key": "Protection.Enabled",
+            "label": "Enable Hit \u0026 Run protection",
+            "kind": "checkbox",
+            "default": null,
+            "comments": "Enable Hit \u0026 Run protection. Off disables this behavior; operation enablement and authorization still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "CompletionMode"
+            ],
+            "key": "Protection.CompletionMode",
+            "label": "Completed torrent clearance",
             "kind": "select",
             "default": null,
-            "comments": "Hit \u0026 Run mode. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Completed torrent clearance. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
             "required": false,
             "secure": false,
             "uiExpose": true,
             "applyLive": true,
             "requiresRestart": false,
             "options": [
-              "and",
-              "or",
-              "ratio",
               "time",
-              "disabled"
+              "ratio",
+              "and",
+              "or"
             ]
           },
           {
             "section": "TorrentClient",
             "path": [
-              "MinSeedRatio"
+              "Protection",
+              "Policy"
             ],
-            "key": "MinSeedRatio",
-            "label": "Minimum seed ratio",
+            "key": "Protection.Policy",
+            "label": "Tracker protection policy",
+            "kind": "select",
+            "default": null,
+            "comments": "Tracker protection policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "options": [
+              "custom",
+              "torrentleech-power",
+              "onlyencodes"
+            ]
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "MinimumSeedHours"
+            ],
+            "key": "Protection.MinimumSeedHours",
+            "label": "Minimum completed seed time (hours)",
             "kind": "number",
             "default": null,
-            "comments": "Minimum seed ratio. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Minimum completed seed time (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "MinimumRatio"
+            ],
+            "key": "Protection.MinimumRatio",
+            "label": "Minimum ratio",
+            "kind": "number",
+            "default": null,
+            "comments": "Minimum ratio. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
             "required": false,
             "secure": false,
             "uiExpose": true,
@@ -4471,13 +5574,165 @@ export const CONFIG_SCHEMA = {
           {
             "section": "TorrentClient",
             "path": [
-              "MinSeedingTimeDays"
+              "Protection",
+              "AllowClientRatioClearance"
             ],
-            "key": "MinSeedingTimeDays",
-            "label": "Minimum seed days",
+            "key": "Protection.AllowClientRatioClearance",
+            "label": "Allow client-estimated ratio clearance",
+            "kind": "checkbox",
+            "default": null,
+            "comments": "Allow client-estimated ratio clearance. Off disables this behavior; operation enablement and authorization still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "description": "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio."
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "DownloadThresholdPercent"
+            ],
+            "key": "Protection.DownloadThresholdPercent",
+            "label": "Download obligation threshold (%)",
             "kind": "number",
             "default": null,
-            "comments": "Minimum seed days. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Download obligation threshold (%). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 100
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "FulfillmentHours"
+            ],
+            "key": "Protection.FulfillmentHours",
+            "label": "Fulfillment window (hours)",
+            "kind": "number",
+            "default": null,
+            "comments": "Fulfillment window (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "description": "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection.",
+            "minimum": 1,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "DeadlineStart"
+            ],
+            "key": "Protection.DeadlineStart",
+            "label": "Deadline starts at",
+            "kind": "select",
+            "default": null,
+            "comments": "Deadline starts at. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "options": [
+              "added",
+              "completed"
+            ]
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "AdditionalSeedHours"
+            ],
+            "key": "Protection.AdditionalSeedHours",
+            "label": "Extra seed-time margin (hours)",
+            "kind": "number",
+            "default": null,
+            "comments": "Extra seed-time margin (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "AccountingGraceMinutes"
+            ],
+            "key": "Protection.AccountingGraceMinutes",
+            "label": "Accounting grace (minutes)",
+            "kind": "number",
+            "default": null,
+            "comments": "Accounting grace (minutes). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 52560000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "RecoveryReserveHours"
+            ],
+            "key": "Protection.RecoveryReserveHours",
+            "label": "Recovery reserve (hours)",
+            "kind": "number",
+            "default": null,
+            "comments": "Recovery reserve (hours). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0,
+            "maximum": 876000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "MinimumReportedSeeders"
+            ],
+            "key": "MinimumReportedSeeders",
+            "label": "Minimum reported seeders",
+            "kind": "number",
+            "default": null,
+            "comments": "Minimum reported seeders. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false,
+            "minimum": 0
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "MinimumUploadInactivitySeconds"
+            ],
+            "key": "MinimumUploadInactivitySeconds",
+            "label": "Minimum upload inactivity before retirement (seconds)",
+            "kind": "number",
+            "default": null,
+            "comments": "Minimum upload inactivity before retirement (seconds). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
             "required": false,
             "secure": false,
             "uiExpose": true,
@@ -4588,6 +5843,43 @@ export const CONFIG_SCHEMA = {
       {
         "section": "TorrentClient",
         "path": [
+          "AuthMode"
+        ],
+        "key": "AuthMode",
+        "label": "Authentication",
+        "kind": "select",
+        "default": "legacy",
+        "comments": "Authentication. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "legacy",
+          "api-key"
+        ],
+        "description": "Legacy uses the existing username/password or client-configured bypass. API key requires qBittorrent 5.2 or later."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "APIKey"
+        ],
+        "key": "APIKey",
+        "label": "qBittorrent API key",
+        "kind": "password",
+        "default": "",
+        "comments": "qBittorrent API key. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": true,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
           "DownloadPath"
         ],
         "key": "DownloadPath",
@@ -4601,6 +5893,23 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Default download root as seen by this torrent client. Existing category paths are preserved."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "TrackerRecoveryEnabled"
+        ],
+        "key": "TrackerRecoveryEnabled",
+        "label": "Automatic tracker recovery",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Automatic tracker recovery. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Retry recoverable tracker announces and resume Torrentarr-owned protected pauses when storage permits. Cleanup uses the separate unregistered-cleanup policy."
       },
       {
         "section": "TorrentClient",
@@ -4960,16 +6269,74 @@ export const CONFIG_SCHEMA = {
           "CountLinksInsideRoot"
         ],
         "key": "Maintenance.Hardlinks.CountLinksInsideRoot",
-        "label": "Count links inside root (unsupported)",
+        "label": "Find links inside library roots",
         "kind": "checkbox",
         "default": false,
-        "comments": "Count links inside root (unsupported). Off disables this behavior; operation enablement and authorization still apply.",
+        "comments": "Find links inside library roots. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Unsupported: leave disabled. Root-scoped hardlink inspection cannot currently run."
+        "description": "Audit mapped library roots using filesystem identity. Requires Linux local filesystems; incomplete coverage preserves tags."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Hardlinks",
+          "LibraryRoots"
+        ],
+        "key": "Maintenance.Hardlinks.LibraryRoots",
+        "label": "Library roots",
+        "kind": "tags",
+        "default": [],
+        "comments": "Library roots. Empty applies no additional list entries; operation filters inherit client scope.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Local library roots, each matching an explicit path mapping."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Hardlinks",
+          "IgnoredRoots"
+        ],
+        "key": "Maintenance.Hardlinks.IgnoredRoots",
+        "label": "Ignored hardlink roots",
+        "kind": "tags",
+        "default": [],
+        "comments": "Ignored hardlink roots. Empty applies no additional list entries; operation filters inherit client scope.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Mapped local roots excluded from library coverage, such as nested cross-seed folders."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Hardlinks",
+          "MaxInspectedEntriesPerRun"
+        ],
+        "key": "Maintenance.Hardlinks.MaxInspectedEntriesPerRun",
+        "label": "Maximum library entries per audit",
+        "kind": "number",
+        "default": 10000,
+        "comments": "Maximum library entries per audit. Zero permits no mutations for action/deletion caps; inspection budgets must be positive.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "minimum": 1,
+        "maximum": 1000000
       },
       {
         "section": "TorrentClient",
@@ -5227,7 +6594,11 @@ export const CONFIG_SCHEMA = {
           "unregistered torrent",
           "torrent not registered",
           "torrent not found",
-          "torrent not authorized"
+          "torrent not authorized",
+          "torrent has been deleted",
+          "torrent does not exist",
+          "info hash is not authorized",
+          "torrent is not authorized"
         ],
         "comments": "Unregistered tracker messages. Empty applies no additional list entries; operation filters inherit client scope.",
         "required": false,
@@ -5393,6 +6764,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "OrphanScan",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.OrphanScan.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "OrphanScan",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.OrphanScan.ExecutionMode",
@@ -5529,6 +6925,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "HardlinkAudit",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.HardlinkAudit.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "TorrentClient",
@@ -5679,6 +7100,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "UnregisteredCleanup",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.UnregisteredCleanup.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "UnregisteredCleanup",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.UnregisteredCleanup.ExecutionMode",
@@ -5815,6 +7261,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "CategoryReconcile",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.CategoryReconcile.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "TorrentClient",
@@ -5965,6 +7436,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "AutomaticManagement",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.AutomaticManagement.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "AutomaticManagement",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.AutomaticManagement.ExecutionMode",
@@ -6101,6 +7597,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "PrivateTagging",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.PrivateTagging.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "TorrentClient",
@@ -6251,6 +7772,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "TrackerErrorTagging",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.TrackerErrorTagging.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "TrackerErrorTagging",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.TrackerErrorTagging.ExecutionMode",
@@ -6387,6 +7933,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "RepairPaused",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.RepairPaused.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "TorrentClient",
@@ -6537,6 +8108,31 @@ export const CONFIG_SCHEMA = {
           "Maintenance",
           "Operations",
           "RecycleRetention",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.RecycleRetention.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "RecycleRetention",
           "ExecutionMode"
         ],
         "key": "Maintenance.Operations.RecycleRetention.ExecutionMode",
@@ -6673,6 +8269,31 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "Maintenance",
+          "Operations",
+          "ErrorRecovery",
+          "Scope"
+        ],
+        "key": "Maintenance.Operations.ErrorRecovery.Scope",
+        "label": "Operation scope",
+        "kind": "select",
+        "default": "inherit",
+        "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "inherit",
+          "all",
+          "managed",
+          "explicit"
+        ]
       },
       {
         "section": "TorrentClient",
@@ -8576,9 +10197,409 @@ export const CONFIG_SCHEMA = {
         "applyLive": null,
         "requiresRestart": null,
         "description": "Tracker-message matches may remove the tracker URL only when RemoveDeadTrackers is false and fresh protection permits it. Messages never directly authorize torrent/content deletion."
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "EntrySearch",
+          "RecentGrabCooldownMinutes"
+        ],
+        "key": "EntrySearch.RecentGrabCooldownMinutes",
+        "label": "Recent grab cooldown (minutes)",
+        "kind": "number",
+        "default": 0,
+        "comments": "Recent grab cooldown (minutes). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Defer proactive searches for items grabbed recently according to Arr history. Zero disables the cooldown.",
+        "minimum": 0
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "EntrySearch",
+          "ActiveDownloadCeiling"
+        ],
+        "key": "EntrySearch.ActiveDownloadCeiling",
+        "label": "Active-download ceiling",
+        "kind": "number",
+        "default": 0,
+        "comments": "Active-download ceiling. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Defer proactive search when this many active downloads belong to this instance. Zero disables the ceiling.",
+        "minimum": 0
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "EntrySearch",
+          "UnsuccessfulSearchRestMinutes"
+        ],
+        "key": "EntrySearch.UnsuccessfulSearchRestMinutes",
+        "label": "Rest after unsuccessful search (minutes)",
+        "kind": "number",
+        "default": 0,
+        "comments": "Rest after unsuccessful search (minutes). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Rest the same item and scope after confirmed successful search completion and a thirty-minute no-grab confirmation window. Zero disables rest; maximum seven days. Uncertain results start no rest.",
+        "minimum": 0,
+        "maximum": 10080
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "EntrySearch",
+          "IncludeTags"
+        ],
+        "key": "EntrySearch.IncludeTags",
+        "label": "Include Arr tags",
+        "kind": "tags",
+        "default": [],
+        "comments": "Include Arr tags. Empty applies no additional list entries; operation filters inherit client scope.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Proactive searches require at least one matching owning-library tag label. Empty disables this gate."
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "EntrySearch",
+          "ExcludeTags"
+        ],
+        "key": "EntrySearch.ExcludeTags",
+        "label": "Exclude Arr tags",
+        "kind": "tags",
+        "default": [],
+        "comments": "Exclude Arr tags. Empty applies no additional list entries; operation filters inherit client scope.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Any matching owning-library tag label defers proactive work; excludes take precedence."
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "EntrySearch",
+          "RequireRadarrAvailability"
+        ],
+        "key": "EntrySearch.RequireRadarrAvailability",
+        "label": "Require Radarr availability",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Require Radarr availability. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Require fresh Radarr isAvailable evidence for proactive searches.",
+        "arrKinds": [
+          "radarr"
+        ]
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "EntrySearch",
+          "QuietHoursEnabled"
+        ],
+        "key": "EntrySearch.QuietHoursEnabled",
+        "label": "Enable quiet hours",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Enable quiet hours. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Defer proactive searches during the daily interval. Replacement searches keep their existing policy."
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "EntrySearch",
+          "QuietHoursStart"
+        ],
+        "key": "EntrySearch.QuietHoursStart",
+        "label": "Quiet hours start",
+        "kind": "text",
+        "default": "22:00",
+        "comments": "Quiet hours start. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Start-inclusive local time in HH:mm format."
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "EntrySearch",
+          "QuietHoursEnd"
+        ],
+        "key": "EntrySearch.QuietHoursEnd",
+        "label": "Quiet hours end",
+        "kind": "text",
+        "default": "07:00",
+        "comments": "Quiet hours end. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "End-exclusive local time in HH:mm format. Must differ from start; midnight crossing is supported."
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "EntrySearch",
+          "QuietHoursTimeZone"
+        ],
+        "key": "EntrySearch.QuietHoursTimeZone",
+        "label": "Quiet hours timezone",
+        "kind": "text",
+        "default": "Etc/UTC",
+        "comments": "Quiet hours timezone. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Explicit IANA zone, for example Europe/Malta. Each real instant is evaluated in this zone, including DST transitions."
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "Torrent",
+          "FailedTorrentAction"
+        ],
+        "key": "Torrent.FailedTorrentAction",
+        "label": "Failed torrent action",
+        "kind": "select",
+        "default": "existing",
+        "comments": "Failed torrent action. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "existing",
+          "move"
+        ],
+        "description": "Use existing policy, or move to a configured category and keep files."
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "Torrent",
+          "FailedTorrentDestinations"
+        ],
+        "key": "Torrent.FailedTorrentDestinations",
+        "label": "Failed torrent destinations",
+        "kind": "collection",
+        "default": [],
+        "comments": "Failed torrent destinations. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Select an existing destination per qBittorrent client.",
+        "itemFields": [
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Client"
+            ],
+            "key": "Client",
+            "label": "Torrent client",
+            "kind": "text",
+            "default": "",
+            "comments": "Torrent client. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": true,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": null,
+            "requiresRestart": null,
+            "description": "Configured qBittorrent client ID.",
+            "placeholder": ""
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Category"
+            ],
+            "key": "Category",
+            "label": "Destination category",
+            "kind": "text",
+            "default": "",
+            "comments": "Destination category. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "required": true,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": null,
+            "requiresRestart": null,
+            "description": "Existing unmanaged category on this client.",
+            "placeholder": ""
+          }
+        ]
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "Torrent",
+          "RescueBlockedImports"
+        ],
+        "key": "Torrent.RescueBlockedImports",
+        "label": "Rescue supported blocked imports",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Opt in to targeted Copy imports with per-item custom-format protection. Partial and uncertain imports retain their payload.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Copy identified files through manual import, allowing policy rejections only when custom-format scores do not decrease for any replaced movie, episode, track or book. Equal scores may override quality and cutoff decisions. Unknown replacement scores or ambiguous matches hold import. Pending claims are reconciled even when disabled.",
+        "arrKinds": [
+          "radarr",
+          "sonarr",
+          "lidarr",
+          "readarr"
+        ]
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "Torrent",
+          "SharedFileFilters"
+        ],
+        "key": "Torrent.SharedFileFilters",
+        "label": "Shared file filter lists",
+        "kind": "tags",
+        "default": [],
+        "comments": "Shared file filter lists. Empty applies no additional list entries; operation filters inherit client scope.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Names of additional exclusion lists defined in general settings. Unavailable lists hold torrent processing and import."
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "Torrent",
+          "MetadataStallMinutes"
+        ],
+        "key": "Torrent.MetadataStallMinutes",
+        "label": "Metadata stall grace (minutes)",
+        "kind": "number",
+        "default": 0,
+        "comments": "Metadata stall grace (minutes). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Require this much continuously observed metadata waiting in addition to ordinary stalled grace. Zero keeps existing behavior.",
+        "minimum": 0
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "Torrent",
+          "RespectAlternateSpeedLimits"
+        ],
+        "key": "Torrent.RespectAlternateSpeedLimits",
+        "label": "Hold slow downloads under alternate speed limits",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Hold slow downloads under alternate speed limits. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Defer slow ETA cleanup while alternate limits are active or status is unavailable."
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "Torrent",
+          "ResetStallOnDownloadProgress"
+        ],
+        "key": "Torrent.ResetStallOnDownloadProgress",
+        "label": "Reset stalled grace on download progress",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Reset stalled grace on download progress. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "With a positive StalledDelay, require a fresh continuous stall window after verified download progress or an observation gap."
       }
     ],
     "TrackerProtection": [
+      {
+        "section": "TrackerProtection",
+        "path": [
+          "Enabled"
+        ],
+        "key": "Enabled",
+        "label": "Enable Hit \u0026 Run protection",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Enable Hit \u0026 Run protection. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false
+      },
+      {
+        "section": "TrackerProtection",
+        "path": [
+          "CompletionMode"
+        ],
+        "key": "CompletionMode",
+        "label": "Completed torrent clearance",
+        "kind": "select",
+        "default": "or",
+        "comments": "Completed torrent clearance. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "options": [
+          "time",
+          "ratio",
+          "and",
+          "or"
+        ]
+      },
       {
         "section": "TrackerProtection",
         "path": [
@@ -8655,43 +10676,6 @@ export const CONFIG_SCHEMA = {
       {
         "section": "TrackerProtection",
         "path": [
-          "RequireLegacyClearance"
-        ],
-        "key": "RequireLegacyClearance",
-        "label": "Use Hit \u0026 Run thresholds",
-        "kind": "checkbox",
-        "default": false,
-        "comments": "Use Hit \u0026 Run thresholds. Off disables this behavior; operation enablement and authorization still apply.",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "description": "Apply the Hit \u0026 Run mode with this accounting grace period."
-      },
-      {
-        "section": "TrackerProtection",
-        "path": [
-          "PartialPolicy"
-        ],
-        "key": "PartialPolicy",
-        "label": "Partial download policy",
-        "kind": "select",
-        "default": "preserve",
-        "comments": "Partial download policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false,
-        "options": [
-          "preserve",
-          "ratio"
-        ]
-      },
-      {
-        "section": "TrackerProtection",
-        "path": [
           "DownloadThresholdPercent"
         ],
         "key": "DownloadThresholdPercent",
@@ -8706,22 +10690,6 @@ export const CONFIG_SCHEMA = {
         "requiresRestart": false,
         "minimum": 0,
         "maximum": 100
-      },
-      {
-        "section": "TrackerProtection",
-        "path": [
-          "ThresholdInclusive"
-        ],
-        "key": "ThresholdInclusive",
-        "label": "Include threshold boundary",
-        "kind": "checkbox",
-        "default": true,
-        "comments": "Include threshold boundary. Off disables this behavior; operation enablement and authorization still apply.",
-        "required": false,
-        "secure": false,
-        "uiExpose": true,
-        "applyLive": true,
-        "requiresRestart": false
       },
       {
         "section": "TrackerProtection",

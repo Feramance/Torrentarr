@@ -8,6 +8,101 @@ vi.mock("../../api/client", async (importOriginal) => ({
   getTorrentAutomationStatus: vi.fn(),
 }));
 
+it("counts a shared client outage once across sixteen affected torrents", async () => {
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    protectionIssues: [
+      {
+        clientInstanceId: "client",
+        code: "automation.client-network",
+        subject: "client",
+        title: "Torrent client cannot reach multiple trackers",
+        affectedTorrents: 16,
+      },
+    ],
+    protection: Array.from({ length: 16 }, (_, i) => ({
+      clientInstanceId: "client",
+      torrentHash: String(i),
+      torrentName: `Affected torrent ${i}`,
+      tracker: "tracker.example",
+      state: "unknown" as const,
+      reason: "HnR protection remains active",
+      recoveryStatus: "Announce requested; waiting for a fresh observation.",
+      nextTrackerRetry: "2026-11-30T08:00:00Z",
+      deadlineRisk: "unachievable",
+      nativeStopLimitRisk: false,
+      observedSeedSeconds: 0,
+      remainingSeedSeconds: 194400,
+      localEstimate: true,
+    })),
+    recovery: [],
+    inspections: [],
+  });
+  render(<TorrentAutomationIssues clientId="client" />);
+  await screen.findByText("Affected torrent 0");
+  expect(
+    screen.getAllByText(/Announce requested; waiting for a fresh observation/),
+  ).toHaveLength(16);
+  expect(screen.getAllByText(/Next tracker retry:/)).toHaveLength(16);
+  expect(screen.getByText(/Torrent automation/)).toHaveTextContent(
+    /^Torrent automation · 1 issue$/,
+  );
+});
+
+it("shows a missed deadline and an estimated local clearance together", async () => {
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    protection: [
+      {
+        clientInstanceId: "client",
+        torrentHash: "hash",
+        torrentName: "Still seeding",
+        tracker: "tracker.example",
+        state: "protected",
+        reason: "Seeding requirements remain unmet.",
+        deadlineRisk: "unachievable",
+        deadlineMissed: true,
+        estimatedLocalClearance: "2026-12-03T11:00:00Z",
+        observedSeedSeconds: 100,
+        remainingSeedSeconds: 200,
+        localEstimate: true,
+      },
+    ],
+    recovery: [],
+    inspections: [],
+  });
+  render(<TorrentAutomationIssues clientId="client" />);
+  const item = (await screen.findByText("Still seeding")).parentElement;
+  expect(item).toHaveTextContent("The configured deadline has passed.");
+  expect(item).toHaveTextContent(
+    /Estimated local clearance .* if seeding continues/,
+  );
+});
+
+it("counts an emergency storage pause that interrupts HnR obligations", async () => {
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    protection: [
+      {
+        clientInstanceId: "client",
+        torrentHash: "abc",
+        torrentName: "Protected torrent",
+        tracker: "tracker.example",
+        state: "protected",
+        deadlineRisk: "none",
+        storagePauseRisk: true,
+        reason: "Emergency storage pause interrupts tracker obligations.",
+        observedSeedSeconds: 0,
+        remainingSeedSeconds: 3600,
+        localEstimate: true,
+      },
+    ],
+    recovery: [],
+    inspections: [],
+  });
+  render(<TorrentAutomationIssues clientId="client" />);
+  await screen.findByText("Protected torrent");
+  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issue");
+  expect(screen.getByText(/Emergency storage pause/)).toBeInTheDocument();
+});
+
 it("shows handled tracker rejections without counting them as issues", async () => {
   vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
     protection: [],
@@ -32,7 +127,7 @@ it("shows handled tracker rejections without counting them as issues", async () 
   render(<TorrentAutomationIssues clientId="client" />);
   await screen.findByText("Managed torrent");
   expect(screen.getByText("Unmanaged torrent")).toBeInTheDocument();
-  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issues");
+  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issue");
 });
 
 it.each(["none", "unknown-eta", "critical"])(
@@ -66,13 +161,14 @@ it.each(["none", "unknown-eta", "critical"])(
     } else {
       await screen.findByText("Example");
       expect(screen.getByText(/Torrent automation/)).toHaveTextContent(
-        deadlineRisk === "critical" ? "1 issues" : "0 issues",
+        deadlineRisk === "critical" ? "1 issue" : "0 issues",
       );
     }
   },
 );
 
 it.each([
+  ["invalid-protection-evidence", "Protection evidence needs review"],
   ["tracker-accounting-unconfirmed", "Tracker accounting unconfirmed"],
   ["no-tracker-reported", "No tracker reported"],
   ["no-matching-tracker-rule", "No matching tracker rule"],
@@ -107,3 +203,29 @@ it.each([
     );
   },
 );
+
+it("counts a failed tracker once and displays its network error", async () => {
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    protection: ["a", "b"].map((torrentHash) => ({
+      clientInstanceId: "client",
+      torrentHash,
+      torrentName: torrentHash,
+      tracker: "tracker.example",
+      state: "unknown" as const,
+      unknownReason: "tracker-accounting-unconfirmed" as const,
+      trackerStatus: 4,
+      trackerMessage: "Host not found",
+      reason: "Tracker accounting is unconfirmed.",
+      deadlineRisk: "none",
+      observedSeedSeconds: 0,
+      remainingSeedSeconds: 100,
+      localEstimate: true,
+    })),
+    recovery: [],
+    inspections: [],
+  });
+  render(<TorrentAutomationIssues clientId="client" />);
+  await screen.findByText("a");
+  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issue");
+  expect(screen.getAllByText(/Host not found/)).toHaveLength(2);
+});

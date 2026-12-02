@@ -67,6 +67,7 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client) : ITorrentC
     public Task<List<TorrentTracker>> GetTorrentTrackersAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentTrackersAsync(hash, ct));
     public Task<TorrentPropertiesRecord?> GetTorrentPropertiesAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentPropertiesAsync(hash, ct));
     public Task<List<TorrentFileRecord>> GetTorrentFilesAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentFilesAsync(hash, ct));
+    public Task<bool> ReannounceTorrentsAsync(List<string> hashes, CancellationToken ct = default) => UseAsync(() => client.ReannounceTorrentsAsync(hashes, ct));
     public Task<bool> RecheckTorrentsAsync(List<string> hashes, CancellationToken ct = default) => UseAsync(() => client.RecheckTorrentsAsync(hashes, ct));
     public Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, CancellationToken ct = default) => UseAsync(() => client.SetShareLimitsAsync(hash, ratioLimit, seedingTimeLimit, ct));
     public Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, long inactiveSeedingTimeLimit, CancellationToken ct = default) => UseAsync(() => client.SetShareLimitsAsync(hash, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, ct));
@@ -82,6 +83,7 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client) : ITorrentC
     public Task<bool> EditCategoryAsync(string name, string savePath, CancellationToken ct = default) => UseAsync(() => client.EditCategoryAsync(name, savePath, ct));
     public Task<bool> DeleteCategoryAsync(string name, CancellationToken ct = default) => UseAsync(() => client.DeleteCategoryAsync(name, ct));
     public Task<TorrentTransferRecord?> GetTransferInfoAsync(CancellationToken ct = default) => UseAsync(() => client.GetTransferInfoAsync(ct));
+    public Task<bool?> GetAlternateSpeedLimitsStateAsync(CancellationToken ct = default) => UseAsync(() => client.GetAlternateSpeedLimitsStateAsync(ct));
     public Task<TorrentClientSnapshot?> GetMainDataAsync(long? revision = null, CancellationToken ct = default) => UseAsync(() => client.GetMainDataAsync(revision, ct));
     public Task<IReadOnlyDictionary<string, byte[]>> ExportResumeDataAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.ExportResumeDataAsync(hash, ct));
 }

@@ -16,6 +16,8 @@ function trackerProtectionSummary(
 ): string | undefined {
   const policy = tracker.Protection as Record<string, unknown> | undefined;
   if (!policy || typeof policy !== "object") return undefined;
+  if (policy.Enabled === false)
+    return "Protection is explicitly disabled here. Other applicable tracker obligations still apply.";
   const preset = String(policy.Policy ?? "custom");
   const hours =
     preset === "onlyencodes"
@@ -30,7 +32,7 @@ function trackerProtectionSummary(
       : policy.AllowClientRatioClearance
         ? "Client-estimated ratio clearance is explicitly enabled; it cannot guarantee tracker credit. "
         : "Client-ratio-only clearance is disabled. ") +
-    "Partial and unknown obligations remain protected. Every applicable tracker must clear; a missed deadline never permits removal."
+    `Incomplete torrents at or above ${preset === "custom" ? Number(policy.DownloadThresholdPercent ?? 10) : 10}% are always preserved. Completed clearance uses ${policy.CompletionMode ?? "or"} requirements. Unknown obligations remain protected. Every applicable tracker must clear; a missed deadline never permits removal.`
   );
 }
 
@@ -86,16 +88,6 @@ function formatMinutes(minutes: number): string {
   }
   const mins = Math.round(minutes);
   return `${mins} ${plural(mins, "minute", "minutes")}`;
-}
-
-function resolveHnrMode(
-  v: unknown,
-): "and" | "or" | "ratio" | "time" | "disabled" {
-  if (v === true) return "and";
-  if (v === false) return "disabled";
-  const s = String(v ?? "").toLowerCase();
-  if (s === "and" || s === "or" || s === "ratio" || s === "time") return s;
-  return "disabled";
 }
 
 function removeTorrentLabel(num: number): string {
@@ -237,32 +229,10 @@ export function getArrTorrentHandlingSummary(
     );
   }
 
-  const hnrMode = resolveHnrMode(seeding.HitAndRunMode);
-  const minRatio = Number(seeding.MinSeedRatio ?? 1);
-  const minDays = Number(seeding.MinSeedingTimeDays ?? 0);
-  if (hnrMode === "disabled") {
-    seedParts.push(
-      "Hit & Run is off here. Tracker protection still applies; unknown private obligations are preserved.",
-    );
-  } else {
-    const daysVal = Number.isFinite(minDays) ? minDays : 0;
-    const daysLabel = plural(
-      daysVal === 1 ? 1 : Math.max(0, daysVal),
-      "day",
-      "days",
-    );
-    const req =
-      hnrMode === "ratio"
-        ? "ratio only"
-        : hnrMode === "time"
-          ? "seeding time only"
-          : hnrMode === "and"
-            ? "must reach both ratio and time before removal"
-            : "reaching either ratio or time allows removal";
-    seedParts.push(
-      `Hit and Run is on (${hnrMode}): min ratio ${Number.isFinite(minRatio) ? minRatio : 1}, min time ${daysVal} ${daysLabel} \u2014 ${req}.`,
-    );
-  }
+  seedParts.push(
+    trackerProtectionSummary(seeding, "Category") ??
+      "Tracker protection applies; unknown private obligations are preserved.",
+  );
   blocks.push(seedParts.join(" "));
 
   return blocks.join("\n\n");
@@ -374,32 +344,46 @@ export function getQbitTorrentHandlingSummary(
   );
   blocks.push(seedParts.join(" "));
 
-  const hnrMode = resolveHnrMode(seeding.HitAndRunMode);
-  const minRatio = Number(seeding.MinSeedRatio ?? 1);
-  const minDays = Number(seeding.MinSeedingTimeDays ?? 0);
-  if (hnrMode === "disabled") {
-    blocks.push(
-      "Category Hit & Run is off. Tracker protection still applies; unknown private obligations are preserved.",
+  const retirementRequirements = (policy: Record<string, unknown>) => {
+    const seeders = Number(
+      policy.MinimumReportedSeeders ?? seeding.MinimumReportedSeeders ?? 0,
     );
-  } else {
-    const daysVal = Number.isFinite(minDays) ? minDays : 0;
-    const daysLabel = plural(
-      daysVal === 1 ? 1 : Math.max(0, daysVal),
-      "day",
-      "days",
+    const inactivity = Number(
+      policy.MinimumUploadInactivitySeconds ??
+        seeding.MinimumUploadInactivitySeconds ??
+        0,
     );
-    const req =
-      hnrMode === "ratio"
-        ? "ratio only"
-        : hnrMode === "time"
-          ? "seeding time only"
-          : hnrMode === "and"
-            ? "must reach both ratio and time before removal"
-            : "reaching either ratio or time allows removal";
-    blocks.push(
-      `Hit and Run is on (${hnrMode}): min ratio ${Number.isFinite(minRatio) ? minRatio : 1}, min time ${daysVal} ${daysLabel} \u2014 ${req}.`,
-    );
+    return [
+      ...(seeders > 0 ? [`at least ${seeders} reported seeders`] : []),
+      ...(inactivity > 0
+        ? [`${formatSeconds(inactivity)} of verified upload inactivity`]
+        : []),
+    ].join(" and ");
+  };
+  const defaults = retirementRequirements(seeding);
+  if (defaults) blocks.push(`Automatic retirement also requires ${defaults}.`);
+  const categoryRules = seeding.Categories;
+  if (Array.isArray(categoryRules)) {
+    for (const rule of categoryRules) {
+      if (
+        !rule?.Name ||
+        (rule.MinimumReportedSeeders == null &&
+          rule.MinimumUploadInactivitySeconds == null)
+      )
+        continue;
+      const requirements = retirementRequirements(rule);
+      blocks.push(
+        requirements
+          ? `For ${rule.Name}, automatic retirement also requires ${requirements}.`
+          : `For ${rule.Name}, both retirement guards are disabled.`,
+      );
+    }
   }
+
+  blocks.push(
+    trackerProtectionSummary(seeding, "Category") ??
+      "Tracker protection applies; unknown private obligations are preserved.",
+  );
 
   return blocks.join("\n\n");
 }
@@ -407,30 +391,13 @@ export function getQbitTorrentHandlingSummary(
 /** Describe the rule on its own card as settings change. */
 export function getTrackerSummary(tracker: ConfigDocument): string {
   const name = String(tracker.Name ?? "").trim() || "Tracker";
-  const mode = resolveHnrMode(tracker.HitAndRunMode);
-  const ratio = Number(tracker.MinSeedRatio ?? 1);
-  const days = Number(tracker.MinSeedingTimeDays ?? 0);
-  const requirements = [
-    ...(ratio > 0 && mode !== "time" ? [`ratio ${ratio}`] : []),
-    ...(days > 0 && mode !== "ratio"
-      ? [`${days} ${plural(days, "day", "days")} of seeding`]
-      : []),
-  ];
-  const protection = trackerProtectionSummary(tracker, name);
-  const hnr =
-    tracker.HitAndRunMode == null
-      ? "Hit & Run inherits the applicable category settings."
-      : mode === "disabled"
-        ? "Hit & Run is off. Removal still requires every applicable obligation to clear."
-        : requirements.length
-          ? `Hit & Run checks ${requirements.join(mode === "and" ? " and " : " or ")} for completed torrents.`
-          : "Hit & Run checks the configured partial-download ratio.";
-  const sort = tracker.SortTorrents
-    ? " Queue sorting uses this rule’s priority for matching managed torrents."
-    : "";
-  const policy = tracker.Protection as ConfigDocument | undefined;
-  if ((!policy || policy.RequireLegacyClearance) && mode !== "disabled") {
-    return `${hnr} Healthy observations must confirm clearance after ${Number(policy?.AccountingGraceMinutes ?? 60)} minutes of accounting grace.${sort}`;
-  }
-  return (policy?.RequireLegacyClearance ? hnr : protection ?? hnr) + sort;
+  const protection =
+    trackerProtectionSummary(tracker, name) ??
+    "Hit & Run inherits the applicable category protection settings.";
+  return (
+    protection +
+    (tracker.SortTorrents
+      ? " Queue sorting uses this rule’s priority for matching managed torrents."
+      : "")
+  );
 }

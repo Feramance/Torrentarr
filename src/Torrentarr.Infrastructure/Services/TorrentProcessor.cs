@@ -35,10 +35,13 @@ public class TorrentProcessor : ITorrentProcessor
     private readonly IMediaValidationService? _mediaValidation;
     private readonly DatabaseRestartCoordinator _restartCoordinator;
     private readonly StalledUploadTracker? _stalledUploads;
+    private readonly DownloadStallTracker? _downloadStalls;
     private readonly ISafeDeletionService? _safeDeletion;
     private readonly IOperationalIssueReporter? _issues;
+    private readonly SharedFileFilterService? _sharedFilters;
     private readonly HashSet<TorrentRemovalIntent> _activeRemovalBlocks = [];
     private bool _allowlistAccepted;
+    private bool _customFormatAccepted;
     private bool _torrentRemoved;
 
     private readonly HashSet<string> _specialCategories;
@@ -57,7 +60,7 @@ public class TorrentProcessor : ITorrentProcessor
         IMediaValidationService? mediaValidation = null,
         StalledUploadTracker? stalledUploads = null,
         ISafeDeletionService? safeDeletion = null, IOperationalIssueReporter? issues = null,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null, DownloadStallTracker? downloadStalls = null, SharedFileFilterService? sharedFilters = null)
     {
         _logger = logger;
         _qbitManager = qbitManager;
@@ -71,8 +74,10 @@ public class TorrentProcessor : ITorrentProcessor
         _pathTracker = pathTracker;
         _mediaValidation = mediaValidation;
         _stalledUploads = stalledUploads;
+        _downloadStalls = downloadStalls;
         _safeDeletion = safeDeletion;
         _issues = issues;
+        _sharedFilters = sharedFilters;
 
         _specialCategories = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -92,14 +97,15 @@ public class TorrentProcessor : ITorrentProcessor
         current.ClientInstanceId = torrent.ClientInstanceId;
         if (!SeedingService.SameRemovalCandidate(torrent, current) || current.SuperSeeding
             || current.State.Equals("forcedUP", StringComparison.OrdinalIgnoreCase)) return false;
-        return _seedingService == null || await _seedingService.HnrAllowsDeleteAsync(current, "routine pause", ct);
+        return _seedingService != null && await _seedingService.HnrAllowsDeleteAsync(current, "routine pause", ct);
     }
 
     private bool CanResumeAutomatically(TorrentInfo torrent)
     {
         var ownership = MaintenancePersistence.Read<PauseOwnership>(_dbContext,
             MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause"));
-        var allowed = ownership.Owned && ownership.AddedOn == torrent.AddedOn;
+        var allowed = ownership.Owned && ownership.AddedOn == torrent.AddedOn
+            && !(torrent.Progress < 1 && _config.GetTorrentClient(torrent.ClientInstanceId)?.FreeSpace.Any(m => m.Enabled) == true);
         _logger.LogInformation("Automatic resume decision for {Hash}: allowed={Allowed}, pauseOwned={Owned}, sameTorrent={SameTorrent}", torrent.Hash, allowed, ownership.Owned, ownership.AddedOn == torrent.AddedOn);
         return allowed;
     }
@@ -108,6 +114,37 @@ public class TorrentProcessor : ITorrentProcessor
     {
         if (CanResumeAutomatically(torrent) && LogActionResult(torrent, "resume", await client.ResumeTorrentsAsync([torrent.Hash], ct)))
             MaintenancePersistence.Write(_dbContext, MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause"), new PauseOwnership());
+    }
+
+    private async Task<bool> HandleProtectedPauseAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
+    {
+        if (_seedingService == null || !(torrent.IsStopped || torrent.State.Contains("paused", StringComparison.OrdinalIgnoreCase)) || HasTag(torrent, IgnoredTag)
+            || HasTag(torrent, FreeSpacePausedTag) || _config.Revision != _config.LatestRevision
+            || _config.GetTorrentClient(torrent.ClientInstanceId) is not { Disabled: false } settings
+            || ResolveOwner(torrent) == null) return false;
+        var pause = MaintenancePersistence.Read<PauseOwnership>(_dbContext,
+            MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause"));
+        if (!settings.TrackerRecoveryEnabled || !pause.Owned || pause.AddedOn != torrent.AddedOn
+            || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
+            || settings.Maintenance.ExcludedTags.Intersect(torrent.Tags.Split(',', StringSplitOptions.TrimEntries), StringComparer.OrdinalIgnoreCase).Any()) return false;
+        // Download resumes with storage monitors belong to the coordinated allocator.
+        if (torrent.Progress < 1 && settings.FreeSpace.Any(m => m.Enabled)) return false;
+        var current = (await client.GetTorrentsAsync(cancellationToken: ct))
+            .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
+        if (current == null || !SeedingService.SameRemovalCandidate(torrent, current)) return false;
+        current.ClientInstanceId = torrent.ClientInstanceId;
+        if (HasTag(current, IgnoredTag) || HasTag(current, FreeSpacePausedTag) || !(current.IsStopped || current.State.Contains("paused", StringComparison.OrdinalIgnoreCase))) return false;
+        current.IsPrivate ??= (await client.GetTorrentPropertiesAsync(current.Hash, ct))?.IsPrivate;
+        var trackers = await client.GetTorrentTrackersAsync(current.Hash, ct);
+        var decisions = _seedingService.GetProtectionDecisions(current, trackers);
+        if (decisions?.Any(d => d.State != "eligible") != true) return false;
+        if (decisions.Any(d => d.NativeStopLimitRisk))
+        {
+            _logger.LogInformation("HnR resume withheld for {Hash}: native stop limits must be cleared and verified first", current.Hash);
+            return true;
+        }
+        if (_config.Revision != _config.LatestRevision) return false;
+        return LogActionResult(current, "resume for HnR", await client.ResumeTorrentsAsync([current.Hash], ct));
     }
 
     private bool LogActionResult(TorrentInfo torrent, string action, bool accepted)
@@ -121,11 +158,17 @@ public class TorrentProcessor : ITorrentProcessor
         try
         {
             var torrents = await client.GetTorrentsAsync(category, cancellationToken: ct);
+            var observedAt = _clock.GetUtcNow().ToUnixTimeSeconds();
+            foreach (var torrent in torrents) torrent.ObservedAtUnixSeconds = observedAt;
+            await RetirementGuard.ForgetAsync(_dbContext, _config, id, category, torrents, ct);
+            _downloadStalls?.ForgetMissing(id, category, torrents);
             observedClients.Add(id);
             return torrents;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            _downloadStalls?.InvalidateClient(id);
+            await RetirementGuard.ForgetAsync(_dbContext, _config, id, null, null, ct);
             _logger.LogWarning(ex, "Unable to read torrent client {Instance}", id);
             failures.Add(ex);
             return [];
@@ -141,6 +184,7 @@ public class TorrentProcessor : ITorrentProcessor
 
         cancellationToken.ThrowIfCancellationRequested();
         _recoveryRequests.Clear();
+        _downloadStalls?.Prune(_clock.GetUtcNow().ToUnixTimeSeconds());
         // Skip special categories - they are handled globally by the Host orchestrator
         if (_specialCategories.Contains(category))
         {
@@ -150,16 +194,18 @@ public class TorrentProcessor : ITorrentProcessor
 
         var allClients = _qbitManager.GetAllClients().Where(pair => clientIds == null || clientIds.Contains(pair.Key))
             .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
-        if (allClients.Count == 0)
-        {
-            throw new TorrentProcessingUnavailableException("No connected torrent client is available for the requested scan.");
-        }
-
         var missingClients = _config.GetAllTorrentClients().Where(p => !p.Value.Disabled
             && !string.IsNullOrWhiteSpace(p.Value.Host) && p.Value.Host != "CHANGE_ME"
             && (clientIds == null || clientIds.Contains(p.Key))
             && CategoryOwnershipHelper.ResolveOwningCategory(_config, category, p.Key) == category
             && !allClients.ContainsKey(p.Key)).Select(p => p.Key).ToList();
+        foreach (var id in missingClients)
+        {
+            _downloadStalls?.InvalidateClient(id);
+            await RetirementGuard.ForgetAsync(_dbContext, _config, id, null, null, cancellationToken);
+        }
+        if (allClients.Count == 0)
+            throw new TorrentProcessingUnavailableException("No connected torrent client is available for the requested scan.");
         try
         {
             // Ensure tags exist on all clients (skip in Tagless mode — §1.6)
@@ -192,6 +238,7 @@ public class TorrentProcessor : ITorrentProcessor
 
             foreach (var torrent in torrents)
             {
+                using var historySubject = WorkerHistory.ForSubject("torrent", torrent.Hash, torrent.Name);
                 try
                 {
                     await ProcessObservedTorrentAsync(torrent, category, stats, cancellationToken);
@@ -234,7 +281,7 @@ public class TorrentProcessor : ITorrentProcessor
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex, "Error processing torrents for category {Category}", category);
-            if (_issues != null) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(DiagnosticText.Error(ex)), cancellationToken);
+            if (_issues != null) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), cancellationToken);
             throw;
         }
     }
@@ -296,6 +343,7 @@ public class TorrentProcessor : ITorrentProcessor
 
         if (torrent != null)
         {
+            torrent.ObservedAtUnixSeconds = _clock.GetUtcNow().ToUnixTimeSeconds();
             await ProcessObservedTorrentAsync(torrent, ResolveOwner(torrent) ?? torrent.Category, new TorrentProcessingStats(), cancellationToken);
         }
     }
@@ -316,6 +364,10 @@ public class TorrentProcessor : ITorrentProcessor
             _logger.LogInformation("Import deferred for {Hash} on {Client}: Arr owner is unresolved", hash, resolvedInstance);
             return false;
         }
+
+        var importOwner = ResolveArrOwner(torrent);
+        if (importOwner != null && _config.ArrInstances.TryGetValue(importOwner, out var importConfig)
+            && !SharedFiltersAvailable(importConfig.Torrent)) return false;
 
         var isComplete = torrent.Progress >= 1.0 && !IsCheckingState(ParseTorrentState(torrent.State));
         var isSeeding = TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State);
@@ -360,6 +412,8 @@ public class TorrentProcessor : ITorrentProcessor
         if (_issues != null) await _issues.ResolveAsync(OwnershipIssue(torrent), cancellationToken);
         var owner = ResolveArrOwner(torrent);
         if (owner == null) return;
+        if (_config.ArrInstances.TryGetValue(owner, out var importConfig)
+            && !SharedFiltersAvailable(importConfig.Torrent)) return;
 
         var client = _qbitManager.GetClient(torrentInstanceName!);
         if (client == null)
@@ -392,7 +446,8 @@ public class TorrentProcessor : ITorrentProcessor
                 _logger.LogInformation("Skipping import — hash already sent to scan: {Hash}", hash);
                 return;
             }
-            if (!File.Exists(contentPath) && !Directory.Exists(contentPath))
+            var localContentPath = LocalImportContentPath(torrent);
+            if (localContentPath == null || !File.Exists(localContentPath) && !Directory.Exists(localContentPath))
             {
                 _logger.LogWarning("Missing torrent file for import: {Path} ({Hash})", contentPath, hash);
                 _cache.AddToIgnoreCache(torrent.QBitInstanceName, hash, TimeSpan.FromSeconds(_config.Settings.IgnoreTorrentsYoungerThan));
@@ -408,7 +463,7 @@ public class TorrentProcessor : ITorrentProcessor
         using var activityClient = ArrActivityTracking.ForClient(torrent.QBitInstanceName);
         var submittedAt = DateTimeOffset.UtcNow;
         var result = await _importService.TriggerImportAsync(
-            hash, torrent.ContentPath, owner, cancellationToken);
+            torrent, owner, cancellationToken);
 
         if (result.Success)
         {
@@ -424,6 +479,10 @@ public class TorrentProcessor : ITorrentProcessor
                 i.Category.Equals(libraryEntry.Category, StringComparison.OrdinalIgnoreCase));
             if (arrCfg?.Torrent.AutoDelete == true && !string.IsNullOrEmpty(contentPath))
                 await RunPostImportAutoDeleteCleanupAsync(torrent, arrCfg, contentPath, cancellationToken);
+        }
+        else if (result.Deferred)
+        {
+            _logger.LogInformation("Import deferred for torrent {Hash}: {Message}", hash, result.Message);
         }
         else
         {
@@ -448,15 +507,19 @@ public class TorrentProcessor : ITorrentProcessor
                 _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig()))
             return;
 
+        if (ImportRescueReceipt.BlocksRemoval(_dbContext, torrent, TorrentRemovalIntent.RejectedByAllowlist)) return;
+
         var allowlist = arrCfg.Torrent.FileExtensionAllowlist.Count > 0
             ? (IReadOnlyCollection<string>)arrCfg.Torrent.FileExtensionAllowlist
             : null;
 
         var hasValidMedia = false;
+        FailureDiagnosis? validationFailure = null;
         if (Directory.Exists(contentPath))
         {
             var dirResult = await _mediaValidation.ValidateDirectoryAsync(contentPath, ct, allowlist);
             hasValidMedia = dirResult.HasValidMedia;
+            validationFailure = dirResult.Failure ?? dirResult.Results.Select(r => r.Failure).FirstOrDefault(f => f != null);
         }
         else if (File.Exists(contentPath))
         {
@@ -466,6 +529,7 @@ public class TorrentProcessor : ITorrentProcessor
             {
                 var fileResult = await _mediaValidation.ValidateFileAsync(contentPath, ct);
                 hasValidMedia = fileResult.IsValid;
+                validationFailure = fileResult.Failure;
             }
         }
         else
@@ -478,6 +542,21 @@ public class TorrentProcessor : ITorrentProcessor
 
         if (_safeDeletion == null) return;
         var removed = await _safeDeletion.RemoveTorrentAsync(torrent.ClientInstanceId, torrent.Hash, true, ct);
+        if (validationFailure != null)
+        {
+            _logger.LogWarning("Post-import cleanup for {Hash}: removed={Removed}; inspection cause={Cause}; {Summary}; existing AutoDelete policy applied",
+                torrent.Hash, removed.Success, validationFailure.Cause, validationFailure.Summary);
+            await WorkerHistory.RecordAsync(new()
+            {
+                Type = "media-validation",
+                SubjectType = "torrent",
+                SubjectId = torrent.Hash,
+                ClientInstance = torrent.ClientInstanceId,
+                Summary = removed.Success ? "Post-import cleanup removed torrent after failed inspection" : "Post-import cleanup was blocked after failed inspection",
+                Outcome = "unknown",
+                Details = System.Text.Json.JsonSerializer.Serialize(new { failure = validationFailure, cleanupSucceeded = removed.Success, policy = "AutoDelete" })
+            });
+        }
         if (!removed.Success)
         {
             _logger.LogInformation("Post-import cleanup blocked for {Hash}: {Reason}", torrent.Hash, removed.Error);
@@ -493,6 +572,7 @@ public class TorrentProcessor : ITorrentProcessor
 
     private async Task ProcessObservedTorrentAsync(TorrentInfo torrent, string category, TorrentProcessingStats stats, CancellationToken ct)
     {
+        using var failureObservation = FailureObservation.Begin();
         using var logScope = _logger.BeginScope(new Dictionary<string, object>
         {
             ["ClientInstance"] = torrent.ClientInstanceId,
@@ -505,6 +585,7 @@ public class TorrentProcessor : ITorrentProcessor
             if (_issues != null) await _issues.ResolveAsync(OwnershipIssue(torrent), ct);
             _activeRemovalBlocks.Clear();
             _allowlistAccepted = false;
+            _customFormatAccepted = false;
             _torrentRemoved = false;
             await ProcessSingleTorrentAsync(torrent, category, stats, ct);
             await ReconcileRemovalWarningsAsync(torrent, category, ct);
@@ -521,7 +602,7 @@ public class TorrentProcessor : ITorrentProcessor
             }
             catch (Exception refreshError) when (refreshError is not OperationCanceledException)
             {
-                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(refreshError)), ct);
+                if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(refreshError)).WithFailure(refreshError, "torrent client", "refresh inventory"), ct);
                 throw;
             }
             if (inventory != null && !inventory.Any(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)))
@@ -532,12 +613,12 @@ public class TorrentProcessor : ITorrentProcessor
                 if (_issues != null) await _issues.ResolveAsync(issue, ct);
                 return;
             }
-            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)), ct);
+            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
             throw;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)), ct);
+            if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
             throw;
         }
     }
@@ -570,7 +651,23 @@ public class TorrentProcessor : ITorrentProcessor
         _logger.LogTrace("Torrent timeline for {Hash}: added={AddedAt}; lastActive={LastActiveAt}; completed={CompletedAt}",
             torrent.Hash, Timestamp(torrent.AddedOn), Timestamp(torrent.LastActivity), Timestamp(torrent.CompletionOn));
         var ignoreYoungerThan = stalledSettings.IgnoreTorrentsYoungerThan;
-        var timeNow = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var timeNow = _clock.GetUtcNow().ToUnixTimeSeconds();
+        var metadata = state is TorrentState.MetadataDownloading or TorrentState.ForcedMetaDL;
+        var timedStallMinutes = metadata ? arrCfg?.Torrent.MetadataStallMinutes ?? 0
+            : arrCfg?.Torrent.ResetStallOnDownloadProgress == true ? Math.Max(0, stalledSettings.StalledDelay) : 0;
+        var continuousStall = timedStallMinutes > 0 && (metadata || state == TorrentState.StalledDownloading
+            || state == TorrentState.Downloading && torrent.Availability < 1
+            && _cache.AreFilePrioritiesApplied(torrent.QBitInstanceName, torrent.Hash))
+            && !HasTag(torrent, IgnoredTag) && !HasTag(torrent, FreeSpacePausedTag);
+        var maxObservationGap = 2 * (_config.GetTorrentClient(torrent.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30);
+        var observedAt = torrent.ObservedAtUnixSeconds;
+        var fresh = observedAt > 0 && timeNow >= observedAt && timeNow - observedAt <= maxObservationGap;
+        var observation = _downloadStalls?.Observe(torrent, continuousStall && fresh, observedAt,
+            maxObservationGap, _config.Revision);
+        var continuousStallHold = continuousStall && (observation?.Seconds ?? 0) < timedStallMinutes * 60L;
+        if (continuousStall)
+            _logger.LogDebug("Stall evidence for {Hash}: metadata={Metadata}, progressReset={ProgressReset}, observed={Elapsed}s, threshold={Threshold}s, hold={Hold}",
+                torrent.Hash, metadata, observation?.Progress == true, observation?.Seconds, timedStallMinutes * 60L, continuousStallHold);
 
         // Cache torrent metadata
         _cache.SetCategory(torrent.QBitInstanceName, torrent.Hash, torrent.Category);
@@ -589,6 +686,20 @@ public class TorrentProcessor : ITorrentProcessor
                 await _seedingService.ApplyTrackerActionsForTorrentAsync(torrent, ct);
             await _seedingService.ApplySeedingLimitsAsync(torrent, ct);
         }
+
+        var protectionClient = _qbitManager.GetClient(torrent.ClientInstanceId);
+        if (protectionClient != null && !HasTag(torrent, IgnoredTag)
+            && SharedFileFilterPriorities.Read(_dbContext, torrent).Entries.Count > 0
+            && (_seedingService == null || !await _seedingService.HnrAllowsDeleteAsync(torrent, "restore protected file priorities", ct)))
+        {
+            var files = await protectionClient.GetTorrentFilesAsync(torrent.Hash, ct);
+            if (files.Count == 0 || !await SharedFileFilterPriorities.ReconcileAsync(
+                _dbContext, protectionClient, torrent, arrCfg?.Torrent ?? new(), files, [], ct)) return;
+            _cache.InvalidateTorrent(torrent.ClientInstanceId, torrent.Hash);
+        }
+        if (protectionClient != null && await HandleProtectedPauseAsync(protectionClient, torrent, ct)) return;
+
+        if (arrCfg != null && !SharedFiltersAvailable(arrCfg.Torrent)) return;
 
         // PRE-STEP 1: Resolve leave_alone / remove_torrent / maxEta (qBitrr: _should_leave_alone)
         var (leaveAlone, maxEta, removeTorrent) = await ResolveLeaveAloneAsync(torrent, state, arrCfg, ct);
@@ -634,6 +745,17 @@ public class TorrentProcessor : ITorrentProcessor
             _logger.LogInformation("Skipping torrent [{Name}]: client is unavailable", torrent.Name);
             return;
         }
+
+        var rescueConfirmed = false;
+        if (arrCfg != null && _importService != null)
+        {
+            var rescue = await _importService.TryRescueImportAsync(torrent, category, ct);
+            if (rescue == ImportRescueOutcome.Pending) return;
+            rescueConfirmed = rescue == ImportRescueOutcome.Confirmed;
+            if (rescueConfirmed && !libraryEntry.Imported)
+                await CompleteConfirmedImportAsync(torrent, libraryEntry, cleanupComplete: false, ct);
+        }
+        else if (arrCfg?.Torrent.RescueBlockedImports == true) return;
 
         var recovery = _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig();
         if (MaintenanceRecovery.IsErrorState(torrent, recovery) || MaintenanceRecovery.Read(_dbContext, torrent, "ErrorRecovery").Stage != "new")
@@ -693,7 +815,7 @@ public class TorrentProcessor : ITorrentProcessor
             && await TryFinalizeImportedTorrentAsync(torrent, libraryEntry, importHistoryStart,
                 _cache.IsFileFiltered(torrent.ClientInstanceId, torrent.Hash), ct))
             return;
-        if (completedForImport && !pendingImport && !_cache.IsFileFiltered(torrent.ClientInstanceId, torrent.Hash)
+        if (completedForImport && !pendingImport && (!_cache.IsFileFiltered(torrent.ClientInstanceId, torrent.Hash) || arrCfg!.Torrent.SharedFileFilters.Count > 0)
             && !_cache.IsAllowlistRetryCoolingDown(torrent.ClientInstanceId, torrent.Hash, AllowlistRetryCooldown))
         {
             var filterResult = await ApplyFileFilterAsync(torrent, arrCfg!, client, completed: true, ct);
@@ -707,11 +829,12 @@ public class TorrentProcessor : ITorrentProcessor
         // ================================================================================
 
         // Branch 1: Custom format unmet → delete (qBitrr _process_single_torrent_delete_cfunmet)
-        if (!pendingImport && !recoveryBlocksRemoval && _importService != null
+        var checkCustomFormat = !completedForImport && !rescueConfirmed && !pendingImport && !recoveryBlocksRemoval && _importService != null
             && arrCfg?.Search.CustomFormatUnmetSearch == true
-            && !HasTag(torrent, IgnoredTag)
-            && !HasTag(torrent, FreeSpacePausedTag)
-            && await _importService.IsCustomFormatUnmetAsync(torrent.Hash, category, ct))
+            && !HasTag(torrent, IgnoredTag) && !HasTag(torrent, FreeSpacePausedTag);
+        var customFormatUnmet = checkCustomFormat && await _importService!.IsCustomFormatUnmetAsync(torrent.Hash, category, ct);
+        _customFormatAccepted = completedForImport || checkCustomFormat && !customFormatUnmet;
+        if (customFormatUnmet)
         {
             var hnrAllows = _seedingService != null && await _seedingService.HnrAllowsDeleteAsync(torrent, "CF unmet deletion", ct);
             if (hnrAllows)
@@ -719,13 +842,17 @@ public class TorrentProcessor : ITorrentProcessor
                 _logger.LogInformation("Removal candidate (custom format unmet): [{Name}] | Hash[{Hash}]",
                     torrent.Name, torrent.Hash);
                 if (await DeleteTorrentFromClientAsync(client, torrent, deleteFiles: true, ct,
-                    stillApplies: current => _importService.IsCustomFormatUnmetAsync(current.Hash, ResolveOwner(current) ?? "", ct),
+                    stillApplies: current => _importService!.IsCustomFormatUnmetAsync(current.Hash, ResolveOwner(current) ?? "", ct),
                     intent: TorrentRemovalIntent.RejectedByCustomFormat))
                     stats.Failed++;
+                return;
             }
+            var decision = _seedingService == null ? null : await _seedingService.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.RejectedByCustomFormat, ct);
+            await LogRemovalBlocked(torrent, TorrentRemovalIntent.RejectedByCustomFormat,
+                decision?.Reason ?? "HnR evidence did not authorize custom-format removal.", "custom-format.hnr", decision);
         }
         // Import allowed completed content before routine seeding cleanup; H&R only authorizes deletion.
-        else if (completedForImport && !libraryEntry.Imported)
+        if (completedForImport && !libraryEntry.Imported)
         {
             stats.Completed++;
             if (await IsReadyForImportAsync(torrent.Hash, torrent.QBitInstanceName, ct))
@@ -741,7 +868,7 @@ public class TorrentProcessor : ITorrentProcessor
         {
             _logger.LogInformation("Removal candidate (ratio/seed limit reached): [{Name}] | Ratio[{Ratio:F2}] | SeedingTime[{SeedTime}s] | Hash[{Hash}]",
                 torrent.Name, torrent.Ratio, torrent.SeedingTime, torrent.Hash);
-            if (await DeleteTorrentFromClientAsync(client, torrent, deleteFiles: true, ct))
+            if (await DeleteTorrentFromClientAsync(client, torrent, deleteFiles: true, ct, intent: RetirementGuard.Intent(_config, torrent)))
                 stats.Failed++;
         }
         // Branch 3: Failed category → delete (qBitrr line 6110-6112)
@@ -756,7 +883,7 @@ public class TorrentProcessor : ITorrentProcessor
         else if (torrent.Category.Equals(_config.Settings.RecheckCategory, StringComparison.OrdinalIgnoreCase))
         {
             _logger.LogInformation("Re-checking manually set torrent: [{Name}] | Hash[{Hash}]", torrent.Name, torrent.Hash);
-            if (client.Capabilities.Recheck) LogActionResult(torrent, "recheck", await client.RecheckTorrentsAsync(new List<string> { torrent.Hash }, ct));
+            if (client.Capabilities.Recheck && await MayPauseAsync(client, torrent, ct)) LogActionResult(torrent, "recheck", await client.RecheckTorrentsAsync(new List<string> { torrent.Hash }, ct));
         }
         // Branch 5: Missing files → delete from client, no blacklist (qBitrr line 6116-6118)
         else if (IsMissingFilesTorrent(torrent, state))
@@ -787,13 +914,20 @@ public class TorrentProcessor : ITorrentProcessor
             && !HasTag(torrent, IgnoredTag)
             && !HasTag(torrent, FreeSpacePausedTag)
             && StalledHandlingEnabled(stalledSettings.StalledDelay)
-            && !stalledIgnore)
+            && !stalledIgnore && !continuousStallHold)
         {
             await ProcessStalledTorrentAsync(
                 torrent, "Stalled State", client, stats,
                 stalledSettings.IgnoreTorrentsYoungerThan, timeNow, ct,
                 reSearchStalled: arrCfg?.Torrent.ReSearchStalled == true,
-                metadataStall: state is TorrentState.MetadataDownloading or TorrentState.ForcedMetaDL);
+                metadataStall: metadata, requireObservation: continuousStall);
+        }
+        // Shared rules refresh every scan. Successful refreshes can continue through the remaining checks.
+        else if (IsActiveDownloadingState(state) && state != TorrentState.MetadataDownloading
+            && arrCfg?.Torrent.SharedFileFilters.Count > 0
+            && await SharedFilterBlocksProcessingAsync(arrCfg))
+        {
+            return;
         }
         // Branch 9: Downloading + not yet file-filtered → file filter (qBitrr line 6141-6147)
         else if (IsActiveDownloadingState(state)
@@ -865,6 +999,7 @@ public class TorrentProcessor : ITorrentProcessor
             && !IsCompleteState(state)
             && !HasTag(torrent, IgnoredTag)
             && !HasTag(torrent, FreeSpacePausedTag)
+            && !continuousStallHold
             && (!stalledIgnore || (stalledSettings.StalledDelay == -1
                 && timeNow > torrent.AddedOn + stalledSettings.IgnoreTorrentsYoungerThan
                 && IsDownloadState(state)))
@@ -872,7 +1007,7 @@ public class TorrentProcessor : ITorrentProcessor
             && torrent.LastActivity < timeNow - maxEta
             && _cache.AreFilePrioritiesApplied(torrent.QBitInstanceName, torrent.Hash))
         {
-            await ProcessPercentageThresholdAsync(torrent, maxEta, client, stats, ct);
+            await ProcessPercentageThresholdAsync(torrent, maxEta, client, stats, ct, continuousStall);
         }
         // Branch 14: Already imported and filtered → skip
         else if (libraryEntry.Imported && _cache.IsFileFiltered(torrent.QBitInstanceName, torrent.Hash))
@@ -919,19 +1054,23 @@ public class TorrentProcessor : ITorrentProcessor
             && !(arrCfg?.Torrent.DoNotRemoveSlow ?? true)
             && !HasTag(torrent, IgnoredTag)
             && !HasTag(torrent, FreeSpacePausedTag)
-            && (!stalledIgnore || (stalledSettings.StalledDelay == -1 && IsDownloadState(state))))
+            && !continuousStallHold
+            && (!stalledIgnore || (stalledSettings.StalledDelay == -1 && IsDownloadState(state)))
+            && (arrCfg?.Torrent.RespectAlternateSpeedLimits != true || await AllowsSlowCleanupAsync(client, torrent, ct)))
         {
             _logger.LogWarning("Deleting slow torrent (ETA {Eta}s > MaxETA {Max}s): [{Name}] ({Hash})",
                 torrent.Eta, maxEta, torrent.Name, torrent.Hash);
             var hnrAllows = _seedingService != null && await _seedingService.HnrAllowsDeleteAsync(torrent, "slow torrent deletion", ct);
             if (hnrAllows)
             {
-                if (await DeleteTorrentFromClientAsync(client, torrent, deleteFiles: true, ct))
+                if (await DeleteTorrentFromClientAsync(client, torrent, deleteFiles: true, ct,
+                    stillApplies: arrCfg?.Torrent.RespectAlternateSpeedLimits == true
+                        ? current => AllowsSlowCleanupAsync(client, current, ct) : null, requireObservation: continuousStall))
                     stats.Failed++;
             }
         }
         // Branch 19: Downloading — availability-based deletion or file processing (qBitrr line 6229-6249)
-        else if (IsActiveDownloadingState(state))
+        else if (IsActiveDownloadingState(state) && (!metadata || timedStallMinutes <= 0))
         {
             if (timeNow > torrent.AddedOn + ignoreYoungerThan
                 && torrent.Availability < 1
@@ -939,13 +1078,13 @@ public class TorrentProcessor : ITorrentProcessor
                 && !HasTag(torrent, IgnoredTag)
                 && !HasTag(torrent, FreeSpacePausedTag)
                 && StalledHandlingEnabled(stalledSettings.StalledDelay)
-                && !stalledIgnore)
+                && !stalledIgnore && !continuousStallHold)
             {
                 // Unavailable torrent past age gate → mark for deletion
                 await ProcessStalledTorrentAsync(
                     torrent, "Unavailable", client, stats,
                     stalledSettings.IgnoreTorrentsYoungerThan, timeNow, ct,
-                    reSearchStalled: arrCfg?.Torrent.ReSearchStalled == true);
+                    reSearchStalled: arrCfg?.Torrent.ReSearchStalled == true, requireObservation: continuousStall);
             }
             else if (_cache.AreFilePrioritiesApplied(torrent.QBitInstanceName, torrent.Hash))
             {
@@ -979,6 +1118,14 @@ public class TorrentProcessor : ITorrentProcessor
                 _logger.LogInformation("Import deferred for [{Name}]: completion grace period has not elapsed (completion={Completion})", torrent.Name, torrent.CompletionOn);
             _logger.LogInformation("Unprocessed torrent: [{Name}] | State[{State}] | Progress[{Progress:P1}]",
                 torrent.Name, state, torrent.Progress);
+        }
+
+        async Task<bool> SharedFilterBlocksProcessingAsync(ArrInstanceConfig arr)
+        {
+            var result = await ApplyFileFilterAsync(torrent, arr, client, completed: false, ct);
+            if (result.Ready)
+                _cache.MarkFilePrioritiesApplied(torrent.QBitInstanceName, torrent.Hash);
+            return !result.Ready || result.Deleted;
         }
     }
 
@@ -1074,6 +1221,7 @@ public class TorrentProcessor : ITorrentProcessor
             && (HasTag(torrent, IgnoredTag) || (intent switch
             {
                 TorrentRemovalIntent.RejectedByAllowlist => _allowlistAccepted || arr == null || !HasFileFilterRules(arr.Torrent),
+                TorrentRemovalIntent.RejectedByCustomFormat => _customFormatAccepted || arr?.Search.CustomFormatUnmetSearch != true,
                 TorrentRemovalIntent.StalledDownload => !StalledHandlingEnabled(stalledDelay)
                     || (IsCompleteState(state) && torrent.Progress >= 1 && torrent.AmountLeft == 0)
                     || (state is TorrentState.Downloading or TorrentState.ForcedDownloading
@@ -1113,20 +1261,44 @@ public class TorrentProcessor : ITorrentProcessor
         if (_issues != null)
         {
             if (expectedWait) await _issues.ResolveAsync(RemovalIssue(torrent, intent));
-            else await _issues.ReportAsync(RemovalIssue(torrent, intent) with
+            else
             {
-                Impact = DiagnosticText.Safe($"Torrent={torrent.Name}; hash={torrent.Hash}; client={torrent.ClientInstanceId}; category={torrent.Category}; intent={intent}. {reason}")
-            });
+                var blockerSummary = decision?.Reason;
+                var context = !string.IsNullOrEmpty(blockerSummary) && reason.EndsWith(blockerSummary, StringComparison.Ordinal)
+                    ? reason[..^blockerSummary.Length].TrimEnd().TrimEnd(':')
+                    : reason;
+                await _issues.ReportAsync(RemovalIssue(torrent, intent) with
+                {
+                    Impact = DiagnosticText.Safe($"Torrent={torrent.Name}; hash={torrent.Hash}; client={torrent.ClientInstanceId}; category={torrent.Category}; intent={intent}. {reason}"),
+                    Evidence = new IssueEvidence(Removal: new(torrent.Name, torrent.Category, intent.ToString(),
+                        string.IsNullOrWhiteSpace(context) ? null : context, decision?.Blockers ?? []))
+                });
+            }
         }
     }
 
     private async Task<bool> DeleteTorrentFromClientAsync(
         ITorrentClient client, TorrentInfo torrent, bool deleteFiles, CancellationToken ct,
         Func<TorrentInfo, Task<bool>>? stillApplies = null,
-        TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit, string? triggerEvidence = null)
+        TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit, string? triggerEvidence = null, bool requireObservation = false)
     {
         Task Block(string reason, string? cause = null, RemovalDecision? decision = null) => LogRemovalBlocked(torrent, intent,
             triggerEvidence == null ? reason : $"{triggerEvidence} Cleanup deferred: {reason}", cause, decision);
+        var ownerCategory = ResolveOwner(torrent);
+        var parking = intent is TorrentRemovalIntent.StalledDownload or TorrentRemovalIntent.RejectedByAllowlist
+            or TorrentRemovalIntent.RejectedByCustomFormat
+            && _config.ArrInstances.Values.Any(arr => CategoryPathHelper.CategoryEquals(arr.Category, ownerCategory)
+                && FailedTorrentRouting.Enabled(arr));
+        if (!parking && FailedTorrentReceipt.BlocksRemoval(_dbContext, torrent))
+        {
+            await Block("The failed-category receipt protects this retained torrent.", "torrent.failed-category");
+            return false;
+        }
+        if (ImportRescueReceipt.BlocksRemoval(_dbContext, torrent, intent))
+        {
+            await Block("Import rescue is pending or confirmed; this failed outcome is held.", "import.rescue");
+            return false;
+        }
         if (MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent,
                 _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig()))
         {
@@ -1148,7 +1320,14 @@ public class TorrentProcessor : ITorrentProcessor
             await Block(change.Reason, decision: change);
             return false;
         }
+        if (requireObservation && (torrent.ObservedAtUnixSeconds <= 0 || torrent.Downloaded != current.Downloaded
+            || torrent.AmountLeft != current.AmountLeft))
+        {
+            await Block("Download evidence changed or is missing. Wait for a fresh stall evaluation.");
+            return false;
+        }
         current.ClientInstanceId = torrent.ClientInstanceId;
+        current.ObservedAtUnixSeconds = requireObservation ? torrent.ObservedAtUnixSeconds : 0;
         if (_seedingService == null)
         {
             await Block("Seeding protection service is unavailable.");
@@ -1169,6 +1348,16 @@ public class TorrentProcessor : ITorrentProcessor
             await Block("Removal trigger no longer applies to refreshed torrent.");
             return false;
         }
+        if (parking)
+        {
+            var arr = _config.ArrInstances.Values.Single(a => CategoryPathHelper.CategoryEquals(a.Category, ownerCategory));
+            var replace = intent == TorrentRemovalIntent.StalledDownload && arr.Torrent.ReSearchStalled && arr.ReSearch;
+            var blocklist = intent == TorrentRemovalIntent.StalledDownload && arr.Torrent.ReSearchStalled;
+            if (_importService != null)
+                await _importService.ParkFailedTorrentAsync(current, ownerCategory!, blocklist, replace, ct);
+            else await Block("Failed torrent routing is unavailable; the torrent was retained.", "torrent.failed-category");
+            return false;
+        }
         bool deleted;
         if (deleteFiles)
         {
@@ -1177,7 +1366,9 @@ public class TorrentProcessor : ITorrentProcessor
                 await Block("Safe deletion service is unavailable.");
                 return false;
             }
-            var result = intent == TorrentRemovalIntent.SeedingLimit
+            var result = requireObservation
+                ? await _safeDeletion.RemoveObservedTorrentAsync(current, intent, ct)
+                : intent == TorrentRemovalIntent.SeedingLimit
                 ? await _safeDeletion.RemoveTorrentAsync(torrent.ClientInstanceId, torrent.Hash, true, ct)
                 : await _safeDeletion.RemoveTorrentForIntentAsync(torrent.ClientInstanceId, torrent.Hash, true, intent, ct);
             deleted = result.Success;
@@ -1299,7 +1490,7 @@ public class TorrentProcessor : ITorrentProcessor
         TorrentInfo torrent, string reason,
         ITorrentClient client, TorrentProcessingStats stats,
         int ignoreYoungerThan, long timeNow, CancellationToken ct,
-        bool reSearchStalled = false, bool metadataStall = false)
+        bool reSearchStalled = false, bool metadataStall = false, bool requireObservation = false)
     {
         var ageEligible = torrent.AddedOn < timeNow - ignoreYoungerThan
             && (metadataStall || torrent.LastActivity < timeNow - ignoreYoungerThan);
@@ -1311,7 +1502,7 @@ public class TorrentProcessor : ITorrentProcessor
                 _logger.LogInformation("Removal candidate for stalled torrent ({Reason}): [{Name}] | Availability[{Avail:P1}] | Hash[{Hash}]",
                     reason, torrent.Name, torrent.Availability, torrent.Hash);
                 if (await DeleteTorrentFromClientAsync(client, torrent, deleteFiles: true, ct,
-                        intent: TorrentRemovalIntent.StalledDownload))
+                        intent: TorrentRemovalIntent.StalledDownload, requireObservation: requireObservation))
                 {
                     stats.Failed++;
                     if (reSearchStalled && _importService != null
@@ -1326,6 +1517,21 @@ public class TorrentProcessor : ITorrentProcessor
         }
     }
 
+    private async Task<bool> AllowsSlowCleanupAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
+    {
+        bool? alternate;
+        try { alternate = await client.GetAlternateSpeedLimitsStateAsync(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug("Alternate speed limits lookup failed for {Client}: {ErrorType}", torrent.ClientInstanceId, ex.GetType().Name);
+            alternate = null;
+        }
+        if (alternate != false)
+            _logger.LogInformation("Slow ETA cleanup held for {Hash}: alternate speed limits are {Status}",
+                torrent.Hash, alternate == true ? "active" : "unavailable");
+        return alternate == false;
+    }
+
     // ========================================================================================
     // STATE MACHINE HELPER: Percentage threshold (qBitrr: _process_single_torrent_percentage_threshold)
     // ========================================================================================
@@ -1336,7 +1542,7 @@ public class TorrentProcessor : ITorrentProcessor
     /// </summary>
     private async Task ProcessPercentageThresholdAsync(
         TorrentInfo torrent, int maxEta,
-        ITorrentClient client, TorrentProcessingStats stats, CancellationToken ct)
+        ITorrentClient client, TorrentProcessingStats stats, CancellationToken ct, bool requireObservation)
     {
         // qBitrr line 5284: only delete if maxEta > 0 AND last_activity is stale
         if (maxEta > 0 && torrent.LastActivity < DateTimeOffset.UtcNow.ToUnixTimeSeconds() - maxEta)
@@ -1346,7 +1552,7 @@ public class TorrentProcessor : ITorrentProcessor
             {
                 _logger.LogWarning("Deleting stale high-percentage torrent: [{Name}] | Progress[{Progress:P1}] | Hash[{Hash}]",
                     torrent.Name, torrent.Progress, torrent.Hash);
-                if (await DeleteTorrentFromClientAsync(client, torrent, deleteFiles: true, ct))
+                if (await DeleteTorrentFromClientAsync(client, torrent, deleteFiles: true, ct, requireObservation: requireObservation))
                     stats.Failed++;
             }
         }
@@ -1458,6 +1664,12 @@ public class TorrentProcessor : ITorrentProcessor
             || !await _importService.IsImportedAsync(torrent.Hash, owner, historySince, ct))
             return false;
 
+        await CompleteConfirmedImportAsync(torrent, entry, cleanupComplete, ct);
+        return true;
+    }
+
+    private async Task CompleteConfirmedImportAsync(TorrentInfo torrent, TorrentLibrary entry, bool cleanupComplete, CancellationToken ct)
+    {
         entry.Imported = true;
         entry.ImportSubmittedAt = null;
         var ownerConfig = _config.ArrInstances.GetValueOrDefault(entry.ArrInstance);
@@ -1467,7 +1679,7 @@ public class TorrentProcessor : ITorrentProcessor
 
         try
         {
-            await _importService.MarkAsImportedAsync(torrent.QBitInstanceName, torrent.Hash, Array.Empty<string>(), ct);
+            await _importService!.MarkAsImportedAsync(torrent.QBitInstanceName, torrent.Hash, Array.Empty<string>(), ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1476,8 +1688,8 @@ public class TorrentProcessor : ITorrentProcessor
 
         if (entry.AutoDeletePendingAddedOn.HasValue && _qbitManager.GetClient(torrent.ClientInstanceId) is { } client)
             await TryCompleteImportAutoDeleteAsync(client, torrent, entry, cleanupComplete, ct);
-        return true;
     }
+
 
     private async Task<bool> TryCompleteImportAutoDeleteAsync(ITorrentClient client, TorrentInfo torrent, TorrentLibrary entry,
         bool cleanupComplete, CancellationToken ct)
@@ -1511,7 +1723,7 @@ public class TorrentProcessor : ITorrentProcessor
             if (files.Count == 0) return false;
             var options = cfg.CaseSensitiveMatches ? RegexOptions.None : RegexOptions.IgnoreCase;
             var meaningful = files.Where(file => !IsIgnoredAuxiliaryFile(file.Name)).ToList();
-            var excluded = meaningful.Where(file => FileExclusionReason(file.Name, cfg, options) != null).ToList();
+            var excluded = meaningful.Where(file => FileFilterMatcher.LocalReason(file.Name, cfg, options) != null).ToList();
             _allowlistAccepted = excluded.Count < meaningful.Count;
             if (excluded.Count == 0)
             {
@@ -1796,6 +2008,8 @@ public class TorrentProcessor : ITorrentProcessor
         CancellationToken ct)
     {
         var cfg = arrCfg.Torrent;
+        var sharedView = _sharedFilters?.Capture(cfg);
+        if (cfg.SharedFileFilters.Count > 0 && sharedView?.Available != true) return FileFilterResult.PendingResult;
         FileFilterResult Ready(bool retryCleanup = false)
         {
             _cache.DiagnosticChanged(torrent.ClientInstanceId, torrent.Hash, "allowlist", null);
@@ -1803,7 +2017,7 @@ public class TorrentProcessor : ITorrentProcessor
         }
 
         // No filtering configured — fast exit
-        if (!HasFileFilterRules(cfg))
+        if (!HasFileFilterRules(cfg) && SharedFileFilterPriorities.Read(_dbContext, torrent).Entries.Count == 0)
         {
             _logger.LogInformation("File filtering skipped for [{Name}]: no exclusion or allowlist rules configured", torrent.Name);
             return Ready();
@@ -1823,45 +2037,67 @@ public class TorrentProcessor : ITorrentProcessor
         var allowedFiles = new List<TorrentFileRecord>();
         foreach (var file in meaningfulFiles)
         {
-            var reason = FileExclusionReason(file.Name, cfg, regexOptions);
+            var reason = FileExclusionReason(file.Name, cfg, regexOptions, sharedView);
             var excluded = reason != null;
             _logger.LogTrace("File filter decision for {File} in [{Name}]: excluded={Excluded}; reason={Reason}; priority={Priority}; progress={Progress:P2}; size={Size} bytes; folderRules={FolderRules}; filenameRules={FilenameRules}; extensionRules={ExtensionRules}; caseSensitive={CaseSensitive}",
                 file.Name, torrent.Name, excluded, reason ?? "allowed by configured rules", file.Priority, file.Progress, file.Size, string.Join("; ", cfg.FolderExclusionRegex), string.Join("; ", cfg.FileNameExclusionRegex), string.Join("; ", cfg.FileExtensionAllowlist), cfg.CaseSensitiveMatches);
             (excluded ? excludedFiles : allowedFiles).Add(file);
         }
-        var prioritiesToApply = excludedFiles
-            .Where(f => f.Priority != 0)
-            .Select(f => f.Index)
-            .ToArray();
-        if (prioritiesToApply.Length > 0)
+        var filteringAllowed = _seedingService != null &&
+            await _seedingService.HnrAllowsDeleteAsync(torrent, "file filtering", ct);
+        if (!filteringAllowed)
         {
-            // Set excluded files to priority 0 (do not download), including when H&R
-            // prevents deletion of a torrent whose every meaningful file is excluded.
-            _logger.LogInformation(
-                "File filter: setting {Excluded}/{Total} files to priority 0 in [{Name}]: {Files}",
-                prioritiesToApply.Length, files.Count, torrent.Name,
-                string.Join(", ", files.Where(f => prioritiesToApply.Contains(f.Index)).Select(f => f.Name)));
-            bool priorityAccepted;
-            try
+            if (!await SharedFileFilterPriorities.ReconcileAsync(_dbContext, client, torrent, cfg, meaningfulFiles, [], ct))
+                return FileFilterResult.PendingResult;
+            if (allowedFiles.Count == 0)
             {
-                priorityAccepted = await client.SetFilePriorityAsync(torrent.Hash, prioritiesToApply, 0, ct);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogWarning(ex, "qBittorrent rejected file filtering for [{Name}] ({Hash}); will retry", torrent.Name, torrent.Hash);
+                WarnAllowlistBlocked(torrent, "no allowed files remain; HnR obligations take priority", excludedFiles, cfg);
+                var decision = _seedingService == null ? null : await _seedingService.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.RejectedByAllowlist, ct);
+                await LogRemovalBlocked(torrent, TorrentRemovalIntent.RejectedByAllowlist,
+                    decision?.Reason ?? "HnR evidence did not authorize file filtering or removal.", "allowlist.hnr", decision);
                 return FileFilterResult.PendingResult;
             }
+        }
 
-            if (!priorityAccepted)
-            {
-                _logger.LogWarning("qBittorrent did not accept file filtering for [{Name}] ({Hash}); will retry", torrent.Name, torrent.Hash);
+        if (filteringAllowed)
+        {
+            if (!await SharedFileFilterPriorities.ReconcileAsync(_dbContext, client, torrent, cfg, meaningfulFiles, excludedFiles, ct))
                 return FileFilterResult.PendingResult;
+            var prioritiesToApply = excludedFiles
+                .Where(f => f.Priority != 0)
+                .Select(f => f.Index)
+                .ToArray();
+            if (prioritiesToApply.Length > 0)
+            {
+                // Only disable downloads after tracker obligations have cleared.
+                _logger.LogInformation(
+                    "File filter: setting {Excluded}/{Total} files to priority 0 in [{Name}]: {Files}",
+                    prioritiesToApply.Length, files.Count, torrent.Name,
+                    string.Join(", ", files.Where(f => prioritiesToApply.Contains(f.Index)).Select(f => f.Name)));
+                bool priorityAccepted;
+                try
+                {
+                    priorityAccepted = await client.SetFilePriorityAsync(torrent.Hash, prioritiesToApply, 0, ct);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "qBittorrent file filtering could not complete for [{Name}] ({Hash}); will retry", torrent.Name, torrent.Hash);
+                    return FileFilterResult.PendingResult;
+                }
+
+                if (!priorityAccepted)
+                {
+                    _logger.LogWarning("qBittorrent did not accept file filtering for [{Name}] ({Hash}); will retry", torrent.Name, torrent.Hash);
+                    return FileFilterResult.PendingResult;
+                }
             }
         }
 
         if (allowedFiles.Count == 0)
         {
             WarnAllowlistBlocked(torrent, "no allowed files remain", excludedFiles, cfg);
+            if (meaningfulFiles.Any(file => FileFilterMatcher.LocalReason(file.Name, cfg, regexOptions) == null))
+                return FileFilterResult.PendingResult;
             var hnrAllows = _seedingService != null &&
                 await _seedingService.HnrAllowsDeleteAsync(torrent, "all files excluded by import allowlist", ct);
             if (!hnrAllows)
@@ -1889,7 +2125,7 @@ public class TorrentProcessor : ITorrentProcessor
 
         try
         {
-            foreach (var file in meaningfulFiles) _ = ResolveTorrentOwnedPath(torrent, file.Name);
+            foreach (var file in meaningfulFiles) _ = ResolveOwnedLocalPath(torrent, file.Name);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -1903,8 +2139,9 @@ public class TorrentProcessor : ITorrentProcessor
             return FileFilterResult.PendingResult;
         }
 
-        var remaining = excludedFiles.Where(f => TorrentOwnedFileExists(torrent, f.Name)).ToList();
-        if (cfg.AutoDelete && remaining.Count > 0)
+        var remaining = excludedFiles.Where(f => FileFilterMatcher.LocalReason(f.Name, cfg, regexOptions) != null
+            && TorrentOwnedFileExists(torrent, f.Name)).ToList();
+        if (filteringAllowed && cfg.AutoDelete && remaining.Count > 0)
         {
             var hnrAllows = _seedingService != null &&
                 await _seedingService.HnrAllowsDeleteAsync(torrent, "excluded file cleanup by import allowlist", ct);
@@ -1916,10 +2153,10 @@ public class TorrentProcessor : ITorrentProcessor
         return Ready(retryCleanup: cfg.AutoDelete && remaining.Any(f => TorrentOwnedFileExists(torrent, f.Name)));
     }
 
-    private static bool HasFileFilterRules(TorrentConfig cfg) => cfg.FolderExclusionRegex.Count > 0
+    private static bool HasFileFilterRules(TorrentConfig cfg) => cfg.SharedFileFilters.Count > 0 || cfg.FolderExclusionRegex.Count > 0
         || cfg.FileNameExclusionRegex.Count > 0 || cfg.FileExtensionAllowlist.Count > 0;
 
-    private static string AllowlistEvidence(IReadOnlyList<TorrentFileRecord> files, TorrentConfig cfg)
+    private string AllowlistEvidence(IReadOnlyList<TorrentFileRecord> files, TorrentConfig cfg)
     {
         var options = cfg.CaseSensitiveMatches ? RegexOptions.None : RegexOptions.IgnoreCase;
         var examples = files.Take(5).Select(f =>
@@ -1975,7 +2212,7 @@ public class TorrentProcessor : ITorrentProcessor
             _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig())) return;
         try
         {
-            var path = ResolveTorrentOwnedPath(torrent, relativePath);
+            var path = ResolveOwnedLocalPath(torrent, relativePath);
             if (File.Exists(path) && (_safeDeletion == null || !await _safeDeletion.DeleteOwnedFileAsync(torrent.ClientInstanceId, torrent.Hash, path, ct)))
                 _logger.LogWarning("Excluded-file cleanup was not authorized for {Hash}: {Path}; import is permitted after configured filtering", torrent.Hash, path);
         }
@@ -1985,11 +2222,11 @@ public class TorrentProcessor : ITorrentProcessor
         }
     }
 
-    private static bool TorrentOwnedFileExists(TorrentInfo torrent, string relativePath)
+    private bool TorrentOwnedFileExists(TorrentInfo torrent, string relativePath)
     {
         try
         {
-            return File.Exists(ResolveTorrentOwnedPath(torrent, relativePath));
+            return File.Exists(ResolveOwnedLocalPath(torrent, relativePath));
         }
         catch
         {
@@ -1998,12 +2235,13 @@ public class TorrentProcessor : ITorrentProcessor
         }
     }
 
-    private static bool TorrentStorageAvailable(
+    private bool TorrentStorageAvailable(
         TorrentInfo torrent,
         IReadOnlyCollection<TorrentFileRecord> expectedFiles)
     {
+        var localContent = LocalImportContentPath(torrent);
         var rootExists = !string.IsNullOrWhiteSpace(torrent.ContentPath)
-            ? File.Exists(torrent.ContentPath) || Directory.Exists(torrent.ContentPath)
+            ? localContent != null && (File.Exists(localContent) || Directory.Exists(localContent))
             : !string.IsNullOrWhiteSpace(torrent.SavePath) && Directory.Exists(torrent.SavePath);
         if (!rootExists)
             return false;
@@ -2011,16 +2249,36 @@ public class TorrentProcessor : ITorrentProcessor
         return expectedFiles.Any(file => TorrentOwnedFileAccessible(torrent, file.Name));
     }
 
-    private static bool TorrentOwnedFileAccessible(TorrentInfo torrent, string relativePath)
+    private bool TorrentOwnedFileAccessible(TorrentInfo torrent, string relativePath)
     {
         try
         {
-            return File.Exists(ResolveTorrentOwnedPath(torrent, relativePath));
+            return File.Exists(ResolveOwnedLocalPath(torrent, relativePath));
         }
         catch
         {
             return false;
         }
+    }
+
+    private string? LocalImportContentPath(TorrentInfo torrent)
+    {
+        var mappings = _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.PathMappings;
+        return mappings is { Count: > 0 } ? new PathMappingService().Resolve(torrent.ContentPath, mappings).LocalPath : torrent.ContentPath;
+    }
+
+    private string ResolveOwnedLocalPath(TorrentInfo torrent, string relativePath)
+    {
+        var mappings = _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.PathMappings;
+        if (mappings is not { Count: > 0 }) return ResolveTorrentOwnedPath(torrent, relativePath);
+        var normalized = relativePath.Replace('\\', '/');
+        if (normalized.StartsWith('/') || normalized.Contains(':') || normalized.Split('/').Any(part => part is "." or ".."))
+            throw new InvalidOperationException("Torrent file path is unsafe.");
+        var paths = new PathMappingService();
+        var mapped = paths.Resolve(torrent.SavePath.TrimEnd('/', '\\') + "/" + normalized, mappings);
+        if (mapped.LocalPath == null || mapped.LocalRoot == null || paths.ValidateLocalPath(mapped.LocalPath, mapped.LocalRoot) != null)
+            throw new InvalidOperationException("Torrent file cannot be mapped safely to local storage.");
+        return mapped.LocalPath;
     }
 
     private static string ResolveTorrentOwnedPath(TorrentInfo torrent, string relativePath)
@@ -2081,51 +2339,11 @@ public class TorrentProcessor : ITorrentProcessor
     /// <summary>
     /// Returns true if a file should be excluded based on folder/filename regex and extension allowlist.
     /// </summary>
-    private static string? FileExclusionReason(string filePath, TorrentConfig cfg, RegexOptions regexOptions)
-    {
-        // Normalize to forward slashes
-        filePath = filePath.Replace('\\', '/');
+    private bool SharedFiltersAvailable(TorrentConfig cfg)
+        => cfg.SharedFileFilters.Count == 0 || _sharedFilters?.Available(cfg) == true;
 
-        var parts = filePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length == 0) return "Path has no filename.";
-        var fileName = parts.Last();
-        // The first component is the torrent's title, not an internal exclusion folder.
-        var folderParts = parts.Skip(1).Take(Math.Max(0, parts.Length - 2));
-
-        // Check folder exclusion regex against each path component
-        foreach (var folder in folderParts)
-        {
-            foreach (var pattern in cfg.FolderExclusionRegex)
-            {
-                try
-                {
-                    if (Regex.IsMatch(folder, pattern, regexOptions))
-                        return $"Folder '{folder}' matched exclusion regex '{pattern}'.";
-                }
-                catch (ArgumentException) { /* skip bad regex patterns */ }
-            }
-        }
-
-        // Check file name exclusion regex
-        foreach (var pattern in cfg.FileNameExclusionRegex)
-        {
-            try
-            {
-                if (Regex.IsMatch(fileName, pattern, regexOptions))
-                    return $"Filename matched exclusion regex '{pattern}'.";
-            }
-            catch (ArgumentException) { /* skip bad regex patterns */ }
-        }
-
-        // Check file extension allowlist — if allowlist is non-empty, extension must be in it
-        if (cfg.FileExtensionAllowlist.Count > 0)
-        {
-            if (!MediaValidationService.MatchesExtensionAllowlist(fileName, cfg.FileExtensionAllowlist))
-                return $"Extension '{Path.GetExtension(fileName)}' is not allowed.";
-        }
-
-        return null;
-    }
+    private string? FileExclusionReason(string filePath, TorrentConfig cfg, RegexOptions regexOptions, SharedFileFilterService.View? view = null)
+        => FileFilterMatcher.LocalReason(filePath, cfg, regexOptions) ?? (cfg.SharedFileFilters.Count == 0 ? null : (view ?? _sharedFilters?.Capture(cfg))?.Match(filePath));
 
     /// <summary>
     /// Add qBitrr-allowed_stalled tag (or set DB column in tagless mode).

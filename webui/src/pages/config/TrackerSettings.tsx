@@ -4,7 +4,7 @@ import type { ConfigDocument } from "../../api/types";
 import { getTrackerSummary } from "../../config/torrentHandlingSummary";
 import { ShellDialog } from "../../components/ShellDialog";
 import { TrackerCard } from "./configFieldComponents";
-import { getSchemaDefaults, hitAndRunModeLabel } from "./configFields";
+import { getSchemaDefaults, completionModeLabel } from "./configFields";
 import {
   createDefaultTrackerEntry,
   focusFirstValidationError,
@@ -119,12 +119,6 @@ export function TrackerSettings({
                 : policy === "torrentleech-power"
                   ? "TorrentLeech Power"
                   : "Custom";
-            const mode =
-              item.HitAndRunMode === true
-                ? "and"
-                : item.HitAndRunMode === false
-                  ? "disabled"
-                  : String(item.HitAndRunMode ?? "");
             const facts: [string, string][] = [
               [
                 scope.key === "ClientIds"
@@ -133,13 +127,18 @@ export function TrackerSettings({
                 scope.ids.join(", ") || "None selected",
               ],
             ];
-            if (protection) facts.push(["Protection policy", policyLabel]);
-            if (!protection || protection.RequireLegacyClearance) {
+            if (protection) {
+              facts.push(["Protection policy", policyLabel]);
               facts.push([
-                "Hit-and-run mode",
-                hitAndRunModeLabel(mode) ?? "Inherit",
+                "Completed clearance",
+                protection.Enabled === false
+                  ? "Disabled"
+                  : completionModeLabel(
+                      String(protection.CompletionMode ?? "or"),
+                    ),
               ]);
             }
+
             facts.push([
               "Torrent removal",
               trackerRemovalLabel(item.RemoveTorrent),
@@ -340,7 +339,7 @@ export function TrackerSettings({
                   )
                 }
               />
-              Use observation-based protection
+              Override inherited protection
             </label>
           </TrackerCard>
         </div>
