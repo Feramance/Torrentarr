@@ -14,13 +14,16 @@ public sealed class ProtectionDecision
     public string? UnknownReason { get; set; }
     public string? RecoveryStatus { get; set; }
     public DateTimeOffset? NextTrackerRetry { get; set; }
+    public bool TrackerReviewRequired { get; set; }
     public string Reason { get; set; } = "Protection evidence is unavailable.";
     public double ObservedSeedSeconds { get; set; }
     public double RemainingSeedSeconds { get; set; }
     public DateTimeOffset? Deadline { get; set; }
     public DateTimeOffset? LatestRecoveryStart { get; set; }
     public DateTimeOffset? LatestCompletion { get; set; }
+    public bool DeadlineMissed { get; set; }
     public DateTimeOffset? EstimatedCompletion { get; set; }
+    public DateTimeOffset? EstimatedLocalClearance { get; set; }
     public string CompletionRisk { get; set; } = "none";
     public string DeadlineRisk { get; set; } = "none";
     public bool LocalEstimate { get; set; } = true;
@@ -37,6 +40,7 @@ public sealed class ProtectionObservation
     public double SeedSeconds { get; set; }
     public bool HealthySeeding { get; set; }
     public long ClientSeedSeconds { get; set; }
+    public DateTimeOffset? SeedCounterCheckpoint { get; set; }
     public double ClientRatio { get; set; }
     public long CompletionOn { get; set; }
     public double MaximumDownloadPercent { get; set; }
@@ -115,15 +119,20 @@ public static class TrackerProtectionEvaluator
                 ? "Local requirements are met. Waiting for a healthy tracker response to confirm accounting."
                 : "Local requirements remain unmet, and the tracker is not reporting healthy accounting.";
         }
+        var remainingGrace = TimeSpan.FromMinutes(policy.AccountingGraceMinutes);
+        if (meets && continuous && observation.EligibleSince is { } eligibleSince && confirmedAt is { } confirmed)
+            remainingGrace = TimeSpan.FromTicks(Math.Max(0, (remainingGrace - (confirmed - eligibleSince)).Ticks));
+        if (result.State == "protected" && healthy && required > 0 && completionMode == "time"
+            && IsActivelySeeding(torrent, now))
+            result.EstimatedLocalClearance = now.AddSeconds(result.RemainingSeedSeconds).Add(remainingGrace);
+
         var hours = policy.FulfillmentHours ?? (policy.Policy == "onlyencodes" ? 168 : (double?)null);
         var start = policy.DeadlineStart == "completed" ? torrent.CompletionOn : torrent.AddedOn;
         if (hours.HasValue && start > 0 && start <= now.ToUnixTimeSeconds())
         {
             result.Deadline = DateTimeOffset.FromUnixTimeSeconds(start).AddHours(hours.Value);
+            result.DeadlineMissed = hasObligation && result.State != "eligible" && now >= result.Deadline;
             result.LatestCompletion = result.Deadline.Value.AddSeconds(-required).AddMinutes(-policy.AccountingGraceMinutes).AddHours(-policy.RecoveryReserveHours);
-            var remainingGrace = TimeSpan.FromMinutes(policy.AccountingGraceMinutes);
-            if (meets && continuous && observation.EligibleSince is { } eligibleSince && confirmedAt is { } confirmed)
-                remainingGrace = TimeSpan.FromTicks(Math.Max(0, (remainingGrace - (confirmed - eligibleSince)).Ticks));
             result.LatestRecoveryStart = result.Deadline.Value.AddSeconds(-result.RemainingSeedSeconds)
                 .Subtract(remainingGrace).AddHours(-policy.RecoveryReserveHours);
             if (hasObligation && result.State != "eligible")
@@ -148,27 +157,49 @@ public static class TrackerProtectionEvaluator
         return result;
     }
 
-    public static void Observe(ProtectionObservation observation, TorrentInfo torrent, bool healthy, DateTimeOffset now, TimeSpan maximumGap)
+    public static void Observe(ProtectionObservation observation, TorrentInfo torrent, bool healthy, DateTimeOffset now,
+        TimeSpan maximumGap, bool batchedSeedCounter = false)
     {
         if (!EvidenceMatches(observation, torrent))
-        { observation.SeedSeconds = 0; observation.EligibleSince = null; observation.HealthySeeding = false; observation.LastObserved = null; }
+        {
+            if (!batchedSeedCounter || observation.AddedOn != torrent.AddedOn || observation.CompletionOn != torrent.CompletionOn)
+                observation.SeedSeconds = 0;
+            observation.EligibleSince = null;
+            observation.HealthySeeding = false;
+            observation.LastObserved = null;
+            observation.SeedCounterCheckpoint = null;
+        }
         if (observation.AddedOn != torrent.AddedOn) observation.MaximumDownloadPercent = 0;
         observation.AddedOn = torrent.AddedOn;
-        var seeding = healthy && torrent.Progress >= 1 && torrent.CompletionOn > 0 && torrent.CompletionOn <= now.ToUnixTimeSeconds()
-            && torrent.State.ToLowerInvariant() is "uploading" or "stalledup" or "forcedup" or "seeding";
-        if (seeding && observation.HealthySeeding && observation.LastObserved is { } last)
+        var seeding = healthy && IsActivelySeeding(torrent, now);
+        var continuous = seeding && observation.HealthySeeding && observation.LastObserved is { } last
+            && now >= last && now - last <= maximumGap;
+        if (batchedSeedCounter)
         {
-            var elapsed = now - last;
-            if (elapsed >= TimeSpan.Zero && elapsed <= maximumGap)
-                observation.SeedSeconds += Math.Max(0, Math.Min(elapsed.TotalSeconds, torrent.SeedingTime - observation.ClientSeedSeconds));
+            if (!continuous || observation.SeedCounterCheckpoint is not { } checkpoint
+                || now < checkpoint || now - checkpoint > TimeSpan.FromHours(2))
+                observation.SeedCounterCheckpoint = seeding ? now : null;
+            else if (torrent.SeedingTime > observation.ClientSeedSeconds)
+            {
+                observation.SeedSeconds += Math.Min((now - checkpoint).TotalSeconds, torrent.SeedingTime - observation.ClientSeedSeconds);
+                observation.SeedCounterCheckpoint = now;
+            }
         }
+        else if (continuous)
+            observation.SeedSeconds += Math.Min((now - observation.LastObserved!.Value).TotalSeconds, torrent.SeedingTime - observation.ClientSeedSeconds);
         if (double.IsFinite(torrent.Progress)) observation.MaximumDownloadPercent = Math.Max(observation.MaximumDownloadPercent, torrent.Progress * 100);
         observation.CompletionOn = torrent.CompletionOn;
         observation.ClientSeedSeconds = torrent.SeedingTime;
-        if (!healthy) observation.EligibleSince = null;
+        if (!healthy || batchedSeedCounter && !seeding) observation.EligibleSince = null;
         observation.HealthySeeding = seeding;
         observation.LastObserved = now;
     }
+
+    public static bool IsActivelySeeding(TorrentInfo torrent, DateTimeOffset now)
+        => torrent.SeedingTime >= 0 && torrent.Progress >= 1
+            && torrent.CompletionOn > 0 && torrent.CompletionOn <= now.ToUnixTimeSeconds()
+            && torrent.State.ToLowerInvariant() is "uploading" or "stalledup" or "forcedup" or "seeding";
+
     private static bool EvidenceMatches(ProtectionObservation observation, TorrentInfo torrent)
         => observation.AddedOn == torrent.AddedOn && observation.CompletionOn == torrent.CompletionOn
             && torrent.SeedingTime >= observation.ClientSeedSeconds;

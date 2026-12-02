@@ -163,7 +163,7 @@ const guidance: Record<string, Guidance> = {
     "Tracker registration needs attention",
     "The tracker reports deleted or unregistered torrents. Related accounting and HnR risks are included in this issue.",
     [
-      "Automatic unregistered cleanup checks repair history and protection before removal. Review Technical details for the remaining blocker; a tracker rejection does not clear HnR obligations.",
+      "Automatic cleanup checks for repeated tracker rejection and confirms protection before removing an eligible torrent entry. Torrent files are kept. Review Technical details for the current blocker.",
     ],
     "Verify registration and a fresh tracker response, or explicitly review the tracker's requirements.",
   ],

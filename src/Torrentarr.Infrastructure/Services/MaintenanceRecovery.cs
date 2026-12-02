@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using System.Security.Cryptography;
+using System.Text;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
@@ -23,13 +25,64 @@ public sealed class RecoveryIncident
     public long AddedOn { get; set; }
 }
 
+internal sealed class RegistrationObservation
+{
+    public long AddedOn { get; set; }
+    public string TrackerKey { get; set; } = "";
+    public DateTimeOffset FirstRejected { get; set; }
+    public DateTimeOffset LastRejected { get; set; }
+}
+
 public static class MaintenanceRecovery
 {
     public static bool IsError(TorrentInfo torrent, MaintenanceConfig cfg) => cfg.ErrorRecovery.States.Any(s => torrent.State.Equals(s, StringComparison.OrdinalIgnoreCase));
     internal static bool MatchesUnregistered(TorrentTracker tracker, UnregisteredMaintenanceConfig config)
-        => tracker.Tier >= 0 && !string.IsNullOrWhiteSpace(tracker.Msg)
+        => tracker.Tier >= 0 && TorrentTracker.IsFailureStatus(tracker.Status)
+            && TrackerRecovery.Diagnose(tracker.Msg).Cause == "registration"
             && config.Messages.Any(message => !string.IsNullOrWhiteSpace(message)
-                && tracker.Msg.Contains(message, StringComparison.OrdinalIgnoreCase));
+                && tracker.Msg!.Contains(message, StringComparison.OrdinalIgnoreCase));
+
+    internal static string RegistrationTrackerKey(TorrentTracker tracker)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(tracker.Url)));
+
+    internal static bool RegistrationStillRejected(IEnumerable<TorrentTracker> trackers, UnregisteredMaintenanceConfig config, string trackerKey)
+        => !HealthyTracker(trackers) && trackers.Any(t => MatchesUnregistered(t, config) && RegistrationTrackerKey(t) == trackerKey);
+
+    private static string RegistrationKey(TorrentInfo torrent)
+        => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-registration");
+
+    internal static RegistrationObservation ReadRegistration(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        var state = MaintenancePersistence.Read<RegistrationObservation>(db, RegistrationKey(torrent));
+        return state.AddedOn == torrent.AddedOn ? state : new();
+    }
+
+    internal static async Task ObserveRegistrationAsync(TorrentarrDbContext db, TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers,
+        UnregisteredMaintenanceConfig config, DateTimeOffset now, CancellationToken ct)
+    {
+        var key = RegistrationKey(torrent);
+        var state = ReadRegistration(db, torrent);
+        var healthy = HealthyTracker(trackers);
+        var rejected = healthy ? [] : trackers.Where(t => MatchesUnregistered(t, config))
+            .Select(RegistrationTrackerKey).Order(StringComparer.Ordinal).ToArray();
+        if (rejected.Length == 0)
+        {
+            if (state.TrackerKey.Length > 0 && (healthy || now - state.LastRejected > TimeSpan.FromMinutes(6) || trackers.Any(t => t.Tier >= 0
+                && RegistrationTrackerKey(t) == state.TrackerKey && !string.IsNullOrWhiteSpace(t.Msg))))
+                await MaintenancePersistence.DeleteAsync(db, key, ct);
+            return;
+        }
+        if (now <= state.LastRejected) return;
+        if (!rejected.Contains(state.TrackerKey) || now - state.LastRejected > TimeSpan.FromMinutes(6))
+            state = new() { AddedOn = torrent.AddedOn, TrackerKey = rejected[0], FirstRejected = now };
+        state.LastRejected = now;
+        MaintenancePersistence.Write(db, key, state);
+    }
+
+    internal static bool RegistrationConfirmed(RegistrationObservation state, ErrorRecoveryConfig config, DateTimeOffset now)
+        => state.TrackerKey.Length > 0 && state.LastRejected > state.FirstRejected
+            && state.LastRejected - state.FirstRejected >= TimeSpan.FromMinutes(config.SustainedFailureMinutes)
+            && now >= state.LastRejected && now - state.LastRejected <= TimeSpan.FromMinutes(6);
 
     internal static bool ShouldParkIncomplete(TorrentInfo torrent, UnregisteredMaintenanceConfig config)
         => config.ParkIncomplete && double.IsFinite(torrent.Progress) && torrent.Progress is >= 0 and < 1;

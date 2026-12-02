@@ -32,6 +32,7 @@ public enum MaintenanceActionKind
     DeleteOrphanFile = 16,
     DeleteEmptyOrphanDirectory = 17,
     ParkTorrent = 18,
+    RemoveUnregisteredEntry = 19,
     DeleteExpiredRecycleItem = 13
 }
 

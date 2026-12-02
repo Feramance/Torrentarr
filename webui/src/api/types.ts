@@ -776,6 +776,9 @@ export interface MaintenanceStatus {
     observedSeedSeconds: number;
     remainingSeedSeconds: number;
     deadline?: string;
+    deadlineMissed?: boolean;
+    estimatedLocalClearance?: string;
+    trackerReviewRequired?: boolean;
     latestRecoveryStart?: string;
     latestCompletion?: string;
     estimatedCompletion?: string;

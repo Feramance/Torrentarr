@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 
@@ -10,7 +11,8 @@ namespace Torrentarr.Infrastructure.Services;
 /// <summary>One coordinated allocation pass across every client's shared storage.</summary>
 public class FreeSpaceService(
     ILogger<FreeSpaceService> logger, TorrentarrConfig config,
-    ITorrentClientRegistry registry, TorrentarrDbContext db, FreeSpaceObservations? observations = null, ISeedingService? seeding = null) : IFreeSpaceService
+    ITorrentClientRegistry registry, TorrentarrDbContext db, FreeSpaceObservations? observations = null, ISeedingService? seeding = null,
+    TorrentAutomationService? automation = null) : IFreeSpaceService
 {
     private const string PausedTag = "qBitrr-free_space_paused";
     private readonly PathMappingService _paths = new();
@@ -221,8 +223,32 @@ public class FreeSpaceService(
             var capacityBlocked = false;
             var actionFailed = false;
             var resumes = new List<(FreeSpaceTorrent Item, Func<Task> Run)>();
-            var ordered = items.Where(Managed)
-                .OrderBy(i => i.Torrent.AddedOn);
+            var managed = items.Where(Managed).ToArray();
+            var urgent = new Dictionary<FreeSpaceTorrent, DateTimeOffset>();
+            var now = DateTimeOffset.UtcNow;
+            if (safe && remaining >= 0 && automation != null)
+            {
+                foreach (var item in managed.Where(i => TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(i.Torrent.State)))
+                    if (automation.UpcomingRecoveryStart(item.InstanceName, item.Torrent, now) is { } deadline
+                        && config.GetTorrentClient(item.InstanceName) is { } clientConfig
+                        && TrackerRecovery.ExclusionReason(config, clientConfig, item.Torrent) == null)
+                    {
+                        try
+                        {
+                            if (await HasMarker(item, cancellationToken) || OwnsRoutinePause(item))
+                                urgent[item] = deadline;
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            logger.LogWarning(ex, "FreeSpace: cannot verify pause ownership for HnR priority on {Hash}", item.Torrent.Hash);
+                        }
+                    }
+            }
+
+            var ordered = urgent.Count == 0 ? managed.OrderBy(i => i.Torrent.AddedOn)
+                : managed.OrderBy(i => !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(i.Torrent.State) ? 0
+                        : urgent.ContainsKey(i) ? 1 : 2)
+                    .ThenBy(i => urgent.GetValueOrDefault(i)).ThenBy(i => i.Torrent.AddedOn);
             foreach (var item in ordered)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -242,16 +268,8 @@ public class FreeSpaceService(
                         logger.LogInformation("FreeSpace: [{Client}] Skipping {Hash}: not downloading", item.InstanceName, torrent.Hash);
                         continue;
                     }
-                    var routinePause = MaintenancePersistence.Read<PauseOwnership>(db,
-                        MaintenancePersistence.Key(item.InstanceName, torrent.Hash, "routine-pause"));
-                    var routineOwned = routinePause.Owned && routinePause.AddedOn == torrent.AddedOn
-                        && !torrent.Tags.Split(',', StringSplitOptions.TrimEntries).Contains("qBitrr-ignored");
-                    var protectedPause = stopped && !marked && seeding != null
-                        && !torrent.Tags.Split(',', StringSplitOptions.TrimEntries).Contains("qBitrr-ignored")
-                        && config.Revision == config.LatestRevision
-                        && CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, item.InstanceName) != null
-                        && await ProtectedPauseAsync(item, cancellationToken);
-                    if (stopped && !marked && !protectedPause && !routineOwned)
+                    var routineOwned = stopped && OwnsRoutinePause(item);
+                    if (stopped && (IsIgnored(torrent) || !marked && !routineOwned))
                     {
                         logger.LogInformation("FreeSpace: [{Client}] Keeping {Hash} paused: pause is not owned by Torrentarr", item.InstanceName, torrent.Hash);
                         continue;
@@ -276,19 +294,23 @@ public class FreeSpaceService(
                         {
                             async Task ResumeAsync()
                             {
-                                if (protectedPause)
+                                var current = torrent;
+                                if (urgent.ContainsKey(item))
                                 {
                                     var fresh = (await item.Client.GetTorrentsAsync(cancellationToken: cancellationToken))
                                         .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
                                     if (fresh == null || !SeedingService.SameRemovalCandidate(torrent, fresh)
-                                        || fresh.AmountLeft != torrent.AmountLeft) return;
+                                        || fresh.AmountLeft != torrent.AmountLeft || config.GetTorrentClient(item.InstanceName) is not { } clientConfig
+                                        || TrackerRecovery.ExclusionReason(config, clientConfig, fresh) != null) return;
                                     fresh.ClientInstanceId = item.InstanceName;
-                                    if (!await ProtectedPauseAsync(item with { Torrent = fresh }, cancellationToken)) return;
+                                    var freshItem = item with { Torrent = fresh };
+                                    if (!await HasMarker(freshItem, cancellationToken) && !OwnsRoutinePause(freshItem)) return;
+                                    current = fresh;
                                 }
                                 if (seeding != null)
                                 {
                                     var trackers = await item.Client.GetTorrentTrackersAsync(torrent.Hash, cancellationToken);
-                                    if (seeding.GetProtectionDecisions(torrent, trackers)?.Any(d => d.NativeStopLimitRisk) == true)
+                                    if (seeding.GetProtectionDecisions(current, trackers)?.Any(d => d.NativeStopLimitRisk) == true)
                                     {
                                         logger.LogInformation("FreeSpace: [{Client}] HnR resume withheld for {Hash}: native stop limits require verification", item.InstanceName, torrent.Hash);
                                         return;
@@ -358,16 +380,15 @@ public class FreeSpaceService(
 
     private bool Tagless(FreeSpaceTorrent item) => config.Settings.Tagless || !item.Client.Capabilities.Tags;
 
-    private async Task<bool> ProtectedPauseAsync(FreeSpaceTorrent item, CancellationToken ct)
+    private bool OwnsRoutinePause(FreeSpaceTorrent item)
     {
-        if (seeding == null || config.Revision != config.LatestRevision
-            || item.Torrent.Tags.Split(',', StringSplitOptions.TrimEntries).Contains("qBitrr-ignored")) return false;
-        item.Torrent.IsPrivate ??= (await item.Client.GetTorrentPropertiesAsync(item.Torrent.Hash, ct))?.IsPrivate;
-        var trackers = await item.Client.GetTorrentTrackersAsync(item.Torrent.Hash, ct);
-        var decisions = seeding.GetProtectionDecisions(item.Torrent, trackers);
-        return config.Revision == config.LatestRevision
-            && decisions?.Any(d => d.State != "eligible") == true && !decisions.Any(d => d.NativeStopLimitRisk);
+        var claim = MaintenancePersistence.Read<PauseOwnership>(db,
+            MaintenancePersistence.Key(item.InstanceName, item.Torrent.Hash, "routine-pause"));
+        return claim.Owned && claim.AddedOn == item.Torrent.AddedOn;
     }
+
+    private static bool IsIgnored(TorrentInfo torrent) => torrent.Tags.Split(',', StringSplitOptions.TrimEntries)
+        .Contains("qBitrr-ignored", StringComparer.OrdinalIgnoreCase);
 
     private async Task<bool> HasMarker(FreeSpaceTorrent item, CancellationToken ct)
         => Tagless(item)

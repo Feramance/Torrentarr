@@ -131,7 +131,9 @@ are retained for attention instead of repeatedly announced.
 
 Torrentarr resumes protected pauses only when it owns the pause and fresh inventory
 confirms native limits are cleared. Manual pauses and ignored/excluded torrents are
-preserved. Storage-managed downloads wait for the free-space allocator.
+preserved. The free-space allocator reserves active downloads first when it has a
+Torrentarr-owned pause with an upcoming HnR deadline. It then gives that pause
+priority within the available capacity above the reserve.
 
 Schema 7.0.2 enables automatic unregistered cleanup for existing clients, even when
 previously disabled or manual. Its operation scope becomes `all`; other operations
@@ -143,10 +145,13 @@ The migration runs once and subsequent configuration saves preserve those choice
 
 An operation's `Scope` can be `inherit` (the default), `all`, `managed`, or `explicit`.
 It overrides shared category scope only for that operation. Shared and operation
-exclusions still apply. Unregistered cleanup first requires confirmed repair and
-sustained failure, then all ordinary removal and HnR checks. Unknown obligations
-continue to block deletion. Content goes to recycling when enabled; otherwise the
-client permanently deletes it only after the existing deletion checks pass.
+exclusions still apply. Unregistered cleanup requires repeated, definitive
+registration rejection from the same tracker over the sustained-failure interval,
+followed by fresh tracker evidence and the ordinary removal and HnR checks.
+Eligible cleanup removes the torrent client entry and keeps its files. Torrentarr
+records mapped files so later orphan scans also preserve them. When orphan scanning
+is configured, cleanup requires mapped file evidence. Unknown obligations keep
+the entry protected. Local file rechecks belong to error recovery.
 
 Issue technical details show recovery activity, next retry and unresolved blockers.
 Accepted requests alone never establish tracker credit or resolve an issue.

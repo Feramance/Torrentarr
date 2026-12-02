@@ -45,6 +45,19 @@ internal static class TrackerRecovery
         || Contains(message, ["unauthorized", "not authorized", "invalid passkey", "invalid auth", "invalid torrent pass",
             "unregistered passkey", "invalid key", "invalid token", "passkey is invalid", "authentication", "banned", "disabled account", "peer limit", "peers on this torrent"]);
 
+    internal static string? ExclusionReason(TorrentarrConfig config, TorrentClientInstanceConfig settings, TorrentInfo torrent)
+    {
+        var tags = torrent.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        if (settings.Disabled) return "The torrent client is disabled.";
+        if (!settings.TrackerRecoveryEnabled) return "Automatic tracker recovery is disabled for this client.";
+        if (config.Revision != config.LatestRevision) return "Waiting for the latest configuration to take effect.";
+        if (tags.Contains("qBitrr-ignored", StringComparer.OrdinalIgnoreCase)) return "The qBitrr-ignored tag excludes this torrent from automatic recovery.";
+        if (settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase))
+            return $"Category '{DiagnosticText.Safe(torrent.Category)}' is excluded from automatic recovery.";
+        var excludedTag = settings.Maintenance.ExcludedTags.Intersect(tags, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
+        return excludedTag == null ? null : $"Tag '{DiagnosticText.Safe(excludedTag)}' excludes this torrent from automatic recovery.";
+    }
+
     internal static async Task<bool> RecoverAsync(TorrentarrDbContext db, TorrentarrConfig config,
         TorrentClientInstanceConfig settings, ITorrentClient client, TorrentInfo torrent,
         IReadOnlyList<TorrentTracker> trackers, IReadOnlyList<ProtectionDecision> decisions,
@@ -59,11 +72,8 @@ internal static class TrackerRecovery
             foreach (var decision in decisions) { decision.RecoveryStatus = text; decision.NextTrackerRetry = next ?? state.NextAttempt; }
         }
         var tags = torrent.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-        if (!settings.TrackerRecoveryEnabled || settings.Disabled || config.Revision != config.LatestRevision
-            || tags.Contains("qBitrr-ignored", StringComparer.OrdinalIgnoreCase)
-            || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
-            || settings.Maintenance.ExcludedTags.Intersect(tags, StringComparer.OrdinalIgnoreCase).Any())
-        { Describe("Automatic tracker recovery is disabled or this torrent is excluded."); return false; }
+        if (ExclusionReason(config, settings, torrent) is { } exclusion)
+        { Describe(exclusion); return false; }
 
         var real = trackers.Where(t => t.Tier >= 0).ToArray();
         var hostClaims = new List<(string Key, TrackerRetryState State, bool Limited)>();
@@ -106,13 +116,15 @@ internal static class TrackerRecovery
 
         if (stopped && decisions.Any(d => d.State != "eligible"))
         {
+            if (decisions.Any(d => d.StoragePauseRisk)
+                || tags.Contains("qBitrr-free_space_paused", StringComparer.OrdinalIgnoreCase)
+                || db.TorrentLibrary.Any(t => t.QbitInstance == torrent.ClientInstanceId && t.Hash == torrent.Hash && t.FreeSpacePaused))
+            { Describe("Torrentarr paused this torrent for storage. It will resume when the allocator can fit it above the configured reserve."); return false; }
             if (notBefore > now)
             { Describe("Waiting for the tracker announce cooldown before resuming.", notBefore); return false; }
             if (!owner.Owned || owner.AddedOn != torrent.AddedOn)
             { Describe("Paused torrent has no Torrentarr pause ownership; automatic resume withheld."); return false; }
-            if ((torrent.Progress < 1 && settings.FreeSpace.Any(m => m.Enabled))
-                || tags.Contains("qBitrr-free_space_paused", StringComparer.OrdinalIgnoreCase)
-                || db.TorrentLibrary.Any(t => t.QbitInstance == torrent.ClientInstanceId && t.Hash == torrent.Hash && t.FreeSpacePaused))
+            if (torrent.Progress < 1 && settings.FreeSpace.Any(m => m.Enabled))
             { Describe("Waiting for the free-space allocator before resuming."); return false; }
             if (decisions.Any(d => d.NativeStopLimitRisk))
             { Describe("Waiting for fresh inventory to confirm native stop limits are cleared."); return false; }
@@ -134,7 +146,19 @@ internal static class TrackerRecovery
             || MaintenanceRecovery.IsErrorState(torrent, settings.Maintenance.ErrorRecovery))
         { Describe("Tracker retry is waiting for an active torrent."); return false; }
         var recoverable = real.Any(t => TorrentTracker.IsFailureStatus(t.Status) || RateLimited(t.Msg));
-        if (!recoverable) { Describe("No recoverable tracker failure observed."); return false; }
+        if (!recoverable)
+        {
+            foreach (var decision in decisions)
+            {
+                decision.RecoveryStatus = "No recoverable tracker failure observed.";
+                if (decision.State != "protected" || decision.TrackerStatus != 2) continue;
+                decision.RecoveryStatus = torrent.Progress < 1 ? "Waiting for download completion before seeding credit can accrue."
+                    : TrackerProtectionEvaluator.IsActivelySeeding(torrent, now)
+                        ? "Seeding toward the configured requirements; tracker-account clearance is unverified."
+                        : $"Waiting for the client to start seeding. Current state: {DiagnosticText.Safe(torrent.State)}.";
+            }
+            return false;
+        }
         if (!client.Capabilities.Reannounce) { Describe("Client does not support tracker reannounce."); return false; }
         if (notBefore > now)
         { Describe("Tracker announce cooldown is active; waiting without sending more announces.", notBefore); return false; }

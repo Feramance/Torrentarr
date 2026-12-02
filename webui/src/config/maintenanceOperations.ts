@@ -44,7 +44,7 @@ export const maintenanceOperations: {
     category: "Recovery",
     group: "Recovery",
     description:
-      "Handle confirmed tracker registration failures with repair and recycling safeguards.",
+      "Remove eligible entries after sustained tracker rejection while keeping their files.",
     paths: ["Unregistered"],
     essential: ["Unregistered.CompletedOnly", "Unregistered.ParkIncomplete"],
   },

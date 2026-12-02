@@ -113,6 +113,12 @@ export function TorrentAutomationIssues({ clientId }: { clientId: string }) {
               </>
             )}
             {item.reason}
+            {"deadlineMissed" in item &&
+              item.deadlineMissed &&
+              " The configured deadline has passed."}
+            {"estimatedLocalClearance" in item &&
+              item.estimatedLocalClearance &&
+              ` Estimated local clearance ${new Date(item.estimatedLocalClearance).toLocaleString()} if seeding continues.`}
             {"recoveryStatus" in item &&
               item.recoveryStatus &&
               ` ${item.recoveryStatus}`}

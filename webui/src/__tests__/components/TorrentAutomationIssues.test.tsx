@@ -48,6 +48,35 @@ it("counts a shared client outage once across sixteen affected torrents", async 
   );
 });
 
+it("shows a missed deadline and an estimated local clearance together", async () => {
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    protection: [
+      {
+        clientInstanceId: "client",
+        torrentHash: "hash",
+        torrentName: "Still seeding",
+        tracker: "tracker.example",
+        state: "protected",
+        reason: "Seeding requirements remain unmet.",
+        deadlineRisk: "unachievable",
+        deadlineMissed: true,
+        estimatedLocalClearance: "2026-12-03T11:00:00Z",
+        observedSeedSeconds: 100,
+        remainingSeedSeconds: 200,
+        localEstimate: true,
+      },
+    ],
+    recovery: [],
+    inspections: [],
+  });
+  render(<TorrentAutomationIssues clientId="client" />);
+  const item = (await screen.findByText("Still seeding")).parentElement;
+  expect(item).toHaveTextContent("The configured deadline has passed.");
+  expect(item).toHaveTextContent(
+    /Estimated local clearance .* if seeding continues/,
+  );
+});
+
 it("counts an emergency storage pause that interrupts HnR obligations", async () => {
   vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
     protection: [

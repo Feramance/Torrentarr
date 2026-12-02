@@ -158,7 +158,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 ? (key.Operation == MaintenanceOperation.OrphanScan && allConfigs[key.Id].Maintenance.Orphans.MaxFilesPerRun == 0 ? InventoryRequirements.None : MaintenanceRequirements.For(key.Operation, allConfigs[key.Id].Maintenance)) : InventoryRequirements.None);
         var requirements = ids.ToDictionary(id => id, id => operations.Aggregate(InventoryRequirements.None,
             (required, op) => required | operationRequirements[(id, op)]), StringComparer.OrdinalIgnoreCase);
-        // Inspect metadata before deciding whether unregistered cleanup needs file ownership.
+        // Inspect metadata before deciding whether local error recovery needs file ownership.
         var metadata = requirements.ToDictionary(p => p.Key, p => p.Value & (InventoryRequirements.Metadata | InventoryRequirements.Trackers), StringComparer.OrdinalIgnoreCase);
         var inventory = await inventoryService.CollectAsync(metadata, ct);
         foreach (var id in ids)
@@ -166,11 +166,11 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             var cfg = allConfigs[id];
             var items = inventory.Torrents.Where(i => i.Torrent.ClientInstanceId.Equals(id, StringComparison.OrdinalIgnoreCase)
                 && i.TrackersComplete).ToList();
-            foreach (var op in operations.Where(op => op is MaintenanceOperation.UnregisteredCleanup or MaintenanceOperation.ErrorRecovery
+            foreach (var op in operations.Where(op => op == MaintenanceOperation.ErrorRecovery
                 && MaintenanceRequirements.Enabled(op, cfg.Maintenance)))
             {
-                var needsContent = (op == MaintenanceOperation.UnregisteredCleanup ? PlanUnregistered(id, cfg, items.Where(i => IsInScope(i.Torrent, cfg, effective, op) && IsOperationScope(i.Torrent, cfg.Maintenance, op)), seeding)
-                    : PlanRecovery(id, cfg, _registry.GetClient(id)!, items.Where(i => IsInScope(i.Torrent, cfg, effective, op) && IsOperationScope(i.Torrent, cfg.Maintenance, op)), seeding, false)).Any(a => a.Kind == MaintenanceActionKind.RecycleContent && a.BlockedReason == null);
+                var needsContent = PlanRecovery(id, cfg, _registry.GetClient(id)!, items.Where(i => IsInScope(i.Torrent, cfg, effective, op)
+                    && IsOperationScope(i.Torrent, cfg.Maintenance, op)), seeding).Any(a => a.Kind == MaintenanceActionKind.RecycleContent && a.BlockedReason == null);
                 if (!needsContent) continue;
                 var files = InventoryRequirements.Files | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
                 requirements[id] |= files;
@@ -272,7 +272,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         MaintenanceOperation.PrivateTagging => PlanPrivateTags(id, cfg, client!, inspectable),
                         MaintenanceOperation.TrackerErrorTagging => PlanTrackerErrorTags(id, cfg, client!, inspectable),
                         MaintenanceOperation.RepairPaused => PlanRepair(id, cfg, client!, inspectable),
-                        MaintenanceOperation.ErrorRecovery => PlanRecovery(id, cfg, client!, inspectable, seeding, false),
+                        MaintenanceOperation.ErrorRecovery => PlanRecovery(id, cfg, client!, inspectable, seeding),
                         MaintenanceOperation.RecycleRetention => PlanRetention(id, cfg, result, plan.Diagnostics),
                         _ => []
                     };
@@ -280,7 +280,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     {
                         action.Operation = operation;
                         action.Arguments["operation"] = operation.ToString();
-                        if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent)
+                        if (action.BlockedReason == null && action.Kind is (MaintenanceActionKind.RecycleContent
+                            or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry))
                         {
                             var candidate = inspectable.FirstOrDefault(i => i.Torrent.Hash == action.TorrentHash);
                             if (candidate == null) action.BlockedReason ??= $"Torrent '{action.TorrentHash}' is missing from the client's inspected metadata.";
@@ -402,7 +403,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         {
             MaintenanceActionKind.AddTag or MaintenanceActionKind.RemoveTag => "tag:" + a.Arguments.GetValueOrDefault("tag"),
             MaintenanceActionKind.Resume or MaintenanceActionKind.Recheck or MaintenanceActionKind.ParkTorrent => "run-state",
-            MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent => "removal",
+            MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry => "removal",
             _ => a.Kind.ToString()
         };
         string Target(MaintenanceAction a) => $"{a.ClientInstanceId.ToUpperInvariant()}|{a.TorrentHash?.ToUpperInvariant() ?? a.Path}|{Property(a)}";
@@ -694,12 +695,23 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     else if (result.Success)
                     {
                         run.Applied++;
+                        if (action.Kind == MaintenanceActionKind.RemoveUnregisteredEntry)
+                            await WorkerHistory.RecordAsync(new()
+                            {
+                                Type = "torrent-removal",
+                                SubjectType = "torrent",
+                                SubjectId = action.TorrentHash!,
+                                ClientInstance = action.ClientInstanceId,
+                                Summary = $"Removed rejected torrent entry: {action.TorrentName}",
+                                Outcome = "success",
+                                Details = System.Text.Json.JsonSerializer.Serialize(new { reason = action.Reason, contentPreserved = true })
+                            });
                         if (action.Kind == MaintenanceActionKind.Recheck) rechecksByClient[action.ClientInstanceId] = rechecksByClient.GetValueOrDefault(action.ClientInstanceId) + 1;
                         if (trackerKey.Item2.Length > 0) unregisteredByTracker[trackerKey] = unregisteredByTracker.GetValueOrDefault(trackerKey) + 1;
                         if (action.Kind is MaintenanceActionKind.RecycleContent)
                             movedByClient[action.ClientInstanceId] = movedByClient.GetValueOrDefault(action.ClientInstanceId) + 1;
                         run.BytesMoved += result.BytesMoved;
-                        if (action.Kind is MaintenanceActionKind.SetCategory or MaintenanceActionKind.SetAutomaticManagement or MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent)
+                        if (action.Kind is MaintenanceActionKind.SetCategory or MaintenanceActionKind.SetAutomaticManagement or MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry)
                             inventory = new TorrentInventory { OwnershipRequested = false };
                     }
                     else
@@ -807,6 +819,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 return Result(await client.ResumeTorrentsAsync([action.TorrentHash!], ct));
             case MaintenanceActionKind.ParkTorrent:
                 return Result(await client.PauseTorrentsAsync([action.TorrentHash!], ct));
+            case MaintenanceActionKind.RemoveUnregisteredEntry:
+                return await _deletion.RemoveUnregisteredTorrentAsync(action.ClientInstanceId, action.TorrentHash!, inventory,
+                    action.Arguments["registration"], ct);
             case MaintenanceActionKind.DeleteContent:
             case MaintenanceActionKind.RecycleContent:
                 return await _deletion.RemoveMaintenanceTorrentAsync(action.ClientInstanceId, action.TorrentHash!, true, inventory, ct: ct);
@@ -861,10 +876,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (action.Kind is MaintenanceActionKind.SetCategory or MaintenanceActionKind.SetAutomaticManagement or MaintenanceActionKind.ParkTorrent
                 && !await seeding.HnrAllowsDeleteAsync(item.Torrent, "maintenance interruption or policy change", ct))
                 return "HnR obligations must clear before maintenance can interrupt activity or change category protection.";
-            if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent
+            if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry
                 && !await seeding.CanDeleteTorrentAsync(item.Torrent, "maintenance apply", ct))
                 return (await seeding.EvaluateRemovalAsync(item.Torrent, TorrentRemovalIntent.SeedingLimit, ct))?.Reason ?? "Protection service rejected removal without diagnostic evidence.";
-            if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent)
+            if (action.Kind is MaintenanceActionKind.RecycleContent or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry)
             {
                 if (!item.TrackersComplete || !seeding.HnrAllowsDelete(item.Torrent, item.Trackers))
                     return ProtectionEvidence(seeding, item);
@@ -886,7 +901,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 MaintenanceOperation.PrivateTagging => PlanPrivateTags(action.ClientInstanceId, cfg, client, [item]),
                 MaintenanceOperation.TrackerErrorTagging => PlanTrackerErrorTags(action.ClientInstanceId, cfg, client, [item]),
                 MaintenanceOperation.RepairPaused when MaintenanceRequirements.Enabled(MaintenanceOperation.RepairPaused, cfg.Maintenance) => PlanRepair(action.ClientInstanceId, cfg, client, [item]),
-                MaintenanceOperation.ErrorRecovery => PlanRecovery(action.ClientInstanceId, cfg, client, [item], seeding, false),
+                MaintenanceOperation.ErrorRecovery => PlanRecovery(action.ClientInstanceId, cfg, client, [item], seeding),
                 _ => []
             };
             var candidate = candidates.FirstOrDefault(c => c.Kind == action.Kind
@@ -1110,71 +1125,88 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 ? string.Join("; ", service.GetProtectionDecisions(item.Torrent, item.Trackers).Where(d => d.State != "eligible").Select(d => $"{d.Tracker}: {d.State}; {d.Reason}"))
                 : "Protection implementation did not provide tracker-specific diagnostic evidence."));
 
-    private IEnumerable<MaintenanceAction> PlanUnregistered(string id, TorrentClientInstanceConfig cfg, IEnumerable<TorrentInventoryItem> items, ISeedingService seeding)
-        => PlanRecovery(id, cfg, _registry.GetClient(id)!, items, seeding, true);
+    private IEnumerable<MaintenanceAction> PlanUnregistered(string id, TorrentClientInstanceConfig cfg,
+        IEnumerable<TorrentInventoryItem> items, ISeedingService seeding)
+    {
+        using var scope = _scopes.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var config = cfg.Maintenance.Unregistered;
+        var now = DateTimeOffset.UtcNow;
+        var trackerCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in items)
+        {
+            var torrent = item.Torrent;
+            if (torrent.AddedOn <= 0 || now.ToUnixTimeSeconds() - torrent.AddedOn
+                < Math.Max(cfg.Maintenance.MinimumTorrentAgeMinutes, config.GraceMinutes) * 60L
+                || MaintenanceRecovery.HealthyTracker(item.Trackers)) continue;
+
+            var state = MaintenanceRecovery.ReadRegistration(db, torrent);
+            var park = MaintenanceRecovery.ShouldParkIncomplete(torrent, config);
+            var tracker = item.Trackers.FirstOrDefault(t => MaintenanceRecovery.MatchesUnregistered(t, config)
+                && (park || MaintenanceRecovery.RegistrationTrackerKey(t) == state.TrackerKey));
+            if (tracker == null) continue;
+            var host = SeedingService.ExtractTrackerHost(tracker.Url);
+            if (host.Length == 0 || trackerCounts.GetValueOrDefault(host) >= config.MaxPerTrackerPerRun) continue;
+            if (park ? !MaintenanceRecovery.CanParkDownload(torrent)
+                : config.CompletedOnly && torrent.Progress < 1
+                    || !MaintenanceRecovery.RegistrationConfirmed(state, cfg.Maintenance.ErrorRecovery, now)
+                    || MaintenanceRecovery.BlocksAutomaticRemoval(db, torrent, cfg.Maintenance.ErrorRecovery)) continue;
+
+            var allowed = seeding.HnrAllowsDelete(torrent, item.Trackers);
+            if (allowed) trackerCounts[host] = trackerCounts.GetValueOrDefault(host) + 1;
+            yield return new()
+            {
+                Kind = park ? MaintenanceActionKind.ParkTorrent : MaintenanceActionKind.RemoveUnregisteredEntry,
+                ClientInstanceId = id,
+                TorrentHash = torrent.Hash,
+                TorrentName = torrent.Name,
+                Reason = park ? "Park the incomplete torrent after a confirmed tracker rejection. Keep its files."
+                    : "Remove the torrent entry after a sustained tracker registration rejection. Keep its files.",
+                Destructive = !park,
+                BlockedReason = allowed ? null : ProtectionEvidence(seeding, item),
+                Arguments = new()
+                {
+                    ["tracker"] = host,
+                    ["registration"] = MaintenanceRecovery.RegistrationTrackerKey(tracker),
+                    ["addedOn"] = torrent.AddedOn.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                }
+            };
+        }
+    }
 
     private IEnumerable<MaintenanceAction> PlanRecovery(string id, TorrentClientInstanceConfig cfg, ITorrentClient client,
-        IEnumerable<TorrentInventoryItem> items, ISeedingService seeding, bool unregistered)
+        IEnumerable<TorrentInventoryItem> items, ISeedingService seeding)
     {
         using var scope = _scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var config = cfg.Maintenance.ErrorRecovery;
-        var operation = unregistered ? MaintenanceOperation.UnregisteredCleanup : MaintenanceOperation.ErrorRecovery;
-        var trackerCounts = new Dictionary<string, int>();
         var count = 0;
-        var rechecks = 0;
-        var recycles = 0;
         foreach (var item in items)
         {
-            if (!unregistered && count >= config.MaxPerRun) yield break;
-            var tracker = item.Trackers.FirstOrDefault(t => MaintenanceRecovery.MatchesUnregistered(t, cfg.Maintenance.Unregistered));
-            if (unregistered ? tracker == null : !MaintenanceRecovery.IsError(item.Torrent, cfg.Maintenance)) continue;
+            if (count >= config.MaxPerRun) yield break;
+            if (!MaintenanceRecovery.IsError(item.Torrent, cfg.Maintenance)) continue;
             if (item.Torrent.AddedOn <= 0 || DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(item.Torrent.AddedOn)
-                < TimeSpan.FromMinutes(Math.Max(cfg.Maintenance.MinimumTorrentAgeMinutes, unregistered ? cfg.Maintenance.Unregistered.GraceMinutes : 0))) continue;
+                < TimeSpan.FromMinutes(Math.Max(cfg.Maintenance.MinimumTorrentAgeMinutes, 0))) continue;
             var healthy = MaintenanceRecovery.HealthyTracker(item.Trackers);
-            if (healthy && unregistered && !MaintenanceRecovery.IsError(item.Torrent, cfg.Maintenance)) continue;
-            var trackerKey = tracker == null ? "" : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(tracker.Url)));
-            if (unregistered && trackerCounts.GetValueOrDefault(trackerKey) >= cfg.Maintenance.Unregistered.MaxPerTrackerPerRun) continue;
-            if (unregistered && MaintenanceRecovery.ShouldParkIncomplete(item.Torrent, cfg.Maintenance.Unregistered))
-            {
-                if (healthy || !MaintenanceRecovery.CanParkDownload(item.Torrent)) continue;
-                var canPark = seeding.HnrAllowsDelete(item.Torrent, item.Trackers);
-                if (canPark) trackerCounts[trackerKey] = trackerCounts.GetValueOrDefault(trackerKey) + 1;
-                yield return new()
-                {
-                    Kind = MaintenanceActionKind.ParkTorrent,
-                    ClientInstanceId = id,
-                    TorrentHash = item.Torrent.Hash,
-                    TorrentName = item.Torrent.Name,
-                    Reason = "Park the incomplete torrent after a confirmed tracker rejection. Keep its files.",
-                    BlockedReason = canPark ? null : ProtectionEvidence(seeding, item),
-                    Arguments = new() { ["tracker"] = trackerKey, ["addedOn"] = item.Torrent.AddedOn.ToString(System.Globalization.CultureInfo.InvariantCulture) }
-                };
-                continue;
-            }
-            if (unregistered && cfg.Maintenance.Unregistered.CompletedOnly && item.Torrent.Progress < 1) continue;
-            var state = MaintenanceRecovery.Read(db, item.Torrent, operation.ToString());
-            var recycle = !healthy && MaintenanceRecovery.CanRecycle(state, config, DateTimeOffset.UtcNow) && (unregistered || config.Outcome == "recycle");
+            var state = MaintenanceRecovery.Read(db, item.Torrent, nameof(MaintenanceOperation.ErrorRecovery));
+            var recycle = !healthy && MaintenanceRecovery.CanRecycle(state, config, DateTimeOffset.UtcNow) && config.Outcome == "recycle";
             var retry = state.Attempts < config.MaxRepairAttempts && state.Stage is "new" or "rejected" or "checked" or "recurring"
                 && (state.RequestedAt == null || DateTimeOffset.UtcNow - state.RequestedAt >= TimeSpan.FromMinutes(config.RetryMinutes));
             if (!retry && !recycle) continue;
-            if (recycle && unregistered && cfg.Maintenance.RecycleBin.Enabled && recycles >= cfg.Maintenance.RecycleBin.MaxTorrentMovesPerRun
-                || !recycle && rechecks >= config.MaxPerRun) continue;
-            if (recycle) recycles++; else rechecks++;
-            count++; trackerCounts[trackerKey] = trackerCounts.GetValueOrDefault(trackerKey) + 1;
+            count++;
             yield return new MaintenanceAction
             {
                 Kind = recycle ? cfg.Maintenance.RecycleBin.Enabled ? MaintenanceActionKind.RecycleContent : MaintenanceActionKind.DeleteContent : MaintenanceActionKind.Recheck,
                 ClientInstanceId = id,
                 TorrentHash = item.Torrent.Hash,
                 TorrentName = item.Torrent.Name,
-                Reason = recycle ? $"Confirmed recurring failure after completed repair and sustained-error delay. Content will be {(cfg.Maintenance.RecycleBin.Enabled ? "moved to recycling" : "permanently deleted by the torrent client; recycling is disabled")}." : "Repair first: check files before any escalation.",
+                Reason = recycle ? $"Confirmed recurring failure after completed repair and sustained-error delay. Content will be {(cfg.Maintenance.RecycleBin.Enabled ? "moved to recycling" : "permanently deleted by the torrent client; recycling is disabled")}."
+                    : "Repair first: check files before any escalation.",
                 RequiredCapabilities = recycle ? cfg.Maintenance.RecycleBin.Enabled ? [] : ["contentDeletion"] : ["recheck"],
                 Destructive = recycle,
                 BlockedReason = recycle && !cfg.Maintenance.RecycleBin.Enabled && !client.Capabilities.ContentDeletion ? "Client does not support native content deletion; no content will be removed."
                     : recycle && !seeding.HnrAllowsDelete(item.Torrent, item.Trackers) ? ProtectionEvidence(seeding, item)
-                    : !recycle && !client.Capabilities.Recheck ? "Client cannot recheck files." : null,
-                Arguments = unregistered ? new() { ["tracker"] = trackerKey } : new()
+                    : !recycle && !client.Capabilities.Recheck ? "Client cannot recheck files." : null
             };
         }
     }

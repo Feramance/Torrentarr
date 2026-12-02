@@ -93,22 +93,14 @@ public sealed class MaintenanceSafetyTests : IDisposable
         ClientConfig.Maintenance.Operations["UnregisteredCleanup"] = new() { Enabled = true, ExecutionMode = "automatic", Scope = "all" };
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 4, Msg = "torrent has been deleted" }]);
-        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "recovery:UnregisteredCleanup"), new RecoveryIncident
-        {
-            AddedOn = torrent.AddedOn,
-            Attempts = 1,
-            Stage = "recurring",
-            CompletedAt = DateTimeOffset.UtcNow.AddDays(-3),
-            FailureSince = DateTimeOffset.UtcNow.AddDays(-2),
-            LastObserved = DateTimeOffset.UtcNow
-        });
+        await ObserveSustainedRegistrationRejection(torrent);
         MaintenanceCoordinator.IsCategoryAndTagInScope(torrent, ClientConfig, _config).Should().BeFalse();
         var plan = await Preview(MaintenanceOperation.UnregisteredCleanup);
-        plan.Actions.Should().ContainSingle().Which.Kind.Should().Be(recycle ? MaintenanceActionKind.RecycleContent : MaintenanceActionKind.DeleteContent);
+        plan.Actions.Should().ContainSingle().Which.Kind.Should().Be(MaintenanceActionKind.RemoveUnregisteredEntry);
         plan.Actions[0].BlockedReason.Should().BeNull();
         var run = await _maintenance.RunAsync(["one"], "scheduled", operations: [MaintenanceOperation.UnregisteredCleanup]);
         run.Result.Should().Be("success");
-        _client.Verify(c => c.DeleteTorrentsAsync(It.Is<List<string>>(h => h.Contains(torrent.Hash)), !recycle, It.IsAny<CancellationToken>()), Times.Once());
+        _client.Verify(c => c.DeleteTorrentsAsync(It.Is<List<string>>(h => h.Contains(torrent.Hash)), false, It.IsAny<CancellationToken>()), Times.Once());
     }
 
     [Theory]
@@ -284,7 +276,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
         using var automation = new TorrentAutomationService(_config, _registry.Object,
             _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
         await Inspect(automation, default);
-        automation.GetStatus().Protection.Should().ContainSingle().Which.StoragePauseRisk.Should().BeTrue();
+        var storagePause = automation.GetStatus().Protection.Should().ContainSingle().Which;
+        storagePause.StoragePauseRisk.Should().BeTrue();
+        storagePause.Reason.Should().NotContain("Pause is not owned");
         torrent.State = "uploading";
         AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
         await Inspect(automation, default);
@@ -828,6 +822,17 @@ public sealed class MaintenanceSafetyTests : IDisposable
         return torrent;
     }
 
+    private async Task ObserveSustainedRegistrationRejection(TorrentInfo torrent, string url = "https://tracker.example/announce")
+    {
+        var maintenance = ClientConfig.Maintenance;
+        maintenance.ErrorRecovery.SustainedFailureMinutes = 2;
+        var trackers = new List<TorrentTracker> { new() { Url = url, Status = 4, Msg = "unregistered torrent" } };
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
+        var now = DateTimeOffset.UtcNow;
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, trackers, maintenance.Unregistered, now.AddMinutes(-3), default);
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, trackers, maintenance.Unregistered, now, default);
+    }
+
     private async Task<MaintenancePlan> Preview(MaintenanceOperation operation)
         => await _maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [operation] });
 
@@ -1095,8 +1100,12 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _files[torrent.Hash].Add(new() { Name = "extra.mkv", Size = 1, Priority = priority, Progress = 1 });
         if (throughMaintenance)
         {
-            ClientConfig.Maintenance.Unregistered.Enabled = true;
-            MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "recovery:UnregisteredCleanup"), new RecoveryIncident
+            ClientConfig.Maintenance.ErrorRecovery.Enabled = true;
+            ClientConfig.Maintenance.ErrorRecovery.Outcome = "recycle";
+            torrent.State = "error";
+            _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+                .Callback(() => torrent.State = "pausedUP").ReturnsAsync(true);
+            MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "recovery:ErrorRecovery"), new RecoveryIncident
             {
                 AddedOn = torrent.AddedOn,
                 Stage = "recurring",
@@ -1108,7 +1117,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
                 .ReturnsAsync([new() { Url = "https://tracker.example/announce", Msg = "unregistered torrent" }]);
 
-            var plan = await Preview(MaintenanceOperation.UnregisteredCleanup);
+            var plan = await Preview(MaintenanceOperation.ErrorRecovery);
             var action = plan.Actions.Should().ContainSingle().Subject;
             action.Kind.Should().Be(MaintenanceActionKind.RecycleContent);
             (action.BlockedReason == null).Should().Be(priority == 0);
@@ -1647,43 +1656,89 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task NativeCleanupPreviewDoesNotNeedMappingsOrRecycleBudget(bool changeMode)
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task RegistrationCleanupKeepsFilesAndRevalidatesTrackerAndProtection(bool trackerRecovers, bool protectedTorrent)
     {
         var torrent = AddTorrent();
+        torrent.IsPrivate = protectedTorrent;
         ClientConfig.Maintenance.RecycleBin.Enabled = false;
         ClientConfig.Maintenance.RecycleBin.MaxTorrentMovesPerRun = 0;
         ClientConfig.Maintenance.PathMappings.Clear();
         ClientConfig.Maintenance.Unregistered.Enabled = true;
         _config.TorrentClients["offline"] = new() { Host = "offline" };
-        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "recovery:UnregisteredCleanup"), new RecoveryIncident
-        {
-            AddedOn = torrent.AddedOn,
-            Stage = "recurring",
-            Attempts = 1,
-            CompletedAt = DateTimeOffset.UtcNow.AddDays(-2),
-            FailureSince = DateTimeOffset.UtcNow.AddDays(-2),
-            LastObserved = DateTimeOffset.UtcNow
-        });
-        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Msg = "unregistered torrent" }]);
+        await ObserveSustainedRegistrationRejection(torrent);
+
         var plan = await Preview(MaintenanceOperation.UnregisteredCleanup);
         var action = plan.Actions.Should().ContainSingle().Subject;
-        action.Kind.Should().Be(MaintenanceActionKind.DeleteContent);
-        action.Reason.Should().Contain("permanently deleted");
-        action.BlockedReason.Should().BeNull();
-        if (changeMode)
-        {
-            ClientConfig.Maintenance.RecycleBin.Enabled = true;
-            await FluentActions.Awaiting(() => Apply(plan)).Should().ThrowAsync<InvalidOperationException>();
-            _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
-        }
-        else
-        {
-            (await Apply(plan)).Applied.Should().Be(1);
-            _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Once);
-        }
+        action.Kind.Should().Be(MaintenanceActionKind.RemoveUnregisteredEntry);
+        action.Reason.Should().Contain("Keep its files");
+        (action.BlockedReason != null).Should().Be(protectedTorrent);
+        if (trackerRecovers)
+            _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+                .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+
+        var allowed = !trackerRecovers && !protectedTorrent;
+        (await Apply(plan)).Applied.Should().Be(allowed ? 1 : 0);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), Times.Exactly(allowed ? 1 : 0));
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Never);
+        File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task RegistrationCleanupProtectsTheKeptFilesFromOrphanScans()
+    {
+        var torrent = AddTorrent();
+        ClientConfig.Maintenance.Unregistered.Enabled = true;
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        var file = Path.Combine(_root, "movie.mkv");
+        await ObserveSustainedRegistrationRejection(torrent);
+        _client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => _torrents.Remove(torrent));
+        (await Apply(await Preview(MaintenanceOperation.UnregisteredCleanup))).Applied.Should().Be(1);
+        _deletion.GetRecoveryPaths().Should().Contain(file);
+        (await Preview(MaintenanceOperation.OrphanScan)).Actions.Should().NotContain(a => a.Path == file);
+        (await _deletion.QuarantineFileAsync("one", file)).Success.Should().BeFalse();
+        File.Exists(file).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(2, "unregistered torrent")]
+    [InlineData(4, "unregistered torrent passkey is invalid")]
+    [InlineData(4, "Rate limit: unregistered torrent")]
+    [InlineData(4, "Timed out")]
+    public async Task RegistrationCleanupDoesNotConfirmOtherTrackerFailures(int status, string message)
+    {
+        var torrent = AddTorrent();
+        var config = ClientConfig.Maintenance.Unregistered;
+        config.Messages = [message];
+        var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = status, Msg = message } };
+        var now = DateTimeOffset.UtcNow;
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, trackers, config, now.AddMinutes(-3), default);
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, trackers, config, now, default);
+        MaintenanceRecovery.ReadRegistration(_db, torrent).TrackerKey.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task RegistrationConfirmationRestartsAfterAGapTrackerOrTorrentChange(bool changeTracker, bool readded)
+    {
+        var torrent = AddTorrent();
+        await ObserveSustainedRegistrationRejection(torrent);
+        var maintenance = ClientConfig.Maintenance;
+        var now = DateTimeOffset.UtcNow;
+        var host = changeTracker ? "other.example" : "tracker.example";
+        var trackers = new List<TorrentTracker> { new() { Url = $"https://{host}/announce", Status = 4, Msg = "unregistered torrent" } };
+        if (readded) torrent.AddedOn++;
+        if (!changeTracker && !readded) now = now.AddMinutes(7);
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, trackers, maintenance.Unregistered, now, default);
+        var state = MaintenanceRecovery.ReadRegistration(_db, torrent);
+        state.FirstRejected.Should().Be(now);
+        MaintenanceRecovery.RegistrationConfirmed(state, maintenance.ErrorRecovery, now).Should().BeFalse();
     }
 
     [Fact]
@@ -2199,18 +2254,55 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Fact]
-    public async Task RecoveryInspection_ObservesUnregisteredCompletionWithoutProtectionPolicies()
+    public async Task RecoveryInspection_TracksRegistrationWithoutStartingAFileRecheck()
     {
-        var torrent = AddTorrent(); torrent.State = "error";
-        var now = DateTimeOffset.UtcNow;
-        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "recovery:UnregisteredCleanup"),
-            new RecoveryIncident { AddedOn = torrent.AddedOn, Stage = "checking", Attempts = 1, RequestedAt = now.AddMinutes(-2), CheckingAt = now.AddMinutes(-1) });
-        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Msg = "unregistered torrent" }]);
+        var torrent = AddTorrent();
+        ClientConfig.Maintenance.Unregistered.Enabled = true;
+        var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" } };
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => trackers);
         using var automation = new TorrentAutomationService(_config, _registry.Object, _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
         await Inspect(automation, default);
-        var state = MaintenanceRecovery.Read(_db, torrent, "UnregisteredCleanup");
-        state.Stage.Should().Be("recurring"); state.CompletedAt.Should().NotBeNull();
+        MaintenanceRecovery.ReadRegistration(_db, torrent).TrackerKey.Should().NotBeEmpty();
+        (await Preview(MaintenanceOperation.UnregisteredCleanup)).Actions.Should().BeEmpty();
+
+        trackers = [new() { Url = "https://tracker.example/announce", Status = 3 }];
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+        await Inspect(automation, default);
+        MaintenanceRecovery.ReadRegistration(_db, torrent).TrackerKey.Should().NotBeEmpty();
+        (await Preview(MaintenanceOperation.UnregisteredCleanup)).Actions.Should().BeEmpty();
+
+        trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }];
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+        await Inspect(automation, default);
+        MaintenanceRecovery.ReadRegistration(_db, torrent).TrackerKey.Should().BeEmpty();
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task BudgetedInspectionChecksPendingRegistrationBeforeRoutineTorrents()
+    {
+        var routine = AddTorrent("routine", "routine.mkv");
+        var rejected = AddTorrent("rejected", "rejected.mkv");
+        routine.State = "error";
+        ClientConfig.Maintenance.Unregistered.Enabled = true;
+        var fetches = new List<string>();
+        _client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string hash, CancellationToken _) =>
+            {
+                fetches.Add(hash);
+                return hash == rejected.Hash
+                    ? [new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" }] : [];
+            });
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        fetches.Clear();
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextFullInspection").Clear();
+        AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, (long Sweep, long AddedOn)>>(automation, "_trackerFetchAttempts")
+            .TryRemove("one|routine", out _);
+        await Inspect(automation, default);
+        fetches.Should().Equal("rejected", "routine");
     }
 
     private static Task Inspect(TorrentAutomationService automation, CancellationToken ct)
@@ -2396,32 +2488,19 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData("new", "automatic", true, "movies", false)]
-    [InlineData("new", "manual", true, "movies", true)]
-    [InlineData("new", "automatic", false, "movies", true)]
-    [InlineData("new", "automatic", true, "excluded", true)]
-    [InlineData("checking", "automatic", true, "movies", false)]
-    [InlineData("rejected", "automatic", true, "movies", true)]
-    [InlineData("unconfirmed", "automatic", true, "movies", true)]
-    [InlineData("checked", "automatic", true, "movies", true)]
-    [InlineData("recurring", "automatic", true, "movies", false)]
+    [InlineData("automatic", true, "movies", false)]
+    [InlineData("manual", true, "movies", true)]
+    [InlineData("automatic", false, "movies", true)]
+    [InlineData("automatic", true, "excluded", true)]
     public async Task TrackerRejection_OnlyNeedsAttentionWithoutAViableAutomaticStep(
-        string stage, string mode, bool matches, string category, bool requiresAttention)
+        string mode, bool matches, string category, bool requiresAttention)
     {
         var torrent = AddTorrent();
         torrent.Category = category;
-        var maintenance = _config.TorrentClients["one"].Maintenance;
+        var maintenance = ClientConfig.Maintenance;
         maintenance.Operations["UnregisteredCleanup"] = new() { Enabled = true, ExecutionMode = mode };
         maintenance.Unregistered.Messages = matches ? ["unregistered torrent"] : ["another failure"];
-        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "recovery:UnregisteredCleanup"),
-            new RecoveryIncident
-            {
-                AddedOn = torrent.AddedOn,
-                Stage = stage,
-                Attempts = stage == "new" ? 0 : maintenance.ErrorRecovery.MaxRepairAttempts,
-                CompletedAt = stage is "recurring" or "checked" ? DateTimeOffset.UtcNow : null
-            });
-        await _seeding.ObserveTrackerIssueAsync(torrent, [new() { Msg = "unregistered torrent" }], default);
+        await _seeding.ObserveTrackerIssueAsync(torrent, [new() { Status = 4, Msg = "unregistered torrent" }], default);
         using var automation = new TorrentAutomationService(_config, _registry.Object,
             _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
         automation.GetStatus().TrackerIssues.Should().ContainSingle().Which.RequiresAttention.Should().Be(requiresAttention);
@@ -2551,6 +2630,41 @@ public sealed class MaintenanceSafetyTests : IDisposable
             await cancellation.CancelAsync();
             await FluentActions.Awaiting(() => inspection).Should().ThrowAsync<OperationCanceledException>();
         }
+    }
+
+    [Fact]
+    public async Task PartialStartupInspectionDoesNotResolveAnUnobservedTrackerIssue()
+    {
+        var first = AddTorrent("first");
+        var pending = AddTorrent("pending", "pending.mkv");
+        pending.IsPrivate = true;
+        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { Policy = "onlyencodes" } }];
+        _client.Setup(c => c.GetTorrentTrackersAsync(first.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        _client.Setup(c => c.GetTorrentTrackersAsync(pending.Hash, It.IsAny<CancellationToken>()))
+            .Returns(async (string _, CancellationToken ct) => { await Task.Delay(Timeout.Infinite, ct); return new List<TorrentTracker>(); });
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance)
+        { InspectionBudget = TimeSpan.FromMilliseconds(500) };
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, _config);
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter,
+            _config, NullLogger<OperationalIssueMonitor>.Instance);
+        const string code = "automation.tracker-registration";
+        await reporter.ReportAsync(new(code, "automation", "Registration rejected", "", "",
+            ClientInstance: "one", SubjectType: "tracker", SubjectId: "tracker.example"));
+
+        await Inspect(automation, default);
+        automation.GetStatus().Protection.Should().ContainSingle();
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.Should().BeNull();
+
+        _client.Setup(c => c.GetTorrentTrackersAsync(pending.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        automation.InspectionBudget = TimeSpan.FromSeconds(5);
+        await Inspect(automation, default);
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.Should().NotBeNull();
     }
 
     [Fact]
@@ -2710,33 +2824,18 @@ public sealed class MaintenanceSafetyTests : IDisposable
         (await Preview(operation)).Actions.Should().HaveCount(expected);
     }
 
-    [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    public async Task UnregisteredCleanup_RepairAndContentMoveBudgetsAreIndependent(int moves)
+    [Fact]
+    public async Task RegistrationCleanupSharesTheBudgetAcrossAnnounceUrlsOnTheSameHost()
     {
-        ClientConfig.Maintenance.Unregistered.Enabled = true;
-        ClientConfig.Maintenance.ErrorRecovery.MaxPerRun = 2;
-        ClientConfig.Maintenance.RecycleBin.MaxTorrentMovesPerRun = moves;
-        foreach (var hash in new[] { "recycle-one", "recycle-two", "repair-one", "repair-two" })
-        {
-            var torrent = AddTorrent(hash, hash + ".mkv");
-            if (!hash.StartsWith("recycle")) continue;
-            MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", hash, "recovery:UnregisteredCleanup"), new RecoveryIncident
-            {
-                AddedOn = torrent.AddedOn,
-                Stage = "recurring",
-                Attempts = 1,
-                CompletedAt = DateTimeOffset.UtcNow.AddDays(-2),
-                FailureSince = DateTimeOffset.UtcNow.AddDays(-2),
-                LastObserved = DateTimeOffset.UtcNow
-            });
-        }
-        _client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Msg = "unregistered torrent" }]);
+        var maintenance = ClientConfig.Maintenance;
+        maintenance.Unregistered.Enabled = true;
+        maintenance.Unregistered.MaxPerTrackerPerRun = 1;
+        maintenance.ErrorRecovery.MaxPerRun = 0;
+        maintenance.RecycleBin.MaxTorrentMovesPerRun = 0;
+        foreach (var hash in new[] { "first", "second" })
+            await ObserveSustainedRegistrationRejection(AddTorrent(hash, hash + ".mkv"), "https://tracker.example/announce/" + hash);
         var plan = await Preview(MaintenanceOperation.UnregisteredCleanup);
-        plan.Actions.Count(a => a.Kind == MaintenanceActionKind.Recheck).Should().Be(2);
-        plan.Actions.Count(a => a.Kind == MaintenanceActionKind.RecycleContent).Should().Be(moves);
+        plan.Actions.Should().ContainSingle().Which.Kind.Should().Be(MaintenanceActionKind.RemoveUnregisteredEntry);
     }
 
     [Fact]

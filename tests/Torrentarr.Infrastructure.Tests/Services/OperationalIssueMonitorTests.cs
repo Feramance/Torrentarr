@@ -64,6 +64,20 @@ public sealed class OperationalIssueMonitorTests
     }
 
     [Fact]
+    public void RejectedProtectedTorrentRequiresTrackerReview()
+    {
+        var issue = OperationalIssueMonitor.TrackerAccountingIssues([new()
+        {
+            ClientInstanceId = "client", TorrentHash = "protected", Tracker = "tracker.example",
+            TrackerStatus = 4, TrackerMessage = "Torrent has been deleted.", State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed", TrackerReviewRequired = true
+        }]).Should().ContainSingle().Subject;
+
+        issue.Title.Should().Contain("Tracker review required");
+        issue.Impact.Should().Contain("Tracker review is required for 1 torrent");
+    }
+
+    [Fact]
     public void SharedDnsFailure_IsOneClientIssueIncludingAllDeadlineConsequences()
     {
         var decisions = Enumerable.Range(0, 16).Select(i => new Torrentarr.Core.Models.ProtectionDecision

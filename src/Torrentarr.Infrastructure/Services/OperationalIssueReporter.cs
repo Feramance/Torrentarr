@@ -21,6 +21,8 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
     private static string Key(OperationalIssueReport r) => System.Text.Json.JsonSerializer.Serialize(new[] { r.Code, r.ArrInstance.ToUpperInvariant(), r.ClientInstance.ToUpperInvariant(), r.SubjectType, r.SubjectId });
     public Task ReportAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, false, _clock.GetUtcNow().UtcDateTime, config.Revision), ct);
     public Task ResolveAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true, _clock.GetUtcNow().UtcDateTime, config.Revision), ct);
+    public Task ResolveLocalProtectionAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true,
+        _clock.GetUtcNow().UtcDateTime, config.Revision, Resolution: "Configured local protection requirements met; tracker-account clearance was not verified"), ct);
     public Task ConsolidateAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true,
         _clock.GetUtcNow().UtcDateTime, config.Revision, Resolution: "Consolidated into tracker/client accounting status; HnR protection remains active"), ct);
 
