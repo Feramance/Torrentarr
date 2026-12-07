@@ -1,6 +1,11 @@
 import { STATISTICS_UPDATED } from "../hooks/useStatisticsUpdates";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getIssueDetails, getIssues, getIssuesSummary } from "../api/client";
+import {
+  getIssueDetails,
+  getIssues,
+  getIssuesSummary,
+  setIssueGroupDismissal,
+} from "../api/client";
 import type {
   IssueEvidence,
   IssuesResponse,
@@ -282,6 +287,52 @@ function IssueTechnicalDetails({
   );
 }
 
+function IssueAcknowledgment({
+  group,
+  state,
+  refresh,
+}: {
+  group: OperationalIssueGroup;
+  state: string;
+  refresh: () => Promise<void>;
+}) {
+  const [savingDismissal, setSavingDismissal] = useState(false);
+  const [dismissalError, setDismissalError] = useState("");
+  async function changeDismissal() {
+    setSavingDismissal(true);
+    setDismissalError("");
+    try {
+      await setIssueGroupDismissal(group.id, state === "active");
+      window.dispatchEvent(new Event(STATISTICS_UPDATED));
+      await refresh();
+    } catch {
+      setDismissalError(
+        "The acknowledgment could not be updated. Refresh and try again.",
+      );
+    } finally {
+      setSavingDismissal(false);
+    }
+  }
+  if (
+    state !== "dismissed" &&
+    !(state === "active" && (group.hasWarnings ?? group.severity === "warning"))
+  )
+    return null;
+  return (
+    <div className="issue-acknowledgment">
+      <button
+        type="button"
+        className="btn small"
+        disabled={savingDismissal}
+        onClick={() => void changeDismissal()}
+      >
+        {state === "dismissed" ? "Restore warnings" : "Acknowledge"}
+      </button>
+      {dismissalError && <p role="alert">{dismissalError}</p>}
+    </div>
+  );
+}
+
 function IssueDetails({
   group,
   state,
@@ -455,6 +506,12 @@ function IssueDetails({
       ? group.target
       : "logs"
   ) as NavigableTab;
+  const qbitProtection =
+    group.code === "automation.protection"
+      ? "protection"
+      : group.code === "automation.tracker-registration"
+        ? "registration"
+        : undefined;
   return (
     <div className="issue-details">
       <section>
@@ -489,19 +546,29 @@ function IssueDetails({
               type="button"
               className="btn small"
               onClick={() =>
-                requestNavigateTab({
-                  tab: target,
-                  manageClientId: group.clientInstance || undefined,
-                })
+                requestNavigateTab(
+                  qbitProtection
+                    ? {
+                        tab: "qbittorrent",
+                        qbitInstance: group.clientInstance || undefined,
+                        qbitProtection,
+                      }
+                    : {
+                        tab: target,
+                        manageClientId: group.clientInstance || undefined,
+                      },
+                )
               }
             >
-              {target === "maintenance"
-                ? `Open Manage${group.clientInstance ? ` for ${group.clientInstance}` : ""}`
-                : target === "processes"
-                  ? "Check worker in Processes"
-                  : target === "logs"
-                    ? "Browse application logs"
-                    : `Open ${target}`}
+              {qbitProtection
+                ? "Review affected torrents"
+                : target === "maintenance"
+                  ? `Open Manage${group.clientInstance ? ` for ${group.clientInstance}` : ""}`
+                  : target === "processes"
+                    ? "Check worker in Processes"
+                    : target === "logs"
+                      ? "Browse application logs"
+                      : `Open ${target}`}
             </button>
           )}
           {group.code === "maintenance.preview.missing-file" &&
@@ -513,7 +580,9 @@ function IssueDetails({
         <h4>
           {showingResolved || state === "resolved"
             ? "Resolved items"
-            : "Affected items"}
+            : state === "dismissed"
+              ? "Acknowledged items"
+              : "Affected items"}
         </h4>
         {loading && <p role="status">Loading issue items…</p>}
         {failed && (
@@ -826,6 +895,7 @@ export function IssuesView({
               onChange={(e) => change(setState, e.target.value)}
             >
               <option value="active">Active</option>
+              <option value="dismissed">Acknowledged</option>
               <option value="resolved">Resolved · last 30 days</option>
             </select>
           </label>
@@ -924,52 +994,62 @@ export function IssuesView({
             <p role="status">
               {state === "active"
                 ? "No active issues match these filters."
-                : "No resolved issues match these filters."}
+                : state === "dismissed"
+                  ? "No acknowledged warnings match these filters."
+                  : "No resolved issues match these filters."}
             </p>
           )}
           {data?.items.map((group) => (
-            <PersistentDetails
-              className="issue-row"
+            <div
+              className="issue-row issue-group"
               key={JSON.stringify([
                 group.code,
                 group.arrInstance,
                 group.clientInstance,
               ])}
             >
-              <summary>
-                <span
-                  className={`issue-severity issue-severity--${group.severity}`}
-                >
-                  {group.severity === "error" ? "Error" : "Warning"}
-                </span>
-                <strong>
-                  {issueTitle(
-                    group.affected === 1 && group.examples[0]?.evidence?.failure
-                      ? group.examples[0]
-                      : group,
-                  )}
-                </strong>
-                <span>
-                  {[group.arrInstance, group.clientInstance]
-                    .filter(Boolean)
-                    .join(" · ") || "Application"}{" "}
-                  · {affectedLabel(group)} ·{" "}
-                  {state === "resolved" ? "Resolved" : "Active"}
-                </span>
-                <time dateTime={group.lastObserved}>
-                  {new Date(group.lastObserved).toLocaleString()}
-                </time>
-              </summary>
-              <IssueDetails
-                key={JSON.stringify([state, severity, instance, search])}
-                group={group}
-                state={state}
-                severity={severity}
-                instance={instance}
-                search={search}
-                refresh={load}
-              />
-            </PersistentDetails>
+              <PersistentDetails>
+                <summary>
+                  <span
+                    className={`issue-severity issue-severity--${group.severity}`}
+                  >
+                    {group.severity === "error" ? "Error" : "Warning"}
+                  </span>
+                  <strong>
+                    {issueTitle(
+                      group.affected === 1 &&
+                        group.examples[0]?.evidence?.failure
+                        ? group.examples[0]
+                        : group,
+                    )}
+                  </strong>
+                  <span>
+                    {[group.arrInstance, group.clientInstance]
+                      .filter(Boolean)
+                      .join(" · ") || "Application"}{" "}
+                    · {affectedLabel(group)} ·{" "}
+                    {state === "resolved"
+                      ? "Resolved"
+                      : state === "dismissed"
+                        ? "Acknowledged"
+                        : "Active"}
+                  </span>
+                  <time dateTime={group.lastObserved}>
+                    {new Date(group.lastObserved).toLocaleString()}
+                  </time>
+                </summary>
+                <IssueDetails
+                  key={JSON.stringify([state, severity, instance, search])}
+                  group={group}
+                  state={state}
+                  severity={severity}
+                  instance={instance}
+                  search={search}
+                  refresh={load}
+                />
+              </PersistentDetails>
+              <IssueAcknowledgment group={group} state={state} refresh={load} />
+            </div>
           ))}
           {data?.available &&
             (page > 0 || (data.total ?? 0) > data.pageSize) && (

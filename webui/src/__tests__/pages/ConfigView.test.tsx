@@ -13,6 +13,7 @@ import {
   afterEach,
 } from "vitest";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -29,9 +30,11 @@ import { NAVIGATE_TAB_EVENT } from "../../utils/navigateTab";
 import { ConfigView } from "../../pages/ConfigView";
 import { ToastProvider, ToastViewport } from "../../context/ToastContext";
 import { WebUIProvider } from "../../context/WebUIContext";
+import * as api from "../../api/client";
 
 const server = setupServer(
   http.get("/web/config/schema", () => HttpResponse.json(CONFIG_SCHEMA)),
+  http.get("/web/processes", () => HttpResponse.json({ processes: [] })),
   http.get("/web/torrent-clients", () =>
     HttpResponse.json(
       ["qBit", "seedbox"].map((id) => ({ id, connected: true })),
@@ -105,8 +108,8 @@ function ConfigHarness(props: React.ComponentProps<typeof ConfigView>) {
   );
 }
 
-function renderConfig() {
-  return render(<ConfigHarness />, { wrapper: Wrapper });
+function renderConfig(props: React.ComponentProps<typeof ConfigView> = {}) {
+  return render(<ConfigHarness {...props} />, { wrapper: Wrapper });
 }
 
 async function openSection(name: string): Promise<void> {
@@ -1505,6 +1508,9 @@ it("shows one empty state and creates integrations from the top-level picker whi
   expect(screen.getByRole("article", { name: "Radarr-1" })).toHaveTextContent(
     "Unsaved",
   );
+  expect(screen.getByRole("article", { name: "Radarr-1" })).toHaveTextContent(
+    "Pending save",
+  );
   expect(
     screen.getByRole("region", { name: "Configure Radarr-2" }),
   ).toBeInTheDocument();
@@ -1520,7 +1526,7 @@ it("shows one empty state and creates integrations from the top-level picker whi
   expect(screen.queryByLabelText("Torrent client")).not.toBeInTheDocument();
 });
 
-it("shows mixed client types in one grid without conflating identities", async () => {
+it("groups client types and shows live status only for the effective saved client", async () => {
   server.use(
     http.get("/web/config", () =>
       HttpResponse.json({
@@ -1541,7 +1547,12 @@ it("shows mixed client types in one grid without conflating identities", async (
       }),
     ),
   );
-  renderConfig();
+  renderConfig({
+    clientStatuses: {
+      qBit: { alive: true, host: "canonical", port: 8080, version: null },
+      transmission: { alive: false, host: "other", port: 9091, version: null },
+    },
+  });
   await userEvent.click(
     await screen.findByRole("button", { name: "Torrent Clients", exact: true }),
   );
@@ -1554,6 +1565,19 @@ it("shows mixed client types in one grid without conflating identities", async (
   expect(within(group).getByText("Yes", { exact: true })).toBeVisible();
   expect(within(group).getByText("movies")).toBeInTheDocument();
   expect(within(group).getByText("60 s")).toBeInTheDocument();
+  const [legacy, canonical] = within(group).getAllByRole("article", {
+    name: "qBit",
+    exact: true,
+  });
+  expect(legacy).toHaveTextContent("Overridden by TorrentClient");
+  expect(within(legacy).queryByText("Connected")).not.toBeInTheDocument();
+  expect(canonical).toHaveTextContent("Connected");
+  expect(
+    within(group).getByRole("article", { name: "transmission" }),
+  ).toHaveTextContent("Disconnected");
+  expect(
+    within(group).getByRole("article", { name: "custom" }),
+  ).toHaveTextContent("Status unavailable");
   await userEvent.click(
     within(group).getByRole("button", { name: "Edit qBit (legacy)" }),
   );
@@ -1594,8 +1618,71 @@ it("shows mixed client types in one grid without conflating identities", async (
     target: { value: "transmission" },
   });
   expect(
-    within(group).getAllByText("transmission", { selector: "span" }),
+    within(
+      within(group).getByRole("region", { name: "transmission" }),
+    ).getAllByRole("article"),
   ).toHaveLength(2);
+});
+
+it("refreshes integration worker status only while the overview is open", async () => {
+  server.use(
+    http.get("/web/config", () => HttpResponse.json(configWithInstances)),
+  );
+  const worker = {
+    category: "radarr",
+    name: "Radarr-1080",
+    kind: "worker",
+    pid: 123,
+    alive: true,
+  };
+  let resolvePoll!: (
+    value: Awaited<ReturnType<typeof api.getProcesses>>,
+  ) => void;
+  const load = vi
+    .spyOn(api, "getProcesses")
+    .mockResolvedValueOnce({ processes: [worker] })
+    .mockRejectedValueOnce(new Error("Service unavailable"))
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePoll = resolve;
+        }),
+    )
+    .mockResolvedValue({ processes: [{ ...worker, kind: "category" }] });
+
+  renderConfig();
+  await screen.findByRole("heading", { name: "Logging", exact: true });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    const open = () =>
+      fireEvent.click(
+        screen.getByRole("button", { name: "Integrations", exact: true }),
+      );
+    const card = () => screen.getByRole("article", { name: "Radarr-1080" });
+    await act(async () => {
+      open();
+    });
+    expect(card()).toHaveTextContent("Running");
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(card()).toHaveTextContent("Status unavailable");
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(load).toHaveBeenCalledTimes(3);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "General", exact: true }),
+    );
+    await act(async () => resolvePoll({ processes: [worker] }));
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(load).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      open();
+    });
+    expect(card()).toHaveTextContent("Status unavailable");
+    expect(load).toHaveBeenCalledTimes(4);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each([

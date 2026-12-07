@@ -326,7 +326,7 @@ Use `--stage-only` with `--apply` to register metadata and reusable content stop
 before a later verification pass. Run the same manifest without `--stage-only` to
 continue rechecks and verified starts.
 
-Recovery adds missing metadata stopped in `hnr-recovery` with the ignored tag, uses
+Recovery adds missing metadata stopped in `hnr-recovery` with the `torrentarr-recovery-hold` tag, uses
 existing files without overwriting collisions, and performs a real piece recheck
 before starting a complete torrent. Library matches use sizes and available piece
 samples; qBittorrent's full recheck remains the final integrity check. Copies must
@@ -338,9 +338,15 @@ data, force-start queued uploads, rewrite tracker credentials, or remove existin
 torrents. Already-running torrents are left alone.
 
 Successful starts require working tracker evidence, retain queue limits, restore
-known original categories, and remove only recovery-owned ignored tags. Original
+known original categories, and remove recovery-owned hold tags. Original
 native stop limits are recorded in the manifest for reconciliation with Torrentarr's
-ownership ledger. Review queued, missing-content, missing-metadata, verification,
-and storage-reserve blockers individually. Keep recovery holds until decisions have
-been reviewed; restore original automation settings only after unresolved candidates
-are safely quarantined. A metadata restoration does not clear an HnR on the tracker.
+ownership ledger. Rerun the same manifest after a long recheck or after a queued
+torrent starts seeding to continue verification. Review queued, missing-content,
+missing-metadata, verification, and storage-reserve blockers individually. Keep
+recovery holds until decisions have been reviewed. Restore original automation
+settings after quarantining unresolved candidates. HnR clearance depends on the
+tracker's records.
+
+`qBitrr-ignored` is managed manually in qBittorrent. Torrentarr skips automated
+actions on tagged torrents and retains their file-ownership evidence for cleanup.
+Recovery reports legacy entries that carry this tag as manually excluded.

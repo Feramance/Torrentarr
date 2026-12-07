@@ -53,6 +53,7 @@ public partial class ArrImportService
     public async Task ParkFailedTorrentAsync(TorrentInfo expected, string category, bool blocklist, bool replace,
         CancellationToken ct = default)
     {
+        if (expected.IsAutomationExcluded()) return;
         using var snapshot = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
         var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
@@ -170,7 +171,7 @@ public partial class ArrImportService
             {
                 var receipt = FailedTorrentReceipt.Parse(row.Data);
                 var current = await ReadParkingTorrentAsync(clientId, hash, budget.Token);
-                if (receipt.Stage == "moving" && current?.Category == receipt.Source) continue;
+                if (current?.IsAutomationExcluded() == true || receipt.Stage == "moving" && current?.Category == receipt.Source) continue;
                 using var queue = OpenParkingQueue(arr);
                 await FinishParkingAsync(instance, arr, clientId, hash, receipt, queue, budget.Token);
             }
@@ -198,6 +199,7 @@ public partial class ArrImportService
             ContentPath = receipt.ContentPath
         };
         var current = await ReadParkingTorrentAsync(clientId, hash, ct);
+        if (current?.IsAutomationExcluded() == true) return;
         var settings = _config.GetTorrentClient(clientId);
         if (!SameParkingPayload(expected, current) || current!.Category != receipt.Destination
             || settings == null || ParkingClientIdentity(settings) != receipt.ClientHost
@@ -286,7 +288,7 @@ public partial class ArrImportService
     private static bool HashMatches(string? left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
     private static bool SameParkingPayload(TorrentInfo expected, TorrentInfo? current) =>
-        current != null && expected.AddedOn > 0 && current.AddedOn == expected.AddedOn && current.AutoManaged == false
+        current != null && !current.IsAutomationExcluded() && expected.AddedOn > 0 && current.AddedOn == expected.AddedOn && current.AutoManaged == false
         && current.State?.ToLowerInvariant() is not (null or "" or "unknown" or "moving" or "checkingup" or "checkingdl" or "checkingresumedata")
         && IsAbsoluteParkingPath(expected.SavePath) && IsAbsoluteParkingPath(expected.ContentPath)
         && string.Equals(expected.SavePath, current.SavePath, StringComparison.Ordinal)

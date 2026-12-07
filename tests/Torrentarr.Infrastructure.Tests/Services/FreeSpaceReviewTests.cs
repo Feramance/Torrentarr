@@ -62,6 +62,28 @@ public sealed class FreeSpaceReviewTests : IDisposable
         client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StoragePressureLeavesIgnoredRunningTorrentAndItsMarkerUntouched(bool supportsTags)
+    {
+        var torrent = new TorrentInfo
+        {
+            Hash = "ignored",
+            AddedOn = 1,
+            State = "downloading",
+            Category = "movies",
+            AmountLeft = long.MaxValue,
+            Tags = "QbitRR-IGNORED, qBitrr-free_space_paused"
+        };
+        var client = Client("one", supportsTags, torrent);
+        _config.Settings.Tagless = !supportsTags;
+        (await Service().ProcessAsync(new HashSet<string> { "movies" })).Paused.Should().Be(0);
+        client.Verify(c => c.PauseTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Never);
+        client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     private readonly TorrentarrConfig _config = new();
     private readonly Mock<ITorrentClientRegistry> _registry = new();
     private readonly Dictionary<string, ITorrentClient> _clients = new(StringComparer.OrdinalIgnoreCase);
@@ -100,6 +122,55 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
     private async Task<bool> Pause() => (await Service().ProcessAsync(new HashSet<string> { "movies", "" })).Paused > 0;
     private async Task<bool> Resume() => (await Service().ProcessAsync(new HashSet<string> { "movies", "" })).Resumed > 0;
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OwnedPauseSurvivesRecheckAndMissingTagAcrossServiceInstances(bool readded)
+    {
+        var torrent = new TorrentInfo { Hash = "check", AddedOn = 1, State = "downloading", Category = "movies", AmountLeft = 1 };
+        var client = Client("client", true, torrent);
+        SetLimit(long.MaxValue.ToString());
+        (await Pause()).Should().BeTrue();
+        torrent.State = "checkingDL";
+        SetLimit("1");
+        (await Resume()).Should().BeFalse();
+        client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        torrent.State = "stoppedDL";
+        torrent.Tags = "";
+        if (readded) torrent.AddedOn = 2;
+        (await Resume()).Should().Be(!readded);
+        client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), readded ? Times.Never() : Times.Once());
+        if (!readded)
+        {
+            FreeSpaceService.OwnsStoragePause(torrent, "client", _db).Should().BeTrue("the client has only acknowledged the resume");
+            torrent.State = "downloading";
+            await Resume();
+        }
+        FreeSpaceService.OwnsStoragePause(torrent, "client", _db).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void LegacyPauseRecoveryRequiresRecheckAndNoLaterResume(bool resumed, bool readded)
+    {
+        const string hash = "abc123";
+        var torrent = new TorrentInfo { Hash = hash, AddedOn = readded ? 2_000_000_000 : 1, State = "stoppedDL" };
+        var item = new FreeSpaceTorrent("qBit-General", Mock.Of<ITorrentClient>(), torrent);
+        var lines = new List<string>
+        {
+            $"""[2026-12-06 14:05:40][INFO    ][Torrentarr          ]FreeSpace: ["qBit-General"] Paused "{hash}": insufficient available storage""",
+            $"""[2026-12-06 14:05:57][INFO    ][Torrentarr          ]FreeSpace: ["qBit-General"] Evaluating ["Movie"] ("{hash}"): state="stoppedDL", marker=True, remaining=0,""",
+            $"""[2026-12-06 16:24:55][INFO    ][Torrentarr          ]FreeSpace: ["qBit-General"] Evaluating ["Movie"] ("{hash}"): state="checkingDL", marker=True, remaining=0,""",
+            $"""[2026-12-06 16:26:01][INFO    ][Torrentarr          ]FreeSpace: ["qBit-General"] Evaluating ["Movie"] ("{hash}"): state="checkingDL", marker=False, remaining=0,""",
+            $"""[2026-12-06 16:26:41][INFO    ][Torrentarr          ]FreeSpace: ["qBit-General"] Evaluating ["Movie"] ("{hash}"): state="stoppedDL", marker=False, remaining=0,"""
+        };
+        if (resumed) lines.Add($"""[2026-12-06 16:27:00]FreeSpace: ["qBit-General"] Resumed "{hash}": storage allocation permits download""");
+        LegacyFreeSpacePauses.Find(lines, [item]).Should().HaveCount(resumed || readded ? 0 : 1);
+        LegacyFreeSpacePauses.Find(lines.Skip(1), [item]).Should().BeEmpty();
+    }
 
     [Theory]
     [InlineData(false)]

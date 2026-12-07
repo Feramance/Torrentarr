@@ -16,7 +16,7 @@ namespace Torrentarr.Infrastructure.Services;
 /// </summary>
 public class TorrentProcessor : ITorrentProcessor
 {
-    private const string IgnoredTag = "qBitrr-ignored";
+    private const string IgnoredTag = TorrentInfo.ManualIgnoreTag;
     private const string AllowedSeedingTag = "qBitrr-allowed_seeding";
     private const string AllowedStalledTag = "qBitrr-allowed_stalled";
     private const string FreeSpacePausedTag = "qBitrr-free_space_paused";
@@ -358,6 +358,7 @@ public class TorrentProcessor : ITorrentProcessor
             _logger.LogInformation("Import deferred for {Hash} on {Client}: torrent not found", hash, qbitInstance);
             return false;
         }
+        if (torrent.IsAutomationExcluded()) return false;
         if (_issues != null) await _issues.ResolveAsync(OwnershipIssue(torrent), cancellationToken);
         if (ResolveArrOwner(torrent) == null)
         {
@@ -572,6 +573,12 @@ public class TorrentProcessor : ITorrentProcessor
 
     private async Task ProcessObservedTorrentAsync(TorrentInfo torrent, string category, TorrentProcessingStats stats, CancellationToken ct)
     {
+        if (torrent.IsAutomationExcluded())
+        {
+            stats.Ignored++;
+            return;
+        }
+
         using var failureObservation = FailureObservation.Begin();
         using var logScope = _logger.BeginScope(new Dictionary<string, object>
         {
@@ -720,18 +727,6 @@ public class TorrentProcessor : ITorrentProcessor
                 stalledSettings.IgnoreTorrentsYoungerThan,
                 timeNow,
                 ct);
-        }
-
-        // If ignored via tag: clean up seeding/free-space tags and skip (qBitrr: lines 6094-6098)
-        if (HasTag(torrent, IgnoredTag))
-        {
-            _logger.LogInformation("Ignoring torrent [{Name}]: ignored tag is set", torrent.Name);
-            var ignClient = _qbitManager.GetClient(torrent.QBitInstanceName);
-            if (ignClient?.Capabilities.Tags == true && !_config.Settings.Tagless)
-                await ignClient.RemoveTagsAsync(new List<string> { torrent.Hash },
-                    new List<string> { AllowedSeedingTag, FreeSpacePausedTag }, ct);
-            stats.Ignored++;
-            return;
         }
 
         // Update statistics based on state
@@ -1901,9 +1896,6 @@ public class TorrentProcessor : ITorrentProcessor
         {
             var existingTags = await client.GetTagsAsync(cancellationToken);
             var tagsToCreate = new List<string>();
-
-            if (!existingTags.Contains(IgnoredTag, StringComparer.OrdinalIgnoreCase))
-                tagsToCreate.Add(IgnoredTag);
 
             if (!existingTags.Contains(AllowedSeedingTag, StringComparer.OrdinalIgnoreCase))
                 tagsToCreate.Add(AllowedSeedingTag);

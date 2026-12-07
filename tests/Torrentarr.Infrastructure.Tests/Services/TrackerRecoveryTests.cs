@@ -108,6 +108,30 @@ public sealed class TrackerRecoveryTests : IDisposable
     }
 
     [Fact]
+    public async Task MinimumIntervalWaitsForNativeAnnounceAndDoesNotExtendVisibilityWindow()
+    {
+        var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var tracker = _trackers[0];
+        tracker.Status = 5;
+        tracker.Msg = "You last announced 64 s ago. Please respect the min interval.";
+        tracker.NextAnnounce = now.AddMinutes(30).ToUnixTimeSeconds();
+        var decision = _decisions[0];
+        decision.Tracker = "tracker.example";
+        decision.TrackerStatus = tracker.Status;
+        decision.TrackerMessage = tracker.Msg;
+        (await Recover(now)).Should().BeFalse();
+        decision.ExpectedTrackerAnnounce.Should().Be(now.AddMinutes(30));
+        var expires = decision.AnnounceCooldownUntil!.Value;
+        // A later failure may change the tracker backoff, but must not hide a persistent issue.
+        tracker.NextAnnounce = now.AddHours(1).ToUnixTimeSeconds();
+        decision.AnnounceCooldownUntil = null;
+        decision.ExpectedTrackerAnnounce = null;
+        (await Recover(expires.AddSeconds(1))).Should().BeFalse();
+        decision.AnnounceCooldownUntil.Should().BeNull();
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Fact]
     public async Task FailureRespectsClientMinimumAndNextAnnounceTimes()
     {
         var now = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());

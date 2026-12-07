@@ -956,6 +956,11 @@
           "code": {
             "type": "string"
           },
+          "dismissedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "firstObserved": {
             "format": "date-time",
             "type": "string"
@@ -1053,6 +1058,9 @@
                   "$ref": "#/components/schemas/OperationalIssue"
                 },
                 "type": "array"
+              },
+              "hasWarnings": {
+                "type": "boolean"
               }
             },
             "type": "object"
@@ -1166,6 +1174,11 @@
       },
       "ProtectionDecision": {
         "properties": {
+          "announceCooldownUntil": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "clientInstanceId": {
             "type": "string"
           },
@@ -1177,10 +1190,23 @@
             "nullable": true,
             "type": "string"
           },
+          "deadlineMissed": {
+            "type": "boolean"
+          },
           "deadlineRisk": {
             "type": "string"
           },
           "estimatedCompletion": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "estimatedLocalClearance": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "expectedTrackerAnnounce": {
             "format": "date-time",
             "nullable": true,
             "type": "string"
@@ -1201,6 +1227,11 @@
           "nativeStopLimitRisk": {
             "type": "boolean"
           },
+          "nextTrackerRetry": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "observedSeedSeconds": {
             "format": "double",
             "type": "number"
@@ -1208,12 +1239,25 @@
           "reason": {
             "type": "string"
           },
+          "recoveryExcluded": {
+            "type": "boolean"
+          },
+          "recoveryStatus": {
+            "nullable": true,
+            "type": "string"
+          },
           "remainingSeedSeconds": {
             "format": "double",
             "type": "number"
           },
+          "seedingInProgress": {
+            "type": "boolean"
+          },
           "state": {
             "type": "string"
+          },
+          "storagePauseRisk": {
+            "type": "boolean"
           },
           "torrentHash": {
             "type": "string"
@@ -1224,8 +1268,44 @@
           "tracker": {
             "type": "string"
           },
+          "trackerMessage": {
+            "nullable": true,
+            "type": "string"
+          },
+          "trackerRegistrationRejected": {
+            "type": "boolean"
+          },
+          "trackerReviewRequired": {
+            "type": "boolean"
+          },
+          "trackerStatus": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
           "unknownReason": {
             "nullable": true,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ProtectionIssueSummary": {
+        "properties": {
+          "affectedTorrents": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "clientInstanceId": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "title": {
             "type": "string"
           }
         },
@@ -1311,6 +1391,13 @@
             "items": {
               "$ref": "#/components/schemas/ProtectionDecision"
             },
+            "type": "array"
+          },
+          "protectionIssues": {
+            "items": {
+              "$ref": "#/components/schemas/ProtectionIssueSummary"
+            },
+            "nullable": true,
             "type": "array"
           },
           "recovery": {
@@ -2043,18 +2130,6 @@
           },
           {
             "in": "query",
-            "name": "state",
-            "required": false,
-            "schema": {
-              "enum": [
-                "active",
-                "resolved"
-              ],
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
             "name": "severity",
             "required": false,
             "schema": {
@@ -2098,6 +2173,19 @@
               "maximum": 100,
               "minimum": 1,
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "enum": [
+                "active",
+                "dismissed",
+                "resolved"
+              ],
+              "type": "string"
             }
           }
         ],
@@ -2215,6 +2303,19 @@
               "format": "int64",
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "enum": [
+                "active",
+                "dismissed",
+                "resolved"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -2246,6 +2347,62 @@
         "summary": "Get affected subjects and resolved history",
         "tags": [
           "Issues"
+        ]
+      }
+    },
+    "/api/issues/{id}/dismissal": {
+      "put": {
+        "description": "Dismiss or restore current warning subjects in the issue group. Protection and notification rules continue to apply.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "dismissed": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "dismissed"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Warning dismissal updated"
+          },
+          "400": {
+            "description": "Invalid dismissal request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Active issue group not found"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Torrentarr Issues"
         ]
       }
     },
@@ -4867,18 +5024,6 @@
           },
           {
             "in": "query",
-            "name": "state",
-            "required": false,
-            "schema": {
-              "enum": [
-                "active",
-                "resolved"
-              ],
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
             "name": "severity",
             "required": false,
             "schema": {
@@ -4922,6 +5067,19 @@
               "maximum": 100,
               "minimum": 1,
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "enum": [
+                "active",
+                "dismissed",
+                "resolved"
+              ],
+              "type": "string"
             }
           }
         ],
@@ -5029,6 +5187,19 @@
               "format": "int64",
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "enum": [
+                "active",
+                "dismissed",
+                "resolved"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -5055,6 +5226,57 @@
         "summary": "Get affected subjects and resolved history",
         "tags": [
           "Issues"
+        ]
+      }
+    },
+    "/web/issues/{id}/dismissal": {
+      "put": {
+        "description": "Dismiss or restore current warning subjects in the issue group. Protection and notification rules continue to apply.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "dismissed": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "dismissed"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Warning dismissal updated"
+          },
+          "400": {
+            "description": "Invalid dismissal request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Active issue group not found"
+          }
+        },
+        "tags": [
+          "Torrentarr Issues"
         ]
       }
     },

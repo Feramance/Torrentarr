@@ -39,6 +39,7 @@ export interface NavigateTabDetail {
   /** When set with tab=qbittorrent, expand/focus this category after navigation. */
   qbitCategory?: string;
   qbitInstance?: string;
+  qbitProtection?: "protection" | "registration";
 }
 
 /** Dispatch a cross-component request to switch the active AppShell tab. */

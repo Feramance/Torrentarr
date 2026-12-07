@@ -35,8 +35,11 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         && p.UnknownReason == "tracker-accounting-unconfirmed" && !string.IsNullOrWhiteSpace(p.Tracker);
 
     private static bool DeadlineRisk(ProtectionDecision p) => p.DeadlineRisk is "warning" or "critical" or "unachievable";
+    private static bool RoutineCooldown(ProtectionDecision p) =>
+        p.AnnounceCooldownUntil > DateTimeOffset.UtcNow && TrackerRecovery.RateLimited(p.TrackerMessage);
     private static bool SeparateProtectionRisk(ProtectionDecision p) => p.NativeStopLimitRisk || p.StoragePauseRisk
-        || DeadlineRisk(p) && (!AccountingBlocked(p) || !NeedsAccountingAttention(p));
+        || DeadlineRisk(p) && !p.SeedingInProgress && !RoutineCooldown(p)
+            && (!AccountingBlocked(p) || !NeedsAccountingAttention(p));
     private static bool NeedsAccountingAttention(ProtectionDecision p) => TorrentTracker.IsFailureStatus(p.TrackerStatus)
         || !string.IsNullOrWhiteSpace(p.TrackerMessage);
     private static bool RegistrationRejected(ProtectionDecision p) => !string.IsNullOrWhiteSpace(p.Tracker)
@@ -65,7 +68,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         && NetworkDependent(p)),
                     "automation.client-network", "Multiple tracker failures suggest a shared connectivity problem", "client", client.Key,
                     "Check DNS, VPN/proxy and interface binding on the torrent-client host. Verify successful tracker announces; keep affected torrents protected.").WithFailure(FailureDiagnostics.Create("tracker", "announce", "tracker-network", confidence: "suspected"));
-            foreach (var tracker in client.Where(p => (RegistrationRejected(p) || AccountingBlocked(p) && NeedsAccountingAttention(p))
+            foreach (var tracker in client.Where(p => (RegistrationRejected(p) || AccountingBlocked(p) && NeedsAccountingAttention(p) && !RoutineCooldown(p))
                 && (networkHosts.Count < 2 || !networkHosts.Contains(p.Tracker)
                 || !NetworkDependent(p))).GroupBy(p => new
                 {
@@ -88,6 +91,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     peerLimit ? "Review duplicate sessions in other torrent clients and tracker peer limits. Keep protected copies available; verify a successful announce before clearing HnR protection."
                         : registration ? "Review the recovery status for each torrent. Eligible cleanup removes the client entry and keeps its files."
                         : "Check the tracker response and client connectivity, then verify successful announces. Client seeding counters alone cannot establish tracker credit.").WithFailure(diagnosis);
+                if (diagnosis.Cause == "rate-limit") report = report with { Severity = "warning" };
                 yield return trackerReview ? report with
                 {
                     Title = "Tracker review required for rejected registrations",
@@ -119,7 +123,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         return new(code, "automation", title,
             $"Trackers={trackers}; affected torrents={torrents}; {messages}. {risks} torrent(s) have HnR deadline risks.{(missed > 0 ? $" {missed} already missed the configured deadline." : "")}{(trackerReview > 0 ? $" Tracker review is required for {trackerReview} torrent(s) before cleanup." : "")} Torrents with unmet or unverified HnR obligations remain protected.",
             remediation, ClientInstance: rows[0].ClientInstanceId, SubjectType: subjectType, SubjectId: subjectId,
-            Severity: rows.Any(p => p.DeadlineRisk is "critical" or "unachievable") ? "error" : "warning", Target: "maintenance",
+            Severity: code != "automation.protection" && rows.Any(p => p.DeadlineRisk is "critical" or "unachievable") ? "error" : "warning", Target: "maintenance",
             Evidence: new IssueEvidence(AffectedTorrents: torrents,
                 Files: examples.Select(p => new MaintenanceDiagnosticExample(p.TorrentHash, p.TorrentName, null, null)).ToArray(),
                 Detail: string.Join("\n", examples.Select(p => $"{p.TorrentName}: tracker={p.Tracker}; state={p.State}; {p.SeedAccountingDescription()}; deadline={p.Deadline:O}; {(p.DeadlineMissed ? "configured deadline missed; " : "")}{(p.EstimatedLocalClearance is { } estimate ? $"estimated local clearance={estimate:O} if seeding continues; " : "")}risk={p.DeadlineRisk}; native stop risk={p.NativeStopLimitRisk}; storage pause={p.StoragePauseRisk}; {DiagnosticText.Safe(p.TrackerMessage)}; recovery={p.RecoveryStatus}; next retry={p.NextTrackerRetry:O}"))));
@@ -240,6 +244,13 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             foreach (var old in previous.Where(i => state.Inspections.Any(s => s.ClientInstanceId == i.ClientInstance && s.LastSucceededAt > new DateTimeOffset(i.LastObserved, TimeSpan.Zero)) && !current.Any(r => r.Code == i.Code && r.ClientInstance == i.ClientInstance && r.SubjectId == i.SubjectId)))
             {
                 var report = new OperationalIssueReport(old.Code, old.Category, old.Title, old.Impact, old.Remediation, old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target);
+                if (state.Protection.Any(p => p.ClientInstanceId == old.ClientInstance && MatchesIssueSubject(old, p)
+                    && (old.Code == "automation.protection" && (p.SeedingInProgress || RoutineCooldown(p))
+                        || old.Code == "automation.tracker-accounting" && RoutineCooldown(p))))
+                {
+                    await issues.DeferRoutineTrackerRecoveryAsync(report, ct);
+                    continue;
+                }
                 var blocked = state.Protection.Where(p => p.ClientInstanceId == old.ClientInstance
                     && (old.Code == "automation.protection"
                         ? MatchesIssueSubject(old, p) && (DeadlineRisk(p) || p.NativeStopLimitRisk || p.StoragePauseRisk)
@@ -272,6 +283,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         && replacements.Any(r => r.Code == p.Code && r.ClientInstance == p.ClientInstance && r.SubjectId == p.SubjectId))) continue;
                     await issues.ConsolidateAsync(report, ct);
                 }
+                else if (old.SubjectType == "torrent" && automation.IsExcluded(old.ClientInstance, old.SubjectId)
+                    || old.Evidence?.Files?.Any(file => automation.IsExcluded(old.ClientInstance, file.TorrentHash ?? "")) == true)
+                    await issues.ConsolidateAsync(report, ct);
                 else if (old.Code == "automation.protection" && state.Protection.Any(p =>
                     p.ClientInstanceId == old.ClientInstance && MatchesIssueSubject(old, p) && p.State == "eligible"))
                     await issues.ResolveLocalProtectionAsync(report, ct);

@@ -2,7 +2,10 @@ import { configSections, type ConfigSection } from "../config/settingsSections";
 import type { ConfigDestination } from "../utils/navigateTab";
 import { TrackerSettings } from "./config/TrackerSettings";
 import { trackerRuleFields, trackerScope } from "./config/trackerRuleFields";
-import { ConfigOverviewCard } from "./config/ConfigOverviewCard";
+import {
+  ConfigOverviewCard,
+  SettingsCardStatus,
+} from "./config/ConfigOverviewCard";
 import {
   clientOverviewAddress,
   configOverviewUrl,
@@ -23,11 +26,17 @@ import {
   ConfigApiError,
   getConfig,
   getConfigSchema,
+  getProcesses,
   refreshUrlBaseFromMeta,
   updateConfig,
   restartProcess,
 } from "../api/client";
-import type { ConfigDocument, ConfigRestartRequirement } from "../api/types";
+import type {
+  ConfigDocument,
+  ConfigRestartRequirement,
+  ProcessInfo,
+  StatusResponse,
+} from "../api/types";
 import { useToast } from "../context/ToastContext";
 import {
   getCategoryCrossSectionIssues,
@@ -95,6 +104,7 @@ interface ConfigViewProps {
   active?: boolean;
   onDirtyChange?: (dirty: boolean) => void;
   destination?: ConfigDestination;
+  clientStatuses?: StatusResponse["qbitInstances"];
 }
 
 type PendingSectionDelete = {
@@ -116,6 +126,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     onSectionChange,
     onDirtyChange,
     destination,
+    clientStatuses,
   } = props ?? {};
   const { push } = useToast();
   const [application, setApplication] = useState<
@@ -338,6 +349,39 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       ),
     [arrSections],
   );
+  const [workerStatuses, setWorkerStatuses] = useState<ProcessInfo[]>();
+  const pollWorkers =
+    active &&
+    section === "integrations" &&
+    sortedArrSections.some(([name]) =>
+      Object.hasOwn(originalConfig ?? {}, name),
+    );
+  useEffect(() => {
+    if (!pollWorkers) return;
+    let cancelled = false;
+    let fetching = false;
+    const refresh = async () => {
+      if (fetching) return;
+      fetching = true;
+      try {
+        const { processes } = await getProcesses();
+        if (!cancelled) {
+          setWorkerStatuses(processes?.filter(({ kind }) => kind === "worker"));
+        }
+      } catch {
+        if (!cancelled) setWorkerStatuses(undefined);
+      } finally {
+        fetching = false;
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      setWorkerStatuses(undefined);
+    };
+  }, [pollWorkers]);
   const [activeClient, setActiveClient] = useState<string | null>(null);
   const clientValidationErrors = useMemo(() => {
     const errors: ValidationError[] = [];
@@ -1354,75 +1398,129 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                   No torrent clients configured.
                 </p>
               )}
-              {clientGroups.flatMap(([type, clients]) =>
-                clients.map(({ name, value, legacy }) => {
-                  const original = legacy
-                    ? originalConfig?.[name]
-                    : get(originalConfig, ["TorrentClient", name]);
-                  const categories = Array.isArray(value.ManagedCategories)
-                    ? value.ManagedCategories
-                    : [];
-                  const enabledMonitors = Array.isArray(value.FreeSpace)
-                    ? value.FreeSpace.filter(
-                        (monitor) => monitor?.Enabled === true,
-                      ).length
-                    : 0;
-                  const duplicate = torrentClients.some(
-                    (client) =>
-                      client.name === name && client.legacy !== legacy,
-                  );
-                  const typeLabel =
-                    type === "qbittorrent" ? "qBittorrent" : type;
-                  const source = legacy ? "legacy" : "TorrentClient";
-                  const facts: [string, string][] = [
-                    ["Address", clientOverviewAddress(value.Host, value.Port)],
-                    [
-                      "Scan interval",
-                      `${value.TorrentScanIntervalSeconds ?? 30} s`,
-                    ],
-                    [
-                      "Managed categories",
-                      categories.join(", ") || "None assigned",
-                    ],
-                    [
-                      "Include subcategories",
-                      value.MatchSubcategories === true ? "Yes" : "No",
-                    ],
-                    ["Free-space monitors", `${enabledMonitors} enabled`],
-                  ];
-                  if (type !== "qbittorrent") {
-                    facts.push([
-                      "Support",
-                      "Connection requires a supported client type.",
-                    ]);
-                  }
-                  return (
-                    <ConfigOverviewCard
-                      key={`${legacy}:${name}`}
-                      name={name}
-                      subtitle={
-                        duplicate ? `${typeLabel} · ${source}` : typeLabel
+              {clientGroups.map(([type, clients]) => {
+                if (!clients.length) return null;
+                const typeLabel = type === "qbittorrent" ? "qBittorrent" : type;
+                return (
+                  <section
+                    className="settings-card-group"
+                    key={type}
+                    aria-label={typeLabel}
+                  >
+                    <h2 className="settings-card-group__heading">
+                      {typeLabel}
+                    </h2>
+                    {clients.map(({ name, value, legacy }) => {
+                      const original = get(
+                        originalConfig,
+                        legacy ? [name] : ["TorrentClient", name],
+                      ) as ConfigDocument | undefined;
+                      const categories = Array.isArray(value.ManagedCategories)
+                        ? value.ManagedCategories
+                        : [];
+                      const enabledMonitors = Array.isArray(value.FreeSpace)
+                        ? value.FreeSpace.filter(
+                            (monitor) => monitor?.Enabled === true,
+                          ).length
+                        : 0;
+                      const id = name.toLowerCase();
+                      const duplicate = torrentClients.some(
+                        (client) =>
+                          client.name.toLowerCase() === id &&
+                          client.legacy !== legacy,
+                      );
+                      const shadowed =
+                        legacy &&
+                        Object.keys(
+                          (originalConfig?.TorrentClient ??
+                            {}) as ConfigDocument,
+                        ).some((key) => key.toLowerCase() === id);
+                      const online =
+                        original && original.Disabled !== true && !shadowed
+                          ? Object.entries(clientStatuses ?? {}).find(
+                              ([key]) => key.toLowerCase() === id,
+                            )?.[1].alive
+                          : undefined;
+                      const liveLabel = !original
+                        ? "Pending save"
+                        : shadowed
+                          ? "Overridden by TorrentClient"
+                          : original.Disabled === true
+                            ? "Disabled in saved settings"
+                            : online === undefined
+                              ? "Status unavailable"
+                              : online
+                                ? "Connected"
+                                : "Disconnected";
+                      const source = legacy ? "legacy" : "TorrentClient";
+                      const facts: [string, string][] = [
+                        [
+                          "Address",
+                          clientOverviewAddress(value.Host, value.Port),
+                        ],
+                        [
+                          "Scan interval",
+                          `${value.TorrentScanIntervalSeconds ?? 30} s`,
+                        ],
+                        [
+                          "Managed categories",
+                          categories.join(", ") || "None assigned",
+                        ],
+                        [
+                          "Include subcategories",
+                          value.MatchSubcategories === true ? "Yes" : "No",
+                        ],
+                        ["Free-space monitors", `${enabledMonitors} enabled`],
+                      ];
+                      if (type !== "qbittorrent") {
+                        facts.push([
+                          "Support",
+                          "Connection requires a supported client type.",
+                        ]);
                       }
-                      enabled={value.Disabled !== true}
-                      dirty={!equal(value, original)}
-                      active={
-                        legacy ? activeQbitKey === name : activeClient === name
-                      }
-                      editLabel={
-                        duplicate ? `Edit ${name} (${source})` : undefined
-                      }
-                      onEdit={() =>
-                        chooseEditor(() => {
-                          if (legacy) setActiveQbitKey(name);
-                          else setActiveClient(name);
-                          setEditorRequest((request) => request + 1);
-                        })
-                      }
-                      facts={facts}
-                    />
-                  );
-                }),
-              )}
+                      return (
+                        <ConfigOverviewCard
+                          key={`${legacy}:${name}`}
+                          name={name}
+                          subtitle={
+                            duplicate ? `${typeLabel} · ${source}` : undefined
+                          }
+                          status={
+                            <SettingsCardStatus
+                              label={liveLabel}
+                              tone={
+                                online === undefined
+                                  ? "neutral"
+                                  : online
+                                    ? "ok"
+                                    : "bad"
+                              }
+                            />
+                          }
+                          enabled={value.Disabled !== true}
+                          dirty={!equal(value, original)}
+                          active={
+                            legacy
+                              ? activeQbitKey === name
+                              : activeClient === name
+                          }
+                          editLabel={
+                            duplicate ? `Edit ${name} (${source})` : undefined
+                          }
+                          onEdit={() =>
+                            chooseEditor(() => {
+                              if (legacy) setActiveQbitKey(name);
+                              else setActiveClient(name);
+                              setEditorRequest((request) => request + 1);
+                            })
+                          }
+                          facts={facts}
+                        />
+                      );
+                    })}
+                  </section>
+                );
+              })}
             </section>
           )}
           {section === "integrations" && (
@@ -1435,41 +1533,96 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                   No integrations configured.
                 </p>
               )}
-              {sortedArrSections.map(([name, integration]) => (
-                <ConfigOverviewCard
-                  key={name}
-                  name={name}
-                  subtitle={arrTypeLabel(name.split(/[.-]/, 1)[0])}
-                  enabled={integration.Managed !== false}
-                  dirty={sectionDirty(name)}
-                  active={activeArrKey === name}
-                  onEdit={() =>
-                    chooseEditor(() => {
-                      setActiveArrKey(name);
-                      setEditorRequest((request) => request + 1);
-                    })
-                  }
-                  facts={[
-                    [
-                      "Address",
-                      configOverviewUrl(integration.URI)?.host ??
-                        "Not configured",
-                    ],
-                    [
-                      "Torrent category",
-                      String(integration.Category || "Not set"),
-                    ],
-                    [
-                      "Operating mode",
-                      integration.ProcessingOnly === true
-                        ? "Torrents only"
-                        : integration.SearchOnly === true
-                          ? "Search only"
-                          : "Search + torrents",
-                    ],
-                  ]}
-                />
-              ))}
+              {INTEGRATION_TYPES.map(({ type }) => {
+                const instances = sortedArrSections.filter(
+                  ([name]) => name.split(/[.-]/, 1)[0].toLowerCase() === type,
+                );
+                if (!instances.length) return null;
+                const typeLabel = arrTypeLabel(type);
+                return (
+                  <section
+                    className="settings-card-group"
+                    key={type}
+                    aria-label={typeLabel}
+                  >
+                    <h2 className="settings-card-group__heading">
+                      {typeLabel}
+                    </h2>
+                    {instances.map(([name, integration]) => {
+                      const saved = originalConfig?.[name] as
+                        | ConfigDocument
+                        | undefined;
+                      const worker =
+                        saved && saved.Managed !== false
+                          ? workerStatuses?.find(
+                              (status) =>
+                                status.name.toLowerCase() ===
+                                name.toLowerCase(),
+                            )
+                          : undefined;
+                      const workerLabel =
+                        worker?.status ||
+                        (worker?.alive ? "Running" : "Stopped");
+                      const liveLabel = !saved
+                        ? "Pending save"
+                        : saved.Managed === false
+                          ? "Disabled in saved settings"
+                          : worker
+                            ? workerLabel
+                            : "Status unavailable";
+                      return (
+                        <ConfigOverviewCard
+                          key={name}
+                          name={name}
+                          status={
+                            <SettingsCardStatus
+                              label={liveLabel}
+                              tone={
+                                !worker ||
+                                worker.status === "Supervisor unavailable"
+                                  ? "neutral"
+                                  : worker.alive
+                                    ? "ok"
+                                    : worker.status === "Backoff"
+                                      ? "partial"
+                                      : "bad"
+                              }
+                            />
+                          }
+                          enabled={integration.Managed !== false}
+                          dirty={sectionDirty(name)}
+                          active={activeArrKey === name}
+                          onEdit={() =>
+                            chooseEditor(() => {
+                              setActiveArrKey(name);
+                              setEditorRequest((request) => request + 1);
+                            })
+                          }
+                          facts={[
+                            [
+                              "Address",
+                              configOverviewUrl(integration.URI)?.host ??
+                                "Not configured",
+                            ],
+                            [
+                              "Torrent category",
+                              String(integration.Category || "Not set"),
+                            ],
+                            [
+                              "Operating mode",
+                              integration.ProcessingOnly === true
+                                ? "Torrents only"
+                                : integration.SearchOnly === true
+                                  ? "Search only"
+                                  : "Search + torrents",
+                            ],
+                          ]}
+                        />
+                      );
+                    })}
+                  </section>
+                );
+              })}
             </section>
           )}
           {active &&

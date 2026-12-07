@@ -26,6 +26,9 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
     public Task ConsolidateAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true,
         _clock.GetUtcNow().UtcDateTime, config.Revision, Resolution: "Consolidated into tracker/client accounting status; HnR protection remains active"), ct);
 
+    public Task DeferRoutineTrackerRecoveryAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true,
+        _clock.GetUtcNow().UtcDateTime, config.Revision, Resolution: "Consolidated: routine tracker recovery continues in torrent automation"), ct);
+
     private async Task SubmitAsync(PendingOperationalIssue update, CancellationToken ct)
     {
         var evidence = update.Report.Evidence;
@@ -112,7 +115,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                                 await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_operational_issues SET ResolvedAt={at}, Resolution={update.Resolution ?? "Verified recovery"}, LastObserved={at} WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE AND ClientInstance={r.ClientInstance} COLLATE NOCASE AND SubjectType={r.SubjectType} AND SubjectId={r.SubjectId} AND (ResolvedAt IS NULL OR {update.FirstObserved.HasValue}) AND LastObserved <= {at}", ct);
                         }
                         else
-                            await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_operational_issues (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, Occurrences) VALUES ({r.Code}, {r.Category}, {r.ArrInstance}, {r.ClientInstance}, {r.SubjectType}, {r.SubjectId}, {r.Severity}, {r.Title}, {r.Impact}, {r.Remediation}, {evidenceJson}, {r.Target}, {update.FirstObserved ?? at}, {at}, 1) ON CONFLICT(Code, ArrInstance, ClientInstance, SubjectType, SubjectId) DO UPDATE SET FirstObserved=CASE WHEN ResolvedAt IS NULL THEN FirstObserved ELSE excluded.FirstObserved END, LastObserved=excluded.LastObserved, ResolvedAt=NULL, Resolution=NULL, Occurrences=Occurrences+1, Severity=excluded.Severity, Title=excluded.Title, Impact=excluded.Impact, Remediation=excluded.Remediation, EvidenceJson=excluded.EvidenceJson, Target=excluded.Target WHERE LastObserved <= excluded.LastObserved", ct);
+                            await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_operational_issues (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, Occurrences) VALUES ({r.Code}, {r.Category}, {r.ArrInstance}, {r.ClientInstance}, {r.SubjectType}, {r.SubjectId}, {r.Severity}, {r.Title}, {r.Impact}, {r.Remediation}, {evidenceJson}, {r.Target}, {update.FirstObserved ?? at}, {at}, 1) ON CONFLICT(Code, ArrInstance, ClientInstance, SubjectType, SubjectId) DO UPDATE SET FirstObserved=CASE WHEN ResolvedAt IS NULL THEN FirstObserved ELSE excluded.FirstObserved END, LastObserved=excluded.LastObserved, DismissedAt=CASE WHEN ResolvedAt IS NULL AND excluded.Severity = 'warning' THEN DismissedAt ELSE NULL END, ResolvedAt=NULL, Resolution=NULL, Occurrences=Occurrences+1, Severity=excluded.Severity, Title=excluded.Title, Impact=excluded.Impact, Remediation=excluded.Remediation, EvidenceJson=excluded.EvidenceJson, Target=excluded.Target WHERE LastObserved <= excluded.LastObserved", ct);
                     }
                     else
                     {
@@ -141,6 +144,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                         if (item != null && item.LastObserved <= at)
                         {
                             if (item.ResolvedAt != null) item.FirstObserved = update.FirstObserved ?? at;
+                            if (!update.Resolved && (item.ResolvedAt != null || r.Severity != "warning")) item.DismissedAt = null;
                             item.LastObserved = at; item.ResolvedAt = update.Resolved ? at : null;
                             item.Resolution = update.Resolved ? update.Resolution ?? "Verified recovery" : null;
                             if (!update.Resolved) { item.Occurrences++; item.Title = r.Title; item.Impact = r.Impact; item.Remediation = r.Remediation; item.EvidenceJson = evidenceJson; item.Severity = r.Severity; item.Target = r.Target; }

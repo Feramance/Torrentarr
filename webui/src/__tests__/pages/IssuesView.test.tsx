@@ -67,6 +67,95 @@ const server = setupServer(
     }),
   ),
 );
+
+it("acknowledges a collapsed warning group and restores it from the Acknowledged view", async () => {
+  let dismissed = false;
+  const warning = {
+    ...group,
+    code: "test.warning",
+    severity: "warning",
+    hasWarnings: true,
+  };
+  server.use(
+    http.get("/web/issues", ({ request }) => {
+      const state = new URL(request.url).searchParams.get("state");
+      const visible = dismissed === (state === "dismissed");
+      return HttpResponse.json({
+        available: true,
+        total: visible ? 1 : 0,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: visible ? [warning] : [],
+      });
+    }),
+    http.put("/web/issues/1/dismissal", async ({ request }) => {
+      dismissed = ((await request.json()) as { dismissed: boolean }).dismissed;
+      return new HttpResponse(null, { status: 204 });
+    }),
+  );
+  const user = userEvent.setup();
+  render(<IssuesView />);
+  const title = await screen.findByText("Search skipped", {
+    selector: "summary strong",
+  });
+  expect(title.closest("details")).not.toHaveAttribute("open");
+  await user.click(screen.getByRole("button", { name: "Acknowledge" }));
+  await screen.findByText("No active issues match these filters.");
+  await user.selectOptions(screen.getByLabelText("Status"), "dismissed");
+  await user.click(
+    await screen.findByText("Search skipped", { selector: "summary strong" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Restore warnings" }));
+  await screen.findByText("No acknowledged warnings match these filters.");
+});
+
+it("routes tracker registration issues to the affected torrent client's filtered panel", async () => {
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: [
+          {
+            ...group,
+            code: "automation.tracker-registration",
+            clientInstance: "qBit-General",
+            subjectType: "tracker",
+            subjectId: "tracker.example",
+            target: "maintenance",
+          },
+        ],
+      }),
+    ),
+  );
+  const user = userEvent.setup();
+  const destinations: unknown[] = [];
+  const capture = (event: Event) =>
+    destinations.push((event as CustomEvent).detail);
+  window.addEventListener(NAVIGATE_TAB_EVENT, capture);
+  try {
+    render(<IssuesView />);
+    await user.click(
+      await screen.findByText("Tracker registration needs attention"),
+    );
+    await user.click(
+      screen.getByRole("button", { name: "Review affected torrents" }),
+    );
+    expect(destinations).toEqual([
+      {
+        tab: "qbittorrent",
+        qbitInstance: "qBit-General",
+        qbitProtection: "registration",
+      },
+    ]);
+  } finally {
+    window.removeEventListener(NAVIGATE_TAB_EVENT, capture);
+  }
+});
 beforeAll(() => server.listen({ onUnhandledRequest: "error" }));
 afterEach(() => server.resetHandlers());
 afterAll(() => server.close());

@@ -34,6 +34,7 @@ import {
 } from "../config/maintenanceOperations";
 import { useInterval } from "../hooks/useInterval";
 import { FieldGroup } from "./config/configFieldComponents";
+import { SettingsCardStatus } from "./config/ConfigOverviewCard";
 import { configureConfigFields, getClientFields } from "./config/configFields";
 import {
   buildSectionChanges,
@@ -535,34 +536,78 @@ export function MaintenanceView({
                           item.clientInstanceId === clientId &&
                           item.operation === tool.operation,
                       );
-                      const latest = selectedHistory.find((run) =>
+                      const includesTool = (run: MaintenanceRunSummary) =>
                         run.operationResults?.some(
-                          (result) => result.operation === tool.operation,
-                        ),
-                      );
+                          (result) =>
+                            result.clientInstanceId === clientId &&
+                            result.operation === tool.operation,
+                        );
+                      const latest = selectedHistory.find(includesTool);
+                      const toolRunning =
+                        running &&
+                        status?.currentRun &&
+                        includesTool(status.currentRun);
                       return (
                         <section
                           className="config-section manage-tool"
                           key={tool.operation}
+                          aria-label={tool.title}
                         >
                           <header className="manage-tool-heading">
-                            <h2 className="config-section__heading">
-                              {tool.title}
-                            </h2>
-                            <span className="manage-tool-status hint">
-                              {operationStatus?.enabled
-                                ? "Enabled"
-                                : "Disabled"}{" "}
-                              ·{" "}
-                              {operationStatus?.executionMode === "automatic"
-                                ? "Automatic"
-                                : "Manual"}{" "}
-                              · {latest?.result ?? "Not run"}
-                              {dirty ? " · unsaved settings" : ""}
-                            </span>
-                            <span className="manage-tool-purpose hint">
+                            <div>
+                              <h2 className="config-section__heading">
+                                {tool.title}
+                              </h2>
+                              <div className="manage-tool-meta">
+                                <SettingsCardStatus
+                                  label={
+                                    operationStatus
+                                      ? operationStatus.enabled
+                                        ? "Enabled"
+                                        : "Disabled"
+                                      : "Status unavailable"
+                                  }
+                                  tone={
+                                    operationStatus?.enabled ? "ok" : "neutral"
+                                  }
+                                />
+                                {toolRunning && (
+                                  <SettingsCardStatus
+                                    label="Running"
+                                    tone="ok"
+                                  />
+                                )}
+                                {dirty && (
+                                  <span className="config-overview-dirty">
+                                    Unsaved settings
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <dl className="settings-card-facts">
+                              <div>
+                                <dt>Execution mode</dt>
+                                <dd>
+                                  {operationStatus
+                                    ? operationStatus.executionMode ===
+                                      "automatic"
+                                      ? "Automatic"
+                                      : "Manual"
+                                    : "—"}
+                                </dd>
+                              </div>
+                              <div>
+                                <dt>Last result</dt>
+                                <dd>{latest?.result ?? "Not run"}</dd>
+                              </div>
+                              <div>
+                                <dt>Next run</dt>
+                                <dd>{time(operationStatus?.nextRun)}</dd>
+                              </div>
+                            </dl>
+                            <p className="manage-tool-purpose hint">
                               {tool.description}
-                            </span>
+                            </p>
                           </header>
                           <div className="config-section__body">
                             {renderFields(essential, null)}
@@ -582,7 +627,6 @@ export function MaintenanceView({
                             >
                               Shared settings
                             </button>
-                            <p>Next run: {time(operationStatus?.nextRun)}</p>
                             <div className="actions">
                               <button
                                 className="btn"

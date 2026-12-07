@@ -184,6 +184,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             var current = (await client.GetTorrentsAsync(cancellationToken: ct))
                 .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))
                 ?? throw new IOException("Torrent no longer exists.");
+            if (current.IsAutomationExcluded()) throw new IOException("Torrent is excluded from automation.");
             if (!current.IsStopped && !current.State.Contains("paused", StringComparison.OrdinalIgnoreCase))
             {
                 if (!await client.PauseTorrentsAsync([hash], ct)) throw new IOException("Torrent client rejected pause.");
@@ -330,6 +331,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             using var scope = _scopes.CreateScope();
             var seeding = scope.ServiceProvider.GetRequiredService<ISeedingService>();
             var current = (await client.GetTorrentsAsync(cancellationToken: ct)).FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+            if (current?.IsAutomationExcluded() == true) return Block("torrent.protected-tag", "Torrent is excluded from automation", "Review the torrent’s tags in qBittorrent.");
             if (current == null) return Block("torrent.missing", $"Torrent '{hash}' no longer exists on '{instanceId}'", "Refresh the torrent list; no deletion was sent.");
             current.ClientInstanceId = instanceId;
             var rescueDb = scope.ServiceProvider.GetService<TorrentarrDbContext>();

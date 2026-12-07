@@ -30,7 +30,7 @@ import {
   getIssuesSummary,
 } from "./api/client";
 import { webPath } from "./api/urlBase";
-import type { ArrInfo, MetaResponse } from "./api/types";
+import type { ArrInfo, MetaResponse, StatusResponse } from "./api/types";
 import { arrTypeLabel } from "./config/arrSections";
 import { THEME_OPTIONS } from "./utils/theme";
 import { IconImage } from "./components/IconImage";
@@ -225,6 +225,8 @@ function AppShell({
     qbittorrent: false,
   });
   const [configSection, setConfigSection] = useState<ConfigSection>("general");
+  const [clientStatuses, setClientStatuses] =
+    useState<StatusResponse["qbitInstances"]>();
   const [maintenanceSection, setMaintenanceSection] =
     useState<MaintenanceSection>("Shared Settings");
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -235,6 +237,9 @@ function AppShell({
     useState<NavigateTabDetail["configDestination"]>();
   const [manageClientRequest, setManageClientRequest] = useState<{
     id: string;
+  }>();
+  const [qbitProtectionRequest, setQbitProtectionRequest] = useState<{
+    group: NonNullable<NavigateTabDetail["qbitProtection"]>;
   }>();
   const [configDirty, setConfigDirty] = useState(false);
   const [historySelection, setHistorySelection] = useState<{
@@ -289,6 +294,7 @@ function AppShell({
       );
       setNavigationOpen(false);
       setDisplayTrigger(null);
+      if (tabId !== "qbittorrent") setQbitProtectionRequest(undefined);
       tabScroll.current[activeTab] = window.scrollY;
       startTransition(() => {
         setActiveTab(tabId);
@@ -563,6 +569,10 @@ function AppShell({
           setManageClientRequest({ id: detail.manageClientId });
       }
       switchTab(tab);
+      if (tab === "qbittorrent")
+        setQbitProtectionRequest(
+          detail.qbitProtection ? { group: detail.qbitProtection } : undefined,
+        );
       if (tab === "qbittorrent" && (detail.qbitCategory || detail.qbitInstance))
         selectInstance("qbittorrent", detail.qbitInstance ?? "aggregate");
       if (detail.qbitCategory) {
@@ -601,6 +611,7 @@ function AppShell({
       const status = await getStatus();
       const arrs: ArrInfo[] = Array.isArray(status.arrs) ? status.arrs : [];
       const qbitInstances = status.qbitInstances ?? {};
+      setClientStatuses(qbitInstances);
       const nextInstances: Partial<Record<Tab, string[]>> = {
         qbittorrent: Object.keys(qbitInstances).sort(),
       };
@@ -645,7 +656,7 @@ function AppShell({
           : nextTabs,
       );
     } catch {
-      // Silently fail - status is not critical
+      setClientStatuses(undefined);
     }
   }, []);
 
@@ -1548,6 +1559,7 @@ function AppShell({
                 <QbitCategoriesView
                   active={activeTab === "qbittorrent"}
                   selectedInstance={instanceSelections.qbittorrent}
+                  protectionRequest={qbitProtectionRequest}
                   onSelectInstance={(instance) =>
                     selectInstance("qbittorrent", instance)
                   }
@@ -1579,6 +1591,7 @@ function AppShell({
                   section={configSection}
                   onSectionChange={setConfigSection}
                   destination={configDestination}
+                  clientStatuses={clientStatuses}
                 />
               </div>
             ) : null}

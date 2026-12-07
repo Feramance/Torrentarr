@@ -60,6 +60,8 @@ it("shows a missed deadline and an estimated local clearance together", async ()
         reason: "Seeding requirements remain unmet.",
         deadlineRisk: "unachievable",
         deadlineMissed: true,
+        trackerStatus: 2,
+        recoveryExcluded: true,
         estimatedLocalClearance: "2026-12-03T11:00:00Z",
         observedSeedSeconds: 100,
         remainingSeedSeconds: 200,
@@ -72,9 +74,60 @@ it("shows a missed deadline and an estimated local clearance together", async ()
   render(<TorrentAutomationIssues clientId="client" />);
   const item = (await screen.findByText("Still seeding")).parentElement;
   expect(item).toHaveTextContent("The configured deadline has passed.");
+  expect(item).toHaveTextContent("If a recovery manifest owns the hold");
   expect(item).toHaveTextContent(
     /Estimated local clearance .* if seeding continues/,
   );
+});
+
+it("opens the selected client's registration group and shows protected rejections", async () => {
+  const rejected = {
+    clientInstanceId: "client",
+    torrentHash: "rejected",
+    torrentName: "Rejected entry",
+    tracker: "tracker.example",
+    state: "unknown",
+    reason: "Waiting for tracker accounting.",
+    deadlineRisk: "none",
+    trackerRegistrationRejected: true,
+    trackerReviewRequired: true,
+    observedSeedSeconds: 0,
+    remainingSeedSeconds: 200,
+    localEstimate: true,
+  };
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    protection: [
+      rejected,
+      {
+        ...rejected,
+        clientInstanceId: "other",
+        torrentName: "Different client",
+      },
+      {
+        ...rejected,
+        torrentHash: "storage",
+        torrentName: "Storage pause",
+        trackerRegistrationRejected: false,
+        trackerReviewRequired: false,
+        storagePauseRisk: true,
+      },
+    ],
+    recovery: [],
+    inspections: [],
+  });
+  render(
+    <TorrentAutomationIssues
+      clientId="client"
+      protectionRequest={{ group: "registration" }}
+    />,
+  );
+  const item = await screen.findByText("Rejected entry");
+  expect(item.closest("details")).toHaveAttribute("open");
+  expect(item.parentElement).toHaveTextContent(
+    "Preserve the entry and its files",
+  );
+  expect(screen.queryByText("Different client")).not.toBeInTheDocument();
+  expect(screen.queryByText("Storage pause")).not.toBeInTheDocument();
 });
 
 it("counts an emergency storage pause that interrupts HnR obligations", async () => {

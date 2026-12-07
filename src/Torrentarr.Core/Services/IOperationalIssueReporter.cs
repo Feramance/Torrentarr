@@ -21,6 +21,7 @@ public interface IOperationalIssueReporter
     Task ResolveAsync(OperationalIssueReport report, CancellationToken ct = default);
     Task ResolveLocalProtectionAsync(OperationalIssueReport report, CancellationToken ct = default) => ResolveAsync(report, ct);
     Task ConsolidateAsync(OperationalIssueReport report, CancellationToken ct = default) => ResolveAsync(report, ct);
+    Task DeferRoutineTrackerRecoveryAsync(OperationalIssueReport report, CancellationToken ct = default) => ConsolidateAsync(report, ct);
     IReadOnlyList<PendingOperationalIssue> Pending { get; }
 }
 

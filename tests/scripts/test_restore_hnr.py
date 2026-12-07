@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location("restore_hnr", Path(__file__).parents[2] / "scripts/restore_hnr.py")
 r = importlib.util.module_from_spec(spec)
@@ -149,14 +149,24 @@ class RecoveryTests(unittest.TestCase):
             plan = {"data_root": str(root), "client_root": "/torrents", "entries": [entry]}
             config = {"TorrentClient": {"client": {"Host": "client", "Maintenance": {"Enabled": False}, "CategorySeeding": {"RemoveTorrent": -1}}}}
             class API:
-                def __init__(self): self.added = False; self.checking = 0; self.actions = []; self.healthy = False; self.started = False
+                def __init__(self):
+                    self.added = False
+                    self.checking = 0
+                    self.actions = []
+                    self.healthy = False
+                    self.started = False
+                    self.queued = False
+                    self.added_on = 1
+                    self.category = r.RECOVERY_CATEGORY
+                    self.tags = r.HOLD_TAG
                 def request(self, endpoint):
                     if endpoint == "torrents/categories": return {"hnr-recovery": {}}
                     if endpoint.startswith("torrents/info?hashes="):
                         if not self.added: return []
-                        state = "checkingUP" if self.checking == 1 else "stalledUP" if self.started else "stoppedUP"
+                        state = "checkingUP" if self.checking == 1 else "queuedUP" if self.queued else "stalledUP" if self.started else "stoppedUP"
                         if self.checking: self.checking += 1
-                        return [{"hash": meta["hash"], "state": state, "progress": 1, "tracker": "https://tracker.example", "added_on": 1}]
+                        return [{"hash": meta["hash"], "state": state, "progress": 1, "tracker": "https://tracker.example",
+                                 "added_on": self.added_on, "category": self.category, "tags": self.tags}]
                     if endpoint == "torrents/info": return [{"hash": "witness", "tracker": "https://tracker.example"}]
                     if endpoint.startswith("torrents/trackers?"): return [{"tier": 0, "status": 2 if self.healthy else 4, "msg": "" if self.healthy else "Host not found"}]
                     raise AssertionError(endpoint)
@@ -164,22 +174,78 @@ class RecoveryTests(unittest.TestCase):
                 def post(self, endpoint, **kwargs):
                     self.actions.append(endpoint)
                     if endpoint == "torrents/recheck": self.checking = 1
-                    if endpoint == "torrents/start": self.started = True
+                    if endpoint == "torrents/start": self.started = self.queued = True
+                    if endpoint == "torrents/setCategory": self.category = kwargs["category"]
+                    if endpoint == "torrents/removeTags": self.tags = ""
             api = API()
             with patch.object(r, "Client", return_value=api), patch.object(r.time, "sleep"):
                 r.apply_plan(config, plan, root / "manifest.json", stage_only=True)
                 self.assertEqual(entry["status"], "added-stopped")
                 self.assertNotIn("torrents/recheck", api.actions)
                 self.assertNotIn("torrents/start", api.actions)
+                with patch.object(r.time, "monotonic", side_effect=[0, 0, 601]):
+                    r.apply_plan(config, plan, root / "manifest.json")
+                self.assertEqual(entry["status"], "checking")
+                self.assertTrue(entry["recheck_observed"])
                 r.apply_plan(config, plan, root / "manifest.json")
                 self.assertEqual(entry["status"], "waiting-tracker")
+                self.assertEqual(api.actions.count("torrents/recheck"), 1)
                 self.assertNotIn("torrents/start", api.actions)
                 api.healthy = True
                 r.apply_plan(config, plan, root / "manifest.json")
+                self.assertEqual(entry["status"], "queued")
+                api.queued = False
+                api.healthy = False
+                r.apply_plan(config, plan, root / "manifest.json")
+                self.assertEqual(entry["status"], "waiting-tracker")
+                self.assertNotIn("torrents/removeTags", api.actions)
+                api.healthy = True
+                api.added_on = 2
+                r.apply_plan(config, plan, root / "manifest.json")
+                self.assertEqual(entry["blocker"], "recovery-incarnation-changed")
+                self.assertNotIn("torrents/removeTags", api.actions)
+                api.added_on = 1
+                r.apply_plan(config, plan, root / "manifest.json")
                 self.assertEqual(entry["status"], "seeding")
                 r.apply_plan(config, plan, root / "manifest.json")
+                self.assertEqual(api.actions.count("torrents/removeTags"), 1)
+                self.assertEqual(api.category, "radarr")
                 self.assertEqual(api.actions.count("add-stopped"), 1)
+                api.started = False
+                r.apply_plan(config, plan, root / "manifest.json")
+                self.assertEqual(entry["status"], "recovered")
                 self.assertEqual(api.actions.count("torrents/start"), 1)
+
+    def test_legacy_recovery_manual_tag_leaves_torrent_untouched(self):
+        with tempfile.TemporaryDirectory() as temp:
+            manifest = Path(temp) / "manifest.json"
+            api = Mock()
+            api.request.return_value = [{"hash": "hash", "tags": "favorite, QBITRR-IGNORED"}]
+            config = {"TorrentClient": {"client": {"CategorySeeding": {"RemoveTorrent": -1}}}}
+            entry = {"client": "client", "hash": "hash", "status": "queued", "managed_by_recovery": True}
+            with patch.object(r, "Client", return_value=api):
+                r.apply_plan(config, {"entries": [entry]}, manifest)
+            self.assertEqual(entry["status"], "manual-excluded")
+            api.post.assert_not_called()
+            api.add_stopped.assert_not_called()
+
+    def test_release_preserves_preexisting_recovery_tag(self):
+        api = Mock()
+        entry = {"hash": "hash", "category": "radarr", "original_tags": f"{r.HOLD_TAG}, favorite"}
+        api.request.return_value = [{"hash": "hash", "category": "radarr", "tags": f"{r.HOLD_TAG}, favorite"}]
+        r.release_recovery_hold(api, entry, {"category": r.RECOVERY_CATEGORY})
+        api.post.assert_called_once_with("torrents/setCategory", hashes="hash", category="radarr")
+        self.assertTrue(entry["hold_released"])
+
+    def test_release_keeps_hold_when_category_change_is_unconfirmed(self):
+        api = Mock()
+        torrent = {"hash": "hash", "category": r.RECOVERY_CATEGORY, "tags": r.HOLD_TAG}
+        entry = {"hash": "hash", "category": "radarr", "original_tags": ""}
+        api.request.return_value = [torrent]
+        with self.assertRaisesRegex(ValueError, "recovery-hold-unconfirmed"):
+            r.release_recovery_hold(api, entry, torrent)
+        api.post.assert_called_once_with("torrents/setCategory", hashes="hash", category="radarr")
+        self.assertNotIn("hold_released", entry)
 
 
 if __name__ == "__main__": unittest.main()

@@ -196,6 +196,66 @@ beforeEach(() => {
     errors: [],
   });
 });
+it("scopes the maintenance card summary to its client and tool", async () => {
+  const result = {
+    clientInstanceId: "one",
+    operation: "OrphanScan",
+    state: "ready",
+    examined: 1,
+    excluded: 0,
+    uninspectable: 0,
+    actionable: 1,
+    blockedActions: 0,
+  } as const;
+  const run = {
+    runId: "run",
+    clientInstanceIds: ["one", "two"],
+    trigger: "automatic",
+    startedAt: "2026-01-01T00:00:00Z",
+    planned: 1,
+    applied: 1,
+    skipped: 0,
+    failed: 0,
+    blocked: 0,
+    pending: 0,
+    bytesMoved: 0,
+    result: "success",
+    errors: [],
+    diagnostics: [],
+    operationResults: [result],
+  };
+  const nextRun = "2026-01-02T00:00:00Z";
+  status.operations = status.operations?.map((operation) =>
+    operation.operation === "OrphanScan"
+      ? { ...operation, executionMode: "automatic", nextRun }
+      : operation,
+  );
+  status.running = true;
+  status.currentRun = run;
+  vi.mocked(api.getMaintenanceHistory).mockResolvedValue([run]);
+
+  show();
+  await loaded();
+  const tool = within(openTool("Orphan-file cleanup"));
+  expect(tool.getByText("Running", { exact: true })).toBeVisible();
+  expect(tool.getByText("success", { exact: true })).toBeVisible();
+  expect(tool.getByText("Automatic", { selector: "dd" })).toBeVisible();
+  expect(
+    tool.getByText(
+      new Date(nextRun).toLocaleString(undefined, { timeZoneName: "short" }),
+    ),
+  ).toBeVisible();
+  expect(
+    tool.getByRole("button", { name: "Check orphan-file cleanup" }),
+  ).toBeDisabled();
+  expect(tool.getByRole("button", { name: "Shared settings" })).toBeVisible();
+  fireEvent.change(screen.getByRole("combobox", { name: "Torrent client" }), {
+    target: { value: "two" },
+  });
+  expect(tool.queryByText("Running", { exact: true })).not.toBeInTheDocument();
+  expect(tool.getByText("Not run", { exact: true })).toBeVisible();
+});
+
 it("shows the selected category without scanning or mutating", async () => {
   show();
   await loaded();

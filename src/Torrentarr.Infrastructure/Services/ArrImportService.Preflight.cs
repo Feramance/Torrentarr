@@ -92,6 +92,7 @@ public partial class ArrImportService
 
     public async Task<ImportResult> TriggerImportAsync(TorrentInfo torrent, string category, CancellationToken cancellationToken = default)
     {
+        if (torrent.IsAutomationExcluded()) return new() { Message = "Torrent is excluded from automation." };
         using var failureObservation = FailureObservation.Begin();
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
@@ -514,6 +515,7 @@ public partial class ArrImportService
 
     private async Task<ImportRescueOutcome?> ReconcileImportPlanAsync(TorrentInfo torrent, string category, CancellationToken ct, bool allowMissing = false)
     {
+        if (torrent.IsAutomationExcluded()) return ImportRescueOutcome.NotApplicable;
         using var failureObservation = FailureObservation.Begin();
         var key = ImportPlanReceipt.Key(torrent);
         var previous = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefaultAsync(ct);

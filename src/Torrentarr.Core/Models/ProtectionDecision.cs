@@ -13,8 +13,13 @@ public sealed class ProtectionDecision
     public string State { get; set; } = "unknown";
     public string? UnknownReason { get; set; }
     public string? RecoveryStatus { get; set; }
+    public bool RecoveryExcluded { get; set; }
     public DateTimeOffset? NextTrackerRetry { get; set; }
+    public DateTimeOffset? AnnounceCooldownUntil { get; set; }
+    public DateTimeOffset? ExpectedTrackerAnnounce { get; set; }
+    public bool SeedingInProgress { get; set; }
     public bool TrackerReviewRequired { get; set; }
+    public bool TrackerRegistrationRejected { get; set; }
     public string Reason { get; set; } = "Protection evidence is unavailable.";
     public double ObservedSeedSeconds { get; set; }
     public double RemainingSeedSeconds { get; set; }
@@ -122,8 +127,8 @@ public static class TrackerProtectionEvaluator
         var remainingGrace = TimeSpan.FromMinutes(policy.AccountingGraceMinutes);
         if (meets && continuous && observation.EligibleSince is { } eligibleSince && confirmedAt is { } confirmed)
             remainingGrace = TimeSpan.FromTicks(Math.Max(0, (remainingGrace - (confirmed - eligibleSince)).Ticks));
-        if (result.State == "protected" && healthy && required > 0 && completionMode == "time"
-            && IsActivelySeeding(torrent, now))
+        result.SeedingInProgress = result.State == "protected" && healthy && IsActivelySeeding(torrent, now);
+        if (result.SeedingInProgress && required > 0 && completionMode == "time")
             result.EstimatedLocalClearance = now.AddSeconds(result.RemainingSeedSeconds).Add(remainingGrace);
 
         var hours = policy.FulfillmentHours ?? (policy.Policy == "onlyencodes" ? 168 : (double?)null);

@@ -420,7 +420,7 @@ public sealed class TorrentProcessorTests : IDisposable
         var config = new TorrentarrConfig(); config.Settings.Tagless = true;
         config.QBitInstances["qBit-good"] = new() { Host = "fixture", ManagedCategories = ["autobrr"] };
         config.QBitInstances["qBit-missing"] = new() { Host = "fixture", ManagedCategories = ["autobrr"] };
-        var torrent = new TorrentInfo { Hash = "healthy", ClientInstanceId = "qBit-good", Category = "autobrr", Tags = "qBitrr-ignored" };
+        var torrent = new TorrentInfo { Hash = "healthy", ClientInstanceId = "qBit-good", Category = "autobrr", State = "checkingUP" };
         var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
         RegisterTestClient(manager, "qBit-good", new StubQBittorrentClient(torrent));
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config,
@@ -601,7 +601,7 @@ public sealed class TorrentProcessorTests : IDisposable
             Hash = "ignored",
             ClientInstanceId = "qBit",
             Category = "autobrr",
-            Tags = "qBitrr-ignored",
+            State = "checkingUP",
             AddedOn = 1
         };
         _db.OperationalIssues.Add(new()
@@ -632,11 +632,14 @@ public sealed class TorrentProcessorTests : IDisposable
             processingFails ? Times.Never() : Times.Once());
     }
 
-    [Fact]
-    public async Task ObservingIgnoredUnownedTorrent_ResolvesLegacyOwnershipIssue()
+    [Theory]
+    [InlineData(true, "favorite, QBITRR-IGNORED")]
+    [InlineData(false, "qBitrr-ignored")]
+    [InlineData(false, "torrentarr-recovery-hold")]
+    public async Task ExcludedTorrentIsSkippedBeforeTrackerAndSeedingActions(bool tagless, string tags)
     {
         var config = new TorrentarrConfig();
-        config.Settings.Tagless = true;
+        config.Settings.Tagless = tagless;
         config.QBitInstances["qBit"] = new() { ManagedCategories = ["autobrr"] };
         var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
         RegisterTestClient(manager, "qBit", new StubQBittorrentClient(new TorrentInfo
@@ -644,14 +647,17 @@ public sealed class TorrentProcessorTests : IDisposable
             Hash = "ignored",
             QBitInstanceName = "qBit",
             Category = "autobrr",
-            Tags = "qBitrr-ignored"
+            Tags = tags
         }));
         var issues = new Mock<IOperationalIssueReporter>();
+        var seeding = new Mock<ISeedingService>(MockBehavior.Strict);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config,
-            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), issues: issues.Object);
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object, issues: issues.Object);
         await processor.ProcessTorrentAsync("ignored");
-        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.ownership" && r.SubjectId == "ignored"),
-            It.IsAny<CancellationToken>()), Times.Once());
+        (await processor.IsReadyForImportAsync("ignored", "qBit")).Should().BeFalse();
+        seeding.VerifyNoOtherCalls();
+        issues.VerifyNoOtherCalls();
+        (await _db.TorrentLibrary.CountAsync()).Should().Be(0);
     }
 
     [Theory]

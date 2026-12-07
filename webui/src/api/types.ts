@@ -779,13 +779,17 @@ export interface MaintenanceStatus {
     deadlineMissed?: boolean;
     estimatedLocalClearance?: string;
     trackerReviewRequired?: boolean;
+    trackerRegistrationRejected?: boolean;
     latestRecoveryStart?: string;
     latestCompletion?: string;
     estimatedCompletion?: string;
     completionRisk?: string;
     deadlineRisk: string;
     recoveryStatus?: string | null;
+    recoveryExcluded?: boolean;
     nextTrackerRetry?: string | null;
+    expectedTrackerAnnounce?: string | null;
+    seedingInProgress?: boolean;
     nativeStopLimitRisk?: boolean;
     storagePauseRisk?: boolean;
     localEstimate: boolean;
@@ -918,6 +922,7 @@ export interface OperationalIssue {
 }
 export interface OperationalIssueGroup extends OperationalIssue {
   affected: number;
+  hasWarnings?: boolean;
   hasResolvedItems?: boolean;
   examples: OperationalIssue[];
 }

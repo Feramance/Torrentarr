@@ -5256,38 +5256,18 @@ section.maintenance-workspace {
   border-radius: 0 0 4px 4px;
 }
 
-.manage-tool-heading {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem 1rem;
-  align-items: baseline;
-}
-.manage-tool-status {
-  margin-left: auto;
-}
 .manage-group,
 .maintenance-shared {
   display: grid;
   gap: 12px;
   min-width: 0;
 }
-@media (max-width: 600px) {
-  .manage-tool-status {
-    margin-left: 0;
-    flex-basis: 100%;
-  }
-}
-.manage-tool-purpose {
-  flex-basis: 100%;
-  min-width: 0;
-  font-weight: 400;
-}
-
 .maintenance-workspace .manage-toolbar {
   align-items: flex-end;
 }
 .maintenance-workspace .manage-toolbar > .field {
   margin-bottom: 0;
+  min-width: 0;
 }
 
 .issues-view .instance-tabs,
@@ -5326,6 +5306,15 @@ section.maintenance-workspace {
   margin: 8px 0;
   padding: 12px;
 }
+.issue-group {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.65rem;
+}
+.issue-acknowledgment {
+  text-align: right;
+}
 .issue-pagination {
   display: flex;
   align-items: center;
@@ -5334,14 +5323,14 @@ section.maintenance-workspace {
   color: var(--muted);
   font-size: 12px;
 }
-.issue-row > summary {
+.issue-group > details > summary {
   cursor: pointer;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.65rem;
 }
-.issue-row > summary time {
+.issue-group > details > summary time {
   margin-left: auto;
   font-size: 0.85em;
 }
@@ -5419,10 +5408,10 @@ section.maintenance-workspace {
   background: color-mix(in srgb, var(--accent) 8%, var(--surface));
   font-weight: 600;
 }
-.issue-row > summary::before {
+.issue-group > details > summary::before {
   content: "▸";
 }
-.issue-row[open] summary::before {
+.issue-group > details[open] > summary::before {
   content: "▾";
 }
 
@@ -6128,7 +6117,9 @@ pre,
   gap: var(--space);
 }
 
-.config-workspace__layout {
+.config-workspace__layout,
+.maintenance-workspace__body,
+.manage-group {
   grid-template-columns: minmax(0, 1fr);
 }
 
@@ -6143,7 +6134,6 @@ pre,
     .config-section,
     .tracker-card,
     .maintenance-history,
-    .config-overview-card,
     .config-overview-empty
   ) {
   min-width: 0;
@@ -6309,20 +6299,26 @@ body:has(.instance-add-bar) .toasts {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.config-workspace {
+.config-workspace,
+.maintenance-workspace {
   container-type: inline-size;
 }
 
-.config-overview-grid {
+.config-overview-grid,
+.settings-card-group {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: var(--space);
 }
 
-@container (min-width: 42rem) {
-  .config-overview-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+.settings-card-group {
+  gap: 8px;
+}
+
+.settings-card-group__heading {
+  margin: 0;
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
 }
 
 .config-overview-empty {
@@ -6330,26 +6326,54 @@ body:has(.instance-add-bar) .toasts {
   margin: 0;
 }
 
-.config-workspace .config-overview-card {
-  display: grid;
-  align-content: start;
-  gap: 10px;
-  border-block-start-color: var(--nested-divider);
+.config-workspace .config-overview-card,
+.maintenance-workspace .manage-tool {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
   overflow-wrap: anywhere;
 }
 
-.config-overview-card.active {
-  border-block-start-color: var(--section-divider);
-}
-
-.config-overview-card__header {
+.config-workspace .config-overview-card {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: start;
   gap: 12px;
 }
 
-.config-overview-card__meta {
+.config-workspace .config-overview-card.active {
+  border-color: var(--section-divider);
+}
+
+.manage-tool .field-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+}
+
+.manage-tool-heading {
+  display: grid;
+  gap: 8px 24px;
+}
+
+.manage-tool-purpose,
+.manage-tool-heading h2 {
+  margin: 0;
+}
+
+.manage-tool-purpose {
+  grid-column: 1 / -1;
+}
+
+.settings-card-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.config-overview-card__meta,
+.manage-tool-meta {
   display: flex;
   flex-wrap: wrap;
   gap: 2px 12px;
@@ -6358,7 +6382,9 @@ body:has(.instance-add-bar) .toasts {
 
 .config-overview-card h3,
 .config-overview-card dl,
-.config-overview-card dd {
+.config-overview-card dd,
+.settings-card-facts,
+.settings-card-facts dd {
   margin: 0;
 }
 
@@ -6368,19 +6394,45 @@ body:has(.instance-add-bar) .toasts {
 }
 
 .config-overview-card__meta,
-.config-overview-card dt {
+.manage-tool-meta,
+.config-overview-card dt,
+.settings-card-facts dt {
   color: var(--muted);
   font-size: 0.75rem;
 }
 
-.config-overview-card dl {
+.config-overview-card dl,
+.settings-card-facts {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
   gap: 10px 14px;
 }
 
-.config-overview-card dd {
+.config-overview-card dl {
+  grid-column: 1 / -1;
+}
+
+.config-overview-card dd,
+.settings-card-facts dd {
   font-size: 0.875rem;
+}
+
+@container (min-width: 42rem) {
+  .config-workspace .config-overview-card {
+    grid-template-columns: minmax(150px, 210px) minmax(0, 1fr) auto;
+    column-gap: 24px;
+  }
+  .config-overview-card > button {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .config-overview-card dl {
+    grid-column: 2;
+    grid-row: 1;
+  }
+  .manage-tool-heading {
+    grid-template-columns: minmax(150px, 210px) minmax(0, 1fr);
+  }
 }
 
 .config-overview-enabled {

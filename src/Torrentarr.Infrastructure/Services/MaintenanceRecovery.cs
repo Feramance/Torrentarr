@@ -89,7 +89,7 @@ public static class MaintenanceRecovery
 
     internal static bool CanParkDownload(TorrentInfo torrent) => torrent.State is "downloading" or "stalledDL" or "metaDL"
         && !torrent.SuperSeeding
-        && !torrent.Tags.Split(',', StringSplitOptions.TrimEntries).Contains("qBitrr-ignored", StringComparer.OrdinalIgnoreCase);
+        && !torrent.IsAutomationExcluded();
     public static bool HealthyTracker(IEnumerable<TorrentTracker> trackers) => trackers.Any(t => t.Tier >= 0 && t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg));
     public static RecoveryIncident Read(TorrentarrDbContext db, TorrentInfo torrent, string kind)
     {
@@ -229,6 +229,7 @@ public static class MaintenanceRecovery
             var hash = record.Key.Split('|')[1];
             if (!active.Contains(hash)) { db.MaintenanceState.Remove(record); continue; }
             var torrent = torrents.First(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+            if (torrent.IsAutomationExcluded()) continue;
             torrent.ClientInstanceId = client;
             // Keep completed evidence until category exit, without holding an active recheck claim.
             if (Read(db, torrent, "ExplicitRecheck").Stage is "requested" or "checking")

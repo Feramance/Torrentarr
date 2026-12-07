@@ -53,6 +53,7 @@ public sealed class OperationalIssueMonitorTests
         }).ToArray();
         var issue = OperationalIssueMonitor.ProtectionIssues(decisions).Should().ContainSingle().Subject;
         issue.Code.Should().Be("automation.protection");
+        issue.Severity.Should().Be("warning");
         issue.SubjectType.Should().Be("tracker");
         issue.SubjectId.Should().Be("tracker.example");
         issue.Evidence!.AffectedTorrents.Should().Be(16);
@@ -61,6 +62,45 @@ public sealed class OperationalIssueMonitorTests
         decisions[0].NativeStopLimitRisk = true;
         OperationalIssueMonitor.ProtectionIssues(decisions).Should().ContainSingle().Which.Evidence!.AffectedTorrents.Should().Be(16,
             "independent native stop risks must not be hidden by tracker accounting failures");
+    }
+
+    [Fact]
+    public void RoutineTrackerRecoveryStaysInAutomationWhileIndependentRisksRemainActionable()
+    {
+        var seeding = new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "seeding",
+            Tracker = "tracker.example",
+            State = "protected",
+            TrackerStatus = 2,
+            DeadlineMissed = true,
+            DeadlineRisk = "unachievable",
+            SeedingInProgress = true
+        };
+        OperationalIssueMonitor.ProtectionIssues([seeding]).Should().BeEmpty();
+        seeding.NativeStopLimitRisk = true;
+        OperationalIssueMonitor.ProtectionIssues([seeding]).Should().ContainSingle();
+
+        var throttled = new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "limited",
+            Tracker = "tracker.example",
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed",
+            TrackerStatus = 5,
+            TrackerMessage = "Please respect the min interval.",
+            DeadlineRisk = "unachievable",
+            AnnounceCooldownUntil = DateTimeOffset.UtcNow.AddMinutes(5)
+        };
+        OperationalIssueMonitor.TrackerAccountingIssues([throttled]).Should().BeEmpty();
+        OperationalIssueMonitor.ProtectionIssues([throttled]).Should().BeEmpty();
+        throttled.AnnounceCooldownUntil = DateTimeOffset.UtcNow.AddMinutes(-1);
+        OperationalIssueMonitor.TrackerAccountingIssues([throttled]).Should().ContainSingle().Which.Severity.Should().Be("warning");
+        throttled.TrackerMessage = "unregistered torrent";
+        throttled.AnnounceCooldownUntil = DateTimeOffset.UtcNow.AddMinutes(5);
+        OperationalIssueMonitor.TrackerAccountingIssues([throttled]).Should().ContainSingle().Which.Code.Should().Be("automation.tracker-registration");
     }
 
     [Fact]

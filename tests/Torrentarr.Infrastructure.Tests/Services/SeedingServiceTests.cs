@@ -134,6 +134,31 @@ public class SeedingServiceTests
     }
 
     [Fact]
+    public async Task TrackerRulesOnlyCreateAndAssignNonReservedTags()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new()
+        {
+            Trackers = [new() { Uri = "https://tracker.example/announce", AddTags = ["QBITRR-IGNORED, tracker-tag", "torrentarr-recovery-hold"] }]
+        };
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTagsAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        client.Setup(c => c.CreateTagsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        client.Setup(c => c.GetTorrentTrackersAsync("hash", It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
+        (await service.EnsureAllTrackerTagsExistAsync()).Should().BeTrue();
+        await service.ApplyTrackerActionsForTorrentAsync(new() { ClientInstanceId = "client", Hash = "hash" });
+        client.Verify(c => c.CreateTagsAsync(It.Is<List<string>>(tags => tags.Count == 1 && tags[0] == "tracker-tag"), It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.Is<List<string>>(tags => tags.Count == 1 && tags[0] == "tracker-tag"), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
     public async Task ProtectedTorrent_DoesNotApplyConfiguredTrackerRemoval()
     {
         var config = new TorrentarrConfig();
@@ -342,7 +367,7 @@ public class SeedingServiceTests
         var decision = await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.RejectedByAllowlist);
         decision.IsExpectedPolicyDeferral().Should().BeTrue("refusing removal is expected; the tracker incident reports the deadline risk");
         decision.Allowed.Should().BeFalse();
-        OperationalIssueMonitor.ProtectionIssues([protection]).Should().ContainSingle().Which.Severity.Should().Be("error");
+        OperationalIssueMonitor.ProtectionIssues([protection]).Should().ContainSingle().Which.Severity.Should().Be("warning");
         decision.Blockers.Should().Contain(b => b.Code == "hnr.protected.deadline-unachievable");
         decision.Reason.Should().Contain("Locally observed seed=0s").And.Contain("deadline risk=unachievable");
     }

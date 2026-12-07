@@ -60,9 +60,19 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client) : ITorrentC
     public Task<bool> ResumeTorrentAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.ResumeTorrentAsync(hash, ct));
     public Task<bool> SetCategoryAsync(List<string> hashes, string category, CancellationToken ct = default) => UseAsync(() => client.SetCategoryAsync(hashes, category, ct));
     public Task<Dictionary<string, TorrentClientCategory>> GetCategoriesAsync(CancellationToken ct = default) => UseAsync(() => client.GetCategoriesAsync(ct));
-    public Task<bool> AddTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default) => UseAsync(() => client.AddTagsAsync(hashes, tags, ct));
-    public Task<bool> RemoveTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default) => UseAsync(() => client.RemoveTagsAsync(hashes, tags, ct));
-    public Task<bool> CreateTagsAsync(List<string> tags, CancellationToken ct = default) => UseAsync(() => client.CreateTagsAsync(tags, ct));
+    public Task<bool> AddTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default)
+        => UpdateTagsAsync(tags, allowed => client.AddTagsAsync(hashes, allowed, ct));
+    public Task<bool> RemoveTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default)
+        => UpdateTagsAsync(tags, allowed => client.RemoveTagsAsync(hashes, allowed, ct));
+    public Task<bool> CreateTagsAsync(List<string> tags, CancellationToken ct = default)
+        => UpdateTagsAsync(tags, allowed => client.CreateTagsAsync(allowed, ct));
+
+    private Task<bool> UpdateTagsAsync(List<string> tags, Func<List<string>, Task<bool>> request)
+    {
+        var allowed = tags.SelectMany(tag => tag.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            .Where(tag => !TorrentInfo.IsReservedAutomationTag(tag)).ToList();
+        return allowed.Count == 0 ? Task.FromResult(true) : UseAsync(() => request(allowed));
+    }
     public Task<List<string>> GetTagsAsync(CancellationToken ct = default) => UseAsync(() => client.GetTagsAsync(ct));
     public Task<List<TorrentTracker>> GetTorrentTrackersAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentTrackersAsync(hash, ct));
     public Task<TorrentPropertiesRecord?> GetTorrentPropertiesAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentPropertiesAsync(hash, ct));

@@ -21,8 +21,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-HOLD_TAG = "qBitrr-ignored"
+MANUAL_IGNORE_TAG = "qBitrr-ignored"
+HOLD_TAG = "torrentarr-recovery-hold"
 RECOVERY_CATEGORY = "hnr-recovery"
+CHECKING_STATES = ("checkingResumeData", "checkingDL", "checkingUP")
 
 
 def atomic_json(path, value):
@@ -42,6 +44,10 @@ def host(value):
     if result == "tleechreload.org" or result.endswith(".tleechreload.org"):
         result = result[:-len("tleechreload.org")] + "torrentleech.org"
     return result
+
+
+def has_tag(tags, name):
+    return any(tag.strip().casefold() == name.casefold() for tag in (tags or "").split(","))
 
 
 def matches(actual, configured):
@@ -288,7 +294,8 @@ def make_plan(config, db_path, archive, data_root, client_root):
             for rule in matched:
                 counts[rule.get("Name", rule.get("URI"))] = counts.get(rule.get("Name", rule.get("URI")), 0) + 1
             # Running torrents do not need re-adding, moving, checking, or restarting.
-            if torrent and torrent["state"] not in ("missingFiles", "error", "stoppedDL", "pausedDL", "stoppedUP", "pausedUP"):
+            manually_excluded = torrent and has_tag(torrent.get("tags", ""), MANUAL_IGNORE_TAG)
+            if torrent and not manually_excluded and torrent["state"] not in ("missingFiles", "error", "stoppedDL", "pausedDL", "stoppedUP", "pausedUP"):
                 continue
             category = torrent.get("category", "") if torrent else library.get((client_id.upper(), h), "")
             save = torrent.get("save_path") if torrent else categories.get(category, {}).get("savePath")
@@ -299,7 +306,9 @@ def make_plan(config, db_path, archive, data_root, client_root):
                      "original_tags": torrent.get("tags", "") if torrent else "", "status": "planned", "evidence": "live-stopped-or-missing" if torrent else "historical-unverified",
                      "metadata_path": meta.get("metadata_path") if meta else None, "metadata_digest": meta.get("digest") if meta else None,
                      "name": meta.get("name") if meta else torrent.get("name") if torrent else h}
-            if not meta:
+            if manually_excluded:
+                entry["status"] = "manual-excluded"
+            elif not meta:
                 entry["status"] = "missing-metadata"
             elif not save:
                 entry["status"] = "unknown-save-path"
@@ -447,6 +456,35 @@ def current(api, torrent_hash):
     return next((t for t in rows if t["hash"].lower() == torrent_hash.lower()), None)
 
 
+def same_recovery_incarnation(entry, torrent):
+    added_on = entry.get("restored_added_on")
+    return bool(torrent) and isinstance(added_on, int) and added_on > 0 and torrent.get("added_on") == added_on
+
+
+def release_recovery_hold(api, entry, torrent):
+    if has_tag(torrent.get("tags", ""), MANUAL_IGNORE_TAG):
+        raise ValueError("manual-excluded")
+    category = torrent.get("category")
+    expected_category = category
+    if category == RECOVERY_CATEGORY and entry.get("category_known", True):
+        expected_category = entry["category"]
+        api.post("torrents/setCategory", hashes=entry["hash"], category=expected_category)
+    elif category not in (RECOVERY_CATEGORY, entry["category"]):
+        raise ValueError("recovery-category-changed")
+    verified = current(api, entry["hash"])
+    if not verified or verified.get("added_on") != torrent.get("added_on") or verified.get("category") != expected_category:
+        raise ValueError("recovery-hold-unconfirmed")
+    if has_tag(verified.get("tags", ""), MANUAL_IGNORE_TAG):
+        raise ValueError("manual-excluded")
+    if not has_tag(entry.get("original_tags", ""), HOLD_TAG) and has_tag(verified.get("tags", ""), HOLD_TAG):
+        api.post("torrents/removeTags", hashes=entry["hash"], tags=HOLD_TAG)
+        final = current(api, entry["hash"])
+        if (not final or final.get("added_on") != torrent.get("added_on") or final.get("category") != expected_category
+                or has_tag(final.get("tags", ""), HOLD_TAG)):
+            raise ValueError("recovery-hold-unconfirmed")
+    entry["hold_released"] = True
+
+
 def storage_reserve(settings, save_path, minimum):
     reserve = minimum
     for monitor in settings.get("FreeSpace", []):
@@ -472,18 +510,35 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
             continue
         api = apis[entry["client"]]
         try:
+            torrent = current(api, entry["hash"])
+            if torrent and has_tag(torrent.get("tags", ""), MANUAL_IGNORE_TAG):
+                entry["status"] = "manual-excluded"
+                continue
             local_path(entry["save_path"], plan["client_root"], plan["data_root"])
             raw = Path(entry["metadata_path"]).read_bytes()
             meta = metadata(raw)
             if entry["hash"] not in (meta["hash"], meta.get("v2_hash")) or meta["digest"] != entry["metadata_digest"] or not meta["private"]:
                 raise ValueError("metadata-identity-changed")
-            torrent = current(api, entry["hash"])
             if torrent and not entry.get("managed_by_recovery") and torrent["state"] not in ("missingFiles", "error", "stoppedDL", "pausedDL", "stoppedUP", "pausedUP"):
                 entry["status"] = "already-running"
                 continue
-            if torrent and entry.get("managed_by_recovery") and (entry["status"] == "queued" and torrent["state"] == "queuedUP" or entry["status"] == "seeding" and torrent["state"] in ("stalledUP", "uploading", "forcedUP")):
-                entry["status"] = "queued" if torrent["state"] == "queuedUP" else "seeding"
-                continue
+            if entry.get("managed_by_recovery") and "restored_added_on" in entry and not same_recovery_incarnation(entry, torrent):
+                raise ValueError("recovery-incarnation-changed")
+            if torrent and entry.get("managed_by_recovery"):
+                if entry.get("hold_released"):
+                    if torrent["state"] not in ("stalledUP", "uploading", "forcedUP"):
+                        entry["status"] = "recovered"
+                    continue
+                if torrent["state"] == "queuedUP":
+                    entry["status"] = "queued"
+                    continue
+                if torrent["state"] in ("stalledUP", "uploading", "forcedUP"):
+                    if not stage_only and same_recovery_incarnation(entry, torrent) and torrent.get("progress") == 1 and tracker_health(api, entry["hash"]):
+                        release_recovery_hold(api, entry, torrent)
+                        entry["status"] = "seeding"
+                    else:
+                        entry["status"] = "waiting-tracker"
+                    continue
             if not torrent:
                 categories = api.request("torrents/categories")
                 if RECOVERY_CATEGORY not in categories:
@@ -519,26 +574,41 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
                 entry["original_limits"] = {k: torrent.get(k) for k in ("ratio_limit", "seeding_time_limit", "inactive_seeding_time_limit")}
                 entry["restored_added_on"] = torrent.get("added_on")
                 atomic_json(manifest, plan)
-            required_reserve = storage_reserve(settings_by_client[entry["client"]], entry["save_path"], reserve)
-            stage_library_files(entry, plan, library_roots, required_reserve, meta)
-            set_unlimited(api, torrent)
+            pending_recheck = entry["status"] == "checking" and (
+                entry.get("recheck_observed", False) or torrent["state"] in CHECKING_STATES
+            )
+            if not pending_recheck:
+                required_reserve = storage_reserve(settings_by_client[entry["client"]], entry["save_path"], reserve)
+                stage_library_files(entry, plan, library_roots, required_reserve, meta)
+                set_unlimited(api, torrent)
             if stage_only:
-                entry["status"] = "missing-content" if entry.get("missing_files") else "added-stopped"
+                if not pending_recheck:
+                    entry["status"] = "missing-content" if entry.get("missing_files") else "added-stopped"
                 continue
             if entry.get("missing_files"):
                 entry["status"] = "missing-content"
                 continue
             if entry["status"] not in ("waiting-tracker", "queued", "seeding"):
-                entry["status"] = "checking"
-                atomic_json(manifest, plan)
-                api.post("torrents/recheck", hashes=entry["hash"])
-                deadline = time.monotonic() + 600
-                checking_seen = False
+                checking_seen = bool(pending_recheck)
+                if checking_seen:
+                    entry["recheck_observed"] = True
+                    atomic_json(manifest, plan)
+                else:
+                    entry["status"] = "checking"
+                    entry["recheck_observed"] = False
+                    atomic_json(manifest, plan)
+                    api.post("torrents/recheck", hashes=entry["hash"])
                 requested_at = time.monotonic()
-                while time.monotonic() < deadline:
+                while time.monotonic() < requested_at + 600:
                     torrent = current(api, entry["hash"])
-                    checking = torrent and torrent["state"] in ("checkingResumeData", "checkingDL", "checkingUP")
-                    checking_seen |= bool(checking)
+                    if not same_recovery_incarnation(entry, torrent):
+                        raise ValueError("recovery-incarnation-changed")
+                    if has_tag(torrent.get("tags", ""), MANUAL_IGNORE_TAG):
+                        raise ValueError("manual-excluded")
+                    checking = torrent["state"] in CHECKING_STATES
+                    if checking and not checking_seen:
+                        checking_seen = entry["recheck_observed"] = True
+                        atomic_json(manifest, plan)
                     if checking_seen and not checking:
                         break
                     if not checking_seen and time.monotonic() - requested_at > 20:
@@ -558,7 +628,11 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
                 entry["status"] = "waiting-tracker"
             # No download may start: all files must still be present and fully checked.
             torrent = current(api, entry["hash"])
-            if not torrent or torrent.get("progress", 0) < 1:
+            if not same_recovery_incarnation(entry, torrent):
+                raise ValueError("recovery-incarnation-changed")
+            if has_tag(torrent.get("tags", ""), MANUAL_IGNORE_TAG):
+                raise ValueError("manual-excluded")
+            if torrent.get("progress", 0) < 1:
                 entry["status"] = "missing-content"
                 continue
             # DNS must already work for another torrent on each configured tracker host.
@@ -583,17 +657,25 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
                 api.post("torrents/stop", hashes=entry["hash"])
                 entry["status"] = "waiting-tracker"
                 continue
-            if entry.get("category_known", True):
-                api.post("torrents/setCategory", hashes=entry["hash"], category=entry["category"])
-            if not any(tag.strip().casefold() == HOLD_TAG.casefold() for tag in entry.get("original_tags", "").split(",")):
-                api.post("torrents/removeTags", hashes=entry["hash"], tags=HOLD_TAG)
             torrent = current(api, entry["hash"])
-            entry["status"] = "queued" if torrent and torrent["state"] == "queuedUP" else "seeding" if torrent and torrent["state"] in ("stalledUP", "uploading", "forcedUP") else "verify-state"
+            if not same_recovery_incarnation(entry, torrent) or torrent.get("progress") != 1:
+                raise ValueError("recovery-incarnation-changed")
+            if torrent["state"] == "queuedUP":
+                entry["status"] = "queued"
+            elif torrent["state"] in ("stalledUP", "uploading", "forcedUP"):
+                release_recovery_hold(api, entry, torrent)
+                entry["status"] = "seeding"
+            else:
+                entry["status"] = "waiting-tracker"
         except Exception as error:
+            if str(error) == "manual-excluded":
+                entry["status"] = "manual-excluded"
+                continue
             # Never print exception text: HTTP errors may include private announce URLs.
             entry["status"] = "error"
             entry["error"] = type(error).__name__
-            if str(error) in {"storage-reserve", "destination-conflict", "metadata-identity-changed"}:
+            if str(error) in {"storage-reserve", "destination-conflict", "metadata-identity-changed",
+                              "recovery-incarnation-changed", "recovery-category-changed", "recovery-hold-unconfirmed"}:
                 entry["blocker"] = str(error)
             elif isinstance(error, urllib.error.HTTPError):
                 entry["blocker"] = "client-http-" + str(error.code)

@@ -17,7 +17,7 @@ public class SeedingService : ISeedingService
 {
     private const string AllowedSeedingTag = "qBitrr-allowed_seeding";
     private const string FreeSpacePausedTag = "qBitrr-free_space_paused";
-    private const string IgnoredTag = "qBitrr-ignored";
+    private const string IgnoredTag = TorrentInfo.ManualIgnoreTag;
     private const string HnrActiveTag = "qBitrr-hnr_active";
 
     private static readonly HashSet<string> DeadTrackerKeywords = new(StringComparer.OrdinalIgnoreCase)
@@ -596,8 +596,8 @@ public class SeedingService : ISeedingService
                 }
             }
             var tags = torrent.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-            if (tags.Contains(IgnoredTag))
-                Block("torrent.protected-tag", $"Blocking tag '{IgnoredTag}' is present", "Review the ignore policy before removing its tag.");
+            if (torrent.IsAutomationExcluded())
+                Block("torrent.protected-tag", "Torrent is excluded from automation", "Review the torrent’s tags in qBittorrent.");
             if (tags.Contains(FreeSpacePausedTag))
                 Block("torrent.free-space-paused", $"Blocking tag '{FreeSpacePausedTag}' is present", "Wait for the free-space policy to resume the torrent.");
             if (torrent.SuperSeeding || torrent.State.Equals("forcedUP", StringComparison.OrdinalIgnoreCase))
@@ -881,6 +881,11 @@ public class SeedingService : ISeedingService
 
         foreach (var (instanceName, client, torrent) in completedByInstance)
         {
+            if (torrent.IsAutomationExcluded())
+            {
+                result.TorrentsProtected++;
+                continue;
+            }
             using var logScope = _logger.BeginScope(new Dictionary<string, object>
             {
                 ["ClientInstance"] = instanceName,
@@ -908,7 +913,7 @@ public class SeedingService : ISeedingService
                 var current = (await client.GetTorrentsAsync(cancellationToken: cancellationToken))
                     .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
                 if (current != null) current.ClientInstanceId = instanceName;
-                var sameCandidate = imported && current != null && SameRemovalCandidate(torrent, current);
+                var sameCandidate = imported && current != null && !current.IsAutomationExcluded() && SameRemovalCandidate(torrent, current);
                 var intent = RetirementGuard.Intent(_config, torrent);
                 if (sameCandidate && await CanDeleteTorrentForIntentAsync(current!, intent, "final seeding removal", cancellationToken)
                     && !FailedTorrentReceipt.BlocksRemoval(_dbContext, current!)
@@ -987,7 +992,7 @@ public class SeedingService : ISeedingService
                 foreach (var torrent in torrents) torrent.QBitInstanceName = instanceName;
                 var completedTorrents = torrents.Where(t =>
                     t.Progress >= 1.0 &&
-                    !HasTag(t, IgnoredTag) &&
+                    !t.IsAutomationExcluded() &&
                     !HasTag(t, FreeSpacePausedTag)
                 ).ToList();
 
@@ -1003,8 +1008,8 @@ public class SeedingService : ISeedingService
                     }
                 }
 
-                // §3.1 / §3.2: Tracker actions + message scanning — run on all torrents
-                foreach (var torrent in torrents)
+                // §3.1 / §3.2: Tracker actions and message scanning for managed torrents.
+                foreach (var torrent in torrents.Where(t => !t.IsAutomationExcluded()))
                 {
                     if (skip.Contains(torrent.Hash)) continue;
                     try
@@ -1044,6 +1049,7 @@ public class SeedingService : ISeedingService
 
     internal async Task ReconcileProtectionLimitsFromDecisionsAsync(TorrentInfo torrent, IReadOnlyList<ProtectionDecision> decisions, CancellationToken ct)
     {
+        if (torrent.IsAutomationExcluded()) return;
         var client = GetClient(torrent);
         if (client == null || !client.Capabilities.PerTorrentLimits || _config.Revision != _config.LatestRevision) return;
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "native-limits");
@@ -1083,6 +1089,7 @@ public class SeedingService : ISeedingService
     /// </summary>
     public async Task ApplySeedingLimitsAsync(TorrentInfo torrent, CancellationToken cancellationToken = default)
     {
+        if (torrent.IsAutomationExcluded()) return;
         var client = GetClient(torrent);
         if (client == null || !client.Capabilities.PerTorrentLimits) return;
 
@@ -1258,7 +1265,8 @@ public class SeedingService : ISeedingService
                         new TorrentInfo { ClientInstanceId = id, Category = pair.Value.Category }))
                     .SelectMany(pair => TrackerRules.ForIntegration(_config, pair.Key, pair.Value)))
                 .SelectMany(rule => rule.AddTags).Where(tag => !string.IsNullOrWhiteSpace(tag))
-                .Select(tag => tag.Trim()).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                .SelectMany(tag => tag.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                .Where(tag => !TorrentInfo.IsReservedAutomationTag(tag)).ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (tags.Count == 0) continue;
             try
             {
@@ -1287,6 +1295,7 @@ public class SeedingService : ISeedingService
     /// </summary>
     public async Task ApplyTrackerActionsForTorrentAsync(TorrentInfo torrent, CancellationToken cancellationToken = default)
     {
+        if (torrent.IsAutomationExcluded()) return;
         var client = _qbitManager.GetClient(torrent.QBitInstanceName);
         if (client == null) return;
 
@@ -1403,7 +1412,7 @@ public class SeedingService : ISeedingService
             // AddTags: active tracker match → queue user-defined tags
             if (cfg.AddTags.Count > 0 && isPresent)
             {
-                foreach (var tag in cfg.AddTags)
+                foreach (var tag in cfg.AddTags.SelectMany(value => value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)))
                     tagsToAdd.Add(tag);
             }
 
@@ -1417,7 +1426,7 @@ public class SeedingService : ISeedingService
         }
 
         // Apply new tags (only add, never remove — qBitrr pattern)
-        var newTags = tagsToAdd.Where(t => !existingTagSet.Contains(t)).ToList();
+        var newTags = tagsToAdd.Where(t => !existingTagSet.Contains(t) && !TorrentInfo.IsReservedAutomationTag(t)).ToList();
         if (client.Capabilities.Tags && newTags.Count > 0)
         {
             _logger.LogInformation("AddTags: adding {Tags} to [{Name}]", string.Join(", ", newTags), torrent.Name);
@@ -1433,6 +1442,7 @@ public class SeedingService : ISeedingService
     /// </summary>
     internal async Task ObserveTrackerIssueAsync(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers, CancellationToken ct)
     {
+        if (torrent.IsAutomationExcluded()) return;
         var issueKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-issue");
         var client = _config.GetTorrentClient(torrent.ClientInstanceId);
         var matchesCleanup = client != null && trackers.Any(t => MaintenanceRecovery.MatchesUnregistered(t, client.Maintenance.Unregistered));
@@ -1523,6 +1533,7 @@ public class SeedingService : ISeedingService
         TorrentInfo torrent,
         CancellationToken ct)
     {
+        if (torrent.IsAutomationExcluded()) return;
         var trackers = await client.GetTorrentTrackersAsync(torrent.Hash, ct);
         await ObserveTrackerIssueAsync(torrent, trackers, ct);
         // Determine effective RemoveTrackerWithMessage and RemoveDeadTrackers from Arr config

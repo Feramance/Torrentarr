@@ -37,6 +37,57 @@ public sealed class OperationalIssueEndpointTests
     }
 
     [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
+    public async Task DismissalHidesOnlyCurrentWarningsAndSurvivesRepeatedObservations(string prefix)
+    {
+        using var factory = new IssueFactory();
+        using var client = factory.CreateClientWithApiToken();
+        var reporter = factory.Services.GetRequiredService<IOperationalIssueReporter>();
+        var warning = new OperationalIssueReport("test.dismissal", "automation", "Test warning", "Impact", "Remediation",
+            ClientInstance: "qBit-General", SubjectId: "warning", Severity: "warning");
+        var second = warning with { SubjectId = "second" };
+        var error = warning with { SubjectId = "error", Severity = "error" };
+        await reporter.ReportAsync(warning);
+        await reporter.ReportAsync(second);
+        await reporter.ReportAsync(error);
+        factory.Clock.Advance();
+
+        async Task<JsonElement> Group(string state) =>
+            (await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state={state}&q=Test%20warning"))
+            .GetProperty("items")[0];
+        var id = (await Group("active")).GetProperty("id").GetInt64();
+        var route = $"{prefix}/issues/{id}/dismissal";
+        async Task SetDismissed(bool dismissed) =>
+            (await client.PutAsJsonAsync(route, new { dismissed })).StatusCode.Should().Be(HttpStatusCode.NoContent);
+
+        await SetDismissed(true);
+        (await Group("active")).GetProperty("severity").GetString().Should().Be("error");
+        (await Group("active")).GetProperty("affected").GetInt32().Should().Be(1);
+        (await Group("dismissed")).GetProperty("affected").GetInt32().Should().Be(2);
+        var detail = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues/{id}?state=dismissed");
+        detail.GetProperty("total").GetInt32().Should().Be(2);
+        var summary = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues/summary");
+        summary.GetProperty("counts").EnumerateArray().Single(item => item.GetProperty("code").GetString() == warning.Code)
+            .GetProperty("affected").GetInt32().Should().Be(1);
+
+        await reporter.ReportAsync(warning);
+        (await Group("dismissed")).GetProperty("affected").GetInt32().Should().Be(2);
+        await SetDismissed(false);
+        (await Group("active")).GetProperty("affected").GetInt32().Should().Be(3);
+        await SetDismissed(true);
+        await reporter.ReportAsync(warning with { Severity = "error" });
+        (await Group("active")).GetProperty("affected").GetInt32().Should().Be(2);
+        (await Group("dismissed")).GetProperty("affected").GetInt32().Should().Be(1);
+
+        await reporter.ResolveAsync(second);
+        factory.Clock.Advance(1);
+        await reporter.ReportAsync(second);
+        factory.Clock.Advance();
+        (await Group("active")).GetProperty("affected").GetInt32().Should().Be(3);
+    }
+
+    [Theory]
     [InlineData(TorrentRemovalIntent.RejectedByAllowlist, false)]
     [InlineData(TorrentRemovalIntent.StalledDownload, false)]
     [InlineData(TorrentRemovalIntent.StalledDownload, true)]

@@ -18,7 +18,7 @@ const maintenance: Record<string, Guidance> = {
     "Torrentarr couldn’t find files at their mapped paths",
     "The preview could not verify these files on the local filesystem. Operations that need local file evidence may be incomplete.",
     "Check that each example file is selected and fully downloaded in the torrent client.",
-    "For completed files, compare the client path with the path Torrentarr checked. Verify that the path mapping and mount make that file visible inside Torrentarr.",
+    "For completed files, compare the exact paths, including trailing spaces in directory names. Verify that the path mapping and mount make the file visible inside Torrentarr.",
   ),
   "missing-mapping": preview(
     "A required path mapping is missing",

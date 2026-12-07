@@ -2528,8 +2528,8 @@ class ProcessOrchestratorService : BackgroundService
                 var recoveryDb = recoveryScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
                 var allTorrents = await client.GetTorrentsAsync(cancellationToken: cancellationToken);
                 MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, _config.Settings.RecheckCategory);
-                var failedTorrents = allTorrents.Where(t => t.Category.Equals(_config.Settings.FailedCategory, StringComparison.OrdinalIgnoreCase)).ToList();
-                var recheckTorrents = allTorrents.Where(t => t.Category.Equals(_config.Settings.RecheckCategory, StringComparison.OrdinalIgnoreCase)).ToList();
+                var failedTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && t.Category.Equals(_config.Settings.FailedCategory, StringComparison.OrdinalIgnoreCase)).ToList();
+                var recheckTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && t.Category.Equals(_config.Settings.RecheckCategory, StringComparison.OrdinalIgnoreCase)).ToList();
                 _specialCategoryCounts[instanceName] = (failedTorrents.Count, recheckTorrents.Count);
                 foreach (var torrent in failedTorrents)
                 {
@@ -2634,7 +2634,7 @@ class ProcessOrchestratorService : BackgroundService
 
                 foreach (var t in torrents)
                 {
-                    if (t.Tags?.Contains("qBitrr-ignored", StringComparison.OrdinalIgnoreCase) == true)
+                    if (t.IsAutomationExcluded())
                         continue;
                     t.QBitInstanceName = instanceName;
                     await seeding.ApplyTrackerActionsForTorrentAsync(t, cancellationToken);
@@ -2682,7 +2682,7 @@ class ProcessOrchestratorService : BackgroundService
                 }
 
                 torrentList = torrentList
-                    .Where(t => !string.IsNullOrEmpty(t.Category) && managedCategories.Contains(t.Category))
+                    .Where(t => !t.IsAutomationExcluded() && !string.IsNullOrEmpty(t.Category) && managedCategories.Contains(t.Category))
                     .ToList();
                 foreach (var t in torrentList)
                     t.QBitInstanceName = instanceName;

@@ -20,6 +20,7 @@ import { useToast } from "../context/ToastContext";
 import { useInterval } from "../hooks/useInterval";
 import { isSeedingState } from "../utils/qbitTorrentDisplay";
 import { TorrentAutomationIssues } from "../components/TorrentAutomationIssues";
+import type { NavigateTabDetail } from "../utils/navigateTab";
 import { ArrCatalogBodyChrome } from "./arrCatalog/ArrCatalogBodyChrome";
 
 function formatBytes(bytes: number): string {
@@ -155,12 +156,16 @@ function filterCategories(
 
 interface QbitCategoriesViewProps extends InstanceSelectionProps {
   active: boolean;
+  protectionRequest?: {
+    group: NonNullable<NavigateTabDetail["qbitProtection"]>;
+  };
 }
 
 export function QbitCategoriesView({
   active,
   selectedInstance,
   onSelectInstance,
+  protectionRequest,
 }: QbitCategoriesViewProps): JSX.Element {
   const [instances, setInstances] = useState<string[]>([]);
   const [selection, setSelection] = useInstanceSelection({
@@ -688,7 +693,10 @@ export function QbitCategoriesView({
                 </p>
               </div>
             )}
-            <TorrentAutomationIssues clientId={selection} />
+            <TorrentAutomationIssues
+              clientId={selection}
+              protectionRequest={active ? protectionRequest : undefined}
+            />
             <ArrCatalogBodyChrome
               summaryLine={summaryLine}
               onRefresh={handleRefresh}

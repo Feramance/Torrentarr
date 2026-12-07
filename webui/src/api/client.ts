@@ -1033,6 +1033,19 @@ export async function getIssuesSummary(): Promise<
 > {
   return fetchJson("/web/issues/summary");
 }
+export async function setIssueGroupDismissal(id: number, dismissed: boolean) {
+  await fetchWithAuthRetry(
+    `/web/issues/${id}/dismissal`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dismissed }),
+    },
+    async (response) => {
+      if (!response.ok) await handleJson(response);
+    },
+  );
+}
 export async function getIssueDetails(
   id: number,
   page = 0,

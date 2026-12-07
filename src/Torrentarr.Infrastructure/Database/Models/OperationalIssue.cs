@@ -30,6 +30,7 @@ public sealed class OperationalIssue
     public DateTime FirstObserved { get; set; }
     public DateTime LastObserved { get; set; }
     public DateTime? ResolvedAt { get; set; }
+    public DateTime? DismissedAt { get; set; }
     public string? Resolution { get; set; }
     public long Occurrences { get; set; }
 }

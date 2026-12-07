@@ -62,6 +62,7 @@ public partial class ArrImportService
 
     public async Task<ImportRescueOutcome> TryRescueImportAsync(TorrentInfo torrent, string category, CancellationToken ct = default)
     {
+        if (torrent.IsAutomationExcluded()) return ImportRescueOutcome.NotApplicable;
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
         if (_config.Revision != _config.LatestRevision) return ImportRescueOutcome.Pending;
@@ -361,7 +362,7 @@ public partial class ArrImportService
         }
         if (!sourceObserved) return false;
         if (matches.Count == 0) return allowMissing;
-        return matches.Count == 1 && matches[0].ClientInstanceId == expected.ClientInstanceId
+        return matches.Count == 1 && !matches[0].IsAutomationExcluded() && matches[0].ClientInstanceId == expected.ClientInstanceId
             && matches[0].AddedOn == expected.AddedOn && matches[0].Category == expected.Category
             && ClientPathKey(matches[0].ContentPath) == ClientPathKey(expected.ContentPath)
             && ClientPathKey(matches[0].SavePath) == ClientPathKey(expected.SavePath)
