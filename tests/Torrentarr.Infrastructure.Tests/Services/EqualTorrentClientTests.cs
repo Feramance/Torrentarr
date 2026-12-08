@@ -44,7 +44,7 @@ public class EqualTorrentClientTests
         client.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity(id, "fake"));
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetVersionAsync(It.IsAny<CancellationToken>())).ReturnsAsync(id + "-version");
-        client.Setup(c => c.GetTagsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(["qBitrr-allowed_seeding"]);
+        client.Setup(c => c.GetTagsAsync(It.IsAny<CancellationToken>())).ReturnsAsync([TorrentTags.AllowedSeeding]);
         client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
         client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
@@ -200,10 +200,10 @@ public class EqualTorrentClientTests
         if (offline) await FluentActions.Awaiting(() => seeding.UpdateSeedingTagsAsync("movies")).Should().ThrowAsync<AggregateException>();
         else await seeding.UpdateSeedingTagsAsync("movies");
         first.Verify(c => c.AddTagsAsync(It.Is<List<string>>(h => h.Contains("abc")),
-            It.Is<List<string>>(tags => tags.Contains("qBitrr-allowed_seeding")), It.IsAny<CancellationToken>()), Times.Once);
+            It.Is<List<string>>(tags => tags.Contains(TorrentTags.AllowedSeeding)), It.IsAny<CancellationToken>()), Times.Once);
         if (!offline)
             second.Verify(c => c.AddTagsAsync(It.Is<List<string>>(h => h.Contains("abc")),
-                It.Is<List<string>>(tags => tags.Contains("qBitrr-allowed_seeding")), It.IsAny<CancellationToken>()), Times.Once);
+                It.Is<List<string>>(tags => tags.Contains(TorrentTags.AllowedSeeding)), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Theory]

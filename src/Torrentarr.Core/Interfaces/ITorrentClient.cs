@@ -32,6 +32,7 @@ public interface ITorrentClient
     Task<bool> AddTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default);
     Task<bool> RemoveTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default);
     Task<bool> CreateTagsAsync(List<string> tags, CancellationToken ct = default);
+    Task<bool> DeleteTagsAsync(List<string> tags, CancellationToken ct = default) => Task.FromResult(false);
     Task<List<string>> GetTagsAsync(CancellationToken ct = default);
     Task<List<TorrentTracker>> GetTorrentTrackersAsync(string hash, CancellationToken ct = default);
     Task<TorrentPropertiesRecord?> GetTorrentPropertiesAsync(string hash, CancellationToken ct = default);

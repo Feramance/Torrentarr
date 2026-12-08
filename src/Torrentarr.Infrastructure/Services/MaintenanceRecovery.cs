@@ -197,11 +197,10 @@ public static class MaintenanceRecovery
         Observe(db, torrent, "ErrorRecovery", error, config, DateTimeOffset.UtcNow);
         var state = Read(db, torrent, "ErrorRecovery");
         if (!error) return false;
-        var tags = torrent.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         var eligible = config.Enabled && config.States.Contains(torrent.State, StringComparer.OrdinalIgnoreCase)
             && (config.IncludedCategories.Count == 0 || config.IncludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase))
             && !config.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
-            && !config.ExcludedTags.Intersect(tags, StringComparer.OrdinalIgnoreCase).Any()
+            && TorrentTags.MatchAny(torrent.Tags, config.ExcludedTags) == null
             && torrent.AddedOn > 0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds() - torrent.AddedOn >= Math.Max(minimumAgeSeconds, config.MinimumTorrentAgeMinutes * 60L);
         state.Reason = eligible ? "Repair is pending or exhausted; torrent is kept." : "Automatic repair is disabled, excluded, or waiting for its age grace; torrent is kept.";
         MaintenancePersistence.Write(db, MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:ErrorRecovery"), state);

@@ -24,6 +24,12 @@ public static class ConfigMutationMiddleware
                     await next(context);
                     return;
                 }
+                // The authenticated migration endpoint acquires the exclusive processing barrier itself.
+                if (HttpMethods.IsPost(context.Request.Method) && endpoint is "/web/torrent-tag-migration" or "/api/torrent-tag-migration")
+                {
+                    await next(context);
+                    return;
+                }
                 var write = HttpMethods.IsPost(context.Request.Method) && endpoint is
                     "/web/config" or "/api/config" or "/web/config/save" or "/web/config/reload" or "/web/auth/set-password";
                 using var ownership = write && !host ? HostConfigOwnership.Acquire(path) : null;

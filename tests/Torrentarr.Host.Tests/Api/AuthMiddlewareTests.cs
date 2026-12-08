@@ -34,6 +34,22 @@ public class AuthMiddlewareTests : IClassFixture<AuthEnabledWebApplicationFactor
     }
 
     [Fact]
+    public async Task TorrentTagMigration_RequiresApiAuthenticationAndExplicitSelection()
+    {
+        const string route = "/api/torrent-tag-migration";
+        _factory.SetConfigEnv();
+        using var anonymous = _factory.CreateClientWithoutApiToken();
+        using var authorized = _factory.CreateClientWithApiToken();
+        (await anonymous.GetAsync(route)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await anonymous.PostAsJsonAsync(route, new { clients = Array.Empty<object>() }))
+            .StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        var status = await authorized.GetFromJsonAsync<JsonElement>(route);
+        status.GetProperty("clients").GetArrayLength().Should().Be(0);
+        (await authorized.PostAsJsonAsync(route, new { clients = Array.Empty<object>() }))
+            .StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
+    [Fact]
     public async Task GetWebStatus_WithBearer_Returns200()
     {
         _factory.SetConfigEnv();

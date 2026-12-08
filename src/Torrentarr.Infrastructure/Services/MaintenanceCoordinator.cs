@@ -247,7 +247,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 var candidates = allItems.Where(i => IsInScope(i.Torrent, cfg, effective, operation) && IsOperationScope(i.Torrent, cfg.Maintenance, operation)).ToList();
                 if (operation == MaintenanceOperation.HardlinkAudit)
                     candidates = candidates.Where(i => (cfg.Maintenance.Hardlinks.Categories.Count == 0 || cfg.Maintenance.Hardlinks.Categories.Contains(i.Torrent.Category, StringComparer.OrdinalIgnoreCase))
-                        && !cfg.Maintenance.Hardlinks.ExcludedTags.Any(SplitTags(i.Torrent.Tags).Contains)).ToList();
+                        && TorrentTags.MatchAny(i.Torrent.Tags, cfg.Maintenance.Hardlinks.ExcludedTags) == null).ToList();
                 result.Excluded = allItems.Count - candidates.Count;
                 var inspectable = candidates.Where(i => (!required.HasFlag(InventoryRequirements.Trackers) || i.TrackersComplete)
                     && (!required.HasFlag(InventoryRequirements.Files) || i.FilesComplete)
@@ -795,15 +795,18 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 if (action.Arguments["tag"].Split(',').Any(TorrentInfo.IsReservedAutomationTag))
                     return new(false, true, 0, "Reserved tag cannot be changed by maintenance.");
                 var adding = action.Kind == MaintenanceActionKind.AddTag;
-                if (!adding && !OwnsTag(action.ClientInstanceId, action.TorrentHash!, action.Arguments["tag"], tagTorrent.AddedOn))
+                var tag = adding ? TorrentTags.Canonical(action.Arguments["tag"]) : action.Arguments["tag"];
+                if (adding && TorrentTags.Has(tagTorrent.Tags, tag))
+                    return new(false, true, 0, "The torrent already has the tag.");
+                if (!adding && !OwnsTag(action.ClientInstanceId, action.TorrentHash!, tag, tagTorrent.AddedOn))
                     return new(false, true, 0, "Tag is not owned by Torrentarr.");
-                var success = adding ? await client.AddTagsAsync([action.TorrentHash!], [action.Arguments["tag"]], ct)
-                    : await client.RemoveTagsAsync([action.TorrentHash!], [action.Arguments["tag"]], ct);
+                var success = adding ? await client.AddTagsAsync([action.TorrentHash!], [tag], ct)
+                    : await client.RemoveTagsAsync([action.TorrentHash!], [tag], ct);
                 if (success)
                 {
                     using var tagScope = _scopes.CreateScope();
                     MaintenancePersistence.Write(tagScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
-                        MaintenancePersistence.Key(action.ClientInstanceId, action.TorrentHash!, "tag:" + action.Arguments["tag"].ToUpperInvariant()), new TagOwnership { Owned = adding, AddedOn = tagTorrent.AddedOn });
+                        MaintenancePersistence.Key(action.ClientInstanceId, action.TorrentHash!, "tag:" + tag.ToUpperInvariant()), new TagOwnership { Owned = adding, AddedOn = tagTorrent.AddedOn });
                 }
                 return Result(success);
             case MaintenanceActionKind.SetCategory:
@@ -1058,10 +1061,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (cursors != null) cursors[cursorKey] = item.Torrent.Hash;
             if (cfg.Maintenance.Hardlinks.Categories.Count > 0
                 && !cfg.Maintenance.Hardlinks.Categories.Contains(item.Torrent.Category, StringComparer.OrdinalIgnoreCase)) continue;
-            var tags = SplitTags(item.Torrent.Tags);
-            if (cfg.Maintenance.Hardlinks.ExcludedTags.Any(tags.Contains)) continue;
+            if (TorrentTags.MatchAny(item.Torrent.Tags, cfg.Maintenance.Hardlinks.ExcludedTags) != null) continue;
             var largest = item.Files.Where(f => f.LocalPath != null).OrderByDescending(f => f.File.Size).FirstOrDefault();
-            if (tags.Contains(cfg.Maintenance.Hardlinks.Tag) && !cfg.Maintenance.Hardlinks.RemoveClearedTag) continue;
+            if (TorrentTags.Has(item.Torrent.Tags, cfg.Maintenance.Hardlinks.Tag) && !cfg.Maintenance.Hardlinks.RemoveClearedTag) continue;
             int? links = null;
             if (largest?.LocalPath != null)
             {
@@ -1082,9 +1084,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             }
             if (links is > 1)
             {
-                if (tags.Contains(cfg.Maintenance.Hardlinks.Tag) && cfg.Maintenance.Hardlinks.RemoveClearedTag && OwnsTag(id, item.Torrent.Hash, cfg.Maintenance.Hardlinks.Tag, item.Torrent.AddedOn))
+                if (cfg.Maintenance.Hardlinks.RemoveClearedTag
+                    && OwnedTag(id, item.Torrent, cfg.Maintenance.Hardlinks.Tag) is { } ownedTag)
                 {
-                    var remove = TagAction(id, item, cfg.Maintenance.Hardlinks.Tag,
+                    var remove = TagAction(id, item, ownedTag,
                         rootInspection == null ? "Additional hardlinks found; remove Torrentarr-owned tag."
                             : $"Library hardlink found; remove Torrentarr-owned tag. {rootInspection.Evidence}", null);
                     actions.Add(new MaintenanceAction
@@ -1100,7 +1103,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 }
                 continue;
             }
-            if (tags.Contains(cfg.Maintenance.Hardlinks.Tag)) continue;
+            if (TorrentTags.Has(item.Torrent.Tags, cfg.Maintenance.Hardlinks.Tag)) continue;
             actions.Add(new MaintenanceAction
             {
                 Kind = MaintenanceActionKind.AddTag,
@@ -1237,8 +1240,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 if (!string.IsNullOrWhiteSpace(assignment.Category)
                     && !item.Torrent.Category.Equals(assignment.Category, StringComparison.OrdinalIgnoreCase))
                     yield return CategoryAction(id, item, assignment.Category, "Tracker assignment selected this category.", client.Capabilities.Categories ? null : "Client does not support categories.");
-                var existing = SplitTags(item.Torrent.Tags);
-                foreach (var tag in assignment.Tags.Where(tag => !existing.Contains(tag)))
+                foreach (var tag in assignment.Tags.Where(tag => !TorrentTags.Has(item.Torrent.Tags, tag)))
                     yield return TagAction(id, item, tag, "Tracker assignment selected this tag.",
                         client.Capabilities.Tags ? null : "Client does not support tags.");
             }
@@ -1263,8 +1265,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         if (!MaintenanceRequirements.Enabled(MaintenanceOperation.AutomaticManagement, cfg.Maintenance)) yield break;
         foreach (var item in items)
         {
-            var tags = SplitTags(item.Torrent.Tags);
-            if (item.Torrent.AutoManaged == true || cfg.Maintenance.AutomaticManagement.IgnoredTags.Any(tags.Contains)) continue;
+            if (item.Torrent.AutoManaged == true || TorrentTags.MatchAny(item.Torrent.Tags, cfg.Maintenance.AutomaticManagement.IgnoredTags) != null) continue;
             yield return new MaintenanceAction
             {
                 Kind = MaintenanceActionKind.SetAutomaticManagement,
@@ -1283,7 +1284,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     {
         var tag = cfg.Maintenance.AutomaticManagement.PrivateTag;
         if (string.IsNullOrWhiteSpace(tag) || tag.Split(',').Any(TorrentInfo.IsReservedAutomationTag)) yield break;
-        foreach (var item in items.Where(i => i.Torrent.IsPrivate == true && !SplitTags(i.Torrent.Tags).Contains(tag)))
+        foreach (var item in items.Where(i => i.Torrent.IsPrivate == true && !TorrentTags.Has(i.Torrent.Tags, tag)))
             yield return TagAction(id, item, tag, "Torrent is private.", client.Capabilities.PrivateState && client.Capabilities.Tags ? null : "Client cannot inspect private state or apply tags.");
     }
 
@@ -1292,21 +1293,24 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     {
         var tag = cfg.Maintenance.AutomaticManagement.TrackerErrorTag;
         if (string.IsNullOrWhiteSpace(tag) || tag.Split(',').Any(TorrentInfo.IsReservedAutomationTag)) yield break;
-        foreach (var item in items.Where(i => !SplitTags(i.Torrent.Tags).Contains(tag) && i.Trackers.Count > 0 && i.Trackers.All(t => t.Status == 0 || !string.IsNullOrWhiteSpace(t.Msg))))
+        foreach (var item in items.Where(i => !TorrentTags.Has(i.Torrent.Tags, tag) && i.Trackers.Count > 0 && i.Trackers.All(t => t.Status == 0 || !string.IsNullOrWhiteSpace(t.Msg))))
             yield return TagAction(id, item, tag, "No tracker currently reports a healthy state.", client.Capabilities.Tags ? null : "Client does not support tags.");
         if (cfg.Maintenance.AutomaticManagement.RemoveClearedTrackerErrorTag)
-            foreach (var item in items.Where(i => SplitTags(i.Torrent.Tags).Contains(tag) && MaintenanceRecovery.HealthyTracker(i.Trackers) && OwnsTag(id, i.Torrent.Hash, tag, i.Torrent.AddedOn)))
+            foreach (var item in items.Where(i => MaintenanceRecovery.HealthyTracker(i.Trackers)))
+            {
+                if (OwnedTag(id, item.Torrent, tag) is not { } ownedTag) continue;
                 yield return new MaintenanceAction
                 {
                     Kind = MaintenanceActionKind.RemoveTag,
                     ClientInstanceId = id,
                     TorrentHash = item.Torrent.Hash,
                     TorrentName = item.Torrent.Name,
-                    Arguments = new() { ["tag"] = tag },
+                    Arguments = new() { ["tag"] = ownedTag },
                     Reason = "Tracker recovered; remove Torrentarr-owned issue tag.",
                     RequiredCapabilities = ["tags"],
                     BlockedReason = client.Capabilities.Tags ? null : "Client does not support tags."
                 };
+            }
     }
 
     private static MaintenanceAction TagAction(string id, TorrentInventoryItem item, string tag, string reason, string? blocked) => new()
@@ -1352,7 +1356,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var policy = MaintenancePolicies.Get(cfg, operation);
         return policy == null || ((policy.IncludedCategories.Count == 0 || policy.IncludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase))
             && !policy.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
-            && !policy.ExcludedTags.Any(SplitTags(torrent.Tags).Contains));
+            && TorrentTags.MatchAny(torrent.Tags, policy.ExcludedTags) == null);
     }
 
     private bool IsInScope(TorrentInfo torrent, TorrentClientInstanceConfig cfg, TorrentarrConfig? effective = null, MaintenanceOperation? operation = null)
@@ -1365,8 +1369,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     internal static bool IsCategoryAndTagInScope(TorrentInfo torrent, TorrentClientInstanceConfig cfg, TorrentarrConfig config, MaintenanceOperation? operation = null)
     {
         if (cfg.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)) return false;
-        var tags = SplitTags(torrent.Tags);
-        if (torrent.IsAutomationExcluded() || cfg.Maintenance.ExcludedTags.Any(tags.Contains)) return false;
+        if (torrent.IsAutomationExcluded() || TorrentTags.MatchAny(torrent.Tags, cfg.Maintenance.ExcludedTags) != null) return false;
         var scope = operation.HasValue ? MaintenancePolicies.Get(cfg.Maintenance, operation.Value)?.Scope : null;
         return (scope is null or "inherit" ? cfg.Maintenance.Scope : scope).ToLowerInvariant() switch
         {
@@ -1387,9 +1390,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             || fullCandidate.StartsWith(fullPrefix + "/", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static HashSet<string> SplitTags(string tags)
-        => tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    private string? OwnedTag(string id, TorrentInfo torrent, string tag) =>
+        TorrentTags.Split(torrent.Tags).FirstOrDefault(candidate =>
+            TorrentTags.Equivalent(candidate, tag) && OwnsTag(id, torrent.Hash, candidate, torrent.AddedOn));
 
     private string Fingerprint()
     {

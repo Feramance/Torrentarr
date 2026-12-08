@@ -18,6 +18,10 @@ import * as api from "../../api/client";
 vi.mock("../../api/client", async (original) => ({
   ...(await original<typeof import("../../api/client")>()),
   getStatus: vi.fn(),
+  getTagMigrationStatus: vi.fn(async () => ({
+    clients: [],
+    unavailableClients: [],
+  })),
   getConfig: vi.fn(async () => ({ WebUI: { LiveArr: false } })),
 }));
 vi.mock("../../pages/ProcessesView", () => ({

@@ -270,8 +270,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                                 if (decision.State != "eligible" && (torrent.IsStopped || torrent.State.Contains("paused", StringComparison.OrdinalIgnoreCase)))
                                 {
                                     decision.StoragePauseRisk = FreeSpaceService.OwnsStoragePause(torrent, id, db)
-                                        || torrent.Tags.Split(',', StringSplitOptions.TrimEntries)
-                                        .Contains("qBitrr-free_space_paused", StringComparer.OrdinalIgnoreCase)
+                                        || TorrentTags.Has(torrent.Tags, TorrentTags.FreeSpacePaused)
                                         || (_config.Settings.Tagless || !client.Capabilities.Tags)
                                             && await db.TorrentLibrary.AsNoTracking().AnyAsync(t => t.QbitInstance == id && t.Hash == torrent.Hash && t.FreeSpacePaused, inspectionCt);
                                     if (decision.StoragePauseRisk)

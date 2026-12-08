@@ -14,7 +14,7 @@ public class FreeSpaceService(
     ITorrentClientRegistry registry, TorrentarrDbContext db, FreeSpaceObservations? observations = null, ISeedingService? seeding = null,
     TorrentAutomationService? automation = null) : IFreeSpaceService
 {
-    private const string PausedTag = "qBitrr-free_space_paused";
+    private const string PausedTag = TorrentTags.FreeSpacePaused;
     private readonly PathMappingService _paths = new();
     public record StorageSpace(string Identity, long TotalBytes, long FreeBytes);
     private sealed record Monitor(string Client, FreeSpaceMonitorConfig Config, StorageSpace? Space, string? Error);
@@ -477,7 +477,7 @@ public class FreeSpaceService(
     private async Task<bool> HasClientMarker(FreeSpaceTorrent item, CancellationToken ct)
         => Tagless(item)
             ? await db.TorrentLibrary.AsNoTracking().AnyAsync(t => t.QbitInstance == item.InstanceName && t.Hash == item.Torrent.Hash && t.FreeSpacePaused, ct)
-            : item.Torrent.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries).Any(t => t.Trim().Equals(PausedTag, StringComparison.OrdinalIgnoreCase));
+            : TorrentTags.Has(item.Torrent.Tags, PausedTag);
 
     private async Task SetMarker(FreeSpaceTorrent item, bool paused, CancellationToken ct)
     {
@@ -492,10 +492,10 @@ public class FreeSpaceService(
                     throw new IOException("Torrent client rejected free-space tag creation.");
             }
             var accepted = paused ? await item.Client.AddTagsAsync([item.Torrent.Hash], [PausedTag], ct)
-                : await item.Client.RemoveTagsAsync([item.Torrent.Hash], [PausedTag], ct);
+                : await item.Client.RemoveTagsAsync([item.Torrent.Hash], TorrentTags.ForRemoval(item.Torrent.Tags, PausedTag), ct);
             if (!accepted) throw new IOException("Torrent client rejected free-space marker update.");
             var tags = item.Torrent.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries).Select(t => t.Trim())
-                .Where(t => !t.Equals(PausedTag, StringComparison.OrdinalIgnoreCase)).ToList();
+                .Where(t => !TorrentTags.Equivalent(t, PausedTag)).ToList();
             if (paused) tags.Add(PausedTag);
             item.Torrent.Tags = string.Join(",", tags);
         }

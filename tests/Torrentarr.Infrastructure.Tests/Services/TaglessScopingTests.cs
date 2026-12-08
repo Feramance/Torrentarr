@@ -52,8 +52,8 @@ public class TaglessScopingTests
         var seedboxTorrent = new TorrentInfo { Hash = "abc", QBitInstanceName = "qBit-seedbox" };
         var primaryTorrent = new TorrentInfo { Hash = "abc", QBitInstanceName = "qBit" };
 
-        InvokeHasTag(processor, seedboxTorrent, "qBitrr-free_space_paused").Should().BeFalse();
-        InvokeHasTag(processor, primaryTorrent, "qBitrr-free_space_paused").Should().BeTrue();
+        InvokeHasTag(processor, seedboxTorrent, TorrentTags.FreeSpacePaused).Should().BeFalse();
+        InvokeHasTag(processor, primaryTorrent, TorrentTags.FreeSpacePaused).Should().BeTrue();
     }
 
     [Fact]
@@ -75,7 +75,7 @@ public class TaglessScopingTests
         var seedboxTorrent = new TorrentInfo { Hash = "abc", QBitInstanceName = "qBit-seedbox" };
         var primaryTorrent = new TorrentInfo { Hash = "abc", QBitInstanceName = "qBit" };
 
-        InvokeHasTag(svc, seedboxTorrent, "qBitrr-allowed_seeding").Should().BeFalse();
-        InvokeHasTag(svc, primaryTorrent, "qBitrr-allowed_seeding").Should().BeTrue();
+        InvokeHasTag(svc, seedboxTorrent, TorrentTags.AllowedSeeding).Should().BeFalse();
+        InvokeHasTag(svc, primaryTorrent, TorrentTags.AllowedSeeding).Should().BeTrue();
     }
 }

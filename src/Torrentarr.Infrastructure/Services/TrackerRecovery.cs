@@ -56,14 +56,13 @@ internal static class TrackerRecovery
 
     internal static string? ExclusionReason(TorrentarrConfig config, TorrentClientInstanceConfig settings, TorrentInfo torrent)
     {
-        var tags = torrent.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         if (settings.Disabled) return "The torrent client is disabled.";
         if (!settings.TrackerRecoveryEnabled) return "Automatic tracker recovery is disabled for this client.";
         if (config.Revision != config.LatestRevision) return "Waiting for the latest configuration to take effect.";
         if (torrent.IsAutomationExcluded()) return "A manual ignore or recovery hold tag excludes this torrent from automation.";
         if (settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase))
             return $"Category '{DiagnosticText.Safe(torrent.Category)}' is excluded from automatic recovery.";
-        var excludedTag = settings.Maintenance.ExcludedTags.Intersect(tags, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
+        var excludedTag = TorrentTags.MatchAny(torrent.Tags, settings.Maintenance.ExcludedTags);
         return excludedTag == null ? null : $"Tag '{DiagnosticText.Safe(excludedTag)}' excludes this torrent from automatic recovery.";
     }
 
@@ -80,7 +79,6 @@ internal static class TrackerRecovery
         {
             foreach (var decision in decisions) { decision.RecoveryStatus = text; decision.NextTrackerRetry = next ?? state.NextAttempt; }
         }
-        var tags = torrent.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         if (ExclusionReason(config, settings, torrent) is { } exclusion)
         {
             foreach (var decision in decisions) decision.RecoveryExcluded = true;
@@ -151,7 +149,7 @@ internal static class TrackerRecovery
         if (stopped && decisions.Any(d => d.State != "eligible"))
         {
             if (decisions.Any(d => d.StoragePauseRisk)
-                || tags.Contains("qBitrr-free_space_paused", StringComparer.OrdinalIgnoreCase)
+                || TorrentTags.Has(torrent.Tags, TorrentTags.FreeSpacePaused)
                 || FreeSpaceService.OwnsStoragePause(torrent, torrent.ClientInstanceId, db)
                 || db.TorrentLibrary.Any(t => t.QbitInstance == torrent.ClientInstanceId && t.Hash == torrent.Hash && t.FreeSpacePaused))
             { Describe("Torrentarr paused this torrent for storage. It will resume when the allocator can fit it above the configured reserve."); return false; }
@@ -168,9 +166,8 @@ internal static class TrackerRecovery
             if (current == null || !SeedingService.SameRemovalCandidate(torrent, current)
                 || !(current.IsStopped || current.State.Contains("paused", StringComparison.OrdinalIgnoreCase))
                 || current.RatioLimit != -1 || current.SeedingTimeLimit != -1 || current.InactiveSeedingTimeLimit is not (null or -1)
-                || current.Tags.Split(',', StringSplitOptions.TrimEntries).Intersect(
-                    new[] { TorrentInfo.ManualIgnoreTag, TorrentInfo.RecoveryHoldTag, "qBitrr-free_space_paused" }, StringComparer.OrdinalIgnoreCase).Any()
-                || settings.Maintenance.ExcludedTags.Intersect(current.Tags.Split(',', StringSplitOptions.TrimEntries), StringComparer.OrdinalIgnoreCase).Any()
+                || current.IsAutomationExcluded() || TorrentTags.Has(current.Tags, TorrentTags.FreeSpacePaused)
+                || TorrentTags.MatchAny(current.Tags, settings.Maintenance.ExcludedTags) != null
                 || config.Revision != config.LatestRevision)
             { Describe("Fresh torrent state does not permit automatic resume."); return false; }
             Describe(await client.ResumeTorrentAsync(torrent.Hash, ct)

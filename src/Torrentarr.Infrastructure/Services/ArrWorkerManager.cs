@@ -277,6 +277,7 @@ public class ArrWorkerManager : BackgroundService
         // Ensure qBit category exists and tracker tags are pre-created
         try
         {
+            using var processing = ConfigMutationGuard.EnterProcessing();
             using var initScope = _scopeFactory.CreateScope();
             var ensure = initScope.ServiceProvider.GetRequiredService<QBitCategoryEnsureService>();
             await ensure.EnsureCategoryOnAllInstancesAsync(arrCfg.Category, ct);
@@ -690,6 +691,7 @@ public class ArrWorkerManager : BackgroundService
     {
         try
         {
+            using var processing = ConfigMutationGuard.EnterProcessing();
             _logger.LogInformation("Starting torrent monitoring for {Instance}", instanceName);
             using var scope = _scopeFactory.CreateScope();
             var processor = scope.ServiceProvider.GetRequiredService<ITorrentProcessor>();

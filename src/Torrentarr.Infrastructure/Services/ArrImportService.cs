@@ -144,8 +144,8 @@ public partial class ArrImportService : IArrImportService
         using var failureObservation = FailureObservation.Begin();
         var client = _qbitManager.GetClient(instanceId);
         if (client == null || !client.Capabilities.Tags) return;
-        var tagList = tags.ToList();
-        if (tagList.Count == 0) tagList.Add("qbitrr-imported");
+        var tagList = tags.SelectMany(TorrentTags.Split).Select(TorrentTags.Canonical).ToList();
+        if (tagList.Count == 0) tagList.Add(TorrentTags.Imported);
         if (!await client.CreateTagsAsync(tagList, cancellationToken)
             || !await client.AddTagsAsync([hash], tagList, cancellationToken))
             _logger.LogWarning("Could not add import tags to torrent {Hash} on {Instance}", hash, instanceId);

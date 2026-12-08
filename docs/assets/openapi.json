@@ -1355,6 +1355,85 @@
         },
         "type": "object"
       },
+      "TagMigrationClient": {
+        "properties": {
+          "clientId": {
+            "type": "string"
+          },
+          "legacyTags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "clientId",
+          "legacyTags"
+        ],
+        "type": "object"
+      },
+      "TagMigrationRequest": {
+        "properties": {
+          "clients": {
+            "items": {
+              "$ref": "#/components/schemas/TagMigrationClient"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "clients"
+        ],
+        "type": "object"
+      },
+      "TagMigrationResult": {
+        "properties": {
+          "clientId": {
+            "type": "string"
+          },
+          "error": {
+            "nullable": true,
+            "type": "string"
+          },
+          "tagsMigrated": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "torrentsUpdated": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "clientId",
+          "tagsMigrated",
+          "torrentsUpdated",
+          "error"
+        ],
+        "type": "object"
+      },
+      "TagMigrationStatus": {
+        "properties": {
+          "clients": {
+            "items": {
+              "$ref": "#/components/schemas/TagMigrationClient"
+            },
+            "type": "array"
+          },
+          "unavailableClients": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "clients",
+          "unavailableClients"
+        ],
+        "type": "object"
+      },
       "TorrentAutomationIssue": {
         "properties": {
           "addedOn": {
@@ -4226,6 +4305,80 @@
         "summary": "Protection and recovery status",
         "tags": [
           "Torrentarr Automation"
+        ]
+      }
+    },
+    "/api/torrent-tag-migration": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagMigrationStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Detect qBitrr tags on torrent clients",
+        "tags": [
+          "WebUI"
+        ]
+      },
+      "post": {
+        "description": "Create and verify replacement tags and assignments before deleting legacy tags. Results report errors per client.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TagMigrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TagMigrationResult"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Invalid confirmation"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "An exclusive migration could not start"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Migrate confirmed qBitrr tags",
+        "tags": [
+          "WebUI"
         ]
       }
     },
@@ -7455,6 +7608,70 @@
         "summary": "Protection and recovery status",
         "tags": [
           "Torrentarr Automation"
+        ]
+      }
+    },
+    "/web/torrent-tag-migration": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagMigrationStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Detect qBitrr tags on torrent clients",
+        "tags": [
+          "WebUI"
+        ]
+      },
+      "post": {
+        "description": "Create and verify replacement tags and assignments before deleting legacy tags. Results report errors per client.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TagMigrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TagMigrationResult"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "400": {
+            "description": "Invalid confirmation"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "An exclusive migration could not start"
+          }
+        },
+        "summary": "Migrate confirmed qBitrr tags",
+        "tags": [
+          "WebUI"
         ]
       }
     },

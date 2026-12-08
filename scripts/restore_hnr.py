@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-MANUAL_IGNORE_TAG = "qBitrr-ignored"
+MANUAL_IGNORE_TAGS = ("torrentarr-ignored", "qBitrr-ignored")
 HOLD_TAG = "torrentarr-recovery-hold"
 RECOVERY_CATEGORY = "hnr-recovery"
 CHECKING_STATES = ("checkingResumeData", "checkingDL", "checkingUP")
@@ -48,6 +48,10 @@ def host(value):
 
 def has_tag(tags, name):
     return any(tag.strip().casefold() == name.casefold() for tag in (tags or "").split(","))
+
+
+def has_manual_ignore_tag(torrent):
+    return any(has_tag(torrent.get("tags", ""), tag) for tag in MANUAL_IGNORE_TAGS)
 
 
 def matches(actual, configured):
@@ -294,7 +298,7 @@ def make_plan(config, db_path, archive, data_root, client_root):
             for rule in matched:
                 counts[rule.get("Name", rule.get("URI"))] = counts.get(rule.get("Name", rule.get("URI")), 0) + 1
             # Running torrents do not need re-adding, moving, checking, or restarting.
-            manually_excluded = torrent and has_tag(torrent.get("tags", ""), MANUAL_IGNORE_TAG)
+            manually_excluded = torrent and has_manual_ignore_tag(torrent)
             if torrent and not manually_excluded and torrent["state"] not in ("missingFiles", "error", "stoppedDL", "pausedDL", "stoppedUP", "pausedUP"):
                 continue
             category = torrent.get("category", "") if torrent else library.get((client_id.upper(), h), "")
@@ -462,7 +466,7 @@ def same_recovery_incarnation(entry, torrent):
 
 
 def release_recovery_hold(api, entry, torrent):
-    if has_tag(torrent.get("tags", ""), MANUAL_IGNORE_TAG):
+    if has_manual_ignore_tag(torrent):
         raise ValueError("manual-excluded")
     category = torrent.get("category")
     expected_category = category
@@ -474,7 +478,7 @@ def release_recovery_hold(api, entry, torrent):
     verified = current(api, entry["hash"])
     if not verified or verified.get("added_on") != torrent.get("added_on") or verified.get("category") != expected_category:
         raise ValueError("recovery-hold-unconfirmed")
-    if has_tag(verified.get("tags", ""), MANUAL_IGNORE_TAG):
+    if has_manual_ignore_tag(verified):
         raise ValueError("manual-excluded")
     if not has_tag(entry.get("original_tags", ""), HOLD_TAG) and has_tag(verified.get("tags", ""), HOLD_TAG):
         api.post("torrents/removeTags", hashes=entry["hash"], tags=HOLD_TAG)
@@ -511,7 +515,7 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
         api = apis[entry["client"]]
         try:
             torrent = current(api, entry["hash"])
-            if torrent and has_tag(torrent.get("tags", ""), MANUAL_IGNORE_TAG):
+            if torrent and has_manual_ignore_tag(torrent):
                 entry["status"] = "manual-excluded"
                 continue
             local_path(entry["save_path"], plan["client_root"], plan["data_root"])
@@ -603,7 +607,7 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
                     torrent = current(api, entry["hash"])
                     if not same_recovery_incarnation(entry, torrent):
                         raise ValueError("recovery-incarnation-changed")
-                    if has_tag(torrent.get("tags", ""), MANUAL_IGNORE_TAG):
+                    if has_manual_ignore_tag(torrent):
                         raise ValueError("manual-excluded")
                     checking = torrent["state"] in CHECKING_STATES
                     if checking and not checking_seen:
@@ -630,7 +634,7 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
             torrent = current(api, entry["hash"])
             if not same_recovery_incarnation(entry, torrent):
                 raise ValueError("recovery-incarnation-changed")
-            if has_tag(torrent.get("tags", ""), MANUAL_IGNORE_TAG):
+            if has_manual_ignore_tag(torrent):
                 raise ValueError("manual-excluded")
             if torrent.get("progress", 0) < 1:
                 entry["status"] = "missing-content"

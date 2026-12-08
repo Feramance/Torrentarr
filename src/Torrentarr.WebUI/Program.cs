@@ -449,7 +449,9 @@ app.Use(async (context, next) =>
 static bool WebUIAuthRequired(TorrentarrConfig c) => !c.WebUI.AuthDisabled;
 
 app.MapOperationalIssueEndpoints("/web");
+app.MapTorrentTagMigrationEndpoints("/web", standalone: true);
 app.MapOperationalIssueEndpoints("/api");
+app.MapTorrentTagMigrationEndpoints("/api", standalone: true);
 app.MapIssueAlertTest("/web");
 
 // Health check endpoint

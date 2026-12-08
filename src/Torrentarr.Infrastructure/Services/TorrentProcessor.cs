@@ -17,10 +17,10 @@ namespace Torrentarr.Infrastructure.Services;
 public class TorrentProcessor : ITorrentProcessor
 {
     private const string IgnoredTag = TorrentInfo.ManualIgnoreTag;
-    private const string AllowedSeedingTag = "qBitrr-allowed_seeding";
-    private const string AllowedStalledTag = "qBitrr-allowed_stalled";
-    private const string FreeSpacePausedTag = "qBitrr-free_space_paused";
-    private const string HnrActiveTag = "qBitrr-hnr_active";
+    private const string AllowedSeedingTag = TorrentTags.AllowedSeeding;
+    private const string AllowedStalledTag = TorrentTags.AllowedStalled;
+    private const string FreeSpacePausedTag = TorrentTags.FreeSpacePaused;
+    private const string HnrActiveTag = TorrentTags.HnrActive;
     private static readonly TimeSpan AllowlistRetryCooldown = TimeSpan.FromMinutes(15);
 
     private readonly ILogger<TorrentProcessor> _logger;
@@ -126,7 +126,7 @@ public class TorrentProcessor : ITorrentProcessor
             MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause"));
         if (!settings.TrackerRecoveryEnabled || !pause.Owned || pause.AddedOn != torrent.AddedOn
             || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
-            || settings.Maintenance.ExcludedTags.Intersect(torrent.Tags.Split(',', StringSplitOptions.TrimEntries), StringComparer.OrdinalIgnoreCase).Any()) return false;
+            || TorrentTags.MatchAny(torrent.Tags, settings.Maintenance.ExcludedTags) != null) return false;
         // Download resumes with storage monitors belong to the coordinated allocator.
         if (torrent.Progress < 1 && settings.FreeSpace.Any(m => m.Enabled)) return false;
         var current = (await client.GetTorrentsAsync(cancellationToken: ct))
@@ -652,7 +652,7 @@ public class TorrentProcessor : ITorrentProcessor
         var stalledSettings = ResolveStalledSettings(_config, torrent, arrCfg);
         _logger.LogTrace("Torrent policy inputs for {Hash}: parsedState={ParsedState}; effectiveIgnoreYoungerThan={IgnoreAge}s; effectiveStalledDelay={StalledDelay}min; ArrConfigured={ArrConfigured}; importedTag={Imported}; ignoredTag={Ignored}; freeSpacePaused={FreeSpacePaused}",
             torrent.Hash, state, stalledSettings.IgnoreTorrentsYoungerThan, stalledSettings.StalledDelay, arrCfg != null,
-            HasTag(torrent, "qBitrr-imported"), HasTag(torrent, IgnoredTag), HasTag(torrent, FreeSpacePausedTag));
+            HasTag(torrent, TorrentTags.Imported), HasTag(torrent, IgnoredTag), HasTag(torrent, FreeSpacePausedTag));
         static string Timestamp(long value) => value is > 0 and <= 253402300799
             ? DateTimeOffset.FromUnixTimeSeconds(value).ToString("O") : $"unknown ({value})";
         _logger.LogTrace("Torrent timeline for {Hash}: added={AddedAt}; lastActive={LastActiveAt}; completed={CompletedAt}",
@@ -1131,7 +1131,7 @@ public class TorrentProcessor : ITorrentProcessor
     /// <summary>
     /// Resolves whether a torrent should be left alone (allowed to seed),
     /// the effective MaxETA, and whether removal conditions are met.
-    /// Manages qBitrr-allowed_seeding and qBitrr-hnr_active tags.
+    /// Manages torrentarr-allowed_seeding and torrentarr-hnr_active tags.
     /// </summary>
     private async Task<(bool LeaveAlone, int MaxEta, bool RemoveTorrent)> ResolveLeaveAloneAsync(
         TorrentInfo torrent, TorrentState state, ArrInstanceConfig? arrCfg, CancellationToken ct)
@@ -1174,7 +1174,7 @@ public class TorrentProcessor : ITorrentProcessor
             _logger.LogDebug("Leave-alone decision for {Hash}: free-space pause marker takes precedence", torrent.Hash);
         }
 
-        // Tag management: qBitrr-allowed_seeding (qBitrr lines 5869-5878)
+        // Tag management: torrentarr-allowed_seeding (qBitrr lines 5869-5878)
         var client = _qbitManager.GetClient(torrent.QBitInstanceName);
         if (client != null)
         {
@@ -1846,7 +1846,7 @@ public class TorrentProcessor : ITorrentProcessor
         }
         else
         {
-            await client.RemoveTagsAsync(new List<string> { torrent.Hash }, new List<string> { tag }, ct);
+            await client.RemoveTagsAsync([torrent.Hash], TorrentTags.ForRemoval(torrent.Tags, tag), ct);
         }
     }
 
@@ -1857,7 +1857,7 @@ public class TorrentProcessor : ITorrentProcessor
     private bool HasTag(TorrentInfo torrent, string tag)
     {
         // §1.6 Tagless mode: map tags to TorrentLibrary DB columns.
-        // qBitrr still honors the live qBit "qBitrr-ignored" tag in Tagless mode.
+        // qBitrr still honors the live qBit "torrentarr-ignored (or its legacy alias)" tag in Tagless mode.
         if (_config.Settings.Tagless || _qbitManager.GetClient(torrent.QBitInstanceName)?.Capabilities.Tags == false)
         {
             if (tag == IgnoredTag)
@@ -1877,17 +1877,7 @@ public class TorrentProcessor : ITorrentProcessor
         return HasQbitTag(torrent, tag);
     }
 
-    private static bool HasQbitTag(TorrentInfo torrent, string tag)
-    {
-        if (string.IsNullOrEmpty(torrent.Tags))
-            return false;
-
-        var tags = torrent.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries)
-            .Select(t => t.Trim())
-            .ToList();
-
-        return tags.Contains(tag, StringComparer.OrdinalIgnoreCase);
-    }
+    private static bool HasQbitTag(TorrentInfo torrent, string tag) => TorrentTags.Has(torrent.Tags, tag);
 
     private async Task EnsureTagsExistAsync(ITorrentClient client, CancellationToken cancellationToken)
     {
@@ -2338,7 +2328,7 @@ public class TorrentProcessor : ITorrentProcessor
         => FileFilterMatcher.LocalReason(filePath, cfg, regexOptions) ?? (cfg.SharedFileFilters.Count == 0 ? null : (view ?? _sharedFilters?.Capture(cfg))?.Match(filePath));
 
     /// <summary>
-    /// Add qBitrr-allowed_stalled tag (or set DB column in tagless mode).
+    /// Add torrentarr-allowed_stalled tag (or set DB column in tagless mode).
     /// </summary>
     private async Task AddStalledTagAsync(TorrentInfo torrent, ITorrentClient client, CancellationToken ct)
     {
@@ -2359,7 +2349,7 @@ public class TorrentProcessor : ITorrentProcessor
     }
 
     /// <summary>
-    /// Remove qBitrr-allowed_stalled tag (or clear DB column in tagless mode).
+    /// Remove torrentarr-allowed_stalled tag (or clear DB column in tagless mode).
     /// </summary>
     private async Task RemoveStalledTagAsync(TorrentInfo torrent, ITorrentClient client, CancellationToken ct)
     {
@@ -2375,7 +2365,7 @@ public class TorrentProcessor : ITorrentProcessor
         }
         else
         {
-            await client.RemoveTagsAsync(new List<string> { torrent.Hash }, new List<string> { AllowedStalledTag }, ct);
+            await client.RemoveTagsAsync([torrent.Hash], TorrentTags.ForRemoval(torrent.Tags, AllowedStalledTag), ct);
         }
     }
 }

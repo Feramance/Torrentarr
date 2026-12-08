@@ -413,7 +413,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     /// <summary>
     /// Add tags to torrents
     /// </summary>
-    public async Task<bool> AddTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default)
+    public Task<bool> AddTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default)
     {
         var request = new RestRequest("api/v2/torrents/addTags", Method.Post);
         AddAuthCookie(request);
@@ -421,14 +421,13 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", string.Join("|", hashes));
         request.AddParameter("tags", string.Join(",", tags));
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
     /// Remove tags from torrents
     /// </summary>
-    public async Task<bool> RemoveTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default)
+    public Task<bool> RemoveTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default)
     {
         var request = new RestRequest("api/v2/torrents/removeTags", Method.Post);
         AddAuthCookie(request);
@@ -436,40 +435,39 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", string.Join("|", hashes));
         request.AddParameter("tags", string.Join(",", tags));
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
     /// Create tags in qBittorrent
     /// </summary>
-    public async Task<bool> CreateTagsAsync(List<string> tags, CancellationToken ct = default)
+    public Task<bool> CreateTagsAsync(List<string> tags, CancellationToken ct = default)
     {
         var request = new RestRequest("api/v2/torrents/createTags", Method.Post);
         AddAuthCookie(request);
 
         request.AddParameter("tags", string.Join(",", tags));
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return ExecuteMutationAsync(request, null, ct);
     }
 
-    /// <summary>
-    /// Get all tags
-    /// </summary>
+    public Task<bool> DeleteTagsAsync(List<string> tags, CancellationToken ct = default)
+    {
+        if (tags.Count == 0) return Task.FromResult(true);
+        var request = new RestRequest("api/v2/torrents/deleteTags", Method.Post);
+        AddAuthCookie(request);
+        request.AddParameter("tags", string.Join(",", tags));
+        return ExecuteMutationAsync(request, null, ct);
+    }
+
+    /// <summary>Get the tag inventory. An unavailable inventory is an error.</summary>
     public async Task<List<string>> GetTagsAsync(CancellationToken ct = default)
     {
         var request = new RestRequest("api/v2/torrents/tags", Method.Get);
         AddAuthCookie(request);
-
-        var response = await ExecuteAsync(request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<string>>(response.Content) ?? new List<string>();
-        }
-
-        return new List<string>();
+        var response = await ExecuteAuthenticatedAsync(request, ct);
+        ct.ThrowIfCancellationRequested();
+        return ReadInventoryList<string>(response);
     }
 
     /// <summary>

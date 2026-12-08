@@ -5312,8 +5312,39 @@ section.maintenance-workspace {
   align-items: start;
   gap: 0.65rem;
 }
+.issue-group > details {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
 .issue-acknowledgment {
   text-align: right;
+}
+.issue-group .issue-acknowledgment > .btn,
+.issue-group > details > summary {
+  min-height: var(--control-height);
+}
+@supports selector(::details-content) {
+  @media (max-width: 600px) {
+    .issue-group:has(> .issue-acknowledgment) {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    /* Put the action between the summary and the expandable content. */
+    .issue-group:has(> .issue-acknowledgment) > details {
+      display: grid;
+      grid-area: 1 / 1 / 3;
+      grid-template-rows: subgrid;
+    }
+    .issue-group:has(> .issue-acknowledgment) > details[open] {
+      grid-row-end: 4;
+    }
+    .issue-group:has(> .issue-acknowledgment) > details::details-content {
+      grid-row: 3;
+    }
+    .issue-group > .issue-acknowledgment {
+      grid-area: 2 / 1;
+      justify-self: end;
+    }
+  }
 }
 .issue-pagination {
   display: flex;
@@ -6134,20 +6165,19 @@ pre,
     .config-section,
     .tracker-card,
     .maintenance-history,
-    .config-overview-empty
+    .config-overview-empty,
+    .config-overview-card
   ) {
   min-width: 0;
-  border: 0;
-  border-block-start: 1px solid var(--section-divider);
-  border-radius: 0;
-  padding: var(--space) 0 0;
-  background: transparent;
-  box-shadow: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--space);
+  background: var(--surface);
 }
 
 :is(.config-workspace, .maintenance-workspace)
   :is(.config-section .config-section, .config-section .tracker-card) {
-  border-block-start-color: var(--nested-divider);
+  background: var(--surface-raised);
 }
 
 :is(.config-workspace, .maintenance-workspace)
@@ -6328,10 +6358,7 @@ body:has(.instance-add-bar) .toasts {
 
 .config-workspace .config-overview-card,
 .maintenance-workspace .manage-tool {
-  min-width: 0;
   padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
   overflow-wrap: anywhere;
 }
 

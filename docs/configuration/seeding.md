@@ -347,6 +347,7 @@ recovery holds until decisions have been reviewed. Restore original automation
 settings after quarantining unresolved candidates. HnR clearance depends on the
 tracker's records.
 
-`qBitrr-ignored` is managed manually in qBittorrent. Torrentarr skips automated
-actions on tagged torrents and retains their file-ownership evidence for cleanup.
-Recovery reports legacy entries that carry this tag as manually excluded.
+Add `torrentarr-ignored` manually in qBittorrent to skip automated actions on
+a torrent. Torrentarr also honors the legacy `qBitrr-ignored` spelling, including
+in Tagless mode. Both forms preserve file-ownership evidence for cleanup and
+exclude the torrent from automated recovery.

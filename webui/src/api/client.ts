@@ -424,6 +424,33 @@ export async function getMeta(params?: {
   return meta;
 }
 
+export interface TagMigrationClient {
+  clientId: string;
+  legacyTags: string[];
+}
+
+interface TagMigrationResult {
+  clientId: string;
+  tagsMigrated: number;
+  torrentsUpdated: number;
+  error: string | null;
+}
+
+export function getTagMigrationStatus() {
+  return fetchJson<{
+    clients: TagMigrationClient[];
+    unavailableClients: string[];
+  }>("/web/torrent-tag-migration");
+}
+
+export function migrateTorrentTags(clients: TagMigrationClient[]) {
+  return fetchJson<TagMigrationResult[]>("/web/torrent-tag-migration", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clients }),
+  });
+}
+
 export async function getStatus(): Promise<StatusResponse> {
   return fetchJson<StatusResponse>("/web/status");
 }

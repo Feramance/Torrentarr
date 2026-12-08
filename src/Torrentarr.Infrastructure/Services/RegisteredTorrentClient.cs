@@ -1,5 +1,6 @@
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
+using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -61,18 +62,23 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client) : ITorrentC
     public Task<bool> SetCategoryAsync(List<string> hashes, string category, CancellationToken ct = default) => UseAsync(() => client.SetCategoryAsync(hashes, category, ct));
     public Task<Dictionary<string, TorrentClientCategory>> GetCategoriesAsync(CancellationToken ct = default) => UseAsync(() => client.GetCategoriesAsync(ct));
     public Task<bool> AddTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default)
-        => UpdateTagsAsync(tags, allowed => client.AddTagsAsync(hashes, allowed, ct));
+        => UpdateTagsAsync(tags, allowed => client.AddTagsAsync(hashes, allowed, ct), canonicalize: true);
     public Task<bool> RemoveTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default)
         => UpdateTagsAsync(tags, allowed => client.RemoveTagsAsync(hashes, allowed, ct));
     public Task<bool> CreateTagsAsync(List<string> tags, CancellationToken ct = default)
-        => UpdateTagsAsync(tags, allowed => client.CreateTagsAsync(allowed, ct));
+        => UpdateTagsAsync(tags, allowed => client.CreateTagsAsync(allowed, ct), canonicalize: true);
 
-    private Task<bool> UpdateTagsAsync(List<string> tags, Func<List<string>, Task<bool>> request)
+    private Task<bool> UpdateTagsAsync(List<string> tags, Func<List<string>, Task<bool>> request, bool canonicalize = false)
     {
-        var allowed = tags.SelectMany(tag => tag.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-            .Where(tag => !TorrentInfo.IsReservedAutomationTag(tag)).ToList();
+        var allowed = tags.SelectMany(TorrentTags.Split)
+            .Where(tag => !TorrentInfo.IsReservedAutomationTag(tag))
+            .Select(tag => canonicalize ? TorrentTags.Canonical(tag) : tag).ToList();
         return allowed.Count == 0 ? Task.FromResult(true) : UseAsync(() => request(allowed));
     }
+    internal Task<TagMigrationResult> MigrateTagsAsync(string id, IReadOnlySet<string> confirmedTags,
+        TorrentarrDbContext db, CancellationToken ct)
+        => UseAsync(() => TorrentTagMigration.ApplyAsync(id, client, confirmedTags, db, ct));
+
     public Task<List<string>> GetTagsAsync(CancellationToken ct = default) => UseAsync(() => client.GetTagsAsync(ct));
     public Task<List<TorrentTracker>> GetTorrentTrackersAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentTrackersAsync(hash, ct));
     public Task<TorrentPropertiesRecord?> GetTorrentPropertiesAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentPropertiesAsync(hash, ct));

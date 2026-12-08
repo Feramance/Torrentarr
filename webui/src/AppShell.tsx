@@ -49,6 +49,7 @@ import QbitIcon from "./icons/qbittorrent.svg";
 import ConfigIcon from "./icons/gear.svg";
 import logoUrl from "./icons/logov2-clean.svg";
 import { ShellDialog } from "./components/ShellDialog";
+import { TagMigrationPrompt } from "./components/TagMigrationPrompt";
 import { safeClick } from "./utils/safeClick";
 import {
   NAVIGATE_TAB_EVENT,
@@ -1598,6 +1599,24 @@ function AppShell({
           </div>
         </Suspense>
       </main>
+      <TagMigrationPrompt
+        connectionKey={
+          clientStatuses &&
+          JSON.stringify(
+            Object.entries(clientStatuses)
+              .map(([id, status]) => [
+                id,
+                status.alive,
+                status.host,
+                status.port,
+              ])
+              .sort(),
+          )
+        }
+        visible={
+          !showChangelog && !showWelcomeChangelog && !showAlreadyUpToDateModal
+        }
+      />
       <Suspense fallback={null}>
         {showChangelog && meta ? (
           <ChangelogModal

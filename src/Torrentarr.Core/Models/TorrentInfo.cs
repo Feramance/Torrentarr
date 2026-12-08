@@ -7,12 +7,12 @@ namespace Torrentarr.Core.Models;
 /// </summary>
 public class TorrentInfo
 {
-    public const string ManualIgnoreTag = "qBitrr-ignored";
+    public const string ManualIgnoreTag = TorrentTags.Ignored;
     public const string RecoveryHoldTag = "torrentarr-recovery-hold";
 
     public static bool IsReservedAutomationTag(string tag) =>
-        string.Equals(tag.Trim(), ManualIgnoreTag, StringComparison.OrdinalIgnoreCase)
-        || string.Equals(tag.Trim(), RecoveryHoldTag, StringComparison.OrdinalIgnoreCase);
+        TorrentTags.Equivalent(tag.Trim(), ManualIgnoreTag)
+        || TorrentTags.Equivalent(tag.Trim(), RecoveryHoldTag);
 
     public bool IsAutomationExcluded() => Tags?.Split(',', StringSplitOptions.RemoveEmptyEntries)
         .Any(IsReservedAutomationTag) == true;

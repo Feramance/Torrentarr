@@ -623,7 +623,9 @@ try
     }
 
     app.MapOperationalIssueEndpoints("/web");
+    app.MapTorrentTagMigrationEndpoints("/web");
     app.MapOperationalIssueEndpoints("/api");
+    app.MapTorrentTagMigrationEndpoints("/api");
     app.MapIssueAlertTest("/web");
     app.MapIssueAlertTest("/api");
     app.MapStatisticsEndpoints();
@@ -2645,6 +2647,7 @@ class ProcessOrchestratorService : BackgroundService
 
     private async Task ProcessFreeSpaceManagerAsync(HashSet<string> managedCategories, CancellationToken cancellationToken, TorrentScanSchedule schedule)
     {
+        using var processing = ConfigMutationGuard.EnterProcessing();
         using var scope = _scopeFactory.CreateScope();
         var manager = scope.ServiceProvider.GetRequiredService<IFreeSpaceService>();
         var result = await manager.ProcessScheduledAsync(managedCategories, schedule, cancellationToken);

@@ -345,9 +345,9 @@ public sealed class FreeSpaceReviewTests : IDisposable
         var torrent = new TorrentInfo { Hash = "abc", Category = "movies", State = "downloading", AmountLeft = 1 };
         var client = Client("named", tags, torrent);
         client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((List<string> _, List<string> values, CancellationToken _) => { if (values.Contains("qBitrr-free_space_paused")) torrent.Tags = "qBitrr-free_space_paused"; return true; });
+            .ReturnsAsync((List<string> _, List<string> values, CancellationToken _) => { if (values.Contains(TorrentTags.FreeSpacePaused)) torrent.Tags = TorrentTags.FreeSpacePaused; return true; });
         client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((List<string> _, List<string> values, CancellationToken _) => { if (values.Contains("qBitrr-free_space_paused")) torrent.Tags = ""; return true; });
+            .ReturnsAsync((List<string> _, List<string> values, CancellationToken _) => { if (values.Contains(TorrentTags.FreeSpacePaused)) torrent.Tags = ""; return true; });
         client.Setup(c => c.PauseTorrentAsync("abc", It.IsAny<CancellationToken>())).ReturnsAsync(false);
         SetLimit(long.MaxValue.ToString());
         if (bulk) (await Pause()).Should().BeFalse();
@@ -355,7 +355,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         if (tags)
         {
             torrent.Tags.Should().BeEmpty();
-            client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.Is<List<string>>(values => values.Contains("qBitrr-free_space_paused")),
+            client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.Is<List<string>>(values => values.Contains(TorrentTags.FreeSpacePaused)),
                 It.Is<CancellationToken>(ct => !ct.CanBeCanceled)), Times.Once);
         }
         else (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).FreeSpacePaused.Should().BeFalse();

@@ -336,7 +336,7 @@ public class ArrImportServiceTests
     [Fact]
     public async Task MarkAsImportedAsync_EmptyTagList_UsesDefaultTag()
     {
-        // The service substitutes "qbitrr-imported" when the caller passes no tags.
+        // The service substitutes "torrentarr-imported" when the caller passes no tags.
         // With no qBit clients the call still completes without error.
         var svc = CreateService();
 

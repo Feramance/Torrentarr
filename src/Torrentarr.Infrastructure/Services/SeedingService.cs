@@ -15,10 +15,10 @@ namespace Torrentarr.Infrastructure.Services;
 /// </summary>
 public class SeedingService : ISeedingService
 {
-    private const string AllowedSeedingTag = "qBitrr-allowed_seeding";
-    private const string FreeSpacePausedTag = "qBitrr-free_space_paused";
+    private const string AllowedSeedingTag = TorrentTags.AllowedSeeding;
+    private const string FreeSpacePausedTag = TorrentTags.FreeSpacePaused;
     private const string IgnoredTag = TorrentInfo.ManualIgnoreTag;
-    private const string HnrActiveTag = "qBitrr-hnr_active";
+    private const string HnrActiveTag = TorrentTags.HnrActive;
 
     private static readonly HashSet<string> DeadTrackerKeywords = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -595,10 +595,9 @@ public class SeedingService : ISeedingService
                         "Meet this tracker/category's configured obligations and verify healthy tracker accounting.");
                 }
             }
-            var tags = torrent.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
             if (torrent.IsAutomationExcluded())
                 Block("torrent.protected-tag", "Torrent is excluded from automation", "Review the torrent’s tags in qBittorrent.");
-            if (tags.Contains(FreeSpacePausedTag))
+            if (TorrentTags.Has(torrent.Tags, FreeSpacePausedTag))
                 Block("torrent.free-space-paused", $"Blocking tag '{FreeSpacePausedTag}' is present", "Wait for the free-space policy to resume the torrent.");
             if (torrent.SuperSeeding || torrent.State.Equals("forcedUP", StringComparison.OrdinalIgnoreCase))
                 Block("torrent.protected-state", $"SuperSeeding={torrent.SuperSeeding}; state={torrent.State}", "Disable forced/super-seeding intentionally before removal.");
@@ -1188,7 +1187,7 @@ public class SeedingService : ISeedingService
             {
                 if (!await client.RemoveTagsAsync(
                     new List<string> { torrent.Hash },
-                    new List<string> { AllowedSeedingTag },
+                    TorrentTags.ForRemoval(torrent.Tags, AllowedSeedingTag),
                     cancellationToken)) throw new IOException("Torrent client rejected the seeding tag update.");
             }
             _logger.LogInformation("AllowedSeeding cleared for torrent {Name} (Tagless={Tagless})", torrent.Name, _config.Settings.Tagless);
@@ -1198,7 +1197,7 @@ public class SeedingService : ISeedingService
     private bool HasTag(TorrentInfo torrent, string tag)
     {
         // §1.6 Tagless mode: map tag names to TorrentLibrary DB columns.
-        // qBitrr still honors the live qBit "qBitrr-ignored" tag in Tagless mode.
+        // qBitrr still honors the live qBit "torrentarr-ignored (or its legacy alias)" tag in Tagless mode.
         if (_config.Settings.Tagless || _qbitManager.GetClient(torrent.QBitInstanceName)?.Capabilities.Tags == false)
         {
             if (tag == IgnoredTag)
@@ -1217,17 +1216,7 @@ public class SeedingService : ISeedingService
         return HasQbitTag(torrent, tag);
     }
 
-    private static bool HasQbitTag(TorrentInfo torrent, string tag)
-    {
-        if (string.IsNullOrEmpty(torrent.Tags))
-            return false;
-
-        var tags = torrent.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries)
-            .Select(t => t.Trim())
-            .ToList();
-
-        return tags.Contains(tag, StringComparer.OrdinalIgnoreCase);
-    }
+    private static bool HasQbitTag(TorrentInfo torrent, string tag) => TorrentTags.Has(torrent.Tags, tag);
 
     private async Task EnsureTagsExistAsync(ITorrentClient client, CancellationToken cancellationToken)
     {
@@ -1266,7 +1255,7 @@ public class SeedingService : ISeedingService
                     .SelectMany(pair => TrackerRules.ForIntegration(_config, pair.Key, pair.Value)))
                 .SelectMany(rule => rule.AddTags).Where(tag => !string.IsNullOrWhiteSpace(tag))
                 .SelectMany(tag => tag.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                .Where(tag => !TorrentInfo.IsReservedAutomationTag(tag)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                .Where(tag => !TorrentInfo.IsReservedAutomationTag(tag)).Select(TorrentTags.Canonical).ToHashSet(StringComparer.OrdinalIgnoreCase);
             if (tags.Count == 0) continue;
             try
             {
@@ -1343,27 +1332,10 @@ public class SeedingService : ISeedingService
         if (tagToPriorityMax == null || tagToPriorityMax.Count == 0)
             return announcePri;
 
-        var present = ParseQBitTagListForQueueSort(torrent.Tags);
-        var matched = new List<int>();
-        foreach (var tag in present)
-        {
-            if (tagToPriorityMax.TryGetValue(tag, out var p))
-                matched.Add(p);
-        }
-
-        if (matched.Count == 0)
-            return announcePri;
-
-        var tagPri = matched.Max();
-        if (tagPri <= -100)
-            return announcePri;
-        return Math.Max(tagPri, announcePri);
-    }
-
-    private static List<string> ParseQBitTagListForQueueSort(string? tags)
-    {
-        if (string.IsNullOrWhiteSpace(tags)) return [];
-        return tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).ToList();
+        var present = TorrentTags.Split(torrent.Tags).Select(TorrentTags.Canonical).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var tagPriority = tagToPriorityMax.Where(pair => present.Contains(TorrentTags.Canonical(pair.Key)))
+            .Select(pair => pair.Value).DefaultIfEmpty(-100).Max();
+        return tagPriority > -100 ? Math.Max(tagPriority, announcePri) : announcePri;
     }
 
     /// <summary>
@@ -1384,7 +1356,7 @@ public class SeedingService : ISeedingService
 
         var existingTagSet = (torrent.Tags ?? "")
             .Split(',', StringSplitOptions.RemoveEmptyEntries)
-            .Select(t => t.Trim())
+            .Select(t => TorrentTags.Canonical(t.Trim()))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var tagsToAdd = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool? superSeedMode = null;
@@ -1413,7 +1385,7 @@ public class SeedingService : ISeedingService
             if (cfg.AddTags.Count > 0 && isPresent)
             {
                 foreach (var tag in cfg.AddTags.SelectMany(value => value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)))
-                    tagsToAdd.Add(tag);
+                    tagsToAdd.Add(TorrentTags.Canonical(tag));
             }
 
             if (isPresent && cfg.SuperSeedMode.HasValue) superSeedMode ??= cfg.SuperSeedMode.Value;
