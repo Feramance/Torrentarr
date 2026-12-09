@@ -430,22 +430,33 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
   }, [section]);
 
   const editorRef = useRef<HTMLDivElement>(null);
+  const editorTrigger = useRef<HTMLElement | null>(null);
   const [editorRequest, setEditorRequest] = useState(0);
   useEffect(() => {
     const editor = editorRef.current;
-    if (!editorRequest || !editor) return;
-    const headerHeight = editor.closest(".instance-page")
+    const requested = destinationFocus.current;
+    if (!editorRequest || !editor || !requested) return;
+    destinationFocus.current = null;
+
+    const headerHeight = instanceSection
       ? 0
       : document.querySelector(".appbar")?.getBoundingClientRect().height ?? 0;
-    const requested = destinationFocus.current;
-    destinationFocus.current = null;
-    const field = requested
-      ? [...editor.querySelectorAll<HTMLElement>("[data-field-path]")].find(
-          (element) => element.dataset.fieldPath === requested.fieldPath,
-        )
-      : undefined;
+    const findField = (path: string) =>
+      [...editor.querySelectorAll<HTMLElement>("[data-field-path]")].find(
+        (element) => element.dataset.fieldPath === path,
+      );
+    const field =
+      findField(requested.fieldPath) ??
+      (requested.fieldPath.endsWith(".EntrySearch.QualityProfileMappings")
+        ? findField(
+            requested.fieldPath.replace(
+              /QualityProfileMappings$/,
+              "UseTempForMissing",
+            ),
+          )
+        : undefined);
     const row =
-      requested?.monitorPath && field
+      requested.monitorPath && field
         ? [...field.querySelectorAll<HTMLElement>("[data-monitor-path]")].find(
             (element) => element.dataset.monitorPath === requested.monitorPath,
           )
@@ -453,20 +464,18 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     const target = row || field || editor;
     revealConfigTarget(target);
     const focus =
-      requested?.monitorPath && !row
+      requested.monitorPath && !row
         ? field?.querySelector<HTMLElement>(".config-section__heading")
         : target.querySelector<HTMLElement>(
-            "input:not([type=hidden]), select, textarea",
+            "input:not([type=hidden]), select, textarea, .config-section__heading[tabindex]",
           );
     target.style.scrollMarginTop = `${headerHeight + 12}px`;
     (target === editor ? editor : focus ?? editor).focus({
       preventScroll: true,
     });
-    target.scrollIntoView?.({
-      block: "start",
-      behavior: "instant",
-    });
-  }, [editorRequest]);
+    if (target !== editor)
+      target.scrollIntoView?.({ block: "start", behavior: "instant" });
+  }, [editorRequest, instanceSection]);
   const [fieldSearch, setFieldSearch] = useState("");
   const [pickerSection, setPickerSection] = useState<
     "clients" | "integrations"
@@ -714,7 +723,6 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         }),
       );
       setActiveArrKey(key);
-      setEditorRequest((request) => request + 1);
     },
     [formState],
   );
@@ -1228,10 +1236,13 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       }),
     );
     setActiveClient(name);
-    setEditorRequest((request) => request + 1);
   };
 
-  const chooseEditor = (open: () => void) => {
+  const chooseEditor = (
+    open: () => void,
+    trigger: HTMLElement | null = null,
+  ) => {
+    editorTrigger.current = trigger;
     setActiveArrKey(null);
     setActiveQbitKey(null);
     setActiveClient(null);
@@ -1345,6 +1356,21 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         </p>
       )}
     </>
+  );
+
+  const searchField = (
+    <div className="field config-field-search">
+      <label htmlFor="config-field-search">
+        Find a setting in this section
+      </label>
+      <input
+        id="config-field-search"
+        type="search"
+        value={fieldSearch}
+        onChange={(event) => setFieldSearch(event.target.value)}
+        placeholder="Search field names and descriptions…"
+      />
+    </div>
   );
 
   if (loading || loadError || !formState) {
@@ -1533,12 +1559,11 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                           editLabel={
                             duplicate ? `Edit ${name} (${source})` : undefined
                           }
-                          onEdit={() =>
+                          onEdit={(event) =>
                             chooseEditor(() => {
                               if (legacy) setActiveQbitKey(name);
                               else setActiveClient(name);
-                              setEditorRequest((request) => request + 1);
-                            })
+                            }, event.currentTarget)
                           }
                           additionalActions={
                             original &&
@@ -1633,11 +1658,10 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                           enabled={integration.Managed !== false}
                           dirty={sectionDirty(name)}
                           active={activeArrKey === name}
-                          onEdit={() =>
+                          onEdit={(event) =>
                             chooseEditor(() => {
                               setActiveArrKey(name);
-                              setEditorRequest((request) => request + 1);
-                            })
+                            }, event.currentTarget)
                           }
                           facts={[
                             [
@@ -1667,56 +1691,14 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
             </section>
           )}
           {active &&
-            (activeArrKey ||
-              activeQbitKey ||
-              activeClient ||
-              isSettingsOpen ||
-              isWebSettingsOpen ||
-              isAuthSettingsOpen) && (
+            (isSettingsOpen || isWebSettingsOpen || isAuthSettingsOpen) && (
               <div
                 className="config-workspace__editor"
                 ref={editorRef}
                 tabIndex={-1}
               >
-                <div className="field config-field-search">
-                  <label htmlFor="config-field-search">
-                    Find a setting in this section
-                  </label>
-                  <input
-                    id="config-field-search"
-                    type="search"
-                    value={fieldSearch}
-                    onChange={(event) => setFieldSearch(event.target.value)}
-                    placeholder="Search field names and descriptions…"
-                  />
-                </div>
+                {searchField}
                 <ConfigFieldSearch.Provider value={fieldSearch}>
-                  {active && activeArrKey && formState ? (
-                    <ArrInstanceModal
-                      inline
-                      keyName={activeArrKey}
-                      diskKey={resolveSectionDiskKey(
-                        activeArrKey,
-                        pendingRenames,
-                      )}
-                      state={
-                        (formState[activeArrKey] as ConfigDocument) ?? null
-                      }
-                      onChange={handleFieldChange}
-                      onRename={handleRenameSection}
-                      onClose={() => setActiveArrKey(null)}
-                      onSave={() => saveSection(activeArrKey)}
-                      onDelete={
-                        /^(radarr|sonarr|lidarr|readarr)/i.test(activeArrKey)
-                          ? () => requestDeleteArrInstance(activeArrKey)
-                          : undefined
-                      }
-                      overlapWarnings={categoryOverlapWarnings}
-                      saveDisabled={arrSaveGate.saveDisabled}
-                      saveBlockedReason={arrSaveGate.saveBlockedReason}
-                      validationErrors={arrSaveGate.validationErrors}
-                    />
-                  ) : null}
                   {active && isSettingsOpen ? (
                     <SimpleConfigModal
                       inline
@@ -1794,77 +1776,102 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                       />
                     </ConfigModalPortal>
                   ) : null}
-                  {active && activeQbitKey && formState ? (
-                    <QbitInstanceModal
-                      inline
-                      manageClientId={
-                        originalConfig?.[activeQbitKey] &&
-                        !pendingRenames.has(activeQbitKey) &&
-                        ![...pendingRenames.values()].includes(activeQbitKey)
-                          ? activeQbitKey
-                          : undefined
-                      }
-                      keyName={activeQbitKey}
-                      state={
-                        (formState[activeQbitKey] as ConfigDocument) ?? null
-                      }
-                      onChange={handleFieldChange}
-                      onRename={handleRenameQbitSection}
-                      onClose={() => setActiveQbitKey(null)}
-                      onSave={(keepProtectionOff) =>
-                        saveSection(activeQbitKey, keepProtectionOff)
-                      }
-                      onDelete={() => requestDeleteQbitInstance(activeQbitKey)}
-                      overlapWarnings={categoryOverlapWarnings}
-                      saveDisabled={qbitSaveGate.saveDisabled}
-                      saveBlockedReason={qbitSaveGate.saveBlockedReason}
-                      validationErrors={qbitSaveGate.validationErrors}
-                    />
-                  ) : null}
-                  {active && activeClient ? (
-                    <QbitInstanceModal
-                      inline
-                      manageClientId={
-                        (originalConfig?.TorrentClient as ConfigDocument)?.[
-                          activeClient
-                        ]
-                          ? activeClient
-                          : undefined
-                      }
-                      keyName={activeClient}
-                      fields={getClientFields()}
-                      fieldPathPrefix={`TorrentClient.${activeClient}`}
-                      validationErrors={clientValidationErrors}
-                      state={
-                        (formState.TorrentClient as ConfigDocument)?.[
-                          activeClient
-                        ] as ConfigDocument
-                      }
-                      onChange={(path, def, value) =>
-                        handleFieldChange(
-                          ["TorrentClient", ...path],
-                          def,
-                          value,
-                        )
-                      }
-                      onRename={() => {}}
-                      overlapWarnings={categoryOverlapWarnings}
-                      onClose={() => setActiveClient(null)}
-                      onSave={(keepProtectionOff) =>
-                        saveClient(activeClient, false, keepProtectionOff)
-                      }
-                      onDelete={() => {
-                        setDeleteClient(activeClient);
-                        setActiveClient(null);
-                      }}
-                      saveDisabled={clientSaving}
-                    />
-                  ) : null}
                 </ConfigFieldSearch.Provider>
               </div>
             )}
         </div>
       </section>
+      {active && instanceSection && (
+        <ConfigFieldSearch.Provider value={fieldSearch}>
+          {active && activeArrKey && formState ? (
+            <ArrInstanceModal
+              editorRef={editorRef}
+              returnFocus={editorTrigger.current}
+              fieldSearch={searchField}
+              keyName={activeArrKey}
+              diskKey={resolveSectionDiskKey(activeArrKey, pendingRenames)}
+              state={(formState[activeArrKey] as ConfigDocument) ?? null}
+              onChange={handleFieldChange}
+              onRename={handleRenameSection}
+              onClose={() => setActiveArrKey(null)}
+              onSave={() => saveSection(activeArrKey)}
+              onDelete={
+                /^(radarr|sonarr|lidarr|readarr)/i.test(activeArrKey)
+                  ? () => requestDeleteArrInstance(activeArrKey)
+                  : undefined
+              }
+              overlapWarnings={categoryOverlapWarnings}
+              saveDisabled={arrSaveGate.saveDisabled}
+              saveBlockedReason={arrSaveGate.saveBlockedReason}
+              validationErrors={arrSaveGate.validationErrors}
+            />
+          ) : null}
+          {active && activeQbitKey && formState ? (
+            <QbitInstanceModal
+              editorRef={editorRef}
+              returnFocus={editorTrigger.current}
+              fieldSearch={searchField}
+              manageClientId={
+                originalConfig?.[activeQbitKey] &&
+                !pendingRenames.has(activeQbitKey) &&
+                ![...pendingRenames.values()].includes(activeQbitKey)
+                  ? activeQbitKey
+                  : undefined
+              }
+              keyName={activeQbitKey}
+              state={(formState[activeQbitKey] as ConfigDocument) ?? null}
+              onChange={handleFieldChange}
+              onRename={handleRenameQbitSection}
+              onClose={() => setActiveQbitKey(null)}
+              onSave={(keepProtectionOff) =>
+                saveSection(activeQbitKey, keepProtectionOff)
+              }
+              onDelete={() => requestDeleteQbitInstance(activeQbitKey)}
+              overlapWarnings={categoryOverlapWarnings}
+              saveDisabled={qbitSaveGate.saveDisabled}
+              saveBlockedReason={qbitSaveGate.saveBlockedReason}
+              validationErrors={qbitSaveGate.validationErrors}
+            />
+          ) : null}
+          {active && activeClient ? (
+            <QbitInstanceModal
+              editorRef={editorRef}
+              returnFocus={editorTrigger.current}
+              fieldSearch={searchField}
+              manageClientId={
+                (originalConfig?.TorrentClient as ConfigDocument)?.[
+                  activeClient
+                ]
+                  ? activeClient
+                  : undefined
+              }
+              keyName={activeClient}
+              fields={getClientFields()}
+              fieldPathPrefix={`TorrentClient.${activeClient}`}
+              validationErrors={clientValidationErrors}
+              state={
+                (formState.TorrentClient as ConfigDocument)?.[
+                  activeClient
+                ] as ConfigDocument
+              }
+              onChange={(path, def, value) =>
+                handleFieldChange(["TorrentClient", ...path], def, value)
+              }
+              onRename={() => {}}
+              overlapWarnings={categoryOverlapWarnings}
+              onClose={() => setActiveClient(null)}
+              onSave={(keepProtectionOff) =>
+                saveClient(activeClient, false, keepProtectionOff)
+              }
+              onDelete={() => {
+                setDeleteClient(activeClient);
+                setActiveClient(null);
+              }}
+              saveDisabled={clientSaving}
+            />
+          ) : null}
+        </ConfigFieldSearch.Provider>
+      )}
       {active && instanceSection && (
         <div className="instance-add-bar">
           <button
@@ -1872,15 +1879,15 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
             type="button"
             aria-label="Add Instance"
             title="Add Instance"
-            aria-haspopup={
-              section === "integrations" || clientGroups.length > 1
-                ? "dialog"
-                : undefined
-            }
-            onClick={() => {
+            aria-haspopup="dialog"
+            onClick={(event) => {
+              const trigger = event.currentTarget;
               if (section === "clients" && clientGroups.length === 1)
-                chooseEditor(() => addClient("qbittorrent"));
-              else setPickerSection(section);
+                chooseEditor(() => addClient("qbittorrent"), trigger);
+              else {
+                editorTrigger.current = trigger;
+                setPickerSection(section);
+              }
             }}
           >
             <IconImage src={AddIcon} alt="" />
@@ -1914,7 +1921,10 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                     className="integration-picker__option"
                     onClick={() => {
                       setPickerSection(undefined);
-                      chooseEditor(() => addClient(type));
+                      chooseEditor(
+                        () => addClient(type),
+                        editorTrigger.current,
+                      );
                     }}
                   >
                     {type === "qbittorrent" ? "qBittorrent" : type}
@@ -1927,7 +1937,10 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                     className="integration-picker__option"
                     onClick={() => {
                       setPickerSection(undefined);
-                      chooseEditor(() => addArrInstance(type));
+                      chooseEditor(
+                        () => addArrInstance(type),
+                        editorTrigger.current,
+                      );
                     }}
                   >
                     <IconImage src={icon} alt="" />

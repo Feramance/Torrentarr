@@ -400,8 +400,13 @@ export function FieldGroup({
     };
 
     return (
-      <section className="config-section">
-        <h3 className="config-section__heading">{title}</h3>
+      <section
+        className="config-section"
+        data-field-path={`${sectionName}.EntrySearch.QualityProfileMappings`}
+      >
+        <h3 className="config-section__heading" tabIndex={-1}>
+          {title}
+        </h3>
         <div className="config-section__body">
           <div className="field-description" style={{ marginBottom: "1rem" }}>
             Map main quality profile names to temporary profile names. Items
@@ -416,8 +421,8 @@ export function FieldGroup({
             </div>
           ) : !hasProfiles ? (
             <div className="alert info">
-              ℹ️ Click "Test Connection" above to load quality profiles from
-              your {sectionName} instance
+              ℹ️ Click "Test Connection" to load quality profiles from your{" "}
+              {sectionName} instance
             </div>
           ) : (
             <>
@@ -425,8 +430,11 @@ export function FieldGroup({
                 {mappingEntries.map(([mainProfile, tempProfile], index) => (
                   <div key={index} className="profile-mapping-row">
                     <div className="field">
-                      <label>Main Profile</label>
+                      <label htmlFor={`main-profile-${index}`}>
+                        Main Profile
+                      </label>
                       <Select
+                        inputId={`main-profile-${index}`}
                         options={qualityProfiles.map((p) => ({
                           value: p.name,
                           label: p.name,
@@ -450,8 +458,11 @@ export function FieldGroup({
                       />
                     </div>
                     <div className="field">
-                      <label>Temp Profile</label>
+                      <label htmlFor={`temp-profile-${index}`}>
+                        Temp Profile
+                      </label>
                       <Select
+                        inputId={`temp-profile-${index}`}
                         options={qualityProfiles.map((p) => ({
                           value: p.name,
                           label: p.name,

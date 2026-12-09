@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { MouseEventHandler, ReactNode } from "react";
 
 export function SettingsCardStatus({
   label,
@@ -34,7 +34,7 @@ export function ConfigOverviewCard({
   dirty?: boolean;
   active: boolean;
   editLabel?: string;
-  onEdit: () => void;
+  onEdit: MouseEventHandler<HTMLButtonElement>;
   additionalActions?: ReactNode;
   facts: [label: string, value: ReactNode][];
 }) {
@@ -44,6 +44,7 @@ export function ConfigOverviewCard({
       className="btn small ghost"
       aria-label={editLabel ?? `Edit ${name}`}
       aria-pressed={active}
+      aria-haspopup="dialog"
       onClick={onEdit}
     >
       Edit

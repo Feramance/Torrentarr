@@ -2265,8 +2265,24 @@ details > summary:focus-visible {
 }
 .config-modal .modal-header,
 .config-modal .modal-footer,
-.config-modal .modal-footer-note {
+.config-modal .modal-footer-note,
+.config-connection-result {
   flex-shrink: 0;
+}
+.config-modal .modal-footer {
+  flex-wrap: wrap;
+}
+.config-modal__footer-actions {
+  display: flex;
+  max-width: 100%;
+  justify-content: flex-end;
+  gap: inherit;
+}
+.config-connection-result {
+  margin: 0 24px 8px;
+  max-height: 20dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
 }
 .config-modal__summary,
 .config-modal__fields {
@@ -4992,6 +5008,16 @@ li.config-value-row {
   .modal-body {
     padding: 16px;
   }
+  .config-modal .modal-footer {
+    padding-inline: 12px;
+    gap: 8px;
+  }
+  .config-modal .modal-footer .btn {
+    padding-inline: 8px;
+  }
+  .config-connection-result {
+    margin-inline: 12px;
+  }
   .arr-detail-dl {
     grid-template-columns: minmax(80px, 34%) minmax(0, 1fr);
   }
@@ -6236,7 +6262,6 @@ pre,
 }
 
 #root > .console-shell[data-density]:has(> .instance-page) {
-  /* flex:1 lets a long inline editor grow the shell past the viewport. */
   flex: none;
   height: 100dvh;
   grid-template-rows: auto minmax(0, 1fr);
@@ -6530,28 +6555,6 @@ body:has(.instance-add-bar) .toasts {
   padding: 10px 0;
   background: transparent;
   border-top: 1px solid var(--nested-divider);
-}
-
-.config-inline-editor .config-modal .config-modal__client-layout {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto;
-  overflow: visible;
-}
-
-.config-inline-editor .config-modal__summary {
-  display: block;
-  grid-column: 1;
-  grid-row: 1;
-  overflow: visible;
-}
-
-.config-inline-editor .config-modal__fields {
-  grid-column: 1;
-  grid-row: 2;
-  max-height: none;
-  overflow: visible;
-  gap: 0;
 }
 
 .nav-group__heading {
