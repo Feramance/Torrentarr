@@ -33,7 +33,7 @@ public static class OperationalIssueEvidence
     public static OperationalIssueReport WithFailure(this OperationalIssueReport report, FailureDiagnosis? failure)
         => failure == null ? report : report with
         {
-            Title = $"{failure.Dependency}: {failure.Summary}",
+            Title = failure.Cause == "unknown" ? report.Title : $"{failure.Dependency}: {failure.Summary}",
             Remediation = failure.Remediation,
             Evidence = (report.Evidence ?? new IssueEvidence()) with { Failure = failure }
         };

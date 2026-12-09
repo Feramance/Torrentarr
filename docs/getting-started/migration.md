@@ -41,8 +41,12 @@ new tags and assignments on each client before deleting the legacy tags.
 Pause qBitrr and other tools that edit tags on those clients until the migration
 finishes. If a client fails, retry from the prompt to finish its migration.
 
-Choose **Keep legacy tags** to dismiss the prompt for the current browser
-session. Torrentarr recognizes both spellings and writes new tags using
+If legacy tags remain after an attempt, Torrentarr checks the client again and
+offers to migrate the remaining tags. Choose **Keep legacy tags** to dismiss
+automatic prompts for the listed clients in this browser. You can still select
+**Migrate legacy tags** on each affected client's settings card.
+
+Torrentarr recognizes both spellings and writes new tags using
 `torrentarr-`. If you switch back to qBitrr after migrating, restore the legacy
 tag names and assignments before running its automation.
 

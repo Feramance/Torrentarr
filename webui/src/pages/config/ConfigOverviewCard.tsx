@@ -25,6 +25,7 @@ export function ConfigOverviewCard({
   editLabel,
   onEdit,
   facts,
+  additionalActions,
 }: {
   name: string;
   subtitle?: string;
@@ -34,8 +35,20 @@ export function ConfigOverviewCard({
   active: boolean;
   editLabel?: string;
   onEdit: () => void;
+  additionalActions?: ReactNode;
   facts: [label: string, value: ReactNode][];
 }) {
+  const edit = (
+    <button
+      type="button"
+      className="btn small ghost"
+      aria-label={editLabel ?? `Edit ${name}`}
+      aria-pressed={active}
+      onClick={onEdit}
+    >
+      Edit
+    </button>
+  );
   return (
     <article
       className={`config-overview-card${active ? " active" : ""}`}
@@ -54,15 +67,14 @@ export function ConfigOverviewCard({
           {status}
         </div>
       </header>
-      <button
-        type="button"
-        className="btn small ghost"
-        aria-label={editLabel ?? `Edit ${name}`}
-        aria-pressed={active}
-        onClick={onEdit}
-      >
-        Edit
-      </button>
+      {additionalActions ? (
+        <div className="config-overview-card__actions">
+          {edit}
+          {additionalActions}
+        </div>
+      ) : (
+        edit
+      )}
       <dl>
         {facts.map(([label, value]) => (
           <div key={label}>

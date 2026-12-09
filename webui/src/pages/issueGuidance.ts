@@ -373,6 +373,18 @@ const guidance: Record<string, Guidance> = {
     ["Check that Arr can access the download path and inspect the scan error."],
     "Confirm that Arr accepts the import scan.",
   ],
+  "import.preflight": [
+    "Arr import preflight could not complete",
+    "Torrentarr could not verify the prerequisites for importing the download.",
+    ["Check the affected download and import error in the worker logs."],
+    "Wait for import preflight to complete successfully.",
+  ],
+  "import.confirmation": [
+    "Arr import could not be confirmed",
+    "Torrentarr could not verify the outcome of an import submission.",
+    ["Check Arr history and the worker logs for this download."],
+    "Confirm the import outcome in Arr.",
+  ],
   "import.history": [
     "Arr import history could not be checked",
     "Torrentarr could not verify import state.",
@@ -426,6 +438,12 @@ const guidance: Record<string, Guidance> = {
       "Check the expected ffprobe executable path and permissions, or enable the configured ffprobe updater.",
     ],
     "Confirm that ffprobe runs and a fresh media inspection succeeds.",
+  ],
+  "media.inspection": [
+    "Media inspection could not complete",
+    "Torrentarr could not verify the affected media.",
+    ["Check ffprobe and storage access."],
+    "Wait for a successful inspection of the affected media.",
   ],
   "ffprobe.update": [
     "ffprobe update failed",

@@ -11,6 +11,7 @@ interface ConfirmDialogProps {
   cancelLabel?: string;
   onConfirm: () => void;
   onCancel: () => void;
+  onDismiss?: () => void;
   danger?: boolean;
 }
 
@@ -23,6 +24,7 @@ export function ConfirmDialog({
   cancelLabel = "Cancel",
   onConfirm,
   onCancel,
+  onDismiss = onCancel,
   danger = false,
 }: ConfirmDialogProps): JSX.Element {
   const titleId = useId();
@@ -41,7 +43,7 @@ export function ConfirmDialog({
         onKeyDown={(event) => {
           if (event.key === "Escape") {
             event.preventDefault();
-            if (!busy) onCancel();
+            if (!busy) onDismiss();
           }
           if (event.key !== "Tab") return;
           const buttons = dialog.current?.querySelectorAll<HTMLButtonElement>(
@@ -68,7 +70,7 @@ export function ConfirmDialog({
           <h2 id={titleId}>{title}</h2>
           <button
             className="btn ghost"
-            onClick={onCancel}
+            onClick={onDismiss}
             disabled={busy}
             aria-label="Close"
           >

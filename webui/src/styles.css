@@ -6399,6 +6399,7 @@ body:has(.instance-add-bar) .toasts {
   font-size: 0.75rem;
 }
 
+.config-overview-card__actions,
 .config-overview-card__meta,
 .manage-tool-meta {
   display: flex;
@@ -6449,7 +6450,8 @@ body:has(.instance-add-bar) .toasts {
     grid-template-columns: minmax(150px, 210px) minmax(0, 1fr) auto;
     column-gap: 24px;
   }
-  .config-overview-card > button {
+  .config-overview-card > button,
+  .config-overview-card__actions {
     grid-column: 3;
     grid-row: 1;
   }

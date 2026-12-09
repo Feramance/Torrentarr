@@ -21,13 +21,23 @@ import {
   type NavigableTab,
 } from "../utils/navigateTab";
 
-const issueTitle = (
+function formatIssueTitle(title: string) {
+  const text = title.trim().replace(/\.$/, "");
+  if (/^(?:qBittorrent|qBitrr|qBit|ffprobe)\b/.test(text)) return text;
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function issueTitle(
   issue: Pick<OperationalIssue, "code" | "title"> &
     Partial<Pick<OperationalIssue, "evidence">>,
-) =>
-  issue.evidence?.failure
-    ? issue.title
-    : issueGuidance(issue.code)?.[0] ?? issue.title;
+) {
+  const failure = issue.evidence?.failure;
+  const title =
+    failure && failure.cause !== "unknown"
+      ? `${failure.dependency}: ${failure.summary}`
+      : issueGuidance(issue.code)?.[0] ?? issue.title;
+  return formatIssueTitle(title);
+}
 
 const countLabel = (count: number, noun: string) =>
   `${count} ${noun}${count === 1 ? "" : "s"}`;
@@ -158,9 +168,7 @@ function IssueTechnicalDetails({
       {evidence?.failure && (
         <div className="issue-failure">
           <p>
-            <strong>
-              {evidence.failure.dependency}: {evidence.failure.summary}
-            </strong>
+            <strong>{issueTitle(item)}</strong>
           </p>
           <p>
             Operation: {evidence.failure.operation} · Cause:{" "}

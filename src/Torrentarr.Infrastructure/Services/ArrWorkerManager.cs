@@ -701,6 +701,10 @@ public class ArrWorkerManager : BackgroundService
             var pathTracker = scope.ServiceProvider.GetRequiredService<IImportPathTracker>();
             ClientDownloadPaths.Clean(_config, pathTracker);
         }
+        catch (ConfigurationBusyException)
+        {
+            _logger.LogDebug("Torrent processing deferred for {Instance} because configuration is changing", instanceName);
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Torrent processing failed for {Instance}", instanceName);

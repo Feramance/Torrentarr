@@ -98,6 +98,8 @@ import {
   shouldRefreshMetaAfterSave,
 } from "./config/configSaveResult";
 
+import type { useTagMigration } from "../components/TagMigrationPrompt";
+
 interface ConfigViewProps {
   section?: ConfigSection;
   onSectionChange?: (section: ConfigSection) => void;
@@ -105,6 +107,10 @@ interface ConfigViewProps {
   onDirtyChange?: (dirty: boolean) => void;
   destination?: ConfigDestination;
   clientStatuses?: StatusResponse["qbitInstances"];
+  tagMigration?: Pick<
+    ReturnType<typeof useTagMigration>,
+    "clients" | "openClient"
+  >;
 }
 
 type PendingSectionDelete = {
@@ -127,6 +133,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     onDirtyChange,
     destination,
     clientStatuses,
+    tagMigration,
   } = props ?? {};
   const { push } = useToast();
   const [application, setApplication] = useState<
@@ -1532,6 +1539,21 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                               else setActiveClient(name);
                               setEditorRequest((request) => request + 1);
                             })
+                          }
+                          additionalActions={
+                            original &&
+                            !shadowed &&
+                            tagMigration?.clients.some(
+                              (client) => client.clientId.toLowerCase() === id,
+                            ) ? (
+                              <button
+                                type="button"
+                                className="btn small ghost"
+                                onClick={() => tagMigration.openClient(name)}
+                              >
+                                Migrate legacy tags
+                              </button>
+                            ) : undefined
                           }
                           facts={facts}
                         />

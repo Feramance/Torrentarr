@@ -431,6 +431,33 @@ public sealed class TorrentProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task NewConfigurationDefersScanUntilTheNextRevisionWithoutReportingFailure()
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.Tagless = true;
+        config.QBitInstances["qBit"] = new() { Host = "fixture", ManagedCategories = ["autobrr"] };
+        var torrent = new TorrentInfo { Hash = "fixture", Category = "autobrr", State = "checkingUP" };
+        var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
+        RegisterTestClient(manager, "qBit", new StubQBittorrentClient(torrent));
+        var reporter = new Mock<IOperationalIssueReporter>();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), issues: reporter.Object);
+
+        using (config.BeginOperation())
+        {
+            config.Apply(config, config.Revision + 1);
+            await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("autobrr"))
+                .Should().ThrowAsync<ConfigurationBusyException>();
+            reporter.VerifyNoOtherCalls();
+        }
+
+        await processor.ProcessTorrentsAsync("autobrr");
+        reporter.Verify(r => r.ReportAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()), Times.Never);
+        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i =>
+            i.Code == "torrent.processing" && i.SubjectId == "autobrr"), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
     public async Task ProcessTorrentsAsync_SpecialCategoryName_NoQBitClients_DoesNotThrow()
     {
         var config = new TorrentarrConfig();

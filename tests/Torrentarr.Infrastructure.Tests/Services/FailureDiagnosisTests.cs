@@ -36,6 +36,17 @@ public class FailureDiagnosisTests
         issue.Title.Should().Contain(issue.Evidence.Failure.Summary);
     }
 
+    [Fact]
+    public void UnknownCauseKeepsTheOperationTitleAndFailureEvidence()
+    {
+        var failure = FailureDiagnostics.Create("torrent processing", "process torrent", "unknown");
+        var issue = new OperationalIssueReport("torrent.processing", "automation", "Torrent processing failed", "Work held", "Check logs")
+            .WithFailure(failure);
+
+        issue.Title.Should().Be("Torrent processing failed");
+        issue.Evidence!.Failure.Should().Be(failure);
+    }
+
     [Theory]
     [InlineData("120")]
     [InlineData("Mon, 30 Nov 2026 15:00:00 GMT")]

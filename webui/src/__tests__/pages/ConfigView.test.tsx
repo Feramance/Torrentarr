@@ -2321,3 +2321,31 @@ it("opens one tracker at a time and returns to an invalid draft on save", async 
   ).toHaveAttribute("aria-pressed", "true");
   expect(uri()).toHaveValue("");
 });
+
+it("puts the tag migration action on the matching saved torrent client's card", async () => {
+  server.use(
+    http.get("/web/config", () => HttpResponse.json(configWithInstances)),
+  );
+  const openClient = vi.fn();
+  renderConfig({
+    tagMigration: {
+      clients: [{ clientId: "QBIT-1", legacyTags: ["qBitrr-ignored"] }],
+      openClient,
+    },
+  });
+  await userEvent.click(
+    screen.getByRole("button", { name: "Torrent Clients", exact: true }),
+  );
+  const clients = within(
+    await screen.findByRole("region", { name: "Configured torrent clients" }),
+  );
+  const eligible = within(clients.getByRole("article", { name: "qBit-1" }));
+  const ineligible = within(clients.getByRole("article", { name: "qBit" }));
+  expect(
+    ineligible.queryByRole("button", { name: "Migrate legacy tags" }),
+  ).toBeNull();
+  await userEvent.click(
+    eligible.getByRole("button", { name: "Migrate legacy tags" }),
+  );
+  expect(openClient).toHaveBeenCalledWith("qBit-1");
+});

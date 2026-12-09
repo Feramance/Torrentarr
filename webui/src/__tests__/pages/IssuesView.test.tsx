@@ -1,9 +1,18 @@
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import { http, HttpResponse } from "msw";
 import { setupServer } from "msw/node";
 import { IssuesView } from "../../pages/IssuesView";
+import * as clipboard from "../../utils/clipboard";
 import { NAVIGATE_TAB_EVENT } from "../../utils/navigateTab";
 
 const group = {
@@ -725,4 +734,119 @@ it("shows the observed dependency cause instead of static generic guidance", asy
   expect(screen.getByText(/Confidence: observed/)).toBeVisible();
   expect(screen.getByText(/Advertised retry time:/)).toBeVisible();
   expect(screen.queryByText("Arr rejected a search")).not.toBeInTheDocument();
+});
+
+it("uses the operation title for a resolved legacy error with an unknown cause", async () => {
+  using copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(true);
+  const resolvedAt = "2026-12-09T14:15:36Z";
+  const issue = {
+    ...group.examples[0],
+    code: "torrent.processing",
+    title: "torrent processing: The cause could not be established",
+    subjectType: "category",
+    subjectId: "autobrr",
+    resolvedAt,
+    evidence: {
+      detail: "Torrent processing deferred for a configuration change.",
+      failure: {
+        dependency: "torrent processing",
+        operation: "process torrent",
+        cause: "unknown",
+        confidence: "unknown",
+        summary: "The cause could not be established",
+        remediation: "Check application logs.",
+      },
+    },
+  };
+  server.use(
+    http.get("/web/issues", ({ request }) => {
+      const resolved =
+        new URL(request.url).searchParams.get("state") === "resolved";
+      return HttpResponse.json({
+        available: true,
+        total: resolved ? 1 : 0,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: resolved
+          ? [{ ...group, ...issue, affected: 1, examples: [issue] }]
+          : [],
+      });
+    }),
+  );
+  const user = userEvent.setup();
+  render(<IssuesView />);
+  await user.selectOptions(screen.getByLabelText("Status"), "resolved");
+  await user.click(
+    await screen.findByText("Torrent processing did not complete", {
+      selector: "summary strong",
+    }),
+  );
+  expect(screen.getByText("The cause could not be established")).toBeVisible();
+  expect(screen.queryByText(issue.title)).not.toBeInTheDocument();
+  await user.click(screen.getByText("Technical details"));
+  await user.click(screen.getByRole("button", { name: "Copy details" }));
+  expect(copy).toHaveBeenCalledWith(
+    expect.stringContaining("\nTorrent processing did not complete\n"),
+  );
+});
+
+it("formats warning titles for the group, its diagnosed items, and pending reports", async () => {
+  const failure = {
+    dependency: "tracker",
+    operation: "announce",
+    cause: "dns",
+    confidence: "observed",
+    summary: "Name resolution failed.",
+    remediation: "Check DNS.",
+  };
+  const issue = {
+    ...group.examples[0],
+    code: "automation.tracker-accounting",
+    severity: "warning",
+    title: "tracker: Name resolution failed.",
+    evidence: { failure },
+  };
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        items: [
+          {
+            ...group,
+            code: issue.code,
+            severity: issue.severity,
+            title: issue.title,
+            affected: 2,
+            examples: [issue],
+          },
+        ],
+        pending: [
+          {
+            report: {
+              ...issue,
+              code: "maintenance.preview.legacy",
+              category: "automation",
+              title: " legacy preview could not complete. ",
+              evidence: null,
+            },
+            resolved: false,
+          },
+        ],
+      }),
+    ),
+  );
+  render(<IssuesView />);
+  expect(
+    await screen.findByText("Legacy preview could not complete"),
+  ).toBeVisible();
+  await userEvent.click(
+    screen.getByText("Tracker accounting is unavailable", {
+      selector: "summary strong",
+    }),
+  );
+  expect(screen.getByText("Tracker: Name resolution failed")).toBeVisible();
 });

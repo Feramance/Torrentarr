@@ -280,7 +280,7 @@ public class TorrentProcessor : ITorrentProcessor
             if (_issues != null) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(ex.Message) with { Severity = "warning" }, cancellationToken);
             throw;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not (OperationCanceledException or ConfigurationBusyException))
         {
             _logger.LogError(ex, "Error processing torrents for category {Category}", category);
             if (_issues != null) await _issues.ReportAsync(ProcessingIssue(category).WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), cancellationToken);

@@ -49,7 +49,10 @@ import QbitIcon from "./icons/qbittorrent.svg";
 import ConfigIcon from "./icons/gear.svg";
 import logoUrl from "./icons/logov2-clean.svg";
 import { ShellDialog } from "./components/ShellDialog";
-import { TagMigrationPrompt } from "./components/TagMigrationPrompt";
+import {
+  TagMigrationPrompt,
+  useTagMigration,
+} from "./components/TagMigrationPrompt";
 import { safeClick } from "./utils/safeClick";
 import {
   NAVIGATE_TAB_EVENT,
@@ -228,6 +231,14 @@ function AppShell({
   const [configSection, setConfigSection] = useState<ConfigSection>("general");
   const [clientStatuses, setClientStatuses] =
     useState<StatusResponse["qbitInstances"]>();
+  const tagMigration = useTagMigration(
+    clientStatuses &&
+      JSON.stringify(
+        Object.entries(clientStatuses)
+          .map(([id, status]) => [id, status.alive, status.host, status.port])
+          .sort(),
+      ),
+  );
   const [maintenanceSection, setMaintenanceSection] =
     useState<MaintenanceSection>("Shared Settings");
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -1420,19 +1431,7 @@ function AppShell({
           </div>
           <div className="appbar__actions">
             <TagMigrationPrompt
-              connectionKey={
-                clientStatuses &&
-                JSON.stringify(
-                  Object.entries(clientStatuses)
-                    .map(([id, status]) => [
-                      id,
-                      status.alive,
-                      status.host,
-                      status.port,
-                    ])
-                    .sort(),
-                )
-              }
+              migration={tagMigration}
               visible={
                 !showChangelog &&
                 !showWelcomeChangelog &&
@@ -1613,6 +1612,7 @@ function AppShell({
                   onSectionChange={setConfigSection}
                   destination={configDestination}
                   clientStatuses={clientStatuses}
+                  tagMigration={tagMigration}
                 />
               </div>
             ) : null}
