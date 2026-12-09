@@ -9,8 +9,9 @@ public sealed record TagMigrationResult(string ClientId, int TagsMigrated, int T
 internal static class TorrentTagMigration
 {
     internal static async Task<TagMigrationResult> ApplyAsync(string id, ITorrentClient client,
-        IReadOnlySet<string> confirmedTags, TorrentarrDbContext db, CancellationToken ct)
+        IReadOnlySet<string> confirmedTags, TorrentarrDbContext db, CancellationToken ct, Action? confirmTarget = null)
     {
+        confirmTarget?.Invoke();
         var inventory = await client.GetTagsAsync(ct);
         var legacy = inventory.Where(TorrentTags.IsLegacy).Distinct(StringComparer.Ordinal).ToList();
         if (legacy.Any(tag => !confirmedTags.Contains(tag)))
@@ -42,15 +43,22 @@ internal static class TorrentTagMigration
         if (source.Any(entry => entry.Torrent.Hash.Length is not (40 or 64) || !entry.Torrent.Hash.All(Uri.IsHexDigit)))
             return new(id, 0, 0, "qBittorrent returned an invalid torrent hash. Check the client inventory and retry.");
 
-        if (missing.Count > 0 && !await client.CreateTagsAsync(missing, ct))
-            return new(id, 0, 0, "qBittorrent rejected destination tag creation.");
+        if (missing.Count > 0)
+        {
+            confirmTarget?.Invoke();
+            if (!await client.CreateTagsAsync(missing, ct))
+                return new(id, 0, 0, "qBittorrent rejected destination tag creation.");
+        }
 
         var updates = source.Where(entry => !HasDestination(entry.Torrent, entry.Destination)).ToList();
         foreach (var group in updates.GroupBy(entry => entry.Destination, StringComparer.Ordinal))
         {
             foreach (var hashes in group.Select(entry => entry.Torrent.Hash).Distinct(StringComparer.OrdinalIgnoreCase).Chunk(250))
+            {
+                confirmTarget?.Invoke();
                 if (!await client.AddTagsAsync(hashes.ToList(), [group.Key], ct))
                     return new(id, 0, 0, "qBittorrent rejected a destination tag assignment. Retry to finish migrating.");
+            }
         }
 
         var verifiedTags = await client.GetTagsAsync(ct);
@@ -66,6 +74,7 @@ internal static class TorrentTagMigration
                 .Any(tag => TorrentTags.IsLegacy(tag) && (!replacements.TryGetValue(tag, out var destination) || !HasDestination(torrent, destination)))))
             return new(id, 0, 0, "Some torrent assignments could not be verified. Retry to finish migrating.");
 
+        confirmTarget?.Invoke();
         foreach (var entry in updates)
         {
             var torrent = entry.Torrent;
@@ -77,6 +86,7 @@ internal static class TorrentTagMigration
                 MaintenancePersistence.Write(db, MaintenancePersistence.Key(id, torrent.Hash, "tag:" + entry.Destination.ToUpperInvariant()), ownership);
         }
 
+        confirmTarget?.Invoke();
         if (!await client.DeleteTagsAsync(legacy, ct)
             || (await client.GetTagsAsync(ct)).Any(tag => TorrentTags.IsLegacy(tag)))
             return new(id, 0, 0, "qBittorrent did not confirm removal of all legacy tags. Retry to finish migrating.");

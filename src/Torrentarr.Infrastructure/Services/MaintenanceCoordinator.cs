@@ -639,7 +639,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 try
                 {
                     var cfg = _config.GetTorrentClient(action.ClientInstanceId);
-                    if (_config.Revision != _config.LatestRevision || cfg?.Maintenance.Enabled != true || !MaintenanceRequirements.Enabled(action.Operation, cfg.Maintenance) || (!once && !CanRunAutomatically(action.ClientInstanceId, action.Operation))
+                    if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending() || cfg?.Maintenance.Enabled != true || !MaintenanceRequirements.Enabled(action.Operation, cfg.Maintenance) || (!once && !CanRunAutomatically(action.ClientInstanceId, action.Operation))
                         || plan.ConfigurationFingerprint != Fingerprint())
                         throw new OperationCanceledException("Automatic maintenance is no longer enabled or configuration changed.");
                     string? budgetReason = null;

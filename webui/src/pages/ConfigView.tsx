@@ -173,6 +173,9 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [savingSection, setSavingSection] = useState<string | null>(null);
+  const [renameStatus, setRenameStatus] = useState<"queued" | "running" | null>(
+    null,
+  );
   const [pendingRenames, setPendingRenames] = useState<Map<string, string>>(
     new Map(),
   );
@@ -1044,13 +1047,16 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
           warning,
           application: applicationStatus,
           restartRequirements,
-        } = await updateConfig({
-          changes,
-          ...(Object.keys(renames).length ? { renames } : {}),
-          ...(keepProtectionOff
-            ? { keepFreeSpaceProtectionOff: freeSpaceField }
-            : {}),
-        });
+        } = await updateConfig(
+          {
+            changes,
+            ...(Object.keys(renames).length ? { renames } : {}),
+            ...(keepProtectionOff
+              ? { keepFreeSpaceProtectionOff: freeSpaceField }
+              : {}),
+          },
+          Object.keys(renames).length ? setRenameStatus : undefined,
+        );
         recordRestartRequirements(restartRequirements);
         if (warning) push(warning, "warning");
         setServerValidationErrors([]);
@@ -1088,7 +1094,12 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         );
         return false;
       } finally {
-        setSavingSection(null);
+        if (
+          [...pendingRenames.values()].includes(sectionKey) ||
+          pendingRenames.has(sectionKey)
+        )
+          setRenameStatus(null);
+        setSavingSection((active) => (active === sectionKey ? null : active));
       }
     },
     [
@@ -1304,6 +1315,14 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
   const notices = (
     <>
       {applicationNotice}
+      {renameStatus && (
+        <p role="status" className="settings-notice">
+          {renameStatus === "queued"
+            ? "Instance rename queued."
+            : "Renaming instance…"}{" "}
+          You can save other settings.
+        </p>
+      )}
       {pendingRestarts.length > 0 && (
         <p role="status" className="settings-notice">
           Pending restart:{" "}

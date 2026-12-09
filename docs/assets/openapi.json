@@ -107,6 +107,42 @@
         ],
         "type": "object"
       },
+      "ConfigurationRenameJob": {
+        "properties": {
+          "error": {
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "result": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ConfigUpdateResponse"
+              }
+            ],
+            "nullable": true
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "result",
+          "error"
+        ],
+        "type": "object"
+      },
       "LogSearchMatch": {
         "properties": {
           "context_after": {
@@ -1373,6 +1409,41 @@
         ],
         "type": "object"
       },
+      "TagMigrationJob": {
+        "properties": {
+          "error": {
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "result": {
+            "items": {
+              "$ref": "#/components/schemas/TagMigrationResult"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "result",
+          "error"
+        ],
+        "type": "object"
+      },
       "TagMigrationRequest": {
         "properties": {
           "clients": {
@@ -1421,6 +1492,14 @@
             },
             "type": "array"
           },
+          "job": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/TagMigrationJob"
+              }
+            ],
+            "nullable": true
+          },
           "unavailableClients": {
             "items": {
               "type": "string"
@@ -1430,7 +1509,8 @@
         },
         "required": [
           "clients",
-          "unavailableClients"
+          "unavailableClients",
+          "job"
         ],
         "type": "object"
       },
@@ -1958,6 +2038,16 @@
             },
             "description": "OK"
           },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationRenameJob"
+                }
+              }
+            },
+            "description": "Instance rename queued"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -2000,6 +2090,81 @@
         "summary": "List existing failed torrent destination categories",
         "tags": [
           "Torrentarr automation"
+        ]
+      }
+    },
+    "/api/config/rename-jobs/latest": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ConfigurationRenameJob"
+                    }
+                  ],
+                  "nullable": true
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get background operation status",
+        "tags": [
+          "WebUI"
+        ]
+      }
+    },
+    "/api/config/rename-jobs/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationRenameJob"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Job unavailable or expired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get background operation status",
+        "tags": [
+          "WebUI"
         ]
       }
     },
@@ -4336,7 +4501,7 @@
         ]
       },
       "post": {
-        "description": "Create and verify replacement tags and assignments before deleting legacy tags. Results report errors per client.",
+        "description": "Create and verify replacement tags and assignments before deleting legacy tags. Poll the returned job for results.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -4348,18 +4513,15 @@
           "required": true
         },
         "responses": {
-          "200": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/TagMigrationResult"
-                  },
-                  "type": "array"
+                  "$ref": "#/components/schemas/TagMigrationJob"
                 }
               }
             },
-            "description": "OK"
+            "description": "Migration queued"
           },
           "400": {
             "description": "Invalid confirmation"
@@ -4368,7 +4530,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "An exclusive migration could not start"
+            "description": "A different migration is active"
           }
         },
         "security": [
@@ -4376,7 +4538,49 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Migrate confirmed qBitrr tags",
+        "summary": "Queue confirmed qBitrr tag migration",
+        "tags": [
+          "WebUI"
+        ]
+      }
+    },
+    "/api/torrent-tag-migration/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagMigrationJob"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Job unavailable or expired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get background operation status",
         "tags": [
           "WebUI"
         ]
@@ -4926,6 +5130,16 @@
             },
             "description": "OK"
           },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationRenameJob"
+                }
+              }
+            },
+            "description": "Instance rename queued"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -4968,6 +5182,71 @@
         "summary": "List existing failed torrent destination categories",
         "tags": [
           "Torrentarr automation"
+        ]
+      }
+    },
+    "/web/config/rename-jobs/latest": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ConfigurationRenameJob"
+                    }
+                  ],
+                  "nullable": true
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Get background operation status",
+        "tags": [
+          "WebUI"
+        ]
+      }
+    },
+    "/web/config/rename-jobs/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationRenameJob"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Job unavailable or expired"
+          }
+        },
+        "summary": "Get background operation status",
+        "tags": [
+          "WebUI"
         ]
       }
     },
@@ -7634,7 +7913,7 @@
         ]
       },
       "post": {
-        "description": "Create and verify replacement tags and assignments before deleting legacy tags. Results report errors per client.",
+        "description": "Create and verify replacement tags and assignments before deleting legacy tags. Poll the returned job for results.",
         "requestBody": {
           "content": {
             "application/json": {
@@ -7646,18 +7925,15 @@
           "required": true
         },
         "responses": {
-          "200": {
+          "202": {
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/TagMigrationResult"
-                  },
-                  "type": "array"
+                  "$ref": "#/components/schemas/TagMigrationJob"
                 }
               }
             },
-            "description": "OK"
+            "description": "Migration queued"
           },
           "400": {
             "description": "Invalid confirmation"
@@ -7666,10 +7942,47 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "An exclusive migration could not start"
+            "description": "A different migration is active"
           }
         },
-        "summary": "Migrate confirmed qBitrr tags",
+        "summary": "Queue confirmed qBitrr tag migration",
+        "tags": [
+          "WebUI"
+        ]
+      }
+    },
+    "/web/torrent-tag-migration/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagMigrationJob"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Job unavailable or expired"
+          }
+        },
+        "summary": "Get background operation status",
         "tags": [
           "WebUI"
         ]

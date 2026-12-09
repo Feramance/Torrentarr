@@ -254,6 +254,8 @@ public class FreeSpaceService(
             foreach (var item in ordered)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (config.Revision != config.LatestRevision || ConfigMutationGuard.IsRenamePending())
+                    throw new ConfigurationBusyException("Free-space processing deferred for a configuration change.");
                 var operation = "read pause marker";
                 try
                 {
@@ -327,7 +329,7 @@ public class FreeSpaceService(
                                         return;
                                     }
                                 }
-                                if (config.Revision != config.LatestRevision) return;
+                                if (config.Revision != config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
                                 await FreeSpaceInventory.ResumeAndClearMarkerAsync(item.Client, torrent.Hash,
                                     () => ClearClientMarkerAsync(item with { Torrent = current }, CancellationToken.None), cancellationToken);
                                 if (routineOwned)

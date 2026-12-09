@@ -196,7 +196,7 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
                 throw new IOException("Torrent client returned an empty version response.");
             lock (_clientsLock)
             {
-                _clients[name] = new RegisteredTorrentClient(client);
+                _clients[name] = new RegisteredTorrentClient(client, TorrentClientTagTarget.From(config));
                 _settings[name] = settings;
                 _authenticationFailures.Remove(name);
                 _connectionErrors.Remove(name);

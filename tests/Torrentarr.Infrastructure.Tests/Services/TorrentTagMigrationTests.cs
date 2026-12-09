@@ -60,6 +60,23 @@ public class TorrentTagMigrationTests
         Assert.Equal(["create", "add", "add"], calls);
     }
 
+    [Fact]
+    public async Task ChangedTargetAfterCopyPreventsLegacyDeletion()
+    {
+        await using var db = CreateDatabase();
+        var client = CreateClient(out var inventory, out _, out var calls);
+        void ConfirmTarget()
+        {
+            if (calls.Count(call => call == "add") == 2)
+                throw new BackgroundOperationException("Client settings changed.");
+        }
+
+        await Assert.ThrowsAsync<BackgroundOperationException>(() => TorrentTagMigration.ApplyAsync("client",
+            client.Object, new HashSet<string> { Ignore, Custom, Unused }, db, default, ConfirmTarget));
+        Assert.Contains(Ignore, inventory);
+        Assert.DoesNotContain("delete", calls);
+    }
+
     [Theory]
     [InlineData("unconfirmed")]
     [InlineData("create-rejected")]

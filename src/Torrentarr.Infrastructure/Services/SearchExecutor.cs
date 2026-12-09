@@ -97,7 +97,7 @@ public class SearchExecutor : ISearchExecutor
 
         void RequireCurrentConfiguration()
         {
-            if (_config.Revision != _config.LatestRevision)
+            if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
                 throw new ConfigurationBusyException("Search deferred because a newer configuration is pending.");
         }
 
@@ -196,6 +196,7 @@ public class SearchExecutor : ISearchExecutor
 
         foreach (var plan in plans)
         {
+            RequireCurrentConfiguration();
             using var failureObservation = FailureObservation.Begin();
             var cycle = Guid.NewGuid().ToString("N");
             var candidate = plan.Trigger;

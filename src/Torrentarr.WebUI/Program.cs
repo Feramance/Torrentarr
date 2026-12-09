@@ -151,6 +151,10 @@ builder.Services.AddSingleton<ConfigReloader>(sp => new ConfigReloader(
 builder.Services.AddSingleton<IConfigReloader>(sp => sp.GetRequiredService<ConfigReloader>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ConfigReloader>());
 builder.Services.AddHostedService<LiveConfigurationRuntime>();
+builder.Services.AddSingleton<BackgroundOperation<List<TagMigrationResult>>>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<List<TagMigrationResult>>>());
+builder.Services.AddSingleton<BackgroundOperation<ConfigurationRenameResult>>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<ConfigurationRenameResult>>());
 builder.Services.AddSingleton(configLoader);
 
 builder.Services.AddSingleton<IPasswordHasher, BCryptPasswordHasher>();
@@ -446,12 +450,16 @@ app.Use(async (context, next) =>
         UrlBaseHelper.NormalizeUrlBase(cfgRedirect.WebUI.UrlBase), "/login"));
 });
 
+app.UseConfigPublication(ConfigurationLoader.GetDefaultConfigPath());
+
 static bool WebUIAuthRequired(TorrentarrConfig c) => !c.WebUI.AuthDisabled;
 
 app.MapOperationalIssueEndpoints("/web");
 app.MapTorrentTagMigrationEndpoints("/web", standalone: true);
+app.MapConfigurationRenameEndpoints("/web");
 app.MapOperationalIssueEndpoints("/api");
 app.MapTorrentTagMigrationEndpoints("/api", standalone: true);
+app.MapConfigurationRenameEndpoints("/api");
 app.MapIssueAlertTest("/web");
 
 // Health check endpoint
@@ -755,7 +763,8 @@ app.MapGet("/web/config", (TorrentarrConfig config) =>
 
 // §6.8: POST /web/config — partial config changes with reload-type detection
 // Accepts { "changes": { "Section.Key": value, ... } }, saves and returns reloadType
-app.MapPost("/web/config", async (HttpContext ctx, TorrentarrConfig config, ConfigurationLoader loader, IConfigReloader reloader, ITorrentClientRegistry registry, TorrentarrDbContext db) =>
+Delegate saveConfig = async (HttpContext ctx, TorrentarrConfig config, ConfigurationLoader loader, IConfigReloader reloader,
+    TorrentarrDbContext db, IServiceScopeFactory scopes, BackgroundOperation<ConfigurationRenameResult> jobs) =>
 {
     Newtonsoft.Json.Linq.JObject? body = null;
     try
@@ -777,7 +786,7 @@ app.MapPost("/web/config", async (HttpContext ctx, TorrentarrConfig config, Conf
         return Results.BadRequest(new { error = removedError });
 
     // Empty changes dict → nothing to do, report reloadType="none"
-    if (!changesToken.HasValues && body?["keepFreeSpaceProtectionOff"] == null)
+    if (!changesToken.HasValues && body?["keepFreeSpaceProtectionOff"] == null && body?["renames"] is not Newtonsoft.Json.Linq.JObject { HasValues: true })
         return Results.Ok(new { status = "ok", configReloaded = false, reloadType = "none", affectedInstances = Array.Empty<string>() });
 
     var changes = changesToken.Properties()
@@ -884,16 +893,15 @@ app.MapPost("/web/config", async (HttpContext ctx, TorrentarrConfig config, Conf
                 keepOff.Type == Newtonsoft.Json.Linq.JTokenType.String ? keepOff.ToString() : "",
                 changes.Where(p => p.Value is Newtonsoft.Json.Linq.JArray).Select(p => p.Key)) is { } migrationError)
             return Results.BadRequest(new { error = migrationError });
+        if (renames?.HasValues == true)
+            return ConfigurationRenameEndpoints.Queue(loader, config, updatedConfig, renames, scopes, jobs, ctx.Request.PathBase + (ctx.Request.Path.StartsWithSegments("/api") ? "/api" : "/web"), standalone: true);
         var applied = false;
-        await InstanceRenamePersistence.SaveAsync(config, updatedConfig, renames,
+        await InstanceRenamePersistence.SaveAsync(config, updatedConfig, null,
             loader, db, reloader.ConfigPath, publish: () =>
             {
-                applied = reloader.Apply(updatedConfig, renames?.Properties().ToDictionary(p => p.Name, p => p.Value.ToString()));
-                if (!applied && renames?.HasValues == true)
-                    throw new InvalidOperationException("Renamed configuration could not be published; recovery is required.");
+                applied = reloader.Apply(updatedConfig);
             });
         if (!applied) return Results.BadRequest(new { error = reloader.GetStatus().Error });
-        await registry.ReconcileAsync(config.GetAllTorrentClients(), connect: false);
     }
     catch (ArgumentException ex)
     {
@@ -917,7 +925,9 @@ app.MapPost("/web/config", async (HttpContext ctx, TorrentarrConfig config, Conf
         reloadType,
         affectedInstances
     });
-});
+};
+app.MapPost("/web/config", saveConfig);
+app.MapPost("/api/config", saveConfig);
 
 // Helper: apply a dot-path change to a JObject (e.g. "Settings.LoopSleepTimer" = 30)
 static void ApplyDotPathChange(Newtonsoft.Json.Linq.JObject root, string dotPath, Newtonsoft.Json.Linq.JToken value)
@@ -1615,7 +1625,7 @@ app.MapPost("/web/config/reload", (IConfigReloader reloader) =>
         : Results.BadRequest(new { success = false, message = "Failed to reload configuration" });
 });
 
-app.MapPost("/web/config/save", async (TorrentarrConfig updatedConfig, TorrentarrConfig config, ConfigurationLoader loader, IConfigReloader reloader, ITorrentClientRegistry registry, TorrentarrDbContext db) =>
+app.MapPost("/web/config/save", async (TorrentarrConfig updatedConfig, TorrentarrConfig config, ConfigurationLoader loader, IConfigReloader reloader, TorrentarrDbContext db) =>
 {
     try
     {
@@ -1630,7 +1640,6 @@ app.MapPost("/web/config/save", async (TorrentarrConfig updatedConfig, Torrentar
         if (!liveValidation.Ok) return Results.BadRequest(new { error = liveValidation.Error });
         await InstanceRenamePersistence.SaveAsync(config, updatedConfig, null, loader, db, reloader.ConfigPath);
         if (!reloader.Apply(updatedConfig)) return Results.BadRequest(new { error = reloader.GetStatus().Error });
-        await registry.ReconcileAsync(config.GetAllTorrentClients(), connect: false);
         var reloadSuccess = reloader.GetStatus().State == "applied";
 
         return reloadSuccess

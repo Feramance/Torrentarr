@@ -997,6 +997,7 @@ public class SeedingService : ISeedingService
 
                 foreach (var torrent in completedTorrents)
                 {
+                    if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
                     try
                     {
                         await UpdateSingleTorrentSeedingTagAsync(client, torrent, cancellationToken);
@@ -1010,6 +1011,7 @@ public class SeedingService : ISeedingService
                 // §3.1 / §3.2: Tracker actions and message scanning for managed torrents.
                 foreach (var torrent in torrents.Where(t => !t.IsAutomationExcluded()))
                 {
+                    if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
                     if (skip.Contains(torrent.Hash)) continue;
                     try
                     {
@@ -1197,7 +1199,7 @@ public class SeedingService : ISeedingService
     private bool HasTag(TorrentInfo torrent, string tag)
     {
         // §1.6 Tagless mode: map tag names to TorrentLibrary DB columns.
-        // qBitrr still honors the live qBit "torrentarr-ignored (or its legacy alias)" tag in Tagless mode.
+        // Tagless mode still honors the canonical and legacy manual-ignore tags.
         if (_config.Settings.Tagless || _qbitManager.GetClient(torrent.QBitInstanceName)?.Capabilities.Tags == false)
         {
             if (tag == IgnoredTag)

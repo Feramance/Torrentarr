@@ -129,7 +129,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
                 [$"{renamedArr}.Category"] = "tracker-movies",
                 [$"{renamedArr}.Managed"] = false
             }, new() { [first] = renamed, [firstArr] = renamedArr });
-            rename.EnsureSuccessStatusCode();
+            await BackgroundOperationAssertions.RenameCompletedAsync(client, rename);
             cfg.Trackers[0].ClientIds.Should().Equal(renamed, second);
             cfg.Trackers[1].ArrInstances.Should().Equal(renamedArr, secondArr);
             loader.Load(false).Trackers.Should().BeEquivalentTo(cfg.Trackers, o => o.WithStrictOrdering());
@@ -342,7 +342,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
                     [$"{prefix}{targetName}.APIKey"] = "[redacted]",
                 }
             });
-            response.EnsureSuccessStatusCode();
+            await BackgroundOperationAssertions.RenameCompletedAsync(client, response);
             var state = await db.TorrentLibrary.AsNoTracking().SingleAsync(t => t.Hash == "rename-state");
             state.QbitInstance.Should().Be(targetName);
             (await db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "rename.test")).ClientInstance.Should().Be(targetName);
@@ -371,13 +371,21 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
     [InlineData("/api/config")]
     [InlineData("/WEB/CONFIG/")]
     [InlineData("/web/auth/set-password")]
-    public async Task ConfigurationWrites_Return409DuringExclusiveChanges(string endpoint)
+    public async Task ConfigurationWrites_ResumeAfterExclusiveChange(string endpoint)
     {
-        var client = _factory.CreateClientWithApiToken();
-        var loader = _factory.Services.GetRequiredService<Torrentarr.Core.Configuration.ConfigurationLoader>();
-        using var external = new FileStream(loader.ConfigPath + ".write-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        var response = await client.PostAsJsonAsync(endpoint, new { changes = new { }, username = "user", password = "password" });
-        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        using var client = _factory.CreateClientWithApiToken();
+        client.Timeout = TimeSpan.FromSeconds(10);
+        var loader = _factory.Services.GetRequiredService<ConfigurationLoader>();
+        Task<HttpResponseMessage> save;
+        using (var external = new FileStream(loader.ConfigPath + ".write-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            save = client.PostAsJsonAsync(endpoint, new { changes = new { } });
+            await Task.Delay(150);
+            save.IsCompleted.Should().BeFalse();
+        }
+        using var response = await save;
+        response.StatusCode.Should().NotBe(HttpStatusCode.Conflict);
+        if (!endpoint.EndsWith("set-password")) response.EnsureSuccessStatusCode();
     }
 
     [Fact]

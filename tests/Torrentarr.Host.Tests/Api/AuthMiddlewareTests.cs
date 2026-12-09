@@ -50,6 +50,32 @@ public class AuthMiddlewareTests : IClassFixture<AuthEnabledWebApplicationFactor
     }
 
     [Fact]
+    public async Task TorrentTagMigration_IsAcceptedUnderProcessingAndExposesItsOutcome()
+    {
+        const string route = "/api/torrent-tag-migration";
+        _factory.SetConfigEnv();
+        using var authorized = _factory.CreateClientWithApiToken();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var lease = Torrentarr.Core.Configuration.ConfigMutationGuard.EnterProcessing(_factory.TempConfigPath);
+        using var response = await authorized.PostAsJsonAsync(route,
+            new { clients = new[] { new { clientId = "missing", legacyTags = new[] { "qBitrr-ignored" } } } }, timeout.Token);
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.NotNull(response.Headers.Location);
+        var accepted = await response.Content.ReadFromJsonAsync<JsonElement>(timeout.Token);
+        accepted.GetProperty("state").GetString().Should().Be("queued");
+        while (true)
+        {
+            var job = await authorized.GetFromJsonAsync<JsonElement>(response.Headers.Location, timeout.Token);
+            if (job.GetProperty("state").GetString() == "completed")
+            {
+                job.GetProperty("result")[0].GetProperty("error").GetString().Should().Contain("unavailable");
+                break;
+            }
+            await Task.Delay(50, timeout.Token);
+        }
+    }
+
+    [Fact]
     public async Task GetWebStatus_WithBearer_Returns200()
     {
         _factory.SetConfigEnv();

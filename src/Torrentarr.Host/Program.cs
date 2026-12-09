@@ -257,6 +257,10 @@ try
     builder.Services.AddSingleton<IConfigReloader>(sp => sp.GetRequiredService<ConfigReloader>());
     builder.Services.AddHostedService(sp => sp.GetRequiredService<ConfigReloader>());
     builder.Services.AddHostedService<LiveConfigurationRuntime>();
+    builder.Services.AddSingleton<BackgroundOperation<List<TagMigrationResult>>>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<List<TagMigrationResult>>>());
+    builder.Services.AddSingleton<BackgroundOperation<ConfigurationRenameResult>>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<ConfigurationRenameResult>>());
     // §6.10 / §1.8: update check + auto-update
     builder.Services.AddSingleton<UpdateService>();
     builder.Services.AddHostedService<AutoUpdateBackgroundService>();
@@ -393,7 +397,7 @@ try
             app.Services.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitorCache<CookieAuthenticationOptions>>().Clear();
         }
     };
-    app.UseConfigMutationGuard(ConfigurationLoader.GetDefaultConfigPath(), host: true);
+    app.UseConfigMutationGuard(ConfigurationLoader.GetDefaultConfigPath());
 
     // First-run hint: Host wwwroot is build output; API still works without the SPA bundle.
     var webRoot = app.Environment.WebRootFileProvider;
@@ -607,6 +611,8 @@ try
             UrlBaseHelper.NormalizeUrlBase(cfg.WebUI.UrlBase), "/login"));
     });
 
+    app.UseConfigPublication(ConfigurationLoader.GetDefaultConfigPath(), host: true);
+
     static bool IsAuthRequired(TorrentarrConfig c) => !c.WebUI.AuthDisabled;
 
     static bool MetaForceAllowed(HttpContext ctx, TorrentarrConfig cfg)
@@ -624,8 +630,10 @@ try
 
     app.MapOperationalIssueEndpoints("/web");
     app.MapTorrentTagMigrationEndpoints("/web");
+    app.MapConfigurationRenameEndpoints("/web");
     app.MapOperationalIssueEndpoints("/api");
     app.MapTorrentTagMigrationEndpoints("/api");
+    app.MapConfigurationRenameEndpoints("/api");
     app.MapIssueAlertTest("/web");
     app.MapIssueAlertTest("/api");
     app.MapStatisticsEndpoints();
@@ -1175,7 +1183,7 @@ try
     // Web Config Update — frontend sends { changes: { "Section.Key": value, ... } } (dotted keys).
     // ConfigView.tsx flatten()s the hierarchical config into dotted paths before sending only the
     // changed keys.  We apply those changes onto the current in-memory config and save.
-    app.MapPost("/web/config", async (HttpRequest request, TorrentarrConfig cfg, ConfigurationLoader loader, WorkerProcessSupervisor workerMgr, QBitCategoryWorkerManager qbitCategoryMgr, ITorrentClientRegistry registry, TorrentarrDbContext db, IServiceProvider services) =>
+    Delegate saveConfig = async (HttpRequest request, TorrentarrConfig cfg, ConfigurationLoader loader, TorrentarrDbContext db, IServiceProvider services, IServiceScopeFactory scopes, BackgroundOperation<ConfigurationRenameResult> jobs) =>
     {
         try
         {
@@ -1208,13 +1216,23 @@ try
                     changesObj.Properties().Where(p => p.Value is Newtonsoft.Json.Linq.JArray).Select(p => p.Name)) is { } migrationError)
                 return Results.BadRequest(new { error = migrationError });
 
-            return await SaveAndRespondConfigUpdate(cfg, updatedConfig, loader, workerMgr, qbitCategoryMgr, registry, db, services, renames);
+            if (renames?.HasValues == true)
+            {
+                var passwordError = WebUIAuthHelpers.ValidatePasswordHashForConfigApiSave(cfg, updatedConfig);
+                if (passwordError != null) return Results.Json(new { error = passwordError }, statusCode: 403);
+                var validation = services.GetRequiredService<IConfigReloader>().Validate(updatedConfig);
+                if (!validation.Ok) return Results.BadRequest(new { error = validation.Error });
+                return ConfigurationRenameEndpoints.Queue(loader, cfg, updatedConfig, renames, scopes, jobs, request.PathBase + (request.Path.StartsWithSegments("/api") ? "/api" : "/web"));
+            }
+            return await SaveAndRespondConfigUpdate(cfg, updatedConfig, loader, db, services);
         }
         catch (Exception ex)
         {
             return Results.BadRequest(new { error = ex.Message });
         }
-    });
+    };
+    app.MapPost("/web/config", saveConfig);
+    app.MapPost("/api/config", saveConfig);
 
     // §6.10: POST /web/update — trigger binary download + in-place apply
     app.MapPost("/web/update", async (UpdateService updater, IHostApplicationLifetime lifetime) =>
@@ -1796,50 +1814,6 @@ try
         return Results.Content(WebUIAuthHelpers.RedactConfigResponse(token).ToString(Newtonsoft.Json.Formatting.None), "application/json");
     });
 
-    app.MapPost("/api/config", async (HttpRequest request, TorrentarrConfig cfg, ConfigurationLoader loader, WorkerProcessSupervisor workerMgr, QBitCategoryWorkerManager qbitCategoryMgr, ITorrentClientRegistry registry, TorrentarrDbContext db, IServiceProvider services) =>
-    {
-        try
-        {
-            var payload = await request.ReadFromJsonAsync<System.Text.Json.JsonElement>();
-            if (!payload.TryGetProperty("changes", out var changesEl))
-                return Results.BadRequest(new { error = "Missing 'changes' field" });
-
-            TorrentarrConfig? updatedConfig;
-            var changesObj = Newtonsoft.Json.Linq.JObject.Parse(changesEl.GetRawText());
-            if (UnifiedProtectionMigration.RemovedInputError(changesObj) is { } removedError)
-                return Results.BadRequest(new { error = removedError });
-            var renames = payload.TryGetProperty("renames", out var renamesEl)
-                ? Newtonsoft.Json.Linq.JObject.Parse(renamesEl.GetRawText()) : null;
-            ConfigRenameHelper.PreserveSecrets(cfg, changesObj, renames);
-            var (mergedConfig, applyError) = ApplyDottedConfigChanges(cfg, changesObj);
-            if (applyError != null)
-                return applyError;
-            updatedConfig = mergedConfig;
-
-            if (updatedConfig == null)
-                return Results.BadRequest(new { error = "Invalid config payload" });
-
-            TrackerRules.NormalizeNested(updatedConfig);
-            InstanceRenamePersistence.Validate(cfg, updatedConfig, renames);
-            TrackerRules.RenameReferences(cfg, updatedConfig, renames);
-            FailedTorrentRouting.RenameReferences(cfg, updatedConfig, renames);
-            var (valid, validationError) = ConfigValidationHelper.ValidateAll(updatedConfig);
-            if (!valid)
-                return Results.BadRequest(new { error = validationError });
-
-            if (payload.TryGetProperty("keepFreeSpaceProtectionOff", out var keepOff) &&
-                StorageConfigMigration.KeepFreeSpaceProtectionOff(updatedConfig, keepOff.GetString() ?? "",
-                    changesObj.Properties().Where(p => p.Value is Newtonsoft.Json.Linq.JArray).Select(p => p.Name)) is { } migrationError)
-                return Results.BadRequest(new { error = migrationError });
-
-            return await SaveAndRespondConfigUpdate(cfg, updatedConfig, loader, workerMgr, qbitCategoryMgr, registry, db, services, renames);
-        }
-        catch (Exception ex)
-        {
-            return Results.BadRequest(new { error = ex.Message });
-        }
-    });
-
     app.MapPost("/api/update", async (UpdateService updater, IHostApplicationLifetime lifetime) =>
     {
         if (updater.ApplyState.InProgress)
@@ -2205,9 +2179,7 @@ static async Task<IResult> SaveAndRespondConfigUpdate(
     TorrentarrConfig cfg,
     TorrentarrConfig updatedConfig,
     ConfigurationLoader loader,
-    WorkerProcessSupervisor? workerMgr = null,
-    QBitCategoryWorkerManager? qbitCategoryMgr = null, ITorrentClientRegistry? registry = null,
-    TorrentarrDbContext? db = null, IServiceProvider? services = null, Newtonsoft.Json.Linq.JObject? renames = null)
+    TorrentarrDbContext? db = null, IServiceProvider? services = null)
 {
     var passwordHashError = WebUIAuthHelpers.ValidatePasswordHashForConfigApiSave(cfg, updatedConfig);
     if (passwordHashError != null)
@@ -2218,17 +2190,14 @@ static async Task<IResult> SaveAndRespondConfigUpdate(
     var validation = reloader?.Validate(updatedConfig) ?? ConfigValidationHelper.ValidateAll(updatedConfig);
     if (!validation.Ok) return Results.BadRequest(new { error = validation.Error });
 
-    var renameMap = renames?.Properties().ToDictionary(p => p.Name, p => p.Value.ToString());
     var applied = false;
     void Publish()
     {
-        applied = reloader?.Apply(updatedConfig, renameMap) ?? false;
+        applied = reloader?.Apply(updatedConfig) ?? false;
         if (reloader == null) cfg.Apply(updatedConfig, cfg.Revision + 1);
-        else if (!applied && renames?.HasValues == true)
-            throw new InvalidOperationException("Renamed configuration could not be published; recovery is required.");
     }
     if (db != null)
-        await InstanceRenamePersistence.SaveAsync(cfg, updatedConfig, renames, loader, db, suspend: () => Task.CompletedTask, publish: Publish);
+        await InstanceRenamePersistence.SaveAsync(cfg, updatedConfig, null, loader, db, suspend: () => Task.CompletedTask, publish: Publish);
     else { loader.SaveConfig(updatedConfig); Publish(); }
     services?.GetServices<IHostedService>().OfType<ProcessOrchestratorService>().FirstOrDefault()?.NotifyConfigurationChanged();
     var application = reloader?.GetStatus();

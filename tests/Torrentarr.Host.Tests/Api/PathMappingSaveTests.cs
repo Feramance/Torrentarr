@@ -107,29 +107,58 @@ public sealed class PathMappingSaveTests : IClassFixture<TorrentarrWebApplicatio
     [Theory]
     [InlineData("/web/config")]
     [InlineData("/api/config")]
-    public async Task RenameDuringProcessing_Returns409Promptly(string endpoint)
+    public async Task RenameDuringProcessing_IsQueuedWithoutBlockingOrdinarySaves(string endpoint)
     {
         using var client = _factory.CreateClientWithApiToken();
         client.Timeout = TimeSpan.FromSeconds(5);
         var loader = _factory.Services.GetRequiredService<ConfigurationLoader>();
-        using var processing = ConfigMutationGuard.EnterProcessing(loader.ConfigPath);
-        var response = await client.PostAsJsonAsync(endpoint, new { changes = new { }, renames = new { old = "new" } });
-        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        var config = _factory.Services.GetRequiredService<TorrentarrConfig>();
+        const string oldName = "queued-old";
+        const string newName = "queued-new";
+        config.TorrentClients[oldName] = new() { Disabled = true, Host = "fixture" };
+        HttpResponseMessage response;
+        using (ConfigMutationGuard.EnterProcessing(loader.ConfigPath))
+        {
+            response = await client.PostAsJsonAsync(endpoint, new
+            {
+                changes = new Dictionary<string, object?>
+                {
+                    ["TorrentClient." + oldName] = null,
+                    ["TorrentClient." + newName + ".Disabled"] = true,
+                    ["TorrentClient." + newName + ".Host"] = "fixture",
+                },
+                renames = new Dictionary<string, string> { [oldName] = newName }
+            });
+            response.StatusCode.Should().Be(HttpStatusCode.Accepted, await response.Content.ReadAsStringAsync());
+            config.TorrentClients.Should().ContainKey(oldName);
+            using var save = await client.PostAsJsonAsync(endpoint, new { changes = new Dictionary<string, object> { ["Settings.LoopSleepTimer"] = 13 } });
+            save.StatusCode.Should().Be(HttpStatusCode.OK, await save.Content.ReadAsStringAsync());
+        }
+        using (response) await BackgroundOperationAssertions.RenameCompletedAsync(client, response);
+        config.TorrentClients.Should().ContainKey(newName);
+        config.Settings.LoopSleepTimer.Should().Be(13);
+        config.TorrentClients.Remove(newName);
     }
 
     [Theory]
     [InlineData("/web/config")]
     [InlineData("/api/config")]
-    public async Task CompetingPublication_Returns409WithoutWriting(string endpoint)
+    public async Task CompetingPublication_ContinuesAfterTheWriterFinishes(string endpoint)
     {
         using var client = _factory.CreateClientWithApiToken();
         client.Timeout = TimeSpan.FromSeconds(5);
         var loader = _factory.Services.GetRequiredService<ConfigurationLoader>();
         var before = File.ReadAllText(loader.ConfigPath);
-        using var external = new FileStream(loader.ConfigPath + ".publish-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        var response = await client.PostAsJsonAsync(endpoint, new { changes = new Dictionary<string, object> { ["Settings.LoopSleepTimer"] = 7 } });
-        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
-        File.ReadAllText(loader.ConfigPath).Should().Be(before);
+        Task<HttpResponseMessage> save;
+        using (var external = new FileStream(loader.ConfigPath + ".publish-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            save = client.PostAsJsonAsync(endpoint, new { changes = new Dictionary<string, object> { ["Settings.LoopSleepTimer"] = 7 } });
+            await Task.Delay(150);
+            save.IsCompleted.Should().BeFalse();
+            File.ReadAllText(loader.ConfigPath).Should().Be(before);
+        }
+        using var response = await save;
+        response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
     }
 
     [Fact]
@@ -153,16 +182,10 @@ public sealed class PathMappingSaveTests : IClassFixture<TorrentarrWebApplicatio
         {
             using var processing = ConfigMutationGuard.EnterProcessing(loader.ConfigPath);
             var responses = await Task.WhenAll(names.Select(Save));
-            responses.Should().Contain(response => response.IsSuccessStatusCode);
-            for (var i = 0; i < responses.Length; i++)
+            foreach (var response in responses)
             {
-                if (responses[i].StatusCode == HttpStatusCode.Conflict)
-                {
-                    using var retry = await Save(names[i]);
-                    retry.StatusCode.Should().Be(HttpStatusCode.OK);
-                }
-                else responses[i].StatusCode.Should().Be(HttpStatusCode.OK);
-                responses[i].Dispose();
+                response.StatusCode.Should().Be(HttpStatusCode.OK, await response.Content.ReadAsStringAsync());
+                response.Dispose();
             }
             var saved = new ConfigurationLoader(loader.ConfigPath).Load(persistMigrations: false);
             foreach (var name in names)

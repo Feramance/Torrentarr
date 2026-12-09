@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
@@ -8,63 +7,61 @@ namespace Torrentarr.Infrastructure.Services;
 
 public static class ConfigMutationMiddleware
 {
-    public static void UseConfigMutationGuard(this WebApplication app, string path, bool host = false)
+    private static string? Endpoint(HttpContext context) => context.Request.Path.Value?.TrimEnd('/').ToLowerInvariant();
+
+    private static bool IsWrite(HttpContext context) => HttpMethods.IsPost(context.Request.Method) && Endpoint(context) is
+        "/web/config" or "/api/config" or "/web/config/save" or "/web/config/reload" or "/web/auth/set-password";
+
+    public static void UseConfigMutationGuard(this WebApplication app, string path)
     {
         ConfigMutationGuard.EnableProcessCoordination(path);
         app.Use(async (context, next) =>
         {
             try
             {
-                var endpoint = context.Request.Path.Value?.TrimEnd('/').ToLowerInvariant();
-                if (endpoint is "/web/config/events" or "/web/stats/events") { await next(context); return; }
-                // Log streams do not use instance state and can stay open indefinitely.
-                if (endpoint != null && (endpoint.StartsWith("/web/logs/") || endpoint.StartsWith("/api/logs/"))
-                    && endpoint.EndsWith("/stream", StringComparison.Ordinal))
+                var endpoint = Endpoint(context);
+                var readsConfig = HttpMethods.IsGet(context.Request.Method) && endpoint is "/web/config" or "/api/config" or "/web/config/full";
+                // Streams and job progress must remain available while processing drains for a rename.
+                if (readsConfig || IsWrite(context) || endpoint is "/health" or "/web/config/events" or "/web/stats/events"
+                    || endpoint != null && (endpoint.StartsWith("/web/logs/") || endpoint.StartsWith("/api/logs/")) && endpoint.EndsWith("/stream")
+                    || endpoint != null && IsBackgroundOperationEndpoint(endpoint, context.Request.Method))
                 {
+                    using var snapshot = readsConfig ? context.RequestServices.GetService<TorrentarrConfig>()?.BeginOperation() : null;
                     await next(context);
                     return;
                 }
-                // The authenticated migration endpoint acquires the exclusive processing barrier itself.
-                if (HttpMethods.IsPost(context.Request.Method) && endpoint is "/web/torrent-tag-migration" or "/api/torrent-tag-migration")
-                {
-                    await next(context);
-                    return;
-                }
-                var write = HttpMethods.IsPost(context.Request.Method) && endpoint is
-                    "/web/config" or "/api/config" or "/web/config/save" or "/web/config/reload" or "/web/auth/set-password";
-                using var ownership = write && !host ? HostConfigOwnership.Acquire(path) : null;
                 context.RequestAborted.ThrowIfCancellationRequested();
-                var exclusive = false;
-                if (write && endpoint is "/web/config" or "/api/config")
-                {
-                    context.Request.EnableBuffering();
-                    try
-                    {
-                        using var body = await JsonDocument.ParseAsync(context.Request.Body, cancellationToken: context.RequestAborted);
-                        exclusive = body.RootElement.ValueKind == JsonValueKind.Object
-                            && body.RootElement.TryGetProperty("renames", out var renames)
-                            && renames.ValueKind == JsonValueKind.Object && renames.EnumerateObject().Any();
-                    }
-                    catch (JsonException)
-                    {
-                        context.Response.StatusCode = StatusCodes.Status400BadRequest;
-                        await context.Response.WriteAsJsonAsync(new { error = "Invalid configuration JSON." });
-                        return;
-                    }
-                    finally { context.Request.Body.Position = 0; }
-                }
-                context.RequestAborted.ThrowIfCancellationRequested();
-                using var acquired = !write ? ConfigMutationGuard.EnterProcessing(path)
-                    : exclusive ? ConfigMutationGuard.EnterMutation(path) : ConfigMutationGuard.EnterPublication(path);
-                context.RequestAborted.ThrowIfCancellationRequested();
-                using var configuration = write ? null : context.RequestServices.GetService<TorrentarrConfig>()?.BeginOperation();
+                using var acquired = ConfigMutationGuard.EnterProcessing(path);
+                using var configuration = context.RequestServices.GetService<TorrentarrConfig>()?.BeginOperation();
                 await next(context);
             }
-            catch (ConfigurationBusyException ex)
+            catch (ConfigurationBusyException ex) when (!context.Response.HasStarted)
             {
                 context.Response.StatusCode = StatusCodes.Status409Conflict;
                 await context.Response.WriteAsJsonAsync(new { error = ex.Message });
             }
+        });
+    }
+
+    private static bool IsBackgroundOperationEndpoint(string endpoint, string method)
+    {
+        var route = endpoint.StartsWith("/web/") || endpoint.StartsWith("/api/") ? endpoint[5..] : "";
+        return HttpMethods.IsPost(method) && route == "torrent-tag-migration"
+            || HttpMethods.IsGet(method) && (route is "config/status" or "torrent-tag-migration"
+                || route.StartsWith("torrent-tag-migration/") || route.StartsWith("config/rename-jobs/"));
+    }
+
+    public static void UseConfigPublication(this WebApplication app, string path, bool host = false)
+    {
+        app.Use(async (context, next) =>
+        {
+            if (!IsWrite(context)) { await next(context); return; }
+            await ConfigMutationGuard.RunPublicationAsync(path, async () =>
+            {
+                using var ownership = host ? null : HostConfigOwnership.Acquire(path);
+                await next(context);
+                return true;
+            }, context.RequestAborted);
         });
     }
 }

@@ -48,6 +48,14 @@ tag names and assignments before running its automation.
 
 ## Version-Specific Migration
 
+### Queued changes in the WebUI
+
+Confirmed tag migrations and instance renames run in the background. The WebUI
+shows their progress, and ordinary settings saves can still finish while a
+migration runs or a rename is queued. After a restart, retry an interrupted tag
+migration from the current tags. Torrentarr recovers a rename that reached its
+journaled commit phase.
+
 ### Config versions and rollback
 
 Torrentarr compares the three numeric version components when applying migrations.

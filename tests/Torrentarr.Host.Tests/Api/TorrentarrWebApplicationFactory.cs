@@ -1,3 +1,4 @@
+using Torrentarr.Infrastructure.Endpoints;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
@@ -124,6 +125,8 @@ public class TorrentarrWebApplicationFactory : WebApplicationFactory<Program>, I
                 .ToList();
             foreach (var d in hostedDescriptors)
                 services.Remove(d);
+            services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<List<TagMigrationResult>>>());
+            services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<ConfigurationRenameResult>>());
 
             // Remove the singleton ArrWorkerManager (registered separately) and replace with stub.
             services.RemoveAll<ArrWorkerManager>();

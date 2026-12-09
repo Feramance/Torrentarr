@@ -27,6 +27,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     private readonly SemaphoreSlim _versionGate = new(1, 1);
 
     public TorrentClientIdentity Identity { get; }
+    internal string TagLockEndpoint { get; }
     public TorrentClientCapabilities Capabilities => TorrentClientCapabilities.QBittorrent;
     public string? LastConnectionFailure { get; private set; }
     public TorrentClientConnectionFailureKind LastConnectionFailureKind { get; private set; }
@@ -52,6 +53,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         else
             baseUrl = $"http://{host}:{port}";
 
+        TagLockEndpoint = new Uri(baseUrl).GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
         var options = TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify);
         if (apiKey != null) options.FollowRedirects = false;
         _client = new RestClient(options);

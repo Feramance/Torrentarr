@@ -429,22 +429,38 @@ export interface TagMigrationClient {
   legacyTags: string[];
 }
 
-interface TagMigrationResult {
+export interface BackgroundOperation<T> {
+  id: string;
+  state: "queued" | "running" | "completed" | "failed";
+  result?: T | null;
+  error?: string | null;
+}
+
+export interface TagMigrationResult {
   clientId: string;
   tagsMigrated: number;
   torrentsUpdated: number;
   error: string | null;
 }
 
+type TagMigrationJob = BackgroundOperation<TagMigrationResult[]>;
+
 export function getTagMigrationStatus() {
   return fetchJson<{
     clients: TagMigrationClient[];
     unavailableClients: string[];
+    job?: TagMigrationJob | null;
   }>("/web/torrent-tag-migration");
 }
 
+export function getTagMigrationJob(id: string) {
+  return fetchJson<TagMigrationJob>(
+    `/web/torrent-tag-migration/${encodeURIComponent(id)}`,
+  );
+}
+
 export function migrateTorrentTags(clients: TagMigrationClient[]) {
-  return fetchJson<TagMigrationResult[]>("/web/torrent-tag-migration", {
+  return fetchJson<TagMigrationJob>("/web/torrent-tag-migration", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ clients }),
@@ -764,11 +780,32 @@ export async function getConfig(): Promise<ConfigDocument> {
 
 export async function updateConfig(
   payload: ConfigUpdatePayload,
+  onRenameStatus?: (state: "queued" | "running") => void,
 ): Promise<ConfigUpdateResponse> {
-  const result = await fetchJson<ConfigUpdateResponse>("/web/config", {
+  const submitted = await fetchJson<
+    ConfigUpdateResponse | BackgroundOperation<ConfigUpdateResponse>
+  >("/web/config", {
     method: "POST",
     body: JSON.stringify(payload),
   });
+  let result: ConfigUpdateResponse;
+  if ("id" in submitted) {
+    let job = submitted;
+    while (job.state === "queued" || job.state === "running") {
+      onRenameStatus?.(job.state);
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 750));
+      job = await fetchJson<BackgroundOperation<ConfigUpdateResponse>>(
+        `/web/config/rename-jobs/${encodeURIComponent(job.id)}`,
+      );
+    }
+    if (!job.result || job.state === "failed")
+      throw new Error(
+        job.error ?? "The rename did not finish. Refresh settings and retry.",
+      );
+    result = job.result;
+  } else {
+    result = submitted;
+  }
   if (result.application)
     window.dispatchEvent(
       new CustomEvent("torrentarr:configuration", {

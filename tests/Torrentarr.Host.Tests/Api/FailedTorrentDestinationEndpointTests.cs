@@ -52,7 +52,7 @@ public sealed class FailedTorrentDestinationEndpointTests(TorrentarrWebApplicati
                 [$"TorrentClient.{renamed}.Host"] = "fixture",
                 [$"TorrentClient.{renamed}.Disabled"] = true
             }, new() { [name] = renamed });
-            rename.EnsureSuccessStatusCode();
+            await BackgroundOperationAssertions.RenameCompletedAsync(client, rename);
             using var document = JsonDocument.Parse(await client.GetStringAsync(route));
             var integrations = route == "/api/config" ? document.RootElement.GetProperty("ArrInstances") : document.RootElement;
             var torrent = integrations.GetProperty(arr).GetProperty("Torrent");

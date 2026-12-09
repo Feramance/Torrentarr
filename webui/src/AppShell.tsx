@@ -1419,6 +1419,26 @@ function AppShell({
             ) : null}
           </div>
           <div className="appbar__actions">
+            <TagMigrationPrompt
+              connectionKey={
+                clientStatuses &&
+                JSON.stringify(
+                  Object.entries(clientStatuses)
+                    .map(([id, status]) => [
+                      id,
+                      status.alive,
+                      status.host,
+                      status.port,
+                    ])
+                    .sort(),
+                )
+              }
+              visible={
+                !showChangelog &&
+                !showWelcomeChangelog &&
+                !showAlreadyUpToDateModal
+              }
+            />
             {!isOnline && (
               <span
                 className="badge appbar__offline"
@@ -1599,24 +1619,6 @@ function AppShell({
           </div>
         </Suspense>
       </main>
-      <TagMigrationPrompt
-        connectionKey={
-          clientStatuses &&
-          JSON.stringify(
-            Object.entries(clientStatuses)
-              .map(([id, status]) => [
-                id,
-                status.alive,
-                status.host,
-                status.port,
-              ])
-              .sort(),
-          )
-        }
-        visible={
-          !showChangelog && !showWelcomeChangelog && !showAlreadyUpToDateModal
-        }
-      />
       <Suspense fallback={null}>
         {showChangelog && meta ? (
           <ChangelogModal

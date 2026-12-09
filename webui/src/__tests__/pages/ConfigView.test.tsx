@@ -458,6 +458,7 @@ describe("ConfigView – equal client names", () => {
     [["qBit-renamed"], "ok"],
     [["qBit-middle", "qBit-renamed"], "ok"],
     [["qBit-renamed"], "retry"],
+    [["qBit-renamed"], "queued"],
     [["qBit-renamed"], "warning"],
     [["qBit-renamed", "qBit"], "back"],
   ] as const)(
@@ -502,6 +503,11 @@ describe("ConfigView – equal client names", () => {
           changes = payload.changes;
           renames = payload.renames;
           saves++;
+          if (outcome === "queued")
+            return HttpResponse.json(
+              { id: "rename-fixture", state: "queued" },
+              { status: 202 },
+            );
           if (outcome === "retry" && saves === 1)
             return HttpResponse.json(
               {
@@ -518,6 +524,13 @@ describe("ConfigView – equal client names", () => {
                 : null,
           });
         }),
+        http.get("/web/config/rename-jobs/rename-fixture", () =>
+          HttpResponse.json({
+            id: "rename-fixture",
+            state: "completed",
+            result: okUpdateResponse,
+          }),
+        ),
       );
       const user = userEvent.setup();
       renderConfig();
@@ -541,6 +554,16 @@ describe("ConfigView – equal client names", () => {
           name: /^save$/i,
         }),
       );
+      if (outcome === "queued") {
+        await screen.findByText(/Instance rename queued/);
+        await waitFor(
+          () =>
+            expect(
+              screen.queryByText(/Instance rename queued/),
+            ).not.toBeInTheDocument(),
+          { timeout: 2500 },
+        );
+      }
       if (outcome === "retry") {
         await screen.findByText(/configuration is busy/i);
         await user.click(

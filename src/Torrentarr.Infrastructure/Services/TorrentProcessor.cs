@@ -238,6 +238,8 @@ public class TorrentProcessor : ITorrentProcessor
 
             foreach (var torrent in torrents)
             {
+                if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
+                    throw new ConfigurationBusyException("Torrent processing deferred for a configuration change.");
                 using var historySubject = WorkerHistory.ForSubject("torrent", torrent.Hash, torrent.Name);
                 try
                 {
@@ -1820,7 +1822,8 @@ public class TorrentProcessor : ITorrentProcessor
         }
         else
         {
-            await client.AddTagsAsync(new List<string> { torrent.Hash }, new List<string> { tag }, ct);
+            if (!await client.AddTagsAsync(new List<string> { torrent.Hash }, new List<string> { tag }, ct))
+                throw new IOException("Torrent client did not apply the requested tag update.");
         }
     }
 
@@ -1846,7 +1849,8 @@ public class TorrentProcessor : ITorrentProcessor
         }
         else
         {
-            await client.RemoveTagsAsync([torrent.Hash], TorrentTags.ForRemoval(torrent.Tags, tag), ct);
+            if (!await client.RemoveTagsAsync([torrent.Hash], TorrentTags.ForRemoval(torrent.Tags, tag), ct))
+                throw new IOException("Torrent client did not apply the requested tag update.");
         }
     }
 
@@ -1857,7 +1861,7 @@ public class TorrentProcessor : ITorrentProcessor
     private bool HasTag(TorrentInfo torrent, string tag)
     {
         // §1.6 Tagless mode: map tags to TorrentLibrary DB columns.
-        // qBitrr still honors the live qBit "torrentarr-ignored (or its legacy alias)" tag in Tagless mode.
+        // Tagless mode still honors the canonical and legacy manual-ignore tags.
         if (_config.Settings.Tagless || _qbitManager.GetClient(torrent.QBitInstanceName)?.Capabilities.Tags == false)
         {
             if (tag == IgnoredTag)
@@ -2344,7 +2348,8 @@ public class TorrentProcessor : ITorrentProcessor
         }
         else
         {
-            await client.AddTagsAsync(new List<string> { torrent.Hash }, new List<string> { AllowedStalledTag }, ct);
+            if (!await client.AddTagsAsync(new List<string> { torrent.Hash }, new List<string> { AllowedStalledTag }, ct))
+                throw new IOException("Torrent client did not apply the requested tag update.");
         }
     }
 
@@ -2365,7 +2370,8 @@ public class TorrentProcessor : ITorrentProcessor
         }
         else
         {
-            await client.RemoveTagsAsync([torrent.Hash], TorrentTags.ForRemoval(torrent.Tags, AllowedStalledTag), ct);
+            if (!await client.RemoveTagsAsync([torrent.Hash], TorrentTags.ForRemoval(torrent.Tags, AllowedStalledTag), ct))
+                throw new IOException("Torrent client did not apply the requested tag update.");
         }
     }
 }
