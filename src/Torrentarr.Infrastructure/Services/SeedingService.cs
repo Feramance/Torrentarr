@@ -1452,9 +1452,11 @@ public class SeedingService : ISeedingService
     /// If matched: remove the tracker only after protection clearance; RemoveDeadTrackers=true reports and preserves.
     /// Checks both Arr-level SeedingMode and TorrentConfig lists.
     /// </summary>
-    internal async Task ObserveTrackerIssueAsync(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers, CancellationToken ct)
+    internal async Task ObserveTrackerIssueAsync(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers, CancellationToken ct,
+        DateTimeOffset? observationStarted = null)
     {
         if (torrent.IsAutomationExcluded()) return;
+        var observedAt = observationStarted ?? _clock.GetUtcNow();
         var issueKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-issue");
         var client = _config.GetTorrentClient(torrent.ClientInstanceId);
         var matchesCleanup = client != null && trackers.Any(t => MaintenanceRecovery.MatchesUnregistered(t, client.Maintenance.Unregistered));
@@ -1471,20 +1473,20 @@ public class SeedingService : ISeedingService
                 && trackers.Where(t => t.Tier >= 0).All(t => string.IsNullOrWhiteSpace(t.Msg)))
             {
                 var detail = matchesCleanup ? "The tracker rejection is still present." : "Last confirmed tracker rejection retained. Waiting for fresh tracker evidence.";
-                MaintenancePersistence.Write(_dbContext, issueKey, new TorrentAutomationIssue(torrent.ClientInstanceId,
+                await MaintenancePersistence.UpdateTrackerIssueAsync(_dbContext, issueKey, new TorrentAutomationIssue(torrent.ClientInstanceId,
                     torrent.Hash, torrent.Name, $"Parked incomplete torrent. {detail}", torrent.AddedOn)
-                { RequiresAttention = false });
+                { RequiresAttention = false, ObservedAt = observedAt }, observedAt, ct);
                 return;
             }
         }
         if (rejected && !healthy)
         {
-            var (requiresAttention, reason) = DescribeTrackerRejection(torrent, client, trackers, matchesCleanup);
-            MaintenancePersistence.Write(_dbContext, issueKey, new TorrentAutomationIssue(torrent.ClientInstanceId, torrent.Hash, torrent.Name,
+            var (requiresAttention, reason, heldByHnr) = DescribeTrackerRejection(torrent, client, trackers, matchesCleanup);
+            await MaintenancePersistence.UpdateTrackerIssueAsync(_dbContext, issueKey, new TorrentAutomationIssue(torrent.ClientInstanceId, torrent.Hash, torrent.Name,
                 reason, torrent.AddedOn)
-            { RequiresAttention = requiresAttention });
+            { RequiresAttention = requiresAttention, HeldByHnr = heldByHnr, ObservedAt = observedAt }, observedAt, ct);
         }
-        else if (healthy) await MaintenancePersistence.DeleteAsync(_dbContext, issueKey, ct);
+        else if (healthy) await MaintenancePersistence.UpdateTrackerIssueAsync(_dbContext, issueKey, null, observedAt, ct);
     }
 
     private bool IsInAutomaticCleanupScope(TorrentInfo torrent, TorrentClientInstanceConfig client)
@@ -1493,37 +1495,37 @@ public class SeedingService : ISeedingService
             && MaintenanceCoordinator.IsOperationScope(torrent, client.Maintenance, MaintenanceOperation.UnregisteredCleanup)
             && torrent.AddedOn > 0 && torrent.AddedOn <= _clock.GetUtcNow().ToUnixTimeSeconds();
 
-    internal (bool RequiresAttention, string Reason) DescribeTrackerRejection(
+    internal (bool RequiresAttention, string Reason, bool HeldByHnr) DescribeTrackerRejection(
         TorrentInfo torrent, TorrentClientInstanceConfig? client, IReadOnlyList<TorrentTracker> trackers, bool matchesCleanup)
     {
         var now = _clock.GetUtcNow();
         if (!HnrAllowsDelete(torrent, trackers))
-            return (true, "HnR obligations are unmet or unverified. Torrentarr is preserving the torrent and its files.");
+            return (false, "HnR obligations are unmet or unverified. Torrentarr is preserving the torrent and its files.", true);
         if (MaintenanceRecovery.HealthyTracker(trackers))
-            return (false, "Another tracker still accepts this torrent. Torrentarr is keeping the entry.");
+            return (false, "Another tracker still accepts this torrent. Torrentarr is keeping the entry.", false);
         if (torrent.Progress < 1 || torrent.AmountLeft != 0)
             return (TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(torrent.State),
-                "The download is incomplete. Tracker cleanup leaves it to the configured download and stall rules.");
+                "The download is incomplete. Tracker cleanup leaves it to the configured download and stall rules.", false);
         if (!MaintenanceRecovery.CanRetireRejectedEntry(torrent))
-            return (false, "Peer activity is present. Tracker cleanup leaves this torrent to the configured seeding rules.");
+            return (false, "Peer activity is present. Tracker cleanup leaves this torrent to the configured seeding rules.", false);
         if (client == null || !matchesCleanup || !IsInAutomaticCleanupScope(torrent, client))
-            return (true, "Tracker rejected this torrent and no authorized automatic cleanup rule applies.");
+            return (true, "Tracker rejected this torrent and no authorized automatic cleanup rule applies.", false);
 
         var maintenance = client.Maintenance;
         var limits = MaintenancePolicies.Get(maintenance, MaintenanceOperation.UnregisteredCleanup);
         if (maintenance.Unregistered.MaxPerTrackerPerRun <= 0 || limits?.MaxActionsPerRun == 0)
-            return (true, "The automatic registration cleanup budget is zero.");
+            return (true, "The automatic registration cleanup budget is zero.", false);
         if (MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent, maintenance.ErrorRecovery))
-            return (true, "A local file error or recovery incident blocks registration cleanup.");
+            return (true, "A local file error or recovery incident blocks registration cleanup.", false);
 
         var grace = Math.Max(Math.Max(maintenance.MinimumTorrentAgeMinutes, maintenance.Unregistered.GraceMinutes) * 60L,
             _config.Settings.IgnoreTorrentsYoungerThan);
         if (now.ToUnixTimeSeconds() - torrent.AddedOn < grace)
-            return (false, "Automatic cleanup is waiting for the configured torrent age or grace period.");
+            return (false, "Automatic cleanup is waiting for the configured torrent age or grace period.", false);
         var state = MaintenanceRecovery.ReadRegistration(_dbContext, torrent);
         if (!MaintenanceRecovery.RegistrationConfirmed(state, maintenance.ErrorRecovery, now))
-            return (false, "Waiting for repeated tracker observations to confirm that the registration rejection persists.");
-        return (false, "Waiting for the automatic cleanup schedule and final removal checks. The files will be kept.");
+            return (false, "Waiting for repeated tracker observations to confirm that the registration rejection persists.", false);
+        return (false, "Waiting for the automatic cleanup schedule and final removal checks. The files will be kept.", false);
     }
 
     private bool PreservesPrivateAnnounceUrl(
@@ -1544,8 +1546,9 @@ public class SeedingService : ISeedingService
         CancellationToken ct)
     {
         if (torrent.IsAutomationExcluded()) return;
+        var observedAt = _clock.GetUtcNow();
         var trackers = await client.GetTorrentTrackersAsync(torrent.Hash, ct);
-        await ObserveTrackerIssueAsync(torrent, trackers, ct);
+        await ObserveTrackerIssueAsync(torrent, trackers, ct, observedAt);
         // Determine effective RemoveTrackerWithMessage and RemoveDeadTrackers from Arr config
         var arrCfg = _config.ArrInstances.Values
             .FirstOrDefault(a => CategoryOwnershipHelper.ArrOwnsTorrent(_config, a, torrent));

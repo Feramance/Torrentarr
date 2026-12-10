@@ -64,6 +64,27 @@ public sealed class OperationalIssueMonitorTests
             "independent native stop risks must not be hidden by tracker accounting failures");
     }
 
+    [Theory]
+    [InlineData("none", false, false)]
+    [InlineData("warning", false, true)]
+    [InlineData("none", true, true)]
+    public void StoragePauseOnlyNeedsAnIssueWhenThereIsAnActionableProtectionRisk(string deadline, bool nativeLimit, bool reported)
+    {
+        var decision = new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "paused",
+            Tracker = "tracker.example",
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed",
+            TrackerStatus = 4,
+            StoragePauseRisk = true,
+            DeadlineRisk = deadline,
+            NativeStopLimitRisk = nativeLimit
+        };
+        OperationalIssueMonitor.ProtectionIssues([decision]).Should().HaveCount(reported ? 1 : 0);
+    }
+
     [Fact]
     public void RoutineTrackerRecoveryStaysInAutomationWhileIndependentRisksRemainActionable()
     {

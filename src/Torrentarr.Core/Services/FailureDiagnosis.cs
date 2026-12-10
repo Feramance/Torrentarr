@@ -30,6 +30,7 @@ public static class FailureDiagnostics
             "tls" => ("TLS negotiation or certificate validation failed", "Check the endpoint certificate, trust chain and TLS configuration."),
             "malformed-response" => ("The dependency returned an unreadable response", "Check API compatibility and reverse proxy responses."),
             "storage-access" => ("The path could not be accessed", "Check path mappings, mounts and the service user's permissions."),
+            "database-busy" => ("The SQLite writer stayed busy after retries", "Check for long-running writes or overlapping maintenance. The next fresh observation retries the update."),
             "probe-execution" => ("Media inspection could not complete", "Check ffprobe execution, permissions and storage access; media corruption is unconfirmed."),
             "media-rejected" => ("ffprobe reported invalid input data", "Inspect the media and probe evidence before replacing the download."),
             "peer-limit" => ("The tracker refused additional peers", "Review duplicate sessions and the tracker's peer limits."),

@@ -111,11 +111,26 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 && !diagnostics.Any(d => d.Code == "tracker-list-failed"),
             "maintenance.preview.file-list-failed" => items.All(t => t.FilesComplete)
                 && !diagnostics.Any(d => d.Code is "file-list-failed" or "empty-file-list" or "file-enumeration-unsupported"),
-            "maintenance.preview.missing-file" => items.All(t => t.RecycleFilesComplete)
-                && !diagnostics.Any(d => d.Code is "missing-file" or "missing-mapping" or "invalid-mapping" or "unmatched-prefix"
-                    or "unsafe-path" or "inaccessible-local-root" or "file-list-failed" or "empty-file-list" or "file-enumeration-unsupported"),
+            "maintenance.preview.missing-file" => CanVerifyMissingFiles(issue, result),
             _ => false
         };
+    }
+
+    internal static bool CanVerifyMissingFiles(OperationalIssue issue, TorrentInventory inventory)
+    {
+        if (!inventory.InspectedClients.Contains(issue.ClientInstance) || inventory.Diagnostics.Any(d =>
+            d.ClientInstanceId.Equals(issue.ClientInstance, StringComparison.OrdinalIgnoreCase)
+            && d.Code is "missing-file" or "missing-mapping" or "invalid-mapping" or "unmatched-prefix"
+                or "unsafe-path" or "inaccessible-local-root" or "file-list-failed" or "empty-file-list" or "file-enumeration-unsupported"))
+            return false;
+        var evidence = issue.Evidence;
+        var examples = evidence?.Files ?? [];
+        var sampled = evidence?.AffectedFiles > examples.Length;
+        return inventory.Torrents.Where(item => item.Torrent.ClientInstanceId.Equals(issue.ClientInstance, StringComparison.OrdinalIgnoreCase))
+            .All(item => item.RecycleFilesComplete && !item.Files.Any(file => file.ExpectedMissing && (sampled
+                || examples.Any(example => (example.TorrentHash == null || example.TorrentHash.Equals(item.Torrent.Hash, StringComparison.OrdinalIgnoreCase))
+                    && (example.ClientPath != null ? string.Equals(file.ClientPath, example.ClientPath, StringComparison.Ordinal)
+                        : string.Equals(file.ExpectedLocalPath, example.LocalPath, StringComparison.Ordinal))))));
     }
 
     private static bool AccountingBlocked(ProtectionDecision p) => p.State == "unknown"
@@ -124,7 +139,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     private static bool DeadlineRisk(ProtectionDecision p) => p.DeadlineRisk is "warning" or "critical" or "unachievable";
     private static bool RoutineCooldown(ProtectionDecision p) =>
         p.AnnounceCooldownUntil > DateTimeOffset.UtcNow && TrackerRecovery.RateLimited(p.TrackerMessage);
-    private static bool SeparateProtectionRisk(ProtectionDecision p) => p.NativeStopLimitRisk || p.StoragePauseRisk
+    private static bool SeparateProtectionRisk(ProtectionDecision p) => p.NativeStopLimitRisk || p.StoragePauseRisk && DeadlineRisk(p)
         || DeadlineRisk(p) && !p.SeedingInProgress && !RoutineCooldown(p)
             && (!AccountingBlocked(p) || !NeedsAccountingAttention(p));
     private static bool NeedsAccountingAttention(ProtectionDecision p) => TorrentTracker.IsFailureStatus(p.TrackerStatus)
@@ -310,7 +325,8 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         {
             var state = automation.GetStatus();
             var current = TrackerAccountingIssues(state.Protection).ToList();
-            foreach (var tracker in state.TrackerIssues.Where(t => t.RequiresAttention && !state.Protection.Any(p =>
+            foreach (var tracker in state.TrackerIssues.Where(t => t.RequiresAttention
+                && automation.HasCurrentTrackerIssueObservation(t) && !state.Protection.Any(p =>
                 p.ClientInstanceId == t.ClientInstanceId && p.TorrentHash == t.TorrentHash && RegistrationRejected(p))))
                 current.Add(new("automation.tracker", "automation", "Tracker response needs attention", $"Torrent={tracker.TorrentName}; hash={tracker.TorrentHash}; client={tracker.ClientInstanceId}; added={tracker.AddedOn}; {tracker.Reason}", "Inspect tracker status and protection settings before taking action.", ClientInstance: tracker.ClientInstanceId, SubjectType: "torrent", SubjectId: tracker.TorrentHash, Severity: "warning", Target: "maintenance"));
             foreach (var recovery in state.Recovery.Where(r => r.Stage is not ("new" or "checked")))
@@ -354,6 +370,25 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             foreach (var old in previous.Where(i => state.Inspections.Any(s => s.ClientInstanceId == i.ClientInstance && s.LastSucceededAt > new DateTimeOffset(i.LastObserved, TimeSpan.Zero)) && !current.Any(r => r.Code == i.Code && r.ClientInstance == i.ClientInstance && r.SubjectId == i.SubjectId)))
             {
                 var report = ReportFor(old);
+                if (old.Code == "automation.protection")
+                {
+                    var storageWaits = state.Protection.Where(p => p.ClientInstanceId == old.ClientInstance
+                        && MatchesIssueSubject(old, p) && p.StoragePauseRisk && !SeparateProtectionRisk(p)).ToArray();
+                    if (storageWaits.Length > 0)
+                    {
+                        if (automation.VerifiedDispositionAt(old, storageWaits.Select(p => p.TorrentHash).Distinct(StringComparer.OrdinalIgnoreCase)) is { } checkedAt)
+                            await issues.ResolveVerifiedAsync(report, checkedAt, "Tracked in Manage; the free-space allocator is still managing the pause", ct);
+                        continue;
+                    }
+                }
+                if (old.Code == "automation.tracker" && state.TrackerIssues.FirstOrDefault(t => t.HeldByHnr
+                    && t.ClientInstanceId == old.ClientInstance && t.TorrentHash.Equals(old.SubjectId, StringComparison.OrdinalIgnoreCase)) is { } held
+                    && held.ObservedAt?.UtcDateTime > old.LastObserved
+                    && automation.VerifiedDispositionAt(old, [held.TorrentHash], held.AddedOn) is { } dispositionAt)
+                {
+                    await issues.ResolveVerifiedAsync(report, dispositionAt, "Tracked in Manage; HnR protection still holds this torrent", ct);
+                    continue;
+                }
                 if (old.Code == "automation.tracker-accounting" && state.Protection.Any(p =>
                     p.ClientInstanceId == old.ClientInstance && MatchesIssueSubject(old, p) && RoutineCooldown(p)))
                     continue;

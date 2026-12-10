@@ -469,71 +469,83 @@ it("retains the current item page on failure and retries a page that shrank", as
   await waitFor(() => expect(requests).toEqual([0, 1, 1, 0]));
 });
 
-it("shows a missing-file warning with grouped examples and inspectable paths", async () => {
-  const preview = {
-    ...group,
-    code: "maintenance.preview.missing-file",
-    arrInstance: "",
-    clientInstance: "qBit-General",
-    target: "maintenance",
-    severity: "warning",
-    affected: 1,
-  };
-  server.use(
-    http.get("/web/issues", () =>
-      HttpResponse.json({
-        available: true,
-        total: 1,
-        page: 0,
-        pageSize: 50,
-        pending: [],
-        items: [
-          {
-            ...preview,
-            examples: [
-              {
-                ...preview,
-                subjectType: "preview",
-                subjectId: "OrphanScan",
-                evidence: {
-                  affectedFiles: 7,
-                  affectedTorrents: 1,
-                  operations: ["OrphanScan"],
-                  files: ["episode-1.mkv", "episode-2.mkv"].map((name) => ({
-                    torrentHash: "123",
-                    torrentName: "Season one",
-                    clientPath: `/client/${name}`,
-                    localPath: `/local/${name}`,
-                  })),
+it.each([1, 7])(
+  "shows a missing-file warning for %i files with inspectable paths",
+  async (fileCount) => {
+    const preview = {
+      ...group,
+      code: "maintenance.preview.missing-file",
+      arrInstance: "",
+      clientInstance: "qBit-General",
+      target: "maintenance",
+      severity: "warning",
+      affected: 1,
+    };
+    server.use(
+      http.get("/web/issues", () =>
+        HttpResponse.json({
+          available: true,
+          total: 1,
+          page: 0,
+          pageSize: 50,
+          pending: [],
+          items: [
+            {
+              ...preview,
+              examples: [
+                {
+                  ...preview,
+                  subjectType: "preview",
+                  subjectId: "OrphanScan",
+                  evidence: {
+                    affectedFiles: fileCount,
+                    affectedTorrents: 1,
+                    operations: ["OrphanScan"],
+                    files: (fileCount === 1
+                      ? ["episode-1.mkv"]
+                      : ["episode-1.mkv", "episode-2.mkv"]
+                    ).map((name) => ({
+                      torrentHash: "123",
+                      torrentName: "Season one",
+                      clientPath: `/client/${name}`,
+                      localPath: `/local/${name}`,
+                    })),
+                  },
                 },
-              },
-            ],
-          },
-        ],
-      }),
-    ),
-  );
-  const user = userEvent.setup();
-  render(<IssuesView />);
-  await user.click(
-    await screen.findByText(
-      "Torrentarr couldn’t find files at their mapped paths",
-    ),
-  );
-  expect(screen.getByText("7 files · 1 torrent")).toBeVisible();
-  expect(screen.getByText("Orphan Scan")).toBeVisible();
-  expect(screen.getByText("Season one")).toBeVisible();
-  expect(screen.getByText(/selected and fully downloaded/)).toBeVisible();
-  expect(
-    screen.queryByRole("button", { name: "Show all affected items" }),
-  ).toBeNull();
-  expect(
-    screen.queryByRole("button", { name: "View resolved items" }),
-  ).toBeNull();
-  await user.click(screen.getByText("episode-1.mkv"));
-  expect(screen.getByText("/client/episode-1.mkv")).toBeVisible();
-  expect(screen.getByText("/local/episode-1.mkv")).toBeVisible();
-});
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    const user = userEvent.setup();
+    render(<IssuesView />);
+    await user.click(
+      await screen.findByText(
+        "Torrentarr couldn’t find files at their mapped paths",
+      ),
+    );
+    expect(
+      screen.getByText(
+        `${fileCount} ${fileCount === 1 ? "file" : "files"} · 1 torrent`,
+      ),
+    ).toBeVisible();
+    expect(screen.getByText("Orphan Scan")).toBeVisible();
+    expect(screen.getByText("Season one")).toBeVisible();
+    expect(screen.getByText(/selected and fully downloaded/)).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Show all affected items" }),
+    ).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "View resolved items" }),
+    ).toBeNull();
+    if (fileCount === 1)
+      expect(screen.getAllByText("/local/episode-1.mkv")[0]).toBeVisible();
+    await user.click(screen.getByText("episode-1.mkv"));
+    expect(screen.getByText("/client/episode-1.mkv")).toBeVisible();
+    expect(screen.getAllByText("/local/episode-1.mkv").at(-1)).toBeVisible();
+  },
+);
 
 it("removes a recovered group on automatic refresh", async () => {
   let recovered = false;

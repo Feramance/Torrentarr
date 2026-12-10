@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using FluentAssertions;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -2470,7 +2471,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         const string prefix = "maintenance.preview.";
         OperationalIssueReport Issue(string code) => new(prefix + code, "automation", code, "", "",
             ClientInstance: "one", SubjectType: "preview", SubjectId: "HardlinkAudit", Severity: "warning",
-            Evidence: new(AffectedTorrents: 2, Files: [new(example.Hash, example.Name, null, null)]));
+            Evidence: new(AffectedFiles: 2, AffectedTorrents: 2, Files: [new(example.Hash, example.Name, null, null)]));
         using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<ITorrentInventoryService>(_inventory).BuildServiceProvider();
         var scopes = services.GetRequiredService<IServiceScopeFactory>();
         using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
@@ -2497,11 +2498,81 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var active = await _db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null).ToListAsync();
         active.Should().ContainSingle().Which.Code.Should().Be(prefix + "missing-file");
 
-        File.WriteAllText(missing, "data");
+        _files[unsampled.Hash][0].Priority = 0;
         await monitor.RecheckPreviewIssuesAsync(now.AddMinutes(5), default);
+        (await _db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null).ToListAsync())
+            .Should().ContainSingle().Which.Code.Should().Be(prefix + "missing-file");
+
+        File.WriteAllText(missing, "data");
+        await monitor.RecheckPreviewIssuesAsync(now.AddMinutes(10), default);
         (await _db.OperationalIssues.AsNoTracking().ToListAsync()).Should().OnlyContain(i =>
             i.ResolvedAt != null && i.Resolution == "Verified by background maintenance inspection");
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task FreshInspectionMovesRoutineStorageAndHnrHoldsToManage()
+    {
+        var torrent = AddTorrent();
+        torrent.IsPrivate = true;
+        torrent.RatioLimit = torrent.SeedingTimeLimit = -1;
+        torrent.Tags = TorrentTags.FreeSpacePaused;
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" }]);
+        var clock = new AdjustableTimeProvider();
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance)
+        { Clock = clock };
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config, clock);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await reporter.ReportAsync(new("automation.protection", "automation", "Storage pause", "", "",
+            ClientInstance: "one", SubjectType: "tracker", SubjectId: "tracker.example"));
+        await reporter.ReportAsync(new("automation.tracker", "automation", "Tracker warning", "", "",
+            ClientInstance: "one", SubjectType: "torrent", SubjectId: torrent.Hash));
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "tracker-issue"),
+            new TorrentAutomationIssue("one", torrent.Hash, torrent.Name, "Previously actionable", torrent.AddedOn)
+            { ObservedAt = clock.Now.AddMinutes(-1) });
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().Where(i => i.Code.StartsWith("automation.")).ToListAsync())
+            .Should().OnlyContain(i => i.ResolvedAt == null && i.Occurrences == 1);
+
+        clock.Now = clock.Now.AddMinutes(1);
+        await Inspect(automation, default);
+        await monitor.InspectAsync(default);
+        var issues = await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == "automation.protection" || i.Code == "automation.tracker").ToListAsync();
+        issues.Should().HaveCount(2).And.OnlyContain(i => i.ResolvedAt != null);
+        issues.Single(i => i.Code == "automation.protection").Resolution.Should().Contain("allocator is still managing");
+        issues.Single(i => i.Code == "automation.tracker").Resolution.Should().Contain("HnR protection still holds");
+        automation.GetStatus().TrackerIssues.Should().ContainSingle().Which.HeldByHnr.Should().BeTrue();
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task TrackerIssueBookkeepingSkipsEmptyDeletesAndKeepsNewerFailures()
+    {
+        var connectionString = $"Data Source={Path.Combine(_root, "tracker-bookkeeping.db")};Pooling=False";
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connectionString).Options);
+        await db.Database.EnsureCreatedAsync();
+        var now = DateTimeOffset.UtcNow;
+        var failure = new TorrentAutomationIssue("one", "bad", "Torrent", "rejected", 1) { ObservedAt = now };
+        var key = MaintenancePersistence.Key("one", "bad", "tracker-issue");
+        await MaintenancePersistence.UpdateTrackerIssueAsync(db, key, failure, now, default);
+        await MaintenancePersistence.UpdateTrackerIssueAsync(db, key, null, now.AddSeconds(-1), default);
+        (await db.MaintenanceState.AnyAsync(row => row.Key == key)).Should().BeTrue();
+
+        await using var other = new SqliteConnection(connectionString);
+        await other.OpenAsync();
+        await using var writer = other.BeginTransaction();
+        await MaintenancePersistence.UpdateTrackerIssueAsync(db, "absent", null, now.AddSeconds(1), default);
+        var failed = await FluentActions.Awaiting(() => MaintenancePersistence.UpdateTrackerIssueAsync(db, key, null, now.AddSeconds(1), default))
+            .Should().ThrowAsync<IOException>();
+        FailureDiagnostics.FromException(failed.Which, "torrent processing", "process torrent").Cause.Should().Be("database-busy");
+        (await db.MaintenanceState.AnyAsync(row => row.Key == key)).Should().BeTrue();
+        await writer.RollbackAsync();
+        await MaintenancePersistence.UpdateTrackerIssueAsync(db, key, null, now.AddSeconds(2), default);
+        (await db.MaintenanceState.AnyAsync(row => row.Key == key)).Should().BeFalse();
     }
 
     [Fact]

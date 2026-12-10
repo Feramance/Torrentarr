@@ -527,11 +527,22 @@ function IssueDetails({
       : group.code === "automation.tracker-registration"
         ? "registration"
         : undefined;
+  const missingPath =
+    group.code === "maintenance.preview.missing-file" &&
+    group.affected === 1 &&
+    group.examples[0]?.evidence?.affectedFiles === 1
+      ? group.examples[0].evidence.files?.[0]?.localPath
+      : undefined;
   return (
     <div className="issue-details">
       <section>
         <h4>What happened</h4>
         {description && <p>{description}</p>}
+        {missingPath && (
+          <p>
+            Missing inside Torrentarr <code>{missingPath}</code>
+          </p>
+        )}
         {!!checks.length && (
           <>
             <h4>What to check</h4>

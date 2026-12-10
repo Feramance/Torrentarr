@@ -298,4 +298,6 @@ public sealed record RecycleFileSnapshot(string Path, long Bytes, long LastWrite
 public sealed record TorrentAutomationIssue(string ClientInstanceId, string TorrentHash, string TorrentName, string Reason, long AddedOn)
 {
     public bool RequiresAttention { get; init; } = true;
+    public bool HeldByHnr { get; init; }
+    public DateTimeOffset? ObservedAt { get; init; }
 }

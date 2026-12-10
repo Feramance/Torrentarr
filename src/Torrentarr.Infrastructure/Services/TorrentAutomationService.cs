@@ -36,6 +36,26 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     private readonly ConcurrentDictionary<string, byte> _observedFullInventory = new(StringComparer.OrdinalIgnoreCase);
     internal DateTimeOffset LastInventoryStartedAt(string client) => _lastInventory.GetValueOrDefault(client).Started;
     internal bool HasObservedFullInventory(string client) => _observedFullInventory.ContainsKey(client);
+    internal bool HasCurrentTrackerIssueObservation(TorrentAutomationIssue issue)
+        => _trackerInspections.TryGetValue(issue.ClientInstanceId + "|" + issue.TorrentHash, out var observed)
+            && observed.AddedOn == issue.AddedOn && issue.ObservedAt >= observed.At;
+
+    internal DateTime? VerifiedDispositionAt(OperationalIssue issue, IEnumerable<string> hashes, long? requiredAddedOn = null)
+    {
+        if (!_lastInventory.TryGetValue(issue.ClientInstance, out var inventory) || inventory.Started.UtcDateTime <= issue.LastObserved)
+            return null;
+        var started = inventory.Started;
+        foreach (var hash in hashes)
+        {
+            if (!inventory.Torrents.TryGetValue(hash, out var addedOn)
+                || requiredAddedOn.HasValue && addedOn != requiredAddedOn
+                || !_trackerInspections.TryGetValue(issue.ClientInstance + "|" + hash, out var observed)
+                || observed.AddedOn != addedOn || observed.At.UtcDateTime <= issue.LastObserved)
+                return null;
+            if (observed.At < started) started = observed.At;
+        }
+        return started.UtcDateTime;
+    }
 
     internal (DateTime Started, string Resolution)? VerifiedTrackerRecovery(OperationalIssue issue)
     {
@@ -295,7 +315,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                         {
                             if (_config.Revision != _config.LatestRevision) throw new OperationCanceledException("Configuration changed during inspection.");
 
-                            await seeding.ObserveTrackerIssueAsync(torrent, trackers, inspectionCt);
+                            if (freshTrackers) await seeding.ObserveTrackerIssueAsync(torrent, trackers, inspectionCt, fetchedAt);
                             var decisions = seeding.GetProtectionDecisions(torrent, trackers, observe: true);
                             await seeding.ReconcileProtectionLimitsFromDecisionsAsync(torrent, decisions, inspectionCt);
                             if (torrent.RatioLimit == -1 && torrent.SeedingTimeLimit == -1

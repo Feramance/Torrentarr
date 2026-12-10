@@ -331,7 +331,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 result.Operation, result.ClientInstanceId, result.State, result.Examined, result.Excluded, result.Uninspectable, result.Actionable, result.BlockedActions, result.Reason ?? "inspection completed");
         _logger.LogInformation("Maintenance preview completed: candidates={Candidates}; blocked={Blocked}; diagnostics={Diagnostics}; elapsed={ElapsedMs:F1}ms", plan.CandidateCount, plan.BlockedCount, plan.Diagnostics.Count, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         plan.Warnings.AddRange(plan.Diagnostics.Select(d => $"[{d.ClientInstanceId}] {d.Message} ({d.AffectedFiles} files, {d.AffectedTorrents} torrents)"));
-        await ObservePreviewIssuesAsync(plan, scope.ServiceProvider, ct, inventory.InspectedClients, verificationStarted);
+        await ObservePreviewIssuesAsync(plan, scope.ServiceProvider, ct, inventory.InspectedClients, verificationStarted, inventory);
         return SavePlan(plan);
     }
 
@@ -1445,7 +1445,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         catch (Exception ex) { _logger.LogWarning(ex, "Unable to load maintenance history"); }
     }
     internal static async Task ObservePreviewIssuesAsync(MaintenancePlan preview, IServiceProvider services, CancellationToken ct,
-        IReadOnlySet<string>? inspectedClients = null, DateTime? verificationStarted = null)
+        IReadOnlySet<string>? inspectedClients = null, DateTime? verificationStarted = null, TorrentInventory? inventory = null)
     {
         ct.ThrowIfCancellationRequested();
         if (preview.IsDraft || services.GetService<IOperationalIssueReporter>() is not { } issues) return;
@@ -1476,6 +1476,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 var names = old.SubjectId.Split(',');
                 if (!names.All(name => Enum.TryParse<MaintenanceOperation>(name, out var op) && preview.Operations.Contains(op))) continue;
                 var operations = names.Select(Enum.Parse<MaintenanceOperation>).ToList();
+                if (old.Code == "maintenance.preview.missing-file" && inventory != null
+                    && !OperationalIssueMonitor.CanVerifyMissingFiles(old, inventory)) continue;
                 if (CanResolvePreviewIssue(old.Code, old.ClientInstance, preview, operations))
                 {
                     var report = new OperationalIssueReport(old.Code, old.Category, old.Title, old.Impact, old.Remediation,
