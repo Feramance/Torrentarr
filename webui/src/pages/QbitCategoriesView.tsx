@@ -613,7 +613,7 @@ export function QbitCategoriesView({
                 </span>
               </button>
               {isOpen && (
-                <div className="qbit-category-section__body">
+                <div className="qbit-category-section__body section-stack">
                   <div className="hint">
                     Average ratio {cat.avgRatio.toFixed(2)} · Average seed time{" "}
                     {formatTime(cat.avgSeedingTime)}

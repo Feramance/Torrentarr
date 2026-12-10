@@ -6494,7 +6494,6 @@ pre,
   max-height: none;
   overflow: visible;
   padding: 0;
-  gap: 0;
 }
 
 .config-inline-editor .modal-header {
@@ -7608,6 +7607,9 @@ select,
 }
 [data-density="compact"] .section-stack {
   gap: 8px;
+}
+.qbit-category-section__body > .pagination {
+  margin-block-start: 0;
 }
 .page-toolbar {
   display: flex;

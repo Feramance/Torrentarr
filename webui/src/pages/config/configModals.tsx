@@ -856,7 +856,7 @@ export function SimpleConfigModal({
         role="presentation"
       >
         <div
-          className="modal config-modal"
+          className={`modal config-modal${inline ? " section-stack" : ""}`}
           role={inline ? "region" : "dialog"}
           aria-modal={inline ? undefined : true}
           aria-label={title}
@@ -871,7 +871,7 @@ export function SimpleConfigModal({
               </button>
             </div>
           )}
-          <div className="modal-body">
+          <div className={`modal-body${inline ? " section-stack" : ""}`}>
             {simpleGroups(section, fields).map((group) => (
               <FieldGroup
                 key={group.title}
