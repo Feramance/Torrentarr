@@ -19,7 +19,8 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 /// </summary>
 public class SeedingServiceTests
 {
-    private static SeedingService CreateService(TorrentarrConfig? config = null, StalledUploadTracker? stalled = null, TorrentInfo? observed = null)
+    private static SeedingService CreateService(TorrentarrConfig? config = null, StalledUploadTracker? stalled = null,
+        TorrentInfo? observed = null, List<TorrentTracker>? trackerResponses = null)
     {
         var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
@@ -30,7 +31,7 @@ public class SeedingServiceTests
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(observed == null ? [] : [observed]);
         client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+            .ReturnsAsync(trackerResponses ?? [new() { Url = "https://tracker.example/announce", Status = 2 }]);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns(client.Object);
         return new SeedingService(NullLogger<SeedingService>.Instance, dbContext, config ?? new TorrentarrConfig(), registry.Object, stalled);
@@ -858,6 +859,55 @@ public class SeedingServiceTests
         (await svc.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
         time.Advance(TimeSpan.FromSeconds(60));
         (await svc.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(1, 0.1, false)]
+    [InlineData(1, 2, true)]
+    [InlineData(2, 0.1, true)]
+    [InlineData(3, 0.1, true)]
+    [InlineData(4, 0.1, false)]
+    [InlineData(4, 2, true)]
+    public async Task DisconnectedUploadUsesContinuousIdleTimeInTheConfiguredRemovalMode(int mode, double ratio, bool allowed)
+    {
+        var config = TimeOnlySeedingConfig(60);
+        config.QBitInstances["qBit"].CategorySeeding.RemoveTorrent = mode;
+        config.QBitInstances["qBit"].CategorySeeding.MaxUploadRatio = 1;
+        var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var torrent = StalledTorrent(seedingTime: 3600);
+        torrent.State = "uploading";
+        torrent.Ratio = ratio;
+        torrent.NumSeeds = torrent.NumLeechs = 0;
+        torrent.Uploaded = 100;
+        var service = CreateService(config, new StalledUploadTracker(time),
+            trackerResponses: [new() { Status = 4, Msg = "Timed out", Url = "https://tracker.example/announce" }]);
+
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().Be(mode == 1 && ratio >= 1);
+        time.Advance(TimeSpan.FromSeconds(60));
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().Be(allowed);
+    }
+
+    [Theory]
+    [InlineData("torrent has been deleted")]
+    [InlineData("your account has been banned")]
+    [InlineData("Timed out")]
+    public async Task DisconnectedUploadNeverOverridesHnrAtFinalRemoval(string message)
+    {
+        var config = TimeOnlySeedingConfig(60);
+        config.QBitInstances["qBit"].CategorySeeding.Protection = new() { Enabled = true };
+        var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var torrent = StalledTorrent(seedingTime: 0);
+        torrent.NumSeeds = torrent.NumLeechs = 0;
+        torrent.Uploaded = 100;
+        var service = CreateService(config, new StalledUploadTracker(time),
+            trackerResponses: [new() { Status = 4, Msg = message, Url = "https://tracker.example/announce" }]);
+
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
+        time.Advance(TimeSpan.FromSeconds(60));
+        (await service.SeedingLimitsMetAsync(torrent)).Should().BeTrue();
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
+        (await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit)).Blockers
+            .Should().Contain(b => b.Code.StartsWith("hnr.", StringComparison.Ordinal));
     }
 
     [Fact]

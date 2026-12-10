@@ -90,19 +90,31 @@ public sealed class SafeDeletionService : ISafeDeletionService
         {
             if (registrationTrackerKey != null)
             {
+                if (!MaintenanceRecovery.CanRetireRejectedEntry(expected))
+                    return new(false, true, 0, "Registration cleanup requires a completed torrent with no active peer transfers.", Deferred: true);
                 var preservedPaths = await InspectRegistrationFilesAsync(expected, cfg, ct);
                 if (preservedPaths == null)
                     return new(false, true, 0, "File paths could not be verified and preserved from orphan cleanup.", Deferred: true);
+                var current = (await client.GetTorrentsAsync(cancellationToken: ct))
+                    .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+                if (current == null || !SeedingService.SameRemovalCandidate(expected, current)
+                    || !MaintenanceRecovery.CanRetireRejectedEntry(current) || current.IsAutomationExcluded())
+                    return new(false, true, 0, "Torrent state changed during registration cleanup.", Deferred: true);
+                current.ClientInstanceId = clientInstanceId;
+                current.IsPrivate ??= (await client.GetTorrentPropertiesAsync(hash, ct))?.IsPrivate;
                 var trackers = await client.GetTorrentTrackersAsync(hash, ct);
                 if (!MaintenanceRecovery.RegistrationStillRejected(trackers, cfg.Maintenance.Unregistered, registrationTrackerKey))
                     return new(false, true, 0, "Fresh tracker evidence no longer confirms the registration rejection.", Deferred: true);
                 using var scope = _scopes?.CreateScope();
                 var seeding = scope?.ServiceProvider.GetService<ISeedingService>();
-                if (seeding?.HnrAllowsDelete(expected, trackers) != true || _config.Revision != _config.LatestRevision)
+                var db = scope?.ServiceProvider.GetService<TorrentarrDbContext>();
+                if (db == null || seeding?.HnrAllowsDelete(current, trackers) != true || _config.Revision != _config.LatestRevision
+                    || !MaintenanceCoordinator.IsCategoryAndTagInScope(current, cfg, _config, MaintenanceOperation.UnregisteredCleanup)
+                    || !MaintenanceCoordinator.IsOperationScope(current, cfg.Maintenance, MaintenanceOperation.UnregisteredCleanup)
+                    || MaintenanceRecovery.BlocksAutomaticRemoval(db, current, cfg.Maintenance.ErrorRecovery))
                     return new(false, true, 0, "Protection or configuration changed during registration cleanup.", Deferred: true);
                 if (preservedPaths.Length > 0)
                 {
-                    var db = scope!.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
                     var key = MaintenancePersistence.Key(clientInstanceId, hash, PreservedRegistrationFiles);
                     var previouslyPreserved = MaintenancePersistence.Read<List<string>>(db, key);
                     // Store the receipt before the client mutation, including when a client response is lost.
@@ -359,7 +371,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (expected.Downloaded != current.Downloaded || expected.AmountLeft != current.AmountLeft)
                     return Block("torrent.download-changed", "The torrent's downloaded or remaining bytes changed during authorization.", "Wait for a fresh stall evaluation.");
             }
-            if (stateBeforeOwnedPause != null && (SeedingService.IsStalledUploadState(stateBeforeOwnedPause) || intent == TorrentRemovalIntent.StalledDownload))
+            if (stateBeforeOwnedPause != null && (SeedingService.IsStalledUploadState(stateBeforeOwnedPause)
+                || StalledUploadTracker.CanObserveDisconnected(current, stateBeforeOwnedPause) || intent == TorrentRemovalIntent.StalledDownload))
             {
                 if (intent == TorrentRemovalIntent.OrdinaryRetirement) current.ObservedRetirementState = current.State;
                 current.State = stateBeforeOwnedPause;

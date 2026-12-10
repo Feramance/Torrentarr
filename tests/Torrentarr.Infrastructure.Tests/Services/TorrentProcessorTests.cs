@@ -1148,6 +1148,7 @@ public sealed class TorrentProcessorTests : IDisposable
             IsPrivate = false
         };
         var config = new TorrentarrConfig();
+        config.Settings.Tagless = true;
         config.QBitInstances[instance] = new();
         config.ArrInstances["Radarr-HD"] = new() { Category = category, Type = "radarr", Torrent = { AutoDelete = true } };
         var client = new Mock<ITorrentClient>();
@@ -1194,7 +1195,10 @@ public sealed class TorrentProcessorTests : IDisposable
             client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Contains(torrent.Hash)),
                 It.IsAny<CancellationToken>()), Times.Once);
             MaintenancePersistence.Read<PauseOwnership>(_db, pauseKey).Owned.Should().BeFalse();
-            saved.AutoDeletePendingAddedOn.Should().Be(torrent.AddedOn);
+            (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).AutoDeletePendingAddedOn.Should().Be(torrent.AddedOn);
+            seeding.Verify(s => s.EvaluateRemovalAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash),
+                TorrentRemovalIntent.SeedingLimit, It.IsAny<CancellationToken>()), Times.Exactly(2));
+            client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Once);
             protectedByTracker = false;
             torrent.State = "uploading";
         }
@@ -1230,6 +1234,7 @@ public sealed class TorrentProcessorTests : IDisposable
             CompletionOn = DateTimeOffset.UtcNow.AddHours(-1).ToUnixTimeSeconds()
         };
         var config = new TorrentarrConfig();
+        config.Settings.Tagless = true;
         config.QBitInstances[instance] = new()
         {
             Maintenance = { PathMappings = [new() { ClientPath = directory.Path, LocalPath = directory.Path }] }

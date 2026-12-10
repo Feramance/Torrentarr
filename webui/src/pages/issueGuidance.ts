@@ -7,6 +7,8 @@ type Guidance = [
 
 const previewAgain =
   "Preview the same operations for the same clients again. Check that the warning clears and the affected checks complete.";
+const backgroundRecheck =
+  "Torrentarr rechecks the affected client automatically and closes this warning after verification.";
 const preview = (
   title: string,
   consequence: string,
@@ -14,12 +16,15 @@ const preview = (
 ): Guidance => [title, consequence, checks, previewAgain];
 
 const maintenance: Record<string, Guidance> = {
-  "missing-file": preview(
+  "missing-file": [
     "Torrentarr couldn’t find files at their mapped paths",
     "The preview could not verify these files on the local filesystem. Operations that need local file evidence may be incomplete.",
-    "Check that each example file is selected and fully downloaded in the torrent client.",
-    "For completed files, compare the exact paths, including trailing spaces in directory names. Verify that the path mapping and mount make the file visible inside Torrentarr.",
-  ),
+    [
+      "Check that each example file is selected and fully downloaded in the torrent client.",
+      "For completed files, compare the exact paths, including trailing spaces in directory names. Verify that the path mapping and mount make the file visible inside Torrentarr.",
+    ],
+    backgroundRecheck,
+  ],
   "missing-mapping": preview(
     "A required path mapping is missing",
     "The preview cannot translate client paths to local paths.",
@@ -70,16 +75,22 @@ const maintenance: Record<string, Guidance> = {
     "Ownership and actions based on this client’s inventory could not be checked.",
     "Confirm the client opens and that Torrentarr’s credentials can list torrents.",
   ),
-  "tracker-list-failed": preview(
+  "tracker-list-failed": [
     "Maintenance could not read tracker status",
     "Checks that depend on tracker data are incomplete.",
-    "Open an affected torrent in the client and verify that its tracker list is accessible.",
-  ),
-  "file-list-failed": preview(
+    [
+      "Open an affected torrent in the client and verify that its tracker list is accessible.",
+    ],
+    backgroundRecheck,
+  ],
+  "file-list-failed": [
     "Maintenance could not read a torrent’s file list",
     "Torrentarr could not verify file ownership.",
-    "Check the affected torrent’s Files tab and review client logs for listing failures.",
-  ),
+    [
+      "Check the affected torrent’s Files tab and review client logs for listing failures.",
+    ],
+    backgroundRecheck,
+  ],
   "empty-file-list": preview(
     "The client returned an empty file list",
     "Torrentarr could not verify ownership for a nonempty torrent.",

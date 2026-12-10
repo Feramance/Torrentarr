@@ -159,7 +159,12 @@ public class TorrentProcessor : ITorrentProcessor
         {
             var torrents = await client.GetTorrentsAsync(category, cancellationToken: ct);
             var observedAt = _clock.GetUtcNow().ToUnixTimeSeconds();
-            foreach (var torrent in torrents) torrent.ObservedAtUnixSeconds = observedAt;
+            foreach (var torrent in torrents)
+            {
+                torrent.ObservedAtUnixSeconds = observedAt;
+                if (!StalledUploadTracker.CanObserveDisconnected(torrent, torrent.State))
+                    _stalledUploads?.ForgetDisconnected(id, torrent.Hash);
+            }
             await RetirementGuard.ForgetAsync(_dbContext, _config, id, category, torrents, ct);
             _downloadStalls?.ForgetMissing(id, category, torrents);
             observedClients.Add(id);
@@ -168,6 +173,7 @@ public class TorrentProcessor : ITorrentProcessor
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _downloadStalls?.InvalidateClient(id);
+            _stalledUploads?.ForgetDisconnected(id);
             await RetirementGuard.ForgetAsync(_dbContext, _config, id, null, null, ct);
             _logger.LogWarning(ex, "Unable to read torrent client {Instance}", id);
             failures.Add(ex);
@@ -202,6 +208,7 @@ public class TorrentProcessor : ITorrentProcessor
         foreach (var id in missingClients)
         {
             _downloadStalls?.InvalidateClient(id);
+            _stalledUploads?.ForgetDisconnected(id);
             await RetirementGuard.ForgetAsync(_dbContext, _config, id, null, null, cancellationToken);
         }
         if (allClients.Count == 0)

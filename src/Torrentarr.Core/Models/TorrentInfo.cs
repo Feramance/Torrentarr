@@ -124,9 +124,15 @@ public class TorrentInfo
     [JsonProperty("upspeed")]
     public long UploadSpeed { get; set; }
     [JsonProperty("num_seeds")]
-    public int NumSeeds { get; set; }
+    public int NumSeeds { get => ObservedConnectedSeeds ?? 0; set => ObservedConnectedSeeds = value; }
+    public bool ShouldSerializeNumSeeds() => ObservedConnectedSeeds.HasValue;
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public int? ObservedConnectedSeeds { get; private set; }
     [JsonProperty("num_leechs")]
-    public int NumLeechs { get; set; }
+    public int NumLeechs { get => ObservedConnectedLeechers ?? 0; set => ObservedConnectedLeechers = value; }
+    public bool ShouldSerializeNumLeechs() => ObservedConnectedLeechers.HasValue;
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public int? ObservedConnectedLeechers { get; private set; }
     [JsonProperty("num_incomplete")]
     public int IncompletePeers { get; set; }
     [JsonProperty("total_size")]

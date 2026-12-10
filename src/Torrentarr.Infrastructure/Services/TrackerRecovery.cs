@@ -23,11 +23,25 @@ internal static class TrackerRecovery
 
     internal static bool RateLimited(string? message) => Contains(message, ["rate limit", "too many requests", "too many announces", "respect the min interval"]);
 
+    internal static bool TerminalAccountRejection(string? message) => Contains(message,
+        ["account banned", "account is banned", "account has been banned", "account disabled", "account is disabled", "account has been disabled", "disabled account"]);
+
+    internal static bool IsRegistrationRejection(TorrentTracker tracker)
+        => tracker.Tier >= 0 && IsRegistrationRejection(tracker.Status, tracker.Msg);
+
+    internal static bool IsRegistrationRejection(int? status, string? message)
+        => TorrentTracker.IsFailureStatus(status) && Diagnose(message).Cause switch
+        {
+            "registration" => true,
+            "authentication" => TerminalAccountRejection(message),
+            _ => false
+        };
+
     internal static FailureDiagnosis Diagnose(string? message)
     {
         // Credential wording can contain "unregistered" without rejecting the torrent itself.
         var cause = RateLimited(message) ? "rate-limit"
-            : Contains(message, ["passkey", "invalid auth", "invalid key", "invalid token", "authentication", "banned", "disabled account"])
+            : TerminalAccountRejection(message) || Contains(message, ["passkey", "invalid auth", "invalid key", "invalid token", "authentication", "banned"])
                 || !RegistrationFailure(message) && Contains(message, ["unauthorized", "not authorized"]) ? "authentication"
             : Contains(message, ["peer limit", "peers on this torrent"]) ? "peer-limit"
             : RegistrationFailure(message) ? "registration"
@@ -50,7 +64,7 @@ internal static class TrackerRecovery
             .Where(host => host.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)
             .Any(host => MaintenancePersistence.Read<TrackerRetryState>(db, HostCooldownKey(client, host)).NextAttempt > now);
 
-    internal static bool PermanentRejection(string? message) => RegistrationFailure(message)
+    internal static bool PermanentRejection(string? message) => RegistrationFailure(message) || TerminalAccountRejection(message)
         || Contains(message, ["unauthorized", "not authorized", "invalid passkey", "invalid auth", "invalid torrent pass",
             "unregistered passkey", "invalid key", "invalid token", "passkey is invalid", "authentication", "banned", "disabled account", "peer limit", "peers on this torrent"]);
 

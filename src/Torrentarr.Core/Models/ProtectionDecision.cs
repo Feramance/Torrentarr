@@ -15,6 +15,7 @@ public sealed class ProtectionDecision
     public string? RecoveryStatus { get; set; }
     public bool RecoveryExcluded { get; set; }
     public DateTimeOffset? NextTrackerRetry { get; set; }
+    public DateTimeOffset? IdleSeedingLimitAt { get; set; }
     public DateTimeOffset? AnnounceCooldownUntil { get; set; }
     public DateTimeOffset? ExpectedTrackerAnnounce { get; set; }
     public bool SeedingInProgress { get; set; }

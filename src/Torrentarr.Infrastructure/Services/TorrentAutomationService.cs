@@ -8,6 +8,7 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -26,14 +27,52 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     private readonly ConcurrentDictionary<string, (long Sweep, long AddedOn)> _trackerFetchAttempts = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _nextFullInspection = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastInspection = new();
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastInventory = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (DateTimeOffset Started, IReadOnlyDictionary<string, long> Torrents)> _lastInventory
+        = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, HashSet<string>> _excludedTorrents = new(StringComparer.OrdinalIgnoreCase);
     internal bool IsExcluded(string client, string hash) =>
         _excludedTorrents.TryGetValue(client, out var hashes) && hashes.Contains(hash);
 
     private readonly ConcurrentDictionary<string, byte> _observedFullInventory = new(StringComparer.OrdinalIgnoreCase);
-    internal DateTimeOffset LastInventoryStartedAt(string client) => _lastInventory.GetValueOrDefault(client);
+    internal DateTimeOffset LastInventoryStartedAt(string client) => _lastInventory.GetValueOrDefault(client).Started;
     internal bool HasObservedFullInventory(string client) => _observedFullInventory.ContainsKey(client);
+
+    internal (DateTime Started, string Resolution)? VerifiedTrackerRecovery(OperationalIssue issue)
+    {
+        if (!_lastInventory.TryGetValue(issue.ClientInstance, out var inventory) || inventory.Started.UtcDateTime <= issue.LastObserved)
+            return null;
+        var evidence = issue.Evidence;
+        var samples = evidence?.Files?.Select(f => f.TorrentHash).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray() ?? [];
+        var known = issue.SubjectType == "torrent" ? [issue.SubjectId] : evidence?.TorrentHashes;
+        if (known == null && evidence?.AffectedTorrents is > 0 && evidence.AffectedTorrents <= samples.Length) known = samples;
+        samples = known ?? samples;
+        var removed = samples.Any(hash => !inventory.Torrents.ContainsKey(hash));
+        var verified = false;
+        var started = inventory.Started;
+        var candidates = known ?? inventory.Torrents.Keys.Concat(samples).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        foreach (var hash in candidates)
+        {
+            if (!inventory.Torrents.TryGetValue(hash, out var addedOn)) continue;
+            if (known == null && !samples.Contains(hash, StringComparer.OrdinalIgnoreCase) && IsExcluded(issue.ClientInstance, hash)) continue;
+            if (!_trackerInspections.TryGetValue(issue.ClientInstance + "|" + hash, out var observation)
+                || observation.AddedOn != addedOn || observation.At.UtcDateTime <= issue.LastObserved) return null;
+            var trackers = issue.SubjectType == "tracker"
+                ? observation.Trackers.Where(t => SeedingService.TrackerHostMatches(SeedingService.ExtractTrackerHost(t.Url), issue.SubjectId)).ToArray()
+                : observation.Trackers.ToArray();
+            if (trackers.Length == 0 && known == null && !samples.Contains(hash, StringComparer.OrdinalIgnoreCase)) continue;
+            if (!MaintenanceRecovery.HealthyTracker(trackers)) return null;
+            verified = true;
+            if (observation.At < started) started = observation.At;
+        }
+        return (verified, removed) switch
+        {
+            (true, true) => (started.UtcDateTime, "Verified tracker recovery and confirmed affected entry removal in the client"),
+            (true, false) => (started.UtcDateTime, "Verified a working tracker in the client"),
+            (false, true) => (started.UtcDateTime, "Confirmed affected entries are absent and no remaining issue was found in the client"),
+            (false, false) when inventory.Torrents.Count == 0 => (started.UtcDateTime, "Verified the client has no remaining torrent entries"),
+            _ => null
+        };
+    }
 
     internal DateTimeOffset? UpcomingRecoveryStart(string client, TorrentInfo torrent, DateTimeOffset now)
     {
@@ -152,7 +191,8 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 var full = _nextFullInspection.GetValueOrDefault(id) <= Clock.GetUtcNow();
                 var inspectionCt = inspection.Token;
                 var torrents = inventory = await client.GetTorrentsAsync(cancellationToken: inspectionCt);
-                _lastInventory[id] = inspectionStarted;
+                _lastInventory[id] = (inspectionStarted, torrents.DistinctBy(t => t.Hash, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(t => t.Hash, t => t.AddedOn, StringComparer.OrdinalIgnoreCase));
                 var excluded = torrents.Where(t => t.IsAutomationExcluded()).Select(t => t.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 _excludedTorrents[id] = excluded;
                 foreach (var hash in excluded)
@@ -286,8 +326,12 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                             }
                             if (await TrackerRecovery.RecoverAsync(db, _config, cfg, client, torrent, trackers, decisions,
                                 Clock.GetUtcNow(), trackerRetries < 2, inspectionCt)) trackerRetries++;
-                            var rejected = decisions.Where(d => TorrentTracker.IsFailureStatus(d.TrackerStatus)
-                                && TrackerRecovery.Diagnose(d.TrackerMessage).Cause == "registration").ToArray();
+                            if (freshTrackers)
+                            {
+                                var idleLimit = seeding.IdleSeedingLimitAt(torrent, trackers, fetchedAt);
+                                foreach (var decision in decisions) decision.IdleSeedingLimitAt = idleLimit;
+                            }
+                            var rejected = decisions.Where(d => TrackerRecovery.IsRegistrationRejection(d.TrackerStatus, d.TrackerMessage)).ToArray();
                             if (rejected.Length > 0)
                             {
                                 var status = seeding.DescribeTrackerRejection(torrent, cfg, trackers,

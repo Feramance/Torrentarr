@@ -179,7 +179,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Fact]
-    public async Task ExpectedUncontactedTrackerReplacesOldOutageWithoutClaimingSeedingCredit()
+    public async Task UncontactedTrackerCannotVerifyRecoveryFromAnOlderOutage()
     {
         var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.Ratio = 0;
         torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
@@ -204,8 +204,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
         await Inspect(automation, default);
         await monitor.InspectAsync(default);
         var old = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.tracker-accounting");
-        old.ResolvedAt.Should().NotBeNull();
-        old.Resolution.Should().Contain("HnR protection remains active");
+        old.ResolvedAt.Should().BeNull();
+        old.Resolution.Should().BeNull();
         _seeding.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
     }
 
@@ -822,11 +822,12 @@ public sealed class MaintenanceSafetyTests : IDisposable
         return torrent;
     }
 
-    private async Task ObserveSustainedRegistrationRejection(TorrentInfo torrent, string url = "https://tracker.example/announce")
+    private async Task ObserveSustainedRegistrationRejection(TorrentInfo torrent, string url = "https://tracker.example/announce",
+        string message = "unregistered torrent")
     {
         var maintenance = ClientConfig.Maintenance;
         maintenance.ErrorRecovery.SustainedFailureMinutes = 2;
-        var trackers = new List<TorrentTracker> { new() { Url = url, Status = 4, Msg = "unregistered torrent" } };
+        var trackers = new List<TorrentTracker> { new() { Url = url, Status = 4, Msg = message } };
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
         var now = DateTimeOffset.UtcNow;
         await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, trackers, maintenance.Unregistered, now.AddMinutes(-3), default);
@@ -1656,10 +1657,12 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    public async Task RegistrationCleanupKeepsFilesAndRevalidatesTrackerAndProtection(bool trackerRecovers, bool protectedTorrent)
+    [InlineData(false, false, "unregistered torrent")]
+    [InlineData(false, true, "unregistered torrent")]
+    [InlineData(true, false, "unregistered torrent")]
+    [InlineData(false, false, "your account has been banned")]
+    [InlineData(false, true, "your account has been banned")]
+    public async Task RegistrationCleanupKeepsFilesAndRevalidatesTrackerAndProtection(bool trackerRecovers, bool protectedTorrent, string message)
     {
         var torrent = AddTorrent();
         torrent.IsPrivate = protectedTorrent;
@@ -1668,7 +1671,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         ClientConfig.Maintenance.PathMappings.Clear();
         ClientConfig.Maintenance.Unregistered.Enabled = true;
         _config.TorrentClients["offline"] = new() { Host = "offline" };
-        await ObserveSustainedRegistrationRejection(torrent);
+        await ObserveSustainedRegistrationRejection(torrent, message: message);
 
         var plan = await Preview(MaintenanceOperation.UnregisteredCleanup);
         var action = plan.Actions.Should().ContainSingle().Subject;
@@ -2453,6 +2456,94 @@ public sealed class MaintenanceSafetyTests : IDisposable
         await Inspect(automation, default);
         await monitor.InspectAsync(default);
         (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "maintenance.preview.torrent-list-failed")).ResolvedAt.Should().NotBeNull();
+    }
+
+    [Fact]
+    public async Task BackgroundPreviewRecheckReadsTheWholeClientAndKeepsNewerFailuresOpen()
+    {
+        var example = AddTorrent();
+        var unsampled = AddTorrent("other", "other.mkv");
+        _files[unsampled.Hash][0].Priority = 1;
+        _files[unsampled.Hash][0].Progress = 1;
+        var missing = Path.Combine(_root, "other.mkv");
+        File.Delete(missing);
+        const string prefix = "maintenance.preview.";
+        OperationalIssueReport Issue(string code) => new(prefix + code, "automation", code, "", "",
+            ClientInstance: "one", SubjectType: "preview", SubjectId: "HardlinkAudit", Severity: "warning",
+            Evidence: new(AffectedTorrents: 2, Files: [new(example.Hash, example.Name, null, null)]));
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<ITorrentInventoryService>(_inventory).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await reporter.ReportAsync(Issue("missing-file"));
+        await reporter.ReportAsync(Issue("tracker-list-failed"));
+        await reporter.ReportAsync(Issue("file-list-failed"));
+        _client.Setup(c => c.GetTorrentFilesAsync(unsampled.Hash, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("File list unavailable"));
+        _client.Setup(c => c.GetTorrentTrackersAsync(example.Hash, It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                await reporter.ReportAsync(Issue("tracker-list-failed"));
+                return [];
+            });
+
+        var now = DateTime.UtcNow;
+        await monitor.RecheckPreviewIssuesAsync(now, default);
+        (await _db.OperationalIssues.AsNoTracking().ToListAsync()).Should().OnlyContain(i => i.ResolvedAt == null);
+
+        _client.Setup(c => c.GetTorrentFilesAsync(unsampled.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(_files[unsampled.Hash]);
+        _client.Setup(c => c.GetTorrentTrackersAsync(example.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        await monitor.RecheckPreviewIssuesAsync(now.AddMinutes(2), default);
+        var active = await _db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null).ToListAsync();
+        active.Should().ContainSingle().Which.Code.Should().Be(prefix + "missing-file");
+
+        File.WriteAllText(missing, "data");
+        await monitor.RecheckPreviewIssuesAsync(now.AddMinutes(5), default);
+        (await _db.OperationalIssues.AsNoTracking().ToListAsync()).Should().OnlyContain(i =>
+            i.ResolvedAt != null && i.Resolution == "Verified by background maintenance inspection");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task TrackerIncidentWaitsForHealthyTrackerOrConfirmedEntryRemoval()
+    {
+        var first = AddTorrent();
+        var second = AddTorrent("second", "second.mkv");
+        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { Enabled = true } }];
+        ClientConfig.TrackerRecoveryEnabled = false;
+        var firstTracker = new TorrentTracker { Url = "https://tracker.example/announce", Status = 4, Msg = "Timed out" };
+        var secondTracker = new TorrentTracker { Url = firstTracker.Url, Status = 4, Msg = "Timed out" };
+        _client.Setup(c => c.GetTorrentTrackersAsync(first.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([firstTracker]);
+        _client.Setup(c => c.GetTorrentTrackersAsync(second.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([secondTracker]);
+        var clock = new AdjustableTimeProvider();
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance)
+        { Clock = clock };
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config, clock);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        const string code = "automation.tracker-accounting";
+        await Inspect(automation, default);
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.Should().BeNull();
+
+        firstTracker.Status = 2;
+        firstTracker.Msg = "";
+        secondTracker.Status = 1;
+        secondTracker.Msg = "";
+        clock.Now = clock.Now.AddMinutes(2);
+        await Inspect(automation, default);
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.Should().BeNull();
+
+        _torrents.Remove(second);
+        clock.Now = clock.Now.AddMinutes(16);
+        await Inspect(automation, default);
+        await monitor.InspectAsync(default);
+        var resolved = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        resolved.ResolvedAt.Should().NotBeNull();
+        resolved.Resolution.Should().Contain("tracker recovery").And.Contain("entry removal");
     }
 
     [Theory]

@@ -37,10 +37,10 @@ public static class MaintenanceRecovery
 {
     public static bool IsError(TorrentInfo torrent, MaintenanceConfig cfg) => cfg.ErrorRecovery.States.Any(s => torrent.State.Equals(s, StringComparison.OrdinalIgnoreCase));
     internal static bool MatchesUnregistered(TorrentTracker tracker, UnregisteredMaintenanceConfig config)
-        => tracker.Tier >= 0 && TorrentTracker.IsFailureStatus(tracker.Status)
-            && TrackerRecovery.Diagnose(tracker.Msg).Cause == "registration"
-            && config.Messages.Any(message => !string.IsNullOrWhiteSpace(message)
-                && tracker.Msg!.Contains(message, StringComparison.OrdinalIgnoreCase));
+        => TrackerRecovery.IsRegistrationRejection(tracker)
+            && (TrackerRecovery.TerminalAccountRejection(tracker.Msg)
+                || config.Messages.Any(message => !string.IsNullOrWhiteSpace(message)
+                    && tracker.Msg!.Contains(message, StringComparison.OrdinalIgnoreCase)));
 
     internal static string RegistrationTrackerKey(TorrentTracker tracker)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(tracker.Url)));
@@ -88,8 +88,12 @@ public static class MaintenanceRecovery
         => config.ParkIncomplete && double.IsFinite(torrent.Progress) && torrent.Progress is >= 0 and < 1;
 
     internal static bool CanParkDownload(TorrentInfo torrent) => torrent.State is "downloading" or "stalledDL" or "metaDL"
-        && !torrent.SuperSeeding
+        && torrent.DownloadSpeed == 0 && !torrent.SuperSeeding
         && !torrent.IsAutomationExcluded();
+
+    internal static bool CanRetireRejectedEntry(TorrentInfo torrent) => torrent.Progress == 1 && torrent.AmountLeft == 0
+        && torrent.UploadSpeed == 0 && torrent.NumLeechs == 0 && torrent.NumSeeds == 0 && !torrent.SuperSeeding
+        && !torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase);
     public static bool HealthyTracker(IEnumerable<TorrentTracker> trackers) => trackers.Any(t => t.Tier >= 0 && t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg));
     public static RecoveryIncident Read(TorrentarrDbContext db, TorrentInfo torrent, string kind)
     {

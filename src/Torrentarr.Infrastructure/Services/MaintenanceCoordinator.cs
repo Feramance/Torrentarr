@@ -102,6 +102,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     {
         using var previewScope = _logger.BeginScope(new Dictionary<string, object> { ["Operation"] = "MaintenancePreview", ["CycleId"] = Guid.NewGuid().ToString("N") });
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        var verificationStarted = DateTime.UtcNow;
         var clientNames = string.Join(",", request.ClientInstanceIds).Replace("\r", "").Replace("\n", "");
         var operationNames = string.Join(",", request.Operations).Replace("\r", "").Replace("\n", "");
         _logger.LogInformation("Maintenance preview started: clients={Clients}; operations={Operations}; draft={Draft}", DiagnosticText.Safe(clientNames), DiagnosticText.Safe(operationNames), request.MaintenanceOverrides.Count > 0);
@@ -330,7 +331,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 result.Operation, result.ClientInstanceId, result.State, result.Examined, result.Excluded, result.Uninspectable, result.Actionable, result.BlockedActions, result.Reason ?? "inspection completed");
         _logger.LogInformation("Maintenance preview completed: candidates={Candidates}; blocked={Blocked}; diagnostics={Diagnostics}; elapsed={ElapsedMs:F1}ms", plan.CandidateCount, plan.BlockedCount, plan.Diagnostics.Count, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         plan.Warnings.AddRange(plan.Diagnostics.Select(d => $"[{d.ClientInstanceId}] {d.Message} ({d.AffectedFiles} files, {d.AffectedTorrents} torrents)"));
-        await ObservePreviewIssuesAsync(plan, scope.ServiceProvider, ct, inventory.InspectedClients);
+        await ObservePreviewIssuesAsync(plan, scope.ServiceProvider, ct, inventory.InspectedClients, verificationStarted);
         return SavePlan(plan);
     }
 
@@ -1147,13 +1148,14 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
 
             var state = MaintenanceRecovery.ReadRegistration(db, torrent);
             var park = MaintenanceRecovery.ShouldParkIncomplete(torrent, config);
+            if (park && IsAutomatic(_config, cfg, MaintenanceOperation.UnregisteredCleanup)) continue;
             var tracker = item.Trackers.FirstOrDefault(t => MaintenanceRecovery.MatchesUnregistered(t, config)
                 && (park || MaintenanceRecovery.RegistrationTrackerKey(t) == state.TrackerKey));
             if (tracker == null) continue;
             var host = SeedingService.ExtractTrackerHost(tracker.Url);
             if (host.Length == 0 || trackerCounts.GetValueOrDefault(host) >= config.MaxPerTrackerPerRun) continue;
             if (park ? !MaintenanceRecovery.CanParkDownload(torrent)
-                : config.CompletedOnly && torrent.Progress < 1
+                : !MaintenanceRecovery.CanRetireRejectedEntry(torrent)
                     || !MaintenanceRecovery.RegistrationConfirmed(state, cfg.Maintenance.ErrorRecovery, now)
                     || MaintenanceRecovery.BlocksAutomaticRemoval(db, torrent, cfg.Maintenance.ErrorRecovery)) continue;
 
@@ -1442,7 +1444,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         }
         catch (Exception ex) { _logger.LogWarning(ex, "Unable to load maintenance history"); }
     }
-    internal static async Task ObservePreviewIssuesAsync(MaintenancePlan preview, IServiceProvider services, CancellationToken ct, IReadOnlySet<string>? inspectedClients = null)
+    internal static async Task ObservePreviewIssuesAsync(MaintenancePlan preview, IServiceProvider services, CancellationToken ct,
+        IReadOnlySet<string>? inspectedClients = null, DateTime? verificationStarted = null)
     {
         ct.ThrowIfCancellationRequested();
         if (preview.IsDraft || services.GetService<IOperationalIssueReporter>() is not { } issues) return;
@@ -1474,7 +1477,13 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 if (!names.All(name => Enum.TryParse<MaintenanceOperation>(name, out var op) && preview.Operations.Contains(op))) continue;
                 var operations = names.Select(Enum.Parse<MaintenanceOperation>).ToList();
                 if (CanResolvePreviewIssue(old.Code, old.ClientInstance, preview, operations))
-                    await issues.ResolveAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation, old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target), ct);
+                {
+                    var report = new OperationalIssueReport(old.Code, old.Category, old.Title, old.Impact, old.Remediation,
+                        old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target);
+                    if (verificationStarted is { } timestamp)
+                        await issues.ResolveVerifiedAsync(report, timestamp, "Verified by maintenance preview", ct);
+                    else await issues.ResolveAsync(report, ct);
+                }
             }
         }
         catch (Exception) when (!ct.IsCancellationRequested) { /* Diagnostics persistence must not change preview results. */ }
