@@ -203,6 +203,14 @@ public static class ManualSqliteMigrations
             db,
             "torrentarr_manual_migrations",
             "CREATE TABLE IF NOT EXISTS torrentarr_manual_migrations ( name TEXT NOT NULL PRIMARY KEY );");
+        const string clearUnknownMovieScores = "clear_unverified_movie_format_zero_v1";
+        if (!IsManualMigrationApplied(db, clearUnknownMovieScores)
+            && db.Database.SqlQueryRaw<int>("SELECT count(*) AS Value FROM pragma_table_info('moviesfilesmodel') WHERE name = 'customformatscore'").Single() != 0)
+        {
+            db.Database.ExecuteSqlRaw("UPDATE moviesfilesmodel SET customformatscore = NULL WHERE customformatscore = 0 AND customformatnames IS NULL");
+            MarkManualMigrationApplied(db, clearUnknownMovieScores);
+        }
+
         const string emptyArrInstanceCleanup = "empty_arrinstance_row_cleanup_v1";
         if (!IsManualMigrationApplied(db, emptyArrInstanceCleanup))
         {

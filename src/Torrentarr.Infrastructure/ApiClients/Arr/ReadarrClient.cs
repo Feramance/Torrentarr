@@ -244,13 +244,9 @@ public partial class ReadarrClient : IArrActivityClient
         request.AddQueryParameter("authorId", authorId.ToString());
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<ReadarrBookFile>>(response.Content) ?? new List<ReadarrBookFile>();
-        }
-
-        return new List<ReadarrBookFile>();
+        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/bookfile");
+        return JsonConvert.DeserializeObject<List<ReadarrBookFile>>(response.Content ?? "")
+            ?? throw new IOException("Readarr did not return a book file inventory.");
     }
 
     public async Task<bool> RescanAsync(CancellationToken ct = default)

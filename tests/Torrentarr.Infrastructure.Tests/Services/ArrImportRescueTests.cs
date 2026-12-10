@@ -11,6 +11,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
@@ -38,6 +39,13 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     private JArray _preview;
     private JArray _history = [];
     private JArray _commandInventory = [new JObject { ["id"] = 100, ["name"] = "ManualImport", ["status"] = "completed" }];
+    private int _movieFileId;
+    private int? _installedScore = 1730;
+    private bool _batchUnsupported;
+    private int _queueReads;
+    private int _previewReads;
+    private bool _replaceBeforeImportConfirmation;
+    private readonly ConcurrentQueue<int[]> _fileBatches = new();
     private int _commandStatus = 201;
     private int _queueDeleteStatus = 200;
     private readonly ConcurrentQueue<(string? RemoveClient, string? Blocklist, string? SkipRedownload)> _queueDeletes = new();
@@ -118,6 +126,114 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         ["rejections"] = new JArray(),
         ["releaseGroup"] = "fixture"
     };
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MovieSync_UsesExactInstalledFileAndClearsScoreOnReplacement(bool batchUnsupported)
+    {
+        _batchUnsupported = batchUnsupported;
+        _movieFileId = 6755;
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Radarr-Movies");
+        var movie = await _db.Movies.AsNoTracking().SingleAsync();
+        movie.MovieFileId.Should().Be(6755);
+        movie.CustomFormatScore.Should().Be(1730);
+        movie.CustomFormatNames.Should().Equal("HDR");
+        _fileBatches.Should().ContainSingle().Which.Should().Equal(6755);
+
+        _movieFileId = 6756;
+        _installedScore = null;
+        await sync.SyncAsync("Radarr-Movies");
+        movie = await _db.Movies.AsNoTracking().SingleAsync();
+        movie.MovieFileId.Should().Be(6756);
+        movie.CustomFormatScore.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task MovieFileBatch_DeduplicatesRequestsAndDiscardsUnrequestedFiles()
+    {
+        _movieFileId = 6755;
+        var arr = _config.ArrInstances["Radarr-Movies"];
+        using var client = new RadarrClient(arr.URI, arr.APIKey);
+        var files = await client.GetInstalledMovieFilesAsync([6755, 6756, 6755], CancellationToken.None);
+        _fileBatches.Should().ContainSingle().Which.Should().Equal(6755, 6756);
+        files.Keys.Should().Equal(6755);
+    }
+
+    [Fact]
+    public async Task TorrentCheck_ReusesQueueAndRevalidatesAgainstTheCurrentFile()
+    {
+        _queue[0]!["customFormatScore"] = 900;
+        _movieFileId = 6755;
+        _db.Movies.Add(new() { ArrInstance = "Radarr-Movies", ArrId = 10, HasFile = true, MovieFileId = 6755, CustomFormatScore = 1730 });
+        await _db.SaveChangesAsync();
+        var service = Service();
+        using var scan = service.BeginCustomFormatScan("movies", CancellationToken.None);
+        (await service.IsCustomFormatUnmetAsync(_torrent.Hash, "movies")).Should().BeTrue();
+        (await service.IsCustomFormatUnmetAsync("other download", "movies")).Should().BeFalse();
+        _queueReads.Should().Be(1);
+
+        _movieFileId = 6756;
+        _installedScore = 800;
+        (await service.ConfirmCustomFormatUnmetAsync(_torrent.Hash, "movies", CancellationToken.None)).Should().BeFalse();
+        _installedScore = null;
+        (await service.ConfirmCustomFormatUnmetAsync(_torrent.Hash, "movies", CancellationToken.None)).Should().BeFalse();
+        _installedScore = 1730;
+        (await service.ConfirmCustomFormatUnmetAsync(_torrent.Hash, "movies", CancellationToken.None)).Should().BeTrue();
+        _queue[0]!["customFormatScore"] = 1730;
+        (await service.ConfirmCustomFormatUnmetAsync(_torrent.Hash, "movies", CancellationToken.None)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(0, 700, 700, true, false)]
+    [InlineData(0, 700, 750, true, true)]
+    [InlineData(6755, 700, 725, true, false)]
+    [InlineData(6755, 700, 725, false, true)]
+    [InlineData(6755, 850, 800, true, false)]
+    [InlineData(6755, 700, 650, false, false)]
+    public async Task Import_RequiresCurrentScoreAndOptionalMinimum(int fileId, int installed, int incoming, bool enforce, bool allowed)
+    {
+        _movieFileId = fileId;
+        _installedScore = installed;
+        _config.ArrInstances["Radarr-Movies"].Search.ForceMinimumCustomFormat = enforce;
+        _preview[0]!["customFormatScore"] = incoming;
+        await Service().TriggerImportAsync(_torrent, "movies");
+        _commands.Count.Should().Be(allowed ? 1 : 0);
+    }
+
+    [Fact]
+    public async Task Import_RechecksTheReplacementFileAndScoreBeforeSubmitting()
+    {
+        _movieFileId = 6755;
+        _installedScore = 700;
+        _preview[0]!["customFormatScore"] = 800;
+        _replaceBeforeImportConfirmation = true;
+
+        var result = await Service().TriggerImportAsync(_torrent, "movies");
+
+        _commands.Should().BeEmpty();
+        result.Message.Should().Contain("eligibility changed");
+    }
+
+    [Fact]
+    public async Task Rescue_EnforcesMinimumForFirstImport()
+    {
+        _config.ArrInstances["Radarr-Movies"].Search.ForceMinimumCustomFormat = true;
+        _preview[0]!["customFormatScore"] = 749;
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.NotApplicable);
+        _commands.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void ScoreComparison_DistinguishesZeroNegativeAndUnavailableScores()
+    {
+        ArrImportService.AssessCustomFormat(0, [0], true, 0).Should().Be(ArrImportService.FormatAssessment.Accepted);
+        ArrImportService.AssessCustomFormat(-5, [-5], false, null).Should().Be(ArrImportService.FormatAssessment.Accepted);
+        ArrImportService.AssessCustomFormat(-10, [-5], false, 100).Should().Be(ArrImportService.FormatAssessment.BelowCurrent);
+        ArrImportService.AssessCustomFormat(20, [null], true, 30).Should().Be(ArrImportService.FormatAssessment.Unavailable);
+        ArrImportService.AssessCustomFormat(20, [], true, null).Should().Be(ArrImportService.FormatAssessment.Unavailable);
+    }
 
     [Fact]
     public async Task ConcurrentObserversShareOneDurableClaim()
@@ -536,7 +652,9 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                 JToken response;
                 switch (context.Request.Url!.AbsolutePath)
                 {
-                    case "/api/v3/queue": response = new JObject { ["page"] = 1, ["pageSize"] = 100, ["totalRecords"] = _queue.Count, ["records"] = _queue.DeepClone() }; break;
+                    case "/api/v3/queue":
+                        Interlocked.Increment(ref _queueReads);
+                        response = new JObject { ["page"] = 1, ["pageSize"] = 100, ["totalRecords"] = _queue.Count, ["records"] = _queue.DeepClone() }; break;
                     case "/api/v3/queue/7" when context.Request.HttpMethod == "DELETE":
                         _queueDeletes.Enqueue((context.Request.QueryString["removeFromClient"],
                             context.Request.QueryString["blocklist"], context.Request.QueryString["skipRedownload"]));
@@ -544,8 +662,33 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                         if (_queueDeleteStatus == 200) _queue = [];
                         response = new JObject();
                         break;
-                    case "/api/v3/movie/10": response = new JObject { ["id"] = 10, ["movieFileId"] = 0, ["hasFile"] = false }; break;
-                    case "/api/v3/manualimport": response = _preview.DeepClone(); break;
+                    case "/api/v3/movie":
+                        response = new JArray(MovieEvidence());
+                        break;
+                    case "/api/v3/movie/10":
+                        response = MovieEvidence();
+                        break;
+                    case "/api/v3/qualityprofile":
+                        response = new JArray(new JObject { ["id"] = 2, ["name"] = "HD", ["minFormatScore"] = 750 });
+                        break;
+                    case "/api/v3/moviefile":
+                        var ids = context.Request.QueryString.GetValues("movieFileIds")?.Select(int.Parse).ToArray() ?? [];
+                        _fileBatches.Enqueue(ids);
+                        if (_batchUnsupported) context.Response.StatusCode = 400;
+                        response = new JArray(MovieFileEvidence(), new JObject { ["id"] = 9999, ["movieId"] = 10, ["customFormatScore"] = 9999 });
+                        break;
+                    case "/api/v3/moviefile/6755":
+                    case "/api/v3/moviefile/6756":
+                        response = MovieFileEvidence();
+                        break;
+                    case "/api/v3/manualimport":
+                        if (Interlocked.Increment(ref _previewReads) == 2 && _replaceBeforeImportConfirmation)
+                        {
+                            _movieFileId = 6756;
+                            _installedScore = 1000;
+                        }
+                        response = _preview.DeepClone();
+                        break;
                     case "/api/v3/history/since": response = _history.DeepClone(); break;
                     case "/api/v3/command" when context.Request.HttpMethod == "GET": response = _commandInventory.DeepClone(); break;
                     case "/api/v3/command":
@@ -564,6 +707,26 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
             finally { context.Response.Close(); }
         }
     }
+    private JObject MovieEvidence() => new()
+    {
+        ["id"] = 10,
+        ["tmdbId"] = 123,
+        ["title"] = "Fixture Movie",
+        ["qualityProfileId"] = 2,
+        ["movieFileId"] = _movieFileId,
+        ["hasFile"] = _movieFileId > 0,
+        ["movieFile"] = new JObject { ["id"] = _movieFileId }
+    };
+
+    private JObject MovieFileEvidence() => new()
+    {
+        ["id"] = _movieFileId,
+        ["movieId"] = 10,
+        ["customFormatScore"] = _installedScore,
+        ["customFormats"] = _installedScore.HasValue
+            ? new JArray(new JObject { ["id"] = 8, ["name"] = "HDR" }) : null
+    };
+
     public async ValueTask DisposeAsync()
     {
         _stop.Cancel(); _listener.Close();

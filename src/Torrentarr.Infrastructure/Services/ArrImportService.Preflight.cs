@@ -349,7 +349,7 @@ public partial class ArrImportService
                     reason = "Arr preview lacks consistent download, size or quality evidence.";
                 else
                 {
-                    payload = await PrepareImportTargetAsync(type, candidate, decision, Read, ct);
+                    payload = await PrepareImportTargetAsync(type, candidate, decision, arr.Search.ForceMinimumCustomFormat, Read, ct);
                     if (payload == null) reason = decision.Reason;
                     else if (candidate["rejections"] is not JArray rejections) reason = "Arr rejection evidence is unavailable.";
                     else if (rejections.Count > 0 && !arr.Torrent.RescueBlockedImports)
@@ -389,7 +389,7 @@ public partial class ArrImportService
     private static string ImportFingerprint(params object?[] parts) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(parts))));
 
     private static async Task<JObject?> PrepareImportTargetAsync(string type, JObject candidate, ImportPlanFile decision,
-        Func<string, Task<JToken>> read, CancellationToken ct)
+        bool enforceMinimum, Func<string, Task<JToken>> read, CancellationToken ct)
     {
         var parentName = type switch { "radarr" => "movie", "sonarr" => "series", "lidarr" => "artist", _ => "author" };
         var parentId = candidate[parentName]?["id"]?.Value<int?>();
@@ -465,10 +465,17 @@ public partial class ArrImportService
         }
         decision.ExistingScores = existingScores.ToArray();
         decision.Fingerprint = ImportFingerprint(fileIds);
-        if (existingScores.Count > 0 && (incoming == null || existingScores.Any(score => score == null)))
-        { decision.Reason = "Replacement custom-format scores are unavailable."; return null; }
-        if (existingScores.Any(score => incoming < score))
-        { decision.Reason = "Incoming custom-format score is lower than an existing item."; return null; }
+        var formatAssessment = AssessCustomFormat(incoming, existingScores, enforceMinimum, ReadMinimumFormatScore(profile));
+        if (formatAssessment != FormatAssessment.Accepted)
+        {
+            decision.Reason = formatAssessment switch
+            {
+                FormatAssessment.BelowCurrent => "Incoming custom-format score is lower than an existing item.",
+                FormatAssessment.BelowMinimum => "Incoming custom-format score is below the quality profile minimum.",
+                _ => "Required custom-format scores are unavailable."
+            };
+            return null;
+        }
         var payload = new JObject
         {
             ["path"] = candidate["path"]!.DeepClone(),

@@ -47,7 +47,7 @@ public sealed class TorrentProcessorTests : IDisposable
         {
             Category = "movies",
             Type = "radarr",
-            Search = { CustomFormatUnmetSearch = true, ForceMinimumCustomFormat = forceMinimum }
+            Search = { CustomFormatUnmetSearch = false, ForceMinimumCustomFormat = forceMinimum }
         };
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);

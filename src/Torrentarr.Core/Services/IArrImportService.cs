@@ -29,9 +29,8 @@ public interface IArrImportService
     Task MarkAsImportedAsync(string instanceId, string hash, IEnumerable<string> tags, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Check if a torrent's custom format score is unmet per Arr queue data.
-    /// Matches qBitrr's custom_format_unmet_check (arss.py:6255-6324).
-    /// Returns true if the torrent should be deleted due to unmet CF requirements.
+    /// Check whether an Arr queue score fails an applicable custom-format threshold.
+    /// A failed score is a removal candidate that still requires fresh evidence and policy checks.
     /// </summary>
     Task<bool> IsCustomFormatUnmetAsync(string hash, string category, CancellationToken cancellationToken = default);
 

@@ -9,6 +9,33 @@ namespace Torrentarr.Infrastructure.Tests.Database;
 public class ManualSqliteMigrationsTests
 {
     [Fact]
+    public void Apply_ClearsLegacyMovieZeroWithoutClearingConfirmedZero()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        db.Movies.AddRange(
+            new() { Title = "Legacy", ArrInstance = "Radarr", HasFile = true, CustomFormatScore = 0 },
+            new() { Title = "Confirmed", ArrInstance = "Radarr", HasFile = true, CustomFormatScore = 0, CustomFormatNames = [] },
+            new() { Title = "Negative", ArrInstance = "Radarr", HasFile = true, CustomFormatScore = -10 });
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        ManualSqliteMigrations.Apply(db);
+
+        var movies = db.Movies.ToDictionary(movie => movie.Title);
+        movies["Legacy"].CustomFormatScore.Should().BeNull();
+        movies["Legacy"].HasFile.Should().BeTrue();
+        movies["Confirmed"].CustomFormatScore.Should().Be(0);
+        movies["Negative"].CustomFormatScore.Should().Be(-10);
+        movies["Legacy"].CustomFormatScore = 0;
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        ManualSqliteMigrations.Apply(db);
+        db.Movies.Single(movie => movie.Title == "Legacy").CustomFormatScore.Should().Be(0);
+    }
+
+    [Fact]
     public void Apply_AddsNullableCustomFormatNamesToExistingCatalog()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");

@@ -339,6 +339,40 @@ public partial class RadarrClient : IArrActivityClient
         return new List<MovieFile>();
     }
 
+    internal async Task<Dictionary<int, MovieFile>> GetInstalledMovieFilesAsync(IEnumerable<int> fileIds, CancellationToken ct)
+    {
+        var files = new Dictionary<int, MovieFile>();
+        var supportsBatch = true;
+        foreach (var batch in fileIds.Where(id => id > 0).Distinct().Chunk(100))
+        {
+            ct.ThrowIfCancellationRequested();
+            if (supportsBatch)
+            {
+                var request = new RestRequest("/api/v3/moviefile", Method.Get);
+                AddApiKeyHeader(request);
+                foreach (var id in batch)
+                    request.AddQueryParameter("movieFileIds", id.ToString());
+                var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
+                supportsBatch = response.StatusCode is not (System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.NotFound);
+                if (supportsBatch)
+                {
+                    ArrClientResponse.EnsureSuccess(response, "GET /api/v3/moviefile");
+                    var rows = JsonConvert.DeserializeObject<List<MovieFile>>(response.Content ?? "")
+                        ?? throw new IOException("Radarr did not return a movie file inventory.");
+                    foreach (var row in rows.Where(row => batch.Contains(row.Id)))
+                        if (!files.TryAdd(row.Id, row))
+                            throw new IOException("Radarr returned duplicate movie file IDs.");
+                    continue;
+                }
+            }
+
+            foreach (var id in batch)
+                if (await GetMovieFileAsync(id, ct) is { } file && file.Id == id)
+                    files.Add(id, file);
+        }
+        return files;
+    }
+
     public async Task<List<RadarrMovie>> GetMoviesWithFilesAsync(CancellationToken ct = default)
     {
         var request = new RestRequest("/api/v3/movie", Method.Get);

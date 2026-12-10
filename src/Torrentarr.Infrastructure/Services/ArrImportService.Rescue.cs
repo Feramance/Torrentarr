@@ -267,18 +267,29 @@ public partial class ArrImportService
             var preview = await client.GetManualImportsAsync(torrent.Hash, token);
             var prepared = PrepareRescueFile(torrent, matching[0], arr.Torrent, settings.Maintenance.PathMappings, files, preview, filters, token);
             if (prepared == null) return ImportRescueOutcome.NotApplicable;
-            using (var importClient = ArrImportClient.Create(arr))
-            {
-                var movie = await importClient.ReadImportAsync($"movie/{matching[0].MovieId}", token);
-                if (movie is not JObject || movie["id"]?.Value<int?>() != matching[0].MovieId
-                    || movie["movieFileId"]?.Value<int?>() != 0 || movie["hasFile"]?.Value<bool?>() == true)
-                    return ImportRescueOutcome.NotApplicable;
-            }
             if (!await RescueTorrentUnchangedAsync(torrent, token)) return ImportRescueOutcome.NotApplicable;
             var freshQueue = (await client.GetAllQueueAsync(token)).Where(item => string.Equals(item.DownloadId, torrent.Hash, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (freshQueue.Length != 1 || freshQueue[0].Id != matching[0].Id || freshQueue[0].MovieId != matching[0].MovieId
                 || !SupportedRescue(freshQueue[0]) || !RescueOutputMatches(torrent, freshQueue[0].OutputPath, settings.Maintenance.PathMappings))
                 return ImportRescueOutcome.NotApplicable;
+            using (var importClient = ArrImportClient.Create(arr))
+            {
+                Task<JToken> Read(string resource) => importClient.ReadImportAsync(resource, token);
+                var movie = await Read($"movie/{freshQueue[0].MovieId}");
+                if (movie is not JObject current || current["id"]?.Value<int?>() != freshQueue[0].MovieId
+                    || current["movieFileId"]?.Value<int?>() != 0 || current["hasFile"]?.Value<bool?>() == true)
+                    return ImportRescueOutcome.NotApplicable;
+                if (arr.Search.ForceMinimumCustomFormat)
+                {
+                    var refreshed = PrepareRescueFile(torrent, freshQueue[0], arr.Torrent, settings.Maintenance.PathMappings,
+                        files, await client.GetManualImportsAsync(torrent.Hash, token), filters, token);
+                    var profile = await ReadFormatProfileAsync(Read, current);
+                    if (refreshed == null || !JToken.DeepEquals(prepared.File, refreshed.File)
+                        || AssessCustomFormat(CustomFormatScore(refreshed.Candidate, profile), [], true, ReadMinimumFormatScore(profile))
+                            != FormatAssessment.Accepted)
+                        return ImportRescueOutcome.NotApplicable;
+                }
+            }
             var currentFile = new FileInfo(prepared.LocalPath);
             if (!currentFile.Exists || currentFile.Length != prepared.Size || currentFile.LastWriteTimeUtc.Ticks != prepared.Modified)
                 return ImportRescueOutcome.NotApplicable;
@@ -384,7 +395,7 @@ public partial class ArrImportService
             ? normalized.ToUpperInvariant() : normalized;
     }
 
-    internal sealed record RescueFile(JObject File, string LocalPath, long Size, long Modified);
+    internal sealed record RescueFile(JObject File, JObject Candidate, string LocalPath, long Size, long Modified);
     private sealed record RescueOwnedFile(TorrentFileRecord File, string? LocalPath, string? LocalRoot);
     internal static RescueFile? PrepareRescueFile(TorrentInfo torrent, QueueItem queue, TorrentConfig policy,
         IReadOnlyList<PathMappingConfig> mappings, IReadOnlyList<TorrentFileRecord> files, JArray preview, SharedFileFilterService.View? filters, CancellationToken ct = default)
@@ -437,6 +448,6 @@ public partial class ArrImportService
         };
         foreach (var field in new[] { "releaseGroup", "folderName", "indexerFlags" })
             if (candidate[field] != null) payload[field] = candidate[field]!.DeepClone();
-        return new(payload, info.FullName, info.Length, info.LastWriteTimeUtc.Ticks);
+        return new(payload, candidate, info.FullName, info.Length, info.LastWriteTimeUtc.Ticks);
     }
 }

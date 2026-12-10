@@ -243,6 +243,7 @@ public class TorrentProcessor : ITorrentProcessor
                 TotalTorrents = torrents.Count
             };
 
+            using var customFormatScan = (_importService as ArrImportService)?.BeginCustomFormatScan(category, cancellationToken);
             foreach (var torrent in torrents)
             {
                 if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
@@ -832,12 +833,18 @@ public class TorrentProcessor : ITorrentProcessor
         // STATE MACHINE — if/elif chain matching qBitrr's _process_single_torrent ordering
         // ================================================================================
 
-        // Branch 1: Custom format unmet → delete (qBitrr _process_single_torrent_delete_cfunmet)
+        // Branch 1: A failed custom-format check may qualify for protected removal.
         var checkCustomFormat = !completedForImport && !rescueConfirmed && !pendingImport && !recoveryBlocksRemoval && _importService != null
-            && arrCfg?.Search.CustomFormatUnmetSearch == true
+            && arrCfg != null
             && !HasTag(torrent, IgnoredTag) && !HasTag(torrent, FreeSpacePausedTag);
-        var customFormatUnmet = checkCustomFormat && await _importService!.IsCustomFormatUnmetAsync(torrent.Hash, category, ct);
-        _customFormatAccepted = completedForImport || checkCustomFormat && !customFormatUnmet;
+        var scoreService = _importService as ArrImportService;
+        var scoreAssessment = ArrImportService.FormatAssessment.Unavailable;
+        if (checkCustomFormat)
+            scoreAssessment = scoreService != null ? await scoreService.AssessTorrentCustomFormatAsync(torrent.Hash, category, refresh: false, ct)
+                : await _importService!.IsCustomFormatUnmetAsync(torrent.Hash, category, ct)
+                    ? ArrImportService.FormatAssessment.BelowCurrent : ArrImportService.FormatAssessment.Accepted;
+        var customFormatUnmet = ArrImportService.IsRejection(scoreAssessment);
+        _customFormatAccepted = completedForImport || scoreAssessment == ArrImportService.FormatAssessment.Accepted;
         if (customFormatUnmet)
         {
             var hnrAllows = _seedingService != null && await _seedingService.HnrAllowsDeleteAsync(torrent, "CF unmet deletion", ct);
@@ -846,7 +853,9 @@ public class TorrentProcessor : ITorrentProcessor
                 _logger.LogInformation("Removal candidate (custom format unmet): [{Name}] | Hash[{Hash}]",
                     torrent.Name, torrent.Hash);
                 if (await DeleteTorrentFromClientAsync(client, torrent, deleteFiles: true, ct,
-                    stillApplies: current => _importService!.IsCustomFormatUnmetAsync(current.Hash, ResolveOwner(current) ?? "", ct),
+                    stillApplies: current => scoreService != null
+                        ? scoreService.ConfirmCustomFormatUnmetAsync(current.Hash, ResolveOwner(current) ?? "", ct)
+                        : _importService!.IsCustomFormatUnmetAsync(current.Hash, ResolveOwner(current) ?? "", ct),
                     intent: TorrentRemovalIntent.RejectedByCustomFormat))
                     stats.Failed++;
                 return;
@@ -1225,7 +1234,7 @@ public class TorrentProcessor : ITorrentProcessor
             && (HasTag(torrent, IgnoredTag) || (intent switch
             {
                 TorrentRemovalIntent.RejectedByAllowlist => _allowlistAccepted || arr == null || !HasFileFilterRules(arr.Torrent),
-                TorrentRemovalIntent.RejectedByCustomFormat => _customFormatAccepted || arr?.Search.CustomFormatUnmetSearch != true,
+                TorrentRemovalIntent.RejectedByCustomFormat => _customFormatAccepted || arr == null,
                 TorrentRemovalIntent.StalledDownload => !StalledHandlingEnabled(stalledDelay)
                     || (IsCompleteState(state) && torrent.Progress >= 1 && torrent.AmountLeft == 0)
                     || (state is TorrentState.Downloading or TorrentState.ForcedDownloading
