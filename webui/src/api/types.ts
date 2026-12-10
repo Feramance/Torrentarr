@@ -328,6 +328,9 @@ export interface RadarrMovie {
   reason?: string | null;
   qualityProfileId?: number | null;
   qualityProfileName?: string | null;
+  customFormatScore?: number | null;
+  customFormatNames?: string[] | null;
+  minCustomFormatScore?: number | null;
   [key: string]: unknown;
 }
 
@@ -349,6 +352,8 @@ export interface SonarrEpisode {
   hasFile?: boolean;
   airDateUtc?: string;
   reason?: string | null;
+  customFormatScore?: number | null;
+  customFormatNames?: string[] | null;
   [key: string]: unknown;
 }
 
@@ -362,6 +367,7 @@ export interface SonarrSeason {
 export interface SonarrSeriesEntry {
   series: Record<string, unknown> & {
     qualityProfileId?: number | null;
+    minCustomFormatScore?: number | null;
     qualityProfileName?: string | null;
   };
   totals: {
@@ -427,6 +433,9 @@ export interface LidarrAlbum {
 export interface LidarrAlbumEntry {
   album: Record<string, unknown> & {
     qualityProfileId?: number | null;
+    customFormatScore?: number | null;
+    customFormatNames?: string[] | null;
+    minCustomFormatScore?: number | null;
     qualityProfileName?: string | null;
   };
   totals: {
@@ -530,6 +539,9 @@ export interface ReadarrBook {
   monitored?: boolean;
   hasFile?: boolean;
   reason?: string | null;
+  customFormatScore?: number | null;
+  customFormatNames?: string[] | null;
+  minCustomFormatScore?: number | null;
   qualityProfileName?: string | null;
 }
 

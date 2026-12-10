@@ -54,16 +54,19 @@ public static class ManualSqliteMigrations
         AddColumnIfMissing(db, "moviesfilesmodel", "DigitalRelease", "TEXT");
         AddColumnIfMissing(db, "moviesfilesmodel", "PhysicalRelease", "TEXT");
         AddColumnIfMissing(db, "moviesfilesmodel", "MinimumAvailability", "TEXT");
+        AddColumnIfMissing(db, "moviesfilesmodel", "customformatnames", "TEXT");
 
         AddColumnIfMissing(db, "episodefilesmodel", "InCinemas", "TEXT");
         AddColumnIfMissing(db, "episodefilesmodel", "DigitalRelease", "TEXT");
         AddColumnIfMissing(db, "episodefilesmodel", "PhysicalRelease", "TEXT");
         AddColumnIfMissing(db, "episodefilesmodel", "MinimumAvailability", "TEXT");
+        AddColumnIfMissing(db, "episodefilesmodel", "customformatnames", "TEXT");
 
         AddColumnIfMissing(db, "albumfilesmodel", "InCinemas", "TEXT");
         AddColumnIfMissing(db, "albumfilesmodel", "DigitalRelease", "TEXT");
         AddColumnIfMissing(db, "albumfilesmodel", "PhysicalRelease", "TEXT");
         AddColumnIfMissing(db, "albumfilesmodel", "MinimumAvailability", "TEXT");
+        AddColumnIfMissing(db, "albumfilesmodel", "customformatnames", "TEXT");
 
         CreateTableIfMissing(db, "torrentarr_arr_samples", "CREATE TABLE IF NOT EXISTS torrentarr_arr_samples (Instance TEXT NOT NULL, Minute INTEGER NOT NULL, Type TEXT NOT NULL, QueueDepth INTEGER, CompletionObserved INTEGER NOT NULL, PRIMARY KEY (Instance, Minute));");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_samples_Minute ON torrentarr_arr_samples (Minute)");
@@ -144,6 +147,8 @@ public static class ManualSqliteMigrations
                 minimumavailability TEXT
             );
             """);
+
+        AddColumnIfMissing(db, "bookfilesmodel", "customformatnames", "TEXT");
 
         CreateTableIfMissing(db, "authorfilesmodel", """
             CREATE TABLE IF NOT EXISTS authorfilesmodel (

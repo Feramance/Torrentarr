@@ -207,6 +207,34 @@ public class ArrSyncService
     private static OperationalIssueReport SyncIssue(string instance, string kind) => new("arr.sync." + kind, "system", "Arr " + kind + " synchronization failed",
         "The last confirmed queue or catalog state is retained.", "Check Arr connectivity and application logs; incomplete queues are never used to prune records.", ArrInstance: instance);
 
+    internal static List<string>? GetCustomFormatNames(IEnumerable<List<CustomFormat>?> fileFormats)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var allKnown = true;
+        var hasFiles = false;
+        foreach (var formats in fileFormats)
+        {
+            hasFiles = true;
+            if (formats is null)
+            {
+                allKnown = false;
+                continue;
+            }
+
+            foreach (var format in formats)
+            {
+                if (string.IsNullOrWhiteSpace(format?.Name))
+                    allKnown = false;
+                else
+                    names.Add(format.Name.Trim());
+            }
+        }
+
+        return names.Count > 0 || (hasFiles && allKnown)
+            ? names.OrderBy(name => name, StringComparer.OrdinalIgnoreCase).ToList()
+            : null;
+    }
+
     // ── Radarr ──────────────────────────────────────────────────────────────
 
     private async Task SyncRadarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
@@ -236,6 +264,7 @@ public class ArrSyncService
             profileDict.TryGetValue(movie.QualityProfileId, out var profile);
             var minCfScore = profile?.MinCustomFormatScore ?? 0;
             var cfScore = movie.MovieFile?.CustomFormatScore ?? 0;
+            var formatNames = movie.HasFile ? GetCustomFormatNames([movie.MovieFile?.CustomFormats]) : null;
             var qualityMet = !movie.HasFile || !(movie.MovieFile?.QualityCutoffNotMet ?? false);
             var customFormatMet = !movie.HasFile || cfScore >= minCfScore;
             var isAvailable = MinimumAvailabilityCheck(movie.MinimumAvailability, movie.InCinemas, movie.DigitalRelease, movie.PhysicalRelease, movie.Year, movie.Title, _logger);
@@ -259,6 +288,7 @@ public class ArrSyncService
                 existing.PhysicalRelease = movie.PhysicalRelease;
                 existing.MinimumAvailability = movie.MinimumAvailability;
                 existing.CustomFormatScore = cfScore;
+                existing.CustomFormatNames = formatNames;
                 existing.QualityMet = qualityMet;
                 existing.MinCustomFormatScore = minCfScore;
                 existing.CustomFormatMet = customFormatMet;
@@ -286,6 +316,7 @@ public class ArrSyncService
                     PhysicalRelease = movie.PhysicalRelease,
                     MinimumAvailability = movie.MinimumAvailability,
                     CustomFormatScore = cfScore,
+                    CustomFormatNames = formatNames,
                     QualityMet = qualityMet,
                     MinCustomFormatScore = minCfScore,
                     CustomFormatMet = customFormatMet,
@@ -514,6 +545,7 @@ public class ArrSyncService
                 entity.ArrSeriesId = sonarrId;
                 entity.HasFile = ep.HasFile;
                 entity.CustomFormatScore = cfScore;
+                entity.CustomFormatNames = ep.HasFile ? GetCustomFormatNames([ep.EpisodeFile?.CustomFormats]) : null;
                 entity.QualityMet = qualityMet;
                 entity.MinCustomFormatScore = minCfScore;
                 entity.CustomFormatMet = customFormatMet;
@@ -893,6 +925,7 @@ public class ArrSyncService
             profileDict.TryGetValue(artistProfileId, out var profile);
             var minCfScore = profile?.MinCustomFormatScore ?? 0;
             albumEntity.MinCustomFormatScore = minCfScore;
+            albumEntity.CustomFormatNames = null;
 
             var hasAllTracks = percentOfTracksByArrId.GetValueOrDefault(lidarrAlbumId) == 100;
 
@@ -903,6 +936,7 @@ public class ArrSyncService
                     var trackFiles = await client.GetTrackFilesByAlbumAsync(lidarrAlbumId, ct);
                     if (trackFiles.Count > 0)
                     {
+                        albumEntity.CustomFormatNames = GetCustomFormatNames(trackFiles.Select(file => file.CustomFormats));
                         albumEntity.CustomFormatScore = trackFiles.Sum(tf => tf.CustomFormatScore ?? 0) / trackFiles.Count;
                         albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, trackFiles);
                         albumEntity.CustomFormatMet = albumEntity.CustomFormatScore >= minCfScore;
@@ -1229,6 +1263,7 @@ public class ArrSyncService
             profileDict.TryGetValue(authorProfileId, out var profile);
             var minCfScore = profile?.MinCustomFormatScore ?? 0;
             bookEntity.MinCustomFormatScore = minCfScore;
+            bookEntity.CustomFormatNames = null;
 
             if (bookEntity.HasFile)
             {
@@ -1236,6 +1271,7 @@ public class ArrSyncService
                 {
                     // qBitrr uses the first book file's customFormatScore (not an average).
                     bookEntity.CustomFormatScore = bookFiles[0].CustomFormatScore ?? 0;
+                    bookEntity.CustomFormatNames = GetCustomFormatNames([bookFiles[0].CustomFormats]);
                     bookEntity.BookFileId = bookFiles[0].Id > 0 ? bookFiles[0].Id : Math.Max(bookEntity.BookFileId, 1);
                     bookEntity.QualityMet = !bookFiles.Any(f => f.QualityCutoffNotMet);
                     bookEntity.CustomFormatMet = (bookEntity.CustomFormatScore ?? 0) >= minCfScore;

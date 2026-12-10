@@ -475,7 +475,6 @@ export const LIDARR_DEFINITION: ArrCatalogDefinition<
       | undefined;
     return String(a?.["name"] ?? extras.artistId ?? "Artist");
   },
-  getModalMaxWidth: () => 720,
   renderModalBody: ({ extras }) => {
     const artistId = Number(extras.artistId ?? 0);
     return (

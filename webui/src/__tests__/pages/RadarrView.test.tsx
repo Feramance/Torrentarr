@@ -221,6 +221,50 @@ describe("Radarr catalog – centralized instance selection", () => {
   }, 10000);
 });
 
+it("updates custom formats while a movie dialog is open", async () => {
+  let score = 0;
+  let names = ["HDR"];
+  server.use(
+    http.get("/web/meta", minimalMeta),
+    http.get("/web/config", () => HttpResponse.json(minimalConfig)),
+    http.post("/web/config", () => HttpResponse.json({})),
+    http.get("/web/arr", () => HttpResponse.json(radarrArrList)),
+    http.get("/web/radarr/Radarr%20HD/movies", () =>
+      HttpResponse.json({
+        ...emptyMoviesResponse,
+        total: 1,
+        movies: [
+          {
+            id: 1,
+            title: "Movie with formats",
+            hasFile: true,
+            qualityProfileName: "Movies HD",
+            minCustomFormatScore: -10,
+            customFormatScore: score,
+            customFormatNames: names,
+          },
+        ],
+      }),
+    ),
+  );
+  renderView();
+  const row = (await screen.findByText("Movie with formats")).closest("tr")!;
+  fireEvent.click(within(row).getByRole("button", { name: "View details" }));
+  const detail = within(await screen.findByRole("dialog"));
+  expect(detail.getByText("Movies HD")).toBeInTheDocument();
+  expect(detail.getByText("-10")).toBeInTheDocument();
+  expect(detail.getByText("0")).toBeInTheDocument();
+  expect(detail.getByText("HDR")).toBeInTheDocument();
+
+  score = -5;
+  fireEvent(window, new Event(STATISTICS_UPDATED));
+  expect(await detail.findByText("-5")).toBeInTheDocument();
+  names = ["Dolby Vision"];
+  fireEvent(window, new Event(STATISTICS_UPDATED));
+  expect(await detail.findByText("Dolby Vision")).toBeInTheDocument();
+  expect(detail.queryByText("HDR")).not.toBeInTheDocument();
+});
+
 it("paginates, searches, filters missing movies, and opens details in the active catalog", async () => {
   const requests: URL[] = [];
   let releaseSearch!: () => void;
@@ -324,6 +368,7 @@ it("paginates, searches, filters missing movies, and opens details in the active
   );
   const dialog = await screen.findByRole("dialog");
   expect(within(dialog).getByText("Wanted")).toBeInTheDocument();
+  expect(within(dialog).getByText("No file")).toBeInTheDocument();
   expect(
     within(dialog).getByRole("link", { name: "Open in Radarr HD" }),
   ).toBeInTheDocument();

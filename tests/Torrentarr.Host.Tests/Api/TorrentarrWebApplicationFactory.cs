@@ -560,6 +560,9 @@ public static class CatalogTestDataSeeder
                 Monitored = true,
                 MovieFileId = 10,
                 Title = "Available",
+                CustomFormatScore = 0,
+                MinCustomFormatScore = -5,
+                CustomFormatNames = ["HDR"],
                 ArrId = 101
             },
             new Torrentarr.Infrastructure.Database.Models.MoviesFilesModel
@@ -592,6 +595,7 @@ public static class CatalogTestDataSeeder
             EntryId = 1,
             ArrInstance = instance,
             Title = "Show",
+            MinCustomFormatScore = 100,
             ArrId = 201
         });
         db.Episodes.AddRange(
@@ -602,6 +606,8 @@ public static class CatalogTestDataSeeder
                 SeriesId = 1,
                 Monitored = true,
                 EpisodeFileId = 5,
+                CustomFormatScore = -3,
+                CustomFormatNames = ["WEB"],
                 ArrId = 301
             },
             new Torrentarr.Infrastructure.Database.Models.EpisodeFilesModel
@@ -636,6 +642,9 @@ public static class CatalogTestDataSeeder
                 ArrInstance = instance,
                 ArtistId = 401,
                 Title = "Album A",
+                CustomFormatScore = 200,
+                MinCustomFormatScore = 50,
+                CustomFormatNames = [],
                 Monitored = true,
                 HasFile = true,
                 ArrId = 501
@@ -691,6 +700,9 @@ public static class CatalogTestDataSeeder
                 EntryId = 10,
                 ArrInstance = instance,
                 Title = "Dune",
+                CustomFormatScore = 300,
+                MinCustomFormatScore = 10,
+                CustomFormatNames = ["EPUB"],
                 Monitored = true,
                 HasFile = true,
                 ArrId = 801,

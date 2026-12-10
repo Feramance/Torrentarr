@@ -4215,7 +4215,7 @@ li.config-value-row {
 .modal-backdrop > .arr-detail-modal {
   --arr-modal-gutter: 24px;
   box-sizing: border-box;
-  width: 100%;
+  width: min(100%, 1040px);
   max-height: calc(
     100dvh - max(var(--arr-modal-gutter), env(safe-area-inset-top)) -
       max(var(--arr-modal-gutter), env(safe-area-inset-bottom))
@@ -4322,6 +4322,30 @@ li.config-value-row {
   max-width: 100%;
   border-radius: 4px;
   font-weight: 500;
+  white-space: normal;
+}
+
+.arr-format-cell {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+
+.arr-format-names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.arr-format-names .badge {
+  max-width: 100%;
+  border-color: var(--border);
+  border-radius: 4px;
+  background: var(--surface-raised);
+  color: var(--on-surface);
+  font-weight: 500;
+  overflow-wrap: anywhere;
   white-space: normal;
 }
 
@@ -5145,6 +5169,13 @@ li.config-value-row {
   .arr-detail-disclosure__body :is(.responsive-table, .tracks-table) tbody tr {
     background: var(--surface-sunken);
     border-color: var(--border);
+  }
+  .arr-format-cell {
+    justify-items: end;
+    text-align: right;
+  }
+  .arr-format-cell .arr-format-names {
+    justify-content: flex-end;
   }
 }
 

@@ -74,6 +74,7 @@ const SONARR_GROUP_HASH_FIELDS = [
   "instance",
   "series",
   "qualityProfileName",
+  "minCustomFormatScore",
   "seriesId",
   "episodes",
 ] as const;
@@ -118,6 +119,8 @@ function seriesEntryToGroup(
         monitored: !!episode.monitored,
         hasFile: !!episode.hasFile,
         airDate: episode.airDateUtc ?? "",
+        customFormatScore: episode.customFormatScore,
+        customFormatNames: episode.customFormatNames,
         reason: (episode.reason as string | null | undefined) ?? null,
       });
     });
@@ -126,6 +129,7 @@ function seriesEntryToGroup(
     instance: instanceLabel,
     series: title,
     qualityProfileName,
+    minCustomFormatScore: entry.series?.minCustomFormatScore,
     seriesId,
     episodes,
   };
@@ -726,7 +730,6 @@ export const SONARR_DEFINITION: ArrCatalogDefinition<
     return (aggregateFresh ?? aggregateSeed) as SonarrSeriesGroup;
   },
   getModalTitle: (liveRow) => liveRow.series,
-  getModalMaxWidth: () => 720,
   renderModalBody: ({ liveRow, extras }) => (
     <SonarrSeriesGroupDetailBody
       group={liveRow}

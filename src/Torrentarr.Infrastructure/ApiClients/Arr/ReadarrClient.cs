@@ -408,6 +408,9 @@ public class ReadarrBookFile
     [JsonProperty("size")]
     public long Size { get; set; }
 
+    [JsonProperty("customFormats")]
+    public List<CustomFormat>? CustomFormats { get; set; }
+
     [JsonProperty("customFormatScore")]
     public int? CustomFormatScore { get; set; }
 

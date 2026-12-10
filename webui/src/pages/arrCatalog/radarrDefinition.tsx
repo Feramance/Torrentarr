@@ -47,6 +47,9 @@ const RADARR_HASH_FIELDS = [
   "monitored",
   "reason",
   "qualityProfileName",
+  "customFormatScore",
+  "minCustomFormatScore",
+  "customFormatNames",
 ] as const;
 
 const RADARR_AGG_HASH_FIELDS = [
@@ -57,6 +60,9 @@ const RADARR_AGG_HASH_FIELDS = [
   "monitored",
   "reason",
   "qualityProfileName",
+  "customFormatScore",
+  "minCustomFormatScore",
+  "customFormatNames",
 ] as const;
 
 function normalizeRadarrMovieId(value: unknown): number | undefined {
@@ -283,7 +289,6 @@ export const RADARR_DEFINITION: ArrCatalogDefinition<
       ? instanceFresh ?? instanceSeed
       : aggregateFresh ?? aggregateSeed) as RadarrMovie | RadarrAggRow,
   getModalTitle: (liveRow) => String(liveRow.title ?? "Movie"),
-  getModalMaxWidth: () => 720,
   renderModalBody: ({ liveRow, extras }) => (
     <RadarrMovieDetailBody
       movie={liveRow as RadarrMovie}

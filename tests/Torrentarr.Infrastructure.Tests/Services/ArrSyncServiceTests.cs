@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Services;
@@ -17,6 +18,18 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 /// </summary>
 public sealed class ArrSyncServiceTests : IDisposable
 {
+    [Fact]
+    public void GetCustomFormatNames_CombinesReportedTrackFormatsAndDistinguishesUnknownFromEmpty()
+    {
+        ArrSyncService.GetCustomFormatNames([null, []]).Should().BeNull();
+        ArrSyncService.GetCustomFormatNames([[], []]).Should().BeEmpty();
+        ArrSyncService.GetCustomFormatNames([
+            [new CustomFormat { Name = " Lossless " }, new CustomFormat { Name = "FLAC" }],
+            [new CustomFormat { Name = "flac" }, new CustomFormat { Name = "Vinyl" }],
+            null
+        ]).Should().Equal("FLAC", "Lossless", "Vinyl");
+    }
+
     private readonly string _dbName;
     private readonly SqliteConnection _keepAlive;
     private readonly TorrentarrDbContext _db;

@@ -79,7 +79,17 @@ beforeEach(() => {
     counts: { available: 1, monitored: 2 },
     author: { id: 10, name: "Frank Herbert", bookCount: 2 },
     books: [
-      { book: { id: 20, title: "Dune", hasFile: true, monitored: true } },
+      {
+        book: {
+          id: 20,
+          title: "Dune",
+          hasFile: true,
+          monitored: true,
+          qualityProfileName: "Ebooks",
+          customFormatScore: 300,
+          minCustomFormatScore: 10,
+        },
+      },
     ],
   });
 });
@@ -110,6 +120,9 @@ describe("Readarr shared catalog", () => {
     );
     expect((await screen.findAllByText("Dune")).length).toBeGreaterThan(0);
     expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.getByText("Ebooks")).toBeInTheDocument();
+    expect(screen.getByText("300")).toBeInTheDocument();
+    expect(screen.getByText("Unavailable")).toBeInTheDocument();
     expect(screen.queryByText("Tracks")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();

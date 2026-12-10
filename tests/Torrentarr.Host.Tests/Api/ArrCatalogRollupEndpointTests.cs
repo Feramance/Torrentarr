@@ -54,6 +54,10 @@ public class ArrCatalogRollupEndpointTests : IClassFixture<ArrCatalogWebApplicat
         json.GetProperty("counts").GetProperty("available").GetInt32().Should().Be(1);
         json.GetProperty("counts").GetProperty("monitored").GetInt32().Should().Be(2);
         json.GetProperty("counts").GetProperty("missing").GetInt32().Should().Be(1);
+        var movie = json.GetProperty("movies").EnumerateArray().Single(m => m.GetProperty("id").GetInt32() == 1);
+        movie.GetProperty("customFormatScore").GetInt32().Should().Be(0);
+        movie.GetProperty("minCustomFormatScore").GetInt32().Should().Be(-5);
+        movie.GetProperty("customFormatNames")[0].GetString().Should().Be("HDR");
     }
 
     [Theory]
@@ -127,6 +131,12 @@ public class ArrCatalogRollupEndpointTests : IClassFixture<ArrCatalogWebApplicat
         json.GetProperty("counts").GetProperty("available").GetInt32().Should().Be(1);
         json.GetProperty("counts").GetProperty("monitored").GetInt32().Should().Be(2);
         json.GetProperty("counts").GetProperty("missing").GetInt32().Should().Be(1);
+        var series = json.GetProperty("series")[0];
+        series.GetProperty("series").GetProperty("minCustomFormatScore").GetInt32().Should().Be(100);
+        var episodes = series.GetProperty("seasons").EnumerateObject().Single().Value.GetProperty("episodes");
+        var episode = episodes.EnumerateArray().Single(e => e.GetProperty("hasFile").GetBoolean());
+        episode.GetProperty("customFormatScore").GetInt32().Should().Be(-3);
+        episode.GetProperty("customFormatNames")[0].GetString().Should().Be("WEB");
     }
 
     [Fact]

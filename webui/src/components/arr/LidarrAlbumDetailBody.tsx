@@ -1,5 +1,6 @@
 import type { JSX } from "react";
 import type { LidarrAlbumEntry, LidarrTrack } from "../../api/types";
+import { ArrCustomFormatFields } from "./ArrCustomFormats";
 import {
   ArrHasFileBadge,
   ArrMonitoredBadge,
@@ -55,6 +56,12 @@ export function LidarrAlbumDetailBody({
         </dd>
         <dt>Quality profile</dt>
         <dd>{qProf}</dd>
+        <ArrCustomFormatFields
+          hasFile={Boolean(hasFile)}
+          score={entry.album.customFormatScore}
+          minimum={entry.album.minCustomFormatScore}
+          names={entry.album.customFormatNames}
+        />
         <dt>Reason</dt>
         <dd>
           <ArrReasonBadge reason={reason} />

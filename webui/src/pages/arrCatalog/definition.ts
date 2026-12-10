@@ -314,7 +314,6 @@ export interface ArrCatalogDefinition<
     liveRow: TLiveRow,
     extras: Record<string, unknown>,
   ) => string;
-  readonly getModalMaxWidth: () => number;
   readonly renderModalBody: (
     props: ArrCatalogModalRenderProps<TLiveRow, TInstSeed | TAggSeed>,
   ) => ReactNode;

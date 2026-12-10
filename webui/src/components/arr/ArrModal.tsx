@@ -7,14 +7,12 @@ interface ArrModalProps {
   title: string;
   children: ReactNode;
   onClose: () => void;
-  maxWidth?: number;
 }
 
 export function ArrModal({
   title,
   children,
   onClose,
-  maxWidth = 560,
 }: ArrModalProps): JSX.Element {
   const backdropHandlers = useSafeBackdropClose(onClose);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -60,7 +58,6 @@ export function ArrModal({
             }
           }
         }}
-        style={{ maxWidth }}
         role="dialog"
         aria-modal="true"
         aria-labelledby="arr-modal-title"

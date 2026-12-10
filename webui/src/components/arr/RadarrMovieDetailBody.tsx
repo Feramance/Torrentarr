@@ -3,6 +3,7 @@ import { getRadarrOpenMovieUrl } from "../../api/client";
 import type { RadarrMovie } from "../../api/types";
 import { radarrMovieThumbnailUrl } from "../../utils/arrThumbnailUrl";
 import { ArrDetailOverview } from "./ArrDetailOverview";
+import { ArrCustomFormatFields } from "./ArrCustomFormats";
 import {
   ArrHasFileBadge,
   ArrMonitoredBadge,
@@ -44,6 +45,12 @@ export function RadarrMovieDetailBody({
       </dd>
       <dt>Quality profile</dt>
       <dd>{movie.qualityProfileName ?? "—"}</dd>
+      <ArrCustomFormatFields
+        hasFile={Boolean(movie.hasFile)}
+        score={movie.customFormatScore}
+        minimum={movie.minCustomFormatScore}
+        names={movie.customFormatNames}
+      />
       <dt>Reason</dt>
       <dd>
         <ArrReasonBadge reason={reason} />

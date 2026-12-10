@@ -59,6 +59,10 @@ public class LidarrArtistsEndpointTests : IClassFixture<ArrCatalogWebApplication
         json.GetProperty("artist").GetProperty("albumCount").GetInt32().Should().Be(2);
         json.GetProperty("artist").GetProperty("trackTotalCount").GetInt32().Should().Be(json.GetProperty("albums").EnumerateArray().Sum(a => a.GetProperty("tracks").GetArrayLength()));
         json.GetProperty("albums")[0].GetProperty("tracks").ValueKind.Should().Be(JsonValueKind.Array);
+        var album = json.GetProperty("albums").EnumerateArray().Select(a => a.GetProperty("album")).Single(a => a.GetProperty("hasFile").GetBoolean());
+        album.GetProperty("customFormatScore").GetInt32().Should().Be(200);
+        album.GetProperty("minCustomFormatScore").GetInt32().Should().Be(50);
+        album.GetProperty("customFormatNames").GetArrayLength().Should().Be(0);
     }
 
     [Fact]

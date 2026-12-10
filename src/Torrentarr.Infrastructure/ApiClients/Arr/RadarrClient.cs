@@ -437,7 +437,7 @@ public class MovieFile
     public Quality Quality { get; set; } = new();
 
     [JsonProperty("customFormats")]
-    public List<CustomFormat> CustomFormats { get; set; } = new();
+    public List<CustomFormat>? CustomFormats { get; set; }
 
     [JsonProperty("customFormatScore")]
     public int? CustomFormatScore { get; set; }

@@ -1308,6 +1308,7 @@ app.MapGet("/web/radarr/{category}/movies", async (string category, TorrentarrCo
             m.QualityMet,
             m.CustomFormatMet,
             m.CustomFormatScore,
+            m.CustomFormatNames,
             m.MinCustomFormatScore,
             m.IsRequest,
             m.Upgrade,

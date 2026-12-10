@@ -431,7 +431,6 @@ export const READARR_DEFINITION: ArrCatalogDefinition<
       | undefined;
     return String(a?.["name"] ?? extras.authorId ?? "Author");
   },
-  getModalMaxWidth: () => 720,
   renderModalBody: ({ extras }) => {
     const authorId = Number(extras.authorId ?? 0);
     return (

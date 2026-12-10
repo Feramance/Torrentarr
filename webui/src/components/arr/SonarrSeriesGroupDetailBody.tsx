@@ -2,6 +2,7 @@ import { useMemo, type JSX } from "react";
 import { getSonarrOpenSeriesUrl } from "../../api/client";
 import { arrTypeLabel } from "../../config/arrSections";
 import { sonarrSeriesThumbnailUrl } from "../../utils/arrThumbnailUrl";
+import { ArrCustomFormatCell } from "./ArrCustomFormats";
 import { ArrDetailDisclosure } from "./ArrDetailDisclosure";
 import { ArrDetailOverview } from "./ArrDetailOverview";
 import {
@@ -19,6 +20,8 @@ export type SonarrEpisodeRow = {
   monitored: boolean;
   hasFile: boolean;
   airDate: string;
+  customFormatScore?: number | null;
+  customFormatNames?: string[] | null;
   reason?: string | null;
 };
 
@@ -26,6 +29,7 @@ export type SonarrSeriesGroup = {
   instance: string;
   series: string;
   qualityProfileName?: string | null;
+  minCustomFormatScore?: number | null;
   seriesId?: number;
   episodes: SonarrEpisodeRow[];
 };
@@ -84,6 +88,8 @@ export function SonarrSeriesGroupDetailBody({
         <dd>{group.instance || "—"}</dd>
         <dt>Quality profile</dt>
         <dd>{group.qualityProfileName?.trim() || "—"}</dd>
+        <dt>Minimum custom format score</dt>
+        <dd>{group.minCustomFormatScore ?? "—"}</dd>
       </ArrDetailOverview>
       <section className="arr-detail-collection">
         <h3>Seasons</h3>
@@ -106,6 +112,7 @@ export function SonarrSeriesGroupDetailBody({
                         <th>Monitored</th>
                         <th>File</th>
                         <th>Air</th>
+                        <th>Custom formats</th>
                         <th>Reason</th>
                       </tr>
                     </thead>
@@ -121,6 +128,13 @@ export function SonarrSeriesGroupDetailBody({
                             <ArrHasFileBadge hasFile={ep.hasFile} />
                           </td>
                           <td data-label="Air">{ep.airDate || "—"}</td>
+                          <td data-label="Custom formats">
+                            <ArrCustomFormatCell
+                              hasFile={ep.hasFile}
+                              score={ep.customFormatScore}
+                              names={ep.customFormatNames}
+                            />
+                          </td>
                           <td data-label="Reason">
                             <ArrReasonBadge reason={ep.reason} />
                           </td>

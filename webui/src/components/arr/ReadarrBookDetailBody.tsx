@@ -1,5 +1,6 @@
 import type { JSX } from "react";
 import type { ReadarrBookEntry } from "../../api/types";
+import { ArrCustomFormatFields } from "./ArrCustomFormats";
 import {
   ArrHasFileBadge,
   ArrMonitoredBadge,
@@ -43,6 +44,12 @@ export function ReadarrBookDetailBody({
       </dd>
       <dt>Quality profile</dt>
       <dd>{qProf}</dd>
+      <ArrCustomFormatFields
+        hasFile={Boolean(hasFile)}
+        score={entry.book.customFormatScore}
+        minimum={entry.book.minCustomFormatScore}
+        names={entry.book.customFormatNames}
+      />
       <dt>Reason</dt>
       <dd>
         <ArrReasonBadge reason={reason} />

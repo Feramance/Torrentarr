@@ -96,7 +96,7 @@ public static class ArrCatalogEndpoints
                 .OrderBy(s => s.Title)
                 .Skip(skip)
                 .Take(currentPageSize)
-                .Select(s => new { s.EntryId, s.Title, s.Monitored, s.QualityProfileId, s.QualityProfileName })
+                .Select(s => new { s.EntryId, s.Title, s.Monitored, s.QualityProfileId, s.QualityProfileName, s.MinCustomFormatScore })
                 .ToListAsync();
 
             var seriesIds = seriesPage.Select(s => s.EntryId).ToList();
@@ -112,7 +112,9 @@ public static class ArrCatalogEndpoints
                     e.Monitored,
                     e.EpisodeFileId,
                     e.AirDateUtc,
-                    e.Reason
+                    e.Reason,
+                    e.CustomFormatScore,
+                    e.CustomFormatNames
                 })
                 .ToListAsync();
             var seasonGroups = episodes.GroupBy(e => new { e.SeriesId, e.SeasonNumber }).Select(g => new
@@ -122,7 +124,17 @@ public static class ArrCatalogEndpoints
                 TotalCount = g.Count(),
                 HasFileCount = g.Count(e => e.EpisodeFileId != null && e.EpisodeFileId != 0),
                 MonitoredCount = g.Count(e => e.Monitored == true),
-                Episodes = g.Select(e => new { episodeNumber = e.EpisodeNumber, title = e.Title, monitored = e.Monitored, hasFile = e.EpisodeFileId != null && e.EpisodeFileId != 0, airDateUtc = e.AirDateUtc, reason = e.Reason }).ToArray()
+                Episodes = g.Select(e => new
+                {
+                    episodeNumber = e.EpisodeNumber,
+                    title = e.Title,
+                    monitored = e.Monitored,
+                    hasFile = e.EpisodeFileId != null && e.EpisodeFileId != 0,
+                    airDateUtc = e.AirDateUtc,
+                    reason = e.Reason,
+                    customFormatScore = e.CustomFormatScore,
+                    customFormatNames = e.CustomFormatNames
+                }).ToArray()
             }).ToList();
 
             var seriesList = seriesPage.Select(s =>
@@ -151,7 +163,8 @@ public static class ArrCatalogEndpoints
                         title = s.Title,
                         monitored = s.Monitored,
                         qualityProfileId = s.QualityProfileId,
-                        qualityProfileName = s.QualityProfileName
+                        qualityProfileName = s.QualityProfileName,
+                        minCustomFormatScore = s.MinCustomFormatScore
                     },
                     totals = new { available = seriesAvailable, monitored = seriesMonitored, missing = seriesTotal - seriesAvailable },
                     seasons
@@ -220,6 +233,7 @@ public static class ArrCatalogEndpoints
                     isRequest = m.IsRequest,
                     upgrade = m.Upgrade,
                     customFormatScore = m.CustomFormatScore,
+                    customFormatNames = m.CustomFormatNames,
                     minCustomFormatScore = m.MinCustomFormatScore,
                     customFormatMet = m.CustomFormatMet,
                     reason = m.Reason,
@@ -495,7 +509,10 @@ public static class ArrCatalogEndpoints
                         qualityMet = al.QualityMet,
                         reason = al.Reason,
                         qualityProfileId = al.QualityProfileId,
-                        qualityProfileName = al.QualityProfileName
+                        qualityProfileName = al.QualityProfileName,
+                        customFormatScore = al.CustomFormatScore,
+                        minCustomFormatScore = al.MinCustomFormatScore,
+                        customFormatNames = al.CustomFormatNames
                     },
                     tracks = tracks.Where(t => t.AlbumId == al.EntryId).Select(t => new
                     {
@@ -682,7 +699,10 @@ public static class ArrCatalogEndpoints
                         qualityMet = b.QualityMet,
                         reason = b.Reason,
                         qualityProfileId = b.QualityProfileId,
-                        qualityProfileName = b.QualityProfileName
+                        qualityProfileName = b.QualityProfileName,
+                        customFormatScore = b.CustomFormatScore,
+                        minCustomFormatScore = b.MinCustomFormatScore,
+                        customFormatNames = b.CustomFormatNames
                     }
                 })
             });
