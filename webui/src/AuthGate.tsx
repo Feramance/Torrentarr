@@ -1,3 +1,4 @@
+import { AuthCard, AuthFormError } from "./components/AuthCard";
 import React, { useCallback, useEffect, useState, type JSX } from "react";
 import { getMeta, logout, fetchWebToken } from "./api/client";
 import type { MetaResponse } from "./api/types";
@@ -19,20 +20,17 @@ class ErrorBoundary extends React.Component<
   render() {
     if (this.state.hasError) {
       return (
-        <div className="login-page">
-          <div className="login-card">
-            <h2 className="login-title">Something went wrong</h2>
-            <p className="login-error" role="alert">
-              {this.state.error?.message}
-            </p>
-            <button
-              onClick={() => window.location.reload()}
-              className="btn primary login-submit"
-            >
-              Reload Page
-            </button>
-          </div>
-        </div>
+        <AuthCard>
+          <p className="login-subtitle">Something went wrong</p>
+          <AuthFormError>{this.state.error?.message}</AuthFormError>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="btn primary login-submit"
+          >
+            Reload page
+          </button>
+        </AuthCard>
       );
     }
     return this.props.children;
@@ -225,22 +223,19 @@ function AuthGate({
 
   if (authState === "error") {
     return (
-      <div className="login-page">
-        <div className="login-card">
-          <h1 className="login-title">Torrentarr</h1>
-          <p className="login-subtitle">Unable to reach backend</p>
-          <p className="login-error">
-            {authBootstrapError ?? "Failed to load authentication state."}
-          </p>
-          <button
-            className="btn primary login-submit"
-            type="button"
-            onClick={() => void checkAuth()}
-          >
-            Retry
-          </button>
-        </div>
-      </div>
+      <AuthCard>
+        <p className="login-subtitle">Unable to reach backend</p>
+        <AuthFormError>
+          {authBootstrapError ?? "Failed to load authentication state."}
+        </AuthFormError>
+        <button
+          className="btn primary login-submit"
+          type="button"
+          onClick={() => void checkAuth()}
+        >
+          Retry
+        </button>
+      </AuthCard>
     );
   }
 

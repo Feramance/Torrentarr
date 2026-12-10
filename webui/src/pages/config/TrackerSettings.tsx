@@ -1,13 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import type { ConfigDocument } from "../../api/types";
 import { getTrackerSummary } from "../../config/torrentHandlingSummary";
 import { ShellDialog } from "../../components/ShellDialog";
-import { TrackerCard } from "./configFieldComponents";
+import { FieldGroup } from "./configFieldComponents";
 import { getSchemaDefaults, completionModeLabel } from "./configFields";
 import {
   createDefaultTrackerEntry,
   focusFirstValidationError,
+  parseFieldValue,
+  setValue,
 } from "./configDocumentUtils";
 import {
   trackerRemovalLabel,
@@ -16,90 +18,124 @@ import {
 } from "./trackerRuleFields";
 import { ConfigOverviewCard } from "./ConfigOverviewCard";
 import { configOverviewUrl } from "./configOverviewAddress";
+import { produce } from "immer";
+import { ConfigFieldSearch } from "./ConfigFieldSearch";
 import type { FieldDefinition, ValidationError } from "./configTypes";
 
 export function TrackerSettings({
   rules,
   clientIds,
   integrationIds,
-  onChange,
-  onReplace,
   onSave,
-  dirty,
+  onOpen,
+  saveError,
   saving,
 }: {
   rules: ConfigDocument[];
   clientIds: string[];
   integrationIds: string[];
-  onChange: (path: string[], def: FieldDefinition, value: unknown) => void;
-  onReplace: (rules: ConfigDocument[]) => void;
-  onSave: (onValidationError: (error: ValidationError) => void) => void;
-  dirty: boolean;
+  onSave: (
+    rules: ConfigDocument[],
+    onValidationError: (error: ValidationError) => void,
+  ) => Promise<boolean>;
+  onOpen: () => void;
+  saveError: string;
   saving: boolean;
 }) {
   const [selection, setSelection] = useState<{
     index: number;
-    error?: ValidationError;
-  } | null>(null);
+    rule: ConfigDocument;
+  }>();
   const [assignment, setAssignment] = useState<{
     key: "ClientIds" | "ArrInstances";
     ClientIds: string[];
     ArrInstances: string[];
   } | null>(null);
-  const editor = useRef<HTMLDivElement>(null);
-  const list = useRef<HTMLDivElement>(null);
+  const [fieldSearch, setFieldSearch] = useState("");
+  const [confirmRemove, setConfirmRemove] = useState(false);
   const addButton = useRef<HTMLButtonElement>(null);
   const index = selection?.index ?? -1;
-  const rule = rules[index];
+  const rule = selection?.rule;
   const { key, ids } = trackerScope(rule ?? {});
   const scopeLabel =
     key === "ClientIds" ? "Torrent clients" : "Arr integrations";
 
-  useEffect(() => {
-    const panel = editor.current;
-    if (!selection || !panel) return;
-    panel.focus();
-    if (selection.error) focusFirstValidationError([selection.error]);
-  }, [selection]);
-
-  const select = (index: number, error?: ValidationError) => {
-    setAssignment(null);
-    setSelection({ index, error });
+  const select = (index: number) => {
+    onOpen();
+    setFieldSearch("");
+    setSelection({
+      index,
+      rule: structuredClone(
+        rules[index] ?? { ...createDefaultTrackerEntry(), ClientIds: [] },
+      ),
+    });
   };
 
-  const close = (removing = false) => {
-    const target = removing
-      ? rules.length > 1
-        ? list.current
-        : addButton.current
-      : list.current?.querySelector<HTMLButtonElement>('[aria-pressed="true"]');
-    target?.focus();
+  const close = () => {
     setAssignment(null);
-    setSelection(null);
+    setConfirmRemove(false);
+    setSelection(undefined);
   };
 
-  const replaceScope = (
-    index: number,
-    scope: "ClientIds" | "ArrInstances",
-    ids: string[],
+  const changeField = (
+    path: string[],
+    definition: FieldDefinition,
+    value: unknown,
   ) => {
-    onReplace(
-      rules.map((rule, position) => {
-        if (position !== index) return rule;
-        const settings = { ...rule, [scope]: ids };
-        delete settings[scope === "ClientIds" ? "ArrInstances" : "ClientIds"];
-        return settings;
-      }),
+    setSelection(
+      (selected) =>
+        selected &&
+        produce(selected, (draft) => {
+          setValue(draft.rule, path, parseFieldValue(definition, value));
+        }),
     );
+  };
+
+  const replaceScope = (scope: "ClientIds" | "ArrInstances", ids: string[]) => {
+    setSelection(
+      (selected) =>
+        selected &&
+        produce(selected, (draft) => {
+          draft.rule[scope] = ids;
+          delete draft.rule[
+            scope === "ClientIds" ? "ArrInstances" : "ClientIds"
+          ];
+        }),
+    );
+  };
+
+  const save = async (remove = false) => {
+    if (!rule || saving) return;
+    const updated = [...rules];
+    if (remove) updated.splice(index, 1);
+    else updated.splice(index, 1, rule);
+    const saved = await onSave(updated, (error) => {
+      setFieldSearch("");
+      window.requestAnimationFrame(() => focusFirstValidationError([error]));
+    });
+    if (saved) {
+      close();
+      if (remove)
+        window.requestAnimationFrame(() => addButton.current?.focus());
+    }
   };
 
   return (
     <section className="config-workspace__layout" aria-label="Tracker rules">
+      <div className="page-toolbar settings-add-toolbar">
+        <button
+          ref={addButton}
+          className="btn primary"
+          type="button"
+          aria-haspopup="dialog"
+          onClick={() => select(rules.length)}
+        >
+          Add tracker
+        </button>
+      </div>
       <div>
         <div
           className="config-overview-grid"
-          ref={list}
-          tabIndex={-1}
           aria-label="Configured trackers"
           role="group"
         >
@@ -158,53 +194,28 @@ export function TrackerSettings({
             );
           })}
         </div>
-        <div className="config-actions">
-          <button
-            ref={addButton}
-            className="btn"
-            type="button"
-            onClick={() => {
-              onReplace([
-                ...rules,
-                { ...createDefaultTrackerEntry(), ClientIds: [] },
-              ]);
-              select(rules.length);
-            }}
-          >
-            Add Tracker
-          </button>
-          <button
-            className="btn primary"
-            type="button"
-            onClick={() =>
-              onSave((error) => {
-                const position = Number(error.path[1]);
-                if (error.path[0] === "Trackers" && rules[position]) {
-                  select(position, error);
-                }
-              })
-            }
-            disabled={!dirty || saving}
-          >
-            Save Trackers
-          </button>
-        </div>
       </div>
       {rule && (
-        <div className="config-workspace__editor" ref={editor} tabIndex={-1}>
-          <TrackerCard
-            key={index}
-            title={String(rule.Name || `Tracker ${index + 1}`)}
-            onClose={() => close()}
-            fields={trackerRuleFields(rule)}
-            state={rule}
-            basePath={["Trackers", String(index)]}
-            onChange={onChange}
-            onDelete={() => {
-              close(true);
-              onReplace(rules.filter((_, position) => position !== index));
-            }}
-          >
+        <ShellDialog
+          title={
+            index === rules.length
+              ? "Add tracker rule"
+              : `Edit ${String(rule.Name || `Tracker ${index + 1}`)}`
+          }
+          className="tracker-editor-dialog"
+          onClose={close}
+          dismissOnOutside={false}
+          busy={saving}
+        >
+          <div className="modal-body stack">
+            <label className="field config-field-search">
+              Find a setting
+              <input
+                type="search"
+                value={fieldSearch}
+                onChange={(event) => setFieldSearch(event.target.value)}
+              />
+            </label>
             <ReactMarkdown>{getTrackerSummary(rule)}</ReactMarkdown>
             <div
               className="tracker-assignments"
@@ -312,11 +323,7 @@ export function TrackerSettings({
                     type="button"
                     disabled={assignment[assignment.key].length === 0}
                     onClick={() => {
-                      replaceScope(
-                        index,
-                        assignment.key,
-                        assignment[assignment.key],
-                      );
+                      replaceScope(assignment.key, assignment[assignment.key]);
                       setAssignment(null);
                     }}
                   >
@@ -330,8 +337,8 @@ export function TrackerSettings({
                 type="checkbox"
                 checked={Boolean(rule.Protection)}
                 onChange={(event) =>
-                  onChange(
-                    ["Trackers", String(index), "Protection"],
+                  changeField(
+                    ["Protection"],
                     {} as FieldDefinition,
                     event.target.checked
                       ? getSchemaDefaults("TrackerProtection")
@@ -341,8 +348,82 @@ export function TrackerSettings({
               />
               Override inherited protection
             </label>
-          </TrackerCard>
-        </div>
+            <ConfigFieldSearch.Provider value={fieldSearch}>
+              <FieldGroup
+                title={null}
+                fields={trackerRuleFields(rule)}
+                state={rule}
+                basePath={[]}
+                sectionKey={`Trackers.${index}`}
+                onChange={changeField}
+              />
+            </ConfigFieldSearch.Provider>
+            {saveError && (
+              <p
+                className="settings-notice settings-notice--error"
+                role="alert"
+              >
+                {saveError}
+              </p>
+            )}
+          </div>
+          <div className="modal-footer">
+            {index < rules.length && (
+              <button
+                type="button"
+                className="btn danger"
+                onClick={() => setConfirmRemove(true)}
+                disabled={saving}
+              >
+                Delete
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={close}
+              disabled={saving}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => void save()}
+              disabled={saving}
+            >
+              {saving ? "Saving…" : "Save"}
+            </button>
+          </div>
+          {confirmRemove && (
+            <ShellDialog
+              title="Delete tracker rule?"
+              onClose={() => setConfirmRemove(false)}
+              dismissOnOutside={false}
+            >
+              <p>This will remove the tracker rule from the configuration.</p>
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => setConfirmRemove(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="btn danger"
+                  onClick={() => {
+                    setConfirmRemove(false);
+                    void save(true);
+                  }}
+                >
+                  Delete tracker rule
+                </button>
+              </div>
+            </ShellDialog>
+          )}
+        </ShellDialog>
       )}
     </section>
   );

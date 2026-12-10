@@ -95,7 +95,7 @@ describe("Readarr shared catalog", () => {
       ),
     ).toBeInTheDocument();
     expect(screen.getByLabelText("Status")).toBeInTheDocument();
-    expect(screen.getByLabelText("Search Reason")).toBeInTheDocument();
+    expect(screen.getByLabelText("Search reason")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "List" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Icon" })).toBeInTheDocument();
   });
@@ -133,6 +133,23 @@ describe("Readarr shared catalog", () => {
         expect.objectContaining({ missing: true }),
       ),
     );
+  });
+  it("distinguishes a filtered result from an empty author catalog", async () => {
+    vi.mocked(api.getReadarrAuthors).mockResolvedValue({
+      category: "books",
+      counts: { available: 0, monitored: 0, missing: 0 },
+      author_total: 1,
+      book_total: 0,
+      total: 0,
+      page: 0,
+      page_size: 50,
+      authors: [],
+    });
+    view();
+    expect(
+      await screen.findByText("No authors match the current filters."),
+    ).toBeVisible();
+    expect(screen.queryByText("No authors in the local catalog.")).toBeNull();
   });
   it("explains an empty catalog when no instances are configured", async () => {
     vi.mocked(api.getArrList).mockResolvedValue({ arr: [], ready: true });

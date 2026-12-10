@@ -456,7 +456,7 @@ it("retains the current item page on failure and retries a page that shrank", as
   await user.click(
     screen.getByRole("button", { name: "Show all affected items" }),
   );
-  await user.click(await screen.findByRole("button", { name: "Next page" }));
+  await user.click(await screen.findByRole("button", { name: "Next" }));
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Issue items could not be loaded",
   );
@@ -465,7 +465,7 @@ it("retains the current item page on failure and retries a page that shrank", as
   shrank = true;
   await user.click(screen.getByRole("button", { name: "Retry" }));
   await screen.findByText("42");
-  expect(screen.queryByRole("button", { name: "Previous page" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Previous" })).toBeNull();
   await waitFor(() => expect(requests).toEqual([0, 1, 1, 0]));
 });
 

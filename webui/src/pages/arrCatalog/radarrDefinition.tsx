@@ -99,7 +99,7 @@ const RADARR_INSTANCE_COLUMNS: LegacyColumnDef<RadarrInstanceRow>[] = [
   },
   {
     accessorKey: "qualityProfileName",
-    header: "Quality Profile",
+    header: "Quality profile",
     cell: (info) => {
       const name = info.getValue() as string | null | undefined;
       return name || "—";
@@ -108,7 +108,7 @@ const RADARR_INSTANCE_COLUMNS: LegacyColumnDef<RadarrInstanceRow>[] = [
   },
   {
     accessorKey: "reason",
-    header: "Reason",
+    header: "Search reason",
     cell: (info) => (
       <ArrReasonBadge reason={info.getValue() as string | null} />
     ),
@@ -176,7 +176,7 @@ export const RADARR_DEFINITION: ArrCatalogDefinition<
   arrType: "radarr",
   searchPlaceholder: "Filter movies",
   initialFilters: { onlyMissing: false, reasonFilter: "all" },
-  filterControls: createStandardArrFilters<RadarrFilters>("All Movies"),
+  filterControls: createStandardArrFilters<RadarrFilters>("All movies"),
   aggregate: {
     basePageSize: RADARR_PAGE_SIZE,
     initialRollup: null,
@@ -283,7 +283,7 @@ export const RADARR_DEFINITION: ArrCatalogDefinition<
       ? instanceFresh ?? instanceSeed
       : aggregateFresh ?? aggregateSeed) as RadarrMovie | RadarrAggRow,
   getModalTitle: (liveRow) => String(liveRow.title ?? "Movie"),
-  getModalMaxWidth: () => 520,
+  getModalMaxWidth: () => 720,
   renderModalBody: ({ liveRow, extras }) => (
     <RadarrMovieDetailBody
       movie={liveRow as RadarrMovie}
@@ -311,9 +311,7 @@ interface RadarrAggregateBodyProps {
   readonly aggregatePageSize: number;
   readonly summary: import("./definition").ArrCatalogSummary;
   readonly lastUpdated: string | null;
-  readonly isAggFiltered: boolean;
   readonly onPageChange: (page: number) => void;
-  readonly onRefresh: () => void;
   readonly onRowSelect: (row: RadarrAggRow) => void;
   readonly browseMode: "list" | "icon";
   readonly iconGridRef: React.RefCallback<HTMLElement | null>;
@@ -333,9 +331,7 @@ function RadarrAggregateBody({
   aggregatePageSize,
   summary,
   lastUpdated,
-  isAggFiltered,
   onPageChange,
-  onRefresh,
   onRowSelect,
   browseMode,
   iconGridRef,
@@ -362,6 +358,12 @@ function RadarrAggregateBody({
           <div className="arr-movie-tile__sub">
             {row.year != null ? String(row.year) : ""}
           </div>
+          <div className="arr-movie-tile__stats">
+            <ArrHasFileBadge hasFile={Boolean(row.hasFile)} />
+          </div>
+          <div className="arr-movie-tile__quality">
+            {row.qualityProfileName || "—"}
+          </div>
         </ArrCatalogIconTile>
       );
     },
@@ -372,31 +374,9 @@ function RadarrAggregateBody({
   const effectiveLoading = loading || waitingForStableEmpty;
   const summaryLine = (
     <>
-      Aggregated movies across all instances{" "}
-      {lastUpdated ? `(updated ${lastUpdated})` : ""}
-      <br />
-      <strong>Available:</strong>{" "}
-      {summary.available.toLocaleString(undefined, {
-        maximumFractionDigits: 0,
-      })}{" "}
-      • <strong>Monitored:</strong>{" "}
-      {summary.monitored.toLocaleString(undefined, {
-        maximumFractionDigits: 0,
-      })}{" "}
-      • <strong>Missing:</strong>{" "}
-      {summary.missing.toLocaleString(undefined, { maximumFractionDigits: 0 })}{" "}
-      • <strong>Total:</strong>{" "}
-      {summary.total.toLocaleString(undefined, { maximumFractionDigits: 0 })}
-      {isAggFiltered && total < summary.total ? (
-        <>
-          {" "}
-          • <strong>Filtered:</strong>{" "}
-          {total.toLocaleString(undefined, { maximumFractionDigits: 0 })} of{" "}
-          {summary.total.toLocaleString(undefined, {
-            maximumFractionDigits: 0,
-          })}
-        </>
-      ) : null}
+      <strong>Movies:</strong> {total.toLocaleString()}
+      {total < summary.total && ` of ${summary.total.toLocaleString()}`}
+      {lastUpdated && <span className="hint"> · Updated {lastUpdated}</span>}
     </>
   );
 
@@ -409,7 +389,6 @@ function RadarrAggregateBody({
   return (
     <ArrCatalogStandardBody
       summaryLine={summaryLine}
-      onRefresh={onRefresh}
       loading={effectiveLoading}
       loadingHint={`Loading ${arrTypeLabel("radarr")} library…`}
       emptyOrder="syncFirst"
@@ -474,7 +453,6 @@ function RadarrInstanceBody({
   showCatalogEmptyHint,
   onRowSelect,
   setPage,
-  refresh,
 }: RadarrInstanceBodyProps): JSX.Element {
   const columns = RADARR_INSTANCE_COLUMNS;
   const renderIconTile = useCallback(
@@ -493,6 +471,12 @@ function RadarrInstanceBody({
           <div className="arr-movie-tile__sub">
             {row.year != null ? String(row.year) : ""}
           </div>
+          <div className="arr-movie-tile__stats">
+            <ArrHasFileBadge hasFile={Boolean(row.hasFile)} />
+          </div>
+          <div className="arr-movie-tile__quality">
+            {row.qualityProfileName || "—"}
+          </div>
         </ArrCatalogIconTile>
       );
     },
@@ -502,16 +486,14 @@ function RadarrInstanceBody({
   const effectiveLoading = loading || waitingForStableEmpty;
   const summaryLine = (
     <>
-      <strong>Total:</strong>{" "}
-      {totalItems.toLocaleString(undefined, { maximumFractionDigits: 0 })}
-      {lastUpdated ? ` (updated ${lastUpdated})` : ""}
+      <strong>Movies:</strong> {totalItems.toLocaleString()}
+      {lastUpdated && <span className="hint"> · Updated {lastUpdated}</span>}
     </>
   );
 
   return (
     <ArrCatalogStandardBody
       summaryLine={summaryLine}
-      onRefresh={refresh}
       loading={effectiveLoading}
       loadingHint="Loading…"
       emptyOrder="syncFirst"

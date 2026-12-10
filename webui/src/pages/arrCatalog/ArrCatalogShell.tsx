@@ -1,3 +1,4 @@
+import { RefreshButton, ViewError } from "../../components/ViewFeedback";
 import { useInstanceSelection } from "../../hooks/useInstanceSelection";
 import {
   useCallback,
@@ -96,6 +97,7 @@ export function ArrCatalogShell<
   TRollup
 >): JSX.Element {
   const { push } = useToast();
+  const [loadError, setLoadError] = useState("");
   const {
     value: globalSearch,
     setValue: setGlobalSearch,
@@ -153,12 +155,6 @@ export function ArrCatalogShell<
     [roundPageSize, definition.aggregate.basePageSize],
   );
 
-  const pushToast = useCallback(
-    (message: string, kind?: "info" | "success" | "warning" | "error") =>
-      push(message, kind ?? "info"),
-    [push],
-  );
-
   // Single search-handler registration whose closure reads filter / selection from
   // refs.  Aligned across Arrs (Sonarr previously re-registered when `onlyMissing`
   // toggled — this is harmless because the new handler reads the latest filter
@@ -174,9 +170,10 @@ export function ArrCatalogShell<
   const loadInstances = useCallback(async () => {
     try {
       const data = await getArrList();
+      setLoadError("");
       if (data.ready === false && !backendReadyWarnedRef.current) {
         backendReadyWarnedRef.current = true;
-        pushToast(
+        push(
           `${arrTypeLabel(definition.arrType)} backend is still initialising. Check the logs if this persists.`,
           "info",
         );
@@ -194,14 +191,13 @@ export function ArrCatalogShell<
       const sel = selectionRef.current;
       setSelection(reconcileArrCatalogSelection(filtered, sel));
     } catch (error) {
-      pushToast(
+      setLoadError(
         error instanceof Error
           ? error.message
           : `Unable to load ${arrTypeLabel(definition.arrType)} instances`,
-        "error",
       );
     }
-  }, [pushToast, definition.arrType, setSelection]);
+  }, [push, definition.arrType, setSelection]);
 
   useEffect(() => {
     if (!active) return;
@@ -225,7 +221,6 @@ export function ArrCatalogShell<
     initialFilters: definition.initialFilters,
     adapter: definition.aggregate,
     aggregatePageSize,
-    pushToast,
   });
 
   const instanceLabel = useMemo(() => {
@@ -250,9 +245,30 @@ export function ArrCatalogShell<
     roundPageSize,
     globalSearchRef,
     registerSearchHandler,
-    pushToast,
     iconInstancePageSize,
   });
+
+  const loading = isAggregate ? aggLoader.loading : instancePipeline.loading;
+  const error =
+    loadError || (isAggregate ? aggLoader.error : instancePipeline.error);
+  const refresh = () => {
+    setLoadError("");
+    void loadInstances();
+    if (isAggregate) aggLoader.refresh();
+    else instancePipeline.refresh();
+    window.dispatchEvent(new Event("torrentarr:statistics-refresh"));
+  };
+  const hasFilters =
+    Boolean(globalSearch) ||
+    definition.filterControls.some(
+      (control) =>
+        control.getValue(filters) !==
+        control.getValue(definition.initialFilters),
+    );
+  const clearFilters = () => {
+    setGlobalSearch("");
+    setFilters(definition.initialFilters);
+  };
 
   const renderContext = useMemo(
     () => ({
@@ -299,18 +315,12 @@ export function ArrCatalogShell<
       <div className="card-body">
         <div className="catalog-workspace">
           <div className="pane">
-            <div
-              className="row"
-              style={{
-                alignItems: "flex-end",
-                gap: "12px",
-                flexWrap: "wrap",
-              }}
-            >
-              <div className="col field" style={{ flex: "1 1 200px" }}>
+            <div className="page-toolbar">
+              <div className="field toolbar-search">
                 <label htmlFor={`${definition.kind}-search`}>Search</label>
                 <input
                   id={`${definition.kind}-search`}
+                  type="search"
                   placeholder={definition.searchPlaceholder}
                   value={globalSearch}
                   onChange={(event) => setGlobalSearch(event.target.value)}
@@ -358,8 +368,29 @@ export function ArrCatalogShell<
                   idPrefix={definition.kind}
                 />
               </div>
+              {hasFilters && (
+                <button
+                  className="btn ghost"
+                  type="button"
+                  onClick={clearFilters}
+                >
+                  Clear filters
+                </button>
+              )}
+              <RefreshButton loading={loading} onRefresh={refresh} />
             </div>
 
+            {error && (
+              <ViewError
+                message={error}
+                staleAt={
+                  isAggregate
+                    ? aggLoader.lastUpdated
+                    : instancePipeline.lastUpdated
+                }
+                onRetry={refresh}
+              />
+            )}
             <CatalogStatistics
               kind={definition.kind}
               instance={selection || undefined}
@@ -379,9 +410,7 @@ export function ArrCatalogShell<
                   aggregatePageSize,
                   summary: aggLoader.summary,
                   lastUpdated: aggLoader.lastUpdated,
-                  isAggFiltered: aggLoader.isAggFiltered,
                   onPageChange: aggLoader.setPage,
-                  onRefresh: aggLoader.refresh,
                   onRowSelect: handleAggSelect,
                 })
               : selection

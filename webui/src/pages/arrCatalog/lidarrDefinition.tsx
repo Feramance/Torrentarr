@@ -223,7 +223,7 @@ const LIDARR_INSTANCE_COLUMNS: LegacyColumnDef<LidarrInstanceRow>[] = [
   },
   {
     id: "reason",
-    header: "Reason",
+    header: "Search reason",
     cell: ({ row }) => {
       const a = row.original.artist as Record<string, unknown>;
       const reason =
@@ -276,7 +276,7 @@ export const LIDARR_DEFINITION: ArrCatalogDefinition<
   arrType: "lidarr",
   searchPlaceholder: "Filter artists",
   initialFilters: { onlyMissing: false, reasonFilter: "all" },
-  filterControls: createStandardArrFilters<LidarrFilters>("All Artists"),
+  filterControls: createStandardArrFilters<LidarrFilters>("All artists"),
   aggregate: {
     basePageSize: LIDARR_PAGE_SIZE,
     initialRollup: LIDARR_INITIAL_ROLLUP,
@@ -507,9 +507,7 @@ interface LidarrAggregateBodyProps {
   readonly aggregatePageSize: number;
   readonly summary: ArrCatalogSummary;
   readonly lastUpdated: string | null;
-  readonly isAggFiltered: boolean;
   readonly onPageChange: (page: number) => void;
-  readonly onRefresh: () => void;
   readonly onRowSelect: (row: LidarrAggRow) => void;
   readonly browseMode: "list" | "icon";
   readonly iconGridRef: RefCallback<HTMLElement | null>;
@@ -529,9 +527,7 @@ function LidarrAggregateBody({
   aggregatePageSize,
   summary,
   lastUpdated,
-  isAggFiltered,
   onPageChange,
-  onRefresh,
   onRowSelect,
   browseMode,
   iconGridRef,
@@ -561,6 +557,9 @@ function LidarrAggregateBody({
           ) : null}
           <div className="arr-movie-tile__title">{name}</div>
           {lidarrArtistTileStats(artist)}
+          <div className="arr-movie-tile__quality">
+            {String(artist?.["qualityProfileName"] || "—")}
+          </div>
         </ArrCatalogIconTile>
       );
     },
@@ -571,38 +570,8 @@ function LidarrAggregateBody({
   const effectiveLoading = loading || waitingForStableEmpty;
   const summaryLine = (
     <>
-      Artist grid below: one tile or row per artist (same idea as Sonarr
-      series). Album figures are catalog rollups, not the browse rows.{" "}
-      {lastUpdated ? `(updated ${lastUpdated})` : ""}
-      <br />
-      <strong>Artists in catalog:</strong>{" "}
-      {summary.total.toLocaleString(undefined, { maximumFractionDigits: 0 })} •{" "}
-      <strong>Album catalog — available:</strong>{" "}
-      {summary.available.toLocaleString(undefined, {
-        maximumFractionDigits: 0,
-      })}{" "}
-      • <strong>Monitored:</strong>{" "}
-      {summary.monitored.toLocaleString(undefined, {
-        maximumFractionDigits: 0,
-      })}{" "}
-      • <strong>Missing:</strong>{" "}
-      {summary.missing.toLocaleString(undefined, { maximumFractionDigits: 0 })}
-      {typeof summary.rollupTotalAlbumsHint === "number" ? (
-        <>
-          {" "}
-          • <strong>Album rows (SQLite):</strong>{" "}
-          {summary.rollupTotalAlbumsHint.toLocaleString(undefined, {
-            maximumFractionDigits: 0,
-          })}
-        </>
-      ) : null}
-      {isAggFiltered && total < summary.total ? (
-        <>
-          {" "}
-          • <strong>Filtered artists:</strong>{" "}
-          {total.toLocaleString(undefined, { maximumFractionDigits: 0 })}
-        </>
-      ) : null}
+      <strong>Artists:</strong> {total.toLocaleString()}
+      {lastUpdated && <span className="hint"> · Updated {lastUpdated}</span>}
     </>
   );
 
@@ -615,7 +584,6 @@ function LidarrAggregateBody({
   return (
     <ArrCatalogStandardBody
       summaryLine={summaryLine}
-      onRefresh={onRefresh}
       loading={effectiveLoading}
       loadingHint={`Loading ${arrTypeLabel("lidarr")} library…`}
       emptyOrder="syncFirst"
@@ -680,7 +648,6 @@ function LidarrInstanceBody({
   showCatalogEmptyHint,
   onRowSelect,
   setPage,
-  refresh,
 }: LidarrInstanceBodyProps): JSX.Element {
   const columns = LIDARR_INSTANCE_COLUMNS;
   const renderIconTile = useCallback(
@@ -698,6 +665,9 @@ function LidarrInstanceBody({
         >
           <div className="arr-movie-tile__title">{name}</div>
           {lidarrArtistTileStats(artist)}
+          <div className="arr-movie-tile__quality">
+            {String(artist?.["qualityProfileName"] || "—")}
+          </div>
         </ArrCatalogIconTile>
       );
     },
@@ -707,16 +677,14 @@ function LidarrInstanceBody({
   const effectiveLoading = loading || waitingForStableEmpty;
   const summaryLine = (
     <>
-      <strong>Artists:</strong>{" "}
-      {totalItems.toLocaleString(undefined, { maximumFractionDigits: 0 })}
-      {lastUpdated ? ` (updated ${lastUpdated})` : ""}
+      <strong>Artists:</strong> {totalItems.toLocaleString()}
+      {lastUpdated && <span className="hint"> · Updated {lastUpdated}</span>}
     </>
   );
 
   return (
     <ArrCatalogStandardBody
       summaryLine={summaryLine}
-      onRefresh={refresh}
       loading={effectiveLoading}
       loadingHint="Loading…"
       emptyOrder="syncFirst"

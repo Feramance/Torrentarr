@@ -1,8 +1,6 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import type { JSX } from "react";
 import { createPortal } from "react-dom";
-import { IconImage } from "../IconImage";
-import CloseIcon from "../../icons/close.svg";
 import { safeClick, useSafeBackdropClose } from "../../utils/safeClick";
 
 interface ArrModalProps {
@@ -69,7 +67,7 @@ export function ArrModal({
             onClick={safeClick(onClose)}
             aria-label="Close"
           >
-            <IconImage src={CloseIcon} />
+            Close
           </button>
         </div>
         <div className="modal-body">{children}</div>

@@ -187,7 +187,6 @@ function useSonarrInstancePipeline(
     roundPageSize,
     globalSearchRef,
     registerSearchHandler,
-    pushToast,
     iconInstancePageSize,
     browseMode,
   } = params;
@@ -200,6 +199,7 @@ function useSonarrInstancePipeline(
   const [totalPages, setTotalPages] = useState(1);
   const [totalItems, setTotalItems] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
   const [emptyStateReady, setEmptyStateReady] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
 
@@ -267,6 +267,7 @@ function useSonarrInstancePipeline(
         );
         if (gen !== fetchGenRef.current || selectionRef.current !== category)
           return;
+        setError("");
         const resolvedPage = res.page ?? effectivePageIdx;
         const resolvedPageSize = res.page_size ?? ps;
         const total = res.total ?? (res.series ?? []).length;
@@ -305,7 +306,7 @@ function useSonarrInstancePipeline(
         pagesRef.current = next;
         if (pageChanged) {
           setPages({ ...next });
-          setLastUpdated(new Date().toLocaleTimeString());
+          setLastUpdated(new Date().toLocaleString());
         }
 
         setResponse((prevResp) => {
@@ -332,21 +333,19 @@ function useSonarrInstancePipeline(
         );
         setTotalItems((ti) => (ti === total ? ti : total));
       } catch (error) {
-        // Background Live polls must stay silent; only toast user-visible loads.
-        if (showLoading) {
-          pushToast(
+        if (gen === fetchGenRef.current && selectionRef.current === category) {
+          setError(
             error instanceof Error
               ? error.message
               : `Failed to load ${category} series`,
-            "error",
           );
+          setEmptyStateReady(true);
         }
-        if (gen === fetchGenRef.current) setEmptyStateReady(true);
       } finally {
         if (gen === fetchGenRef.current) setLoading(false);
       }
     },
-    [pushToast, roundPageSize],
+    [roundPageSize],
   );
 
   const fetchInstanceRef = useRef(fetchInstance);
@@ -522,6 +521,7 @@ function useSonarrInstancePipeline(
 
   return {
     loading,
+    error,
     emptyStateReady,
     lastUpdated,
     page,
@@ -532,8 +532,8 @@ function useSonarrInstancePipeline(
     rowsStore: store,
     rowOrder: snapshot.rowOrder,
     showCatalogEmptyHint,
-    setPage: setPagePublic,
     refresh,
+    setPage: setPagePublic,
   };
 }
 
@@ -587,7 +587,7 @@ const SONARR_INSTANCE_COLUMNS: LegacyColumnDef<SonarrSeriesGroupRow>[] = [
   },
   {
     id: "reason",
-    header: "Reason",
+    header: "Search reason",
     cell: ({ row }) => (
       <ArrReasonBadge reason={sonarrSeriesReason(row.original)} />
     ),
@@ -628,7 +628,7 @@ export const SONARR_DEFINITION: ArrCatalogDefinition<
   arrType: "sonarr",
   searchPlaceholder: "Filter series or episodes",
   initialFilters: { onlyMissing: false, reasonFilter: "all" },
-  filterControls: createStandardArrFilters<SonarrFilters>("All Episodes"),
+  filterControls: createStandardArrFilters<SonarrFilters>("All series"),
   aggregate: {
     basePageSize: SONARR_PAGE_SIZE,
     initialRollup: null,
@@ -753,9 +753,7 @@ interface SonarrAggregateBodyProps {
   readonly aggregatePageSize: number;
   readonly summary: ArrCatalogSummary;
   readonly lastUpdated: string | null;
-  readonly isAggFiltered: boolean;
   readonly onPageChange: (page: number) => void;
-  readonly onRefresh: () => void;
   readonly onRowSelect: (row: SonarrSeriesGroupRow) => void;
   readonly browseMode: "list" | "icon";
   readonly iconGridRef: RefCallback<HTMLElement | null>;
@@ -775,9 +773,7 @@ function SonarrAggregateBody({
   aggregatePageSize,
   summary,
   lastUpdated,
-  isAggFiltered,
   onPageChange,
-  onRefresh,
   onRowSelect,
   browseMode,
   iconGridRef,
@@ -820,30 +816,8 @@ function SonarrAggregateBody({
   const effectiveLoading = loading || waitingForStableEmpty;
   const summaryLine = (
     <>
-      Aggregated episodes across all instances{" "}
-      {lastUpdated ? `(updated ${lastUpdated})` : ""}
-      <br />
-      <strong>Available:</strong>{" "}
-      {summary.available.toLocaleString(undefined, {
-        maximumFractionDigits: 0,
-      })}{" "}
-      • <strong>Monitored:</strong>{" "}
-      {summary.monitored.toLocaleString(undefined, {
-        maximumFractionDigits: 0,
-      })}{" "}
-      • <strong>Missing:</strong>{" "}
-      {summary.missing.toLocaleString(undefined, {
-        maximumFractionDigits: 0,
-      })}{" "}
-      • <strong>Total Episodes:</strong>{" "}
-      {summary.total.toLocaleString(undefined, { maximumFractionDigits: 0 })}
-      {isAggFiltered && total < summary.total ? (
-        <>
-          {" "}
-          • <strong>Filtered series:</strong>{" "}
-          {total.toLocaleString(undefined, { maximumFractionDigits: 0 })}
-        </>
-      ) : null}
+      <strong>Series:</strong> {total.toLocaleString()}
+      {lastUpdated && <span className="hint"> · Updated {lastUpdated}</span>}
     </>
   );
 
@@ -856,7 +830,6 @@ function SonarrAggregateBody({
   return (
     <ArrCatalogStandardBody
       summaryLine={summaryLine}
-      onRefresh={onRefresh}
       loading={effectiveLoading}
       loadingHint={`Loading ${arrTypeLabel("sonarr")} library…`}
       emptyOrder="syncFirst"
@@ -922,27 +895,15 @@ function SonarrInstanceBody({
   showCatalogEmptyHint,
   onRowSelect,
   setPage,
-  refresh,
   filters,
 }: SonarrInstanceBodyProps): JSX.Element {
   const waitingForStableEmpty = !emptyStateReady && visibleRows.length === 0;
   const effectiveLoading = loading || waitingForStableEmpty;
-  const totalEpisodes = useMemo(
-    () => visibleRows.reduce((acc, g) => acc + g.episodes.length, 0),
-    [visibleRows],
-  );
   const isFiltered = filters.onlyMissing || filters.reasonFilter !== "all";
   const summaryLine = (
     <>
-      <strong>Series shown:</strong>{" "}
-      {visibleRows.length.toLocaleString(undefined, {
-        maximumFractionDigits: 0,
-      })}{" "}
-      • <strong>Episodes shown:</strong>{" "}
-      {totalEpisodes.toLocaleString(undefined, { maximumFractionDigits: 0 })} •{" "}
-      <strong>Series total:</strong>{" "}
-      {totalItems.toLocaleString(undefined, { maximumFractionDigits: 0 })}
-      {lastUpdated ? ` (updated ${lastUpdated})` : ""}
+      <strong>Series:</strong> {totalItems.toLocaleString()}
+      {lastUpdated && <span className="hint"> · Updated {lastUpdated}</span>}
     </>
   );
 
@@ -974,7 +935,6 @@ function SonarrInstanceBody({
   return (
     <ArrCatalogStandardBody
       summaryLine={summaryLine}
-      onRefresh={refresh}
       loading={effectiveLoading}
       loadingHint="Loading series…"
       emptyOrder="syncFirst"

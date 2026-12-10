@@ -106,7 +106,6 @@ export function useInstancePagedFetch<
     roundPageSize,
     globalSearchRef,
     registerSearchHandler,
-    pushToast,
     iconInstancePageSize,
   } = shellParams;
 
@@ -117,6 +116,7 @@ export function useInstancePagedFetch<
   const [page, setPage] = useState(0);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
   const [emptyStateReady, setEmptyStateReady] = useState(false);
   const [lastUpdated, setLastUpdated] = useState<string | null>(null);
   const [pageSize, setPageSize] = useState(adapter.basePageSize);
@@ -219,6 +219,7 @@ export function useInstancePagedFetch<
         }
         setLatestResponse(response);
         const extracted = adapter.extractPage(response);
+        setError("");
         const resolvedPage = Math.max(
           0,
           Math.floor(
@@ -258,7 +259,7 @@ export function useInstancePagedFetch<
             pagesRef.current = next;
             return next;
           });
-          setLastUpdated(new Date().toLocaleTimeString());
+          setLastUpdated(new Date().toLocaleString());
         } else if (rowsChanged) {
           setPages((prev) => {
             let next: Record<number, ReadonlyArray<TInstRow>>;
@@ -273,7 +274,7 @@ export function useInstancePagedFetch<
             pagesRef.current = next;
             return next;
           });
-          setLastUpdated(new Date().toLocaleTimeString());
+          setLastUpdated(new Date().toLocaleString());
         }
 
         setPage((p) => (p === resolvedPage ? p : resolvedPage));
@@ -284,18 +285,14 @@ export function useInstancePagedFetch<
         );
         setTotalItems((ti) => (ti === total ? ti : total));
       } catch (error) {
-        // Background Live polls must stay silent; only toast user-visible loads.
-        if (showLoading) {
-          pushToast(
+        if (gen === fetchGenRef.current && selectionRef.current === category) {
+          setError(
             error instanceof Error
               ? error.message
               : adapter.errorMessage(category),
-            "error",
           );
+          setEmptyStateReady(true);
         }
-        // Allow the empty/error UI to render — otherwise `waitingForStableEmpty`
-        // keeps the spinner forever when no successful response arrived.
-        setEmptyStateReady(true);
       } finally {
         if (visibleFetchRef.current === gen) visibleFetchRef.current = null;
         // Always clear when this is the latest generation. A background poll
@@ -308,7 +305,7 @@ export function useInstancePagedFetch<
     },
     // `useDataSync` returns a new object each render; depend on stable callbacks only.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- stable sync helpers; avoid retrigger loops
-    [adapter, syncPageRows, resetPageSync, pushToast, roundPageSize],
+    [adapter, syncPageRows, resetPageSync, roundPageSize],
   );
 
   const fetchInstanceRef = useRef(fetchInstance);
@@ -459,6 +456,7 @@ export function useInstancePagedFetch<
 
   return {
     loading,
+    error,
     emptyStateReady,
     lastUpdated,
     page,

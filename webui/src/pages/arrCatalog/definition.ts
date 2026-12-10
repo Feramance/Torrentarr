@@ -115,6 +115,7 @@ export interface ArrCatalogAggregateAdapter<
  */
 export interface ArrCatalogInstancePipelineState<TInstRow extends Hashable> {
   readonly loading: boolean;
+  readonly error: string;
   /**
    * True when the loader has enough evidence to treat an empty slice as stable.
    * Used to avoid transient warm-up flashes (`Loading -> No items -> rows`).
@@ -165,11 +166,6 @@ export interface ArrCatalogInstancePipelineParams<
   readonly registerSearchHandler: (
     handler: (term: string) => void,
   ) => () => void;
-  /** Toast push for user-facing errors. */
-  readonly pushToast: (
-    message: string,
-    kind?: "info" | "success" | "warning" | "error",
-  ) => void;
   /** Re-render trigger when icon mode page-size changes. */
   readonly iconInstancePageSize: number;
 }
@@ -211,9 +207,7 @@ export interface ArrCatalogAggregateRenderProps<
   readonly aggregatePageSize: number;
   readonly summary: ArrCatalogSummary;
   readonly lastUpdated: string | null;
-  readonly isAggFiltered: boolean;
   readonly onPageChange: (page: number) => void;
-  readonly onRefresh: () => void;
   readonly onRowSelect: (row: TAggRow) => void;
 }
 

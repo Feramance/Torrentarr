@@ -1,6 +1,4 @@
 import { useEffect, useId, useRef, type JSX, type ReactNode } from "react";
-import { IconImage } from "./IconImage";
-import CloseIcon from "../icons/close.svg";
 
 interface ConfirmDialogProps {
   title: string;
@@ -72,9 +70,9 @@ export function ConfirmDialog({
             className="btn ghost"
             onClick={onDismiss}
             disabled={busy}
-            aria-label="Close"
+            aria-label={cancelLabel === "Close" ? "Close dialog" : "Close"}
           >
-            <IconImage src={CloseIcon} />
+            Close
           </button>
         </div>
         <div className="modal-body">

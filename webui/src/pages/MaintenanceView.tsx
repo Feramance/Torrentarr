@@ -1,3 +1,5 @@
+import { EmptyState } from "../components/EmptyState";
+import { LoadingState, ViewError } from "../components/ViewFeedback";
 import type { MaintenanceSection } from "../config/settingsSections";
 import { BreakdownBar } from "../components/Statistics";
 import { CopyButton } from "../components/CopyButton";
@@ -48,6 +50,12 @@ import { validateFieldGroup } from "./config/configValidation";
 import { formatConfigSaveMessage } from "./config/configSaveResult";
 import type { FieldDefinition, ValidationError } from "./config/configTypes";
 
+const runOutcomeTone: Record<string, string> = {
+  success: "completed",
+  partial: "blocked",
+  failed: "failed",
+};
+
 const bytes = (value: number) =>
   value >= 1024 ** 3
     ? `${(value / 1024 ** 3).toFixed(1)} GiB`
@@ -55,9 +63,7 @@ const bytes = (value: number) =>
       ? `${(value / 1024 ** 2).toFixed(1)} MiB`
       : `${value.toLocaleString()} bytes`;
 const time = (value?: string | null) =>
-  value
-    ? new Date(value).toLocaleString(undefined, { timeZoneName: "short" })
-    : "—";
+  value ? new Date(value).toLocaleString() : "—";
 
 export function MaintenanceView({
   active = true,
@@ -86,6 +92,8 @@ export function MaintenanceView({
   const validationFocus = useRef<ValidationError | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [reload, setReload] = useState(0);
   const [application, setApplication] =
     useState<ConfigurationApplicationStatus>();
   const [notice, setNotice] = useState("");
@@ -159,6 +167,7 @@ export function MaintenanceView({
     void Promise.all([getConfig(), getConfigSchema()])
       .then(([document, schema]) => {
         if (cancelled || dirtyRef.current) return;
+        setLoadError("");
         configureConfigFields(schema);
         setFields(
           getClientFields().filter(
@@ -184,14 +193,16 @@ export function MaintenanceView({
         setClientId(selected);
         setDraft(structuredClone(get(document, path, {}) as ConfigDocument));
       })
-      .catch((e) => setError(String(e)));
+      .catch((e) => {
+        if (!cancelled) setLoadError(String(e));
+      });
     void refresh().catch((e) => setError(String(e)));
     return () => {
       cancelled = true;
     };
     // Reload saved settings when returning, while preserving a pending draft.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, refresh]);
+  }, [active, refresh, reload]);
   useEffect(() => {
     pendingClient.current = requestedClient?.id;
     if (
@@ -366,7 +377,7 @@ export function MaintenanceView({
   return (
     <section aria-label="Maintenance" className="maintenance-workspace">
       <div className="maintenance-workspace__body">
-        <div className="actions manage-toolbar">
+        <div className="page-toolbar manage-toolbar">
           <div className="field">
             <label htmlFor="manage-client">Torrent client</label>
             <select
@@ -383,37 +394,54 @@ export function MaintenanceView({
               ))}
             </select>
           </div>
-          <button
-            className="btn primary"
-            disabled={!loaded || !clientId || !dirty || busy || running}
-            onClick={() => void save()}
-          >
-            Save settings
-          </button>
-          <button
-            className="btn"
-            disabled={!dirty || busy}
-            onClick={() => {
-              setDraft(
-                structuredClone(
-                  get(config, clientPath(clientId), {}) as ConfigDocument,
-                ),
-              );
-              setErrors([]);
-              setNotice("");
-            }}
-          >
-            Discard changes
-          </button>
+          {section !== "Recent Runs" && (
+            <>
+              <button
+                className="btn primary"
+                disabled={!loaded || !clientId || !dirty || busy || running}
+                onClick={() => void save()}
+              >
+                Save
+              </button>
+              <button
+                className="btn"
+                disabled={!dirty || busy}
+                onClick={() => {
+                  setDraft(
+                    structuredClone(
+                      get(config, clientPath(clientId), {}) as ConfigDocument,
+                    ),
+                  );
+                  setErrors([]);
+                  setNotice("");
+                }}
+              >
+                Discard changes
+              </button>
+            </>
+          )}
         </div>
-        {dirty && (
+        {dirty && section !== "Recent Runs" && (
           <p role="status">
             Unsaved settings. Save before checking or running tools.
           </p>
         )}
-        {!loaded && !error && <p>Loading settings…</p>}
-        {loaded && !clientId && <p>No torrent clients configured.</p>}
-        {error && <p role="alert">{error}</p>}
+        {!loaded && !loadError && (
+          <LoadingState>Loading settings…</LoadingState>
+        )}
+        {loadError && (
+          <ViewError
+            message={loadError}
+            onRetry={() => {
+              setLoadError("");
+              setReload((value) => value + 1);
+            }}
+          />
+        )}
+        {loaded && !clientId && (
+          <EmptyState title="No torrent clients configured." />
+        )}
+        {error && <ViewError message={error} />}
         {notice && <p role="status">{notice}</p>}
         {application && application.state !== "applied" && (
           <p role="status">
@@ -866,16 +894,10 @@ export function MaintenanceView({
               />
             )}
             {!selectedHistory.length ? (
-              <p>No runs yet.</p>
+              <EmptyState title="No runs yet." />
             ) : (
-              <div className="table-wrap">
-                <table
-                  style={{
-                    width: "100%",
-                    minWidth: "780px",
-                    tableLayout: "fixed",
-                  }}
-                >
+              <div className="history-table-wrap">
+                <table className="history-table maintenance-runs-table">
                   <colgroup>
                     <col style={{ width: "16%" }} />
                     <col style={{ width: "10%" }} />
@@ -899,7 +921,11 @@ export function MaintenanceView({
                           {time(run.startedAt)}
                         </td>
                         <td style={{ overflowWrap: "anywhere" }}>
-                          {run.result}
+                          <span
+                            className={`history-outcome history-outcome--${runOutcomeTone[run.result] ?? "unknown"}`}
+                          >
+                            {run.result}
+                          </span>
                         </td>
                         <td>{bytes(run.bytesMoved)}</td>
                         <td>{bytes(run.bytesReclaimed ?? 0)}</td>

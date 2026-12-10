@@ -41,6 +41,8 @@ export function ShellDialog({
   className = "",
   anchor,
   preferAbove = false,
+  dismissOnOutside = true,
+  busy = false,
 }: {
   title: string;
   onClose: () => void;
@@ -48,6 +50,8 @@ export function ShellDialog({
   className?: string;
   anchor?: HTMLButtonElement;
   preferAbove?: boolean;
+  dismissOnOutside?: boolean;
+  busy?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -122,13 +126,21 @@ export function ShellDialog({
       ref={ref}
       className={`shell-dialog ${className}`}
       aria-label={title}
+      aria-busy={busy}
       popover={anchor ? "manual" : undefined}
       onCancel={(event) => {
+        if (event.target !== event.currentTarget) return;
         event.preventDefault();
-        onClose();
+        if (!busy) onClose();
       }}
       onClick={(event) => {
-        if (!anchor && event.target === event.currentTarget) onClose();
+        if (
+          !busy &&
+          dismissOnOutside &&
+          !anchor &&
+          event.target === event.currentTarget
+        )
+          onClose();
       }}
     >
       <div className="shell-dialog__heading">
@@ -142,6 +154,7 @@ export function ShellDialog({
             onClose();
           }}
           aria-label={`Close ${title}`}
+          disabled={busy}
         >
           Close
         </button>

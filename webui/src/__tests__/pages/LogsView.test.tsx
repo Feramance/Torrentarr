@@ -141,8 +141,7 @@ describe("log viewer parity", () => {
     view();
     await waitFor(() => expect(Stream.instances.length).toBe(1));
     const old = Stream.instances[0];
-    fireEvent.click(screen.getByRole("button", { name: "More" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Refresh" }));
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(Stream.instances.length).toBeGreaterThan(1));
     expect(old.close).toHaveBeenCalled();
     act(() => old.send("append", "obsolete append\n"));
@@ -159,11 +158,23 @@ describe("log viewer parity", () => {
     expect(screen.getByTestId("lazy-log")).toHaveTextContent("failed");
     expect(screen.getByTestId("lazy-log")).not.toHaveTextContent("ready");
   });
+  it("shows a zero-match state and the actual filtered line count", async () => {
+    view();
+    await screen.findByTestId("lazy-log");
+    fireEvent.click(screen.getByRole("button", { name: "WARNING" }));
+    expect(
+      screen.getByText("No loaded lines match these filters"),
+    ).toBeVisible();
+    expect(screen.getByText(/^0 of .* loaded lines$/)).toBeVisible();
+    expect(screen.queryByTestId("lazy-log")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByTestId("lazy-log")).toHaveTextContent("ready");
+  });
   it("keeps Follow independent from Live and closes streams when inactive", async () => {
     const { rerender } = view();
     await waitFor(() => expect(Stream.instances.length).toBeGreaterThan(0));
     const stream = Stream.instances.at(-1)!;
-    fireEvent.click(screen.getByLabelText("Follow"));
+    fireEvent.click(screen.getByLabelText("Follow latest"));
     expect(stream.close).not.toHaveBeenCalled();
     rerender(
       <ToastProvider>
@@ -192,7 +203,7 @@ describe("log viewer parity", () => {
     await screen.findByTestId("lazy-log");
     expect(screen.getByText(/2 loaded lines/)).toBeInTheDocument();
     expect(screen.getByText(/Earlier entries are on disk/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Load older logs/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Load older/ }));
     await waitFor(() =>
       expect(api.getLogTailJson).toHaveBeenCalledWith(
         "All.log",
@@ -265,7 +276,7 @@ it("serializes slow polls and discards their results after switching files", asy
       await vi.advanceTimersByTimeAsync(3600);
     });
     expect(api.getLogDelta).toHaveBeenCalledTimes(1);
-    fireEvent.keyDown(screen.getByLabelText("Log File"), { key: "ArrowDown" });
+    fireEvent.keyDown(screen.getByLabelText("Log file"), { key: "ArrowDown" });
     fireEvent.click(screen.getByText("Other.log"));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
@@ -361,7 +372,7 @@ it("preserves an explicitly selected historical log during rollover", async () =
     files: ["all-20261031.log", "all-20261029.log"],
   });
   fireEvent.click(screen.getByRole("button", { name: "More" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "Reload List" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Reload file list" }));
   await waitFor(() => expect(api.getLogs).toHaveBeenCalledTimes(2));
   expect(api.getLogTailJson).not.toHaveBeenCalledWith(
     "all-20261031.log",
@@ -369,7 +380,7 @@ it("preserves an explicitly selected historical log during rollover", async () =
   );
 });
 
-it("keeps background rollover discovery failures quiet", async () => {
+it("shows a retryable failure and keeps the loaded lines during background rollover discovery", async () => {
   vi.useFakeTimers();
   try {
     vi.mocked(api.getLogs).mockResolvedValue({ files: ["all-20261030.log"] });
@@ -387,9 +398,9 @@ it("keeps background rollover discovery failures quiet", async () => {
       await vi.advanceTimersByTimeAsync(15050);
     });
     expect(api.getLogs).toHaveBeenCalledTimes(2);
-    expect(
-      screen.queryByText(/Failed to refresh log list/),
-    ).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /temporarily unavailable/,
+    );
     expect(screen.getByTestId("lazy-log")).toHaveTextContent("ready");
   } finally {
     vi.useRealTimers();

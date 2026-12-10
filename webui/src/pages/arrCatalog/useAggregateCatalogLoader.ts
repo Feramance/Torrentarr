@@ -43,10 +43,6 @@ interface UseAggregateCatalogLoaderParams<
     TRollup
   >;
   readonly aggregatePageSize: number;
-  readonly pushToast: (
-    message: string,
-    kind?: "info" | "success" | "warning" | "error",
-  ) => void;
 }
 
 /**
@@ -68,6 +64,7 @@ export interface UseAggregateCatalogLoaderResult<TAggRow extends Hashable> {
   readonly rowOrder: ReadonlyArray<string>;
   readonly rowsStore: RowsStore<TAggRow>;
   readonly loading: boolean;
+  readonly error: string;
   readonly emptyStateReady: boolean;
   readonly page: number;
   readonly totalPages: number;
@@ -98,11 +95,11 @@ export function useAggregateCatalogLoader<
     initialFilters,
     adapter,
     aggregatePageSize,
-    pushToast,
   } = params;
 
   const [rows, setRows] = useState<TAggRow[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
   const [emptyStateReady, setEmptyStateReady] = useState(false);
   const [page, setPage] = useState(0);
   const [aggFilter, setAggFilter] = useState("");
@@ -210,6 +207,7 @@ export function useAggregateCatalogLoader<
         aggFetchGenRef.current += 1;
         aggActiveLoadGenRef.current = null;
         setLoading(false);
+        setError("");
         setRows([]);
         fullListSyncRef.current = createEmptyRowsSnapshot<TAggRow>();
         setSummary(adapter.initialSummary);
@@ -238,7 +236,6 @@ export function useAggregateCatalogLoader<
       const currentFilters = filtersRef.current;
       try {
         const aggregated: TAggRow[] = [];
-        let progressFirstPaint = false;
         let rollup = adapter.initialRollup;
 
         await forEachInstanceChunkedPages<TAggResp>({
@@ -266,18 +263,11 @@ export function useAggregateCatalogLoader<
             if (adapter.accumulateRollup) {
               rollup = adapter.accumulateRollup(rollup, response);
             }
-            // Do not clear loading when the first instance has total===0: other instances
-            // may still be fetching (multi-instance aggregate). Rely on first slice rows or
-            // `finally` so we never flash an empty library while work is in flight.
           },
           onSlice: (_slice, instanceLabel, response) => {
             adapter.mapSlice(response, instanceLabel, (row) => {
               aggregated.push(row);
             });
-            if (showLoading && !progressFirstPaint && aggregated.length > 0) {
-              setLoading(false);
-              progressFirstPaint = true;
-            }
           },
         });
 
@@ -285,6 +275,7 @@ export function useAggregateCatalogLoader<
           return;
         }
 
+        setError("");
         const syncResult = syncFullList(aggregated);
         const rowsChanged = syncResult.hasChanges;
 
@@ -330,23 +321,19 @@ export function useAggregateCatalogLoader<
           setAggFilter(currentSearch);
         }
 
-        if (rowsChanged || summaryChanged) {
-          setUpdated(new Date().toLocaleTimeString());
+        if (showLoading || rowsChanged || summaryChanged) {
+          setUpdated(new Date().toLocaleString());
         }
       } catch (error) {
         if (gen !== aggFetchGenRef.current) {
           return;
         }
         setEmptyStateReady(true);
-        // Background Live polls must stay silent; only toast user-visible loads.
-        if (showLoading) {
-          pushToast(
-            error instanceof Error
-              ? error.message
-              : "Failed to load aggregated catalog data",
-            "error",
-          );
-        }
+        setError(
+          error instanceof Error
+            ? error.message
+            : "Failed to load aggregated catalog data",
+        );
       } finally {
         if (aggActiveLoadGenRef.current === gen) {
           aggActiveLoadGenRef.current = null;
@@ -361,7 +348,7 @@ export function useAggregateCatalogLoader<
     // Use `syncFullList` only: avoid depending on unstable object identities that would
     // recreate this callback every render and re-fire the aggregate `useEffect`.
     // eslint-disable-next-line react-hooks/exhaustive-deps -- stable syncFullList; avoid retrigger loops
-    [adapter, instances, syncFullList, pushToast],
+    [adapter, instances, syncFullList],
   );
 
   // Trigger load when entering aggregate view or when server-side filter params change.
@@ -419,6 +406,7 @@ export function useAggregateCatalogLoader<
     rowOrder: snapshot.rowOrder,
     rowsStore: store,
     loading,
+    error,
     emptyStateReady,
     page: safePage,
     totalPages,

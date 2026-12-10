@@ -1,3 +1,10 @@
+import { EmptyState } from "../components/EmptyState";
+import { Pagination } from "../components/Pagination";
+import {
+  LoadingState,
+  RefreshButton,
+  ViewError,
+} from "../components/ViewFeedback";
 import { STATISTICS_UPDATED } from "../hooks/useStatisticsUpdates";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -671,25 +678,17 @@ function IssueDetails({
               Show all {state === "resolved" ? "resolved" : "affected"} items
             </button>
           )}
-          {loaded && page > 0 && (
-            <button
-              type="button"
-              className="btn small"
-              disabled={loading}
-              onClick={() => void load(loaded.state, page - 1)}
-            >
-              Previous page
-            </button>
-          )}
-          {loaded && page * pageSize + items.length < total && (
-            <button
-              type="button"
-              className="btn small"
-              disabled={loading}
-              onClick={() => void load(loaded.state, page + 1)}
-            >
-              Next page
-            </button>
+          {loaded && (
+            <Pagination
+              simple
+              label="Issue items"
+              currentPage={page}
+              totalPages={Math.ceil(total / pageSize)}
+              totalItems={total}
+              pageSize={pageSize}
+              loading={loading}
+              onPageChange={(next) => void load(loaded.state, next)}
+            />
           )}
           {showingResolved ? (
             <button
@@ -736,6 +735,7 @@ export function IssuesView({
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(0);
   const [data, setData] = useState<IssuesResponse>();
+  const [updatedAt, setUpdatedAt] = useState<string>();
   const [instances, setInstances] = useState<string[]>([]);
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(true);
@@ -755,40 +755,45 @@ export function IssuesView({
         Array.from(new Set([...previous, selection.instance])).sort(),
       );
   }, [selection]);
-  const load = useCallback(async () => {
-    const revision = ++request.current;
-    try {
-      const result = await getIssues({
-        category,
-        state,
-        page,
-        ...(severity ? { severity } : {}),
-        ...(instance ? { instance } : {}),
-        ...(search ? { q: search } : {}),
-      });
-      if (request.current !== revision) return;
-      if (result.available && result.total !== null) {
-        const lastPage = Math.max(
-          0,
-          Math.ceil(result.total / result.pageSize) - 1,
-        );
-        if (page > lastPage) {
-          setPage(lastPage);
-          return;
+  const load = useCallback(
+    async (manual = false) => {
+      if (manual) setLoading(true);
+      const revision = ++request.current;
+      try {
+        const result = await getIssues({
+          category,
+          state,
+          page,
+          ...(severity ? { severity } : {}),
+          ...(instance ? { instance } : {}),
+          ...(search ? { q: search } : {}),
+        });
+        if (request.current !== revision) return;
+        if (result.available && result.total !== null) {
+          const lastPage = Math.max(
+            0,
+            Math.ceil(result.total / result.pageSize) - 1,
+          );
+          if (page > lastPage) {
+            setPage(lastPage);
+            return;
+          }
+        }
+        setData(result);
+        setUpdatedAt(new Date().toLocaleString());
+        setError(undefined);
+        setLoading(false);
+      } catch {
+        if (request.current === revision) {
+          setError(
+            "Issues could not be refreshed. Previously loaded information may be stale.",
+          );
+          setLoading(false);
         }
       }
-      setData(result);
-      setError(undefined);
-      setLoading(false);
-    } catch {
-      if (request.current === revision) {
-        setError(
-          "Issues could not be refreshed. Previously loaded information may be stale.",
-        );
-        setLoading(false);
-      }
-    }
-  }, [category, state, severity, instance, search, page]);
+    },
+    [category, state, severity, instance, search, page],
+  );
   useEffect(() => {
     if (!active) return;
     let stopped = false;
@@ -895,7 +900,7 @@ export function IssuesView({
             </button>
           ))}
         </div>
-        <div className="issue-filters actions">
+        <div className="issue-filters page-toolbar">
           <label>
             Status{" "}
             <select
@@ -939,13 +944,24 @@ export function IssuesView({
               placeholder="Title, impact or subject"
             />
           </label>
-          <button
-            type="button"
-            className="btn small ghost"
-            onClick={() => void load()}
-          >
-            Refresh
-          </button>
+          {(state !== "active" || severity || instance || search) && (
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => {
+                setState("active");
+                setSeverity("");
+                setInstance("");
+                setSearch("");
+                setPage(0);
+                setData(undefined);
+                setLoading(true);
+              }}
+            >
+              Clear filters
+            </button>
+          )}
+          <RefreshButton loading={loading} onRefresh={() => void load(true)} />
         </div>
         <div
           id="issue-results"
@@ -953,9 +969,11 @@ export function IssuesView({
           aria-labelledby={`issue-tab-${category}`}
         >
           {error && (
-            <p role="alert" className="issue-unavailable">
-              {error}
-            </p>
+            <ViewError
+              message={error}
+              staleAt={data ? updatedAt : undefined}
+              onRetry={() => void load(true)}
+            />
           )}
           {data && !data.available && (
             <p role="alert" className="issue-unavailable">
@@ -997,15 +1015,17 @@ export function IssuesView({
                 <span className="muted">Pending persistence</span>
               </div>
             ))}
-          {loading && <p role="status">Loading issues…</p>}
+          {loading && !data && <LoadingState>Loading issues…</LoadingState>}
           {!loading && data?.available && !data.items.length && (
-            <p role="status">
-              {state === "active"
-                ? "No active issues match these filters."
-                : state === "dismissed"
-                  ? "No acknowledged warnings match these filters."
-                  : "No resolved issues match these filters."}
-            </p>
+            <EmptyState
+              title={
+                state === "active"
+                  ? "No active issues match these filters."
+                  : state === "dismissed"
+                    ? "No acknowledged warnings match these filters."
+                    : "No resolved issues match these filters."
+              }
+            />
           )}
           {data?.items.map((group) => (
             <div
@@ -1017,7 +1037,11 @@ export function IssuesView({
               ])}
             >
               <PersistentDetails>
-                <summary>
+                <summary className="result-disclosure">
+                  <span
+                    className="result-disclosure__chevron"
+                    aria-hidden="true"
+                  />
                   <span
                     className={`issue-severity issue-severity--${group.severity}`}
                   >
@@ -1059,32 +1083,19 @@ export function IssuesView({
               <IssueAcknowledgment group={group} state={state} refresh={load} />
             </div>
           ))}
-          {data?.available &&
-            (page > 0 || (data.total ?? 0) > data.pageSize) && (
-              <div className="actions issue-pagination">
-                {page > 0 && (
-                  <button
-                    type="button"
-                    className="btn small ghost"
-                    onClick={() => setPage((p) => p - 1)}
-                  >
-                    Previous group page
-                  </button>
-                )}
-                <span>
-                  Page {data.page + 1} · {data.total} groups
-                </span>
-                {(page + 1) * data.pageSize < (data.total ?? 0) && (
-                  <button
-                    type="button"
-                    className="btn small ghost"
-                    onClick={() => setPage((p) => p + 1)}
-                  >
-                    Next group page
-                  </button>
-                )}
-              </div>
-            )}
+          {data?.available && (
+            <Pagination
+              simple
+              label="Issue groups"
+              itemsLabel="groups"
+              currentPage={data.page}
+              totalPages={Math.ceil((data.total ?? 0) / data.pageSize)}
+              totalItems={data.total ?? 0}
+              pageSize={data.pageSize}
+              loading={loading}
+              onPageChange={setPage}
+            />
+          )}
         </div>
       </div>
     </section>

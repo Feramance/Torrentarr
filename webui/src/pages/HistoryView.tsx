@@ -1,3 +1,10 @@
+import { EmptyState } from "../components/EmptyState";
+import { LiveSwitch } from "../components/LiveSwitch";
+import {
+  LoadingState,
+  RefreshButton,
+  ViewError,
+} from "../components/ViewFeedback";
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { useInterval } from "../hooks/useInterval";
 import { useStatisticsUpdates } from "../hooks/useStatisticsUpdates";
@@ -214,17 +221,7 @@ function HistoryEntry({ entry }: { entry: WorkerHistoryEvent }) {
             dateTime={entry.timestamp}
             title={new Date(entry.timestamp).toLocaleString()}
           >
-            {new Date(entry.timestamp).toLocaleTimeString(undefined, {
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit",
-            })}
-            <span className="history-secondary">
-              {new Date(entry.timestamp).toLocaleDateString(undefined, {
-                month: "short",
-                day: "numeric",
-              })}
-            </span>
+            {new Date(entry.timestamp).toLocaleString()}
           </time>
         </td>
         <td className="history-worker">
@@ -277,7 +274,8 @@ function HistoryEntry({ entry }: { entry: WorkerHistoryEvent }) {
             aria-controls={panelId}
             onClick={() => setExpanded((value) => !value)}
           >
-            Details<span aria-hidden="true">{expanded ? "▴" : "▾"}</span>
+            {expanded ? "Hide details" : "View details"}
+            <span aria-hidden="true">{expanded ? "▴" : "▾"}</span>
           </button>
         </td>
       </tr>
@@ -503,53 +501,58 @@ export function HistoryView({
     };
   }, [active, worker, type, refresh]);
 
-  const loadLatest = useCallback(async () => {
-    const token = request.current;
-    const previous = latestResult.current;
-    if (token.cancelled || token.busy || document.hidden) return;
-    token.busy = true;
-    try {
-      const newestId = previous?.entries[0]?.id ?? 0;
-      let page = await getWorkerHistory(worker, type);
-      const workers = page.workers;
-      const incoming = [...page.entries];
-      // Drain a burst across pages before advancing the live boundary, so no actions are skipped.
-      while (
-        previous &&
-        !token.cancelled &&
-        page.nextCursor != null &&
-        page.entries.length > 0 &&
-        page.entries[page.entries.length - 1].id > newestId
-      ) {
-        if (document.hidden) return;
-        page = await getWorkerHistory(worker, type, page.nextCursor);
-        incoming.push(...page.entries);
+  const loadLatest = useCallback(
+    async (manual = false) => {
+      const token = request.current;
+      const previous = latestResult.current;
+      if (token.cancelled || token.busy || document.hidden) return;
+      token.busy = true;
+      if (manual) setLoading(true);
+      try {
+        const newestId = previous?.entries[0]?.id ?? 0;
+        let page = await getWorkerHistory(worker, type);
+        const workers = page.workers;
+        const incoming = [...page.entries];
+        // Drain a burst across pages before advancing the live boundary, so no actions are skipped.
+        while (
+          previous &&
+          !token.cancelled &&
+          page.nextCursor != null &&
+          page.entries.length > 0 &&
+          page.entries[page.entries.length - 1].id > newestId
+        ) {
+          if (document.hidden) return;
+          page = await getWorkerHistory(worker, type, page.nextCursor);
+          incoming.push(...page.entries);
+        }
+        if (token.cancelled || document.hidden) return;
+        const entries = new Map(
+          (previous?.entries ?? []).map((entry) => [entry.id, entry]),
+        );
+        for (const entry of incoming) entries.set(entry.id, entry);
+        const merged = {
+          ...(previous ?? page),
+          workers,
+          entries: [...entries.values()].sort((a, b) => b.id - a.id),
+        };
+        latestResult.current = merged;
+        setResult(merged);
+        setAvailableWorkers(workers);
+        setNewActions(
+          previous ? incoming.filter((entry) => entry.id > newestId).length : 0,
+        );
+        if (!previous) setError(false);
+        setUpdatedAt(new Date());
+        setLiveError(false);
+      } catch {
+        if (!token.cancelled) setLiveError(true);
+      } finally {
+        token.busy = false;
+        if (manual && !token.cancelled) setLoading(false);
       }
-      if (token.cancelled || document.hidden) return;
-      const entries = new Map(
-        (previous?.entries ?? []).map((entry) => [entry.id, entry]),
-      );
-      for (const entry of incoming) entries.set(entry.id, entry);
-      const merged = {
-        ...(previous ?? page),
-        workers,
-        entries: [...entries.values()].sort((a, b) => b.id - a.id),
-      };
-      latestResult.current = merged;
-      setResult(merged);
-      setAvailableWorkers(workers);
-      setNewActions(
-        previous ? incoming.filter((entry) => entry.id > newestId).length : 0,
-      );
-      if (!previous) setError(false);
-      setUpdatedAt(new Date());
-      setLiveError(false);
-    } catch {
-      if (!token.cancelled) setLiveError(true);
-    } finally {
-      token.busy = false;
-    }
-  }, [worker, type]);
+    },
+    [worker, type],
+  );
 
   useInterval(
     () => {
@@ -557,7 +560,8 @@ export function HistoryView({
     },
     active && live ? 3000 : null,
   );
-  useStatisticsUpdates(active && live, loadLatest);
+  const refreshLatest = useCallback(() => void loadLatest(), [loadLatest]);
+  useStatisticsUpdates(active && live, refreshLatest);
 
   async function loadMore() {
     const previous = latestResult.current;
@@ -597,8 +601,7 @@ export function HistoryView({
   return (
     <section className="card history-view" aria-label="History">
       <div className="card-body">
-        <div className="history-toolbar">
-          <h2>History</h2>
+        <div className="page-toolbar history-toolbar">
           <label className="field">
             Worker
             <select
@@ -629,24 +632,29 @@ export function HistoryView({
               ))}
             </select>
           </label>
-          <label className="history-live-toggle">
-            <input
-              type="checkbox"
-              checked={live}
-              onChange={(event) => setLive(event.target.checked)}
-            />
-            Live
-          </label>
-          <button
-            type="button"
-            className="btn ghost"
-            disabled={loading}
-            onClick={() =>
-              result ? void loadLatest() : setRefresh((value) => value + 1)
+          <LiveSwitch
+            label="Auto-refresh history"
+            checked={live}
+            onChange={setLive}
+          />
+          {(worker || type) && (
+            <button
+              className="btn ghost"
+              type="button"
+              onClick={() => {
+                setWorker("");
+                setType("");
+              }}
+            >
+              Clear filters
+            </button>
+          )}
+          <RefreshButton
+            loading={loading}
+            onRefresh={() =>
+              result ? void loadLatest(true) : setRefresh((value) => value + 1)
             }
-          >
-            Refresh
-          </button>
+          />
         </div>
         <div className="history-meta">
           <span
@@ -664,7 +672,7 @@ export function HistoryView({
           <span>{result?.entries.length ?? 0} loaded · newest first</span>
           {updatedAt && (
             <time dateTime={updatedAt.toISOString()}>
-              Updated {updatedAt.toLocaleTimeString()}
+              Updated {updatedAt.toLocaleString()}
             </time>
           )}
           <span role="status">
@@ -673,29 +681,32 @@ export function HistoryView({
               : ""}
           </span>
         </div>
-        {error && (
-          <p role="alert">
-            History could not be loaded.{" "}
-            <button
-              type="button"
-              className="btn small ghost"
-              onClick={() =>
-                result?.nextCursor != null
-                  ? void loadMore()
+        {(error || liveError) && (
+          <ViewError
+            message={
+              error
+                ? "History could not be loaded."
+                : "History could not be refreshed."
+            }
+            staleAt={result ? updatedAt?.toLocaleString() : undefined}
+            onRetry={() =>
+              error && result?.nextCursor != null
+                ? void loadMore()
+                : result
+                  ? void loadLatest(true)
                   : setRefresh((value) => value + 1)
-              }
-            >
-              Retry
-            </button>
-          </p>
+            }
+          />
         )}
-        {loading && <p role="status">Loading history…</p>}
+        {loading && !result && <LoadingState>Loading history…</LoadingState>}
         {result && result.entries.length === 0 && (
-          <p>
-            {worker || type
-              ? "No history matches these filters."
-              : "No worker history has been recorded yet."}
-          </p>
+          <EmptyState
+            title={
+              worker || type
+                ? "No history matches these filters."
+                : "No worker history has been recorded yet."
+            }
+          />
         )}
         {result && result.entries.length > 0 && (
           <div className="history-table-wrap">
@@ -739,7 +750,7 @@ export function HistoryView({
             disabled={loading}
             onClick={() => void loadMore()}
           >
-            Load older entries
+            Load older
           </button>
         )}
         {worker && (!type || type === "search") && (

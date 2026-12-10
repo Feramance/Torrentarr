@@ -908,11 +908,7 @@ try
 
     app.MapGet("/web/config/schema", () => Results.Ok(ConfigSchemaBuilder.Build()));
 
-    app.MapGet("/web/qbit/overview", async (HttpRequest request, TorrentarrConfig cfg, ITorrentClientRegistry qbitManager, TorrentStatisticsSnapshots snapshots, CancellationToken ct) =>
-    {
-        var instance = request.Query["instance"].FirstOrDefault();
-        return Results.Ok(await QbitOverviewBuilder.BuildAsync(cfg, qbitManager, instance, ct, snapshots));
-    });
+    app.MapQbitOverviewEndpoints();
 
     // Web Arr List
     app.MapGet("/web/arr", async (TorrentarrConfig cfg, CatalogRollupService rollups) =>

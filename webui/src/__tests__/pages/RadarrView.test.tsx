@@ -178,7 +178,7 @@ describe("Radarr catalog – centralized instance selection", () => {
     // content matching (not ARIA traversal) and is much faster. The sidebar
     // <button>Radarr HD</button> appears as soon as /web/arr responds (before
     // movies are fetched), so we don't need to wait for movie data here.
-    await screen.findByText("Total:", { exact: true });
+    await screen.findByText("Movies:", { exact: true });
     expect(
       screen.queryByRole("button", { name: /radarr hd/i }),
     ).not.toBeInTheDocument();
@@ -285,7 +285,7 @@ it("paginates, searches, filters missing movies, and opens details in the active
   expect(
     screen.queryByRole("button", { name: "Next" }),
   ).not.toBeInTheDocument();
-  fireEvent.change(screen.getByLabelText("Search Reason"), {
+  fireEvent.change(screen.getByLabelText("Search reason"), {
     target: { value: "Missing" },
   });
   await waitFor(() =>
@@ -294,7 +294,7 @@ it("paginates, searches, filters missing movies, and opens details in the active
   await waitFor(() =>
     expect(screen.queryByText("Wanted")).not.toBeInTheDocument(),
   );
-  fireEvent.change(screen.getByLabelText("Search Reason"), {
+  fireEvent.change(screen.getByLabelText("Search reason"), {
     target: { value: "all" },
   });
   fireEvent.change(screen.getByLabelText("Search"), {
@@ -317,7 +317,11 @@ it("paginates, searches, filters missing movies, and opens details in the active
     target: { value: "missing" },
   });
   await waitFor(() => expect(screen.getByText("Wanted")).toBeInTheDocument());
-  fireEvent.click(screen.getByText("Wanted").closest("tr")!);
+  fireEvent.click(
+    within(screen.getByText("Wanted").closest("tr")!).getByRole("button", {
+      name: "View details",
+    }),
+  );
   const dialog = await screen.findByRole("dialog");
   expect(within(dialog).getByText("Wanted")).toBeInTheDocument();
   expect(

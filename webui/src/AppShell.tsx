@@ -1,3 +1,4 @@
+import { LiveSwitch } from "./components/LiveSwitch";
 import {
   configSections,
   maintenanceSections,
@@ -53,7 +54,6 @@ import {
   TagMigrationPrompt,
   useTagMigration,
 } from "./components/TagMigrationPrompt";
-import { safeClick } from "./utils/safeClick";
 import {
   NAVIGATE_TAB_EVENT,
   type NavigateTabDetail,
@@ -242,7 +242,7 @@ function AppShell({
   const [maintenanceSection, setMaintenanceSection] =
     useState<MaintenanceSection>("Shared Settings");
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const focusSettingsHeading = useRef(false);
+  const focusPageHeading = useRef(false);
   const [manageDirty, setManageDirty] = useState(false);
   const [manageKey, setManageKey] = useState(0);
   const [configDestination, setConfigDestination] =
@@ -294,12 +294,10 @@ function AppShell({
           }
         });
       }
-      if (opensSettings && navigationOpen) focusSettingsHeading.current = true;
+      focusPageHeading.current = true;
       if (railSelectionPending) {
         setRailSelectionPending(false);
-        setNavCollapsed(!opensSettings);
-      } else if (opensSettings) {
-        setNavCollapsed(false);
+        setNavCollapsed(true);
       }
       setExpandedNav((current) =>
         opensSettings ? { [tabId]: true } : current[tabId] ? current : {},
@@ -318,7 +316,6 @@ function AppShell({
       activeTab,
       configDirty,
       manageDirty,
-      navigationOpen,
       markTabVisited,
       railSelectionPending,
       setSearchValue,
@@ -371,16 +368,18 @@ function AppShell({
   };
 
   useEffect(() => {
-    if (
-      !navigationOpen &&
-      (activeTab === "config" || activeTab === "maintenance") &&
-      focusSettingsHeading.current
-    ) {
-      focusSettingsHeading.current = false;
+    if (!navigationOpen && focusPageHeading.current) {
+      focusPageHeading.current = false;
       if (!document.activeElement?.closest(".config-workspace__editor"))
         headingRef.current?.focus({ preventScroll: true });
     }
-  }, [activeTab, navigationOpen, configSection, maintenanceSection]);
+  }, [
+    activeTab,
+    navigationOpen,
+    configSection,
+    maintenanceSection,
+    instanceSelections,
+  ]);
 
   // Theme is now managed by WebUIContext and applied automatically
 
@@ -870,7 +869,7 @@ function AppShell({
     if (configuredTabs.qbittorrent) {
       nextTabs.push({
         id: "qbittorrent",
-        label: "Torrent Clients",
+        label: "Torrent Overview",
         icon: QbitIcon,
       });
     }
@@ -1115,6 +1114,7 @@ function AppShell({
                         onClick={() => {
                           if (scope === "sidebar" && navCollapsed) {
                             setNavCollapsed(false);
+                            setRailSelectionPending(true);
                             setExpandedNav({ [tab.id]: true });
                           } else {
                             setExpandedNav(expanded ? {} : { [tab.id]: true });
@@ -1122,7 +1122,7 @@ function AppShell({
                         }}
                       >
                         <IconImage
-                          src={ConfigIcon}
+                          src={tab.icon}
                           className="nav-utility-icon"
                         />
                         <span className="nav-label">{tab.label}</span>
@@ -1164,35 +1164,33 @@ function AppShell({
                       type="button"
                       className={activeTab === tab.id ? "active" : ""}
                       title={tab.label}
-                      onClick={safeClick(() => {
-                        if (instances) {
-                          if (scope === "drawer" && hasChoices) {
-                            setExpandedNav((value) =>
-                              value[tab.id] ? {} : { [tab.id]: true },
-                            );
-                            return;
-                          }
-                          if (
-                            scope === "sidebar" &&
-                            hasChoices &&
-                            instances.length > 1 &&
-                            (navCollapsed || railSelectionPending)
-                          ) {
-                            setNavCollapsed(false);
-                            setRailSelectionPending(true);
-                            setExpandedNav({ [tab.id]: true });
-                            return;
-                          }
-                          selectInstance(
-                            tab.id,
-                            instances.length === 1
-                              ? instances[0]!
-                              : "aggregate",
-                          );
-                          if (hasChoices) setExpandedNav({ [tab.id]: true });
+                      aria-current={
+                        !hasChoices && activeTab === tab.id ? "page" : undefined
+                      }
+                      aria-expanded={
+                        hasChoices
+                          ? Boolean(expandedNav[tab.id]) &&
+                            !(scope === "sidebar" && navCollapsed)
+                          : undefined
+                      }
+                      aria-controls={
+                        hasChoices ? `${scope}-nav-${tab.id}` : undefined
+                      }
+                      onClick={() => {
+                        if (!hasChoices) {
+                          switchTab(tab.id);
+                          return;
                         }
-                        switchTab(tab.id);
-                      })}
+                        if (scope === "sidebar" && navCollapsed) {
+                          setNavCollapsed(false);
+                          setRailSelectionPending(true);
+                          setExpandedNav({ [tab.id]: true });
+                          return;
+                        }
+                        setExpandedNav(
+                          expandedNav[tab.id] ? {} : { [tab.id]: true },
+                        );
+                      }}
                       onMouseEnter={() => prefetchTab(tab.id)}
                       onFocus={() => prefetchTab(tab.id)}
                     >
@@ -1201,6 +1199,14 @@ function AppShell({
                         className={instances ? undefined : "nav-utility-icon"}
                       />
                       <span className="nav-label">{tab.label}</span>
+                      {hasChoices && (
+                        <span
+                          className="settings-nav-chevron"
+                          aria-hidden="true"
+                        >
+                          {expandedNav[tab.id] ? "▾" : "▸"}
+                        </span>
+                      )}
                       {tab.id === "issues" && (
                         <span
                           className="issue-count"
@@ -1214,27 +1220,12 @@ function AppShell({
                         </span>
                       )}
                     </button>
-                    {hasChoices && (
-                      <button
-                        type="button"
-                        className="nav-disclosure"
-                        aria-label={`Expand ${tab.label}`}
-                        aria-expanded={!!expandedNav[tab.id]}
-                        aria-controls={`${scope}-nav-${tab.id}`}
-                        onClick={() =>
-                          setExpandedNav((value) =>
-                            value[tab.id] ? {} : { [tab.id]: true },
-                          )
-                        }
-                      >
-                        {expandedNav[tab.id] ? "▾" : "▸"}
-                      </button>
-                    )}
                   </div>
-                  {hasChoices && expandedNav[tab.id] && (
+                  {hasChoices && (
                     <div
                       className="nav-instances"
                       id={`${scope}-nav-${tab.id}`}
+                      hidden={!expandedNav[tab.id]}
                     >
                       {(instances?.length === 1
                         ? instances
@@ -1268,7 +1259,7 @@ function AppShell({
                           }}
                         >
                           {instance === "aggregate"
-                            ? `All ${tab.label}`
+                            ? "All instances"
                             : instance}
                         </button>
                       ))}
@@ -1335,13 +1326,13 @@ function AppShell({
   const activeTabLabel = tabs.find((tab) => tab.id === activeTab)?.label;
   const pageTitle =
     activeTab === "config"
-      ? configSections[configSection]
+      ? `Settings / ${configSections[configSection]}`
       : activeTab === "maintenance"
-        ? maintenanceSection
+        ? `Maintenance / ${maintenanceSection}`
         : selectedTabInstance && selectedTabInstance !== "aggregate"
-          ? selectedTabInstance
+          ? `${activeTabLabel} / ${selectedTabInstance}`
           : activeTabLabel && (navInstances[activeTab]?.length ?? 0) > 1
-            ? `All ${activeTabLabel}`
+            ? `${activeTabLabel} / All instances`
             : activeTabLabel;
   return (
     <div
@@ -1450,25 +1441,13 @@ function AppShell({
                 Offline
               </span>
             )}
-            <div className="live-switch">
-              <span className="live-switch__label" id="live-switch-label">
-                Live
-              </span>
-              <button
-                type="button"
-                className={`live-switch__control${liveArr ? " live-switch__control--on" : ""}`}
-                role="switch"
-                aria-checked={liveArr}
-                aria-labelledby="live-switch-label"
-                title="Live queries to Arr services; local statistics refresh automatically"
-                aria-label="Live queries to Arr services; local statistics refresh automatically"
-                onClick={() => setLiveArr(!liveArr)}
-              >
-                <span className="live-switch__track" aria-hidden="true">
-                  <span className="live-switch__thumb" />
-                </span>
-              </button>
-            </div>
+            {["radarr", "sonarr", "lidarr", "readarr"].includes(activeTab) && (
+              <LiveSwitch
+                label="Live Arr queries"
+                checked={liveArr}
+                onChange={setLiveArr}
+              />
+            )}
             <button
               type="button"
               className="btn small ghost appbar__icon-button"
@@ -1491,9 +1470,7 @@ function AppShell({
           </div>
         </div>
       </header>
-      <main
-        className={`container${activeTab === "config" && (configSection === "clients" || configSection === "integrations") ? " instance-page" : ""}`}
-      >
+      <main className="container">
         <Suspense fallback={<div className="loading">Loading...</div>}>
           <div className="view-transition">
             {visitedTabs.has("issues") && (

@@ -1,3 +1,5 @@
+import { AuthFormError } from "../../components/AuthCard";
+import { LiveSwitch } from "../../components/LiveSwitch";
 import { arrTypeFromSectionName } from "../../config/arrSections";
 import type { SimpleConfigSection } from "../../config/settingsSections";
 import { requestNavigateTab } from "../../utils/navigateTab";
@@ -140,6 +142,8 @@ function ConfigModalActions({
 interface InstanceModalOptions {
   editorRef?: React.Ref<HTMLDivElement>;
   fieldSearch?: React.ReactNode;
+  onCancel?: () => void;
+  saveError?: string;
   returnFocus?: HTMLElement | null;
 }
 
@@ -165,6 +169,8 @@ export function ArrInstanceModal({
   onChange,
   onRename,
   onClose,
+  onCancel = onClose,
+  saveError,
   onSave,
   onDelete,
   overlapWarnings,
@@ -284,7 +290,7 @@ export function ArrInstanceModal({
   return (
     <ConfigModalPortal
       onDismiss={() => {
-        if (!savingModal) onClose();
+        if (!savingModal) onCancel();
       }}
       returnFocus={returnFocus}
     >
@@ -305,11 +311,11 @@ export function ArrInstanceModal({
             <button
               className="btn ghost"
               type="button"
-              onClick={safeClick(onClose)}
+              onClick={safeClick(onCancel)}
               disabled={savingModal}
               aria-label="Close"
             >
-              <IconImage src={CloseIcon} />
+              Close
             </button>
           </div>
           <div className="modal-body">
@@ -441,6 +447,11 @@ export function ArrInstanceModal({
               )}
             </div>
           )}
+          {saveError && (
+            <p className="settings-notice settings-notice--error" role="alert">
+              {saveError}
+            </p>
+          )}
           <div className="modal-footer">
             {onDelete && (
               <button
@@ -472,7 +483,7 @@ export function ArrInstanceModal({
               <button
                 className="btn ghost"
                 type="button"
-                onClick={safeClick(onClose)}
+                onClick={safeClick(onCancel)}
                 disabled={savingModal}
               >
                 Cancel
@@ -544,6 +555,8 @@ export function QbitInstanceModal({
   onChange,
   onRename,
   onClose,
+  onCancel = onClose,
+  saveError,
   onSave,
   onDelete,
   overlapWarnings,
@@ -592,7 +605,7 @@ export function QbitInstanceModal({
   return (
     <ConfigModalPortal
       onDismiss={() => {
-        if (!savingModal) onClose();
+        if (!savingModal) onCancel();
       }}
       returnFocus={returnFocus}
     >
@@ -613,11 +626,11 @@ export function QbitInstanceModal({
             <button
               className="btn ghost"
               type="button"
-              onClick={safeClick(onClose)}
+              onClick={safeClick(onCancel)}
               disabled={savingModal}
               aria-label="Close"
             >
-              <IconImage src={CloseIcon} />
+              Close
             </button>
           </div>
           <div className="modal-body config-modal__client-layout">
@@ -716,6 +729,11 @@ export function QbitInstanceModal({
               {saveBlockedReason}
             </div>
           ) : null}
+          {saveError && (
+            <p className="settings-notice settings-notice--error" role="alert">
+              {saveError}
+            </p>
+          )}
           <div className="modal-footer">
             {onDelete && (
               <button
@@ -731,7 +749,7 @@ export function QbitInstanceModal({
             <button
               className="btn ghost"
               type="button"
-              onClick={safeClick(onClose)}
+              onClick={safeClick(onCancel)}
               disabled={savingModal}
             >
               Cancel
@@ -895,19 +913,14 @@ export function SimpleConfigModal({
                         <h3 className="field-group-title">Live Settings</h3>
                         <div className="field-group-content">
                           <div className="field">
-                            <label>
-                              <input
-                                type="checkbox"
-                                checked={webUI.liveArr}
-                                onChange={(e) =>
-                                  webUI.setLiveArr(e.target.checked)
-                                }
-                              />{" "}
-                              Live updates
-                            </label>
+                            <LiveSwitch
+                              label="Live Arr queries"
+                              checked={webUI.liveArr}
+                              onChange={webUI.setLiveArr}
+                            />
                             <p className="field-description">
-                              Enable live updates for Arr catalogs and the
-                              qBittorrent overview
+                              Query Arr services directly. Local statistics
+                              refresh independently.
                             </p>
                           </div>
                           <div className="field">
@@ -1051,7 +1064,11 @@ export function SetPasswordModal({
   };
 
   return (
-    <ConfigModalPortal>
+    <ConfigModalPortal
+      onDismiss={() => {
+        if (!submitting) onClose();
+      }}
+    >
       <div className="modal-backdrop" role="presentation">
         <div
           className="modal"
@@ -1067,6 +1084,7 @@ export function SetPasswordModal({
               className="btn ghost"
               type="button"
               onClick={safeClick(onClose)}
+              disabled={submitting}
             >
               <IconImage src={CloseIcon} />
               Close
@@ -1131,19 +1149,17 @@ export function SetPasswordModal({
                     autoComplete="off"
                     value={setupToken}
                     onChange={(e) => setSetupToken(e.target.value)}
-                    placeholder="QBITRR_SETUP_TOKEN or WebUI.Token"
+                    placeholder="TORRENTARR_SETUP_TOKEN"
                   />
                   <p className="field-description">
-                    Signed-in users can change the password without this field.
-                    Otherwise provide <code>QBITRR_SETUP_TOKEN</code> or the{" "}
-                    <code>WebUI.Token</code> value from config.toml.
+                    Signed-in users can change the password without a token.
+                    When a setup token is needed, use{" "}
+                    <code>TORRENTARR_SETUP_TOKEN</code>. The{" "}
+                    <code>WebUI.Token</code> value can be used during first-run
+                    setup.
                   </p>
                 </div>
-                {error && (
-                  <div style={{ color: "var(--danger)", fontSize: "0.875rem" }}>
-                    {error}
-                  </div>
-                )}
+                {error && <AuthFormError>{error}</AuthFormError>}
                 <div
                   style={{
                     display: "flex",

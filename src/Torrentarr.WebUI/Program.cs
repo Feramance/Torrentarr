@@ -1268,12 +1268,7 @@ foreach (var prefix in new[] { "/web", "/api" })
 app.MapTorrentMaintenanceEndpoints("/web", standalone: true);
 app.MapTorrentMaintenanceEndpoints("/api", standalone: true);
 
-app.MapGet("/web/qbit/overview", async (HttpRequest request, TorrentarrConfig cfg, ITorrentClientRegistry clientRegistry, TorrentStatisticsSnapshots snapshots, CancellationToken ct) =>
-{
-    var instance = request.Query["instance"].FirstOrDefault();
-    await clientRegistry.EnsureAllConnectedAsync(cfg.GetAllTorrentClients(), ct);
-    return Results.Ok(await QbitOverviewBuilder.BuildAsync(cfg, clientRegistry, instance, ct, snapshots));
-});
+app.MapQbitOverviewEndpoints();
 
 // Radarr movies for specific category
 app.MapGet("/web/radarr/{category}/movies", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, int? page, int? pageSize, int? page_size, string? q, bool? has_file, string? reason) =>

@@ -539,6 +539,7 @@ public static class ArrCatalogEndpoints
             var (bookCounts, bookTotal) = await rollups.GetReadarrRollupsAsync(keys);
 
             var query = db.Authors.Where(a => keys.Contains(a.ArrInstance));
+            var authorTotal = await query.CountAsync();
             if (!string.IsNullOrWhiteSpace(q))
                 query = query.Where(a => a.Title != null && a.Title.Contains(q));
             if (monitored.HasValue)
@@ -593,6 +594,7 @@ public static class ArrCatalogEndpoints
                     quality_met = bookCounts.QualityMet,
                     requests = bookCounts.Requests
                 },
+                author_total = authorTotal,
                 book_total = bookTotal,
                 total,
                 page = currentPage,

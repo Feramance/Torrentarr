@@ -412,6 +412,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
   }, [activeClient, formState]);
 
   const [deleteClient, setDeleteClient] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState("");
+  const [saveNotice, setSaveNotice] = useState("");
   const [clientSaving, setClientSaving] = useState(false);
   const [activeArrKey, setActiveArrKey] = useState<string | null>(null);
   const [activeQbitKey, setActiveQbitKey] = useState<string | null>(null);
@@ -654,42 +656,6 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
   }, [onDirtyChange]);
 
   useEffect(() => {
-    const anyModalOpen = isSetPasswordOpen || confirmDisableAuth;
-    if (!active || !anyModalOpen) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        if (confirmDisableAuth) {
-          setConfirmDisableAuth(false);
-          return;
-        }
-        const target = event.target;
-        if (
-          target instanceof HTMLInputElement ||
-          target instanceof HTMLTextAreaElement ||
-          target instanceof HTMLSelectElement
-        ) {
-          return;
-        }
-        setSetPasswordOpen(false);
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [
-    active,
-    activeArrKey,
-    activeQbitKey,
-    activeClient,
-    isSettingsOpen,
-    isWebSettingsOpen,
-    isAuthSettingsOpen,
-    confirmDisableAuth,
-    isSetPasswordOpen,
-  ]);
-
-  useEffect(() => {
     if (!activeArrKey) return;
     if (!arrSections.some(([key]) => key === activeArrKey)) {
       const id = window.setTimeout(() => {
@@ -843,7 +809,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         changedKeys,
         applicationStatus,
       );
-      push(message, "success");
+      setSaveNotice(message);
 
       if (shouldRefreshMetaAfterSave(reloadType, changedKeys)) {
         try {
@@ -895,7 +861,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       });
       setPendingRenames((prev) => prunePendingRenames(prev, savedSectionKeys));
     },
-    [push],
+    [],
   );
 
   const persistPendingDelete = useCallback(async () => {
@@ -993,18 +959,21 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       sectionKey: string,
       keepProtectionOff = false,
       onValidationError?: (error: ValidationError) => void,
+      candidate?: ConfigDocument,
     ): Promise<boolean> => {
-      if (!formState) return false;
+      const draftState = candidate ?? formState;
+      if (!draftState) return false;
+      setSaveError("");
       setSavingSection(sectionKey);
       try {
         const validationErrors = validateSectionsForSave(
-          formState,
+          draftState,
           [sectionKey],
           originalConfig,
           false,
         );
         if (sectionKey === "Trackers") {
-          const rules = (formState.Trackers ?? []) as ConfigDocument[];
+          const rules = (draftState.Trackers ?? []) as ConfigDocument[];
           rules.forEach((rule, index) => {
             const path = ["Trackers", String(index)];
             const scope = trackerScope(rule);
@@ -1020,21 +989,21 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
               rule,
               path,
               {
-                root: formState,
+                root: draftState,
                 section: rule,
               },
             );
           });
         }
         if (validationErrors.length) {
-          push(formatValidationErrors(validationErrors), "error");
+          setSaveError(formatValidationErrors(validationErrors));
           if (onValidationError) onValidationError(validationErrors[0]);
           else focusFirstValidationError(validationErrors);
           return false;
         }
 
         const changes = buildSectionChanges(
-          formState,
+          draftState,
           originalConfig,
           sectionKey,
           pendingRenames,
@@ -1042,7 +1011,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         const freeSpaceField = `${sectionKey}.FreeSpace`;
         if (keepProtectionOff)
           changes[freeSpaceField] =
-            get(formState, [sectionKey, "FreeSpace"]) ?? [];
+            get(draftState, [sectionKey, "FreeSpace"]) ?? [];
         if (Object.keys(changes).length === 0) {
           push(`No changes detected for ${sectionKey}`, "info");
           return false;
@@ -1095,17 +1064,16 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         if (error instanceof ConfigApiError && error.validationErrors.length) {
           const apiErrors = validationErrorsFromApi(error.validationErrors);
           setServerValidationErrors(apiErrors);
-          push(error.message, "error");
+          setSaveError(error.message);
           if (onValidationError && apiErrors.length)
             onValidationError(apiErrors[0]);
           else focusFirstValidationError(apiErrors);
           return false;
         }
-        push(
+        setSaveError(
           error instanceof Error
             ? error.message
             : "Failed to update configuration",
-          "error",
         );
         return false;
       } finally {
@@ -1134,6 +1102,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
   ): Promise<boolean> => {
     if (!formState || clientSaving) return false;
     setClientSaving(true);
+    setSaveError("");
     const path = ["TorrentClient", name];
     try {
       const value = get(formState, path) as ConfigDocument;
@@ -1161,7 +1130,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
           errors.push(...getCategoryCrossSectionIssues(formState));
         }
         if (errors.length) {
-          push(formatValidationErrors(errors), "error");
+          setSaveError(formatValidationErrors(errors));
           focusFirstValidationError(errors);
           return false;
         }
@@ -1201,15 +1170,13 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                 result.application,
               )
             : "Configuration saved",
-        "success",
       );
       return true;
     } catch (error) {
-      push(
+      setSaveError(
         error instanceof Error
           ? error.message
           : "Unable to save torrent client",
-        "error",
       );
       return false;
     } finally {
@@ -1238,11 +1205,47 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     setActiveClient(name);
   };
 
+  const cancelInstanceEdit = (key: string, modernClient = false) => {
+    const diskKey = modernClient
+      ? key
+      : resolveSectionDiskKey(key, pendingRenames);
+    const path = modernClient ? ["TorrentClient", key] : [key];
+    const savedPath = modernClient ? path : [diskKey];
+    const savedValue = originalConfig && get(originalConfig, savedPath);
+    setFormState(
+      (previous) =>
+        previous &&
+        produce(previous, (draft) => {
+          unset(draft, path);
+          if (savedValue !== undefined) setValue(draft, savedPath, savedValue);
+          if (
+            modernClient &&
+            !originalConfig?.TorrentClient &&
+            Object.keys(draft.TorrentClient ?? {}).length === 0
+          )
+            delete draft.TorrentClient;
+        }),
+    );
+    if (!modernClient && pendingRenames.has(diskKey)) {
+      setPendingRenames((previous) => {
+        const next = new Map(previous);
+        next.delete(diskKey);
+        return next;
+      });
+    }
+    setServerValidationErrors([]);
+    setSaveError("");
+    setActiveArrKey(null);
+    setActiveQbitKey(null);
+    setActiveClient(null);
+  };
+
   const chooseEditor = (
     open: () => void,
     trigger: HTMLElement | null = null,
   ) => {
     editorTrigger.current = trigger;
+    setSaveError("");
     setActiveArrKey(null);
     setActiveQbitKey(null);
     setActiveClient(null);
@@ -1332,6 +1335,11 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
 
   const notices = (
     <>
+      {saveNotice && (
+        <p className="settings-notice" role="status">
+          {saveNotice}
+        </p>
+      )}
       {applicationNotice}
       {renameStatus && (
         <p role="status" className="settings-notice">
@@ -1360,9 +1368,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
 
   const searchField = (
     <div className="field config-field-search">
-      <label htmlFor="config-field-search">
-        Find a setting in this section
-      </label>
+      <label htmlFor="config-field-search">Find a setting</label>
       <input
         id="config-field-search"
         type="search"
@@ -1412,6 +1418,27 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
           </p>
         )}
         {notices}
+        {active && instanceSection && (
+          <div className="page-toolbar settings-add-toolbar">
+            <button
+              className="btn primary"
+              type="button"
+              aria-haspopup="dialog"
+              onClick={(event) => {
+                const trigger = event.currentTarget;
+                if (section === "clients" && clientGroups.length === 1)
+                  chooseEditor(() => addClient("qbittorrent"), trigger);
+                else {
+                  editorTrigger.current = trigger;
+                  setPickerSection(section);
+                }
+              }}
+            >
+              <IconImage src={AddIcon} alt="" />
+              {section === "clients" ? "Add torrent client" : "Add integration"}
+            </button>
+          </div>
+        )}
         <div className="config-workspace__layout">
           {section === "trackers" && (
             <TrackerSettings
@@ -1429,15 +1456,15 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
               integrationIds={arrSections
                 .filter(([name]) => Object.hasOwn(originalConfig ?? {}, name))
                 .map(([name]) => name)}
-              onChange={handleFieldChange}
-              onReplace={(rules) =>
-                handleFieldChange(["Trackers"], {} as FieldDefinition, rules)
+              onSave={(rules, onValidationError) =>
+                saveSection("Trackers", false, onValidationError, {
+                  ...formState,
+                  Trackers: rules,
+                })
               }
-              onSave={(onValidationError) =>
-                void saveSection("Trackers", false, onValidationError)
-              }
-              dirty={!equal(formState.Trackers, originalConfig?.Trackers)}
+              saveError={saveError}
               saving={savingSection === "Trackers"}
+              onOpen={() => setSaveError("")}
             />
           )}
           {section === "clients" && (
@@ -1699,6 +1726,14 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
               >
                 {searchField}
                 <ConfigFieldSearch.Provider value={fieldSearch}>
+                  {saveError && (
+                    <p
+                      className="settings-notice settings-notice--error"
+                      role="alert"
+                    >
+                      {saveError}
+                    </p>
+                  )}
                   {active && isSettingsOpen ? (
                     <SimpleConfigModal
                       inline
@@ -1794,6 +1829,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
               onChange={handleFieldChange}
               onRename={handleRenameSection}
               onClose={() => setActiveArrKey(null)}
+              onCancel={() => cancelInstanceEdit(activeArrKey)}
+              saveError={saveError}
               onSave={() => saveSection(activeArrKey)}
               onDelete={
                 /^(radarr|sonarr|lidarr|readarr)/i.test(activeArrKey)
@@ -1823,6 +1860,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
               onChange={handleFieldChange}
               onRename={handleRenameQbitSection}
               onClose={() => setActiveQbitKey(null)}
+              onCancel={() => cancelInstanceEdit(activeQbitKey)}
+              saveError={saveError}
               onSave={(keepProtectionOff) =>
                 saveSection(activeQbitKey, keepProtectionOff)
               }
@@ -1860,6 +1899,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
               onRename={() => {}}
               overlapWarnings={categoryOverlapWarnings}
               onClose={() => setActiveClient(null)}
+              onCancel={() => cancelInstanceEdit(activeClient, true)}
+              saveError={saveError}
               onSave={(keepProtectionOff) =>
                 saveClient(activeClient, false, keepProtectionOff)
               }
@@ -1871,28 +1912,6 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
             />
           ) : null}
         </ConfigFieldSearch.Provider>
-      )}
-      {active && instanceSection && (
-        <div className="instance-add-bar">
-          <button
-            className="btn primary instance-add-button"
-            type="button"
-            aria-label="Add Instance"
-            title="Add Instance"
-            aria-haspopup="dialog"
-            onClick={(event) => {
-              const trigger = event.currentTarget;
-              if (section === "clients" && clientGroups.length === 1)
-                chooseEditor(() => addClient("qbittorrent"), trigger);
-              else {
-                editorTrigger.current = trigger;
-                setPickerSection(section);
-              }
-            }}
-          >
-            <IconImage src={AddIcon} alt="" />
-          </button>
-        </div>
       )}
       {active && pickerSection && (
         <ShellDialog

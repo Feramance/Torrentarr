@@ -241,17 +241,25 @@ export interface TransferHistoryResponse {
 
 export interface QbitOverviewResponse {
   summaries?: QbitActivitySummary[];
-  observations?: Record<
-    string,
-    {
-      observedAt: string | null;
-      error: string | null;
-      scanIntervalSeconds: number;
-    }
-  >;
+  matchingSummaries?: QbitActivitySummary[];
+  observations?: Record<string, QbitObservation>;
   instances: string[];
   categories: QbitOverviewCategory[];
   ready: boolean;
+}
+
+export interface QbitObservation {
+  observedAt: string | null;
+  error: string | null;
+  scanIntervalSeconds: number;
+}
+
+export interface QbitTorrentPage {
+  torrents: QbitTorrentOverview[];
+  total: number;
+  page: number;
+  pageSize: number;
+  observation: QbitObservation;
 }
 
 export type QbitOverviewTorrent = QbitTorrentOverview;
@@ -505,6 +513,7 @@ export interface ReadarrAuthorEntry {
 export interface ReadarrAuthorsResponse {
   category: string;
   counts: ReadarrCounts;
+  author_total?: number;
   book_total?: number;
   total: number;
   page: number;

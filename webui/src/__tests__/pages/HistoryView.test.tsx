@@ -84,7 +84,7 @@ describe("HistoryView", () => {
       });
     render(<HistoryView active />);
     await userEvent.click(
-      await screen.findByRole("button", { name: "Load older entries" }),
+      await screen.findByRole("button", { name: "Load older" }),
     );
     expect(await screen.findByText("Older search")).toBeInTheDocument();
     expect(screen.getByText("Example movie")).toBeInTheDocument();
@@ -131,7 +131,7 @@ describe("HistoryView", () => {
     render(<HistoryView active />);
     await screen.findByText("Movie updated");
     await userEvent.click(
-      screen.getByRole("button", { name: "Details", exact: true }),
+      screen.getByRole("button", { name: "View details", exact: true }),
     );
     expect(screen.getByText("Observed catalog change")).toBeInTheDocument();
     const panel = screen.getByRole("region", {
@@ -179,14 +179,12 @@ it("loads new actions live, drains multi-page bursts, preserves older rows and o
   render(<HistoryView active />);
   const originalRow = (await screen.findByText("Search 3")).closest("tr")!;
   const expanded = within(originalRow).getByRole("button", {
-    name: "Details",
+    name: "View details",
     exact: true,
   });
   await userEvent.click(expanded);
   expect(expanded).toHaveAttribute("aria-expanded", "true");
-  await userEvent.click(
-    screen.getByRole("button", { name: "Load older entries" }),
-  );
+  await userEvent.click(screen.getByRole("button", { name: "Load older" }));
   expect(await screen.findByText("Search 2")).toBeInTheDocument();
   await act(async () => tick());
   expect(await screen.findByText("Search 8")).toBeInTheDocument();
@@ -196,7 +194,10 @@ it("loads new actions live, drains multi-page bursts, preserves older rows and o
     .getByText("Search 3", { selector: ".history-summary-text" })
     .closest("tr")!;
   expect(
-    within(preservedRow).getByRole("button", { name: "Details", exact: true }),
+    within(preservedRow).getByRole("button", {
+      name: "Hide details",
+      exact: true,
+    }),
   ).toBe(expanded);
   expect(expanded).toHaveAttribute("aria-expanded", "true");
   expect(
@@ -216,9 +217,7 @@ it("loads new actions live, drains multi-page bursts, preserves older rows and o
     "Search 3",
     "Search 2",
   ]);
-  await userEvent.click(
-    screen.getByRole("button", { name: "Load older entries" }),
-  );
+  await userEvent.click(screen.getByRole("button", { name: "Load older" }));
   expect(await screen.findByText("Search 1")).toBeInTheDocument();
   expect(getHistory).toHaveBeenLastCalledWith("", "", 2);
 });
@@ -241,7 +240,7 @@ it("pauses live requests when hidden, inactive, or disabled and catches up on vi
   });
   expect(await screen.findByText("New after visibility")).toBeInTheDocument();
   await userEvent.click(
-    screen.getByRole("checkbox", { name: "Live", exact: true }),
+    screen.getByRole("switch", { name: "Auto-refresh history", exact: true }),
   );
   const calls = getHistory.mock.calls.length;
   await act(async () => {
@@ -250,7 +249,7 @@ it("pauses live requests when hidden, inactive, or disabled and catches up on vi
   expect(getHistory).toHaveBeenCalledTimes(calls);
   expect(screen.getByText("Live paused")).toBeInTheDocument();
   await userEvent.click(
-    screen.getByRole("checkbox", { name: "Live", exact: true }),
+    screen.getByRole("switch", { name: "Auto-refresh history", exact: true }),
   );
   rerender(<HistoryView active={false} />);
   await act(async () => tick());
@@ -347,7 +346,7 @@ it("uses readable columns and a far-right Details button with structured changes
   expect(within(row).getByText("Catalog change")).toBeVisible();
   const button = within(row.lastElementChild as HTMLElement).getByRole(
     "button",
-    { name: "Details", exact: true },
+    { name: "View details", exact: true },
   );
   expect(button).toHaveAttribute("aria-expanded", "false");
   expect(screen.queryByText("Previous value")).not.toBeInTheDocument();
@@ -421,7 +420,7 @@ it("renders profile changes, lists and nested parameters as structured data", as
   render(<HistoryView active />);
   await screen.findByText(entry.summary);
   await userEvent.click(
-    screen.getByRole("button", { name: "Details", exact: true }),
+    screen.getByRole("button", { name: "View details", exact: true }),
   );
   const panel = screen.getByRole("region", {
     name: `Details for ${entry.summary}`,
@@ -448,7 +447,7 @@ it("automatically recovers an initial loading failure without fetching all retai
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   expect(getHistory).toHaveBeenCalledTimes(2);
   expect(
-    screen.getByRole("button", { name: "Load older entries" }),
+    screen.getByRole("button", { name: "Load older" }),
   ).toBeInTheDocument();
 });
 
@@ -492,7 +491,7 @@ it("renders structured dependency evidence while retaining the recorded outcome"
   render(<HistoryView active />);
   await screen.findByText("Example movie");
   await userEvent.click(
-    screen.getByRole("button", { name: "Details", exact: true }),
+    screen.getByRole("button", { name: "View details", exact: true }),
   );
   expect(screen.getByText("Failure diagnosis")).toBeVisible();
   expect(screen.getByText("Completion is unconfirmed")).toBeVisible();

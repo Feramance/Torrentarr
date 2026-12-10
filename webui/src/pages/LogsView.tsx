@@ -1,3 +1,10 @@
+import { EmptyState } from "../components/EmptyState";
+import { LiveSwitch } from "../components/LiveSwitch";
+import {
+  LoadingState,
+  RefreshButton,
+  ViewError,
+} from "../components/ViewFeedback";
 import {
   useCallback,
   useEffect,
@@ -28,7 +35,6 @@ import Select from "react-select";
 import { getSelectStyles } from "../config/reactSelectTheme";
 import RefreshIcon from "../icons/refresh-arrow.svg";
 import DownloadIcon from "../icons/download.svg";
-import LiveIcon from "../icons/live-streaming.svg";
 
 interface LogsViewProps {
   active: boolean;
@@ -101,6 +107,9 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
   const [forcePoll, setForcePoll] = useState(false);
   const [offsetFromEnd, setOffsetFromEnd] = useState(0);
   const [loadingList, setLoadingList] = useState(false);
+  const [listError, setListError] = useState("");
+  const [contentError, setContentError] = useState("");
+  const [searchError, setSearchError] = useState("");
   const [loadingContent, setLoadingContent] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMoreAbove, setHasMoreAbove] = useState(true);
@@ -240,38 +249,35 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
     [],
   );
 
-  const loadList = useCallback(
-    async (background = false) => {
-      if (!background) setLoadingList(true);
-      try {
-        const data = await getLogs();
-        const list = (data.files ?? []).map((file) =>
-          typeof file === "string" ? file : file.name,
-        );
-        setFiles(list);
-        if (list.length) {
-          setSelected((prev) => {
-            const aggregate = newestAggregate(list);
-            if (followAggregateRef.current && aggregate) return aggregate;
-            if (prev && list.includes(prev)) {
-              return prev;
-            }
-            return (
-              aggregate ?? list.find((file) => file === "All.log") ?? list[0]
-            );
-          });
-        } else {
-          setSelected("");
-        }
-      } catch (error) {
-        if (!background)
-          push(describeError(error, "Failed to refresh log list"), "error");
-      } finally {
-        if (!background) setLoadingList(false);
+  const loadList = useCallback(async (background = false) => {
+    if (!background) setLoadingList(true);
+    try {
+      const data = await getLogs();
+      const list = (data.files ?? []).map((file) =>
+        typeof file === "string" ? file : file.name,
+      );
+      setFiles(list);
+      setListError("");
+      if (list.length) {
+        setSelected((prev) => {
+          const aggregate = newestAggregate(list);
+          if (followAggregateRef.current && aggregate) return aggregate;
+          if (prev && list.includes(prev)) {
+            return prev;
+          }
+          return (
+            aggregate ?? list.find((file) => file === "All.log") ?? list[0]
+          );
+        });
+      } else {
+        setSelected("");
       }
-    },
-    [push],
-  );
+    } catch (error) {
+      setListError(describeError(error, "Failed to refresh log list"));
+    } finally {
+      if (!background) setLoadingList(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (!active) return;
@@ -322,6 +328,7 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
       closeStream();
       setTailReady(0);
       if (showLoading) setLoadingContent(true);
+      setContentError("");
       try {
         const pending = pendingMatchRef.current;
         if (pending && pending.file === selected) {
@@ -360,7 +367,7 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
         if (selectedRef.current !== selected || windowEpoch.current !== epoch)
           return;
         setTailReady(0);
-        push(describeError(error, `Failed to read ${selected}`), "error");
+        setContentError(describeError(error, `Failed to read ${selected}`));
       } finally {
         if (
           showLoading &&
@@ -370,7 +377,7 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
           setLoadingContent(false);
       }
     },
-    [selected, applyPayload, push, closeStream],
+    [selected, applyPayload, closeStream],
   );
 
   const loadMoreAbove = useCallback(async () => {
@@ -639,7 +646,7 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
     });
   }, []);
 
-  const filteredText = useMemo(() => {
+  const filteredLines = useMemo(() => {
     let currentLevel: string | undefined;
     const filtered = lines.filter((line) => {
       currentLevel = logLevel(line) ?? currentLevel;
@@ -650,13 +657,15 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
           : lineMatchesLevel(line, levelFilters))
       );
     });
-    return filtered.join("\n");
+    return filtered;
   }, [lines, levelFilters]);
+  const filteredText = filteredLines.join("\n");
 
   const runServerSearch = useCallback(async () => {
     if (!selected || !searchQuery.trim()) return;
     const epoch = windowEpoch.current;
     setSearching(true);
+    setSearchError("");
     setShowSearchPanel(true);
     try {
       const result = await searchLogs(selected, searchQuery, {
@@ -668,15 +677,13 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
         return;
       setSearchMatches(result.matches);
       setSearchTruncated(result.truncated);
-      if (result.matches.length === 0) {
-        push("No matches found", "info");
-      }
     } catch (error) {
-      push(describeError(error, "Search failed"), "error");
+      if (selectedRef.current === selected && windowEpoch.current === epoch)
+        setSearchError(describeError(error, "Search failed"));
     } finally {
       setSearching(false);
     }
-  }, [selected, searchQuery, includeRotated, push]);
+  }, [selected, searchQuery, includeRotated]);
 
   const openSearchMatch = useCallback(
     async (match: LogSearchMatch) => {
@@ -713,12 +720,6 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
     [selected, applyPayload, closeStream, push],
   );
 
-  const liveButtonLabel = liveUpdates
-    ? atTailWindow
-      ? "Live"
-      : "Paused"
-    : "Paused";
-
   const viewerText = useMemo(
     () => colourLog(filteredText || " ", isDark),
     [filteredText, isDark],
@@ -732,9 +733,9 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
   return (
     <section className="card logs-view" aria-label="Logs">
       <div className="card-body logs-view__body">
-        <div className="logs-toolbar">
+        <div className="logs-toolbar page-toolbar">
           <div className="logs-toolbar__file field">
-            <label htmlFor="logs-file-select">Log File</label>
+            <label htmlFor="logs-file-select">Log file</label>
             <Select
               inputId="logs-file-select"
               options={files.map((f) => ({ value: f, label: f }))}
@@ -752,28 +753,18 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
             />
           </div>
           <div className="logs-toolbar__actions">
-            <button
-              type="button"
-              className={`btn ${liveUpdates ? "" : "ghost"}`}
-              onClick={() => setLiveUpdates((v) => !v)}
-              title="Toggle live updates"
-              aria-pressed={liveUpdates}
-            >
-              <IconImage src={LiveIcon} />
-              <span
-                className={`logs-live-dot ${
-                  liveUpdates && atTailWindow ? "logs-live-dot--on" : ""
-                }`}
-              />
-              {liveButtonLabel}
-            </button>
+            <LiveSwitch
+              label="Stream logs"
+              checked={liveUpdates}
+              onChange={setLiveUpdates}
+            />
             <label className="hint inline logs-toolbar__check">
               <input
                 type="checkbox"
                 checked={follow}
                 onChange={(event) => setFollow(event.target.checked)}
               />
-              <span>Follow</span>
+              <span>Follow latest</span>
             </label>
             <button
               type="button"
@@ -827,33 +818,26 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
                     disabled={loadingList}
                   >
                     <IconImage src={RefreshIcon} />
-                    Reload List
-                  </button>
-                  <button
-                    type="button"
-                    className="btn small ghost"
-                    role="menuitem"
-                    onClick={() => {
-                      handleRefreshLogs();
-                      setShowMoreMenu(false);
-                    }}
-                    disabled={!selected || loadingContent}
-                  >
-                    <IconImage src={RefreshIcon} />
-                    Refresh
+                    Reload file list
                   </button>
                 </div>
               ) : null}
             </div>
           </div>
+          <RefreshButton
+            loading={loadingContent}
+            disabled={!selected}
+            onRefresh={handleRefreshLogs}
+          />
         </div>
 
         <div className="logs-toolbar__meta hint">
           <span>{selected || "No file"}</span>
           <span>·</span>
           <span>
-            {lines.length.toLocaleString()} loaded lines
-            {levelFilters.size > 0 ? " (filtered)" : ""}
+            {levelFilters.size > 0
+              ? `${filteredLines.length.toLocaleString()} of ${lines.length.toLocaleString()} loaded lines`
+              : `${lines.length.toLocaleString()} loaded lines`}
           </span>
           {hasMoreAbove && (
             <span>
@@ -869,6 +853,23 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
           )}
         </div>
 
+        {liveUpdates && !atTailWindow && (
+          <p className="hint" role="status">
+            Streaming is paused while viewing older lines.
+          </p>
+        )}
+        {listError && (
+          <ViewError message={listError} onRetry={() => void loadList()} />
+        )}
+        {contentError && (
+          <ViewError message={contentError} onRetry={handleRefreshLogs} />
+        )}
+        {searchError && (
+          <ViewError
+            message={searchError}
+            onRetry={() => void runServerSearch()}
+          />
+        )}
         <div
           className="logs-level-chips"
           role="group"
@@ -901,20 +902,23 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
 
         {!related?.runId && (
           <div className="logs-search-bar">
-            <input
-              className="logs-search-input"
-              type="search"
-              placeholder="Search log file on server…"
-              title="Server-side search across the selected log file (and rotated files if enabled). Use the viewer's find control to search loaded lines only."
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  void runServerSearch();
-                }
-              }}
-              disabled={!selected}
-            />
+            <label className="field toolbar-search">
+              Search file
+              <input
+                className="logs-search-input"
+                type="search"
+                placeholder="Search log file on server…"
+                title="Server-side search across the selected log file (and rotated files if enabled). Use the viewer's find control to search loaded lines only."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    void runServerSearch();
+                  }
+                }}
+                disabled={!selected}
+              />
+            </label>
             <label className="hint inline logs-toolbar__check">
               <input
                 type="checkbox"
@@ -976,7 +980,8 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
         {(related?.runId ? displayedMatches.length > 0 : showSearchPanel) && (
           <div className="logs-search-results">
             {displayedMatches.length === 0 ? (
-              <div className="hint">No search results</div>
+              !searching &&
+              !searchError && <EmptyState title="No search results" />
             ) : (
               <>
                 {!related && searchTruncated && (
@@ -1010,32 +1015,10 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
         )}
 
         <div className="logs-viewer">
-          {loadingContent && (
-            <div className="logs-viewer__overlay">
-              <span className="spinner" />
-              Loading logs…
-            </div>
+          {(loadingContent || loadingList) && !lines.length && (
+            <LoadingState>Loading logs…</LoadingState>
           )}
-          {hasMoreAbove && lines.length > 0 && (
-            <div className="logs-viewer__older">
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={() => void loadMoreAbove()}
-                disabled={loadingMore}
-              >
-                {loadingMore ? (
-                  <>
-                    <span className="spinner" />
-                    Loading…
-                  </>
-                ) : (
-                  "Load older logs"
-                )}
-              </button>
-            </div>
-          )}
-          {lines.length > 0 || loadingContent ? (
+          {filteredLines.length > 0 ? (
             <div className="logs-viewer__lazy">
               <LazyLog
                 key={`${lazyLogEpoch}-${selected}`}
@@ -1043,6 +1026,9 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
                 follow={follow}
                 enableSearch
                 enableSearchNavigation
+                internacionalization={{
+                  searchBar: { searchPlaceholder: "Find in loaded lines" },
+                }}
                 caseInsensitive
                 selectableLines
                 extraLines={1}
@@ -1058,10 +1044,38 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
               />
             </div>
           ) : (
-            <div className="logs-viewer__empty">
-              {selected
-                ? "This log file is empty."
-                : "Select a log file to view…"}
+            !loadingContent &&
+            !loadingList &&
+            !contentError &&
+            !listError && (
+              <EmptyState
+                title={
+                  lines.length > 0
+                    ? "No loaded lines match these filters"
+                    : selected
+                      ? "This log file is empty."
+                      : "Select a log file to view."
+                }
+              />
+            )
+          )}
+          {hasMoreAbove && lines.length > 0 && (
+            <div className="logs-viewer__older">
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => void loadMoreAbove()}
+                disabled={loadingMore}
+              >
+                {loadingMore ? (
+                  <>
+                    <span className="spinner" />
+                    Loading…
+                  </>
+                ) : (
+                  "Load older"
+                )}
+              </button>
             </div>
           )}
         </div>

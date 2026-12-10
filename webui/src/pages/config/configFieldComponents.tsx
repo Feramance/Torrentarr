@@ -3,14 +3,7 @@ import { useContext } from "react";
 import { ConfigFieldSearch } from "./ConfigFieldSearch";
 import { SharedFileFilterPreview } from "../../components/SharedFileFilterPreview";
 import { ConfigCollectionEditor } from "./ConfigCollectionEditor";
-import React, {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type JSX,
-} from "react";
+import React, { useEffect, useMemo, useRef, useState, type JSX } from "react";
 import ReactMarkdown from "react-markdown";
 import Select from "react-select";
 import { getToken } from "../../api/client";
@@ -945,64 +938,6 @@ export function FieldGroup({
   }
 
   return <div className="field-grid">{renderedFields}</div>;
-}
-
-export function TrackerCard({
-  title,
-  onClose,
-  children,
-  fields,
-  state,
-  basePath,
-  onChange,
-  onDelete,
-}: {
-  title: string;
-  onClose: () => void;
-  children?: React.ReactNode;
-  fields: FieldDefinition[];
-  state: ConfigDocument | null;
-  basePath: string[];
-  onChange: (path: string[], def: FieldDefinition, value: unknown) => void;
-  onDelete: () => void;
-}): JSX.Element {
-  // state is the individual tracker object, so read with basePath=[]
-  // but onChange needs the full basePath to update the correct location in formState
-  const wrappedOnChange = useCallback(
-    (path: string[], def: FieldDefinition, value: unknown) => {
-      onChange([...basePath, ...path], def, value);
-    },
-    [basePath, onChange],
-  );
-  return (
-    <section className="card tracker-card">
-      <header className="card-header">
-        <h4>{title}</h4>
-        <button className="btn ghost" type="button" onClick={onClose}>
-          Close
-        </button>
-        <button
-          className="btn danger ghost"
-          type="button"
-          aria-label={`Remove ${title}`}
-          onClick={onDelete}
-        >
-          <IconImage src={DeleteIcon} />
-        </button>
-      </header>
-      <div className="card-body">
-        {children}
-        <FieldGroup
-          title={null}
-          fields={fields}
-          state={state}
-          basePath={[]}
-          sectionKey={basePath.join(".")}
-          onChange={wrappedOnChange}
-        />
-      </div>
-    </section>
-  );
 }
 
 export interface SectionNameFieldProps {

@@ -26,6 +26,8 @@ import type {
   LogSearchResponse,
   LogTailPayload,
   QbitOverviewResponse,
+  QbitTorrentPage,
+  QbitTorrentOverview,
   ConfigSchemaResponse,
   TorrentClientInfo,
   MaintenanceOperation,
@@ -327,9 +329,9 @@ async function fetchJson<T>(
   input: RequestInfo | URL,
   init?: RequestInit,
 ): Promise<T> {
-  // Only deduplicate GET requests (safe to share)
+  // Abortable requests belong to the caller that owns their signal.
   const method = init?.method || "GET";
-  if (method === "GET") {
+  if (method === "GET" && !init?.signal) {
     const key = createRequestKey(input, init);
     const path = extractRequestPath(input);
     const ttlMs = resolveGetTtlMs(path);
@@ -493,9 +495,12 @@ export async function getQbitCategories(): Promise<QbitCategoriesResponse> {
 
 export async function getQbitOverview(
   instance?: string,
+  options?: { summaryOnly: boolean; search?: string },
 ): Promise<QbitOverviewResponse> {
   const params = new URLSearchParams();
   if (instance) params.set("instance", instance);
+  if (options?.summaryOnly) params.set("summary_only", "true");
+  if (options?.search) params.set("q", options.search);
   const query = params.toString();
   const data = await fetchJson<QbitOverviewResponse>(
     `/web/qbit/overview${query ? `?${query}` : ""}`,
@@ -505,17 +510,43 @@ export async function getQbitOverview(
     categories: data.categories.map((cat) => ({
       ...cat,
       qbitInstance: cat.qbitInstance ?? cat.instance ?? "",
-      torrents: cat.torrents.map((t) => ({
-        ...t,
-        tags: Array.isArray(t.tags)
-          ? t.tags
-          : String(t.tags ?? "")
-              .split(",")
-              .map((tag) => tag.trim())
-              .filter(Boolean),
-      })),
+      torrents: cat.torrents.map(normalizeQbitTorrent),
     })),
   };
+}
+
+function normalizeQbitTorrent(
+  torrent: QbitTorrentOverview,
+): QbitTorrentOverview {
+  return {
+    ...torrent,
+    tags: Array.isArray(torrent.tags)
+      ? torrent.tags
+      : String(torrent.tags ?? "")
+          .split(",")
+          .map((tag) => tag.trim())
+          .filter(Boolean),
+  };
+}
+
+export async function getQbitTorrentPage(
+  instance: string,
+  category: string,
+  page: number,
+  search: string,
+  signal?: AbortSignal,
+): Promise<QbitTorrentPage> {
+  const params = new URLSearchParams({
+    instance,
+    category,
+    page: String(page),
+    q: search,
+  });
+  const result = await fetchJson<QbitTorrentPage>(
+    `/web/qbit/overview/torrents?${params}`,
+    { signal },
+  );
+  return { ...result, torrents: result.torrents.map(normalizeQbitTorrent) };
 }
 
 export async function getConfigSchema(): Promise<ConfigSchemaResponse> {

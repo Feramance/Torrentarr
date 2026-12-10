@@ -117,7 +117,7 @@ it("reopens after partial migration and retries only the refreshed remaining tag
   fireEvent.click(await screen.findByRole("button", { name: "Migrate tags" }));
   expect(migrate).toHaveBeenCalledWith([client]);
   await screen.findByText("Migration queued", { selector: "p" });
-  fireEvent.click(screen.getByText("Close", { selector: "button" }));
+  fireEvent.click(screen.getByRole("button", { name: "Close", exact: true }));
   expect(screen.queryByRole("dialog")).toBeNull();
 
   const alert = await screen.findByRole("alert", {}, { timeout: 2000 });
@@ -222,7 +222,7 @@ it("reopens from the current inventory when the job status expires", async () =>
   render(prompt());
   fireEvent.click(await screen.findByRole("button", { name: "Migrate tags" }));
   await screen.findByText("Migration queued", { selector: "p" });
-  fireEvent.click(screen.getByText("Close", { selector: "button" }));
+  fireEvent.click(screen.getByRole("button", { name: "Close", exact: true }));
   const alert = await screen.findByRole("alert", {}, { timeout: 2000 });
   expect(alert).toHaveTextContent("The migration status expired");
   expect(screen.getByRole("button", { name: "Retry migration" })).toBeEnabled();
