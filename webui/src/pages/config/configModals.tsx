@@ -152,7 +152,7 @@ export interface ArrInstanceModalProps extends InstanceModalOptions {
   diskKey?: string;
   state: ConfigDocument | ConfigDocument[keyof ConfigDocument] | null;
   onChange: (path: string[], def: FieldDefinition, value: unknown) => void;
-  onRename: (oldName: string, newName: string) => void;
+  onRename: (oldName: string, newName: string) => string | void;
   onClose: () => void;
   onSave: () => Promise<boolean>;
   onDelete?: () => void;
@@ -190,8 +190,7 @@ export function ArrInstanceModal({
     torrentFields,
     seedingFields,
   } = getArrFieldSets(keyName);
-  const { push } = useToast();
-
+  const [nameError, setNameError] = useState("");
   const [savingModal, setSavingModal] = useState(false);
   const uri = get(state, ["URI"]) as string | undefined;
   const apiKey = get(state, ["APIKey"]) as string | undefined;
@@ -258,14 +257,16 @@ export function ArrInstanceModal({
     return outcome.success;
   }
 
+  const blockedReason =
+    nameError ||
+    (validationErrors.length || saveDisabled
+      ? saveBlockedReason ||
+        formatValidationErrors(validationErrors) ||
+        "Fix validation errors to save."
+      : "");
   const handleSave = async () => {
     if (savingModal || testing) return;
-    if (validationErrors.length || saveDisabled) {
-      const message =
-        saveBlockedReason ||
-        formatValidationErrors(validationErrors) ||
-        "Fix validation errors to save";
-      push(message, "error");
+    if (blockedReason) {
       focusFirstValidationError(validationErrors);
       return;
     }
@@ -333,6 +334,7 @@ export function ArrInstanceModal({
                   onChange([keyName, ...path], def, value)
                 }
                 onRenameSection={onRename}
+                onNameError={setNameError}
                 sectionKey={keyName}
                 validationErrors={validationErrors}
               />
@@ -431,9 +433,9 @@ export function ArrInstanceModal({
               validationErrors={validationErrors}
             />
           </div>
-          {(validationErrors.length || saveDisabled) && saveBlockedReason ? (
+          {blockedReason ? (
             <div className="modal-footer-note" role="status">
-              {saveBlockedReason}
+              {blockedReason}
             </div>
           ) : null}
           {result && (
@@ -493,11 +495,7 @@ export function ArrInstanceModal({
                 type="button"
                 onClick={() => void handleSave()}
                 disabled={savingModal || testing}
-                title={
-                  validationErrors.length || saveDisabled
-                    ? saveBlockedReason || "Fix validation errors to save"
-                    : undefined
-                }
+                title={blockedReason || undefined}
               >
                 <IconImage src={SaveIcon} />
                 {savingModal ? "Saving..." : "Save"}
@@ -536,7 +534,7 @@ export interface QbitInstanceModalProps extends InstanceModalOptions {
   fields?: FieldDefinition[];
   state: ConfigDocument | ConfigDocument[keyof ConfigDocument] | null;
   onChange: (path: string[], def: FieldDefinition, value: unknown) => void;
-  onRename: (oldName: string, newName: string) => void;
+  onRename: (oldName: string, newName: string) => string | void;
   onClose: () => void;
   onSave: (keepProtectionOff?: boolean) => Promise<boolean>;
   onDelete?: () => void;
@@ -567,7 +565,7 @@ export function QbitInstanceModal({
   returnFocus,
   validationErrors = [],
 }: QbitInstanceModalProps): JSX.Element {
-  const { push } = useToast();
+  const [nameError, setNameError] = useState("");
   const [savingModal, setSavingModal] = useState(false);
   const monitors: unknown = get(state, "FreeSpace");
   const migrationNotices: unknown = get(state, "Migration.Notices");
@@ -582,14 +580,16 @@ export function QbitInstanceModal({
     ) &&
     !(Array.isArray(monitors) && monitors.some((monitor) => monitor?.Enabled));
 
+  const blockedReason =
+    nameError ||
+    (validationErrors.length || saveDisabled
+      ? saveBlockedReason ||
+        formatValidationErrors(validationErrors) ||
+        "Fix validation errors to save."
+      : "");
   const handleDone = async (keepProtectionOff = false) => {
     if (savingModal) return;
-    if (validationErrors.length || saveDisabled) {
-      const message =
-        saveBlockedReason ||
-        formatValidationErrors(validationErrors) ||
-        "Fix validation errors to save";
-      push(message, "error");
+    if (blockedReason) {
       focusFirstValidationError(validationErrors);
       return;
     }
@@ -667,6 +667,7 @@ export function QbitInstanceModal({
                         onChange([keyName, ...path], def, value)
                       }
                       onRenameSection={onRename}
+                      onNameError={setNameError}
                       sectionKey={fieldPathPrefix ?? keyName}
                       validationErrors={validationErrors}
                     />
@@ -724,9 +725,9 @@ export function QbitInstanceModal({
               </div>
             </div>
           </div>
-          {(validationErrors.length || saveDisabled) && saveBlockedReason ? (
+          {blockedReason ? (
             <div className="modal-footer-note" role="status">
-              {saveBlockedReason}
+              {blockedReason}
             </div>
           ) : null}
           {saveError && (
@@ -759,11 +760,7 @@ export function QbitInstanceModal({
               type="button"
               onClick={() => void handleDone()}
               disabled={savingModal}
-              title={
-                validationErrors.length || saveDisabled
-                  ? saveBlockedReason || "Fix validation errors to save"
-                  : undefined
-              }
+              title={blockedReason || undefined}
             >
               <IconImage src={SaveIcon} />
               {savingModal ? "Saving..." : "Save"}
@@ -828,14 +825,15 @@ export function SimpleConfigModal({
     }
   }
 
+  const blockedReason =
+    validationErrors.length || saveDisabled
+      ? saveBlockedReason ||
+        formatValidationErrors(validationErrors) ||
+        "Fix validation errors to save."
+      : "";
   const handleSave = async () => {
     if (!onSave || savingModal) return;
-    if (validationErrors.length || saveDisabled) {
-      const message =
-        saveBlockedReason ||
-        formatValidationErrors(validationErrors) ||
-        "Fix validation errors to save";
-      push(message, "error");
+    if (blockedReason) {
       focusFirstValidationError(validationErrors);
       return;
     }
@@ -977,9 +975,9 @@ export function SimpleConfigModal({
             ))}
           </div>
           <ConfigModalActions inline={inline}>
-            {(validationErrors.length || saveDisabled) && saveBlockedReason ? (
+            {blockedReason ? (
               <div className="modal-footer-note" role="status">
-                {saveBlockedReason}
+                {blockedReason}
               </div>
             ) : null}
             <div className="modal-footer">
@@ -989,11 +987,7 @@ export function SimpleConfigModal({
                   type="button"
                   onClick={() => void handleSave()}
                   disabled={savingModal}
-                  title={
-                    validationErrors.length || saveDisabled
-                      ? saveBlockedReason || "Fix validation errors to save"
-                      : undefined
-                  }
+                  title={blockedReason || undefined}
                 >
                   <IconImage src={SaveIcon} />
                   {savingModal ? "Saving..." : "Save"}

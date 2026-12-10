@@ -314,7 +314,7 @@ export function ArrCatalogShell<
     <section className="card" aria-label={catalogTitle}>
       <div className="card-body">
         <div className="catalog-workspace">
-          <div className="pane">
+          <div className="pane section-stack">
             <div className="page-toolbar">
               <div className="field toolbar-search">
                 <label htmlFor={`${definition.kind}-search`}>Search</label>

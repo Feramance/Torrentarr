@@ -40,6 +40,7 @@ export function ShellDialog({
   children,
   className = "",
   anchor,
+  returnFocus,
   preferAbove = false,
   dismissOnOutside = true,
   busy = false,
@@ -49,6 +50,7 @@ export function ShellDialog({
   children: ReactNode;
   className?: string;
   anchor?: HTMLButtonElement;
+  returnFocus?: HTMLElement | null;
   preferAbove?: boolean;
   dismissOnOutside?: boolean;
   busy?: boolean;
@@ -62,7 +64,8 @@ export function ShellDialog({
   useLayoutEffect(() => {
     const dialog = ref.current!;
     if (!anchor) {
-      const trigger = document.activeElement as HTMLElement | null;
+      const trigger =
+        returnFocus ?? (document.activeElement as HTMLElement | null);
       dialog.showModal();
       const rootOverflow = document.documentElement.style.overflow;
       const bodyOverflow = document.body.style.overflow;
@@ -119,7 +122,7 @@ export function ShellDialog({
       document.removeEventListener("keydown", dismissOnEscape, true);
       dialog.hidePopover();
     };
-  }, [anchor, preferAbove]);
+  }, [anchor, preferAbove, returnFocus]);
 
   return (
     <dialog

@@ -372,6 +372,12 @@ it("expands failed run diagnostics without breaking the recent runs table", asyn
   const table = await screen.findByRole("table");
   expect(table).toHaveClass("history-table");
   expect(
+    within(table).getByRole("columnheader", { name: "Actions" }),
+  ).toHaveClass("history-row-actions");
+  expect(
+    within(table).getByRole("button", { name: "Copy details" }).closest("td"),
+  ).toHaveClass("history-row-actions");
+  expect(
     screen.queryByRole("button", { name: "Save" }),
   ).not.toBeInTheDocument();
   expect(

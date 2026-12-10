@@ -2093,6 +2093,7 @@ svg[height] {
 }
 .secure-field__input-group input {
   flex: 1;
+  min-width: 0;
 }
 .secure-field__input-group input::-ms-reveal {
   display: none;
@@ -4486,8 +4487,16 @@ li.config-value-row {
 }
 
 .logs-viewer__lazy {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
   flex: 1;
   min-height: 0;
+}
+
+.logs-viewer__search-label {
+  padding: 8px 12px 0;
+  background: var(--surface);
+  font-size: 13px;
 }
 
 /* The viewer injects a fixed dark palette. Scope overrides to its public
@@ -5890,6 +5899,30 @@ pre,
   gap: 20px;
   margin-bottom: 20px;
 }
+.changelog-dialog {
+  width: min(840px, calc(100vw - 24px));
+  max-height: min(92dvh, calc(100dvh - 24px));
+  padding: 0;
+}
+.changelog-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.changelog-dialog .shell-dialog__heading {
+  margin: 0;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--border);
+  overflow-wrap: anywhere;
+}
+.changelog-dialog .modal-body {
+  min-height: 0;
+}
+.changelog-dialog :is(.modal-footer, .changelog-buttons) {
+  flex-wrap: wrap;
+}
+.changelog-dialog .modal-footer {
+  flex-shrink: 0;
+}
 .shell-dialog fieldset {
   border: 0;
   padding: 0;
@@ -5938,7 +5971,6 @@ pre,
 }
 .transfer-history {
   border-bottom: 1px solid var(--border);
-  margin: 16px 0 22px;
   padding-bottom: 20px;
 }
 .transfer-history__heading,
@@ -5991,15 +6023,11 @@ pre,
 .chart-upload {
   stroke: var(--chart-upload);
 }
-.activity-summary {
-  margin-bottom: 24px;
-}
 .activity-summary > h3 {
   margin-bottom: 10px;
 }
 .catalog-statistics {
   padding: 14px 0;
-  margin-bottom: 12px;
   border-block: 1px solid var(--border);
 }
 .catalog-statistics__heading {
@@ -7573,6 +7601,14 @@ select,
 }
 
 /* Shared page actions and feedback */
+.section-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+[data-density="compact"] .section-stack {
+  gap: 8px;
+}
 .page-toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -7640,6 +7676,15 @@ select,
 .maintenance-runs-table .history-outcome {
   display: inline-block;
 }
+.maintenance-runs-controls {
+  width: 136px;
+}
+.maintenance-run-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
 .logs-search-bar {
   align-items: flex-end;
 }
@@ -7659,7 +7704,8 @@ select,
     grid-row: auto;
     justify-content: flex-start;
   }
-  .page-toolbar {
+  .page-toolbar,
+  .section-stack {
     gap: 8px;
   }
 }

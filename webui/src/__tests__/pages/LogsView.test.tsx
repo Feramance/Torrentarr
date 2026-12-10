@@ -15,6 +15,10 @@ import * as api from "../../api/client";
 vi.mock("@melloware/react-logviewer", () => ({
   LazyLog: ({ text }: { text: string }) => (
     <div data-testid="lazy-log">
+      <input
+        className="react-lazylog-searchbar-input"
+        aria-label="Search Log"
+      />
       {text.replace(
         new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g"),
         "",
@@ -141,8 +145,14 @@ describe("log viewer parity", () => {
     view();
     await waitFor(() => expect(Stream.instances.length).toBe(1));
     const old = Stream.instances[0];
+    expect(
+      screen.getByRole("textbox", { name: "Find in loaded lines" }),
+    ).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(Stream.instances.length).toBeGreaterThan(1));
+    expect(
+      screen.getByRole("textbox", { name: "Find in loaded lines" }),
+    ).toBeVisible();
     expect(old.close).toHaveBeenCalled();
     act(() => old.send("append", "obsolete append\n"));
     act(() => Stream.instances.at(-1)!.send("append", "fresh append\n"));

@@ -640,7 +640,7 @@ export function QbitCategoriesView({
     <section className="card" aria-label={cardTitle}>
       <div className="card-body">
         <div className="catalog-workspace">
-          <div className="pane">
+          <div className="pane section-stack">
             <div className="page-toolbar">
               <div className="field toolbar-search">
                 <label htmlFor="qbit-search">Search</label>

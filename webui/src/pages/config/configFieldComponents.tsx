@@ -3,7 +3,14 @@ import { useContext } from "react";
 import { ConfigFieldSearch } from "./ConfigFieldSearch";
 import { SharedFileFilterPreview } from "../../components/SharedFileFilterPreview";
 import { ConfigCollectionEditor } from "./ConfigCollectionEditor";
-import React, { useEffect, useMemo, useRef, useState, type JSX } from "react";
+import React, {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+} from "react";
 import ReactMarkdown from "react-markdown";
 import Select from "react-select";
 import { getToken } from "../../api/client";
@@ -43,12 +50,18 @@ import {
   type ValidationError,
 } from "./configTypes";
 
-function FieldErrorText({ message }: { message?: string }): JSX.Element | null {
+function FieldErrorText({
+  message,
+  id,
+}: {
+  message?: string;
+  id?: string;
+}): JSX.Element | null {
   if (!message) {
     return null;
   }
   return (
-    <div className="field-error" role="alert">
+    <div className="field-error" role="alert" id={id}>
       {message}
     </div>
   );
@@ -73,7 +86,8 @@ export interface FieldGroupProps {
   state: ConfigDocument | ConfigDocument[keyof ConfigDocument] | null;
   basePath: string[];
   onChange: (path: string[], def: FieldDefinition, value: unknown) => void;
-  onRenameSection?: (oldName: string, newName: string) => void;
+  onRenameSection?: (oldName: string, newName: string) => string | void;
+  onNameError?: (error: string) => void;
   qualityProfiles?: Array<{ id: number; name: string }>;
   sectionKey?: string;
   /** Full-path validation errors for the open config section/modal. */
@@ -327,6 +341,7 @@ export function FieldGroup({
   basePath,
   onChange,
   onRenameSection,
+  onNameError,
   qualityProfiles = [],
   sectionKey,
   validationErrors = [],
@@ -541,6 +556,7 @@ export function FieldGroup({
           placeholder={field.placeholder}
           expectedPrefix={expectedPrefix}
           onRename={(newName) => onRenameSection?.(sectionName, newName)}
+          onNameError={onNameError}
         />
       );
     }
@@ -946,7 +962,8 @@ export interface SectionNameFieldProps {
   placeholder?: string;
   tooltip?: string;
   expectedPrefix?: string;
-  onRename: (newName: string) => void;
+  onRename: (newName: string) => string | void;
+  onNameError?: (error: string) => void;
 }
 
 export function SectionNameField({
@@ -956,8 +973,15 @@ export function SectionNameField({
   tooltip,
   expectedPrefix,
   onRename,
+  onNameError,
 }: SectionNameFieldProps): JSX.Element {
   const [value, setValue] = useState(currentName);
+  const [error, setError] = useState("");
+  const errorId = useId();
+  const showError = (message: string) => {
+    setError(message);
+    onNameError?.(message);
+  };
   const description =
     extractTooltipSummary(tooltip) ?? `Rename the ${currentName} instance.`;
 
@@ -971,7 +995,7 @@ export function SectionNameField({
   const commit = () => {
     const trimmed = value.trim();
     if (!trimmed) {
-      setValue(currentName);
+      showError("Enter an instance name.");
       return;
     }
 
@@ -992,10 +1016,7 @@ export function SectionNameField({
 
       // Validate format
       if (adjustedName !== "qBit" && !adjustedName.match(/^qBit-.+$/)) {
-        alert(
-          `qBit instance name must match format: qBit-NAME\nExample: qBit-seedbox`,
-        );
-        setValue(currentName);
+        showError("Use a name like qBit-seedbox.");
         return;
       }
     } else {
@@ -1009,19 +1030,16 @@ export function SectionNameField({
       // Enforce format: (Rad|Son|Lid|Read)arr-.+ (prefix-suffix with at least one character after dash)
       const formatRegex = /^(Radarr|Sonarr|Lidarr|Readarr)-.+$/;
       if (!formatRegex.test(adjustedName)) {
-        // Invalid format - show error and reset
-        alert(
-          `Instance name must match format: ${expectedPrefix || "(Rad|Son|Lid|Read)arr"}-(name)\nExample: ${expectedPrefix || "Radarr"}-Movies`,
-        );
-        setValue(currentName);
+        showError(`Use a name like ${expectedPrefix || "Radarr"}-Movies.`);
         return;
       }
     }
 
     if (adjustedName !== currentName) {
-      onRename(adjustedName);
+      showError(onRename(adjustedName) ?? "");
     } else {
       setValue(currentName); // Reset if no actual change
+      showError("");
     }
   };
 
@@ -1038,6 +1056,8 @@ export function SectionNameField({
       {description ? <p className="field-description">{description}</p> : null}
       <input
         aria-label={label}
+        aria-invalid={Boolean(error)}
+        aria-describedby={error ? errorId : undefined}
         type="text"
         value={value}
         placeholder={placeholder}
@@ -1047,12 +1067,17 @@ export function SectionNameField({
           if (event.key === "Enter") {
             event.preventDefault();
             commit();
-          } else if (event.key === "Escape") {
+          } else if (
+            event.key === "Escape" &&
+            (value !== currentName || error)
+          ) {
             event.preventDefault();
             setValue(currentName);
+            showError("");
           }
         }}
       />
+      <FieldErrorText id={errorId} message={error} />
     </div>
   );
 }

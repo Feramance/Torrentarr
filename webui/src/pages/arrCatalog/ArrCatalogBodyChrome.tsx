@@ -17,7 +17,7 @@ export function ArrCatalogBodyChrome({
   footer?: ReactNode;
 }) {
   return (
-    <div className="stack animate-fade-in">
+    <div className="section-stack animate-fade-in">
       <div className="arr-catalog-summary">{summaryLine}</div>
       <div className="arr-catalog-body" aria-busy={loading}>
         {children}

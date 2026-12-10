@@ -8,6 +8,7 @@ import {
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -173,6 +174,19 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
   const isDark = isDarkTheme(theme);
   const selectStyles = useMemo(() => getSelectStyles(isDark), [isDark]);
   const [lazyLogEpoch, setLazyLogEpoch] = useState(0);
+  const loadedSearchLabel = useId();
+  const labelLoadedSearch = useCallback(
+    (viewer: HTMLDivElement | null) => {
+      // The viewer's search options do not expose its input label.
+      const input = viewer?.querySelector<HTMLInputElement>(
+        ".react-lazylog-searchbar-input",
+      );
+      if (!input) return;
+      input.id = `${loadedSearchLabel}-input`;
+      input.setAttribute("aria-labelledby", loadedSearchLabel);
+    },
+    [loadedSearchLabel],
+  );
   const prevActiveRef = useRef(active);
 
   if (selectedRef.current !== selected) {
@@ -1019,15 +1033,25 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
             <LoadingState>Loading logs…</LoadingState>
           )}
           {filteredLines.length > 0 ? (
-            <div className="logs-viewer__lazy">
+            <div
+              key={`${lazyLogEpoch}-${selected}`}
+              ref={labelLoadedSearch}
+              className="logs-viewer__lazy"
+            >
+              <label
+                className="logs-viewer__search-label"
+                id={loadedSearchLabel}
+                htmlFor={`${loadedSearchLabel}-input`}
+              >
+                Find in loaded lines
+              </label>
               <LazyLog
-                key={`${lazyLogEpoch}-${selected}`}
                 text={viewerText}
                 follow={follow}
                 enableSearch
                 enableSearchNavigation
                 internacionalization={{
-                  searchBar: { searchPlaceholder: "Find in loaded lines" },
+                  searchBar: { searchPlaceholder: "Search text…" },
                 }}
                 caseInsensitive
                 selectableLines

@@ -463,6 +463,27 @@ describe("ConfigView – section deletion", () => {
 });
 
 describe("ConfigView – equal client names", () => {
+  it("explains a duplicate name at the field and blocks saving it", async () => {
+    const save = vi.fn(() => HttpResponse.json(okUpdateResponse));
+    server.use(
+      http.get("/web/config", () => HttpResponse.json(configWithInstances)),
+      http.post("/web/config", save),
+    );
+    const user = userEvent.setup();
+    renderConfig();
+    await openSection("qBit");
+    const editor = within(screen.getByRole("dialog", { name: /^Configure / }));
+    const name = editor.getByPlaceholderText("qBit-seedbox");
+    await user.clear(name);
+    await user.type(name, "qBit-1{Tab}");
+    expect(name).toHaveAccessibleDescription(
+      'An instance named "qBit-1" already exists.',
+    );
+    await user.click(editor.getByRole("button", { name: "Save" }));
+    expect(save).not.toHaveBeenCalled();
+    expect(name).toHaveValue("qBit-1");
+  });
+
   it.each([
     [["qBit-renamed"], "ok"],
     [["qBit-middle", "qBit-renamed"], "ok"],

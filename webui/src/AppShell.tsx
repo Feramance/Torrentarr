@@ -327,6 +327,8 @@ function AppShell({
   const [meta, setMeta] = useState<MetaResponse | null>(initialMeta);
   const [metaLoading, setMetaLoading] = useState(false);
   const [showChangelog, setShowChangelog] = useState(false);
+  const [changelogTrigger, setChangelogTrigger] =
+    useState<HTMLButtonElement | null>(null);
   const [showAlreadyUpToDateModal, setShowAlreadyUpToDateModal] =
     useState(false);
   const [updateBusy, setUpdateBusy] = useState(false);
@@ -923,23 +925,31 @@ function AppShell({
     }
   }, [tabs, activeTab, markTabVisited]);
 
-  const handleCheckUpdates = useCallback(async () => {
-    const data = await refreshMeta({ force: true });
-    if (data) {
-      if (data.update_available) {
-        setShowChangelog(true);
-      } else {
-        setShowAlreadyUpToDateModal(true);
+  const handleCheckUpdates = useCallback(
+    async (trigger: HTMLButtonElement) => {
+      const data = await refreshMeta({ force: true });
+      if (data) {
+        setChangelogTrigger(trigger);
+        if (data.update_available) {
+          setShowChangelog(true);
+        } else {
+          setShowAlreadyUpToDateModal(true);
+        }
       }
-    }
-  }, [refreshMeta]);
+    },
+    [refreshMeta],
+  );
 
-  const handleOpenChangelog = useCallback(() => {
-    setShowChangelog(true);
-    if (!meta?.changelog) {
-      void refreshMeta({ force: true, silent: true });
-    }
-  }, [meta?.changelog, refreshMeta]);
+  const handleOpenChangelog = useCallback(
+    (trigger: HTMLButtonElement) => {
+      setChangelogTrigger(trigger);
+      setShowChangelog(true);
+      if (!meta?.changelog) {
+        void refreshMeta({ force: true, silent: true });
+      }
+    },
+    [meta?.changelog, refreshMeta],
+  );
 
   const handleCloseChangelog = useCallback(() => {
     setShowChangelog(false);
@@ -1410,7 +1420,7 @@ function AppShell({
               <button
                 type="button"
                 className="btn small primary appbar__update"
-                onClick={handleOpenChangelog}
+                onClick={(event) => handleOpenChangelog(event.currentTarget)}
                 disabled={updateBusy || Boolean(updateState?.in_progress)}
                 aria-label="Update available"
               >
@@ -1451,7 +1461,7 @@ function AppShell({
             <button
               type="button"
               className="btn small ghost appbar__icon-button"
-              onClick={() => void handleCheckUpdates()}
+              onClick={(event) => void handleCheckUpdates(event.currentTarget)}
               disabled={metaLoading}
               aria-label="Check Updates"
               title="Check Updates"
@@ -1615,6 +1625,7 @@ function AppShell({
             binaryDownloadSize={meta.binary_download_size}
             binaryDownloadError={meta.binary_download_error}
             onClose={handleCloseChangelog}
+            returnFocus={changelogTrigger}
             onUpdate={handleTriggerUpdate}
           />
         ) : null}
@@ -1637,6 +1648,7 @@ function AppShell({
             repositoryUrl={repositoryUrl}
             updateChannel={meta.update_channel}
             onClose={handleCloseAlreadyUpToDateModal}
+            returnFocus={changelogTrigger}
           />
         ) : null}
       </Suspense>

@@ -637,7 +637,7 @@ export function MaintenanceView({
                               {tool.description}
                             </p>
                           </header>
-                          <div className="config-section__body">
+                          <div className="config-section__body section-stack">
                             {renderFields(essential, null)}
                             {mode === "automatic" && (
                               <p className="hint">
@@ -646,16 +646,16 @@ export function MaintenanceView({
                               </p>
                             )}
                             {renderFields(advanced, "Advanced")}
-                            <button
-                              type="button"
-                              className="btn ghost"
-                              onClick={() =>
-                                onSectionChange?.("Shared Settings")
-                              }
-                            >
-                              Shared settings
-                            </button>
                             <div className="actions">
+                              <button
+                                type="button"
+                                className="btn ghost"
+                                onClick={() =>
+                                  onSectionChange?.("Shared Settings")
+                                }
+                              >
+                                Shared settings
+                              </button>
                               <button
                                 className="btn"
                                 disabled={
@@ -903,7 +903,8 @@ export function MaintenanceView({
                     <col style={{ width: "10%" }} />
                     <col style={{ width: "12%" }} />
                     <col style={{ width: "12%" }} />
-                    <col style={{ width: "50%" }} />
+                    <col />
+                    <col className="maintenance-runs-controls" />
                   </colgroup>
                   <thead>
                     <tr>
@@ -912,6 +913,9 @@ export function MaintenanceView({
                       <th>Recycled</th>
                       <th>Reclaimed</th>
                       <th>Details</th>
+                      <th className="history-row-actions" scope="col">
+                        Actions
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -958,7 +962,9 @@ export function MaintenanceView({
                           ) : (
                             `${run.applied} applied, ${run.skipped} skipped, ${run.failed} failed`
                           )}
-                          <div className="actions">
+                        </td>
+                        <td className="history-row-actions">
+                          <div className="maintenance-run-actions">
                             {/^[0-9a-f]{32}$/.test(run.runId) && (
                               <button
                                 type="button"

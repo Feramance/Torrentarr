@@ -46,6 +46,8 @@ import { arrTypeLabel } from "../config/arrSections";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { IconImage } from "../components/IconImage";
 import { ShellDialog } from "../components/ShellDialog";
+import { EmptyState } from "../components/EmptyState";
+import { LoadingState, ViewError } from "../components/ViewFeedback";
 import AddIcon from "../icons/plus.svg";
 import RadarrIcon from "../icons/radarr.svg";
 import SonarrIcon from "../icons/sonarr.svg";
@@ -414,6 +416,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
   const [deleteClient, setDeleteClient] = useState<string | null>(null);
   const [saveError, setSaveError] = useState("");
   const [saveNotice, setSaveNotice] = useState("");
+  const [saveWarning, setSaveWarning] = useState("");
   const [clientSaving, setClientSaving] = useState(false);
   const [activeArrKey, setActiveArrKey] = useState<string | null>(null);
   const [activeQbitKey, setActiveQbitKey] = useState<string | null>(null);
@@ -727,8 +730,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         return;
       }
       if (formState[newName]) {
-        push(`An instance named "${newName}" already exists`, "error");
-        return;
+        return `An instance named "${newName}" already exists.`;
       }
       setFormState(
         produce(formState, (draft) => {
@@ -754,7 +756,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         setActiveArrKey(newName);
       }
     },
-    [formState, push, activeArrKey],
+    [formState, activeArrKey],
   );
 
   const handleRenameQbitSection = useCallback(
@@ -765,8 +767,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         return;
       }
       if (formState[newName]) {
-        push(`An instance named "${newName}" already exists`, "error");
-        return;
+        return `An instance named "${newName}" already exists.`;
       }
       setFormState(
         produce(formState, (draft) => {
@@ -789,7 +790,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         setActiveQbitKey(newName);
       }
     },
-    [formState, push, activeQbitKey],
+    [formState, activeQbitKey],
   );
 
   const applyConfigSaveResult = useCallback(
@@ -964,6 +965,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       const draftState = candidate ?? formState;
       if (!draftState) return false;
       setSaveError("");
+      setSaveWarning("");
       setSavingSection(sectionKey);
       try {
         const validationErrors = validateSectionsForSave(
@@ -1013,7 +1015,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
           changes[freeSpaceField] =
             get(draftState, [sectionKey, "FreeSpace"]) ?? [];
         if (Object.keys(changes).length === 0) {
-          push(`No changes detected for ${sectionKey}`, "info");
+          setSaveError(`No changes detected for ${sectionKey}`);
           return false;
         }
 
@@ -1042,7 +1044,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
           Object.keys(renames).length ? setRenameStatus : undefined,
         );
         recordRestartRequirements(restartRequirements);
-        if (warning) push(warning, "warning");
+        setSaveWarning(warning ?? "");
         setServerValidationErrors([]);
         const savedKeys = sectionKeysFromChanges(changes);
         for (const [oldName, newName] of pendingRenames) {
@@ -1089,7 +1091,6 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       formState,
       originalConfig,
       pendingRenames,
-      push,
       applyConfigSaveResult,
       recordRestartRequirements,
     ],
@@ -1103,6 +1104,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     if (!formState || clientSaving) return false;
     setClientSaving(true);
     setSaveError("");
+    setSaveWarning("");
     const path = ["TorrentClient", name];
     try {
       const value = get(formState, path) as ConfigDocument;
@@ -1157,8 +1159,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       setFormState(merge);
       setActiveClient(null);
       setDeleteClient(null);
-      if (result?.warning) push(result.warning, "warning");
-      push(
+      setSaveWarning(result?.warning ?? "");
+      setSaveNotice(
         remove
           ? "Torrent client removed"
           : result
@@ -1340,6 +1342,11 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
           {saveNotice}
         </p>
       )}
+      {saveWarning && (
+        <p className="settings-notice settings-notice--warning" role="status">
+          {saveWarning}
+        </p>
+      )}
       {applicationNotice}
       {renameStatus && (
         <p role="status" className="settings-notice">
@@ -1384,22 +1391,11 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       <section className="config-workspace" aria-label="Settings editor">
         {notices}
         {loading ? (
-          <div className="loading" role="status">
-            <span className="spinner" /> Loading configuration…
-          </div>
+          <LoadingState>Loading configuration…</LoadingState>
         ) : loadError ? (
-          <p className="settings-notice settings-notice--error" role="alert">
-            {loadError}{" "}
-            <button
-              type="button"
-              className="btn small ghost"
-              onClick={() => void loadConfig()}
-            >
-              Retry
-            </button>
-          </p>
+          <ViewError message={loadError} onRetry={() => void loadConfig()} />
         ) : (
-          <p className="hint">No configuration available.</p>
+          <EmptyState title="No configuration available." />
         )}
       </section>
     );
