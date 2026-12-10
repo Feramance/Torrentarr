@@ -4212,32 +4212,94 @@ li.config-value-row {
   margin-top: 2px;
 }
 
-.arr-detail-radarr {
-  display: flex;
-  flex-direction: column;
+.modal-backdrop > .arr-detail-modal {
+  --arr-modal-gutter: 24px;
+  box-sizing: border-box;
+  width: 100%;
+  max-height: calc(
+    100dvh - max(var(--arr-modal-gutter), env(safe-area-inset-top)) -
+      max(var(--arr-modal-gutter), env(safe-area-inset-bottom))
+  );
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.arr-detail-modal .modal-header {
+  flex: none;
+  padding: 12px var(--space);
+  border-radius: var(--radius) var(--radius) 0 0;
+  border-color: var(--border);
+  background: var(--surface);
+}
+
+.arr-detail-modal .modal-header h2 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.arr-detail-modal .modal-header .btn {
+  flex: none;
+}
+
+.arr-detail-modal .modal-body {
+  min-height: 0;
+  padding: var(--space);
+  overscroll-behavior: contain;
+}
+
+.arr-detail-layout,
+.arr-detail-collection,
+.arr-detail-collection__items,
+.arr-detail-overview__info {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
 }
 
-.arr-detail-actions {
+.arr-detail-modal p,
+.arr-detail-collection h3 {
+  margin: 0;
+}
+
+.arr-detail-collection h3 {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.arr-detail-overview {
   display: flex;
-  justify-content: flex-end;
+  align-items: flex-start;
+  gap: var(--space);
+  padding: var(--space);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-sunken);
 }
 
-.arr-detail-radarr__poster {
-  width: min(200px, 100%);
-  max-width: 200px;
-  margin: 0 auto;
+.arr-detail-overview__poster {
+  flex: 0 0 clamp(56px, 19%, 96px);
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
 }
 
-.arr-detail-radarr__poster img {
-  width: 100%;
-  border-radius: 8px;
-  display: block;
+.arr-detail-overview__info {
+  flex: 1;
+  min-width: 0;
+}
+
+.arr-detail-overview__action {
+  justify-self: start;
+  max-width: 100%;
+  text-decoration: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .arr-detail-dl {
   display: grid;
-  grid-template-columns: minmax(120px, 34%) 1fr;
+  grid-template-columns: minmax(80px, 34%) minmax(0, 1fr);
+  align-items: baseline;
   gap: 6px 12px;
   margin: 0;
   font-size: 13px;
@@ -4247,12 +4309,68 @@ li.config-value-row {
   margin: 0;
   color: var(--muted);
   font-weight: 500;
+  overflow-wrap: anywhere;
 }
 
 .arr-detail-dl dd {
   min-width: 0;
   overflow-wrap: anywhere;
   margin: 0;
+}
+
+.arr-detail-dl .badge {
+  max-width: 100%;
+  border-radius: 4px;
+  font-weight: 500;
+  white-space: normal;
+}
+
+.arr-detail-disclosure {
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.arr-detail-disclosure > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--row-height);
+  padding: 6px 12px;
+  border-radius: inherit;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.arr-detail-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+
+.arr-detail-disclosure > summary:hover,
+.arr-detail-disclosure[open] > summary {
+  background: var(--surface-sunken);
+}
+
+.arr-detail-disclosure[open] > summary {
+  border-radius: var(--radius) var(--radius) 0 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.arr-detail-disclosure__body {
+  padding: 12px;
+}
+
+.arr-detail-disclosure__body .table-wrapper {
+  margin: 0;
+}
+
+.arr-detail-disclosure__body .tracks-table tr.track-missing {
+  opacity: 1;
+}
+
+.arr-detail-disclosure__body td {
+  overflow-wrap: anywhere;
 }
 
 /* —— Logs view —— */
@@ -5016,8 +5134,17 @@ li.config-value-row {
   .config-connection-result {
     margin-inline: 12px;
   }
-  .arr-detail-dl {
-    grid-template-columns: minmax(80px, 34%) minmax(0, 1fr);
+  .modal-backdrop > .arr-detail-modal {
+    --arr-modal-gutter: 12px;
+  }
+  .arr-detail-modal .modal-body,
+  .arr-detail-overview {
+    padding: 12px;
+    gap: 12px;
+  }
+  .arr-detail-disclosure__body :is(.responsive-table, .tracks-table) tbody tr {
+    background: var(--surface-sunken);
+    border-color: var(--border);
   }
 }
 

@@ -37,7 +37,7 @@ export function LidarrAlbumDetailBody({
   const totals = entry.totals;
 
   return (
-    <div className="arr-detail-radarr">
+    <div className="arr-detail-layout">
       <dl className="arr-detail-dl">
         <dt>Album</dt>
         <dd>{title}</dd>
@@ -70,7 +70,7 @@ export function LidarrAlbumDetailBody({
         ) : null}
       </dl>
       {tracks.length > 0 ? (
-        <div className="table-wrapper" style={{ marginTop: 12 }}>
+        <div className="table-wrapper">
           <table className="tracks-table">
             <thead>
               <tr>
@@ -115,9 +115,7 @@ export function LidarrAlbumDetailBody({
           </table>
         </div>
       ) : (
-        <p className="hint" style={{ marginTop: 8 }}>
-          No track list in the current response.
-        </p>
+        <p className="hint">No track list in the current response.</p>
       )}
     </div>
   );

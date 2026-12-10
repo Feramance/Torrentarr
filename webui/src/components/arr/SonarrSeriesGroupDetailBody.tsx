@@ -1,8 +1,9 @@
-import { PersistentDetails } from "../PersistentDetails";
 import { useMemo, type JSX } from "react";
 import { getSonarrOpenSeriesUrl } from "../../api/client";
 import { arrTypeLabel } from "../../config/arrSections";
-import { ArrExternalLink, ArrInstanceHint } from "./ArrExternalLink";
+import { sonarrSeriesThumbnailUrl } from "../../utils/arrThumbnailUrl";
+import { ArrDetailDisclosure } from "./ArrDetailDisclosure";
+import { ArrDetailOverview } from "./ArrDetailOverview";
 import {
   ArrHasFileBadge,
   ArrMonitoredBadge,
@@ -53,6 +54,10 @@ export function SonarrSeriesGroupDetailBody({
     group.seriesId != null && category
       ? getSonarrOpenSeriesUrl(category, group.seriesId)
       : null;
+  const poster =
+    group.seriesId != null && category
+      ? sonarrSeriesThumbnailUrl(category, group.seriesId)
+      : null;
   const bySeason = useMemo(() => {
     const m = new Map<string, SonarrEpisodeRow[]>();
     for (const e of group.episodes) {
@@ -69,58 +74,66 @@ export function SonarrSeriesGroupDetailBody({
   }, [group.episodes]);
 
   return (
-    <div className="stack" style={{ gap: "8px" }}>
-      <ArrExternalLink
-        href={openUrl}
+    <div className="arr-detail-layout">
+      <ArrDetailOverview
+        poster={poster}
+        openUrl={openUrl}
         instanceLabel={group.instance || arrTypeLabel("sonarr")}
-      />
-      <ArrInstanceHint
-        instanceLabel={group.instance}
-        qualityProfileName={group.qualityProfileName}
-      />
-      {bySeason.map(([season, eps]) => (
-        <PersistentDetails
-          key={season}
-          className="arr-series-season"
-          defaultOpen={bySeason.length <= 3}
-        >
-          <summary style={{ fontWeight: 600, cursor: "pointer" }}>
-            Season {season} ({eps.length} episodes)
-          </summary>
-          <div className="table-wrapper" style={{ marginTop: 8 }}>
-            <table className="responsive-table">
-              <thead>
-                <tr>
-                  <th>Ep</th>
-                  <th>Title</th>
-                  <th>Monitored</th>
-                  <th>File</th>
-                  <th>Air</th>
-                  <th>Reason</th>
-                </tr>
-              </thead>
-              <tbody>
-                {eps.map((ep) => (
-                  <tr key={`${ep.season}-${ep.episode}-${ep.title}`}>
-                    <td data-label="Episode">{ep.episode}</td>
-                    <td data-label="Title">{ep.title}</td>
-                    <td data-label="Monitored">
-                      <ArrMonitoredBadge monitored={ep.monitored} />
-                    </td>
-                    <td data-label="File">
-                      <ArrHasFileBadge hasFile={ep.hasFile} />
-                    </td>
-                    <td data-label="Air">{ep.airDate || "—"}</td>
-                    <td data-label="Reason">
-                      <ArrReasonBadge reason={ep.reason} />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+      >
+        <dt>Instance</dt>
+        <dd>{group.instance || "—"}</dd>
+        <dt>Quality profile</dt>
+        <dd>{group.qualityProfileName?.trim() || "—"}</dd>
+      </ArrDetailOverview>
+      <section className="arr-detail-collection">
+        <h3>Seasons</h3>
+        {bySeason.length === 0 ? (
+          <p className="hint">No episodes in the current selection.</p>
+        ) : (
+          <div className="arr-detail-collection__items">
+            {bySeason.map(([season, eps]) => (
+              <ArrDetailDisclosure
+                key={season}
+                title={`Season ${season} (${eps.length} episodes)`}
+                defaultOpen={bySeason.length <= 3}
+              >
+                <div className="table-wrapper">
+                  <table className="responsive-table">
+                    <thead>
+                      <tr>
+                        <th>Ep</th>
+                        <th>Title</th>
+                        <th>Monitored</th>
+                        <th>File</th>
+                        <th>Air</th>
+                        <th>Reason</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {eps.map((ep) => (
+                        <tr key={`${ep.season}-${ep.episode}-${ep.title}`}>
+                          <td data-label="Episode">{ep.episode}</td>
+                          <td data-label="Title">{ep.title}</td>
+                          <td data-label="Monitored">
+                            <ArrMonitoredBadge monitored={ep.monitored} />
+                          </td>
+                          <td data-label="File">
+                            <ArrHasFileBadge hasFile={ep.hasFile} />
+                          </td>
+                          <td data-label="Air">{ep.airDate || "—"}</td>
+                          <td data-label="Reason">
+                            <ArrReasonBadge reason={ep.reason} />
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </ArrDetailDisclosure>
+            ))}
           </div>
-        </PersistentDetails>
-      ))}
+        )}
+      </section>
     </div>
   );
 }

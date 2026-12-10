@@ -32,15 +32,22 @@ export function ArrModal({
       onPointerUp={backdropHandlers.onPointerUp}
     >
       <div
-        className="modal"
+        className="modal arr-detail-modal"
         ref={dialogRef}
         onKeyDown={(event) => {
           if (event.key === "Escape") {
             event.preventDefault();
             onClose();
           } else if (event.key === "Tab") {
-            const controls = event.currentTarget.querySelectorAll<HTMLElement>(
-              'button:not([disabled]), a[href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]',
+            const controls = Array.from(
+              event.currentTarget.querySelectorAll<HTMLElement>(
+                'button:not([disabled]), a[href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), details > summary:first-of-type, [tabindex="0"]',
+              ),
+            ).filter(
+              (control) =>
+                !control.closest(
+                  "details:not([open]) > :not(summary:first-of-type), [hidden], [inert]",
+                ),
             );
             const first = controls[0];
             const last = controls[controls.length - 1];
