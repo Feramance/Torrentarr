@@ -65,6 +65,9 @@ public class TorrentTagMigrationTests
     {
         await using var db = CreateDatabase();
         var client = CreateClient(out var inventory, out _, out var calls);
+        var destinationKey = MaintenancePersistence.Key("client", Hash, "tag:" + Destination.ToUpperInvariant());
+        MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", Hash, "tag:" + Custom.ToUpperInvariant()),
+            new TagOwnership { Owned = true, AddedOn = 123 });
         void ConfirmTarget()
         {
             if (calls.Count(call => call == "add") == 2)
@@ -75,6 +78,10 @@ public class TorrentTagMigrationTests
             client.Object, new HashSet<string> { Ignore, Custom, Unused }, db, default, ConfirmTarget));
         Assert.Contains(Ignore, inventory);
         Assert.DoesNotContain("delete", calls);
+        Assert.False(MaintenancePersistence.Read<TagOwnership>(db, destinationKey).Owned);
+        Assert.Null((await Run(client, db)).Error);
+        Assert.True(MaintenancePersistence.Read<TagOwnership>(db, destinationKey).Owned);
+        Assert.Equal(["create", "add", "add", "delete"], calls);
     }
 
     [Theory]

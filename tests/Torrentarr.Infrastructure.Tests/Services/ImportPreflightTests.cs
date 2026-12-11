@@ -196,6 +196,25 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task BlockedPlanRequiresMatchingFileEvidenceAndDoesNotGateAnotherClient()
+    {
+        AddEpisode("episode.mkv", [1], 1000, 1100);
+        await Service().TriggerImportAsync(_torrent, "media");
+        Receipt().State.Should().Be("blocked");
+
+        _queueClear = true;
+        _history = [ImportEvent(1, "other.mkv")];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        (await Service().IsImportedAsync(new() { Hash = _torrent.Hash, ClientInstanceId = "other" },
+            "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        Receipt().State.Should().Be("blocked");
+
+        _history = [ImportEvent(1, "episode.mkv")];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        Receipt().State.Should().Be("confirmed");
+    }
+
+    [Fact]
     public async Task PartialPackSubmitsOnlyEligibleFilesAndNeverConfirmsWholeTorrent()
     {
         AddEpisode("good.mkv", [1], 1000, 900);
@@ -207,7 +226,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         Advance(61);
         (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.NotApplicable);
         Receipt().State.Should().Be("partial");
-        (await Service().IsImportedAsync("download", "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
         ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.RejectedByCustomFormat).Should().BeTrue();
         Advance();
         await Service().TriggerImportAsync(_torrent, "media");

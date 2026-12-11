@@ -1,6 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import type { ConfigDocument } from "../../api/types";
 import type { FieldDefinition, ValidationError } from "./configTypes";
+import { setValue } from "./configDocumentUtils";
 import { ConfigFieldSearch } from "./ConfigFieldSearch";
 import { FieldGroup } from "./configFieldComponents";
 
@@ -165,21 +166,20 @@ export function ConfigCollectionEditor({
                     validationErrors={errors}
                     onChange={(changed, def, next) =>
                       onChange(
-                        rows.map((entry, i) =>
-                          i === index
-                            ? {
-                                ...entry,
-                                [changed.at(-1)!]:
-                                  kind === "Categories" && next === ""
-                                    ? null
-                                    : def.type === "number" &&
-                                        next !== "" &&
-                                        Number.isFinite(Number(next))
-                                      ? Number(next)
-                                      : next,
-                              }
-                            : entry,
-                        ),
+                        rows.map((entry, i) => {
+                          if (i !== index) return entry;
+                          const updated = structuredClone(entry);
+                          const value =
+                            kind === "Categories" && next === ""
+                              ? null
+                              : def.type === "number" &&
+                                  next !== "" &&
+                                  Number.isFinite(Number(next))
+                                ? Number(next)
+                                : next;
+                          setValue(updated, changed, value);
+                          return updated;
+                        }),
                       )
                     }
                   />
@@ -222,15 +222,11 @@ export function ConfigCollectionEditor({
           onClick={() => {
             setAdding(rows.length);
             setTouchedPaths([]);
-            onChange([
-              ...rows,
-              Object.fromEntries(
-                (field.itemFields ?? []).map((f) => [
-                  f.path![0],
-                  structuredClone(f.default),
-                ]),
-              ),
-            ]);
+            const row: ConfigDocument = {};
+            for (const item of field.itemFields ?? []) {
+              setValue(row, item.path!, structuredClone(item.default));
+            }
+            onChange([...rows, row]);
           }}
         >
           Add {itemLabel}

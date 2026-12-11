@@ -165,6 +165,7 @@ public class SonarrSearchScopeTests
         var plan = Plan(episodes, retries).Single();
         plan.Command.Should().Be("SeriesSearch");
         plan.Covered.Select(c => c.ArrId).Should().Equal(1, 2, 3);
+        plan.Covered.Where(c => c.Reason == "Retry").Select(c => c.ArrId).Should().Equal(2, 3);
     }
 
     [Theory]

@@ -173,12 +173,14 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task BulkPauseAndResume_UseOwningCapabilitiesAndDatabase(bool globalTagless)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task BulkPauseAndResume_UseOwningCapabilitiesAndDatabase(bool globalTagless, bool trackerRecoveryEnabled)
     {
         var torrent = new TorrentInfo { Hash = "abc", State = "downloading", Category = "movies", AmountLeft = 1 };
         var client = Client("named", false, torrent);
+        _config.GetTorrentClient("named")!.TrackerRecoveryEnabled = trackerRecoveryEnabled;
         _config.Settings.Tagless = globalTagless;
         SetLimit(long.MaxValue.ToString());
         (await Pause()).Should().BeTrue();

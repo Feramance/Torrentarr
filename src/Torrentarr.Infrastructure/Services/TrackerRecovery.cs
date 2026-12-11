@@ -64,14 +64,24 @@ internal static class TrackerRecovery
             .Where(host => host.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)
             .Any(host => MaintenancePersistence.Read<TrackerRetryState>(db, HostCooldownKey(client, host)).NextAttempt > now);
 
+    internal static bool ResumeCooldownActive(TorrentarrDbContext db, string client,
+        IReadOnlyList<TorrentTracker> trackers, DateTimeOffset now) =>
+        IsHostCooldownActive(db, client, trackers, now)
+        || trackers.Any(tracker => tracker.Tier >= 0 && AdvertisedCooldown(tracker) > now);
+
+    private static DateTimeOffset? AdvertisedCooldown(TorrentTracker tracker) =>
+        new[] { AnnounceTime(tracker.MinAnnounce),
+            TorrentTracker.IsFailureStatus(tracker.Status) || RateLimited(tracker.Msg) ? AnnounceTime(tracker.NextAnnounce) : null }.Max();
+
     internal static bool PermanentRejection(string? message) => RegistrationFailure(message) || TerminalAccountRejection(message)
         || Contains(message, ["unauthorized", "not authorized", "invalid passkey", "invalid auth", "invalid torrent pass",
             "unregistered passkey", "invalid key", "invalid token", "passkey is invalid", "authentication", "banned", "disabled account", "peer limit", "peers on this torrent"]);
 
-    internal static string? ExclusionReason(TorrentarrConfig config, TorrentClientInstanceConfig settings, TorrentInfo torrent)
+    internal static string? ExclusionReason(TorrentarrConfig config, TorrentClientInstanceConfig settings, TorrentInfo torrent,
+        bool requireTrackerRecovery = true)
     {
         if (settings.Disabled) return "The torrent client is disabled.";
-        if (!settings.TrackerRecoveryEnabled) return "Automatic tracker recovery is disabled for this client.";
+        if (requireTrackerRecovery && !settings.TrackerRecoveryEnabled) return "Automatic tracker recovery is disabled for this client.";
         if (config.Revision != config.LatestRevision) return "Waiting for the latest configuration to take effect.";
         if (torrent.IsAutomationExcluded()) return "A manual ignore or recovery hold tag excludes this torrent from automation.";
         if (settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase))
@@ -109,8 +119,7 @@ internal static class TrackerRecovery
             var hostKey = HostCooldownKey(torrent.ClientInstanceId, group.Key);
             var cooldown = MaintenancePersistence.Read<TrackerRetryState>(db, hostKey);
             var limited = group.Any(t => RateLimited(t.Msg));
-            var advertised = group.SelectMany(t => new[] { AnnounceTime(t.MinAnnounce),
-                TorrentTracker.IsFailureStatus(t.Status) || RateLimited(t.Msg) ? AnnounceTime(t.NextAnnounce) : null }).Max();
+            var advertised = group.Max(AdvertisedCooldown);
             var windowKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-cooldown-window:" + group.Key);
             var window = MaintenancePersistence.Read<TrackerRetryState>(db, windowKey);
             if (limited)

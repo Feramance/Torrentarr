@@ -97,6 +97,8 @@ public static class InstanceRenamePersistence
                         throw new ArgumentException("Search rest state already exists for the renamed integration.");
                     state.Add(new("torrentarr_maintenance_state", "Key", rename.Name, destination,
                         await StateRowsAsync(connection, transaction, rename.Name, ct, "search-rest:")));
+                    state.Add(new("torrentarr_maintenance_state", "ImportPlanInstance", rename.Name, destination,
+                        await ImportPlanRowsAsync(connection, transaction, rename.Name, ct)));
                 }
                 if (client != null)
                 {
@@ -238,10 +240,40 @@ public static class InstanceRenamePersistence
         return rows;
     }
 
+    private static async Task<List<long>> ImportPlanRowsAsync(DbConnection connection, DbTransaction transaction, string instance, CancellationToken ct)
+    {
+        await using var command = connection.CreateCommand(); command.Transaction = transaction;
+        command.CommandText = """
+            SELECT rowid FROM torrentarr_maintenance_state WHERE substr(Key, -12) = '|import-plan'
+                AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Instance') END = $instance COLLATE NOCASE
+            """;
+        Add(command, "$instance", instance);
+        var rows = new List<long>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) rows.Add(reader.GetInt64(0));
+        return rows;
+    }
+
     private static async Task ApplyStateAsync(DbConnection connection, DbTransaction transaction, Journal journal, CancellationToken ct)
     {
         foreach (var move in journal.State)
         {
+            if (move.Table == "torrentarr_maintenance_state" && move.Column == "ImportPlanInstance")
+            {
+                foreach (var row in move.Rows)
+                {
+                    await using var command = connection.CreateCommand(); command.Transaction = transaction;
+                    command.CommandText = """
+                        UPDATE torrentarr_maintenance_state SET Data=json_set(Data, '$.Instance', $destination)
+                        WHERE rowid=$row AND substr(Key, -12) = '|import-plan'
+                            AND json_extract(Data, '$.Instance') COLLATE NOCASE IN ($source, $destination)
+                        """;
+                    Add(command, "$source", move.Source); Add(command, "$destination", move.Destination); Add(command, "$row", row);
+                    if (await command.ExecuteNonQueryAsync(ct) != 1)
+                        throw new InvalidOperationException("Import plan owner changed during rename recovery.");
+                }
+                continue;
+            }
             if (move.Table == "torrentarr_maintenance_state" && move.Column == "Key")
             {
                 foreach (var row in move.Rows)
@@ -249,33 +281,38 @@ public static class InstanceRenamePersistence
                     await using var read = connection.CreateCommand(); read.Transaction = transaction;
                     read.CommandText = "SELECT Key, Data FROM torrentarr_maintenance_state WHERE rowid=$row";
                     Add(read, "$row", row);
-                    string key; JObject data;
+                    string key; string json;
                     await using (var reader = await read.ExecuteReaderAsync(ct))
                     {
                         if (!await reader.ReadAsync(ct)) throw new InvalidOperationException("Automation state disappeared during rename.");
-                        key = reader.GetString(0); data = JObject.Parse(reader.GetString(1));
+                        key = reader.GetString(0); json = reader.GetString(1);
                     }
                     var oldPrefix = move.Source.ToUpperInvariant() + "|";
                     var newPrefix = move.Destination.ToUpperInvariant() + "|";
                     if (key.StartsWith(newPrefix, StringComparison.Ordinal)) continue;
                     if (!key.StartsWith(oldPrefix, StringComparison.Ordinal)) throw new InvalidOperationException("Automation owner changed during rename.");
                     var newKey = newPrefix + key[oldPrefix.Length..];
-                    if (data.ContainsKey("ClientInstanceId")) data["ClientInstanceId"] = move.Destination;
-                    foreach (var directory in journal.Directories)
-                        foreach (var field in new[] { "Source", "Destination" })
-                        {
-                            var path = data[field]?.Value<string>();
-                            if (path != null && StorageConfigMigration.Contains(directory.Source, path))
-                                data[field] = directory.Destination + path[directory.Source.Length..];
-                        }
-                    if (key.Contains("|recycle:", StringComparison.Ordinal))
+                    if (JToken.Parse(json) is JObject data)
                     {
-                        newKey = RecycleLedger.Key(move.Destination, data["Destination"]!.Value<string>()!);
-                        data["Key"] = newKey;
+                        if (data.ContainsKey("ClientInstanceId")) data["ClientInstanceId"] = move.Destination;
+                        foreach (var directory in journal.Directories)
+                            foreach (var field in new[] { "Source", "Destination" })
+                            {
+                                var path = data[field]?.Value<string>();
+                                if (path != null && StorageConfigMigration.Contains(directory.Source, path))
+                                    data[field] = directory.Destination + path[directory.Source.Length..];
+                            }
+                        if (key.Contains("|recycle:", StringComparison.Ordinal))
+                        {
+                            newKey = RecycleLedger.Key(move.Destination, data["Destination"]!.Value<string>()!);
+                            data["Key"] = newKey;
+                        }
+                        if (key.EndsWith("|import-plan", StringComparison.Ordinal)) data["Client"] = move.Destination;
+                        json = data.ToString(Newtonsoft.Json.Formatting.None);
                     }
                     await using var update = connection.CreateCommand(); update.Transaction = transaction;
                     update.CommandText = "UPDATE torrentarr_maintenance_state SET Key=$key, Data=$data WHERE rowid=$row";
-                    Add(update, "$key", newKey); Add(update, "$data", data.ToString(Newtonsoft.Json.Formatting.None)); Add(update, "$row", row);
+                    Add(update, "$key", newKey); Add(update, "$data", json); Add(update, "$row", row);
                     await update.ExecuteNonQueryAsync(ct);
                 }
                 continue;

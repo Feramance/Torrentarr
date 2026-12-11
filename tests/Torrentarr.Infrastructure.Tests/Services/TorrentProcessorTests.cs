@@ -912,7 +912,7 @@ public sealed class TorrentProcessorTests : IDisposable
 
         var importMock = new Mock<IArrImportService>();
         importMock
-            .SetupSequence(s => s.IsImportedAsync(hash, It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+            .SetupSequence(s => s.IsImportedAsync(It.Is<TorrentInfo>(t => t.Hash == hash), It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(false)
             .ReturnsAsync(true);
         importMock
@@ -1006,7 +1006,7 @@ public sealed class TorrentProcessorTests : IDisposable
 
         var importMock = new Mock<IArrImportService>();
         importMock
-            .Setup(s => s.IsImportedAsync(hash, It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+            .Setup(s => s.IsImportedAsync(It.Is<TorrentInfo>(t => t.Hash == hash), It.IsAny<string>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
         importMock
             .Setup(s => s.MarkAsImportedAsync("qBit", hash, It.IsAny<IEnumerable<string>>(), It.IsAny<CancellationToken>()))
@@ -1086,7 +1086,7 @@ public sealed class TorrentProcessorTests : IDisposable
             .ReturnsAsync(new ImportResult { Success = true });
         var historyStart = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn);
         var hasHistory = importedBeforeScan;
-        imports.Setup(i => i.IsImportedAsync(torrent.Hash, torrent.Category, historyStart, It.IsAny<CancellationToken>()))
+        imports.Setup(i => i.IsImportedAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash && t.ClientInstanceId == torrent.ClientInstanceId), torrent.Category, historyStart, It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => hasHistory);
         var seeding = new Mock<ISeedingService>();
         seeding.Setup(s => s.ShouldRemoveTorrentAsync(torrent, It.IsAny<CancellationToken>())).ReturnsAsync(true);
@@ -1106,7 +1106,7 @@ public sealed class TorrentProcessorTests : IDisposable
         (await processor.IsReadyForImportAsync(torrent.Hash, "qBit")).Should().BeFalse();
         await processor.ImportTorrentAsync(torrent.Hash, "qBit");
         imports.Verify(i => i.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), torrent.Category, It.IsAny<CancellationToken>()), Times.Never);
-        imports.Verify(i => i.IsImportedAsync(torrent.Hash, torrent.Category, historyStart, It.IsAny<CancellationToken>()), Times.Never);
+        imports.Verify(i => i.IsImportedAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash && t.ClientInstanceId == torrent.ClientInstanceId), torrent.Category, historyStart, It.IsAny<CancellationToken>()), Times.Never);
         deletion.Verify(s => s.RemoveTorrentAsync("qBit", torrent.Hash, true, It.IsAny<CancellationToken>()), Times.Never);
 
         torrent.State = "uploading";
@@ -1168,7 +1168,7 @@ public sealed class TorrentProcessorTests : IDisposable
                 ? [new("hnr.protected", "Seeding requirement increased", "Keep seeding")]
                 : []));
         var import = new Mock<IArrImportService>();
-        import.Setup(s => s.IsImportedAsync(torrent.Hash, category, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        import.Setup(s => s.IsImportedAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash && t.ClientInstanceId == torrent.ClientInstanceId), category, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var paths = new ImportPathTracker();
         paths.MarkScanned(instance, "/downloads/item", torrent.Hash);
         TorrentProcessor Processor(ImportPathTracker tracker) => new(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
@@ -1207,7 +1207,7 @@ public sealed class TorrentProcessorTests : IDisposable
         _db.ChangeTracker.Clear();
         (await _db.TorrentLibrary.SingleAsync()).AutoDeletePendingAddedOn.Should().BeNull();
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), Times.Exactly(2));
-        import.Verify(s => s.IsImportedAsync(torrent.Hash, category, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()), Times.Once);
+        import.Verify(s => s.IsImportedAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash && t.ClientInstanceId == torrent.ClientInstanceId), category, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -1259,7 +1259,7 @@ public sealed class TorrentProcessorTests : IDisposable
         var import = new Mock<IArrImportService>();
         import.Setup(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), category, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new ImportResult { Success = true });
-        import.SetupSequence(s => s.IsImportedAsync(torrent.Hash, category, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+        import.SetupSequence(s => s.IsImportedAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash && t.ClientInstanceId == torrent.ClientInstanceId), category, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(false).ReturnsAsync(true);
         var safeDeletion = new Mock<ISafeDeletionService>();
         safeDeletion.SetupSequence(s => s.DeleteOwnedFileAsync(instance, torrent.Hash, excluded, It.IsAny<CancellationToken>()))

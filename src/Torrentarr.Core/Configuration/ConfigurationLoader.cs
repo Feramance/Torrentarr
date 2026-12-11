@@ -18,9 +18,9 @@ internal sealed class TorrentClientConfigDocument
 /// </summary>
 public class ConfigurationLoader
 {
-    private const string ReleaseConfigVersion = "7.0.2";
-    private static readonly Version ExpectedSchemaVersion = Version.Parse(ReleaseConfigVersion) < UnifiedProtectionMigration.SchemaVersion
-        ? UnifiedProtectionMigration.SchemaVersion
+    private const string ReleaseConfigVersion = "7.0.0";
+    private static readonly Version ExpectedSchemaVersion = Version.Parse(ReleaseConfigVersion) < TrackerRecoveryMigration.SchemaVersion
+        ? TrackerRecoveryMigration.SchemaVersion
         : Version.Parse(ReleaseConfigVersion);
 
     /// <summary>Expected config schema version, including migrations ahead of the last release.</summary>

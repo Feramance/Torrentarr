@@ -143,6 +143,8 @@ public class TorrentProcessor : ITorrentProcessor
             _logger.LogInformation("HnR resume withheld for {Hash}: native stop limits must be cleared and verified first", current.Hash);
             return true;
         }
+        if (TrackerRecovery.ResumeCooldownActive(_dbContext, current.ClientInstanceId, trackers, _clock.GetUtcNow()))
+            return true;
         if (_config.Revision != _config.LatestRevision) return false;
         return LogActionResult(current, "resume for HnR", await client.ResumeTorrentsAsync([current.Hash], ct));
     }
@@ -1674,7 +1676,7 @@ public class TorrentProcessor : ITorrentProcessor
     {
         var owner = ResolveArrOwner(torrent);
         if (owner == null || _importService == null
-            || !await _importService.IsImportedAsync(torrent.Hash, owner, historySince, ct))
+            || !await _importService.IsImportedAsync(torrent, owner, historySince, ct))
             return false;
 
         await CompleteConfirmedImportAsync(torrent, entry, cleanupComplete, ct);

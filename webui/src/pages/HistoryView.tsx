@@ -510,16 +510,22 @@ export function HistoryView({
       if (manual) setLoading(true);
       try {
         const newestId = previous?.entries[0]?.id ?? 0;
+        const refreshThrough =
+          previous?.entries.reduce(
+            (id, entry) =>
+              entry.outcome === "submitted" ? Math.min(id, entry.id) : id,
+            newestId,
+          ) ?? newestId;
         let page = await getWorkerHistory(worker, type);
         const workers = page.workers;
         const incoming = [...page.entries];
-        // Drain a burst across pages before advancing the live boundary, so no actions are skipped.
+        // Drain new actions and revisit retained submissions whose outcomes can change in place.
         while (
           previous &&
           !token.cancelled &&
           page.nextCursor != null &&
           page.entries.length > 0 &&
-          page.entries[page.entries.length - 1].id > newestId
+          page.entries[page.entries.length - 1].id > refreshThrough
         ) {
           if (document.hidden) return;
           page = await getWorkerHistory(worker, type, page.nextCursor);

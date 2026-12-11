@@ -185,7 +185,7 @@ public class ArrImportServiceTests
     {
         var svc = CreateService();
 
-        var result = await svc.IsImportedAsync("abc123", "radarr-hd", DateTimeOffset.UtcNow);
+        var result = await svc.IsImportedAsync(new() { Hash = "abc123" }, "radarr-hd", DateTimeOffset.UtcNow);
 
         result.Should().BeFalse();
     }
@@ -197,7 +197,7 @@ public class ArrImportServiceTests
         cts.Cancel();
         var svc = CreateService();
 
-        var act = async () => await svc.IsImportedAsync("abc123", "radarr-hd", DateTimeOffset.UtcNow, cts.Token);
+        var act = async () => await svc.IsImportedAsync(new() { Hash = "abc123" }, "radarr-hd", DateTimeOffset.UtcNow, cts.Token);
 
         await act.Should().ThrowAsync<OperationCanceledException>();
     }
@@ -225,7 +225,7 @@ public class ArrImportServiceTests
 
         var svc = CreateService(config);
 
-        var result = await svc.IsImportedAsync("abc123def4567890123456789012345678901234", "radarr-hd", DateTimeOffset.UtcNow);
+        var result = await svc.IsImportedAsync(new() { Hash = "abc123def4567890123456789012345678901234" }, "radarr-hd", DateTimeOffset.UtcNow);
 
         result.Should().BeFalse("history request errors must fail closed, not assume import completed");
     }
@@ -249,7 +249,7 @@ public class ArrImportServiceTests
 
         var svc = CreateService(config);
 
-        var result = await svc.IsImportedAsync("abc123def4567890123456789012345678901234", "readarr-books", DateTimeOffset.UtcNow);
+        var result = await svc.IsImportedAsync(new() { Hash = "abc123def4567890123456789012345678901234" }, "readarr-books", DateTimeOffset.UtcNow);
 
         result.Should().BeFalse("Readarr history request errors must fail closed");
     }

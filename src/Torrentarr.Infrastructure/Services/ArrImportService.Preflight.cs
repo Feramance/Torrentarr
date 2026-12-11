@@ -313,8 +313,8 @@ public partial class ArrImportService
             var suffix = Path.GetExtension(name).ToLowerInvariant();
             var media = type is "radarr" or "sonarr" ? new[] { ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".vob", ".ogm", ".strm" }
                 : type == "lidarr" ? new[] { ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".wma", ".aiff", ".alac", ".ape", ".dsf", ".dff", ".wv" }
-                : new[] { ".epub", ".pdf", ".mobi", ".azw", ".azw3", ".cbz", ".cbr", ".mp3", ".m4b", ".flac" };
-            if (!media.Contains(suffix)) continue;
+                : ArrSectionHelper.ReadarrAllowlist;
+            if (suffix is ".!qb" or ".parts" || !media.Contains(suffix)) continue;
             var ownedPath = torrent.SavePath.TrimEnd('/', '\\') + "/" + name;
             var local = settings.Maintenance.PathMappings.Count > 0 ? paths.Resolve(ownedPath, settings.Maintenance.PathMappings)
                 : new PathMappingResult(ownedPath, LocalRoot: torrent.SavePath);
@@ -597,21 +597,46 @@ public partial class ArrImportService
         }
     }
 
+    private static bool ConfirmExternalImportFile(IEnumerable<JObject> history, ArrActivityOperation operation, ImportPlanFile file)
+    {
+        if (string.IsNullOrWhiteSpace(file.OwnedPath)) return false;
+        var matches = history.Where(item => ArrActivityCollector.PositiveImport(item, operation)
+            && ClientPathKey(item["data"]?["droppedPath"]?.Value<string>()) is { Length: > 0 } dropped
+            && (dropped == ClientPathKey(file.Path) || dropped == file.OwnedPath)).ToArray();
+        if (file.MediaIds.Length == 0)
+        {
+            var field = operation.Type switch { "radarr" => "movieId", "sonarr" => "episodeId", "readarr" => "bookId", _ => null };
+            if (field == null) return false;
+            var ids = matches.Select(item => item[field]?.Value<int?>() ?? 0).Where(id => id > 0).Distinct().ToArray();
+            if (ids.Length == 0 || operation.Type != "sonarr" && ids.Length != 1) return false;
+            file.MediaIds = ids;
+        }
+        else if (!file.MediaIds.All(id => matches.Any(item => MatchesImportMedia(item, operation.Type, file, id))))
+            return false;
+        file.Source = file.Source.Length > 0 ? file.Source : ImportFingerprint(file.OwnedPath, file.PayloadStamp);
+        file.SubmittedAt = Math.Max(1, operation.SubmittedAt);
+        file.State = "confirmed";
+        file.Reason = "Arr history confirmed this file's external import.";
+        return true;
+    }
+
     private static bool ConfirmsImportFile(JObject item, ArrActivityOperation operation, ImportPlanFile file, int id)
     {
         if (!ArrActivityCollector.PositiveImport(item, operation)) return false;
         var dropped = item["data"]?["droppedPath"]?.Value<string>();
         if (!string.IsNullOrWhiteSpace(dropped) && ClientPathKey(dropped) != ClientPathKey(file.Path)) return false;
-        return operation.Type switch
-        {
-            "radarr" => item["movieId"]?.Value<int?>() == id,
-            "sonarr" => item["episodeId"]?.Value<int?>() == id,
-            "readarr" => item["bookId"]?.Value<int?>() == id,
-            // Lidarr history is album-scoped; an exact source path is required to confirm a track file.
-            "lidarr" => !string.IsNullOrWhiteSpace(dropped) && item["albumId"]?.Value<int?>() == file.AlbumId,
-            _ => false
-        };
+        return MatchesImportMedia(item, operation.Type, file, id);
     }
+
+    private static bool MatchesImportMedia(JObject item, string type, ImportPlanFile file, int id) => type switch
+    {
+        "radarr" => item["movieId"]?.Value<int?>() == id,
+        "sonarr" => item["episodeId"]?.Value<int?>() == id,
+        "readarr" => item["bookId"]?.Value<int?>() == id,
+        // Lidarr history is album-scoped; an exact source path is required to confirm a track file.
+        "lidarr" => !string.IsNullOrWhiteSpace(item["data"]?["droppedPath"]?.Value<string>()) && item["albumId"]?.Value<int?>() == file.AlbumId,
+        _ => false
+    };
 
     private async Task ReconcileMissingImportPlansAsync(string category, CancellationToken ct)
     {

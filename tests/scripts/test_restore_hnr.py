@@ -137,6 +137,17 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(result["entries"][0]["status"], "missing-metadata")
             self.assertEqual(result["entries"][0]["category"], "movies")
 
+    def test_stop_and_start_endpoint_follows_qbittorrent_version(self):
+        for version, expected in (((4, 6), ("torrents/pause", "torrents/resume")),
+                                  ((5, 0), ("torrents/stop", "torrents/start"))):
+            with self.subTest(version=version):
+                api = r.Client.__new__(r.Client)
+                api.version = version
+                with patch.object(api, "request") as request:
+                    api.post("torrents/stop", hashes="hash")
+                    api.post("torrents/start", hashes="hash")
+                    self.assertEqual([call.args[0] for call in request.call_args_list], list(expected))
+
     def test_no_downloads_when_tracker_fails_and_apply_is_idempotent(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -159,6 +170,7 @@ class RecoveryTests(unittest.TestCase):
                     self.added_on = 1
                     self.category = r.RECOVERY_CATEGORY
                     self.tags = r.HOLD_TAG
+                    self.save_path = "/torrents/radarr"
                 def request(self, endpoint):
                     if endpoint == "torrents/categories": return {"hnr-recovery": {}}
                     if endpoint.startswith("torrents/info?hashes="):
@@ -166,7 +178,8 @@ class RecoveryTests(unittest.TestCase):
                         state = "checkingUP" if self.checking == 1 else "queuedUP" if self.queued else "stalledUP" if self.started else "stoppedUP"
                         if self.checking: self.checking += 1
                         return [{"hash": meta["hash"], "state": state, "progress": 1, "tracker": "https://tracker.example",
-                                 "added_on": self.added_on, "category": self.category, "tags": self.tags}]
+                                 "added_on": self.added_on, "category": self.category, "tags": self.tags,
+                                 "auto_tmm": False, "save_path": self.save_path}]
                     if endpoint == "torrents/info": return [{"hash": "witness", "tracker": "https://tracker.example"}]
                     if endpoint.startswith("torrents/trackers?"): return [{"tier": 0, "status": 2 if self.healthy else 4, "msg": "" if self.healthy else "Host not found"}]
                     raise AssertionError(endpoint)
@@ -176,6 +189,7 @@ class RecoveryTests(unittest.TestCase):
                     if endpoint == "torrents/recheck": self.checking = 1
                     if endpoint == "torrents/start": self.started = self.queued = True
                     if endpoint == "torrents/setCategory": self.category = kwargs["category"]
+                    if endpoint == "torrents/setLocation": self.save_path = kwargs["location"]
                     if endpoint == "torrents/removeTags": self.tags = ""
             api = API()
             with patch.object(r, "Client", return_value=api), patch.object(r.time, "sleep"):
@@ -183,6 +197,11 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(entry["status"], "added-stopped")
                 self.assertNotIn("torrents/recheck", api.actions)
                 self.assertNotIn("torrents/start", api.actions)
+                entry["data_save_path"] = "/torrents/recovered"
+                r.apply_plan(config, plan, root / "manifest.json", stage_only=True)
+                self.assertEqual(api.save_path, "/torrents/recovered")
+                self.assertIn("torrents/setLocation", api.actions)
+                self.assertNotIn("torrents/recheck", api.actions)
                 with patch.object(r.time, "monotonic", side_effect=[0, 0, 601]):
                     r.apply_plan(config, plan, root / "manifest.json")
                 self.assertEqual(entry["status"], "checking")

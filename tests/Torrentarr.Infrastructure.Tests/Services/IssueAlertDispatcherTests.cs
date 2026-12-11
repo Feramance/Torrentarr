@@ -47,6 +47,32 @@ public sealed class IssueAlertDispatcherTests
         Assert.Equal("tracker", IssueAlertDispatcher.TypeFor(rootCode));
     }
 
+    [Theory]
+    [InlineData("import.preflight")]
+    [InlineData("import.confirmation")]
+    public async Task ImportAlertsRecordOpenResolveAndReopen(string code)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        ManualSqliteMigrations.ApplyIssueAlertTriggers(db);
+
+        var now = DateTime.UtcNow;
+        var issue = new OperationalIssue { Code = code, ArrInstance = "Radarr", FirstObserved = now, LastObserved = now };
+        db.Add(issue);
+        await db.SaveChangesAsync();
+        issue.ResolvedAt = now.AddSeconds(1);
+        await db.SaveChangesAsync();
+        issue.FirstObserved = issue.LastObserved = now.AddSeconds(2);
+        issue.ResolvedAt = null;
+        await db.SaveChangesAsync();
+
+        Assert.Equal("import", IssueAlertDispatcher.TypeFor(code));
+        Assert.Equal(["opened", "resolved", "opened"],
+            await db.IssueAlertEvents.OrderBy(e => e.Id).Select(e => e.State).ToListAsync());
+    }
+
     [Fact]
     public async Task ConcurrentReportersProduceOneOpening()
     {

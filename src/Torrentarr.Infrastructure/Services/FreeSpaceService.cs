@@ -313,7 +313,7 @@ public class FreeSpaceService(
                                         .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
                                     if (fresh == null || !SeedingService.SameRemovalCandidate(torrent, fresh)
                                         || fresh.AmountLeft != torrent.AmountLeft || config.GetTorrentClient(item.InstanceName) is not { } clientConfig
-                                        || TrackerRecovery.ExclusionReason(config, clientConfig, fresh) != null) return;
+                                        || TrackerRecovery.ExclusionReason(config, clientConfig, fresh, requireTrackerRecovery: routineOwned && !marked) != null) return;
                                     fresh.ClientInstanceId = item.InstanceName;
                                     var freshItem = item with { Torrent = fresh };
                                     if (!await HasMarker(freshItem, cancellationToken) && !OwnsRoutinePause(freshItem)) return;

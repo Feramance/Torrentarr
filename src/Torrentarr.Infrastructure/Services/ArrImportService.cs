@@ -6,6 +6,7 @@ using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Torrentarr.Infrastructure.Database;
 using Microsoft.EntityFrameworkCore;
+using Newtonsoft.Json.Linq;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -75,7 +76,7 @@ public partial class ArrImportService : IArrImportService
         return await TriggerImportAsync(torrent, arr.Category, cancellationToken);
     }
 
-    public async Task<bool> IsImportedAsync(string hash, string category, DateTimeOffset historySince,
+    public async Task<bool> IsImportedAsync(TorrentInfo torrent, string category, DateTimeOffset historySince,
         CancellationToken cancellationToken = default)
     {
         using var failureObservation = FailureObservation.Begin();
@@ -85,18 +86,21 @@ public partial class ArrImportService : IArrImportService
 
         try
         {
-            var suffix = "|" + hash.ToUpperInvariant() + "|import-plan";
-            var plans = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key.EndsWith(suffix)).Select(row => row.Data).ToListAsync(cancellationToken);
-            if (plans.Count > 0)
-            {
-                var receipts = plans.Select(ImportPlanReceipt.Parse).ToArray();
-                if (receipts.Length != 1 || receipts[0].State != "confirmed" || receipts[0].Server != ArrActivityTracking.ServerKey(arr)) return false;
-            }
+            var key = ImportPlanReceipt.Key(torrent);
+            var previous = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
+                .Select(row => row.Data).SingleOrDefaultAsync(cancellationToken);
+            var receipt = previous == null ? null : ImportPlanReceipt.Parse(previous);
+            if (receipt?.State == "pending") return false;
+            if (receipt != null && receipt.AddedOn != torrent.AddedOn) receipt = null;
             var type = arr.Type.ToLowerInvariant();
+            if (receipt != null && (receipt.Server != ArrActivityTracking.ServerKey(arr)
+                || receipt.Instance != section || receipt.Type != type
+                || ClientPathKey(receipt.ContentPath) != ClientPathKey(torrent.ContentPath)
+                || ClientPathKey(receipt.SavePath) != ClientPathKey(torrent.SavePath))) return false;
             var evidence = new Torrentarr.Infrastructure.Database.Models.ArrActivityOperation
             {
                 Type = type,
-                DownloadId = hash,
+                DownloadId = torrent.Hash,
                 SubmittedAt = historySince.ToUnixTimeSeconds()
             };
             var eventType = type is "lidarr" or "readarr" ? 8 : 3;
@@ -104,15 +108,26 @@ public partial class ArrImportService : IArrImportService
             var history = await ArrActivityCollector.ReadAsync(arr,
                 $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", cancellationToken);
             var imported = history.Any(item => ArrActivityCollector.PositiveImport(item, evidence))
-                && await IsImportQueueClearAsync(arr, type, hash, cancellationToken);
-            await ObserveAsync("history", category, hash, true, cancellationToken);
-            return imported;
+                && await IsImportQueueClearAsync(arr, type, torrent.Hash, cancellationToken);
+            await ObserveAsync("history", category, torrent.Hash, true, cancellationToken);
+            if (!imported || receipt == null || receipt.State == "confirmed") return imported;
+
+            // A download-level history event cannot clear a partially imported pack.
+            var ambiguousPaths = receipt.Files.SelectMany(file => new[] { file.OwnedPath, ClientPathKey(file.Path) }.Distinct())
+                .Where(path => path.Length > 0).GroupBy(path => path).Any(group => group.Count() > 1);
+            if (ambiguousPaths) return false;
+            foreach (var file in receipt.Files.Where(file => file.State != "confirmed"))
+            {
+                if (!ConfirmExternalImportFile(history.OfType<JObject>(), evidence, file)) return false;
+            }
+            SetPlanState(receipt);
+            return receipt.State == "confirmed" && await StoreImportPlanAsync(key, receipt, previous, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            await ObserveAsync("history", category, hash, false, cancellationToken, DiagnosticText.Error(ex), error: ex);
-            _logger.LogWarning("Could not verify Arr import history for {Category} and {Hash}", category, hash);
+            await ObserveAsync("history", category, torrent.Hash, false, cancellationToken, DiagnosticText.Error(ex), error: ex);
+            _logger.LogWarning("Could not verify Arr import history for {Category} and {Hash}", category, torrent.Hash);
             return false;
         }
     }

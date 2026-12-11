@@ -42,6 +42,44 @@ function Editor({ initial = [] }: { initial?: ConfigDocument[] }) {
 const result = () =>
   JSON.parse(screen.getByLabelText("Saved shape").textContent!);
 
+it("keeps category protection defaults and edits in the nested object", () => {
+  const field = getClientFields().find(
+    (definition) => definition.path?.at(-1) === "Categories",
+  )!;
+  const onChange = vi.fn();
+  const props = {
+    field,
+    dataPath: "qBit.Categories",
+    validationErrors: [],
+    onChange,
+  };
+  const existing = [
+    { Name: "movies", Protection: { MinimumSeedHours: 24, MinimumRatio: 2 } },
+  ];
+  render(<ConfigCollectionEditor {...props} value={existing} />);
+  screen.getByRole<HTMLDetailsElement>("group", {
+    name: "Category override 1",
+  }).open = true;
+  fireEvent.change(
+    screen.getByRole("textbox", {
+      name: "Minimum completed seed time (hours)",
+    }),
+    {
+      target: { value: "72" },
+    },
+  );
+  expect(onChange).toHaveBeenLastCalledWith([
+    { Name: "movies", Protection: { MinimumSeedHours: 72, MinimumRatio: 2 } },
+  ]);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Add category override" }),
+  );
+  expect(onChange.mock.lastCall?.[0][1].Protection).toMatchObject({
+    MinimumSeedHours: null,
+    MinimumRatio: null,
+  });
+});
+
 describe("path mapping forms", () => {
   it("adds, edits and removes mappings while retaining unknown properties", async () => {
     const user = userEvent.setup();

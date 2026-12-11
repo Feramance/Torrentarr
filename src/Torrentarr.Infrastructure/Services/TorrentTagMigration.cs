@@ -75,7 +75,7 @@ internal static class TorrentTagMigration
             return new(id, 0, 0, "Some torrent assignments could not be verified. Retry to finish migrating.");
 
         confirmTarget?.Invoke();
-        foreach (var entry in updates)
+        foreach (var entry in source)
         {
             var torrent = entry.Torrent;
             if (torrent.AddedOn <= 0 || !current.TryGetValue(torrent.Hash, out var observed) || observed.AddedOn != torrent.AddedOn)

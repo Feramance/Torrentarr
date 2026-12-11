@@ -169,6 +169,8 @@ class Client:
         return json.loads(body) if json_response else body
 
     def post(self, endpoint, **data):
+        if self.version < (5, 0):
+            endpoint = {"torrents/stop": "torrents/pause", "torrents/start": "torrents/resume"}.get(endpoint, endpoint)
         return self.request(endpoint, data, json_response=False)
 
     def add_stopped(self, raw, save_path):
@@ -582,7 +584,40 @@ def apply_plan(config, plan, manifest, library_roots=(), reserve=50 * 1024**3, s
                 entry.get("recheck_observed", False) or torrent["state"] in CHECKING_STATES
             )
             if not pending_recheck:
-                required_reserve = storage_reserve(settings_by_client[entry["client"]], entry["save_path"], reserve)
+                destination = entry.get("data_save_path", entry["save_path"])
+                local_path(destination, plan["client_root"], plan["data_root"])
+                torrent = current(api, entry["hash"])
+                if not same_recovery_incarnation(entry, torrent) or torrent.get("auto_tmm") is not False:
+                    raise ValueError("recovery-placement-unconfirmed")
+                if has_manual_ignore_tag(torrent):
+                    raise ValueError("manual-excluded")
+                if PurePosixPath(torrent["save_path"]) != PurePosixPath(destination):
+                    if torrent["state"] not in ("missingFiles", "error", "stoppedDL", "pausedDL", "stoppedUP", "pausedUP"):
+                        raise ValueError("recovery-placement-requires-stopped-torrent")
+                    for file in meta["files"]:
+                        source_file = local_path(str(PurePosixPath(torrent["save_path"], file["path"])),
+                                                 plan["client_root"], plan["data_root"])
+                        target_file = local_path(str(PurePosixPath(destination, file["path"])),
+                                                 plan["client_root"], plan["data_root"])
+                        if source_file.exists() and target_file.exists() and not source_file.samefile(target_file):
+                            raise ValueError("recovery-placement-conflicts-with-existing-file")
+                    entry["status"] = "added-stopped"
+                    entry["recheck_observed"] = False
+                    atomic_json(manifest, plan)
+                    api.post("torrents/setLocation", hashes=entry["hash"], location=destination)
+                    deadline = time.monotonic() + 15
+                    while True:
+                        torrent = current(api, entry["hash"])
+                        if not same_recovery_incarnation(entry, torrent) or torrent.get("auto_tmm") is not False:
+                            raise ValueError("recovery-placement-changed")
+                        if has_manual_ignore_tag(torrent):
+                            raise ValueError("manual-excluded")
+                        if PurePosixPath(torrent["save_path"]) == PurePosixPath(destination):
+                            break
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Client did not confirm the requested save path")
+                        time.sleep(.25)
+                required_reserve = storage_reserve(settings_by_client[entry["client"]], destination, reserve)
                 stage_library_files(entry, plan, library_roots, required_reserve, meta)
                 set_unlimited(api, torrent)
             if stage_only:

@@ -78,7 +78,7 @@ internal static class SonarrSearchScope
                 retry.SeasonNumber = episode.SeasonNumber;
                 retry.EpisodeNumber = episode.EpisodeNumber;
             }
-            needs.TryAdd(retry.ArrId, retry);
+            needs[retry.ArrId] = retry;
         }
         var plans = new List<SonarrSearchPlan>();
         var coveredIds = new HashSet<int>();

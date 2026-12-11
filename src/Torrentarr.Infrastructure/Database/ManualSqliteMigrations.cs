@@ -277,7 +277,7 @@ public static class ManualSqliteMigrations
             CREATE TRIGGER IF NOT EXISTS torrentarr_issue_alert_insert
             AFTER INSERT ON torrentarr_operational_issues
             WHEN NEW.Code IN ('worker.lifecycle', 'automation.protection', 'automation.tracker-accounting', 'automation.client-network',
-                'automation.tracker-peer-limit', 'automation.tracker-registration', 'import.scan', 'import.ownership', 'import.history')
+                'automation.tracker-peer-limit', 'automation.tracker-registration', 'import.scan', 'import.ownership', 'import.history', 'import.preflight', 'import.confirmation')
                 AND COALESCE(NEW.Resolution, '') NOT LIKE 'Consolidated%'
             BEGIN
                 INSERT INTO torrentarr_issue_alert_events (IssueId, OpenedAt, ObservedAt, State, Code, Severity, Instance)
@@ -293,7 +293,7 @@ public static class ManualSqliteMigrations
             AFTER UPDATE ON torrentarr_operational_issues
             WHEN OLD.ResolvedAt IS NOT NULL AND NEW.ResolvedAt IS NULL
                 AND NEW.Code IN ('worker.lifecycle', 'automation.protection', 'automation.tracker-accounting', 'automation.client-network',
-                    'automation.tracker-peer-limit', 'automation.tracker-registration', 'import.scan', 'import.ownership', 'import.history')
+                    'automation.tracker-peer-limit', 'automation.tracker-registration', 'import.scan', 'import.ownership', 'import.history', 'import.preflight', 'import.confirmation')
             BEGIN
                 INSERT OR IGNORE INTO torrentarr_issue_alert_events (IssueId, OpenedAt, ObservedAt, State, Code, Severity, Instance)
                 VALUES (NEW.Id, NEW.FirstObserved, NEW.FirstObserved, 'opened', NEW.Code, NEW.Severity,

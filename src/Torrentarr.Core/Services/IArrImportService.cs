@@ -14,7 +14,7 @@ public interface IArrImportService
     Task<ImportResult> TriggerImportAsync(TorrentInfo torrent, string category, CancellationToken cancellationToken = default)
         => TriggerImportAsync(torrent.Hash, torrent.ContentPath, category, cancellationToken);
 
-    Task<bool> IsImportedAsync(string hash, string category, DateTimeOffset historySince, CancellationToken cancellationToken = default);
+    Task<bool> IsImportedAsync(TorrentInfo torrent, string category, DateTimeOffset historySince, CancellationToken cancellationToken = default);
 
     Task ParkFailedTorrentAsync(TorrentInfo torrent, string category, bool blocklist, bool replace,
         CancellationToken ct = default) => Task.CompletedTask;

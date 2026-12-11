@@ -159,7 +159,11 @@ it("loads new actions live, drains multi-page bursts, preserves older rows and o
   const row = (id: number) => ({ ...entry, id, summary: `Search ${id}` });
   getHistory
     .mockResolvedValueOnce({ ...response, entries: [row(3)], nextCursor: 3 })
-    .mockResolvedValueOnce({ ...response, entries: [row(2)], nextCursor: 2 })
+    .mockResolvedValueOnce({
+      ...response,
+      entries: [{ ...row(2), outcome: "completed" }],
+      nextCursor: 2,
+    })
     .mockResolvedValueOnce({
       ...response,
       entries: [row(8), row(7)],
@@ -220,6 +224,28 @@ it("loads new actions live, drains multi-page bursts, preserves older rows and o
   await userEvent.click(screen.getByRole("button", { name: "Load older" }));
   expect(await screen.findByText("Search 1")).toBeInTheDocument();
   expect(getHistory).toHaveBeenLastCalledWith("", "", 2);
+});
+
+it("refreshes a pending outcome after the row leaves the newest page", async () => {
+  const older = { ...entry, id: 2, summary: "Older search" };
+  const latest = { ...entry, id: 3, outcome: "completed" };
+  getHistory
+    .mockResolvedValueOnce({ ...response, entries: [latest], nextCursor: 3 })
+    .mockResolvedValueOnce({ ...response, entries: [older] })
+    .mockResolvedValueOnce({ ...response, entries: [latest], nextCursor: 3 })
+    .mockResolvedValueOnce({
+      ...response,
+      entries: [{ ...older, outcome: "failed" }],
+    });
+
+  render(<HistoryView active />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Load older" }),
+  );
+  const row = (await screen.findByText("Older search")).closest("tr")!;
+  expect(within(row).getByText("submitted")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await within(row).findByText("failed")).toBeInTheDocument();
 });
 
 it("pauses live requests when hidden, inactive, or disabled and catches up on visibility", async () => {

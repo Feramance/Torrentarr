@@ -86,17 +86,17 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         _queuePage = page => page == 1
             ? """{"page":1,"pageSize":1,"totalRecords":2,"records":[{"id":1,"downloadId":"OTHER"}]}"""
             : """{"page":2,"pageSize":1,"totalRecords":2,"records":[{"id":2,"downloadId":"HASH"}]}""";
-        (await service.IsImportedAsync("hash", "media", added)).Should().BeFalse();
+        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added)).Should().BeFalse();
         _requests.Should().Contain(request => request.Path.Contains("page=2"));
 
         _queuePage = page => page == 1
             ? """{"page":1,"pageSize":1,"totalRecords":2,"records":[{"id":1,"downloadId":"OTHER"}]}"""
             : """{"page":2,"pageSize":1,"totalRecords":2,"records":[]}""";
-        (await service.IsImportedAsync("hash", "media", added)).Should().BeFalse();
+        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added)).Should().BeFalse();
 
         _queuePage = _ => """{"page":1,"pageSize":1,"totalRecords":0,"records":[]}""";
-        (await service.IsImportedAsync("hash", "media", added)).Should().BeTrue();
-        (await service.IsImportedAsync("hash", "media", added.AddSeconds(2))).Should().BeFalse();
+        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added)).Should().BeTrue();
+        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added.AddSeconds(2))).Should().BeFalse();
     }
 
     [Theory]

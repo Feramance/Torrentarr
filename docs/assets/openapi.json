@@ -1247,6 +1247,11 @@
             "nullable": true,
             "type": "string"
           },
+          "idleSeedingLimitAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "latestCompletion": {
             "format": "date-time",
             "nullable": true,
