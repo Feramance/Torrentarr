@@ -255,7 +255,8 @@ public class ArrSyncService
 
         _logger.LogInformation("Started updating database for {Instance}", instanceName);
 
-        var movies = await client.GetMoviesAsync(ct);
+        var catalogStartedAt = DateTime.UtcNow;
+        var movies = await client.GetMovieCatalogAsync(ct);
         Dictionary<int, MovieFile> installedFiles;
         try
         {
@@ -352,12 +353,39 @@ public class ArrSyncService
         }
 
         var toDelete = dbMovies.Values.Where(m => !apiTmdbIds.Contains(m.TmdbId)).ToList();
-        if (toDelete.Count > 0 && !ShouldSkipDestructiveDelete(movies.Count, dbMovies.Count, instanceName, "movies"))
+        var suspectCatalog = ShouldSkipDestructiveDelete(movies.Count, dbMovies.Count, instanceName, "movies");
+        if (toDelete.Count > 0 && !suspectCatalog)
             _db.Movies.RemoveRange(toDelete);
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        if (!suspectCatalog && _issues != null)
+            await ReconcileMissingMovieProfileIssuesAsync(instanceName, movies, catalogStartedAt, ct);
         _logger.LogInformation("[{Instance}] ArrSyncService: Radarr {Name} synced {Count} movies - Added: {Added}, Existing checked: {Updated}, Removal candidates: {Deleted}", instanceName, instanceName, movies.Count, added, updated, toDelete.Count);
         _logger.LogInformation("[{Instance}] Finished updating database for Radarr instance {Name}", instanceName, instanceName);
+    }
+
+    private async Task ReconcileMissingMovieProfileIssuesAsync(string instance, List<RadarrMovie> movies,
+        DateTime catalogStartedAt, CancellationToken ct)
+    {
+        var reports = await _db.OperationalIssues.AsNoTracking().Where(i => i.ArrInstance == instance
+            && i.Code == "profile.prepare" && i.SubjectType == "profile" && i.ResolvedAt == null
+            && i.LastObserved < catalogStartedAt).ToListAsync(ct);
+        if (reports.Count == 0) return;
+
+        var movieIds = movies.Select(movie => movie.Id).ToHashSet();
+        foreach (var issue in reports)
+        {
+            if (!int.TryParse(issue.SubjectId, out var id) || movieIds.Contains(id)
+                || issue.Evidence?.Failure is not { Dependency: "Arr", HttpStatus: 404 } failure
+                || !string.Equals(failure.Operation, $"GET /api/v3/movie/{id}", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var report = new OperationalIssueReport(issue.Code, issue.Category, issue.Title, issue.Impact,
+                issue.Remediation, issue.ArrInstance, issue.ClientInstance, issue.SubjectType, issue.SubjectId,
+                issue.Severity, issue.Target);
+            await _issues!.ResolveVerifiedAsync(report, catalogStartedAt,
+                "Movie absent from the verified Radarr catalog", ct);
+        }
     }
 
     private async Task SyncRadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)

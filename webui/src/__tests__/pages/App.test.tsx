@@ -50,7 +50,8 @@ vi.mock("../../api/client", async (importOriginal) => {
       qbitInstances: {},
     })),
     getMeta: vi.fn(async () => metaWithSetup),
-    getToken: vi.fn(async () => "test-token"),
+    getSession: vi.fn(async () => false),
+    useCookieSession: vi.fn(),
     login: vi.fn(),
     setPassword: vi.fn(async () => ({ success: true })),
   };
@@ -126,7 +127,7 @@ vi.mock("../../pages/ConfigView", () => ({
 import {
   AuthError,
   getMeta,
-  getToken,
+  getSession,
   login,
   setPassword,
 } from "../../api/client";
@@ -140,7 +141,7 @@ beforeAll(async () => {
 afterEach(() => {
   resetUrlBaseCacheForTests();
   vi.mocked(getMeta).mockResolvedValue(metaWithSetup);
-  vi.mocked(getToken).mockResolvedValue("test-token");
+  vi.mocked(getSession).mockResolvedValue(false);
   vi.mocked(login).mockReset();
   vi.mocked(setPassword).mockResolvedValue({ success: true });
 });

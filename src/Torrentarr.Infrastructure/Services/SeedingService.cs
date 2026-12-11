@@ -1079,6 +1079,22 @@ public class SeedingService : ISeedingService
                     }
                 }
 
+                var trackerObservations = new List<TrackerIssueObservation>(MaintenancePersistence.TrackerObservationBatchSize);
+                async Task FlushTrackerObservationsAsync()
+                {
+                    if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
+                    try
+                    {
+                        await MaintenancePersistence.UpdateTrackerIssuesAsync(_dbContext, trackerObservations, cancellationToken);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        failures.Add(ex);
+                        _logger.LogError(ex, "Error persisting tracker observations for {Instance}", instanceName);
+                    }
+                    finally { trackerObservations.Clear(); }
+                }
+
                 // §3.1 / §3.2: Tracker actions and message scanning for managed torrents.
                 foreach (var torrent in torrents.Where(t => !t.IsAutomationExcluded()))
                 {
@@ -1095,13 +1111,16 @@ public class SeedingService : ISeedingService
                     if (skip.Contains(torrent.Hash)) continue;
                     try
                     {
-                        await ProcessTrackerMessagesAsync(client, torrent, cancellationToken);
+                        await ProcessTrackerMessagesAsync(client, torrent, cancellationToken, trackerObservations);
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         await RecordFailureAsync(torrent, "tracker message processing", ex);
                     }
+                    if (trackerObservations.Count == MaintenancePersistence.TrackerObservationBatchSize)
+                        await FlushTrackerObservationsAsync();
                 }
+                await FlushTrackerObservationsAsync();
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -1486,11 +1505,18 @@ public class SeedingService : ISeedingService
     /// Checks both Arr-level SeedingMode and TorrentConfig lists.
     /// </summary>
     internal async Task ObserveTrackerIssueAsync(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers, CancellationToken ct,
-        DateTimeOffset? observationStarted = null)
+        DateTimeOffset? observationStarted = null, List<TrackerIssueObservation>? batch = null)
     {
         if (torrent.IsAutomationExcluded()) return;
         var observedAt = observationStarted ?? _clock.GetUtcNow();
         var issueKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-issue");
+        Task RecordAsync(TorrentAutomationIssue? issue)
+        {
+            if (batch == null) return MaintenancePersistence.UpdateTrackerIssueAsync(_dbContext, issueKey, issue, observedAt, ct);
+            batch.Add(new(issueKey, issue, observedAt));
+            return Task.CompletedTask;
+        }
+
         var client = _config.GetTorrentClient(torrent.ClientInstanceId);
         var matchesCleanup = client != null && trackers.Any(t => MaintenanceRecovery.MatchesUnregistered(t, client.Maintenance.Unregistered));
         var rejected = matchesCleanup || trackers.Any(t => TrackerMessageIndicatesDead(t.Msg) || TrackerRecovery.IsRegistrationRejection(t));
@@ -1502,24 +1528,24 @@ public class SeedingService : ISeedingService
             var previous = await _dbContext.MaintenanceState.AsNoTracking().Where(s => s.Key == issueKey)
                 .Select(s => s.Data).SingleOrDefaultAsync(ct);
             var lastRejection = previous == null ? null : Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentAutomationIssue>(previous);
-            if (matchesCleanup || lastRejection?.AddedOn == torrent.AddedOn
+            if (matchesCleanup || lastRejection is { Cleared: false } && lastRejection.AddedOn == torrent.AddedOn
                 && trackers.Where(t => t.Tier >= 0).All(t => string.IsNullOrWhiteSpace(t.Msg)))
             {
                 var detail = matchesCleanup ? "The tracker rejection is still present." : "Last confirmed tracker rejection retained. Waiting for fresh tracker evidence.";
-                await MaintenancePersistence.UpdateTrackerIssueAsync(_dbContext, issueKey, new TorrentAutomationIssue(torrent.ClientInstanceId,
+                await RecordAsync(new TorrentAutomationIssue(torrent.ClientInstanceId,
                     torrent.Hash, torrent.Name, $"Parked incomplete torrent. {detail}", torrent.AddedOn)
-                { RequiresAttention = false, ObservedAt = observedAt }, observedAt, ct);
+                { RequiresAttention = false });
                 return;
             }
         }
         if (rejected && !healthy)
         {
             var (requiresAttention, reason, heldByHnr) = DescribeTrackerRejection(torrent, client, trackers, matchesCleanup);
-            await MaintenancePersistence.UpdateTrackerIssueAsync(_dbContext, issueKey, new TorrentAutomationIssue(torrent.ClientInstanceId, torrent.Hash, torrent.Name,
+            await RecordAsync(new TorrentAutomationIssue(torrent.ClientInstanceId, torrent.Hash, torrent.Name,
                 reason, torrent.AddedOn)
-            { RequiresAttention = requiresAttention, HeldByHnr = heldByHnr, ObservedAt = observedAt }, observedAt, ct);
+            { RequiresAttention = requiresAttention, HeldByHnr = heldByHnr });
         }
-        else if (healthy) await MaintenancePersistence.UpdateTrackerIssueAsync(_dbContext, issueKey, null, observedAt, ct);
+        else if (healthy) await RecordAsync(null);
     }
 
     private bool IsInAutomaticCleanupScope(TorrentInfo torrent, TorrentClientInstanceConfig client)
@@ -1576,12 +1602,12 @@ public class SeedingService : ISeedingService
     internal async Task ProcessTrackerMessagesAsync(
         ITorrentClient client,
         TorrentInfo torrent,
-        CancellationToken ct)
+        CancellationToken ct, List<TrackerIssueObservation>? batch = null)
     {
         if (torrent.IsAutomationExcluded()) return;
         var observedAt = _clock.GetUtcNow();
         var trackers = await client.GetTorrentTrackersAsync(torrent.Hash, ct);
-        await ObserveTrackerIssueAsync(torrent, trackers, ct, observedAt);
+        await ObserveTrackerIssueAsync(torrent, trackers, ct, observedAt, batch);
         // Determine effective RemoveTrackerWithMessage and RemoveDeadTrackers from Arr config
         var arrCfg = _config.ArrInstances.Values
             .FirstOrDefault(a => CategoryOwnershipHelper.ArrOwnsTorrent(_config, a, torrent));

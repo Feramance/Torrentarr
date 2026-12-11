@@ -33,7 +33,25 @@ public static class ConfigSchemaBuilder
                     options = ["System", "Light", "Dark", "Midnight"],
                     comments = "WebUI theme (System, Light, Dark, or Midnight)",
                     description = "System follows the operating system. Midnight uses a black background."
+                } : f.key == "OIDC.RequireHttpsMetadata" ? f with
+                {
+                    comments = "HTTPS discovery is required when OIDC is enabled.",
+                    description = "Keep enabled for OIDC sign-in."
+                } : f.key == "Token" ? f with
+                {
+                    comments = "API bearer token. Browser sessions cannot retrieve the stored value.",
+                    description = "Send as Authorization: Bearer <token> when calling the API."
                 } : f),
+                Field("OIDC.AdminClaimType", "text", "OIDC admin claim type", "") with
+                {
+                    section = "WebUI", comments = "Exact ID token claim name for administrator access.",
+                    description = "Required when OIDC is enabled. For example, groups."
+                },
+                Field("OIDC.AdminClaimValue", "text", "OIDC admin claim value", "") with
+                {
+                    section = "WebUI", comments = "Exact ID token claim value for administrator access.",
+                    description = "Required when OIDC is enabled. For example, torrentarr-admins."
+                },
                 Field("CorsAllowedOrigins", "tags", "Allowed browser origins", Array.Empty<string>()) with
                 {
                     section = "WebUI", applyLive = true, requiresRestart = false,

@@ -13,7 +13,6 @@ import React, {
 } from "react";
 import ReactMarkdown from "react-markdown";
 import Select from "react-select";
-import { getToken } from "../../api/client";
 import type { ConfigDocument } from "../../api/types";
 import {
   DURATION_UNITS,
@@ -1106,53 +1105,10 @@ export function SecureField({
   dataFieldPath,
 }: SecureFieldProps): JSX.Element {
   const [showValue, setShowValue] = useState(false);
-  const [savedToken, setSavedToken] = useState("");
-  const [loadingToken, setLoadingToken] = useState(false);
-  const [revealError, setRevealError] = useState<string>();
-  const tokenRequest = useRef({ id: 0 });
   const isRedacted = value === REDACTED_PLACEHOLDER;
 
-  useEffect(() => {
-    const request = tokenRequest.current;
-    return () => {
-      request.id++;
-    };
-  }, []);
-
   const updateValue = (nextValue: string) => {
-    tokenRequest.current.id++;
-    setLoadingToken(false);
-    setSavedToken("");
-    setRevealError(undefined);
     onChange(nextValue);
-  };
-
-  const toggleReveal = async () => {
-    if (showValue) {
-      setShowValue(false);
-      setSavedToken("");
-      return;
-    }
-    if (!isRedacted) {
-      setShowValue(true);
-      return;
-    }
-
-    const id = ++tokenRequest.current.id;
-    setLoadingToken(true);
-    setRevealError(undefined);
-    try {
-      const { token } = await getToken();
-      if (tokenRequest.current.id !== id) return;
-      setSavedToken(token);
-      setShowValue(true);
-    } catch {
-      if (tokenRequest.current.id === id) {
-        setRevealError("Could not load the saved Web API token.");
-      }
-    } finally {
-      if (tokenRequest.current.id === id) setLoadingToken(false);
-    }
   };
 
   const handleRefresh = () => {
@@ -1176,7 +1132,7 @@ export function SecureField({
           id={dataFieldPath}
           aria-label={label}
           type={showValue ? "text" : "password"}
-          value={isRedacted ? savedToken : value}
+          value={isRedacted ? "" : value}
           placeholder={
             isRedacted && !showValue
               ? "Value stored. Enter a replacement."
@@ -1191,8 +1147,8 @@ export function SecureField({
               type="button"
               className="btn ghost"
               aria-label={`${showValue ? "Hide" : "Show"} ${label}`}
-              disabled={loadingToken}
-              onClick={toggleReveal}
+              disabled={isRedacted}
+              onClick={() => setShowValue((visible) => !visible)}
             >
               <IconImage src={VisibilityIcon} />
             </button>
@@ -1209,7 +1165,6 @@ export function SecureField({
       </div>
       {description && <div className="field-description">{description}</div>}
       <FieldErrorText message={errorMessage} />
-      <FieldErrorText message={revealError} />
     </div>
   );
 }

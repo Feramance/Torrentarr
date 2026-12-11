@@ -240,7 +240,24 @@ function createRequestKey(
   return `${method}:${url}:${body}`;
 }
 
-function resolveToken(): string | null {
+let cookieSessionMode = false;
+let csrfToken: string | null = null;
+
+export function useCookieSession(enabled: boolean): void {
+  cookieSessionMode = enabled;
+  csrfToken = null;
+  if (enabled) {
+    clearStoredToken();
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("token")) {
+      url.searchParams.delete("token");
+      window.history.replaceState({}, "", url.toString());
+    }
+  }
+}
+
+export function resolveToken(): string | null {
+  if (cookieSessionMode) return null;
   for (const key of TOKEN_STORAGE_KEYS) {
     for (const name of ["localStorage", "sessionStorage"] as const) {
       try {
@@ -294,11 +311,16 @@ function buildInit(
   token: string | null,
 ): RequestInit {
   const headers = new Headers(init?.headers || {});
+  if (!headers.has("Accept")) headers.set("Accept", "application/json");
   Object.entries(JSON_HEADERS).forEach(([key, value]) => {
     if (!headers.has(key)) headers.set(key, value);
   });
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
+  }
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (csrfToken && !["GET", "HEAD", "OPTIONS"].includes(method)) {
+    headers.set("X-CSRF-Token", csrfToken);
   }
   return {
     ...init,
@@ -884,8 +906,13 @@ export async function testArrConnection(
   });
 }
 
-export async function getToken(): Promise<{ token: string }> {
-  return fetchJson<{ token: string }>("/web/token");
+export async function getSession(): Promise<boolean> {
+  const session = await fetchJson<{
+    authenticated: boolean;
+    csrfToken: string | null;
+  }>("/web/session", { cache: "no-store" });
+  csrfToken = session.csrfToken;
+  return session.authenticated;
 }
 
 export interface SetPasswordRequest {
@@ -937,10 +964,19 @@ export async function login(
   return (await response.json()) as { success: boolean };
 }
 
-/** Navigate to /web/logout to sign out the session cookie; server redirects to /login. Clears stored API token. */
-export function logout(): void {
+export async function logout(): Promise<void> {
+  if (cookieSessionMode && csrfToken) {
+    const response = await fetch(
+      webPath("/web/logout"),
+      buildInit({ method: "POST" }, null),
+    );
+    if (!response.ok)
+      throw new Error("Could not sign out. Reload and try again.");
+  }
   clearStoredToken();
-  window.location.href = webPath("/web/logout");
+  csrfToken = null;
+  invalidateGetCache(["/web/"]);
+  window.location.href = webPath("/login");
 }
 
 export async function getTorrentsDistribution(): Promise<TorrentDistribution> {
@@ -1060,13 +1096,6 @@ export async function getLogDelta(
   return getLogTailJson(name, { sinceBytes, inode, lines });
 }
 
-export async function fetchWebToken(): Promise<string | null> {
-  try {
-    return (await getToken()).token || null;
-  } catch {
-    return null;
-  }
-}
 export async function refreshUrlBaseFromMeta(): Promise<MetaResponse> {
   clearUrlBaseCache();
   invalidateGetCache(["/web/meta"]);

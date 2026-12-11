@@ -6,4 +6,9 @@
       <InformationalVersion>$(Version)+$(SourceRevisionId.Substring(0, 12))</InformationalVersion>
     </PropertyGroup>
   </Target>
+  <Target Name="RequirePatchedReleaseRuntime" AfterTargets="ProcessFrameworkReferences"
+          Condition="'$(TorrentarrReleaseBuild)' == 'true' and '$(SelfContained)' == 'true'">
+    <Error Condition="'%(RuntimePack.FrameworkName)' == 'Microsoft.NETCore.App' and $([MSBuild]::VersionLessThan('%(RuntimePack.NuGetPackageVersion)', '10.0.16'))"
+           Text="Torrentarr release builds require .NET 10.0.16 or later to address CVE-2026-128145. Update the release SDK." />
+  </Target>
 </Project>

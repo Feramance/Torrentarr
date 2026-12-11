@@ -300,4 +300,6 @@ public sealed record TorrentAutomationIssue(string ClientInstanceId, string Torr
     public bool RequiresAttention { get; init; } = true;
     public bool HeldByHnr { get; init; }
     public DateTimeOffset? ObservedAt { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Cleared { get; init; }
 }

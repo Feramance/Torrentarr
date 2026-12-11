@@ -10,8 +10,6 @@ using Torrentarr.Infrastructure.Endpoints;
 using Torrentarr.Infrastructure.Services;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
-using Microsoft.AspNetCore.Authentication.OpenIdConnect;
-using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.OpenApi;
@@ -200,58 +198,7 @@ builder.Services.AddScoped<IFreeSpaceService, FreeSpaceService>();
 builder.Services.AddScoped<CatalogRollupService>();
 builder.Services.AddScoped<ArrThumbnailService>();
 
-var dataProtectionKeyPath = Path.Combine(basePath, "data-protection-keys");
-Directory.CreateDirectory(dataProtectionKeyPath);
-builder.Services.AddDataProtection()
-    .PersistKeysToFileSystem(new DirectoryInfo(dataProtectionKeyPath))
-    .SetApplicationName("Torrentarr");
-
-var authBuilder = builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
-    .AddCookie(options =>
-    {
-        options.Cookie.Name = "torrentarr_session";
-        string AuthenticationStamp() => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
-            Newtonsoft.Json.JsonConvert.SerializeObject(new
-            {
-                configForDI.WebUI.Username,
-                configForDI.WebUI.PasswordHash,
-                configForDI.WebUI.LocalAuthEnabled,
-                configForDI.WebUI.OIDCEnabled,
-                configForDI.WebUI.OIDC
-            }))));
-        options.Events.OnSigningIn = context =>
-        {
-            if (context.Principal?.Identity is ClaimsIdentity identity)
-                identity.AddClaim(new Claim("torrentarr:auth", AuthenticationStamp()));
-            return Task.CompletedTask;
-        };
-        options.Events.OnValidatePrincipal = context =>
-        {
-            if (context.Principal?.FindFirst("torrentarr:auth")?.Value != AuthenticationStamp()) context.RejectPrincipal();
-            return Task.CompletedTask;
-        };
-        options.Cookie.HttpOnly = true;
-        options.Cookie.SameSite = SameSiteMode.Lax;
-        options.Cookie.SecurePolicy = Microsoft.AspNetCore.Http.CookieSecurePolicy.SameAsRequest;
-        var currentBase = UrlBaseHelper.NormalizeUrlBase(configForDI.WebUI.UrlBase);
-        if (!string.IsNullOrEmpty(currentBase))
-            options.Cookie.Path = currentBase + "/";
-        options.LoginPath = UrlBaseHelper.WithUrlBase(currentBase, "/login");
-        options.AccessDeniedPath = UrlBaseHelper.WithUrlBase(currentBase, "/login");
-    });
-authBuilder.AddOpenIdConnect(OpenIdConnectDefaults.AuthenticationScheme, options =>
-    {
-        var oidc = configForDI.WebUI.OIDC ?? new OIDCConfig();
-        options.Authority = string.IsNullOrWhiteSpace(oidc.Authority) ? "https://localhost" : oidc.Authority.TrimEnd('/');
-        options.ClientId = string.IsNullOrWhiteSpace(oidc.ClientId) ? "disabled" : oidc.ClientId;
-        options.ClientSecret = oidc.ClientSecret;
-        options.CallbackPath = oidc.CallbackPath;
-        options.RequireHttpsMetadata = oidc.RequireHttpsMetadata;
-        options.SignInScheme = CookieAuthenticationDefaults.AuthenticationScheme;
-        options.Scope.Clear();
-        foreach (var s in (oidc.Scopes ?? "openid profile").Split(' ', StringSplitOptions.RemoveEmptyEntries))
-            options.Scope.Add(s);
-    });
+builder.Services.AddWebUIAuthentication(configForDI, basePath);
 
 var liveWeb = new LiveWebConfiguration(builder.WebHost, configForDI.WebUI);
 var app = builder.Build();
@@ -294,8 +241,7 @@ app.Services.GetRequiredService<IConfigReloader>().ConfigReloaded += (_, args) =
 {
     if (args.Success)
     {
-        app.Services.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitorCache<OpenIdConnectOptions>>().Clear();
-        app.Services.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitorCache<CookieAuthenticationOptions>>().Clear();
+        app.Services.ReloadAuthenticationOptions();
     }
 };
 app.UseConfigMutationGuard(ConfigurationLoader.GetDefaultConfigPath());
@@ -368,91 +314,9 @@ else
 app.UseAuthentication();
 app.UseArrCatalogDbSafe();
 
-// Auth middleware (same logic as Host): protect /web/* when auth required; API token always required for /api/*
-app.Use(async (context, next) =>
-{
-    var cfg = context.RequestServices.GetRequiredService<TorrentarrConfig>();
-    var path = context.Request.Path.Value ?? "";
-
-    // Always enforce API token for /api/* (token is generated at startup if empty)
-    if (path.StartsWith("/api", StringComparison.OrdinalIgnoreCase))
-    {
-        var configuredToken = cfg.WebUI.Token;
-        if (string.IsNullOrEmpty(configuredToken))
-        {
-            context.Response.StatusCode = 401;
-            await context.Response.WriteAsJsonAsync(new { error = "Unauthorized" });
-            return;
-        }
-        string? providedToken = null;
-        var authHeader = context.Request.Headers.Authorization.FirstOrDefault();
-        if (authHeader?.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) == true)
-            providedToken = authHeader["Bearer ".Length..];
-        else if (WebUIAuthHelpers.TryGetQueryToken(context.Request, cfg.WebUI) is { } queryToken)
-            providedToken = queryToken;
-        if (string.IsNullOrEmpty(providedToken) || !WebUIAuthHelpers.TokenEquals(providedToken, configuredToken))
-        {
-            context.Response.StatusCode = 401;
-            await context.Response.WriteAsJsonAsync(new { error = "Unauthorized" });
-            return;
-        }
-        var identity = new ClaimsIdentity("Bearer");
-        identity.AddClaim(new Claim(ClaimTypes.Name, "api"));
-        context.User = new ClaimsPrincipal(identity);
-        await next(context);
-        return;
-    }
-
-    if (!WebUIAuthRequired(cfg))
-    {
-        await next(context);
-        return;
-    }
-    if (WebUIAuthHelpers.IsPublicPath(path, context.Request.Method))
-    {
-        await next(context);
-        return;
-    }
-    var configuredTokenWeb = cfg.WebUI.Token;
-    if (!string.IsNullOrEmpty(configuredTokenWeb))
-    {
-        string? providedToken = null;
-        var authHeader = context.Request.Headers.Authorization.FirstOrDefault();
-        if (authHeader?.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) == true)
-            providedToken = authHeader["Bearer ".Length..];
-        else if (WebUIAuthHelpers.TryGetQueryToken(context.Request, cfg.WebUI) is { } queryToken)
-            providedToken = queryToken;
-        if (!string.IsNullOrEmpty(providedToken) && WebUIAuthHelpers.TokenEquals(providedToken, configuredTokenWeb))
-        {
-            var identity = new ClaimsIdentity("Bearer");
-            identity.AddClaim(new Claim(ClaimTypes.Name, "api"));
-            context.User = new ClaimsPrincipal(identity);
-            await next(context);
-            return;
-        }
-    }
-    var result = await context.AuthenticateAsync(CookieAuthenticationDefaults.AuthenticationScheme);
-    if (result.Succeeded && result.Principal?.Identity?.IsAuthenticated == true)
-    {
-        context.User = result.Principal;
-        await next(context);
-        return;
-    }
-    if (path.StartsWith("/api", StringComparison.OrdinalIgnoreCase) ||
-        context.Request.Headers.Accept.Any(a => a?.Contains("application/json", StringComparison.OrdinalIgnoreCase) == true))
-    {
-        context.Response.StatusCode = 401;
-        await context.Response.WriteAsJsonAsync(new { error = "Unauthorized" });
-        return;
-    }
-    var cfgRedirect = context.RequestServices.GetRequiredService<TorrentarrConfig>();
-    context.Response.Redirect(UrlBaseHelper.WithUrlBase(
-        UrlBaseHelper.NormalizeUrlBase(cfgRedirect.WebUI.UrlBase), "/login"));
-});
+app.UseWebUIAccessControl();
 
 app.UseConfigPublication(ConfigurationLoader.GetDefaultConfigPath());
-
-static bool WebUIAuthRequired(TorrentarrConfig c) => !c.WebUI.AuthDisabled;
 
 app.MapOperationalIssueEndpoints("/web");
 app.MapTorrentTagMigrationEndpoints("/web", standalone: true);
@@ -470,14 +334,7 @@ app.MapGet("/health", () => Results.Ok(new
     timestamp = DateTime.UtcNow
 }));
 
-app.MapGet("/web/token", (TorrentarrConfig cfg, HttpContext ctx) =>
-{
-    var isAuthenticated = ctx.User?.Identity?.IsAuthenticated == true;
-    if (!isAuthenticated && WebUIAuthRequired(cfg))
-        return Results.Json(new { token = "" }, statusCode: 401);
-    ctx.Response.Headers.CacheControl = "no-store";
-    return Results.Ok(new { token = cfg.WebUI.Token });
-});
+app.MapWebUIAuthentication();
 
 app.MapPost("/web/login", async (HttpContext ctx, TorrentarrConfig cfg, IPasswordHasher hasher) =>
 {
@@ -508,20 +365,6 @@ app.MapPost("/web/login", async (HttpContext ctx, TorrentarrConfig cfg, IPasswor
     return Results.Ok(new { success = true });
 });
 
-// Logout: sign out cookie and redirect to login (GET or POST for link/form compatibility).
-app.MapGet("/web/logout", async (HttpContext ctx, TorrentarrConfig cfg) =>
-{
-    await ctx.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
-    return Results.Redirect(UrlBaseHelper.WithUrlBase(
-        UrlBaseHelper.NormalizeUrlBase(cfg.WebUI.UrlBase), "/login"), false);
-});
-app.MapPost("/web/logout", async (HttpContext ctx, TorrentarrConfig cfg) =>
-{
-    await ctx.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
-    return Results.Redirect(UrlBaseHelper.WithUrlBase(
-        UrlBaseHelper.NormalizeUrlBase(cfg.WebUI.UrlBase), "/login"), false);
-});
-
 app.MapPost("/web/auth/set-password", async (HttpContext ctx, TorrentarrConfig cfg, ConfigurationLoader loader, IPasswordHasher hasher) =>
 {
     var ip = ctx.Connection.RemoteIpAddress?.ToString();
@@ -533,9 +376,7 @@ app.MapPost("/web/auth/set-password", async (HttpContext ctx, TorrentarrConfig c
         return Results.BadRequest(new { error = "Username and password required" });
     if (body.Password.Length < 8)
         return Results.BadRequest(new { error = "Password must be at least 8 characters" });
-    var suppliedToken = WebUIAuthHelpers.GetBearerToken(ctx.Request);
-    var isAuthenticated = ctx.User.Identity?.IsAuthenticated == true;
-    if (!WebUIAuthHelpers.IsSetPasswordAllowed(cfg, body.SetupToken, isAuthenticated, suppliedToken))
+    if (!await WebUIAuthentication.IsPasswordChangeAuthorizedAsync(ctx, cfg, body.SetupToken))
     {
         var firstTime = string.IsNullOrEmpty(cfg.WebUI.PasswordHash);
         return Results.Json(new
@@ -572,16 +413,6 @@ app.MapPost("/web/auth/set-password", async (HttpContext ctx, TorrentarrConfig c
         return Results.Json(new { error = "Failed to save configuration" }, statusCode: 500);
     }
     return Results.Ok(new { success = true });
-});
-
-app.MapGet("/web/auth/oidc/challenge", async (HttpContext ctx, TorrentarrConfig cfg) =>
-{
-    if (!cfg.WebUI.OIDCEnabled || cfg.WebUI.OIDC is not { } oidc
-        || string.IsNullOrWhiteSpace(oidc.Authority) || string.IsNullOrWhiteSpace(oidc.ClientId))
-        return Results.BadRequest(new { error = "OIDC not configured" });
-    await ctx.ChallengeAsync(OpenIdConnectDefaults.AuthenticationScheme);
-    // ChallengeAsync already wrote the 302 response; do not return a result that writes (would conflict).
-    return NoOpAfterChallengeResult.Instance;
 });
 
 app.MapPost("/web/loglevel", (LogLevelRequest req, LoggingLevelSwitch ls) =>
@@ -1733,12 +1564,6 @@ public record ArrTestConnectionRequest(string ArrType, string? Uri, string? ApiK
 public record ArrRebuildRequest(string ArrInstanceName);
 public record LoginRequest(string? Username, string? Password);
 public record SetPasswordRequest(string? Username, string? Password, string? SetupToken = null);
-
-sealed class NoOpAfterChallengeResult : IResult
-{
-    public static readonly NoOpAfterChallengeResult Instance = new();
-    public Task ExecuteAsync(HttpContext ctx) => Task.CompletedTask;
-}
 
 // Expose the standalone entry point to endpoint integration tests.
 public partial class Program { }

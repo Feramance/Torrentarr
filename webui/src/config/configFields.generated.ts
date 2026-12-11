@@ -541,16 +541,13 @@ export const CONFIG_SCHEMA = {
         "label": "WebUI Token",
         "kind": "password",
         "default": "",
-        "comments": [
-          "Bearer token used when authentication is enabled; does not enable auth by itself.",
-          "Available via /api/token and /web/token when authorized (including when AuthDisabled).",
-          "Send as Authorization: Bearer \u003Ctoken\u003E on API requests when auth is required."
-        ],
+        "comments": "API bearer token. Browser sessions cannot retrieve the stored value.",
         "required": false,
         "secure": true,
         "uiExpose": true,
         "applyLive": true,
-        "requiresRestart": false
+        "requiresRestart": false,
+        "description": "Send as Authorization: Bearer \u003Ctoken\u003E when calling the API."
       },
       {
         "section": "WebUI",
@@ -818,12 +815,13 @@ export const CONFIG_SCHEMA = {
         "label": "OIDC Require HTTPS Metadata",
         "kind": "checkbox",
         "default": true,
-        "comments": "Require HTTPS for IdP metadata (set false only for local dev OIDC)",
+        "comments": "HTTPS discovery is required when OIDC is enabled.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
-        "requiresRestart": false
+        "requiresRestart": false,
+        "description": "Keep enabled for OIDC sign-in."
       },
       {
         "section": "WebUI",
@@ -883,6 +881,42 @@ export const CONFIG_SCHEMA = {
           "Comfortable",
           "Compact"
         ]
+      },
+      {
+        "section": "WebUI",
+        "path": [
+          "OIDC",
+          "AdminClaimType"
+        ],
+        "key": "OIDC.AdminClaimType",
+        "label": "OIDC admin claim type",
+        "kind": "text",
+        "default": "",
+        "comments": "Exact ID token claim name for administrator access.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Required when OIDC is enabled. For example, groups."
+      },
+      {
+        "section": "WebUI",
+        "path": [
+          "OIDC",
+          "AdminClaimValue"
+        ],
+        "key": "OIDC.AdminClaimValue",
+        "label": "OIDC admin claim value",
+        "kind": "text",
+        "default": "",
+        "comments": "Exact ID token claim value for administrator access.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Required when OIDC is enabled. For example, torrentarr-admins."
       },
       {
         "section": "WebUI",

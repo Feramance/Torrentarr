@@ -2706,7 +2706,50 @@ public sealed class MaintenanceSafetyTests : IDisposable
         (await db.MaintenanceState.AnyAsync(row => row.Key == key)).Should().BeTrue();
         await writer.RollbackAsync();
         await MaintenancePersistence.UpdateTrackerIssueAsync(db, key, null, now.AddSeconds(2), default);
-        (await db.MaintenanceState.AnyAsync(row => row.Key == key)).Should().BeFalse();
+        (await ReadIssueAsync()).Cleared.Should().BeTrue();
+        await MaintenancePersistence.UpdateTrackerIssueAsync(db, key, failure, now.AddSeconds(1), default);
+        (await ReadIssueAsync()).Cleared.Should().BeTrue();
+
+        async Task<TorrentAutomationIssue> ReadIssueAsync()
+            => Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentAutomationIssue>(
+                await db.MaintenanceState.Where(row => row.Key == key).Select(row => row.Data).SingleAsync())!;
+    }
+
+    [Fact]
+    public async Task TrackerIssueBatch_RetriesAfterAnotherWriterAndKeepsItsNewerObservation()
+    {
+        var connectionString = $"Data Source={Path.Combine(_root, "tracker-batch.db")};Pooling=False";
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connectionString).Options);
+        await db.Database.EnsureCreatedAsync();
+        await db.Database.ExecuteSqlRawAsync("PRAGMA journal_mode=WAL");
+        var now = DateTimeOffset.UtcNow;
+        var first = new TorrentAutomationIssue("one", "first", "First", "old rejection", 1) { ObservedAt = now };
+        var second = new TorrentAutomationIssue("one", "second", "Second", "second rejection", 1) { ObservedAt = now };
+        var firstKey = MaintenancePersistence.Key("one", "first", "tracker-issue");
+        var secondKey = MaintenancePersistence.Key("one", "second", "tracker-issue");
+        await MaintenancePersistence.UpdateTrackerIssueAsync(db, firstKey, first, now, default);
+
+        await using var other = new SqliteConnection(connectionString);
+        await other.OpenAsync();
+        await using var writer = other.BeginTransaction();
+        await using var update = other.CreateCommand();
+        update.Transaction = writer;
+        update.CommandText = "UPDATE torrentarr_maintenance_state SET Data = $data WHERE Key = $key";
+        update.Parameters.AddWithValue("$data", Newtonsoft.Json.JsonConvert.SerializeObject(first with
+        { Reason = "newer rejection", ObservedAt = now.AddSeconds(2) }));
+        update.Parameters.AddWithValue("$key", firstKey);
+        await update.ExecuteNonQueryAsync();
+
+        var batch = Task.Run(() => MaintenancePersistence.UpdateTrackerIssuesAsync(db,
+            [new(firstKey, null, now.AddSeconds(1)), new(secondKey, second, now)], default));
+        await Task.Delay(TimeSpan.FromMilliseconds(200));
+        await writer.CommitAsync();
+        await batch;
+        var persisted = await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key,
+            row => Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentAutomationIssue>(row.Data)!);
+        persisted[firstKey].Reason.Should().Be("newer rejection");
+        persisted[firstKey].Cleared.Should().BeFalse();
+        persisted[secondKey].Reason.Should().Be("second rejection");
     }
 
     [Fact]

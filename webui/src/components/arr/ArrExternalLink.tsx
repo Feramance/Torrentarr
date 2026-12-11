@@ -1,3 +1,4 @@
+import { resolveToken } from "../../api/client";
 import type { JSX, MouseEvent } from "react";
 
 interface ArrExternalLinkProps {
@@ -14,7 +15,7 @@ export function ArrExternalLink({
     return null;
   }
   const openAuthenticated = async (event: MouseEvent<HTMLAnchorElement>) => {
-    const token = localStorage.getItem("token");
+    const token = resolveToken();
     if (!token) return;
     event.preventDefault();
     const target = window.open("", "_blank");

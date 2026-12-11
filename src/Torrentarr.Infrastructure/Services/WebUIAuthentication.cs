@@ -1,0 +1,302 @@
+using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Authentication.OpenIdConnect;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+using Torrentarr.Core.Configuration;
+
+namespace Torrentarr.Infrastructure.Services;
+
+public static class WebUIAuthentication
+{
+    private const string CookieScheme = CookieAuthenticationDefaults.AuthenticationScheme;
+    private const string OidcScheme = OpenIdConnectDefaults.AuthenticationScheme;
+    private const string OidcStamp = "torrentarr:oidc";
+    private const string LocalStamp = "torrentarr:local";
+    private const string CsrfHeader = "X-CSRF-Token";
+
+    public static void AddWebUIAuthentication(this IServiceCollection services, TorrentarrConfig config, string basePath)
+    {
+        var keyPath = Directory.CreateDirectory(Path.Combine(basePath, "data-protection-keys"));
+        services.AddDataProtection().PersistKeysToFileSystem(keyPath).SetApplicationName("Torrentarr");
+        services.AddLogging(logging => logging.AddFilter(
+            "Microsoft.AspNetCore.Authentication.OpenIdConnect", LogLevel.Warning));
+        services.AddAntiforgery(options =>
+        {
+            options.HeaderName = CsrfHeader;
+            options.Cookie.SameSite = SameSiteMode.Strict;
+            options.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+        });
+
+        services.AddAuthentication(CookieScheme)
+            .AddCookie(options =>
+            {
+                options.Cookie.Name = "torrentarr_session";
+                options.Cookie.HttpOnly = true;
+                options.Cookie.SameSite = SameSiteMode.Lax;
+                options.Cookie.SecurePolicy = CookieSecurePolicy.SameAsRequest;
+                var urlBase = UrlBaseHelper.NormalizeUrlBase(config.WebUI.UrlBase);
+                if (urlBase.Length > 0) options.Cookie.Path = urlBase + "/";
+                options.LoginPath = UrlBaseHelper.WithUrlBase(urlBase, "/login");
+                options.AccessDeniedPath = options.LoginPath;
+                options.Events.OnSigningIn = context =>
+                {
+                    if (context.Properties.Items.ContainsKey(OidcStamp))
+                        context.CookieOptions.Secure = true;
+                    else
+                        context.Properties.Items[LocalStamp] = LocalSettingsStamp(config.WebUI);
+                    return Task.CompletedTask;
+                };
+                options.Events.OnValidatePrincipal = context =>
+                {
+                    var items = context.Properties.Items;
+                    var valid = items.TryGetValue(OidcStamp, out var stamp)
+                        ? context.Request.IsHttps && ConfiguredOidc(config.WebUI) != null && stamp == OidcSettingsStamp(config.WebUI)
+                        : config.WebUI.LocalAuthEnabled && items.TryGetValue(LocalStamp, out stamp) &&
+                          stamp == LocalSettingsStamp(config.WebUI);
+                    if (!valid) context.RejectPrincipal();
+                    return Task.CompletedTask;
+                };
+            })
+            .AddOpenIdConnect(OidcScheme, options =>
+            {
+                var web = config.WebUI;
+                var oidc = ConfiguredOidc(web);
+                var configuredStamp = OidcSettingsStamp(web);
+                options.Authority = oidc?.Authority.TrimEnd('/') ?? "https://localhost";
+                options.ClientId = oidc?.ClientId ?? "disabled";
+                options.ClientSecret = oidc?.ClientSecret;
+                options.CallbackPath = oidc?.CallbackPath ?? "/signin-oidc";
+                options.RemoteSignOutPath = PathString.Empty;
+                options.SignedOutCallbackPath = PathString.Empty;
+                options.SignInScheme = CookieScheme;
+                options.ResponseType = "code";
+                options.UsePkce = true;
+                options.RequireHttpsMetadata = true;
+                options.BackchannelHttpHandler = new HttpsOidcBackchannel();
+                options.SaveTokens = false;
+                options.MapInboundClaims = false;
+                options.Scope.Clear();
+                foreach (var scope in Scopes(oidc))
+                    options.Scope.Add(scope);
+                options.Events.OnRedirectToIdentityProvider = context =>
+                {
+                    if (context.Request.IsHttps && ConfiguredOidc(config.WebUI) != null &&
+                        MatchesOidcSettings(context.Properties, config.WebUI, configuredStamp) &&
+                        IsHttpsEndpoint(context.ProtocolMessage.IssuerAddress))
+                        return Task.CompletedTask;
+
+                    context.HandleResponse();
+                    return Results.Problem("OIDC sign-in is unavailable.", statusCode: StatusCodes.Status400BadRequest)
+                        .ExecuteAsync(context.HttpContext);
+                };
+                options.Events.OnMessageReceived = context =>
+                {
+                    if (!context.Request.IsHttps || ConfiguredOidc(config.WebUI) == null)
+                        context.Fail("OIDC sign-in is unavailable.");
+                    else if (!string.IsNullOrEmpty(context.ProtocolMessage?.IdToken) ||
+                             !string.IsNullOrEmpty(context.ProtocolMessage?.AccessToken))
+                        context.Fail("OIDC sign-in requires an authorization code.");
+                    return Task.CompletedTask;
+                };
+                options.Events.OnAuthorizationCodeReceived = context =>
+                {
+                    if (!MatchesOidcSettings(context.Properties, config.WebUI, configuredStamp))
+                        context.Fail("OIDC settings changed during sign-in.");
+                    return Task.CompletedTask;
+                };
+                options.Events.OnTokenValidated = context =>
+                {
+                    // The framework permits unsigned ID tokens from a TLS token endpoint by default.
+                    if (string.IsNullOrEmpty(context.SecurityToken.RawSignature))
+                        context.Fail("OIDC sign-in requires a signed ID token.");
+                    return Task.CompletedTask;
+                };
+                options.Events.OnTicketReceived = context =>
+                {
+                    var current = config.WebUI;
+                    var policy = ConfiguredOidc(current);
+                    if (policy == null || !MatchesOidcSettings(context.Properties, current, configuredStamp)
+                        || context.Principal?.HasClaim(claim => claim.Type == policy.AdminClaimType &&
+                                                               claim.Value == policy.AdminClaimValue) != true)
+                    {
+                        context.HandleResponse();
+                        return Results.Problem("OIDC sign-in is unavailable for this identity.",
+                            statusCode: StatusCodes.Status403Forbidden).ExecuteAsync(context.HttpContext);
+                    }
+
+                    context.Properties!.ExpiresUtc = DateTimeOffset.UtcNow.AddHours(8);
+                    context.Properties.AllowRefresh = false;
+                    return Task.CompletedTask;
+                };
+                options.Events.OnRemoteFailure = context =>
+                {
+                    context.HandleResponse();
+                    return Results.Problem("OIDC sign-in failed.", statusCode: StatusCodes.Status400BadRequest)
+                        .ExecuteAsync(context.HttpContext);
+                };
+            });
+    }
+
+    public static void ReloadAuthenticationOptions(this IServiceProvider services)
+    {
+        services.GetRequiredService<IOptionsMonitorCache<OpenIdConnectOptions>>().Clear();
+        services.GetRequiredService<IOptionsMonitorCache<CookieAuthenticationOptions>>().Clear();
+    }
+
+    public static void UseWebUIAccessControl(this IApplicationBuilder app) => app.Use(async (context, next) =>
+    {
+        var web = context.RequestServices.GetRequiredService<TorrentarrConfig>().WebUI;
+        var request = context.Request;
+        var path = request.Path.Value ?? "";
+        var api = path.StartsWith("/api", StringComparison.OrdinalIgnoreCase);
+        var bearer = WebUIAuthHelpers.GetBearerToken(request);
+        var token = request.Headers.ContainsKey("Authorization") ? bearer : WebUIAuthHelpers.TryGetQueryToken(request, web);
+
+        if (MatchesToken(token, web))
+        {
+            context.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "api")], "Bearer"));
+            await next(context);
+            return;
+        }
+
+        if (!api)
+        {
+            var authenticated = context.User.Identity?.IsAuthenticated == true;
+            var logout = request.Path.Equals("/web/logout", StringComparison.OrdinalIgnoreCase);
+            if (authenticated && (!web.AuthDisabled || logout)
+                && !HttpMethods.IsGet(request.Method) && !HttpMethods.IsHead(request.Method)
+                && !HttpMethods.IsOptions(request.Method)
+                && !request.Path.Equals("/web/auth/set-password", StringComparison.OrdinalIgnoreCase)
+                && !await ValidateAntiforgeryAsync(context))
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await context.Response.WriteAsJsonAsync(new { error = "Invalid antiforgery token" });
+                return;
+            }
+
+            if (authenticated || web.AuthDisabled || WebUIAuthHelpers.IsPublicPath(path, request.Method))
+            {
+                await next(context);
+                return;
+            }
+        }
+
+        if (api || request.Headers.Accept.Any(value => value?.Contains("application/json", StringComparison.OrdinalIgnoreCase) == true))
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            await context.Response.WriteAsJsonAsync(new { error = "Unauthorized" });
+            return;
+        }
+
+        context.Response.Redirect(UrlBaseHelper.WithUrlBase(UrlBaseHelper.NormalizeUrlBase(web.UrlBase), "/login"));
+    });
+
+    public static void MapWebUIAuthentication(this IEndpointRouteBuilder app)
+    {
+        app.MapGet("/web/session", (HttpContext context, IAntiforgery antiforgery) =>
+        {
+            var authenticated = context.User.Identity?.IsAuthenticated == true;
+            var csrfToken = authenticated && context.User.Identity?.AuthenticationType != "Bearer"
+                ? antiforgery.GetAndStoreTokens(context).RequestToken : null;
+            context.Response.Headers.CacheControl = "no-store";
+            return Results.Ok(new { authenticated, csrfToken });
+        });
+
+        app.MapGet("/web/token", ApiTokenResponse);
+        app.MapGet("/api/token", ApiTokenResponse);
+
+        app.MapGet("/web/logout", (HttpContext context) =>
+        {
+            context.Response.Headers.Allow = "POST";
+            return Results.StatusCode(StatusCodes.Status405MethodNotAllowed);
+        });
+        app.MapPost("/web/logout", async (HttpContext context, TorrentarrConfig config) =>
+        {
+            await context.SignOutAsync(CookieScheme);
+            return Results.Redirect(UrlBaseHelper.WithUrlBase(UrlBaseHelper.NormalizeUrlBase(config.WebUI.UrlBase), "/login"));
+        });
+
+        app.MapGet("/web/auth/oidc/challenge", (HttpContext context, TorrentarrConfig config) =>
+        {
+            var web = config.WebUI;
+            if (ConfiguredOidc(web) == null)
+                return Results.BadRequest(new { error = ConfigValidationHelper.ValidateOidc(web) ?? "OIDC not configured" });
+            if (!context.Request.IsHttps)
+                return Results.BadRequest(new { error = "OIDC requires HTTPS" });
+
+            var pathBase = context.Request.PathBase;
+            if (pathBase.Value?.StartsWith("//", StringComparison.Ordinal) == true || pathBase.Value?.Contains('\\') == true)
+                return Results.BadRequest(new { error = "OIDC requires a local URL base" });
+            var properties = new AuthenticationProperties { RedirectUri = pathBase.ToUriComponent() + "/ui" };
+            properties.Items[OidcStamp] = OidcSettingsStamp(web);
+            return Results.Challenge(properties, [OidcScheme]);
+        });
+    }
+
+    public static async Task<bool> IsPasswordChangeAuthorizedAsync(HttpContext context, TorrentarrConfig config, string? setupToken)
+    {
+        var bearer = WebUIAuthHelpers.GetBearerToken(context.Request);
+        if (WebUIAuthHelpers.IsSetPasswordAllowed(config, setupToken, false, bearer))
+            return true;
+        return context.User.Identity is { IsAuthenticated: true, AuthenticationType: not "Bearer" }
+            && await ValidateAntiforgeryAsync(context);
+    }
+
+    private static IResult ApiTokenResponse(HttpContext context, TorrentarrConfig config)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        if (!MatchesToken(WebUIAuthHelpers.GetBearerToken(context.Request), config.WebUI))
+            return Results.Unauthorized();
+        return Results.Ok(new { token = config.WebUI.Token });
+    }
+
+    private static bool MatchesToken(string? provided, WebUIConfig web) =>
+        !string.IsNullOrEmpty(provided) && !string.IsNullOrEmpty(web.Token) &&
+        WebUIAuthHelpers.TokenEquals(provided, web.Token);
+
+    private static async Task<bool> ValidateAntiforgeryAsync(HttpContext context)
+    {
+        if (!context.Request.Headers.ContainsKey(CsrfHeader)) return false;
+        return await context.RequestServices.GetRequiredService<IAntiforgery>().IsRequestValidAsync(context);
+    }
+
+    private static OIDCConfig? ConfiguredOidc(WebUIConfig web) =>
+        web.OIDCEnabled && !web.AuthDisabled && ConfigValidationHelper.ValidateOidc(web) == null ? web.OIDC : null;
+
+    private static bool IsHttpsEndpoint(string? address) =>
+        Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.UserInfo.Length == 0;
+
+    private static bool MatchesOidcSettings(AuthenticationProperties? properties, WebUIConfig web, string configuredStamp) =>
+        properties?.Items.TryGetValue(OidcStamp, out var stamp) == true &&
+        stamp == configuredStamp && stamp == OidcSettingsStamp(web);
+
+    private sealed class HttpsOidcBackchannel() : DelegatingHandler(new HttpClientHandler { AllowAutoRedirect = false })
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            IsHttpsEndpoint(request.RequestUri?.AbsoluteUri)
+                ? base.SendAsync(request, cancellationToken)
+                : throw new HttpRequestException("OIDC backchannel requires HTTPS.");
+    }
+
+    private static string[] Scopes(OIDCConfig? oidc) =>
+        (oidc?.Scopes ?? "openid profile").Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+    private static string LocalSettingsStamp(WebUIConfig web) =>
+        SettingsStamp(new { web.AuthDisabled, web.LocalAuthEnabled, web.Username, web.PasswordHash });
+
+    private static string OidcSettingsStamp(WebUIConfig web) =>
+        SettingsStamp(new { web.AuthDisabled, web.OIDCEnabled, web.OIDC, web.UrlBase });
+
+    private static string SettingsStamp<T>(T settings) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(settings)));
+}

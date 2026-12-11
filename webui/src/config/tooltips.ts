@@ -41,7 +41,7 @@ export const FIELD_TOOLTIPS: Record<string, string> = {
     "Interface address for the built-in WebUI. 0.0.0.0 binds on all interfaces.",
   "WebUI.Port": "Port number for the built-in WebUI.",
   "WebUI.Token":
-    "Bearer token used when authentication is enabled. Does not enable auth by itself. Available via /api/token and /web/token when authorized.",
+    "Bearer token for API integrations. To rotate it, enter or generate a new value and update API clients.",
   "WebUI.AuthDisabled":
     "When true, no login is required and the full admin API is open (including token retrieval, config, and self-update). Set false to require login.",
   "WebUI.AllowInsecureExposure":

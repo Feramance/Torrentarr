@@ -1,6 +1,6 @@
 import { AuthCard, AuthFormError } from "./components/AuthCard";
 import React, { useCallback, useEffect, useState, type JSX } from "react";
-import { getMeta, logout, fetchWebToken } from "./api/client";
+import { getMeta, getSession, logout, useCookieSession } from "./api/client";
 import type { MetaResponse } from "./api/types";
 import { LoginPage } from "./pages/LoginPage";
 
@@ -46,19 +46,6 @@ interface AuthInfo {
   setupRequired: boolean;
 }
 
-function readStoredToken(): string | null {
-  try {
-    return (
-      localStorage.getItem("token") ||
-      localStorage.getItem("webui-token") ||
-      localStorage.getItem("webui_token") ||
-      null
-    );
-  } catch {
-    return null;
-  }
-}
-
 function authInfoFromMeta(meta: MetaResponse): AuthInfo {
   return {
     authRequired: Boolean(meta.auth_required),
@@ -94,78 +81,16 @@ function AuthGate({
     setAuthState("loading");
     setInitialMeta(null);
 
-    const existingToken = readStoredToken();
-
     try {
-      if (existingToken) {
-        // Token present: parallelize meta + session token refresh to shorten boot waterfall.
-        const [metaResult, tokenResult] = await Promise.allSettled([
-          getMeta(),
-          fetchWebToken(),
-        ]);
-
-        if (metaResult.status === "rejected") {
-          const error = metaResult.reason;
-          const detail =
-            error instanceof Error && error.message.trim().length > 0
-              ? error.message
-              : "Unable to reach Torrentarr backend";
-          setAuthBootstrapError(detail);
-          setAuthState("error");
-          return;
-        }
-
-        const meta = metaResult.value;
-        setInitialMeta(meta);
-        const info = authInfoFromMeta(meta);
-        setAuthInfo(info);
-
-        if (!info.authRequired) {
-          setAuthState("authenticated");
-          return;
-        }
-
-        const token =
-          tokenResult.status === "fulfilled" ? tokenResult.value : null;
-        if (token) {
-          try {
-            localStorage.setItem("token", token);
-          } catch {
-            /* Cookie authentication remains available. */
-          }
-          setAuthState("authenticated");
-        } else {
-          setAuthState("unauthenticated");
-        }
-        return;
-      }
-
       const meta = await getMeta();
       setInitialMeta(meta);
       const info = authInfoFromMeta(meta);
       setAuthInfo(info);
-
-      if (!info.authRequired) {
-        setAuthState("authenticated");
-        return;
-      }
-
-      // Auth required but no stored token — try session cookie via /web/token.
-      try {
-        const token = await fetchWebToken();
-        if (token) {
-          try {
-            localStorage.setItem("token", token);
-          } catch {
-            /* Cookie authentication remains available. */
-          }
-          setAuthState("authenticated");
-        } else {
-          setAuthState("unauthenticated");
-        }
-      } catch {
-        setAuthState("unauthenticated");
-      }
+      useCookieSession(
+        info.authRequired && (info.localAuthEnabled || info.oidcEnabled),
+      );
+      const authenticated = !info.authRequired || (await getSession());
+      setAuthState(authenticated ? "authenticated" : "unauthenticated");
     } catch (error) {
       const detail =
         error instanceof Error && error.message.trim().length > 0
@@ -185,22 +110,19 @@ function AuthGate({
   }, [checkAuth]);
 
   const handleSignOut = useCallback(async () => {
-    await logout();
-    setInitialMeta(null);
-    setAuthState("unauthenticated");
+    try {
+      await logout();
+      setInitialMeta(null);
+      setAuthState("unauthenticated");
+    } catch (error) {
+      setAuthBootstrapError(
+        error instanceof Error ? error.message : "Could not sign out.",
+      );
+      setAuthState("error");
+    }
   }, []);
 
-  const handleLoginSuccess = useCallback(async () => {
-    const token = await fetchWebToken().catch(() => null);
-    if (token) {
-      try {
-        localStorage.setItem("token", token);
-      } catch {
-        /* Cookie authentication remains available. */
-      }
-    }
-    setAuthState("authenticated");
-  }, []);
+  const handleLoginSuccess = checkAuth;
 
   if (authState === "loading") {
     return (

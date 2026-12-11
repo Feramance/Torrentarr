@@ -131,6 +131,29 @@ public static class ConfigValidationHelper
         return null;
     }
 
+    public static string? ValidateOidc(WebUIConfig webUi)
+    {
+        if (!webUi.OIDCEnabled || webUi.AuthDisabled) return null;
+        if (webUi.OIDC is not { } oidc)
+            return "OIDC requires a WebUI.OIDC section.";
+        if (!oidc.RequireHttpsMetadata || !Uri.TryCreate(oidc.Authority, UriKind.Absolute, out var authority)
+            || authority.Scheme != Uri.UriSchemeHttps || authority.UserInfo.Length != 0
+            || authority.Query.Length != 0 || authority.Fragment.Length != 0)
+            return "OIDC requires an HTTPS authority URL and HTTPS metadata.";
+        if (string.IsNullOrWhiteSpace(oidc.ClientId) || string.IsNullOrWhiteSpace(oidc.AdminClaimType)
+            || string.IsNullOrWhiteSpace(oidc.AdminClaimValue))
+            return "OIDC requires a client ID, admin claim type, and admin claim value.";
+        if (!(oidc.Scopes ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries).Contains("openid"))
+            return "OIDC scopes must include openid.";
+        var callback = oidc.CallbackPath ?? "";
+        if (!System.Text.RegularExpressions.Regex.IsMatch(callback, @"\A(/[a-zA-Z0-9_-]+)+\z"))
+            return "OIDC requires a dedicated callback path without a trailing slash.";
+        var root = callback.Split('/')[1].ToLowerInvariant();
+        if (root is "web" or "api" or "login" or "ui" or "health" or "assets" or "swagger")
+            return "The OIDC callback path conflicts with a Torrentarr route.";
+        return null;
+    }
+
     public static string? ValidateProtection(TorrentarrConfig config)
     {
         foreach (var (id, client) in config.GetAllTorrentClients())
@@ -212,6 +235,7 @@ public static class ConfigValidationHelper
         if (ValidateProtection(config) is { } hnrError) return (false, hnrError);
         if (TrackerRules.Validate(config) is { } trackerError) return (false, trackerError);
         if (ValidateCorsOrigins(config.WebUI) is { } corsError) return (false, corsError);
+        if (ValidateOidc(config.WebUI) is { } oidcError) return (false, oidcError);
         if (config.Settings.IssueAlertsEnabled && IssueAlertDestination(config.Settings) == null)
             return (false, "Issue alerts require an HTTP or HTTPS webhook destination without URL user information or a fragment.");
         if (config.Settings.IssueAlertTypes == null || config.Settings.IssueAlertTypes.Any(type => type is not ("worker" or "import" or "tracker")))

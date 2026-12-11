@@ -1640,6 +1640,8 @@ public class ConfigurationLoader
         if (table.TryGetValue("Authority", out var v)) oidc.Authority = v?.ToString() ?? "";
         if (table.TryGetValue("ClientId", out v)) oidc.ClientId = v?.ToString() ?? "";
         if (table.TryGetValue("ClientSecret", out v)) oidc.ClientSecret = v?.ToString() ?? "";
+        if (table.TryGetValue("AdminClaimType", out v)) oidc.AdminClaimType = v?.ToString() ?? "";
+        if (table.TryGetValue("AdminClaimValue", out v)) oidc.AdminClaimValue = v?.ToString() ?? "";
         if (table.TryGetValue("Scopes", out v)) oidc.Scopes = v?.ToString() ?? "openid profile";
         if (table.TryGetValue("CallbackPath", out v)) oidc.CallbackPath = v?.ToString() ?? "/signin-oidc";
         if (table.TryGetValue("RequireHttpsMetadata", out v)) oidc.RequireHttpsMetadata = Convert.ToBoolean(v);
@@ -2206,6 +2208,8 @@ public class ConfigurationLoader
             sb.AppendLine($"ClientSecret = \"{EscapeTomlString(o.ClientSecret)}\"");
             sb.AppendLine($"Scopes = \"{EscapeTomlString(o.Scopes)}\"");
             sb.AppendLine($"CallbackPath = \"{EscapeTomlString(o.CallbackPath)}\"");
+            sb.AppendLine($"AdminClaimType = \"{EscapeTomlString(o.AdminClaimType)}\"");
+            sb.AppendLine($"AdminClaimValue = \"{EscapeTomlString(o.AdminClaimValue)}\"");
             sb.AppendLine($"RequireHttpsMetadata = {o.RequireHttpsMetadata.ToString().ToLower()}");
         }
         sb.AppendLine();

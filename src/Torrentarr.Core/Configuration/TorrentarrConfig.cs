@@ -378,6 +378,8 @@ public class OIDCConfig
     public string ClientId { get; set; } = "";
     public string ClientSecret { get; set; } = "";
     public string Scopes { get; set; } = "openid profile";
+    public string AdminClaimType { get; set; } = "";
+    public string AdminClaimValue { get; set; } = "";
     public string CallbackPath { get; set; } = "/signin-oidc";
     public bool RequireHttpsMetadata { get; set; } = true;
 }

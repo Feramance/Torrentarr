@@ -102,7 +102,7 @@ public class StandaloneRadarrEndpointTests
         var login = await browser.PostAsJsonAsync("/new/web/login", new { username = "fixture", password = "fixture-password" });
         login.EnsureSuccessStatusCode();
         login.Headers.GetValues("Set-Cookie").Should().Contain(value => value.Contains("path=/new/", StringComparison.OrdinalIgnoreCase));
-        (await browser.GetAsync("/new/web/token")).StatusCode.Should().Be(System.Net.HttpStatusCode.OK);
+        (await browser.GetFromJsonAsync<JsonElement>("/new/web/session")).GetProperty("authenticated").GetBoolean().Should().BeTrue();
         candidate = new ConfigurationLoader(reloader.ConfigPath).Load();
         candidate.WebUI.UrlBase = "";
         reloader.Apply(candidate).Should().BeTrue();
@@ -487,7 +487,7 @@ public class StandaloneRadarrEndpointTests
             payload.Should().NotContain(secret);
     }
 
-    private sealed class StandaloneFactory : WebApplicationFactory<Standalone::Program>
+    internal sealed class StandaloneFactory : WebApplicationFactory<Standalone::Program>
     {
         private readonly string _directory = Path.Combine(Path.GetTempPath(), "standalone-radarr-" + Guid.NewGuid());
         private readonly SqliteConnection _connection = new("Data Source=:memory:");

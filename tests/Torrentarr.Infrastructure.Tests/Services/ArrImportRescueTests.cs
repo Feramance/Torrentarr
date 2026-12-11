@@ -42,6 +42,8 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     private int _movieFileId;
     private int? _installedScore = 1730;
     private bool _batchUnsupported;
+    private bool _emptyMovieCatalog;
+    private int _movieCatalogStatus = 200;
     private int _queueReads;
     private int _previewReads;
     private bool _replaceBeforeImportConfirmation;
@@ -148,6 +150,60 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         movie = await _db.Movies.AsNoTracking().SingleAsync();
         movie.MovieFileId.Should().Be(6756);
         movie.CustomFormatScore.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(200, false)]
+    [InlineData(200, true)]
+    [InlineData(403, false)]
+    public async Task MovieSync_ReconcilesOnlyOlderMovieLookup404sAfterVerifiedCatalog(
+        int catalogStatus, bool emptyCatalog)
+    {
+        _movieCatalogStatus = catalogStatus;
+        _emptyMovieCatalog = emptyCatalog;
+        const string instance = "Radarr-Movies";
+        var old = DateTime.UtcNow.AddMinutes(-1);
+        _db.Movies.AddRange(
+            new() { ArrInstance = instance, ArrId = 10, TmdbId = 123, OriginalProfileId = 2 },
+            new() { ArrInstance = instance, ArrId = 11, TmdbId = 124 });
+        AddIssue("11", 404, old);
+        AddIssue("12", 404, old); // Already pruned from the local catalog.
+        AddIssue("10", 404, old);
+        AddIssue("13", 403, old);
+        AddIssue("14", 404, DateTime.UtcNow.AddHours(1));
+        AddIssue("15", 404, old, "profile.restore");
+        AddIssue("16", 404, old, operation: "PUT /api/v3/movie/16");
+        await _db.SaveChangesAsync();
+
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db,
+            new DatabaseRestartCoordinator(), null, null, _issues.Object);
+        if (catalogStatus == 200)
+            await sync.SyncAsync(instance);
+        else
+            await FluentActions.Awaiting(() => sync.SyncAsync(instance)).Should().ThrowAsync<ArrApiException>();
+
+        var resolved = _issues.Invocations.Where(i => i.Method.Name == nameof(IOperationalIssueReporter.ResolveVerifiedAsync))
+            .Select(i => (OperationalIssueReport)i.Arguments[0]!).ToList();
+        if (catalogStatus == 200 && !emptyCatalog)
+        {
+            resolved.Select(r => r.SubjectId).Should().BeEquivalentTo(["11", "12"]);
+            (await _db.Movies.AsNoTracking().SingleAsync()).OriginalProfileId.Should().Be(2);
+        }
+        else resolved.Should().BeEmpty();
+
+        void AddIssue(string id, int status, DateTime observed, string code = "profile.prepare", string? operation = null)
+        {
+            var failure = FailureDiagnostics.Create("Arr", operation ?? $"Get /api/v3/movie/{id}", "http-rejected", status: status);
+            _db.OperationalIssues.Add(new()
+            {
+                Code = code,
+                ArrInstance = instance,
+                SubjectType = "profile",
+                SubjectId = id,
+                LastObserved = observed,
+                EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(Failure: failure))
+            });
+        }
     }
 
     [Fact]
@@ -663,7 +719,8 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                         response = new JObject();
                         break;
                     case "/api/v3/movie":
-                        response = new JArray(MovieEvidence());
+                        context.Response.StatusCode = _movieCatalogStatus;
+                        response = _emptyMovieCatalog ? new JArray() : new JArray(MovieEvidence());
                         break;
                     case "/api/v3/movie/10":
                         response = MovieEvidence();

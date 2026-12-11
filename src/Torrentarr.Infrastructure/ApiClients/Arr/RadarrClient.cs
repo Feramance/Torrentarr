@@ -21,6 +21,12 @@ public partial class RadarrClient : IArrActivityClient
     /// Get all movies
     /// </summary>
     public async Task<List<RadarrMovie>> GetMoviesAsync(CancellationToken ct = default)
+        => await ReadMoviesAsync(ct) ?? [];
+
+    internal async Task<List<RadarrMovie>> GetMovieCatalogAsync(CancellationToken ct)
+        => await ReadMoviesAsync(ct) ?? throw new InvalidDataException("Radarr did not return a movie catalog.");
+
+    private async Task<List<RadarrMovie>?> ReadMoviesAsync(CancellationToken ct)
     {
         var request = new RestRequest("/api/v3/movie", Method.Get);
         AddApiKeyHeader(request);
@@ -28,10 +34,9 @@ public partial class RadarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v3/movie");
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new List<RadarrMovie>();
-
-        return JsonConvert.DeserializeObject<List<RadarrMovie>>(response.Content) ?? new List<RadarrMovie>();
+        return string.IsNullOrWhiteSpace(response.Content)
+            ? null
+            : JsonConvert.DeserializeObject<List<RadarrMovie>>(response.Content);
     }
 
     /// <summary>

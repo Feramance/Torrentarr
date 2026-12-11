@@ -130,7 +130,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             }).ToList();
         var trackerIssues = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|tracker-issue")).ToList()
             .Select(s => Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentAutomationIssue>(s.Data) ?? throw new InvalidDataException("Invalid tracker issue evidence."))
-            .Where(s => !IsExcluded(s.ClientInstanceId, s.TorrentHash)).ToList();
+            .Where(s => !s.Cleared && !IsExcluded(s.ClientInstanceId, s.TorrentHash)).ToList();
         var protection = _protection.Values.SelectMany(decisions => decisions).ToList();
         var protectionIssues = OperationalIssueMonitor.TrackerAccountingIssues(protection)
             .Concat(OperationalIssueMonitor.ProtectionIssues(protection))

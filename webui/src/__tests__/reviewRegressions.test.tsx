@@ -2,7 +2,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, act } from "@testing-library/react";
 import { pathnameUrlBase, resetUrlBaseCacheForTests } from "../api/urlBase";
 import { sectionHasCategoryChanges } from "../pages/config/configValidation";
-import * as api from "../api/client";
 import { SecureField } from "../pages/config/configFieldComponents";
 import {
   ToastProvider,
@@ -68,64 +67,23 @@ it("generates a 128-bit hex credential without a weak random fallback", () => {
   expect(random).toHaveBeenCalled();
   expect(change).toHaveBeenCalledWith("ab".repeat(16));
 });
-it("loads the saved Web API token only on reveal and clears it on hide", async () => {
-  const getToken = vi
-    .spyOn(api, "getToken")
-    .mockResolvedValue({ token: "saved-token" });
-  const change = vi.fn();
-  render(
-    <SecureField
-      label="Token"
-      value="[redacted]"
-      onChange={change}
-      isWebApiToken
-    />,
-  );
-  const input = screen.getByLabelText("Token");
-  expect(input).toHaveValue("");
-  expect(getToken).not.toHaveBeenCalled();
-
-  fireEvent.click(screen.getByRole("button", { name: "Show Token" }));
-  const hide = await screen.findByRole("button", { name: "Hide Token" });
-  expect(input).toHaveValue("saved-token");
-  expect(input).toHaveAttribute("type", "text");
-  fireEvent.click(hide);
-  expect(input).toHaveValue("");
-  expect(input).toHaveAttribute("type", "password");
-  expect(change).not.toHaveBeenCalled();
-});
-
-it("keeps the saved token masked on reveal failure and discards a stale reveal after editing", async () => {
-  let resolveReveal!: (value: { token: string }) => void;
-  vi.spyOn(api, "getToken")
-    .mockRejectedValueOnce(new Error("Unavailable"))
-    .mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveReveal = resolve;
-        }),
-    );
+it("keeps the saved Web API token redacted and lets the operator reveal a replacement", () => {
   const change = vi.fn();
   const field = (value: string) => (
     <SecureField label="Token" value={value} onChange={change} isWebApiToken />
   );
   const { rerender } = render(field("[redacted]"));
-  const input = screen.getByLabelText("Token");
-  const show = screen.getByRole("button", { name: "Show Token" });
+  expect(screen.getByLabelText("Token")).toHaveValue("");
+  expect(screen.getByRole("button", { name: "Show Token" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("Token"), {
+    target: { value: "draft-token" },
+  });
+  expect(change).toHaveBeenCalledWith("draft-token");
 
-  fireEvent.click(show);
-  expect(await screen.findByRole("alert")).toHaveTextContent("Could not load");
-  expect(input).toHaveAttribute("type", "password");
-
-  fireEvent.click(show);
-  fireEvent.change(input, { target: { value: "draft-token" } });
   rerender(field("draft-token"));
-  await act(async () => resolveReveal({ token: "old-token" }));
-  expect(input).toHaveAttribute("type", "password");
-  fireEvent.click(show);
-  expect(input).toHaveValue("draft-token");
-  expect(input).toHaveAttribute("type", "text");
-  expect(change).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "Show Token" }));
+  expect(screen.getByLabelText("Token")).toHaveAttribute("type", "text");
+  expect(screen.getByLabelText("Token")).toHaveValue("draft-token");
 });
 
 it("shows a repeated toast immediately after dismissal", () => {

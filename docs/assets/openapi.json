@@ -1704,7 +1704,7 @@
     }
   },
   "info": {
-    "description": "API for qBittorrent + Arr automation (Torrentarr \u2014 C# port of qBitrr). Aligned with qBitrr v5.14.6-1. When WebUI.AuthDisabled is false, most routes require a Bearer token (WebUI.Token) or a valid browser session after login. Interactive docs: GET /web/docs or GET /api/docs.",
+    "description": "API for qBittorrent + Arr automation (Torrentarr \u2014 C# port of qBitrr). Aligned with qBitrr v5.14.6-1. API routes use a Bearer token (WebUI.Token). Protected WebUI routes also accept a valid browser session. Interactive docs: GET /web/docs or GET /api/docs.",
     "title": "Torrentarr API",
     "version": "v1"
   },
@@ -4444,7 +4444,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Current WebUI API token (requires auth)",
+        "summary": "Current WebUI API token (requires explicit Bearer header)",
         "tags": [
           "Auth"
         ]
@@ -4694,18 +4694,22 @@
       }
     },
     "/signin-oidc": {
-      "get": {
+      "post": {
+        "description": "HTTPS callback for authorization code flow. The provider sends the code and state using form_post.",
         "operationId": "web_oidc_callback_default",
         "responses": {
-          "200": {
-            "description": "HTML or redirect"
-          },
           "302": {
-            "description": "Redirect"
+            "description": "Redirect to WebUI after successful sign-in"
+          },
+          "400": {
+            "description": "OIDC validation failed"
+          },
+          "403": {
+            "description": "Required admin claim missing"
           }
         },
         "security": [],
-        "summary": "OIDC callback (default WebUI.OIDC.CallbackPath; set in config if different)",
+        "summary": "OIDC callback at the default WebUI.OIDC.CallbackPath",
         "tags": [
           "Auth"
         ]
@@ -6131,21 +6135,16 @@
     },
     "/web/logout": {
       "post": {
+        "description": "Ends the Torrentarr session and redirects to login. A cookie-authenticated request requires the X-CSRF-Token header from GET /web/session.",
         "operationId": "web_logout",
         "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object"
-                }
-              }
-            },
-            "description": "OK"
+          "302": {
+            "description": "Redirect after sign-out"
+          },
+          "403": {
+            "description": "Invalid or missing antiforgery token"
           }
         },
-        "security": [],
         "summary": "WebUI logout",
         "tags": [
           "Auth"
@@ -7353,6 +7352,41 @@
         ]
       }
     },
+    "/web/session": {
+      "get": {
+        "operationId": "web_session",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "authenticated": {
+                      "type": "boolean"
+                    },
+                    "csrfToken": {
+                      "nullable": true,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "authenticated",
+                    "csrfToken"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Current browser session and antiforgery status"
+          }
+        },
+        "security": [],
+        "summary": "Current WebUI session and antiforgery token",
+        "tags": [
+          "Auth"
+        ]
+      }
+    },
     "/web/sonarr/{category}/series": {
       "get": {
         "operationId": "web_sonarr_series",
@@ -7849,24 +7883,15 @@
             "description": "OK"
           },
           "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object"
-                }
-              }
-            },
-            "description": "OK"
+            "$ref": "#/components/responses/Unauthorized"
           }
         },
         "security": [
-          {},
           {
             "bearerAuth": []
           }
         ],
-        "summary": "API token when auth disabled or session valid; 401 with empty token if auth required and not signed in",
+        "summary": "Current WebUI API token (requires explicit Bearer header)",
         "tags": [
           "Auth"
         ]
