@@ -446,8 +446,8 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     private sealed class SharedDiskService(TorrentarrConfig config, ITorrentClientRegistry registry, TorrentarrDbContext db, string otherDisk,
-        TorrentAutomationService? automation = null)
-        : FreeSpaceService(NullLogger<FreeSpaceService>.Instance, config, registry, db, automation: automation)
+        TorrentAutomationService? automation = null, Torrentarr.Core.Services.ISeedingService? seeding = null)
+        : FreeSpaceService(NullLogger<FreeSpaceService>.Instance, config, registry, db, seeding: seeding, automation: automation)
     {
         protected override string IdentifyStorage(string path) => path == otherDisk ? "other" : "shared";
         protected override StorageSpace ReadSpace(string path) => new(IdentifyStorage(path), 1000, 100);
@@ -527,9 +527,10 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     [Theory]
-    [InlineData(0, true)]
-    [InlineData(40, false)]
-    public async Task SharedDiskPrioritizesAnOwnedHnrPauseAfterActiveReservations(long activeBytes, bool resumes)
+    [InlineData(0, false, true)]
+    [InlineData(40, false, false)]
+    [InlineData(0, true, false)]
+    public async Task SharedDiskPrioritizesAnOwnedHnrPauseAfterActiveReservations(long activeBytes, bool announceCooldown, bool resumes)
     {
         var older = new TorrentInfo
         {
@@ -564,9 +565,10 @@ public sealed class FreeSpaceReviewTests : IDisposable
             IsPrivate = false
         };
         var client = Client("one", true, older, urgent, active);
+        long? minAnnounce = null;
         client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((string hash, CancellationToken _) => hash == urgent.Hash
-                ? [new() { Url = "https://tracker.example/announce", Status = 2 }] : []);
+                ? [new() { Url = "https://tracker.example/announce", Status = 2, MinAnnounce = minAnnounce }] : []);
         _config.TorrentClients["one"].TrackerRecoveryEnabled = true;
         _config.TorrentClients["one"].Trackers = [new() { Uri = "https://tracker.example", Protection = new() { Policy = "onlyencodes" } }];
         SetLimit("10");
@@ -578,7 +580,8 @@ public sealed class FreeSpaceReviewTests : IDisposable
         await automation.InspectProtectionAsync(default);
         automation.UpcomingRecoveryStart("one", urgent, DateTimeOffset.UtcNow).Should().NotBeNull();
 
-        var service = new SharedDiskService(_config, _registry.Object, _db, "other-disk", automation);
+        if (announceCooldown) minAnnounce = DateTimeOffset.UtcNow.AddMinutes(10).ToUnixTimeSeconds();
+        var service = new SharedDiskService(_config, _registry.Object, _db, "other-disk", automation, seeding);
         (await service.ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(resumes ? 1 : 0);
         client.Verify(c => c.ResumeTorrentAsync("urgent", It.IsAny<CancellationToken>()), resumes ? Times.Once() : Times.Never());
         client.Verify(c => c.ResumeTorrentAsync("older", It.IsAny<CancellationToken>()), Times.Never);

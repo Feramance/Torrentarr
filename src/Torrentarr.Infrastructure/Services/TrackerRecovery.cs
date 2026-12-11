@@ -58,7 +58,7 @@ internal static class TrackerRecovery
     private static string HostCooldownKey(string client, string host) =>
         MaintenancePersistence.Key(client, host, "tracker-announce-cooldown");
 
-    internal static bool IsHostCooldownActive(TorrentarrDbContext db, string client, IReadOnlyList<TorrentTracker> trackers, DateTimeOffset now)
+    private static bool IsHostCooldownActive(TorrentarrDbContext db, string client, IReadOnlyList<TorrentTracker> trackers, DateTimeOffset now)
         => trackers.Where(tracker => tracker.Tier >= 0)
             .Select(tracker => SeedingService.ExtractTrackerHost(tracker.Url))
             .Where(host => host.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase)

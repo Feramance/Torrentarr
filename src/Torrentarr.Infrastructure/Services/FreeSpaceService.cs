@@ -322,8 +322,12 @@ public class FreeSpaceService(
                                 if (seeding != null)
                                 {
                                     var trackers = await item.Client.GetTorrentTrackersAsync(torrent.Hash, cancellationToken);
-                                    if (TrackerRecovery.IsHostCooldownActive(db, item.InstanceName, trackers, DateTimeOffset.UtcNow)
-                                        || seeding.GetProtectionDecisions(current, trackers)?.Any(d => d.NativeStopLimitRisk) == true)
+                                    if (TrackerRecovery.ResumeCooldownActive(db, item.InstanceName, trackers, DateTimeOffset.UtcNow))
+                                    {
+                                        logger.LogInformation("FreeSpace: [{Client}] Resume withheld for {Hash}: tracker announce cooldown is active", item.InstanceName, torrent.Hash);
+                                        return;
+                                    }
+                                    if (seeding.GetProtectionDecisions(current, trackers)?.Any(d => d.NativeStopLimitRisk) == true)
                                     {
                                         logger.LogInformation("FreeSpace: [{Client}] HnR resume withheld for {Hash}: native stop limits require verification", item.InstanceName, torrent.Hash);
                                         return;
