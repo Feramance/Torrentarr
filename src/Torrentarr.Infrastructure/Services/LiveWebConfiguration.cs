@@ -91,6 +91,12 @@ public sealed class LiveWebConfiguration
                             }
                         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
                         if (json == last) return;
+                        // Polling can observe the new config before the reload notification.
+                        if (!context.HasCurrentWebUIStreamPolicy())
+                        {
+                            stopped.Cancel();
+                            return;
+                        }
                         await context.Response.WriteAsync($"data: {json}\n\n", timeout.Token);
                         await context.Response.Body.FlushAsync(timeout.Token);
                         last = json;

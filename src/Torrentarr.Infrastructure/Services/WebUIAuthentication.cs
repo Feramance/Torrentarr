@@ -186,6 +186,13 @@ public static class WebUIAuthentication
         return lifetime;
     }
 
+    internal static bool HasCurrentWebUIStreamPolicy(this HttpContext context)
+    {
+        var session = context.Features.Get<OidcSessionLifetime>();
+        return session == null ||
+            session.PolicyRevoked == context.RequestServices.GetRequiredService<OidcPolicy>().Current().Revoked.Token;
+    }
+
     public static void UseWebUIAccessControl(this IApplicationBuilder app) => app.Use(async (context, next) =>
     {
         var web = context.RequestServices.GetRequiredService<TorrentarrConfig>().WebUI;
@@ -317,33 +324,32 @@ public static class WebUIAuthentication
 
     private sealed record OidcSessionLifetime(DateTimeOffset ExpiresUtc, CancellationToken PolicyRevoked);
 
-    private sealed record OidcGeneration(string Fingerprint, WebUIConfig Settings)
+    internal sealed record OidcGeneration(string Fingerprint, WebUIConfig Settings)
     {
         // A restart also invalidates old tickets, including when policy changed while offline.
         public string Id { get; } = Guid.NewGuid().ToString("N");
         public CancellationTokenSource Revoked { get; } = new();
     }
 
-    private sealed class OidcPolicy(TorrentarrConfig config)
+    internal sealed class OidcPolicy(TorrentarrConfig config)
     {
         private readonly object _gate = new();
         private OidcGeneration _current = new(OidcSettingsStamp(config.LatestWebUI), config.LatestWebUI);
 
         public OidcGeneration Current()
         {
-            OidcGeneration previous;
-            OidcGeneration current;
             lock (_gate)
             {
                 var web = config.LatestWebUI;
                 var fingerprint = OidcSettingsStamp(web);
                 if (_current.Fingerprint == fingerprint) return _current;
-                previous = _current;
-                current = _current = new(fingerprint, web);
-            }
 
-            previous.Revoked.Cancel();
-            return current;
+                var previous = _current;
+                _current = new(fingerprint, web);
+                // Reload observers must wait until cancellation reaches the old streams.
+                previous.Revoked.Cancel();
+                return _current;
+            }
         }
     }
 
