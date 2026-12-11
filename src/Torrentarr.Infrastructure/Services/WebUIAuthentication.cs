@@ -13,6 +13,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Services;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -26,6 +27,8 @@ public static class WebUIAuthentication
 
     public static void AddWebUIAuthentication(this IServiceCollection services, TorrentarrConfig config, string basePath)
     {
+        var oidcPolicy = new OidcPolicy(config);
+        services.AddSingleton(oidcPolicy);
         var keyPath = Directory.CreateDirectory(Path.Combine(basePath, "data-protection-keys"));
         services.AddDataProtection().PersistKeysToFileSystem(keyPath).SetApplicationName("Torrentarr");
         services.AddLogging(logging => logging.AddFilter(
@@ -59,19 +62,28 @@ public static class WebUIAuthentication
                 options.Events.OnValidatePrincipal = context =>
                 {
                     var items = context.Properties.Items;
-                    var valid = items.TryGetValue(OidcStamp, out var stamp)
-                        ? context.Request.IsHttps && ConfiguredOidc(config.WebUI) != null && stamp == OidcSettingsStamp(config.WebUI)
-                        : config.WebUI.LocalAuthEnabled && items.TryGetValue(LocalStamp, out stamp) &&
-                          stamp == LocalSettingsStamp(config.WebUI);
+                    bool valid;
+                    if (items.TryGetValue(OidcStamp, out var stamp))
+                    {
+                        var generation = oidcPolicy.Current();
+                        valid = context.Request.IsHttps && ConfiguredOidc(config.LatestWebUI) != null &&
+                            stamp == generation.Id && context.Properties.ExpiresUtc != null;
+                        if (valid && context.Properties.ExpiresUtc is { } expires)
+                            context.HttpContext.Features.Set(new OidcSessionLifetime(expires, generation.Revoked.Token));
+                    }
+                    else
+                    {
+                        valid = config.WebUI.LocalAuthEnabled && items.TryGetValue(LocalStamp, out stamp) &&
+                            stamp == LocalSettingsStamp(config.WebUI);
+                    }
                     if (!valid) context.RejectPrincipal();
                     return Task.CompletedTask;
                 };
             })
             .AddOpenIdConnect(OidcScheme, options =>
             {
-                var web = config.WebUI;
-                var oidc = ConfiguredOidc(web);
-                var configuredStamp = OidcSettingsStamp(web);
+                var generation = oidcPolicy.Current();
+                var oidc = ConfiguredOidc(generation.Settings);
                 options.Authority = oidc?.Authority.TrimEnd('/') ?? "https://localhost";
                 options.ClientId = oidc?.ClientId ?? "disabled";
                 options.ClientSecret = oidc?.ClientSecret;
@@ -90,8 +102,8 @@ public static class WebUIAuthentication
                     options.Scope.Add(scope);
                 options.Events.OnRedirectToIdentityProvider = context =>
                 {
-                    if (context.Request.IsHttps && ConfiguredOidc(config.WebUI) != null &&
-                        MatchesOidcSettings(context.Properties, config.WebUI, configuredStamp) &&
+                    if (context.Request.IsHttps && ConfiguredOidc(config.LatestWebUI) != null &&
+                        MatchesOidcSettings(context.Properties, generation, oidcPolicy) &&
                         IsHttpsEndpoint(context.ProtocolMessage.IssuerAddress))
                         return Task.CompletedTask;
 
@@ -101,7 +113,7 @@ public static class WebUIAuthentication
                 };
                 options.Events.OnMessageReceived = context =>
                 {
-                    if (!context.Request.IsHttps || ConfiguredOidc(config.WebUI) == null)
+                    if (!context.Request.IsHttps || ConfiguredOidc(config.LatestWebUI) == null)
                         context.Fail("OIDC sign-in is unavailable.");
                     else if (!string.IsNullOrEmpty(context.ProtocolMessage?.IdToken) ||
                              !string.IsNullOrEmpty(context.ProtocolMessage?.AccessToken))
@@ -110,7 +122,7 @@ public static class WebUIAuthentication
                 };
                 options.Events.OnAuthorizationCodeReceived = context =>
                 {
-                    if (!MatchesOidcSettings(context.Properties, config.WebUI, configuredStamp))
+                    if (!MatchesOidcSettings(context.Properties, generation, oidcPolicy))
                         context.Fail("OIDC settings changed during sign-in.");
                     return Task.CompletedTask;
                 };
@@ -123,9 +135,9 @@ public static class WebUIAuthentication
                 };
                 options.Events.OnTicketReceived = context =>
                 {
-                    var current = config.WebUI;
+                    var current = config.LatestWebUI;
                     var policy = ConfiguredOidc(current);
-                    if (policy == null || !MatchesOidcSettings(context.Properties, current, configuredStamp)
+                    if (policy == null || !MatchesOidcSettings(context.Properties, generation, oidcPolicy)
                         || context.Principal?.HasClaim(claim => claim.Type == policy.AdminClaimType &&
                                                                claim.Value == policy.AdminClaimValue) != true)
                     {
@@ -147,10 +159,31 @@ public static class WebUIAuthentication
             });
     }
 
-    public static void ReloadAuthenticationOptions(this IServiceProvider services)
+    public static void WatchWebUIAuthentication(this IServiceProvider services)
     {
-        services.GetRequiredService<IOptionsMonitorCache<OpenIdConnectOptions>>().Clear();
-        services.GetRequiredService<IOptionsMonitorCache<CookieAuthenticationOptions>>().Clear();
+        var policy = services.GetRequiredService<OidcPolicy>();
+        services.GetRequiredService<IConfigReloader>().ConfigReloaded += (_, args) =>
+        {
+            if (!args.Success) return;
+            policy.Current();
+            services.GetRequiredService<IOptionsMonitorCache<OpenIdConnectOptions>>().Clear();
+            services.GetRequiredService<IOptionsMonitorCache<CookieAuthenticationOptions>>().Clear();
+        };
+    }
+
+    public static CancellationTokenSource CreateWebUIStreamLifetime(this HttpContext context,
+        CancellationToken additionalCancellation = default)
+    {
+        var session = context.Features.Get<OidcSessionLifetime>();
+        if (session == null)
+            return CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, additionalCancellation);
+
+        var lifetime = CancellationTokenSource.CreateLinkedTokenSource(
+            context.RequestAborted, additionalCancellation, session.PolicyRevoked);
+        var remaining = session.ExpiresUtc - DateTimeOffset.UtcNow;
+        if (remaining <= TimeSpan.Zero) lifetime.Cancel();
+        else lifetime.CancelAfter(remaining);
+        return lifetime;
     }
 
     public static void UseWebUIAccessControl(this IApplicationBuilder app) => app.Use(async (context, next) =>
@@ -164,6 +197,7 @@ public static class WebUIAuthentication
 
         if (MatchesToken(token, web))
         {
+            context.Features.Set<OidcSessionLifetime>(null);
             context.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "api")], "Bearer"));
             await next(context);
             return;
@@ -226,9 +260,10 @@ public static class WebUIAuthentication
             return Results.Redirect(UrlBaseHelper.WithUrlBase(UrlBaseHelper.NormalizeUrlBase(config.WebUI.UrlBase), "/login"));
         });
 
-        app.MapGet("/web/auth/oidc/challenge", (HttpContext context, TorrentarrConfig config) =>
+        app.MapGet("/web/auth/oidc/challenge", (HttpContext context) =>
         {
-            var web = config.WebUI;
+            var generation = context.RequestServices.GetRequiredService<OidcPolicy>().Current();
+            var web = generation.Settings;
             if (ConfiguredOidc(web) == null)
                 return Results.BadRequest(new { error = ConfigValidationHelper.ValidateOidc(web) ?? "OIDC not configured" });
             if (!context.Request.IsHttps)
@@ -238,7 +273,7 @@ public static class WebUIAuthentication
             if (pathBase.Value?.StartsWith("//", StringComparison.Ordinal) == true || pathBase.Value?.Contains('\\') == true)
                 return Results.BadRequest(new { error = "OIDC requires a local URL base" });
             var properties = new AuthenticationProperties { RedirectUri = pathBase.ToUriComponent() + "/ui" };
-            properties.Items[OidcStamp] = OidcSettingsStamp(web);
+            properties.Items[OidcStamp] = generation.Id;
             return Results.Challenge(properties, [OidcScheme]);
         });
     }
@@ -276,9 +311,41 @@ public static class WebUIAuthentication
     private static bool IsHttpsEndpoint(string? address) =>
         Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps && uri.UserInfo.Length == 0;
 
-    private static bool MatchesOidcSettings(AuthenticationProperties? properties, WebUIConfig web, string configuredStamp) =>
+    private static bool MatchesOidcSettings(AuthenticationProperties? properties, OidcGeneration generation, OidcPolicy policy) =>
         properties?.Items.TryGetValue(OidcStamp, out var stamp) == true &&
-        stamp == configuredStamp && stamp == OidcSettingsStamp(web);
+        stamp == generation.Id && generation == policy.Current();
+
+    private sealed record OidcSessionLifetime(DateTimeOffset ExpiresUtc, CancellationToken PolicyRevoked);
+
+    private sealed record OidcGeneration(string Fingerprint, WebUIConfig Settings)
+    {
+        // A restart also invalidates old tickets, including when policy changed while offline.
+        public string Id { get; } = Guid.NewGuid().ToString("N");
+        public CancellationTokenSource Revoked { get; } = new();
+    }
+
+    private sealed class OidcPolicy(TorrentarrConfig config)
+    {
+        private readonly object _gate = new();
+        private OidcGeneration _current = new(OidcSettingsStamp(config.LatestWebUI), config.LatestWebUI);
+
+        public OidcGeneration Current()
+        {
+            OidcGeneration previous;
+            OidcGeneration current;
+            lock (_gate)
+            {
+                var web = config.LatestWebUI;
+                var fingerprint = OidcSettingsStamp(web);
+                if (_current.Fingerprint == fingerprint) return _current;
+                previous = _current;
+                current = _current = new(fingerprint, web);
+            }
+
+            previous.Revoked.Cancel();
+            return current;
+        }
+    }
 
     private sealed class HttpsOidcBackchannel() : DelegatingHandler(new HttpClientHandler { AllowAutoRedirect = false })
     {

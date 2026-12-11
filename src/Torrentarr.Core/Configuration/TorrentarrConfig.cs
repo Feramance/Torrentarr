@@ -33,6 +33,8 @@ public class TorrentarrConfig
     public long Revision => Current.Revision;
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
     public long LatestRevision => Volatile.Read(ref _state).Revision;
+    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
+    public WebUIConfig LatestWebUI => Volatile.Read(ref _state).WebUI;
 
     public void Apply(TorrentarrConfig source, long revision)
     {

@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -16,6 +17,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Microsoft.IdentityModel.Tokens;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Services;
 using Xunit;
 
 namespace Torrentarr.Host.Tests.Api;
@@ -26,6 +28,9 @@ public class OidcEndpointTests
     [Theory]
     [InlineData(false, "valid")]
     [InlineData(true, "valid")]
+    [InlineData(false, "rollback")]
+    [InlineData(true, "rollback")]
+    [InlineData(false, "stream-expiry")]
     [InlineData(false, "claim")]
     [InlineData(false, "issuer")]
     [InlineData(false, "audience")]
@@ -38,6 +43,7 @@ public class OidcEndpointTests
     [InlineData(false, "changed")]
     public async Task SignIn_UsesCodeFlowAndRequiresAValidAdminIdentity(bool standalone, string scenario)
     {
+        var streamScenario = scenario is "rollback" or "stream-expiry";
         using var provider = new TestProvider(scenario);
         await using var host = standalone ? null : new TorrentarrWebApplicationFactory();
         await using var web = standalone ? new StandaloneRadarrEndpointTests.StandaloneFactory("/nested") : null;
@@ -100,7 +106,7 @@ public class OidcEndpointTests
             ["code"] = "test-authorization-code",
             ["state"] = scenario == "state" ? "" : query["state"].ToString()
         }));
-        if (scenario != "valid")
+        if (scenario != "valid" && !streamScenario)
         {
             callback.StatusCode.Should().Be(scenario == "claim" ? HttpStatusCode.Forbidden : HttpStatusCode.BadRequest);
             (await Session()).GetProperty("authenticated").GetBoolean().Should().BeFalse();
@@ -115,6 +121,38 @@ public class OidcEndpointTests
         session.GetProperty("authenticated").GetBoolean().Should().BeTrue();
         (await client.GetAsync(prefix + "/web/token")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
 
+        if (streamScenario)
+        {
+            var reloader = services.GetRequiredService<IConfigReloader>();
+            if (scenario == "rollback")
+            {
+                var unrelated = new ConfigurationLoader(configPath).Load();
+                unrelated.WebUI.Theme = "Dark";
+                reloader.Apply(unrelated).Should().BeTrue();
+                (await Session()).GetProperty("authenticated").GetBoolean().Should().BeTrue();
+            }
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var response = await client.GetAsync(prefix + "/web/config/events",
+                HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            response.EnsureSuccessStatusCode();
+            using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(timeout.Token));
+            (await reader.ReadLineAsync(timeout.Token)).Should().StartWith("data: ");
+
+            if (scenario == "rollback")
+            {
+                var disabled = new ConfigurationLoader(configPath).Load();
+                disabled.WebUI.OIDCEnabled = false;
+                reloader.Apply(disabled).Should().BeTrue();
+                // Both transitions are published before this client makes another request.
+                reloader.Apply(new ConfigurationLoader(configPath).Load()).Should().BeTrue();
+            }
+
+            (await reader.ReadToEndAsync(timeout.Token)).Trim().Should().BeEmpty();
+            (await Session()).GetProperty("authenticated").GetBoolean().Should().BeFalse();
+            return;
+        }
+
         const string writePath = prefix + "/web/auth/set-password";
         using var invalidWrite = await client.PostAsJsonAsync(writePath, new { username = "fixture", password = "fixture-password" });
         invalidWrite.StatusCode.Should().Be(HttpStatusCode.Forbidden);
@@ -127,8 +165,17 @@ public class OidcEndpointTests
         (await client.SendAsync(logout)).StatusCode.Should().Be(HttpStatusCode.Redirect);
         (await Session()).GetProperty("authenticated").GetBoolean().Should().BeFalse();
 
-        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", config.WebUI.Token);
-        (await client.GetAsync(prefix + "/api/token")).StatusCode.Should().Be(HttpStatusCode.OK);
+        browserOptions.HandleCookies = false;
+        using var api = standalone ? standaloneFactory!.CreateClient(browserOptions) : factory!.CreateClient(browserOptions);
+        const string apiStatus = prefix + "/api/config/status";
+        const string apiConfig = prefix + "/api/config";
+        (await api.GetAsync(apiStatus)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        api.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "invalid-bearer");
+        (await api.GetAsync(apiStatus)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        api.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", config.WebUI.Token);
+        (await api.GetAsync(apiStatus)).StatusCode.Should().Be(HttpStatusCode.OK);
+        (await api.PostAsJsonAsync(apiConfig, new { changes = new Dictionary<string, object>() }))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
 
         Task<JsonElement> Session() => client.GetFromJsonAsync<JsonElement>(prefix + "/web/session");
     }
@@ -155,6 +202,18 @@ public class OidcEndpointTests
         public string? CodeChallenge { get; set; }
 
         public void Configure(IWebHostBuilder builder) => builder.ConfigureServices(services =>
+        {
+            if (scenario == "stream-expiry")
+                services.Configure<CookieAuthenticationOptions>(CookieAuthenticationDefaults.AuthenticationScheme, options =>
+                {
+                    var signingIn = options.Events.OnSigningIn;
+                    options.Events.OnSigningIn = async context =>
+                    {
+                        await signingIn(context);
+                        context.Properties.ExpiresUtc = DateTimeOffset.UtcNow.AddSeconds(5);
+                    };
+                });
+
             services.Configure<OpenIdConnectOptions>(OpenIdConnectDefaults.AuthenticationScheme, options =>
             {
                 options.BackchannelHttpHandler = this;
@@ -165,7 +224,8 @@ public class OidcEndpointTests
                     TokenEndpoint = Issuer + "/token",
                     SigningKeys = { new RsaSecurityKey(_key) { KeyId = "test" } }
                 };
-            }));
+            });
+        });
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {

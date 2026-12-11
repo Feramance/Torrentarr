@@ -1,3 +1,4 @@
+using Torrentarr.Infrastructure.Services;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Http;
 
@@ -250,6 +251,13 @@ public static class LogFileApi
     }
 
     public static async Task StreamAsync(HttpContext ctx, string logsRoot, string name, CancellationToken ct)
+    {
+        using var lifetime = ctx.CreateWebUIStreamLifetime(ct);
+        try { await StreamCoreAsync(ctx, logsRoot, name, lifetime.Token); }
+        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+    }
+
+    private static async Task StreamCoreAsync(HttpContext ctx, string logsRoot, string name, CancellationToken ct)
     {
         var path = ResolveLogFile(logsRoot, name);
         if (path == null || !File.Exists(path))

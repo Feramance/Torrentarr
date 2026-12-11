@@ -64,7 +64,7 @@ public sealed class LiveWebConfiguration
             context.Response.Headers["X-Accel-Buffering"] = "no";
             var id = Guid.NewGuid();
             using var writing = new SemaphoreSlim(1, 1);
-            using var stopped = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, app.Lifetime.ApplicationStopping);
+            using var stopped = context.CreateWebUIStreamLifetime(app.Lifetime.ApplicationStopping);
             string? last = null;
             async Task SendAsync()
             {

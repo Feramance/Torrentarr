@@ -332,17 +332,11 @@ try
         app.Environment,
         typeof(Program).Assembly);
 
+    app.Services.WatchWebUIAuthentication();
     liveWeb.Attach(app, config);
     app.UseForwardedHeaders();
     app.UseMiddleware<Torrentarr.Infrastructure.Logging.RequestDiagnosticsMiddleware>();
     app.UseRouting();
-    app.Services.GetRequiredService<IConfigReloader>().ConfigReloaded += (_, args) =>
-    {
-        if (args.Success)
-        {
-            app.Services.ReloadAuthenticationOptions();
-        }
-    };
     app.UseConfigMutationGuard(ConfigurationLoader.GetDefaultConfigPath());
 
     // First-run hint: Host wwwroot is build output; API still works without the SPA bundle.

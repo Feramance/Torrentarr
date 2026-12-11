@@ -233,17 +233,11 @@ app.Use(async (context, next) =>
 app.MapGet("/web/config/status", (IConfigReloader reloader) => Results.Ok(reloader.GetStatus()));
 app.MapGet("/api/config/status", (IConfigReloader reloader) => Results.Ok(reloader.GetStatus()));
 
+app.Services.WatchWebUIAuthentication();
 liveWeb.Attach(app, configForDI);
 app.UseForwardedHeaders();
 app.UseMiddleware<Torrentarr.Infrastructure.Logging.RequestDiagnosticsMiddleware>();
 app.UseRouting();
-app.Services.GetRequiredService<IConfigReloader>().ConfigReloaded += (_, args) =>
-{
-    if (args.Success)
-    {
-        app.Services.ReloadAuthenticationOptions();
-    }
-};
 app.UseConfigMutationGuard(ConfigurationLoader.GetDefaultConfigPath());
 
 // Ensure database is created and configure WAL mode
