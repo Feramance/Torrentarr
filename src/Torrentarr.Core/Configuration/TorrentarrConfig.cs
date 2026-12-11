@@ -411,7 +411,7 @@ public class TorrentConfig
     public string FailedTorrentAction { get; set; } = FailedTorrentRouting.Existing;
     public List<FailedTorrentDestination> FailedTorrentDestinations { get; set; } = [];
     public bool RescueBlockedImports { get; set; }
-    public bool RequireImportConfirmationBeforeRemoval { get; set; } = true;
+    public bool RequireImportConfirmationBeforeRemoval { get; set; }
     public List<string> SharedFileFilters { get; set; } = [];
     public bool CaseSensitiveMatches { get; set; }
     public List<string> FolderExclusionRegex { get; set; } = new() { @"\bextras?\b", @"\bfeaturettes?\b", @"\bsamples?\b", @"\bscreens?\b" };

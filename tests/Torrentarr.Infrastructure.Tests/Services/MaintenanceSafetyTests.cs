@@ -363,13 +363,19 @@ public sealed class MaintenanceSafetyTests : IDisposable
             URI = listener.Prefixes.Single(),
             Type = "radarr",
             Category = "movies",
-            MatchSubcategories = true,
-            Torrent = new() { RequireImportConfirmationBeforeRemoval = scenario == "checked" }
+            MatchSubcategories = true
         };
+        if (scenario == "checked")
+            _config.ArrInstances["Radarr-Movies"].Torrent.RequireImportConfirmationBeforeRemoval = true;
         var other = AddTorrent("tv", "episode.mkv");
         other.Category = "tv";
         other.CompletionOn = torrent.CompletionOn;
-        _config.ArrInstances["Sonarr-TV"] = new() { Category = "tv", Type = "sonarr" };
+        _config.ArrInstances["Sonarr-TV"] = new()
+        {
+            Category = "tv",
+            Type = "sonarr",
+            Torrent = new() { RequireImportConfirmationBeforeRemoval = true }
+        };
         _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((string? category, string? _, CancellationToken _) =>
                 JsonConvert.DeserializeObject<List<TorrentInfo>>(JsonConvert.SerializeObject(

@@ -991,9 +991,9 @@ Adjust patterns if too many valid files are excluded.
 
 ## Import rejection and deferred removal
 
-**Require import confirmation before removal** is checked by default for each integration, including existing integrations without a saved value. In the integration's **Failed torrents and import rescue** settings, uncheck it to allow routine cleanup of completed torrents and their downloaded files before import confirmation. Set `RequireImportConfirmationBeforeRemoval = false` in the integration's `Torrent` table when using TOML.
+**Require import confirmation before removal** is unchecked by default for each integration, including existing integrations without a saved value. Routine cleanup can remove completed torrents and their downloaded files before import confirmation. To require confirmation, check the box under **Failed torrents and import rescue** or set `RequireImportConfirmationBeforeRemoval = true` in the integration's `Torrent` table.
 
-The effective seeding limits, Hit & Run obligations, and other removal safeguards still apply. An active or uncertain import holds removal, including when Torrentarr cannot verify Arr's queue. Inactive partial imports can lose their remaining downloaded files after this option is turned off.
+The effective seeding limits, Hit & Run obligations, and other removal safeguards still apply. An active or uncertain import holds removal, including when Torrentarr cannot verify Arr's queue. Inactive partial imports are eligible for cleanup while the box is unchecked.
 
 An import allowlist warning means that the configured rules excluded content needed for import. Executables remain excluded. Rejected `.rar` and split `.r00`/`.r01` archive files are identified in the diagnostic; Torrentarr does not extract archives through this workflow. Use an appropriate unpacking workflow outside Torrentarr or select a release containing allowed media files. Adding archive extensions to the allowlist does not extract them.
 

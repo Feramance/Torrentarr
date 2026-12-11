@@ -172,7 +172,7 @@ ProcessingOnly = false
 [Radarr-Movies.Torrent]
 # Optional targeted Copy imports. Equal/higher per-item custom-format scores may override quality/cutoff policy.
 RescueBlockedImports = false
-RequireImportConfirmationBeforeRemoval = true
+RequireImportConfirmationBeforeRemoval = false
 FailedTorrentAction = 'existing' # 'move' preserves the entry and payload
 FailedTorrentDestinations = [] # e.g. [{ Client = 'qBit', Category = 'parked' }]
 

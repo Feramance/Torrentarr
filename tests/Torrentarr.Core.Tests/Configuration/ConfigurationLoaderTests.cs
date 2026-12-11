@@ -81,14 +81,14 @@ public class ConfigurationLoaderTests : IDisposable
     }
 
     [Fact]
-    public void ImportConfirmationDefaultsOnAndCanBeDisabledPerIntegration()
+    public void ImportConfirmationDefaultsOffAndCanBeEnabledPerIntegration()
     {
-        WriteToml("[Radarr-Movies.Torrent]\nRequireImportConfirmationBeforeRemoval = false\n[Sonarr-TV.Torrent]\n");
+        WriteToml("[Radarr-Movies.Torrent]\nRequireImportConfirmationBeforeRemoval = true\n[Sonarr-TV.Torrent]\n");
         var loader = new ConfigurationLoader(_tempFilePath);
         loader.SaveConfig(loader.Load());
         var config = loader.Load();
-        config.ArrInstances["Radarr-Movies"].Torrent.RequireImportConfirmationBeforeRemoval.Should().BeFalse();
-        config.ArrInstances["Sonarr-TV"].Torrent.RequireImportConfirmationBeforeRemoval.Should().BeTrue();
+        config.ArrInstances["Radarr-Movies"].Torrent.RequireImportConfirmationBeforeRemoval.Should().BeTrue();
+        config.ArrInstances["Sonarr-TV"].Torrent.RequireImportConfirmationBeforeRemoval.Should().BeFalse();
     }
 
     [Fact]

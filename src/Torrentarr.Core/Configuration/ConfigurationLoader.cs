@@ -2309,7 +2309,7 @@ public class ConfigurationLoader
             if (instance.Torrent.FailedTorrentDestinations.Count > 0)
                 sb.AppendLine($"FailedTorrentDestinations = [{string.Join(", ", instance.Torrent.FailedTorrentDestinations.Select(route => "{ Client = \"" + EscapeTomlString(route.Client) + "\", Category = \"" + EscapeTomlString(route.Category) + "\" }"))}]");
             if (instance.Torrent.RescueBlockedImports) sb.AppendLine("RescueBlockedImports = true");
-            if (!instance.Torrent.RequireImportConfirmationBeforeRemoval) sb.AppendLine("RequireImportConfirmationBeforeRemoval = false");
+            if (instance.Torrent.RequireImportConfirmationBeforeRemoval) sb.AppendLine("RequireImportConfirmationBeforeRemoval = true");
             sb.AppendLine($"FolderExclusionRegex = [{string.Join(", ", instance.Torrent.FolderExclusionRegex.Select(QuoteTomlPattern))}]");
             sb.AppendLine($"FileNameExclusionRegex = [{string.Join(", ", instance.Torrent.FileNameExclusionRegex.Select(QuoteTomlPattern))}]");
             // Use TOML literal strings (single-quoted) for file extensions so backslashes

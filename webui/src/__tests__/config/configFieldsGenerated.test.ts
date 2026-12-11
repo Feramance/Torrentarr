@@ -52,7 +52,7 @@ describe("generated config schema", () => {
     }
   });
 
-  it("offers a live, default-checked import confirmation setting for each integration", () => {
+  it("offers a live, default-unchecked import confirmation setting for each integration", () => {
     for (const name of [
       "Radarr-Movies",
       "Sonarr-TV",
@@ -72,7 +72,7 @@ describe("generated config schema", () => {
       ),
     ).toMatchObject({
       kind: "checkbox",
-      default: true,
+      default: false,
       applyLive: true,
       requiresRestart: false,
     });

@@ -554,7 +554,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
             changes = new Dictionary<string, object>
             {
                 ["Radarr-RoundTrip.ReSearch"] = false,
-                ["Radarr-RoundTrip.Torrent.RequireImportConfirmationBeforeRemoval"] = false
+                ["Radarr-RoundTrip.Torrent.RequireImportConfirmationBeforeRemoval"] = true
             }
         });
         partial.StatusCode.Should().Be(HttpStatusCode.OK);
@@ -566,7 +566,7 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
         json.TryGetProperty("Radarr-RoundTrip", out var arr).Should().BeTrue();
         arr.GetProperty("ImportMode").GetString().Should().Be("Copy");
         arr.GetProperty("Torrent").GetProperty("RescueBlockedImports").GetBoolean().Should().BeTrue();
-        arr.GetProperty("Torrent").GetProperty("RequireImportConfirmationBeforeRemoval").GetBoolean().Should().BeFalse();
+        arr.GetProperty("Torrent").GetProperty("RequireImportConfirmationBeforeRemoval").GetBoolean().Should().BeTrue();
         arr.TryGetProperty("EntrySearch", out var entrySearch).Should().BeTrue("Search must serialize as EntrySearch");
         arr.TryGetProperty("Search", out _).Should().BeFalse();
         entrySearch.GetProperty("SearchMissing").GetBoolean().Should().BeFalse();
