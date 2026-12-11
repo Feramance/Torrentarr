@@ -68,7 +68,8 @@ internal sealed class ImportPlanReceipt
         return value;
     }
 
-    internal static bool BlocksRemoval(TorrentarrDbContext db, TorrentInfo torrent, TorrentRemovalIntent intent)
+    internal static bool BlocksRemoval(TorrentarrDbContext db, TorrentInfo torrent, TorrentRemovalIntent intent,
+        bool allowUnconfirmedImport = false)
     {
         var key = Key(torrent);
         var json = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
@@ -78,8 +79,7 @@ internal sealed class ImportPlanReceipt
             var receipt = Parse(json);
             if (receipt.Files.Any(file => file.State == "pending")) return true;
             if (receipt.AddedOn != torrent.AddedOn) return false;
-            // A partial import never authorizes deletion of its remaining payload.
-            return receipt.State != "confirmed" || intent is TorrentRemovalIntent.StalledDownload
+            return (!allowUnconfirmedImport && receipt.State != "confirmed") || intent is TorrentRemovalIntent.StalledDownload
                 or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat;
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException) { return true; }
@@ -268,6 +268,16 @@ public partial class ArrImportService
         Outcome = outcome,
         Details = new JObject { ["method"] = "ManualImport", ["files"] = JArray.FromObject(receipt.Files.Take(500)) }.ToString(Formatting.None)
     });
+
+    internal static async Task<bool> IsImportInactiveAsync(ArrInstanceConfig arr, string hash, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        using var client = ArrImportClient.Create(arr);
+        var queue = await ReadImportQueueAsync(client, hash, timeout.Token);
+        return queue.All(item => item["trackedDownloadState"]?.Value<string>() is { Length: > 0 } state
+            && !state.Equals("importing", StringComparison.OrdinalIgnoreCase));
+    }
 
     private static async Task<JArray> ReadImportQueueAsync(IArrImportClient client, string hash, CancellationToken ct)
     {

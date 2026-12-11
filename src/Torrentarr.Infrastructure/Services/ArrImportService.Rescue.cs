@@ -36,9 +36,10 @@ internal sealed class ImportRescueReceipt
         return receipt;
     }
 
-    internal static bool BlocksRemoval(TorrentarrDbContext db, TorrentInfo torrent, TorrentRemovalIntent intent)
+    internal static bool BlocksRemoval(TorrentarrDbContext db, TorrentInfo torrent, TorrentRemovalIntent intent,
+        bool allowUnconfirmedImport = false)
     {
-        if (ImportPlanReceipt.BlocksRemoval(db, torrent, intent)) return true;
+        if (ImportPlanReceipt.BlocksRemoval(db, torrent, intent, allowUnconfirmedImport)) return true;
         var key = Key(torrent);
         var data = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).FirstOrDefault();
         if (data == null) return false;

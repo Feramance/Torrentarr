@@ -551,15 +551,22 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
 
         var partial = await client.PostAsJsonAsync("/web/config", new
         {
-            changes = new Dictionary<string, object> { ["Radarr-RoundTrip.ReSearch"] = false }
+            changes = new Dictionary<string, object>
+            {
+                ["Radarr-RoundTrip.ReSearch"] = false,
+                ["Radarr-RoundTrip.Torrent.RequireImportConfirmationBeforeRemoval"] = false
+            }
         });
         partial.StatusCode.Should().Be(HttpStatusCode.OK);
+        var update = JsonDocument.Parse(await partial.Content.ReadAsStringAsync()).RootElement;
+        update.GetProperty("reloadType").GetString().Should().Be("live");
         var get = await client.GetAsync("/web/config");
         get.StatusCode.Should().Be(HttpStatusCode.OK);
         var json = JsonDocument.Parse(await get.Content.ReadAsStringAsync()).RootElement;
         json.TryGetProperty("Radarr-RoundTrip", out var arr).Should().BeTrue();
         arr.GetProperty("ImportMode").GetString().Should().Be("Copy");
         arr.GetProperty("Torrent").GetProperty("RescueBlockedImports").GetBoolean().Should().BeTrue();
+        arr.GetProperty("Torrent").GetProperty("RequireImportConfirmationBeforeRemoval").GetBoolean().Should().BeFalse();
         arr.TryGetProperty("EntrySearch", out var entrySearch).Should().BeTrue("Search must serialize as EntrySearch");
         arr.TryGetProperty("Search", out _).Should().BeFalse();
         entrySearch.GetProperty("SearchMissing").GetBoolean().Should().BeFalse();

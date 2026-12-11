@@ -10491,6 +10491,30 @@ export const CONFIG_SCHEMA = {
         "section": "Arr",
         "path": [
           "Torrent",
+          "RequireImportConfirmationBeforeRemoval"
+        ],
+        "key": "Torrent.RequireImportConfirmationBeforeRemoval",
+        "label": "Require import confirmation before removal",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Require import confirmation before removal. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Turn off to let Torrentarr remove completed torrents and their downloaded files before import confirmation once seeding limits and Hit \u0026 Run obligations are met. Active or uncertain imports still hold removal.",
+        "arrKinds": [
+          "radarr",
+          "sonarr",
+          "lidarr",
+          "readarr"
+        ]
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "Torrent",
           "SharedFileFilters"
         ],
         "key": "Torrent.SharedFileFilters",

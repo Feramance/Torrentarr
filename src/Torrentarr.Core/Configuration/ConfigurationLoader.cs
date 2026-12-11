@@ -1746,6 +1746,8 @@ public class ConfigurationLoader
             }).ToList();
         if (table.TryGetValue("RescueBlockedImports", out var rescueBlockedImports))
             torrent.RescueBlockedImports = Convert.ToBoolean(rescueBlockedImports);
+        if (table.TryGetValue("RequireImportConfirmationBeforeRemoval", out var requireImportConfirmation))
+            torrent.RequireImportConfirmationBeforeRemoval = Convert.ToBoolean(requireImportConfirmation);
         if (table.TryGetValue("FolderExclusionRegex", out var folderExclusions) && folderExclusions is TomlArray folderArray)
             torrent.FolderExclusionRegex = folderArray.Select(x => x?.ToString() ?? "").ToList();
 
@@ -2307,6 +2309,7 @@ public class ConfigurationLoader
             if (instance.Torrent.FailedTorrentDestinations.Count > 0)
                 sb.AppendLine($"FailedTorrentDestinations = [{string.Join(", ", instance.Torrent.FailedTorrentDestinations.Select(route => "{ Client = \"" + EscapeTomlString(route.Client) + "\", Category = \"" + EscapeTomlString(route.Category) + "\" }"))}]");
             if (instance.Torrent.RescueBlockedImports) sb.AppendLine("RescueBlockedImports = true");
+            if (!instance.Torrent.RequireImportConfirmationBeforeRemoval) sb.AppendLine("RequireImportConfirmationBeforeRemoval = false");
             sb.AppendLine($"FolderExclusionRegex = [{string.Join(", ", instance.Torrent.FolderExclusionRegex.Select(QuoteTomlPattern))}]");
             sb.AppendLine($"FileNameExclusionRegex = [{string.Join(", ", instance.Torrent.FileNameExclusionRegex.Select(QuoteTomlPattern))}]");
             // Use TOML literal strings (single-quoted) for file extensions so backslashes

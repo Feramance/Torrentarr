@@ -47,13 +47,14 @@ public class SeedingService : ISeedingService
     private readonly ITorrentClientRegistry _qbitManager;
     private readonly StalledUploadTracker _stalledUploads;
     private readonly TimeProvider _clock;
+    private readonly ISafeDeletionService? _safeDeletion;
 
     public SeedingService(
         ILogger<SeedingService> logger,
         TorrentarrDbContext dbContext,
         TorrentarrConfig config,
         ITorrentClientRegistry qbitManager,
-        StalledUploadTracker? stalledUploads = null, TimeProvider? clock = null)
+        StalledUploadTracker? stalledUploads = null, TimeProvider? clock = null, ISafeDeletionService? safeDeletion = null)
     {
         _logger = logger;
         _dbContext = dbContext;
@@ -61,6 +62,7 @@ public class SeedingService : ISeedingService
         _qbitManager = qbitManager;
         _stalledUploads = stalledUploads ?? new StalledUploadTracker();
         _clock = clock ?? TimeProvider.System;
+        _safeDeletion = safeDeletion;
     }
 
     /// <summary>Returns the seeding config for the owning qBit instance with category overrides applied.</summary>
@@ -887,11 +889,22 @@ public class SeedingService : ISeedingService
         }
 
         // Gather completed torrents from all qBit instances for this category
+        var arrSection = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
+        var arr = arrSection == null ? null : _config.ArrInstances[arrSection];
+        var allowUnconfirmedImport = arr is { Managed: true, SearchOnly: false, Torrent.RequireImportConfirmationBeforeRemoval: false };
         var completedByInstance = new List<(string instanceName, ITorrentClient client, TorrentInfo torrent)>();
         foreach (var (instanceName, client) in allClients)
         {
             List<TorrentInfo> torrents;
-            try { torrents = await client.GetTorrentsAsync(category, cancellationToken: cancellationToken); }
+            var includeSubcategories = allowUnconfirmedImport
+                && CategoryOwnershipHelper.PrefixMatchAllowedForOwner(_config, category, instanceName);
+            try
+            {
+                torrents = await client.GetTorrentsAsync(includeSubcategories ? null : category, cancellationToken: cancellationToken);
+                if (includeSubcategories)
+                    torrents = torrents.Where(t => CategoryPathHelper.CategoryEquals(
+                        CategoryOwnershipHelper.ResolveOwningCategory(_config, t.Category, instanceName), category)).ToList();
+            }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogWarning(ex, "Unable to read torrent client {Instance}", instanceName);
@@ -943,15 +956,33 @@ public class SeedingService : ISeedingService
                     continue;
                 }
 
-                var imported = await _dbContext.TorrentLibrary
-                    .AnyAsync(t => t.Hash == torrent.Hash && t.QbitInstance == instanceName && t.Imported
-                        && t.AutoDeletePendingAddedOn == null, cancellationToken);
+                var entry = await _dbContext.TorrentLibrary.AsNoTracking()
+                    .SingleOrDefaultAsync(t => t.Hash == torrent.Hash && t.QbitInstance == instanceName
+                        && (t.TorrentAddedOn == null || t.TorrentAddedOn == torrent.AddedOn), cancellationToken);
+                var intent = RetirementGuard.Intent(_config, torrent);
+                if (entry?.Imported != true && entry?.AutoDeletePendingAddedOn == null
+                    && allowUnconfirmedImport && arr != null
+                    && CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, torrent)
+                    && torrent.Progress == 1 && torrent.AmountLeft == 0
+                    && torrent.CompletionOn > 0 && torrent.ObservedAtUnixSeconds - torrent.CompletionOn >= 60
+                    && _safeDeletion != null)
+                {
+                    var removal = await _safeDeletion.RemoveUnimportedTorrentAsync(torrent, intent, cancellationToken);
+                    if (removal.Success) RecordRemoval(instanceName, torrent);
+                    else
+                    {
+                        _logger.LogInformation("Keeping unimported torrent [{Name}] on {Client}: {Reason} | Hash[{Hash}]",
+                            torrent.Name, instanceName, removal.Error, torrent.Hash);
+                        result.TorrentsProtected++;
+                    }
+                    continue;
+                }
 
+                var imported = entry?.Imported == true && entry.AutoDeletePendingAddedOn == null;
                 var current = (await client.GetTorrentsAsync(cancellationToken: cancellationToken))
                     .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
                 if (current != null) current.ClientInstanceId = instanceName;
                 var sameCandidate = imported && current != null && !current.IsAutomationExcluded() && SameRemovalCandidate(torrent, current);
-                var intent = RetirementGuard.Intent(_config, torrent);
                 if (sameCandidate && await CanDeleteTorrentForIntentAsync(current!, intent, "final seeding removal", cancellationToken)
                     && !FailedTorrentReceipt.BlocksRemoval(_dbContext, current!)
                     && !ImportRescueReceipt.BlocksRemoval(_dbContext, current!, intent))
@@ -959,14 +990,7 @@ public class SeedingService : ISeedingService
                     _logger.LogInformation("Seeding removal requested for {Hash}: deleteFiles=false; imported=true; freshCandidate=true", torrent.Hash);
                     var deleted = await client.DeleteTorrentsAsync(new List<string> { torrent.Hash }, deleteFiles: false, cancellationToken);
                     _logger.LogInformation("Seeding removal result for {Hash}: accepted={Accepted}", torrent.Hash, deleted);
-                    if (deleted)
-                    {
-                        _stalledUploads.Evict(instanceName, torrent.Hash);
-                        result.TorrentsRemoved++;
-                        result.RemovedHashes.Add(torrent.Hash);
-                        _logger.LogInformation("H&R Remove: [{Name}] | Reason[Removal criteria met] | Ratio[{Ratio:F2}] | SeedingTime[{SeedingTime}s] | Hash[{Hash}]",
-                            torrent.Name, torrent.Ratio, torrent.SeedingTime, torrent.Hash);
-                    }
+                    if (deleted) RecordRemoval(instanceName, torrent);
                 }
                 else
                 {
@@ -984,6 +1008,15 @@ public class SeedingService : ISeedingService
         }
 
         return result;
+
+        void RecordRemoval(string instanceName, TorrentInfo torrent)
+        {
+            _stalledUploads.Evict(instanceName, torrent.Hash);
+            result.TorrentsRemoved++;
+            result.RemovedHashes.Add(torrent.Hash);
+            _logger.LogInformation("H&R Remove: [{Name}] | Reason[Removal criteria met] | Ratio[{Ratio:F2}] | SeedingTime[{SeedingTime}s] | Hash[{Hash}]",
+                torrent.Name, torrent.Ratio, torrent.SeedingTime, torrent.Hash);
+        }
     }
 
     public Task UpdateSeedingTagsAsync(string category, CancellationToken cancellationToken = default)

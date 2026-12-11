@@ -39,6 +39,8 @@ public interface ISafeDeletionService
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Intent-aware removal is unsupported by this deletion service."));
     Task<SafeDeletionResult> RemoveObservedTorrentAsync(TorrentInfo expected, TorrentRemovalIntent intent, CancellationToken ct = default)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Observed removal is unsupported by this deletion service."));
+    Task<SafeDeletionResult> RemoveUnimportedTorrentAsync(TorrentInfo expected, TorrentRemovalIntent intent, CancellationToken ct = default)
+        => Task.FromResult(new SafeDeletionResult(false, true, 0, "Removal before import confirmation is unsupported by this deletion service."));
     Task<SafeDeletionResult> RemoveMaintenanceTorrentAsync(string clientInstanceId, string hash, bool removeContent, TorrentInventory inventory, CancellationToken ct = default);
     Task<SafeDeletionResult> RemoveUnregisteredTorrentAsync(string clientInstanceId, string hash, TorrentInventory inventory, string trackerKey, CancellationToken ct = default)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Registration cleanup is unsupported by this deletion service."));

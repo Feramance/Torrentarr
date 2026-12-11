@@ -51,6 +51,32 @@ describe("generated config schema", () => {
       );
     }
   });
+
+  it("offers a live, default-checked import confirmation setting for each integration", () => {
+    for (const name of [
+      "Radarr-Movies",
+      "Sonarr-TV",
+      "Lidarr-Music",
+      "Readarr-Books",
+    ]) {
+      expect(
+        getArrFieldSets(name).torrentFields.map((field) =>
+          field.path?.join("."),
+        ),
+      ).toContain("Torrent.RequireImportConfirmationBeforeRemoval");
+    }
+    expect(
+      CONFIG_SCHEMA.sections.Arr.find(
+        (field) =>
+          field.key === "Torrent.RequireImportConfirmationBeforeRemoval",
+      ),
+    ).toMatchObject({
+      kind: "checkbox",
+      default: true,
+      applyLive: true,
+      requiresRestart: false,
+    });
+  });
   it("exposes the live browser-origin allowlist", () => {
     const origins = CONFIG_SCHEMA.sections.WebUI.find(
       (field) => String(field.key) === "CorsAllowedOrigins",

@@ -991,6 +991,10 @@ Adjust patterns if too many valid files are excluded.
 
 ## Import rejection and deferred removal
 
+**Require import confirmation before removal** is checked by default for each integration, including existing integrations without a saved value. In the integration's **Failed torrents and import rescue** settings, uncheck it to allow routine cleanup of completed torrents and their downloaded files before import confirmation. Set `RequireImportConfirmationBeforeRemoval = false` in the integration's `Torrent` table when using TOML.
+
+The effective seeding limits, Hit & Run obligations, and other removal safeguards still apply. An active or uncertain import holds removal, including when Torrentarr cannot verify Arr's queue. Inactive partial imports can lose their remaining downloaded files after this option is turned off.
+
 An import allowlist warning means that the configured rules excluded content needed for import. Executables remain excluded. Rejected `.rar` and split `.r00`/`.r01` archive files are identified in the diagnostic; Torrentarr does not extract archives through this workflow. Use an appropriate unpacking workflow outside Torrentarr or select a release containing allowed media files. Adding archive extensions to the allowlist does not extract them.
 
 Import rejection and cleanup are separate outcomes. H&R can preserve a rejected release until its configured obligations are met. A healthy protection wait is informational; missing mappings, unknown tracker evidence, and tracker deadline or native-stop risks remain actionable warnings. Legacy diagnostics use client-reported seed time, including the configured tracker update buffer; remaining time describes only the time requirement and does not clear unmet ratio obligations.
@@ -1043,8 +1047,10 @@ that window; identical decisions are not replayed. Blocked eligibility is
 rechecked at most every fifteen minutes using fresh library evidence.
 
 History records selected paths, media IDs, incoming/existing scores and reasons
-for blocked, submitted, failed, partial or confirmed results. Pending and partial
-imports preserve payload removal protection. A torrent is confirmed only after
+for blocked, submitted, failed, partial or confirmed results. Pending imports
+preserve payload removal protection. Inactive partial imports are eligible for
+routine cleanup only if import confirmation is optional for their integration.
+A torrent is confirmed only after
 all selected files are confirmed, no unresolved media remains and Arr's queue is
 clear. Existing post-import cleanup still requires its normal protection checks.
 

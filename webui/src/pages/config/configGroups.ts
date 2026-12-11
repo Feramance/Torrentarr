@@ -172,6 +172,7 @@ export function arrTorrentGroups(
         "Torrent.FailedTorrentAction",
         "Torrent.FailedTorrentDestinations",
         "Torrent.RescueBlockedImports",
+        "Torrent.RequireImportConfirmationBeforeRemoval",
       ],
     ],
     [
