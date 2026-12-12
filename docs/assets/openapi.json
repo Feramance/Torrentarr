@@ -107,6 +107,42 @@
         ],
         "type": "object"
       },
+      "ConfigurationRenameJob": {
+        "properties": {
+          "error": {
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "result": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ConfigUpdateResponse"
+              }
+            ],
+            "nullable": true
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "result",
+          "error"
+        ],
+        "type": "object"
+      },
       "LogSearchMatch": {
         "properties": {
           "context_after": {
@@ -956,6 +992,11 @@
           "code": {
             "type": "string"
           },
+          "dismissedAt": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "firstObserved": {
             "format": "date-time",
             "type": "string"
@@ -1053,6 +1094,9 @@
                   "$ref": "#/components/schemas/OperationalIssue"
                 },
                 "type": "array"
+              },
+              "hasWarnings": {
+                "type": "boolean"
               }
             },
             "type": "object"
@@ -1166,6 +1210,11 @@
       },
       "ProtectionDecision": {
         "properties": {
+          "announceCooldownUntil": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "clientInstanceId": {
             "type": "string"
           },
@@ -1177,10 +1226,28 @@
             "nullable": true,
             "type": "string"
           },
+          "deadlineMissed": {
+            "type": "boolean"
+          },
           "deadlineRisk": {
             "type": "string"
           },
           "estimatedCompletion": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "estimatedLocalClearance": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "expectedTrackerAnnounce": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
+          "idleSeedingLimitAt": {
             "format": "date-time",
             "nullable": true,
             "type": "string"
@@ -1201,6 +1268,11 @@
           "nativeStopLimitRisk": {
             "type": "boolean"
           },
+          "nextTrackerRetry": {
+            "format": "date-time",
+            "nullable": true,
+            "type": "string"
+          },
           "observedSeedSeconds": {
             "format": "double",
             "type": "number"
@@ -1208,12 +1280,25 @@
           "reason": {
             "type": "string"
           },
+          "recoveryExcluded": {
+            "type": "boolean"
+          },
+          "recoveryStatus": {
+            "nullable": true,
+            "type": "string"
+          },
           "remainingSeedSeconds": {
             "format": "double",
             "type": "number"
           },
+          "seedingInProgress": {
+            "type": "boolean"
+          },
           "state": {
             "type": "string"
+          },
+          "storagePauseRisk": {
+            "type": "boolean"
           },
           "torrentHash": {
             "type": "string"
@@ -1224,8 +1309,44 @@
           "tracker": {
             "type": "string"
           },
+          "trackerMessage": {
+            "nullable": true,
+            "type": "string"
+          },
+          "trackerRegistrationRejected": {
+            "type": "boolean"
+          },
+          "trackerReviewRequired": {
+            "type": "boolean"
+          },
+          "trackerStatus": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
           "unknownReason": {
             "nullable": true,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ProtectionIssueSummary": {
+        "properties": {
+          "affectedTorrents": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "clientInstanceId": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "title": {
             "type": "string"
           }
         },
@@ -1275,6 +1396,129 @@
         },
         "type": "object"
       },
+      "TagMigrationClient": {
+        "properties": {
+          "clientId": {
+            "type": "string"
+          },
+          "legacyTags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "clientId",
+          "legacyTags"
+        ],
+        "type": "object"
+      },
+      "TagMigrationJob": {
+        "properties": {
+          "error": {
+            "nullable": true,
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "result": {
+            "items": {
+              "$ref": "#/components/schemas/TagMigrationResult"
+            },
+            "nullable": true,
+            "type": "array"
+          },
+          "state": {
+            "enum": [
+              "queued",
+              "running",
+              "completed",
+              "failed"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "state",
+          "result",
+          "error"
+        ],
+        "type": "object"
+      },
+      "TagMigrationRequest": {
+        "properties": {
+          "clients": {
+            "items": {
+              "$ref": "#/components/schemas/TagMigrationClient"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "clients"
+        ],
+        "type": "object"
+      },
+      "TagMigrationResult": {
+        "properties": {
+          "clientId": {
+            "type": "string"
+          },
+          "error": {
+            "nullable": true,
+            "type": "string"
+          },
+          "tagsMigrated": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "torrentsUpdated": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "clientId",
+          "tagsMigrated",
+          "torrentsUpdated",
+          "error"
+        ],
+        "type": "object"
+      },
+      "TagMigrationStatus": {
+        "properties": {
+          "clients": {
+            "items": {
+              "$ref": "#/components/schemas/TagMigrationClient"
+            },
+            "type": "array"
+          },
+          "job": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/TagMigrationJob"
+              }
+            ],
+            "nullable": true
+          },
+          "unavailableClients": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "clients",
+          "unavailableClients",
+          "job"
+        ],
+        "type": "object"
+      },
       "TorrentAutomationIssue": {
         "properties": {
           "addedOn": {
@@ -1311,6 +1555,13 @@
             "items": {
               "$ref": "#/components/schemas/ProtectionDecision"
             },
+            "type": "array"
+          },
+          "protectionIssues": {
+            "items": {
+              "$ref": "#/components/schemas/ProtectionIssueSummary"
+            },
+            "nullable": true,
             "type": "array"
           },
           "recovery": {
@@ -1453,7 +1704,7 @@
     }
   },
   "info": {
-    "description": "API for qBittorrent + Arr automation (Torrentarr \u2014 C# port of qBitrr). Aligned with qBitrr v5.14.6-1. When WebUI.AuthDisabled is false, most routes require a Bearer token (WebUI.Token) or a valid browser session after login. Interactive docs: GET /web/docs or GET /api/docs.",
+    "description": "API for qBittorrent + Arr automation (Torrentarr \u2014 C# port of qBitrr). Aligned with qBitrr v5.14.6-1. API routes use a Bearer token (WebUI.Token). Protected WebUI routes also accept a valid browser session. Interactive docs: GET /web/docs or GET /api/docs.",
     "title": "Torrentarr API",
     "version": "v1"
   },
@@ -1792,6 +2043,16 @@
             },
             "description": "OK"
           },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationRenameJob"
+                }
+              }
+            },
+            "description": "Instance rename queued"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -1805,6 +2066,108 @@
           }
         ],
         "summary": "Update configuration",
+        "tags": [
+          "WebUI"
+        ]
+      }
+    },
+    "/api/config/failed-torrent-destinations": {
+      "get": {
+        "description": "Returns one result per enabled qBittorrent client with its existing categories, Arr ownership and unavailable reasons.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "category",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Authentication required"
+          }
+        },
+        "summary": "List existing failed torrent destination categories",
+        "tags": [
+          "Torrentarr automation"
+        ]
+      }
+    },
+    "/api/config/rename-jobs/latest": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ConfigurationRenameJob"
+                    }
+                  ],
+                  "nullable": true
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get background operation status",
+        "tags": [
+          "WebUI"
+        ]
+      }
+    },
+    "/api/config/rename-jobs/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationRenameJob"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Job unavailable or expired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get background operation status",
         "tags": [
           "WebUI"
         ]
@@ -1899,6 +2262,105 @@
         ]
       }
     },
+    "/api/file-filters/preview": {
+      "get": {
+        "description": "Returns availability, the matched reason and named list freshness for a sample path.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "instance",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Invalid path or evaluation timed out"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Unknown integration"
+          }
+        },
+        "summary": "Preview configured file filters",
+        "tags": [
+          "Torrentarr automation"
+        ]
+      }
+    },
+    "/api/history": {
+      "get": {
+        "description": "Returns entries, workers (including retained former workers), types and nextCursor. Filter by exact worker instance and action type. Newest first; pass nextCursor as cursor for older entries. Retention defaults to 30 days via Settings.HistoryRetentionDays. Entries distinguish worker actions from observed item changes and preserve submitted commands until completion evidence is available.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "worker",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "type",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "pageSize",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Invalid type, cursor or page size"
+          },
+          "401": {
+            "description": "Authentication required"
+          }
+        },
+        "summary": "Read worker action history",
+        "tags": [
+          "Torrentarr automation"
+        ]
+      }
+    },
     "/api/issues": {
       "get": {
         "description": "Read-only operational issues. History is retained for 30 days after resolution. available=false means history cannot be read; it is not an empty healthy result. /api requires a Bearer token; /web follows WebUI authentication.",
@@ -1911,18 +2373,6 @@
               "enum": [
                 "automation",
                 "system"
-              ],
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "state",
-            "required": false,
-            "schema": {
-              "enum": [
-                "active",
-                "resolved"
               ],
               "type": "string"
             }
@@ -1973,6 +2423,19 @@
               "minimum": 1,
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "enum": [
+                "active",
+                "dismissed",
+                "resolved"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -2001,6 +2464,30 @@
         "summary": "List operational issues grouped by code and instance",
         "tags": [
           "Issues"
+        ]
+      }
+    },
+    "/api/issues/alerts/test": {
+      "post": {
+        "description": "Sends one test event to the saved destination. The test creates no issue transition.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "No destination configured"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "502": {
+            "description": "Delivery was rejected"
+          }
+        },
+        "summary": "Send a test issue webhook",
+        "tags": [
+          "Torrentarr automation"
         ]
       }
     },
@@ -2065,6 +2552,19 @@
               "format": "int64",
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "enum": [
+                "active",
+                "dismissed",
+                "resolved"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -2096,6 +2596,62 @@
         "summary": "Get affected subjects and resolved history",
         "tags": [
           "Issues"
+        ]
+      }
+    },
+    "/api/issues/{id}/dismissal": {
+      "put": {
+        "description": "Dismiss or restore current warning subjects in the issue group. Protection and notification rules continue to apply.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "dismissed": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "dismissed"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Warning dismissal updated"
+          },
+          "400": {
+            "description": "Invalid dismissal request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Active issue group not found"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "tags": [
+          "Torrentarr Issues"
         ]
       }
     },
@@ -3246,6 +3802,36 @@
         ]
       }
     },
+    "/api/processes/{instance}/search-activity": {
+      "get": {
+        "description": "The preview uses the latest usable catalog and current search observations. Null means no usable preview. History distinguishes submission, completion, grabs and confirmed no-grab windows.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instance",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Unknown integration"
+          }
+        },
+        "summary": "Preview proactive search and read decision history",
+        "tags": [
+          "Torrentarr automation"
+        ]
+      }
+    },
     "/api/qbit/categories": {
       "get": {
         "responses": {
@@ -3858,7 +4444,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Current WebUI API token (requires auth)",
+        "summary": "Current WebUI API token (requires explicit Bearer header)",
         "tags": [
           "Auth"
         ]
@@ -3889,6 +4475,119 @@
         "summary": "Protection and recovery status",
         "tags": [
           "Torrentarr Automation"
+        ]
+      }
+    },
+    "/api/torrent-tag-migration": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagMigrationStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Detect qBitrr tags on torrent clients",
+        "tags": [
+          "WebUI"
+        ]
+      },
+      "post": {
+        "description": "Create and verify replacement tags and assignments before deleting legacy tags. Poll the returned job for results.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TagMigrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagMigrationJob"
+                }
+              }
+            },
+            "description": "Migration queued"
+          },
+          "400": {
+            "description": "Invalid confirmation"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "A different migration is active"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Queue confirmed qBitrr tag migration",
+        "tags": [
+          "WebUI"
+        ]
+      }
+    },
+    "/api/torrent-tag-migration/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagMigrationJob"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Job unavailable or expired"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get background operation status",
+        "tags": [
+          "WebUI"
         ]
       }
     },
@@ -3995,18 +4694,22 @@
       }
     },
     "/signin-oidc": {
-      "get": {
+      "post": {
+        "description": "HTTPS callback for authorization code flow. The provider sends the code and state using form_post.",
         "operationId": "web_oidc_callback_default",
         "responses": {
-          "200": {
-            "description": "HTML or redirect"
-          },
           "302": {
-            "description": "Redirect"
+            "description": "Redirect to WebUI after successful sign-in"
+          },
+          "400": {
+            "description": "OIDC validation failed"
+          },
+          "403": {
+            "description": "Required admin claim missing"
           }
         },
         "security": [],
-        "summary": "OIDC callback (default WebUI.OIDC.CallbackPath; set in config if different)",
+        "summary": "OIDC callback at the default WebUI.OIDC.CallbackPath",
         "tags": [
           "Auth"
         ]
@@ -4436,6 +5139,16 @@
             },
             "description": "OK"
           },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationRenameJob"
+                }
+              }
+            },
+            "description": "Instance rename queued"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -4449,6 +5162,98 @@
           }
         ],
         "summary": "Update configuration",
+        "tags": [
+          "WebUI"
+        ]
+      }
+    },
+    "/web/config/failed-torrent-destinations": {
+      "get": {
+        "description": "Returns one result per enabled qBittorrent client with its existing categories, Arr ownership and unavailable reasons.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "category",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Authentication required"
+          }
+        },
+        "summary": "List existing failed torrent destination categories",
+        "tags": [
+          "Torrentarr automation"
+        ]
+      }
+    },
+    "/web/config/rename-jobs/latest": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ConfigurationRenameJob"
+                    }
+                  ],
+                  "nullable": true
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Get background operation status",
+        "tags": [
+          "WebUI"
+        ]
+      }
+    },
+    "/web/config/rename-jobs/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigurationRenameJob"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Job unavailable or expired"
+          }
+        },
+        "summary": "Get background operation status",
         "tags": [
           "WebUI"
         ]
@@ -4543,6 +5348,105 @@
         ]
       }
     },
+    "/web/file-filters/preview": {
+      "get": {
+        "description": "Returns availability, the matched reason and named list freshness for a sample path.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "instance",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Invalid path or evaluation timed out"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Unknown integration"
+          }
+        },
+        "summary": "Preview configured file filters",
+        "tags": [
+          "Torrentarr automation"
+        ]
+      }
+    },
+    "/web/history": {
+      "get": {
+        "description": "Returns entries, workers (including retained former workers), types and nextCursor. Filter by exact worker instance and action type. Newest first; pass nextCursor as cursor for older entries. Retention defaults to 30 days via Settings.HistoryRetentionDays. Entries distinguish worker actions from observed item changes and preserve submitted commands until completion evidence is available.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "worker",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "type",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "pageSize",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "Invalid type, cursor or page size"
+          },
+          "401": {
+            "description": "Authentication required"
+          }
+        },
+        "summary": "Read worker action history",
+        "tags": [
+          "Torrentarr automation"
+        ]
+      }
+    },
     "/web/issues": {
       "get": {
         "description": "Read-only operational issues. History is retained for 30 days after resolution. available=false means history cannot be read; it is not an empty healthy result. /api requires a Bearer token; /web follows WebUI authentication.",
@@ -4555,18 +5459,6 @@
               "enum": [
                 "automation",
                 "system"
-              ],
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "state",
-            "required": false,
-            "schema": {
-              "enum": [
-                "active",
-                "resolved"
               ],
               "type": "string"
             }
@@ -4617,6 +5509,19 @@
               "minimum": 1,
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "enum": [
+                "active",
+                "dismissed",
+                "resolved"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -4640,6 +5545,30 @@
         "summary": "List operational issues grouped by code and instance",
         "tags": [
           "Issues"
+        ]
+      }
+    },
+    "/web/issues/alerts/test": {
+      "post": {
+        "description": "Sends one test event to the saved destination. The test creates no issue transition.",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "400": {
+            "description": "No destination configured"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "502": {
+            "description": "Delivery was rejected"
+          }
+        },
+        "summary": "Send a test issue webhook",
+        "tags": [
+          "Torrentarr automation"
         ]
       }
     },
@@ -4699,6 +5628,19 @@
               "format": "int64",
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "enum": [
+                "active",
+                "dismissed",
+                "resolved"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -4725,6 +5667,57 @@
         "summary": "Get affected subjects and resolved history",
         "tags": [
           "Issues"
+        ]
+      }
+    },
+    "/web/issues/{id}/dismissal": {
+      "put": {
+        "description": "Dismiss or restore current warning subjects in the issue group. Protection and notification rules continue to apply.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "int64",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "dismissed": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "dismissed"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Warning dismissal updated"
+          },
+          "400": {
+            "description": "Invalid dismissal request"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Active issue group not found"
+          }
+        },
+        "tags": [
+          "Torrentarr Issues"
         ]
       }
     },
@@ -5142,21 +6135,16 @@
     },
     "/web/logout": {
       "post": {
+        "description": "Ends the Torrentarr session and redirects to login. A cookie-authenticated request requires the X-CSRF-Token header from GET /web/session.",
         "operationId": "web_logout",
         "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object"
-                }
-              }
-            },
-            "description": "OK"
+          "302": {
+            "description": "Redirect after sign-out"
+          },
+          "403": {
+            "description": "Invalid or missing antiforgery token"
           }
         },
-        "security": [],
         "summary": "WebUI logout",
         "tags": [
           "Auth"
@@ -5900,6 +6888,36 @@
         ]
       }
     },
+    "/web/processes/{instance}/search-activity": {
+      "get": {
+        "description": "The preview uses the latest usable catalog and current search observations. Null means no usable preview. History distinguishes submission, completion, grabs and confirmed no-grab windows.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "instance",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Unknown integration"
+          }
+        },
+        "summary": "Preview proactive search and read decision history",
+        "tags": [
+          "Torrentarr automation"
+        ]
+      }
+    },
     "/web/qbit/categories": {
       "get": {
         "operationId": "web_qbit_categories",
@@ -6331,6 +7349,41 @@
         "summary": "Readarr authors catalog (/web)",
         "tags": [
           "WebUI"
+        ]
+      }
+    },
+    "/web/session": {
+      "get": {
+        "operationId": "web_session",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "authenticated": {
+                      "type": "boolean"
+                    },
+                    "csrfToken": {
+                      "nullable": true,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "authenticated",
+                    "csrfToken"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Current browser session and antiforgery status"
+          }
+        },
+        "security": [],
+        "summary": "Current WebUI session and antiforgery token",
+        "tags": [
+          "Auth"
         ]
       }
     },
@@ -6830,24 +7883,15 @@
             "description": "OK"
           },
           "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": true,
-                  "type": "object"
-                }
-              }
-            },
-            "description": "OK"
+            "$ref": "#/components/responses/Unauthorized"
           }
         },
         "security": [
-          {},
           {
             "bearerAuth": []
           }
         ],
-        "summary": "API token when auth disabled or session valid; 401 with empty token if auth required and not signed in",
+        "summary": "Current WebUI API token (requires explicit Bearer header)",
         "tags": [
           "Auth"
         ]
@@ -6873,6 +7917,104 @@
         "summary": "Protection and recovery status",
         "tags": [
           "Torrentarr Automation"
+        ]
+      }
+    },
+    "/web/torrent-tag-migration": {
+      "get": {
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagMigrationStatus"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "summary": "Detect qBitrr tags on torrent clients",
+        "tags": [
+          "WebUI"
+        ]
+      },
+      "post": {
+        "description": "Create and verify replacement tags and assignments before deleting legacy tags. Poll the returned job for results.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TagMigrationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagMigrationJob"
+                }
+              }
+            },
+            "description": "Migration queued"
+          },
+          "400": {
+            "description": "Invalid confirmation"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "A different migration is active"
+          }
+        },
+        "summary": "Queue confirmed qBitrr tag migration",
+        "tags": [
+          "WebUI"
+        ]
+      }
+    },
+    "/web/torrent-tag-migration/{id}": {
+      "get": {
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TagMigrationJob"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Job unavailable or expired"
+          }
+        },
+        "summary": "Get background operation status",
+        "tags": [
+          "WebUI"
         ]
       }
     },

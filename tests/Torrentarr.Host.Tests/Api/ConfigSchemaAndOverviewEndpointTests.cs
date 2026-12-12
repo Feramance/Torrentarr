@@ -58,6 +58,17 @@ public class ConfigSchemaAndOverviewEndpointTests : IClassFixture<TorrentarrWebA
         json.RootElement.TryGetProperty("ready", out var ready).Should().BeTrue();
         ready.GetBoolean().Should().BeTrue();
     }
+    [Theory]
+    [InlineData("/web/qbit/overview/torrents", HttpStatusCode.BadRequest)]
+    [InlineData("/web/qbit/overview/torrents?instance=missing&category=movies&page=-1", HttpStatusCode.BadRequest)]
+    [InlineData("/web/qbit/overview/torrents?instance=missing&category=movies", HttpStatusCode.NotFound)]
+    public async Task TorrentPage_ValidatesRequest(string path, HttpStatusCode expected)
+    {
+        var client = _factory.CreateClientWithApiToken();
+        var response = await client.GetAsync(path);
+        response.StatusCode.Should().Be(expected);
+    }
+
 }
 
 [Collection("HostWeb")]

@@ -9,6 +9,70 @@ namespace Torrentarr.Infrastructure.Tests.Database;
 public class ManualSqliteMigrationsTests
 {
     [Fact]
+    public void Apply_ClearsLegacyMovieZeroWithoutClearingConfirmedZero()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        db.Movies.AddRange(
+            new() { Title = "Legacy", ArrInstance = "Radarr", HasFile = true, CustomFormatScore = 0 },
+            new() { Title = "Confirmed", ArrInstance = "Radarr", HasFile = true, CustomFormatScore = 0, CustomFormatNames = [] },
+            new() { Title = "Negative", ArrInstance = "Radarr", HasFile = true, CustomFormatScore = -10 });
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        ManualSqliteMigrations.Apply(db);
+
+        var movies = db.Movies.ToDictionary(movie => movie.Title);
+        movies["Legacy"].CustomFormatScore.Should().BeNull();
+        movies["Legacy"].HasFile.Should().BeTrue();
+        movies["Confirmed"].CustomFormatScore.Should().Be(0);
+        movies["Negative"].CustomFormatScore.Should().Be(-10);
+        movies["Legacy"].CustomFormatScore = 0;
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        ManualSqliteMigrations.Apply(db);
+        db.Movies.Single(movie => movie.Title == "Legacy").CustomFormatScore.Should().Be(0);
+    }
+
+    [Fact]
+    public void Apply_AddsNullableCustomFormatNamesToExistingCatalog()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        db.Movies.Add(new() { ArrInstance = "Radarr", Title = "Movie", HasFile = true, MovieFileId = 4, CustomFormatScore = -4 });
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        db.Database.ExecuteSqlRaw("""
+            ALTER TABLE moviesfilesmodel DROP COLUMN customformatnames;
+            ALTER TABLE episodefilesmodel DROP COLUMN customformatnames;
+            ALTER TABLE albumfilesmodel DROP COLUMN customformatnames;
+            ALTER TABLE bookfilesmodel DROP COLUMN customformatnames;
+            """);
+
+        ManualSqliteMigrations.Apply(db);
+        var movie = db.Movies.Single();
+        movie.CustomFormatScore.Should().Be(-4);
+        movie.CustomFormatNames.Should().BeNull();
+        movie.CustomFormatNames = [];
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        db.Movies.Single().CustomFormatNames.Should().BeEmpty();
+
+        db.Episodes.Add(new() { ArrInstance = "Sonarr", CustomFormatNames = ["HDR"] });
+        db.Albums.Add(new() { ArrInstance = "Lidarr", CustomFormatNames = ["Lossless"] });
+        db.Books.Add(new() { ArrInstance = "Readarr", CustomFormatNames = ["EPUB"] });
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        ManualSqliteMigrations.Apply(db);
+        db.Episodes.Single().CustomFormatNames.Should().Equal("HDR");
+        db.Albums.Single().CustomFormatNames.Should().Equal("Lossless");
+        db.Books.Single().CustomFormatNames.Should().Equal("EPUB");
+    }
+
+    [Fact]
     public void Apply_UpgradesExistingRetryRowsAsReadyWithoutLosingCandidates()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");

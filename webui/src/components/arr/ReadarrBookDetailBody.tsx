@@ -1,5 +1,6 @@
 import type { JSX } from "react";
 import type { ReadarrBookEntry } from "../../api/types";
+import { ArrCustomFormatFields } from "./ArrCustomFormats";
 import {
   ArrHasFileBadge,
   ArrMonitoredBadge,
@@ -26,38 +27,42 @@ export function ReadarrBookDetailBody({
   const totals = entry.totals;
 
   return (
-    <div className="arr-detail-radarr">
-      <dl className="arr-detail-dl">
-        <dt>Book</dt>
-        <dd>{title}</dd>
-        <dt>Author</dt>
-        <dd>{author}</dd>
-        <dt>Release</dt>
-        <dd>{release ? new Date(release).toLocaleDateString() : "—"}</dd>
-        <dt>Monitored</dt>
-        <dd>
-          <ArrMonitoredBadge monitored={Boolean(monitored)} />
-        </dd>
-        <dt>Has file</dt>
-        <dd>
-          <ArrHasFileBadge hasFile={Boolean(hasFile)} />
-        </dd>
-        <dt>Quality profile</dt>
-        <dd>{qProf}</dd>
-        <dt>Reason</dt>
-        <dd>
-          <ArrReasonBadge reason={reason} />
-        </dd>
-        {totals ? (
-          <>
-            <dt>Totals</dt>
-            <dd>
-              {totals.available ?? 0} available / {totals.monitored ?? 0}{" "}
-              monitored
-            </dd>
-          </>
-        ) : null}
-      </dl>
-    </div>
+    <dl className="arr-detail-dl">
+      <dt>Book</dt>
+      <dd>{title}</dd>
+      <dt>Author</dt>
+      <dd>{author}</dd>
+      <dt>Release</dt>
+      <dd>{release ? new Date(release).toLocaleDateString() : "—"}</dd>
+      <dt>Monitored</dt>
+      <dd>
+        <ArrMonitoredBadge monitored={Boolean(monitored)} />
+      </dd>
+      <dt>Has file</dt>
+      <dd>
+        <ArrHasFileBadge hasFile={Boolean(hasFile)} />
+      </dd>
+      <dt>Quality profile</dt>
+      <dd>{qProf}</dd>
+      <ArrCustomFormatFields
+        hasFile={Boolean(hasFile)}
+        score={entry.book.customFormatScore}
+        minimum={entry.book.minCustomFormatScore}
+        names={entry.book.customFormatNames}
+      />
+      <dt>Reason</dt>
+      <dd>
+        <ArrReasonBadge reason={reason} />
+      </dd>
+      {totals ? (
+        <>
+          <dt>Totals</dt>
+          <dd>
+            {totals.available ?? 0} available / {totals.monitored ?? 0}{" "}
+            monitored
+          </dd>
+        </>
+      ) : null}
+    </dl>
   );
 }

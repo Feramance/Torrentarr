@@ -79,9 +79,11 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AutoDeleteOn_ZeroValidMedia_RequiresProtectedRemoval(bool allowed)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task AutoDeleteOn_ZeroValidMedia_RequiresProtectedRemoval(bool allowed, bool inspectionUnavailable)
     {
         var dir = Path.Combine(Path.GetTempPath(), "torrentarr-ad-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -92,7 +94,7 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
                 dir,
                 It.IsAny<CancellationToken>(),
                 It.IsAny<IReadOnlyCollection<string>?>()))
-            .ReturnsAsync(new DirectoryValidationResult { DirectoryPath = dir, ValidFiles = 0 });
+            .ReturnsAsync(new DirectoryValidationResult { DirectoryPath = dir, ValidFiles = 0, Failure = inspectionUnavailable ? FailureDiagnostics.Create("ffprobe", "validate media", "probe-execution") : null });
 
         var import = new Mock<IArrImportService>();
         import.Setup(i => i.BlocklistAndReSearchAsync("abc", "movies", It.IsAny<CancellationToken>()))

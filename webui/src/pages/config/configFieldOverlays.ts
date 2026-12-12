@@ -55,7 +55,6 @@ export const WEBUI_FIELD_OVERLAYS: Record<string, FieldOverlay> = {
   },
   "WebUI.OIDC.RequireHttpsMetadata": {
     label: "Require HTTPS Metadata",
-    description:
-      "Require HTTPS for IdP metadata (set false only for local dev OIDC)",
+    description: "HTTPS discovery is required when OIDC is enabled.",
   },
 };

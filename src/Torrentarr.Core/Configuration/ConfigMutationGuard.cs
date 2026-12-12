@@ -2,7 +2,10 @@ using System.Collections.Concurrent;
 
 namespace Torrentarr.Core.Configuration;
 
-public sealed class ConfigurationBusyException(string message) : InvalidOperationException(message);
+public sealed class ConfigurationBusyException(string message, bool transient = false) : InvalidOperationException(message)
+{
+    internal bool IsTransient { get; } = transient;
+}
 
 public static class ConfigMutationGuard
 {
@@ -18,6 +21,80 @@ public static class ConfigMutationGuard
     private static readonly StringComparer Paths = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     private static readonly ConcurrentDictionary<string, State> States = new(Paths);
     private static readonly AsyncLocal<Lease?> Owner = new();
+    private sealed record ProcessingScope(string Path, ProcessingScope? Previous)
+    {
+        public bool Disposed { get; set; }
+    }
+    private static readonly AsyncLocal<ProcessingScope?> Processing = new();
+    private static readonly TimeSpan RetryInterval = TimeSpan.FromMilliseconds(100);
+
+    public static bool IsSharingConflict(IOException error) =>
+        (error.HResult & 0xFFFF) is 11 or 32 or 33 or 35;
+
+    public static bool IsRenamePending(string? path = null)
+    {
+        path ??= ConfigurationLoader.GetDefaultConfigPath();
+        if (!File.Exists(path + ".rename-intent-lock")) return false;
+        try
+        {
+            using var intent = OpenIntent(path, exclusive: false);
+            return false;
+        }
+        catch (IOException ex) when (IsSharingConflict(ex)) { return true; }
+    }
+
+    private static FileStream OpenIntent(string path, bool exclusive) =>
+        new(path + ".rename-intent-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite,
+            exclusive ? FileShare.None : FileShare.ReadWrite);
+
+    public static Task<T> RunPublicationAsync<T>(string path, Func<Task<T>> action, CancellationToken ct) =>
+        RunAsync(() => EnterPublication(path), action, ct);
+
+    public static Task<T> RunProcessingAsync<T>(string path, Func<Task<T>> action, CancellationToken ct) =>
+        RunAsync(() => EnterProcessing(path), action, ct);
+
+    public static async Task<T> RunQueuedRenameAsync<T>(string path, Func<Task<T>> action, CancellationToken ct)
+    {
+        using var intent = await WaitAsync(() =>
+        {
+            try { return OpenIntent(path, exclusive: true); }
+            catch (IOException ex) when (IsSharingConflict(ex))
+            {
+                throw new ConfigurationBusyException("Another rename is pending.", transient: true);
+            }
+        }, ct);
+        return await RunAsync(() => EnterMutation(path), action, ct);
+    }
+
+    private static async Task<T> RunAsync<T>(Func<IDisposable> acquire, Func<Task<T>> action, CancellationToken ct)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            IDisposable lease;
+            try { lease = acquire(); }
+            catch (ConfigurationBusyException ex) when (ex.IsTransient)
+            {
+                await Task.Delay(RetryInterval, ct);
+                continue;
+            }
+            using (lease)
+            {
+                ct.ThrowIfCancellationRequested();
+                return await action();
+            }
+        }
+    }
+
+    private static async Task<FileStream> WaitAsync(Func<FileStream> acquire, CancellationToken ct)
+    {
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { return acquire(); }
+            catch (ConfigurationBusyException ex) when (ex.IsTransient) { await Task.Delay(RetryInterval, ct); }
+        }
+    }
 
     public static void EnableProcessCoordination(string path)
     {
@@ -45,17 +122,24 @@ public static class ConfigMutationGuard
         var state = States.GetOrAdd(path, _ => new());
         FileStream? processingLock = null;
         FileStream? publicationLock = null;
+        var previousProcessing = Processing.Value;
+        var nestedProcessing = false;
+        for (var scope = previousProcessing; scope != null; scope = scope.Previous)
+            if (!scope.Disposed && Paths.Equals(scope.Path, path)) { nestedProcessing = true; break; }
+        var processingScope = kind == LeaseKind.Processing ? new ProcessingScope(path, previousProcessing) : null;
         lock (state.Gate)
         {
             if (state.Writing && !ownsMutation
                 || kind == LeaseKind.Mutation && (state.Readers > 0 || state.Publishing)
                 || kind == LeaseKind.Publication && state.Publishing)
-                throw new ConfigurationBusyException("Configuration is busy. Retry after the current configuration change or exclusive operation completes.");
+                throw new ConfigurationBusyException("Configuration is busy. Retry after the current configuration change or exclusive operation completes.", transient: true);
             try
             {
                 if (kind != LeaseKind.Processing || state.CoordinateProcesses && !ownsPublication)
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    using var intent = kind == LeaseKind.Processing && !nestedProcessing
+                        ? OpenIntent(path, exclusive: false) : null;
                     // Publications share the processing barrier; renames exclude every reader and publisher.
                     processingLock = new FileStream(path + ".write-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite,
                         kind == LeaseKind.Mutation ? FileShare.None : FileShare.ReadWrite);
@@ -66,11 +150,11 @@ public static class ConfigMutationGuard
                 if (!recovery && !ownsPublication && File.Exists(path + ".rename.json"))
                     throw new ConfigurationBusyException("An instance rename requires recovery before processing or configuration changes.");
             }
-            catch (IOException)
+            catch (IOException ex) when (IsSharingConflict(ex))
             {
                 publicationLock?.Dispose();
                 processingLock?.Dispose();
-                throw new ConfigurationBusyException("Another process is changing configuration or performing an exclusive operation.");
+                throw new ConfigurationBusyException("Another process is changing configuration or performing an exclusive operation.", transient: true);
             }
             catch
             {
@@ -93,9 +177,15 @@ public static class ConfigMutationGuard
                 publicationLock?.Dispose();
                 processingLock?.Dispose();
             }
-            if (kind != LeaseKind.Processing) Owner.Value = previous;
+            if (processingScope != null)
+            {
+                processingScope.Disposed = true;
+                Processing.Value = previousProcessing;
+            }
+            else Owner.Value = previous;
         }, path, kind);
-        if (kind != LeaseKind.Processing) Owner.Value = lease;
+        if (processingScope != null) Processing.Value = processingScope;
+        else Owner.Value = lease;
         return lease;
     }
 

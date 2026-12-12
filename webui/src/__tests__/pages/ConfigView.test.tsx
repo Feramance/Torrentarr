@@ -13,6 +13,7 @@ import {
   afterEach,
 } from "vitest";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -29,9 +30,14 @@ import { NAVIGATE_TAB_EVENT } from "../../utils/navigateTab";
 import { ConfigView } from "../../pages/ConfigView";
 import { ToastProvider, ToastViewport } from "../../context/ToastContext";
 import { WebUIProvider } from "../../context/WebUIContext";
+import * as api from "../../api/client";
 
 const server = setupServer(
   http.get("/web/config/schema", () => HttpResponse.json(CONFIG_SCHEMA)),
+  http.get("/web/processes", () => HttpResponse.json({ processes: [] })),
+  http.post("/web/arr/test-connection", () =>
+    HttpResponse.json({ success: true, message: "Connected" }),
+  ),
   http.get("/web/torrent-clients", () =>
     HttpResponse.json(
       ["qBit", "seedbox"].map((id) => ({ id, connected: true })),
@@ -105,8 +111,8 @@ function ConfigHarness(props: React.ComponentProps<typeof ConfigView>) {
   );
 }
 
-function renderConfig() {
-  return render(<ConfigHarness />, { wrapper: Wrapper });
+function renderConfig(props: React.ComponentProps<typeof ConfigView> = {}) {
+  return render(<ConfigHarness {...props} />, { wrapper: Wrapper });
 }
 
 async function openSection(name: string): Promise<void> {
@@ -115,6 +121,12 @@ async function openSection(name: string): Promise<void> {
       screen.queryByText("Loading configuration…"),
     ).not.toBeInTheDocument(),
   );
+  const instance = screen.queryByRole("dialog", { name: /^Configure / });
+  if (instance) {
+    await userEvent.click(
+      within(instance).getByRole("button", { name: "Cancel" }),
+    );
+  }
   if (
     [
       "General",
@@ -146,6 +158,60 @@ async function openSection(name: string): Promise<void> {
   }
   await userEvent.click(button);
 }
+
+it("groups the new Arr fields with the settings they control", async () => {
+  server.use(
+    http.get("/web/config", () => HttpResponse.json(configWithInstances)),
+  );
+  renderConfig();
+  await openSection("Radarr-1080");
+
+  const group = (name: string) =>
+    within(
+      screen.getByRole("heading", { name, exact: true }).closest("section")!,
+    );
+  expect(
+    group("Proactive search controls").getByRole("textbox", {
+      name: "Active-download ceiling",
+    }),
+  ).toBeVisible();
+  expect(
+    group("Quiet hours").getByRole("textbox", { name: "Quiet hours timezone" }),
+  ).toBeVisible();
+  expect(
+    group("Failed torrents and import rescue").getByRole("checkbox", {
+      name: "Rescue supported blocked imports",
+    }),
+  ).toBeVisible();
+  expect(
+    group("Stall safeguards").getByRole("checkbox", {
+      name: "Reset stalled grace on download progress",
+    }),
+  ).toBeVisible();
+  expect(
+    group("File filtering").getByRole("textbox", {
+      name: "Shared file filter lists",
+    }),
+  ).toBeVisible();
+});
+
+it("offers the supported issue alert types in the General editor", async () => {
+  server.use(
+    http.get("/web/config", () => HttpResponse.json(configWithInstances)),
+  );
+  renderConfig();
+  const issueTypes = await screen.findByRole("combobox", {
+    name: "Issue types",
+  });
+  await userEvent.click(issueTypes);
+  expect(
+    within(screen.getByRole("listbox"))
+      .getAllByRole("option")
+      .map((option) => option.textContent),
+  ).toEqual(["worker", "import", "tracker"]);
+  await userEvent.click(screen.getByRole("option", { name: "tracker" }));
+  expect(screen.getByRole("button", { name: "Remove tracker" })).toBeVisible();
+});
 
 it("saves the explicit choice to keep protection off for an unchanged monitor list", async () => {
   const config = {
@@ -245,12 +311,12 @@ it("lists every client together by name with the same controls and shared settin
     screen.getByRole("navigation", { name: "Configuration sections" }),
   ).toBeInTheDocument();
   expect(
-    screen.getByRole("button", { name: "Add Instance" }),
+    screen.getByRole("button", { name: "Add torrent client" }),
   ).toBeInTheDocument();
   for (const name of ["a-transmission", "qBit", "z-qbit"]) {
     await openSection(name);
-    const editor = screen.getByRole("region", {
-      name: /^(Configure |General|Interface & Access|Authentication)/,
+    const editor = screen.getByRole("dialog", {
+      name: /^Configure /,
     });
     expect(
       within(editor).getByText("Managed Categories", { exact: true }),
@@ -279,8 +345,8 @@ describe("ConfigView – delete button rendering", () => {
     await openSection("qBit");
     expect(
       within(
-        screen.getByRole("region", {
-          name: /^(Configure |General|Interface & Access|Authentication)/,
+        screen.getByRole("dialog", {
+          name: /^Configure /,
         }),
       ).getByRole("button", {
         name: /delete/i,
@@ -299,8 +365,8 @@ describe("ConfigView – delete button rendering", () => {
     await openSection("qBit-1");
     expect(
       within(
-        screen.getByRole("region", {
-          name: /^(Configure |General|Interface & Access|Authentication)/,
+        screen.getByRole("dialog", {
+          name: /^Configure /,
         }),
       ).getByRole("button", {
         name: /delete/i,
@@ -319,8 +385,8 @@ describe("ConfigView – delete button rendering", () => {
     await openSection("Radarr-1080");
     expect(
       within(
-        screen.getByRole("region", {
-          name: /^(Configure |General|Interface & Access|Authentication)/,
+        screen.getByRole("dialog", {
+          name: /^Configure /,
         }),
       ).getByRole("button", {
         name: /delete/i,
@@ -352,8 +418,8 @@ describe("ConfigView – section deletion", () => {
     await openSection("qBit");
     await user.click(
       within(
-        screen.getByRole("region", {
-          name: /^(Configure |General|Interface & Access|Authentication)/,
+        screen.getByRole("dialog", {
+          name: /^Configure /,
         }),
       ).getByRole("button", {
         name: /delete/i,
@@ -380,8 +446,8 @@ describe("ConfigView – section deletion", () => {
     await openSection("qBit-1");
     await user.click(
       within(
-        screen.getByRole("region", {
-          name: /^(Configure |General|Interface & Access|Authentication)/,
+        screen.getByRole("dialog", {
+          name: /^Configure /,
         }),
       ).getByRole("button", {
         name: /delete/i,
@@ -397,10 +463,32 @@ describe("ConfigView – section deletion", () => {
 });
 
 describe("ConfigView – equal client names", () => {
+  it("explains a duplicate name at the field and blocks saving it", async () => {
+    const save = vi.fn(() => HttpResponse.json(okUpdateResponse));
+    server.use(
+      http.get("/web/config", () => HttpResponse.json(configWithInstances)),
+      http.post("/web/config", save),
+    );
+    const user = userEvent.setup();
+    renderConfig();
+    await openSection("qBit");
+    const editor = within(screen.getByRole("dialog", { name: /^Configure / }));
+    const name = editor.getByPlaceholderText("qBit-seedbox");
+    await user.clear(name);
+    await user.type(name, "qBit-1{Tab}");
+    expect(name).toHaveAccessibleDescription(
+      'An instance named "qBit-1" already exists.',
+    );
+    await user.click(editor.getByRole("button", { name: "Save" }));
+    expect(save).not.toHaveBeenCalled();
+    expect(name).toHaveValue("qBit-1");
+  });
+
   it.each([
     [["qBit-renamed"], "ok"],
     [["qBit-middle", "qBit-renamed"], "ok"],
     [["qBit-renamed"], "retry"],
+    [["qBit-renamed"], "queued"],
     [["qBit-renamed"], "warning"],
     [["qBit-renamed", "qBit"], "back"],
   ] as const)(
@@ -445,6 +533,11 @@ describe("ConfigView – equal client names", () => {
           changes = payload.changes;
           renames = payload.renames;
           saves++;
+          if (outcome === "queued")
+            return HttpResponse.json(
+              { id: "rename-fixture", state: "queued" },
+              { status: 202 },
+            );
           if (outcome === "retry" && saves === 1)
             return HttpResponse.json(
               {
@@ -461,14 +554,21 @@ describe("ConfigView – equal client names", () => {
                 : null,
           });
         }),
+        http.get("/web/config/rename-jobs/rename-fixture", () =>
+          HttpResponse.json({
+            id: "rename-fixture",
+            state: "completed",
+            result: okUpdateResponse,
+          }),
+        ),
       );
       const user = userEvent.setup();
       renderConfig();
       await openSection("qBit");
       expect(screen.queryByText("(Default)")).not.toBeInTheDocument();
 
-      const dialog = screen.getByRole("region", {
-        name: /^(Configure |General|Interface & Access|Authentication)/,
+      const dialog = screen.getByRole("dialog", {
+        name: /^Configure /,
       });
       for (const newName of names) {
         const name = within(dialog).getByPlaceholderText("qBit-seedbox");
@@ -477,19 +577,29 @@ describe("ConfigView – equal client names", () => {
       }
       await user.click(
         within(
-          screen.getByRole("region", {
-            name: /^(Configure |General|Interface & Access|Authentication)/,
+          screen.getByRole("dialog", {
+            name: /^Configure /,
           }),
         ).getByRole("button", {
           name: /^save$/i,
         }),
       );
+      if (outcome === "queued") {
+        await screen.findByText(/Instance rename queued/);
+        await waitFor(
+          () =>
+            expect(
+              screen.queryByText(/Instance rename queued/),
+            ).not.toBeInTheDocument(),
+          { timeout: 2500 },
+        );
+      }
       if (outcome === "retry") {
         await screen.findByText(/configuration is busy/i);
         await user.click(
           within(
-            screen.getByRole("region", {
-              name: /^(Configure |General|Interface & Access|Authentication)/,
+            screen.getByRole("dialog", {
+              name: /^Configure /,
             }),
           ).getByRole("button", {
             name: /^save$/i,
@@ -538,17 +648,17 @@ describe("ConfigView – addQbitInstance behaviour", () => {
     await openSection("qBit");
     expect(screen.queryByText("client-1")).not.toBeInTheDocument();
     expect(
-      screen.getAllByRole("button", { name: "Add Instance" }),
+      screen.getAllByRole("button", { name: "Add torrent client" }),
     ).toHaveLength(1);
 
-    const addBtn = screen.getByRole("button", { name: "Add Instance" });
+    const addBtn = screen.getByRole("button", { name: "Add torrent client" });
     await user.click(addBtn);
 
     // findAllByText: the card header AND the modal title both contain "client-1"
     await screen.findAllByText("client-1");
   });
 
-  it("clicking 'Add Instance' twice creates client-1 and then client-2", async () => {
+  it("reuses client-1 after canceling a new client", async () => {
     server.use(
       http.get("/web/config", () => HttpResponse.json(configQbitOnly)),
       http.post("/web/config", () => HttpResponse.json(okUpdateResponse)),
@@ -562,15 +672,20 @@ describe("ConfigView – addQbitInstance behaviour", () => {
 
     // Click once → creates client-1 and opens its configure modal
     const getAddBtn = () =>
-      screen.getByRole("button", { name: /add instance/i });
+      screen.getByRole("button", { name: "Add torrent client" });
 
     await user.click(getAddBtn());
     // Card header + modal title both show "client-1"
     await screen.findAllByText("client-1");
 
-    // Click again → creates client-2 (re-query button since DOM updated)
+    await user.keyboard("{Escape}");
+    expect(
+      screen.queryByRole("article", { name: "client-1" }),
+    ).not.toBeInTheDocument();
     await user.click(getAddBtn());
-    await screen.findAllByText("client-2");
+    expect(
+      screen.getByRole("dialog", { name: "Configure client-1" }),
+    ).toBeVisible();
   });
 });
 
@@ -799,7 +914,7 @@ describe("ConfigView – section persistence", () => {
     await user.type(
       within(
         screen.getByRole("region", {
-          name: /^(Configure |General|Interface & Access|Authentication)/,
+          name: "Interface & Access",
         }),
       ).getByRole("textbox", {
         name: "Url Base",
@@ -809,8 +924,8 @@ describe("ConfigView – section persistence", () => {
 
     await openSection("qBit");
     const host = within(
-      screen.getByRole("region", {
-        name: /^(Configure |General|Interface & Access|Authentication)/,
+      screen.getByRole("dialog", {
+        name: /^Configure /,
       }),
     ).getByRole("textbox", {
       name: "Host",
@@ -819,20 +934,28 @@ describe("ConfigView – section persistence", () => {
     await user.type(host, "seedbox.local");
     await user.click(
       within(
-        screen.getByRole("region", {
-          name: /^(Configure |General|Interface & Access|Authentication)/,
+        screen.getByRole("dialog", {
+          name: /^Configure /,
         }),
       ).getByRole("button", {
         name: /^Save$/,
       }),
     );
     await screen.findByText("Configuration saved");
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Configure qBit" }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Edit qBit", exact: true }),
+      ).toHaveFocus();
+    });
     expect(saved!.changes).toEqual({ "qBit.Host": "seedbox.local" });
     await openSection("Interface & Access");
     expect(
       within(
         screen.getByRole("region", {
-          name: /^(Configure |General|Interface & Access|Authentication)/,
+          name: "Interface & Access",
         }),
       ).getByRole("textbox", {
         name: "Url Base",
@@ -864,8 +987,8 @@ describe("ConfigView – section persistence", () => {
     renderConfig();
     await openSection("qBit");
     const host = within(
-      screen.getByRole("region", {
-        name: /^(Configure |General|Interface & Access|Authentication)/,
+      screen.getByRole("dialog", {
+        name: /^Configure /,
       }),
     ).getByRole("textbox", {
       name: "Host",
@@ -874,8 +997,8 @@ describe("ConfigView – section persistence", () => {
     await user.type(host, "keep-this.local");
     await user.click(
       within(
-        screen.getByRole("region", {
-          name: /^(Configure |General|Interface & Access|Authentication)/,
+        screen.getByRole("dialog", {
+          name: /^Configure /,
         }),
       ).getByRole("button", {
         name: /^Save$/,
@@ -884,99 +1007,98 @@ describe("ConfigView – section persistence", () => {
     await screen.findByText("disk unavailable");
     expect(host).toHaveValue("keep-this.local");
     expect(
-      screen.getByRole("region", {
-        name: /^(Configure |General|Interface & Access|Authentication)/,
+      screen.getByRole("dialog", {
+        name: /^Configure /,
       }),
     ).toBeInTheDocument();
     expect(screen.queryByText(/Configuration saved/)).not.toBeInTheDocument();
   });
 });
 
-it.each(["Interface & Access", "Radarr-1080"])(
-  "releases the %s modal and scroll lock while Config is inactive",
-  async (section) => {
-    server.use(
-      http.get("/web/config", () => HttpResponse.json(configWithInstances)),
-    );
-    const { rerender } = renderConfig();
-    await openSection(section);
-    expect(
-      screen.getByRole("region", {
-        name: /^(Configure |General|Interface & Access|Authentication)/,
-      }),
-    ).toBeInTheDocument();
-    expect(document.body.style.overflow).toBe("");
-    rerender(<ConfigHarness active={false} />);
-    expect(
-      screen.queryByRole("region", {
-        name: /^(Configure |General|Interface & Access|Authentication)/,
-      }),
-    ).not.toBeInTheDocument();
-    expect(document.body.style.overflow).toBe("");
-    rerender(<ConfigHarness active />);
-    expect(
-      screen.getByRole("region", {
-        name: /^(Configure |General|Interface & Access|Authentication)/,
-      }),
-    ).toBeInTheDocument();
-    expect(document.body.style.overflow).toBe("");
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(
-      screen.getByRole("region", {
-        name: /^(Configure |General|Interface & Access|Authentication)/,
-      }),
-    ).toBeInTheDocument();
-    expect(document.body.style.overflow).toBe("");
-  },
-);
-
-it("uses the shared client dialog and saves only the selected torrent client", async () => {
-  let changes: Record<string, unknown> = {};
+it("releases the integration popup and scroll lock while Config is inactive", async () => {
   server.use(
-    http.get("/web/config", () =>
-      HttpResponse.json({
-        ...configQbitOnly,
-        TorrentClient: {
-          seedbox: {
-            Type: "transmission",
-            Host: "old-host",
-            Port: 9091,
-            Password: "[redacted]",
-            Maintenance: {
-              PathMappings: [
-                { ClientPath: "/old", LocalPath: "/new", FutureProperty: true },
-              ],
+    http.get("/web/config", () => HttpResponse.json(configWithInstances)),
+  );
+  const { rerender } = renderConfig();
+  await openSection("Radarr-1080");
+  const dialog = () =>
+    screen.queryByRole("dialog", { name: "Configure Radarr-1080" });
+  expect(dialog()).toBeInTheDocument();
+  expect(document.body.style.overflow).toBe("hidden");
+  rerender(<ConfigHarness active={false} />);
+  expect(dialog()).not.toBeInTheDocument();
+  expect(document.body.style.overflow).toBe("");
+  rerender(<ConfigHarness active />);
+  expect(dialog()).toBeInTheDocument();
+  expect(document.body.style.overflow).toBe("hidden");
+  await userEvent.keyboard("{Escape}");
+  expect(dialog()).not.toBeInTheDocument();
+  expect(document.body.style.overflow).toBe("");
+});
+
+it.each([false, true])(
+  "saves only edited torrent-client fields (replace password=%s)",
+  async (replacePassword) => {
+    let changes: Record<string, unknown> = {};
+    server.use(
+      http.get("/web/config", () =>
+        HttpResponse.json({
+          ...configQbitOnly,
+          TorrentClient: {
+            seedbox: {
+              Type: "transmission",
+              Host: "old-host",
+              Port: 9091,
+              Password: "[redacted]",
+              Maintenance: {
+                PathMappings: [
+                  {
+                    ClientPath: "/old",
+                    LocalPath: "/new",
+                    FutureProperty: true,
+                  },
+                ],
+              },
             },
           },
-        },
+        }),
+      ),
+      http.post("/web/config", async ({ request }) => {
+        changes = (
+          (await request.json()) as { changes: Record<string, unknown> }
+        ).changes;
+        return HttpResponse.json(okUpdateResponse);
       }),
-    ),
-    http.post("/web/config", async ({ request }) => {
-      changes = ((await request.json()) as { changes: Record<string, unknown> })
-        .changes;
-      return HttpResponse.json(okUpdateResponse);
-    }),
-  );
-  const user = userEvent.setup();
-  renderConfig();
-  await openSection("seedbox");
-  expect(
-    screen.getByRole("textbox", { name: "Client Type", exact: true }),
-  ).toHaveValue("transmission");
-  expect(
-    screen.getByText("Path mappings", { selector: "h4" }),
-  ).toBeInTheDocument();
-  expect(
-    screen.getByRole("button", { name: "Open Shared Settings" }),
-  ).toBeEnabled();
-  const host = screen.getByRole("textbox", { name: "Host", exact: true });
-  await user.clear(host);
-  await user.type(host, "new-host");
-  await user.click(screen.getByRole("button", { name: "Save", exact: true }));
-  await waitFor(() =>
-    expect(changes).toEqual({ "TorrentClient.seedbox.Host": "new-host" }),
-  );
-});
+    );
+    const user = userEvent.setup();
+    renderConfig();
+    await openSection("seedbox");
+    expect(
+      screen.getByRole("textbox", { name: "Client Type", exact: true }),
+    ).toHaveValue("transmission");
+    expect(
+      screen.getByText("Path mappings", { selector: "h4" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Open Shared Settings" }),
+    ).toBeEnabled();
+    const password = screen.getByLabelText("Password", { exact: true });
+    expect(password).toHaveValue("");
+    if (replacePassword) await user.type(password, "replacement-password");
+    const host = screen.getByRole("textbox", { name: "Host", exact: true });
+    await user.clear(host);
+    await user.type(host, "new-host");
+    await user.click(screen.getByRole("button", { name: "Save", exact: true }));
+    await waitFor(() =>
+      expect(changes).toEqual({
+        "TorrentClient.seedbox.Host": "new-host",
+        ...(replacePassword
+          ? { "TorrentClient.seedbox.Password": "replacement-password" }
+          : {}),
+      }),
+    );
+  },
+);
 
 it.each([false, true])(
   "saves mapping add/edit/remove/clear and retains a failed draft (canonical=%s)",
@@ -1046,41 +1168,40 @@ it.each([false, true])(
     );
     const open = () => screen.findByRole("heading", { name: "Path mappings" });
     const save = async () => {
-      await user.click(screen.getByRole("button", { name: "Save settings" }));
+      await user.click(screen.getByRole("button", { name: "Save" }));
       await waitFor(() =>
-        expect(
-          screen.getByRole("button", { name: "Save settings" }),
-        ).toBeDisabled(),
+        expect(screen.getByRole("button", { name: "Save" })).toBeDisabled(),
       );
     };
     await open();
+    await user.click(screen.getByText("/downloads → /data", { exact: true }));
     fireEvent.change(
       screen.getByRole("textbox", { name: "Torrentarr path", exact: true }),
       { target: { value: "/edited" } },
     );
     fail = true;
-    await user.click(
-      screen.getByRole("button", { name: "Save settings", exact: true }),
-    );
+    await user.click(screen.getByRole("button", { name: "Save", exact: true }));
     await screen.findByText("Configuration busy; retry");
     expect(
       screen.getByRole("textbox", { name: "Torrentarr path", exact: true }),
     ).toHaveValue("/edited");
     expect(mappings).toEqual(initial);
     fail = false;
+    await user.click(screen.getByRole("button", { name: "Done" }));
     await user.click(screen.getByRole("button", { name: "Add path mapping" }));
+    const second = screen.getByRole("group", { name: "Path mapping 2" });
     fireEvent.change(
-      screen.getAllByRole("textbox", {
+      within(second).getByRole("textbox", {
         name: "Torrent client path",
         exact: true,
-      })[1],
+      }),
       { target: { value: "D:\\Downloads\\TV" } },
     );
     fireEvent.change(
-      screen.getAllByRole("textbox", {
+      within(second).getByRole("textbox", {
         name: "Torrentarr path",
         exact: true,
-      })[1],
+      }),
       { target: { value: "/tv files" } },
     );
     await save();
@@ -1101,17 +1222,19 @@ it.each([false, true])(
     ).toBeInTheDocument();
     await open();
     expect(
-      screen.getAllByRole("textbox", {
-        name: "Torrentarr path",
-        exact: true,
-      })[0],
-    ).toHaveValue("/edited");
+      screen.getByText("/downloads → /edited", { exact: true }),
+    ).toBeVisible();
+    const savedSecond = screen.getByRole("group", { name: "Path mapping 2" });
+    if (!savedSecond.hasAttribute("open")) {
+      await user.click(savedSecond.querySelector("summary")!);
+    }
     await user.click(
-      screen.getAllByRole("button", { name: "Remove path mapping" })[1],
+      within(savedSecond).getByRole("button", { name: "Remove path mapping" }),
     );
     await save();
     expect(mappings).toHaveLength(1);
     await open();
+    await user.click(screen.getByText("/downloads → /edited", { exact: true }));
     await user.click(
       screen.getByRole("button", { name: "Remove path mapping" }),
     );
@@ -1197,13 +1320,9 @@ it.each([false, true])(
       screen.getByLabelText("Minimum orphan file age (minutes)"),
       { target: { value: "120" } },
     );
-    await user.click(
-      screen.getByRole("button", { name: "Save settings", exact: true }),
-    );
+    await user.click(screen.getByRole("button", { name: "Save", exact: true }));
     await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "Save settings" }),
-      ).toBeDisabled(),
+      expect(screen.getByRole("button", { name: "Save" })).toBeDisabled(),
     );
     expect(saved).toMatchObject({
       [`${prefix}.Maintenance.Orphans.MinimumAgeMinutes`]: 120,
@@ -1234,6 +1353,10 @@ it("opens Manage for the saved client without losing its pending connection edit
       preserveConfigDraft: true,
     });
     expect(
+      screen.queryByRole("dialog", { name: "Configure qBit" }),
+    ).not.toBeInTheDocument();
+    await openSection("qBit");
+    expect(
       screen.getByRole("textbox", { name: "Host", exact: true }),
     ).toHaveValue("pending.local");
   } finally {
@@ -1251,7 +1374,7 @@ it("filters inline setting fields without locking page scrolling or losing draft
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(document.body.style.overflow).toBe("");
   const search = screen.getByRole("searchbox", {
-    name: "Find a setting in this section",
+    name: "Find a setting",
   });
   await user.type(search, "Url Base");
   const url = screen.getByRole("textbox", { name: "Url Base" });
@@ -1263,7 +1386,140 @@ it("filters inline setting fields without locking page scrolling or losing draft
   );
 });
 
-it("shows Arr application cards and opens the selected inline editor", async () => {
+it.each([false, undefined])(
+  "tests the draft from the integration footer and shows mappings only when temporary profiles are enabled (%s)",
+  async (enabled) => {
+    const profiles = [
+      { id: 1, name: "HD" },
+      { id: 2, name: "SD" },
+    ];
+    const requests: unknown[] = [];
+    let saves = 0;
+    server.use(
+      http.get("/web/config", () =>
+        HttpResponse.json({
+          ...configWithInstances,
+          "Radarr-1080": {
+            ...configWithInstances["Radarr-1080"],
+            APIKey: "[redacted]",
+            EntrySearch: {
+              UseTempForMissing: enabled,
+              QualityProfileMappings: { HD: "SD" },
+            },
+          },
+        }),
+      ),
+      http.post("/web/arr/test-connection", async ({ request }) => {
+        const body = (await request.json()) as { skipTlsVerify?: boolean };
+        requests.push(body);
+        return HttpResponse.json(
+          body.skipTlsVerify
+            ? {
+                success: true,
+                message: "Connected to Radarr",
+                qualityProfiles: profiles,
+              }
+            : { success: false, message: "Cannot reach Radarr" },
+        );
+      }),
+      http.post("/web/config", () => {
+        saves++;
+        return HttpResponse.json(okUpdateResponse);
+      }),
+    );
+    const user = userEvent.setup();
+    renderConfig();
+    await openSection("Radarr-1080");
+    const dialog = within(
+      screen.getByRole("dialog", { name: "Configure Radarr-1080" }),
+    );
+    const mappings = () =>
+      dialog.queryByRole("heading", { name: "Quality Profile Mappings" });
+    expect(mappings()).not.toBeInTheDocument();
+    await dialog.findByText("Cannot reach Radarr");
+    const toggle = dialog.getByRole("checkbox", {
+      name: "Use Temp For Missing",
+    });
+    await user.click(toggle);
+    expect(mappings()).toBeVisible();
+
+    fireEvent.change(
+      dialog.getByRole("textbox", { name: "URI", exact: true }),
+      {
+        target: { value: "https://edited.local" },
+      },
+    );
+    const connectionFields = within(
+      dialog
+        .getByRole("heading", { name: "Connection", exact: true })
+        .closest("section")!,
+    );
+    await user.click(
+      connectionFields.getByRole("checkbox", { name: /skip tls verify/i }),
+    );
+    expect(dialog.queryByText("Cannot reach Radarr")).not.toBeInTheDocument();
+    const test = dialog.getByRole("button", { name: "Test Connection" });
+    const footer = test.closest(".modal-footer");
+    expect(footer).toContainElement(
+      dialog.getByRole("button", { name: "Cancel" }),
+    );
+    expect(footer).toContainElement(
+      dialog.getByRole("button", { name: "Save" }),
+    );
+    await user.click(test);
+    await dialog.findByText("Connected to Radarr");
+    expect(requests.at(-1)).toEqual({
+      arrType: "radarr",
+      uri: "https://edited.local",
+      instanceKey: "Radarr-1080",
+      skipTlsVerify: true,
+    });
+    const mapping = () => within(mappings()!.closest("section")!);
+    expect(mapping().getByText("HD")).toBeVisible();
+    expect(mapping().getByText("SD")).toBeVisible();
+    await user.click(toggle);
+    expect(mappings()).not.toBeInTheDocument();
+    await user.click(toggle);
+    expect(mapping().getByText("HD")).toBeVisible();
+    expect(mapping().getByText("SD")).toBeVisible();
+    expect(saves).toBe(0);
+  },
+);
+
+it("ignores an outdated integration test result after the URI changes", async () => {
+  server.use(
+    http.get("/web/config", () => HttpResponse.json(configWithInstances)),
+  );
+  let finish!: (result: api.TestConnectionResponse) => void;
+  const connect = vi
+    .spyOn(api, "testArrConnection")
+    .mockResolvedValueOnce({ success: true, message: "Initial connection" })
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+  renderConfig();
+  await openSection("Radarr-1080");
+  const dialog = within(
+    screen.getByRole("dialog", { name: "Configure Radarr-1080" }),
+  );
+  await dialog.findByText("Initial connection");
+  await userEvent.click(
+    dialog.getByRole("button", { name: "Test Connection" }),
+  );
+  expect(dialog.getByRole("button", { name: "Testing…" })).toBeDisabled();
+  fireEvent.change(dialog.getByRole("textbox", { name: "URI", exact: true }), {
+    target: { value: "https://edited.local" },
+  });
+  await act(() => finish({ success: true, message: "Outdated connection" }));
+  expect(connect).toHaveBeenCalledTimes(2);
+  expect(dialog.queryByText("Outdated connection")).not.toBeInTheDocument();
+  expect(dialog.getByRole("button", { name: "Test Connection" })).toBeEnabled();
+});
+
+it("shows Arr application cards and opens the selected popup", async () => {
   server.use(
     http.get("/web/config", () =>
       HttpResponse.json({
@@ -1298,7 +1554,7 @@ it("shows Arr application cards and opens the selected inline editor", async () 
   expect(radarrCard).not.toHaveTextContent("hidden");
   expect(radarr).toHaveAttribute("aria-pressed", "false");
   expect(
-    screen.queryByRole("region", { name: /^Configure / }),
+    screen.queryByRole("dialog", { name: /^Configure / }),
   ).not.toBeInTheDocument();
   const sonarr = screen.getByRole("button", {
     name: "Edit Sonarr-TV",
@@ -1365,7 +1621,7 @@ it.each([
     renderConfig();
     await openSection(name);
     const editor = within(
-      screen.getByRole("region", { name: `Configure ${name}` }),
+      screen.getByRole("dialog", { name: `Configure ${name}` }),
     );
     for (const [label, missing] of fields) {
       const input = editor.getByLabelText(label, {
@@ -1394,7 +1650,7 @@ it.each([
   },
 );
 
-it("shows one empty state and creates integrations from the top-level picker while retaining drafts", async () => {
+it("shows one empty state and creates integrations from the top-level picker and discards canceled drafts", async () => {
   server.use(
     http.get("/web/config", () =>
       HttpResponse.json({ Settings: {}, WebUI: {} }),
@@ -1411,28 +1667,37 @@ it("shows one empty state and creates integrations from the top-level picker whi
   ).toBeVisible();
   expect(within(overview).queryByRole("article")).not.toBeInTheDocument();
   for (const type of ["Radarr", "Sonarr", "Lidarr", "Readarr"]) {
-    await userEvent.click(screen.getByRole("button", { name: "Add Instance" }));
+    await userEvent.click(
+      screen.getByRole("button", { name: "Add integration" }),
+    );
     const picker = screen.getByRole("dialog", { name: "Add integration" });
     await userEvent.click(
       within(picker).getByRole("button", { name: type, exact: true }),
     );
     expect(
-      screen.getByRole("region", { name: `Configure ${type}-1` }),
+      screen.getByRole("dialog", { name: `Configure ${type}-1` }),
     ).toBeInTheDocument();
+    await userEvent.keyboard("{Escape}");
+    expect(
+      screen.getByRole("button", { name: "Add integration" }),
+    ).toHaveFocus();
   }
-  await userEvent.click(screen.getByRole("button", { name: "Add Instance" }));
+  await userEvent.click(
+    screen.getByRole("button", { name: "Add integration" }),
+  );
   await userEvent.click(
     within(screen.getByRole("dialog", { name: "Add integration" })).getByRole(
       "button",
       { name: "Radarr", exact: true },
     ),
   );
-  expect(screen.getByRole("article", { name: "Radarr-1" })).toHaveTextContent(
-    "Unsaved",
-  );
   expect(
-    screen.getByRole("region", { name: "Configure Radarr-2" }),
-  ).toBeInTheDocument();
+    screen.getByRole("dialog", { name: "Configure Radarr-1" }),
+  ).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+  expect(
+    screen.queryByRole("article", { name: "Radarr-1" }),
+  ).not.toBeInTheDocument();
   await userEvent.click(
     screen.getByRole("button", { name: "Torrent Clients", exact: true }),
   );
@@ -1445,7 +1710,7 @@ it("shows one empty state and creates integrations from the top-level picker whi
   expect(screen.queryByLabelText("Torrent client")).not.toBeInTheDocument();
 });
 
-it("shows mixed client types in one grid without conflating identities", async () => {
+it("groups client types and shows live status only for the effective saved client", async () => {
   server.use(
     http.get("/web/config", () =>
       HttpResponse.json({
@@ -1466,7 +1731,12 @@ it("shows mixed client types in one grid without conflating identities", async (
       }),
     ),
   );
-  renderConfig();
+  renderConfig({
+    clientStatuses: {
+      qBit: { alive: true, host: "canonical", port: 8080, version: null },
+      transmission: { alive: false, host: "other", port: 9091, version: null },
+    },
+  });
   await userEvent.click(
     await screen.findByRole("button", { name: "Torrent Clients", exact: true }),
   );
@@ -1479,12 +1749,26 @@ it("shows mixed client types in one grid without conflating identities", async (
   expect(within(group).getByText("Yes", { exact: true })).toBeVisible();
   expect(within(group).getByText("movies")).toBeInTheDocument();
   expect(within(group).getByText("60 s")).toBeInTheDocument();
+  const [legacy, canonical] = within(group).getAllByRole("article", {
+    name: "qBit",
+    exact: true,
+  });
+  expect(legacy).toHaveTextContent("Overridden by TorrentClient");
+  expect(within(legacy).queryByText("Connected")).not.toBeInTheDocument();
+  expect(canonical).toHaveTextContent("Connected");
+  expect(
+    within(group).getByRole("article", { name: "transmission" }),
+  ).toHaveTextContent("Disconnected");
+  expect(
+    within(group).getByRole("article", { name: "custom" }),
+  ).toHaveTextContent("Status unavailable");
   await userEvent.click(
     within(group).getByRole("button", { name: "Edit qBit (legacy)" }),
   );
   expect(
     screen.getByRole("textbox", { name: "Host", exact: true }),
   ).toHaveValue("localhost");
+  await userEvent.keyboard("{Escape}");
   await userEvent.click(
     within(group).getByRole("button", {
       name: "Edit qBit (TorrentClient)",
@@ -1493,7 +1777,8 @@ it("shows mixed client types in one grid without conflating identities", async (
   expect(
     screen.getByRole("textbox", { name: "Host", exact: true }),
   ).toHaveValue("canonical");
-  const add = screen.getByRole("button", { name: "Add Instance" });
+  await userEvent.keyboard("{Escape}");
+  const add = screen.getByRole("button", { name: "Add torrent client" });
   await userEvent.click(add);
   const picker = screen.getByRole("dialog", { name: "Add torrent client" });
   await userEvent.click(
@@ -1508,9 +1793,9 @@ it("shows mixed client types in one grid without conflating identities", async (
     ).getByRole("button", { name: "custom" }),
   );
   expect(
-    screen
-      .getByRole("region", { name: "Configure client-1" })
-      .closest(".config-workspace__editor"),
+    within(
+      screen.getByRole("dialog", { name: "Configure client-1" }),
+    ).getByRole("button", { name: "Close" }),
   ).toHaveFocus();
   expect(screen.getByRole("textbox", { name: "Client Type" })).toHaveValue(
     "custom",
@@ -1519,8 +1804,71 @@ it("shows mixed client types in one grid without conflating identities", async (
     target: { value: "transmission" },
   });
   expect(
-    within(group).getAllByText("transmission", { selector: "span" }),
+    within(
+      within(group).getByRole("region", { name: "transmission" }),
+    ).getAllByRole("article"),
   ).toHaveLength(2);
+});
+
+it("refreshes integration worker status only while the overview is open", async () => {
+  server.use(
+    http.get("/web/config", () => HttpResponse.json(configWithInstances)),
+  );
+  const worker = {
+    category: "radarr",
+    name: "Radarr-1080",
+    kind: "worker",
+    pid: 123,
+    alive: true,
+  };
+  let resolvePoll!: (
+    value: Awaited<ReturnType<typeof api.getProcesses>>,
+  ) => void;
+  const load = vi
+    .spyOn(api, "getProcesses")
+    .mockResolvedValueOnce({ processes: [worker] })
+    .mockRejectedValueOnce(new Error("Service unavailable"))
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolvePoll = resolve;
+        }),
+    )
+    .mockResolvedValue({ processes: [{ ...worker, kind: "category" }] });
+
+  renderConfig();
+  await screen.findByRole("heading", { name: "Logging", exact: true });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  try {
+    const open = () =>
+      fireEvent.click(
+        screen.getByRole("button", { name: "Integrations", exact: true }),
+      );
+    const card = () => screen.getByRole("article", { name: "Radarr-1080" });
+    await act(async () => {
+      open();
+    });
+    expect(card()).toHaveTextContent("Running");
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(card()).toHaveTextContent("Status unavailable");
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(load).toHaveBeenCalledTimes(3);
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "General", exact: true }),
+    );
+    await act(async () => resolvePoll({ processes: [worker] }));
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(load).toHaveBeenCalledTimes(3);
+
+    await act(async () => {
+      open();
+    });
+    expect(card()).toHaveTextContent("Status unavailable");
+    expect(load).toHaveBeenCalledTimes(4);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each([
@@ -1682,7 +2030,7 @@ it.each([
     draft: "draft.local",
   },
 ])(
-  "opens $name only on selection and retains its draft when returning to the overview",
+  "opens $name only on selection and discards its draft on cancel",
   async ({ tab, name, field, draft }) => {
     server.use(
       http.get("/web/config", () =>
@@ -1708,139 +2056,103 @@ it.each([
       );
     await openTab();
     expect(
-      screen.queryByRole("region", { name: /^Configure / }),
+      screen.queryByRole("dialog", { name: /^Configure / }),
     ).not.toBeInTheDocument();
     expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
     const row = () =>
       screen.getByRole("button", { name: `Edit ${name}`, exact: true });
     await userEvent.click(row());
     expect(
-      screen.getByRole("region", { name: `Configure ${name}`, exact: true }),
+      screen.getByRole("dialog", { name: `Configure ${name}`, exact: true }),
     ).toBeInTheDocument();
+    const dialog = screen.getByRole("dialog", {
+      name: `Configure ${name}`,
+      exact: true,
+    });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog.closest(".config-workspace")).toBeNull();
+    expect(within(dialog).getByRole("button", { name: "Close" })).toHaveFocus();
     expect(
-      screen
-        .getByRole("region", { name: `Configure ${name}`, exact: true })
-        .closest(".config-inline-backdrop"),
-    ).toBeInTheDocument();
-    expect(document.querySelector(".modal-backdrop")).not.toBeInTheDocument();
-    const actions = document.querySelector(".config-inline-actions")!;
-    expect(actions).toContainElement(
-      screen.getByRole("button", { name: "Save", exact: true }),
-    );
-    const note = document.querySelector(".modal-footer-note");
-    if (note) expect(actions).toContainElement(note);
+      within(dialog).getByRole("button", { name: "Save", exact: true }),
+    ).toBeVisible();
     const input = screen.getByRole("textbox", { name: field, exact: true });
+    const original = (input as HTMLInputElement).value;
     fireEvent.change(input, { target: { value: draft } });
-    expect(screen.getByRole("searchbox")).toBeInTheDocument();
+    expect(within(dialog).getByRole("searchbox")).toBeInTheDocument();
+    await userEvent.click(
+      within(dialog).getByRole("button", { name: "Cancel" }),
+    );
+    expect(row()).toHaveFocus();
     await userEvent.click(
       within(tabs).getByRole("button", { name: "General", exact: true }),
     );
     await openTab();
     expect(
-      screen.queryByRole("region", { name: /^Configure / }),
+      screen.queryByRole("dialog", { name: /^Configure / }),
     ).not.toBeInTheDocument();
     expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
     const card = screen.getByRole("article", { name });
-    expect(card).toHaveTextContent("Unsaved");
-    expect(card).toHaveTextContent(draft.replace("http://", ""));
+    expect(card).not.toHaveTextContent("Unsaved");
+    expect(card).not.toHaveTextContent(draft.replace("http://", ""));
     await userEvent.click(row());
     expect(
       screen.getByRole("textbox", { name: field, exact: true }),
-    ).toHaveValue(draft);
+    ).toHaveValue(original);
   },
 );
 
-it("focuses and scrolls after the requested editor mounts, without jumping on ordinary updates", async () => {
+it("keeps the overview scroll position while editing and searching an instance", async () => {
   server.use(
-    http.get("/web/config", () =>
-      HttpResponse.json({
-        ...configWithInstances,
-        TorrentClient: {
-          seedbox: { Type: "qbittorrent", Host: "canonical.local", Port: 8080 },
-        },
-      }),
-    ),
+    http.get("/web/config", () => HttpResponse.json(configWithInstances)),
   );
   const previous = HTMLElement.prototype.scrollIntoView;
-  const header = document.createElement("header");
-  header.className = "appbar";
-  vi.spyOn(header, "getBoundingClientRect").mockReturnValue({
-    height: 72,
-  } as DOMRect);
-  document.body.append(header);
-  const titles: string[] = [];
-  const scroll = vi.fn(function (this: HTMLElement) {
-    titles.push(this.querySelector("h2")?.textContent ?? "");
-    expect(this).toHaveFocus();
-    expect(this.style.scrollMarginTop).toBe("84px");
-  });
+  const scroll = vi.fn();
   HTMLElement.prototype.scrollIntoView = scroll;
   try {
     renderConfig();
-    const tabs = await screen.findByRole("navigation", {
-      name: "Configuration sections",
+    await screen.findByRole("region", { name: "General" });
+    await userEvent.click(
+      screen.getByRole("button", { name: "Torrent Clients" }),
+    );
+    const workspace = screen.getByRole("region", { name: "Settings editor" });
+    workspace.scrollTop = 100;
+    const trigger = screen.getByRole("button", {
+      name: "Edit qBit",
+      exact: true,
     });
+    await userEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "Configure qBit" });
+    await userEvent.type(within(dialog).getByRole("searchbox"), "Connection");
     expect(scroll).not.toHaveBeenCalled();
-    for (const name of ["qBit", "seedbox", "Radarr-1080"]) {
-      await openSection(name);
-      expect(titles.at(-1)).toBe(`Configure ${name}`);
-      const calls = scroll.mock.calls.length;
-      const field = screen.getByRole("textbox", {
-        name: name.startsWith("Radarr") ? "URI" : "Host",
-        exact: true,
-      });
-      fireEvent.change(field, { target: { value: "" } });
-      expect(scroll).toHaveBeenCalledTimes(calls);
-      await userEvent.type(screen.getByRole("searchbox"), "Connection");
-      expect(scroll).toHaveBeenCalledTimes(calls);
-      fireEvent.change(screen.getByRole("searchbox"), {
-        target: { value: "" },
-      });
-      fireEvent(
-        window,
-        new CustomEvent("torrentarr:configuration", {
-          detail: { acceptedRevision: 42, state: "applied", components: {} },
-        }),
-      );
-      expect(scroll).toHaveBeenCalledTimes(calls);
-      // Selecting the same row is still an explicit navigation request.
-      await userEvent.click(
-        screen.getByRole("button", { name: `Edit ${name}`, exact: true }),
-      );
-      expect(scroll).toHaveBeenCalledTimes(calls + 1);
-    }
-    await userEvent.click(
-      within(tabs).getByRole("button", {
-        name: "Torrent Clients",
-        exact: true,
-      }),
-    );
-    const calls = scroll.mock.calls.length;
-    expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Add Instance" }));
-    expect(titles.at(-1)).toBe("Configure client-1");
-    expect(scroll).toHaveBeenCalledTimes(calls + 1);
-    await userEvent.click(
-      within(tabs).getByRole("button", { name: "Integrations", exact: true }),
-    );
-    await userEvent.click(screen.getByRole("button", { name: "Add Instance" }));
-    await userEvent.click(
-      within(screen.getByRole("dialog", { name: "Add integration" })).getByRole(
-        "button",
-        { name: "Readarr", exact: true },
-      ),
-    );
-    expect(titles.at(-1)).toBe("Configure Readarr-1");
-    expect(scroll).toHaveBeenCalledTimes(calls + 2);
-    expect(scroll).toHaveBeenLastCalledWith({
-      block: "start",
-      behavior: "instant",
-    });
+    await userEvent.keyboard("{Escape}");
+    expect(dialog).not.toBeInTheDocument();
+    expect(workspace.scrollTop).toBe(100);
+    expect(trigger).toHaveFocus();
   } finally {
     HTMLElement.prototype.scrollIntoView = previous;
-    header.remove();
   }
-}, 15_000);
+});
+
+it("opens the integration popup from an issue and focuses the disabled-mappings toggle", async () => {
+  server.use(
+    http.get("/web/config", () => HttpResponse.json(configWithInstances)),
+  );
+  renderConfig({
+    destination: {
+      arr: "Radarr-1080",
+      field: "EntrySearch.QualityProfileMappings",
+    },
+  });
+  const popup = await screen.findByRole("dialog", {
+    name: "Configure Radarr-1080",
+  });
+  expect(
+    within(popup).getByRole("checkbox", { name: "Use Temp For Missing" }),
+  ).toHaveFocus();
+  expect(
+    within(popup).queryByRole("heading", { name: "Quality Profile Mappings" }),
+  ).not.toBeInTheDocument();
+});
 
 it("focuses the affected free-space monitor and preserves edits on fallback", async () => {
   server.use(
@@ -1899,6 +2211,8 @@ it("focuses the affected free-space monitor and preserves edits on fallback", as
 });
 
 it("edits General using the existing Settings keys", async () => {
+  const originalWebhook = "https://alerts.example/original";
+  const newWebhook = "https://alerts.example/replacement";
   let changes: Record<string, unknown> = {};
   server.use(
     http.get("/web/config", () =>
@@ -1909,6 +2223,7 @@ it("edits General using the existing Settings keys", async () => {
           ConsoleLevel: "INFO",
           AutoUpdateCron: "0 3 * * 0",
           AutoUpdateChannel: "latest",
+          IssueAlertsSecretUrl: originalWebhook,
         },
       }),
     ),
@@ -1925,11 +2240,19 @@ it("edits General using the existing Settings keys", async () => {
   });
   expect(category).toHaveValue("failed");
   fireEvent.change(category, { target: { value: "failed-updated" } });
+  const webhook = within(general).getByRole("textbox", {
+    name: "Webhook destination",
+  });
+  expect(webhook).toHaveValue(originalWebhook);
+  fireEvent.change(webhook, { target: { value: newWebhook } });
   await userEvent.click(
     within(general).getByRole("button", { name: "Save", exact: true }),
   );
   await waitFor(() =>
-    expect(changes).toEqual({ "Settings.FailedCategory": "failed-updated" }),
+    expect(changes).toEqual({
+      "Settings.FailedCategory": "failed-updated",
+      "Settings.IssueAlertsSecretUrl": newWebhook,
+    }),
   );
 });
 
@@ -1978,9 +2301,10 @@ it("edits tracker scopes with the keyboard and saves only the chosen scope", asy
   );
   renderConfig();
   await user.click(screen.getByRole("button", { name: "Trackers" }));
-  await user.click(await screen.findByRole("button", { name: "Add Tracker" }));
-  const section = screen.getByRole("region", { name: "Tracker rules" });
-  const tracker = within(section);
+  await user.click(await screen.findByRole("button", { name: "Add tracker" }));
+  const tracker = within(
+    screen.getByRole("dialog", { name: "Add tracker rule" }),
+  );
   const edit = tracker.getByRole("button", { name: "Edit assignments" });
   edit.focus();
   await user.keyboard("{Enter}");
@@ -1998,7 +2322,7 @@ it("edits tracker scopes with the keyboard and saves only the chosen scope", asy
     new Event("cancel", { cancelable: true }),
   );
   expect(edit).toHaveFocus();
-  expect(tracker.getAllByText("None selected")).toHaveLength(2);
+  expect(tracker.getByText("None selected")).toBeVisible();
 
   await user.click(edit);
   expect(
@@ -2013,17 +2337,22 @@ it("edits tracker scopes with the keyboard and saves only the chosen scope", asy
     tracker.getByRole("textbox", { name: "URI" }),
     "https://tracker.example",
   );
-  await user.click(tracker.getByRole("combobox", { name: "Hit and Run Mode" }));
+  await user.click(
+    tracker.getByRole("checkbox", { name: "Override inherited protection" }),
+  );
+  await user.click(
+    tracker.getByRole("combobox", { name: "Completed torrent clearance" }),
+  );
   expect(
     screen.getByRole("option", { name: "Seeding time only" }),
   ).toBeVisible();
   await user.click(screen.getByRole("option", { name: "Ratio only" }));
-  await user.click(tracker.getByRole("button", { name: "Save Trackers" }));
+  await user.click(tracker.getByRole("button", { name: "Save" }));
   await waitFor(() =>
     expect(savedRules).toEqual([
       expect.objectContaining({
         ArrInstances: ["Radarr-1080", "Sonarr-TV"],
-        HitAndRunMode: "ratio",
+        Protection: expect.objectContaining({ CompletionMode: "ratio" }),
         URI: "https://tracker.example",
       }),
     ]),
@@ -2031,12 +2360,19 @@ it("edits tracker scopes with the keyboard and saves only the chosen scope", asy
   expect(savedRules).not.toEqual([
     expect.objectContaining({ ClientIds: expect.anything() }),
   ]);
+  const editSaved = await screen.findByRole("button", {
+    name: "Edit Tracker 1",
+  });
+  expect(screen.queryByRole("dialog", { name: "Add tracker rule" })).toBeNull();
+  await user.click(editSaved);
   expect(
-    tracker.getByText(/Healthy observations must confirm clearance/),
+    screen.getByText(
+      /Incomplete torrents at or above 10% are always preserved/,
+    ),
   ).toBeInTheDocument();
 });
 
-it("opens one tracker at a time and returns to an invalid draft on save", async () => {
+it("opens tracker dialogs, discards canceled changes and keeps invalid edits open", async () => {
   const user = userEvent.setup();
   server.use(
     http.get("/web/config", () =>
@@ -2054,7 +2390,10 @@ it("opens one tracker at a time and returns to an invalid draft on save", async 
             Name: "Second",
             URI: "https://second.example",
             ArrInstances: ["Radarr-1080"],
-            HitAndRunMode: "ratio",
+            Protection: {
+              CompletionMode: "ratio",
+              AllowClientRatioClearance: true,
+            },
           },
         ],
       }),
@@ -2068,7 +2407,9 @@ it("opens one tracker at a time and returns to an invalid draft on save", async 
   );
   const first = trackers.getByRole("button", { name: "Edit First" });
   const second = trackers.getByRole("button", { name: "Edit Second" });
-  const uri = () => trackers.getByRole("textbox", { name: "URI" });
+  const editor = () =>
+    within(screen.getByRole("dialog", { name: /Edit (First|Second)/ }));
+  const uri = () => editor().getByRole("textbox", { name: "URI" });
 
   const firstCard = trackers.getByRole("article", { name: "First" });
   const secondCard = trackers.getByRole("article", { name: "Second" });
@@ -2084,34 +2425,45 @@ it("opens one tracker at a time and returns to an invalid draft on save", async 
   await user.click(first);
   await user.clear(uri());
   await user.type(uri(), "https://draft.example");
-  expect(firstCard).toHaveTextContent("draft.example");
-  await user.click(second);
-  expect(uri()).toHaveValue("https://second.example");
-  await user.click(first);
   expect(uri()).toHaveValue("https://draft.example");
-
-  fireEvent.change(uri(), { target: { value: "invalid secret" } });
-  expect(firstCard).toHaveTextContent("Tracker address not configured");
-  expect(firstCard).not.toHaveTextContent("invalid secret");
-  await user.clear(uri());
-  await user.click(trackers.getByRole("button", { name: "Close" }));
+  await user.click(editor().getByRole("button", { name: "Cancel" }));
   expect(first).toHaveFocus();
-  expect(trackers.queryByRole("textbox", { name: "URI" })).toBeNull();
+  expect(firstCard).toHaveTextContent("first.example");
   await user.click(second);
-  await user.click(trackers.getByRole("button", { name: "Save Trackers" }));
-  expect(first).toHaveAttribute("aria-pressed", "true");
-  expect(uri()).toHaveFocus();
-
-  await user.click(trackers.getByRole("button", { name: "Remove First" }));
-  expect(
-    trackers.getByRole("group", { name: "Configured trackers" }),
-  ).toHaveFocus();
-  await user.click(trackers.getByRole("button", { name: "Edit Second" }));
   expect(uri()).toHaveValue("https://second.example");
+  await user.click(editor().getByRole("button", { name: "Cancel" }));
+  await user.click(first);
+  await user.clear(uri());
+  await user.type(uri(), "invalid secret");
+  await user.click(editor().getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(editor().getByRole("alert")).toBeVisible());
+  expect(uri()).toHaveValue("invalid secret");
+});
 
-  await user.click(trackers.getByRole("button", { name: "Add Tracker" }));
+it("puts the tag migration action on the matching saved torrent client's card", async () => {
+  server.use(
+    http.get("/web/config", () => HttpResponse.json(configWithInstances)),
+  );
+  const openClient = vi.fn();
+  renderConfig({
+    tagMigration: {
+      clients: [{ clientId: "QBIT-1", legacyTags: ["qBitrr-ignored"] }],
+      openClient,
+    },
+  });
+  await userEvent.click(
+    screen.getByRole("button", { name: "Torrent Clients", exact: true }),
+  );
+  const clients = within(
+    await screen.findByRole("region", { name: "Configured torrent clients" }),
+  );
+  const eligible = within(clients.getByRole("article", { name: "qBit-1" }));
+  const ineligible = within(clients.getByRole("article", { name: "qBit" }));
   expect(
-    trackers.getByRole("button", { name: "Edit Tracker 2" }),
-  ).toHaveAttribute("aria-pressed", "true");
-  expect(uri()).toHaveValue("");
+    ineligible.queryByRole("button", { name: "Migrate legacy tags" }),
+  ).toBeNull();
+  await userEvent.click(
+    eligible.getByRole("button", { name: "Migrate legacy tags" }),
+  );
+  expect(openClient).toHaveBeenCalledWith("qBit-1");
 });

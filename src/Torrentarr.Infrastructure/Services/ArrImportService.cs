@@ -1,16 +1,18 @@
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Torrentarr.Infrastructure.Database;
 using Microsoft.EntityFrameworkCore;
+using Newtonsoft.Json.Linq;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Torrentarr.Infrastructure.Services;
 
-public class ArrImportService : IArrImportService
+public partial class ArrImportService : IArrImportService
 {
     private readonly ILogger<ArrImportService> _logger;
     private readonly TorrentarrConfig _config;
@@ -18,16 +20,23 @@ public class ArrImportService : IArrImportService
     private readonly TorrentarrDbContext _dbContext;
     private readonly ISearchExecutor _searchExecutor;
     private readonly IOperationalIssueReporter? _issues;
+    private readonly SharedFileFilterService? _sharedFilters;
+    private readonly ISeedingService? _seedingService;
+    private readonly TimeProvider _rescueClock;
 
     public ArrImportService(
         ILogger<ArrImportService> logger,
         TorrentarrConfig config,
         ITorrentClientRegistry qbitManager,
         TorrentarrDbContext dbContext,
-        ISearchExecutor? searchExecutor = null, IOperationalIssueReporter? issues = null)
+        ISearchExecutor? searchExecutor = null, IOperationalIssueReporter? issues = null, SharedFileFilterService? sharedFilters = null, TimeProvider? clock = null,
+        ISeedingService? seedingService = null)
     {
         _logger = logger;
         _issues = issues;
+        _sharedFilters = sharedFilters;
+        _seedingService = seedingService;
+        _rescueClock = clock ?? TimeProvider.System;
         _config = config;
         _qbitManager = qbitManager;
         _dbContext = dbContext;
@@ -42,94 +51,56 @@ public class ArrImportService : IArrImportService
         "Check Arr connectivity, its queue, category ownership and application logs.",
         ArrInstance: CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "", SubjectType: "torrent", SubjectId: hash.ToUpperInvariant(), Target: "logs");
 
-    private async Task ObserveAsync(string operation, string category, string hash, bool success, CancellationToken ct, string? evidence = null)
+    private async Task ObserveAsync(string operation, string category, string hash, bool success, CancellationToken ct, string? evidence = null, Exception? error = null)
     {
         if (_issues == null) return;
         var issue = ImportIssue(operation, category, hash);
+        if (!success) issue = issue.WithFailure(error != null
+            ? FailureDiagnostics.FromException(error, "Arr", operation)
+            : FailureObservation.Current ?? FailureDiagnostics.Create("Arr", operation, "unknown"));
         if (success) await _issues.ResolveAsync(issue, ct); else await _issues.ReportAsync(issue.WithEvidence($"Operation={operation}; category={category}; torrent={hash}; {evidence ?? "Arr operation returned false without additional response details."}"), ct);
     }
 
     public async Task<ImportResult> TriggerImportAsync(
-        string hash,
-        string contentPath,
-        string category,
-        CancellationToken cancellationToken = default)
+        string hash, string contentPath, string category, CancellationToken cancellationToken = default)
     {
-        using var importScope = _logger.BeginScope(new Dictionary<string, object> { ["Operation"] = "Import", ["TorrentHash"] = hash, ["TorrentCategory"] = category });
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        _logger.LogInformation("Starting import trigger for hash {Hash} in category {Category}", hash, category);
-
-        // Find the Arr instance configuration for this category
-        _logger.LogTrace("Looking up Arr instance for category {Category}", category);
-        var target = _config.ArrInstances.FirstOrDefault(p =>
-            p.Value.Category.Equals(category, StringComparison.OrdinalIgnoreCase));
-        var arrInstance = target.Value;
-
-        if (arrInstance == null)
-        {
-            _logger.LogWarning("No Arr instance configured for category {Category}", category);
-            _logger.LogInformation("Import aborted - no Arr instance found for category {Category}", category);
-            return new ImportResult
-            {
-                Success = false,
-                Message = $"No Arr instance configured for category {category}"
-            };
-        }
-
-        _logger.LogInformation("Found Arr instance: Type={Type}, URI={URI}, Category={Category}",
-            arrInstance.Type, DiagnosticText.Safe(arrInstance.URI), arrInstance.Category);
-        using var instanceScope = _logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = target.Key });
-        _logger.LogTrace("Import request: path={Path}; configuredMode={ConfiguredMode}; globalMode={GlobalMode}; type={Type}", contentPath, arrInstance.ImportMode, _config.Settings.ImportMode, arrInstance.Type);
-
-        try
-        {
-            _logger.LogInformation("Routing import to {Type} handler", arrInstance.Type);
-            using var activity = ArrActivityTracking.Begin(_dbContext, _logger, target.Key, arrInstance, "import", hash);
-            var result = arrInstance.Type.ToLower() switch
-            {
-                "radarr" => await TriggerRadarrImportAsync(arrInstance, hash, contentPath, cancellationToken),
-                "sonarr" => await TriggerSonarrImportAsync(arrInstance, hash, contentPath, cancellationToken),
-                "lidarr" => await TriggerLidarrImportAsync(arrInstance, hash, contentPath, cancellationToken),
-                "readarr" => await TriggerReadarrImportAsync(arrInstance, hash, contentPath, cancellationToken),
-                _ => new ImportResult
-                {
-                    Success = false,
-                    Message = $"Unknown Arr type: {arrInstance.Type}"
-                }
-            };
-
-            _logger.LogInformation("Import scan submission result for {Hash}: accepted={Success}; message={Message}; elapsed={ElapsedMs:F1}ms; media import completion requires a later Arr observation",
-                hash, result.Success, result.Message, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
-            await ObserveAsync("scan", category, hash, result.Success, cancellationToken, result.Message);
-            return result;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-        catch (Exception ex)
-        {
-            await ObserveAsync("scan", category, hash, false, cancellationToken, DiagnosticText.Error(ex));
-            _logger.LogError(ex, "Error triggering import for hash {Hash}", hash);
-            return new ImportResult
-            {
-                Success = false,
-                Message = $"Error: {ex.Message}"
-            };
-        }
+        using var failureObservation = FailureObservation.Begin();
+        var arr = _config.ArrInstances.Values.FirstOrDefault(instance => instance.Category.Equals(category, StringComparison.OrdinalIgnoreCase));
+        if (arr == null) return new() { Message = $"No Arr instance configured for category {category}" };
+        if (arr.Type.ToLowerInvariant() is not ("radarr" or "sonarr" or "lidarr" or "readarr"))
+            return new() { Message = $"Unknown Arr type: {arr.Type}" };
+        // Legacy callers must resolve the same explicit client identity as the processor.
+        var torrent = await TorrentClientLookup.FindAsync(_qbitManager, hash, null, _logger, cancellationToken);
+        if (torrent == null || ClientPathKey(torrent.ContentPath) != ClientPathKey(contentPath))
+            return new() { Message = "Import requires one uniquely owned torrent and its current content path." };
+        return await TriggerImportAsync(torrent, arr.Category, cancellationToken);
     }
 
-    public async Task<bool> IsImportedAsync(string hash, string category, DateTimeOffset historySince,
+    public async Task<bool> IsImportedAsync(TorrentInfo torrent, string category, DateTimeOffset historySince,
         CancellationToken cancellationToken = default)
     {
+        using var failureObservation = FailureObservation.Begin();
         cancellationToken.ThrowIfCancellationRequested();
         var section = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
         if (section == null || !_config.ArrInstances.TryGetValue(section, out var arr)) return false;
 
         try
         {
+            var key = ImportPlanReceipt.Key(torrent);
+            var previous = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
+                .Select(row => row.Data).SingleOrDefaultAsync(cancellationToken);
+            var receipt = previous == null ? null : ImportPlanReceipt.Parse(previous);
+            if (receipt?.State == "pending") return false;
+            if (receipt != null && receipt.AddedOn != torrent.AddedOn) receipt = null;
             var type = arr.Type.ToLowerInvariant();
+            if (receipt != null && (receipt.Server != ArrActivityTracking.ServerKey(arr)
+                || receipt.Instance != section || receipt.Type != type
+                || ClientPathKey(receipt.ContentPath) != ClientPathKey(torrent.ContentPath)
+                || ClientPathKey(receipt.SavePath) != ClientPathKey(torrent.SavePath))) return false;
             var evidence = new Torrentarr.Infrastructure.Database.Models.ArrActivityOperation
             {
                 Type = type,
-                DownloadId = hash,
+                DownloadId = torrent.Hash,
                 SubmittedAt = historySince.ToUnixTimeSeconds()
             };
             var eventType = type is "lidarr" or "readarr" ? 8 : 3;
@@ -137,15 +108,26 @@ public class ArrImportService : IArrImportService
             var history = await ArrActivityCollector.ReadAsync(arr,
                 $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", cancellationToken);
             var imported = history.Any(item => ArrActivityCollector.PositiveImport(item, evidence))
-                && await IsImportQueueClearAsync(arr, type, hash, cancellationToken);
-            await ObserveAsync("history", category, hash, true, cancellationToken);
-            return imported;
+                && await IsImportQueueClearAsync(arr, type, torrent.Hash, cancellationToken);
+            await ObserveAsync("history", category, torrent.Hash, true, cancellationToken);
+            if (!imported || receipt == null || receipt.State == "confirmed") return imported;
+
+            // A download-level history event cannot clear a partially imported pack.
+            var ambiguousPaths = receipt.Files.SelectMany(file => new[] { file.OwnedPath, ClientPathKey(file.Path) }.Distinct())
+                .Where(path => path.Length > 0).GroupBy(path => path).Any(group => group.Count() > 1);
+            if (ambiguousPaths) return false;
+            foreach (var file in receipt.Files.Where(file => file.State != "confirmed"))
+            {
+                if (!ConfirmExternalImportFile(history.OfType<JObject>(), evidence, file)) return false;
+            }
+            SetPlanState(receipt);
+            return receipt.State == "confirmed" && await StoreImportPlanAsync(key, receipt, previous, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            await ObserveAsync("history", category, hash, false, cancellationToken, DiagnosticText.Error(ex));
-            _logger.LogWarning("Could not verify Arr import history for {Category} and {Hash}", category, hash);
+            await ObserveAsync("history", category, torrent.Hash, false, cancellationToken, DiagnosticText.Error(ex), error: ex);
+            _logger.LogWarning("Could not verify Arr import history for {Category} and {Hash}", category, torrent.Hash);
             return false;
         }
     }
@@ -172,311 +154,16 @@ public class ArrImportService : IArrImportService
         }
     }
 
-    private async Task<ImportResult> TriggerRadarrImportAsync(
-        ArrInstanceConfig config,
-        string hash,
-        string contentPath,
-        CancellationToken cancellationToken)
-    {
-        var client = new RadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
-
-        var importMode = ResolveImportMode(config, _config.Settings);
-        var response = await client.TriggerDownloadedMoviesScanAsync(
-            contentPath, hash, importMode, cancellationToken);
-
-        if (response != null)
-        {
-            _logger.LogInformation("Triggered Radarr import command {CommandId} for {Path}",
-                response.Id, contentPath);
-
-            return new ImportResult
-            {
-                Success = true,
-                Message = $"Radarr import command {response.Id} queued",
-                CommandId = response.Id
-            };
-        }
-
-        return new ImportResult
-        {
-            Success = false,
-            Message = "Failed to trigger Radarr import"
-        };
-    }
-
-    private async Task<ImportResult> TriggerSonarrImportAsync(
-        ArrInstanceConfig config,
-        string hash,
-        string contentPath,
-        CancellationToken cancellationToken)
-    {
-        var client = new SonarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
-
-        var importMode = ResolveImportMode(config, _config.Settings);
-        var response = await client.TriggerDownloadedEpisodesScanAsync(
-            contentPath, hash, importMode, cancellationToken);
-
-        if (response != null)
-        {
-            _logger.LogInformation("Triggered Sonarr import command {CommandId} for {Path}",
-                response.Id, contentPath);
-
-            return new ImportResult
-            {
-                Success = true,
-                Message = $"Sonarr import command {response.Id} queued",
-                CommandId = response.Id
-            };
-        }
-
-        return new ImportResult
-        {
-            Success = false,
-            Message = "Failed to trigger Sonarr import"
-        };
-    }
-
-    private async Task<ImportResult> TriggerLidarrImportAsync(
-        ArrInstanceConfig config,
-        string hash,
-        string contentPath,
-        CancellationToken cancellationToken)
-    {
-        var client = new LidarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
-
-        var importMode = ResolveImportMode(config, _config.Settings);
-        var response = await client.TriggerDownloadedAlbumsScanAsync(
-            contentPath, hash, importMode, cancellationToken);
-
-        if (response != null)
-        {
-            _logger.LogInformation("Triggered Lidarr import command {CommandId} for {Path}",
-                response.Id, contentPath);
-
-            return new ImportResult
-            {
-                Success = true,
-                Message = $"Lidarr import command {response.Id} queued",
-                CommandId = response.Id
-            };
-        }
-
-        return new ImportResult
-        {
-            Success = false,
-            Message = "Failed to trigger Lidarr import"
-        };
-    }
-
-    private async Task<ImportResult> TriggerReadarrImportAsync(
-        ArrInstanceConfig config,
-        string hash,
-        string contentPath,
-        CancellationToken cancellationToken)
-    {
-        var client = new ReadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
-
-        var importMode = ResolveImportMode(config, _config.Settings);
-        var response = await client.TriggerDownloadedBooksScanAsync(
-            contentPath, hash, importMode, cancellationToken);
-
-        if (response != null)
-        {
-            _logger.LogInformation("Triggered Readarr import command {CommandId} for {Path}",
-                response.Id, contentPath);
-
-            return new ImportResult
-            {
-                Success = true,
-                Message = $"Readarr import command {response.Id} queued",
-                CommandId = response.Id
-            };
-        }
-
-        return new ImportResult
-        {
-            Success = false,
-            Message = "Failed to trigger Readarr import"
-        };
-    }
-
     public async Task MarkAsImportedAsync(string instanceId, string hash, IEnumerable<string> tags, CancellationToken cancellationToken = default)
     {
+        using var failureObservation = FailureObservation.Begin();
         var client = _qbitManager.GetClient(instanceId);
         if (client == null || !client.Capabilities.Tags) return;
-        var tagList = tags.ToList();
-        if (tagList.Count == 0) tagList.Add("qbitrr-imported");
+        var tagList = tags.SelectMany(TorrentTags.Split).Select(TorrentTags.Canonical).ToList();
+        if (tagList.Count == 0) tagList.Add(TorrentTags.Imported);
         if (!await client.CreateTagsAsync(tagList, cancellationToken)
             || !await client.AddTagsAsync([hash], tagList, cancellationToken))
             _logger.LogWarning("Could not add import tags to torrent {Hash} on {Instance}", hash, instanceId);
-    }
-
-    /// <summary>
-    /// Check if a torrent's custom format score is unmet.
-    /// Matches qBitrr's custom_format_unmet_check (arss.py:6255-6324).
-    /// </summary>
-    public async Task<bool> IsCustomFormatUnmetAsync(string hash, string category, CancellationToken cancellationToken = default)
-    {
-        using var scope = _logger.BeginScope(new Dictionary<string, object>
-        {
-            ["Operation"] = "CustomFormatCheck",
-            ["TorrentHash"] = hash,
-            ["TorrentCategory"] = category
-        });
-        var target = _config.ArrInstances.FirstOrDefault(p =>
-            p.Value.Category.Equals(category, StringComparison.OrdinalIgnoreCase));
-        var arrInstance = target.Value;
-
-        if (arrInstance == null || !arrInstance.Search.CustomFormatUnmetSearch)
-        {
-            _logger.LogDebug("Custom format check skipped: instanceFound={Found}; enabled={Enabled}", arrInstance != null, arrInstance?.Search.CustomFormatUnmetSearch);
-            return false;
-        }
-
-        try
-        {
-            var downloadId = hash.ToUpperInvariant();
-
-            var unmet = arrInstance.Type.ToLower() switch
-            {
-                "radarr" => await CheckRadarrCfUnmetAsync(arrInstance, downloadId, cancellationToken),
-                "sonarr" => await CheckSonarrCfUnmetAsync(arrInstance, downloadId, cancellationToken),
-                "lidarr" => await CheckLidarrCfUnmetAsync(arrInstance, downloadId, cancellationToken),
-                "readarr" => await CheckReadarrCfUnmetAsync(arrInstance, downloadId, cancellationToken),
-                _ => false
-            };
-            _logger.LogDebug("Custom format decision: type={Type}; unmet={Unmet}; forceMinimum={ForceMinimum}; searchBySeries={SearchBySeries}",
-                arrInstance.Type, unmet, arrInstance.Search.ForceMinimumCustomFormat, arrInstance.Search.SearchBySeries);
-            return unmet;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Error checking custom format for torrent {Hash}", hash);
-            return false;
-        }
-    }
-
-    private async Task<bool> CheckRadarrCfUnmetAsync(ArrInstanceConfig config, string downloadId, CancellationToken ct)
-    {
-        var client = new RadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
-        var queue = await client.GetAllQueueAsync(ct: ct);
-        var record = queue.FirstOrDefault(r =>
-            string.Equals(r.DownloadId, downloadId, StringComparison.OrdinalIgnoreCase));
-
-        if (record?.CustomFormatScore == null || record.MovieId == null)
-        {
-            _logger.LogDebug("Custom format check skipped: matchingQueueRow={Found}; queueScore={Score}; movieId={MediaId}", record != null, record?.CustomFormatScore, record?.MovieId);
-            return false;
-        }
-
-        var arrName = _config.ArrInstances.FirstOrDefault(kv =>
-            kv.Value == config).Key ?? "";
-
-        var modelEntry = await _dbContext.Movies.AsNoTracking()
-            .FirstOrDefaultAsync(m => m.ArrId == record.MovieId && m.ArrInstance == arrName, ct);
-
-        if (modelEntry == null)
-        {
-            _logger.LogDebug("Custom format check skipped: no synchronized catalog row for matching queue item");
-            return false;
-        }
-
-        if (modelEntry.MovieFileId != 0)
-        {
-            var cfUnmet = record.CustomFormatScore < (modelEntry.CustomFormatScore ?? 0);
-            if (config.Search.ForceMinimumCustomFormat)
-                cfUnmet = cfUnmet && record.CustomFormatScore < (modelEntry.MinCustomFormatScore ?? 0);
-            _logger.LogTrace("Custom format comparison: queued={Queued}; existing={Existing}; minimum={Minimum}; fileId={FileId}; unmet={Unmet}",
-                record.CustomFormatScore, modelEntry.CustomFormatScore ?? 0, modelEntry.MinCustomFormatScore ?? 0, modelEntry.MovieFileId, cfUnmet);
-            return cfUnmet;
-        }
-
-        _logger.LogDebug("Custom format check skipped: movie has no existing file; movieId={MediaId}", record.MovieId);
-        return false;
-    }
-
-    private async Task<bool> CheckSonarrCfUnmetAsync(ArrInstanceConfig config, string downloadId, CancellationToken ct)
-    {
-        var client = new SonarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
-        var queue = await client.GetAllQueueAsync(ct: ct);
-        var records = queue.Where(r =>
-            string.Equals(r.DownloadId, downloadId, StringComparison.OrdinalIgnoreCase) &&
-            r.CustomFormatScore.HasValue).ToList();
-
-        if (records.Count == 0)
-        {
-            _logger.LogDebug("Custom format check skipped: no matching queue rows with a score");
-            return false;
-        }
-        foreach (var record in records)
-            _logger.LogTrace("Custom format queue input: score={Score}; seriesId={SeriesId}; episodeIds={EpisodeIds}", record.CustomFormatScore, record.SeriesId, string.Join(",", record.EpisodeIds));
-
-        var arrName = _config.ArrInstances.FirstOrDefault(kv =>
-            kv.Value == config).Key ?? "";
-
-        if (config.Search.SearchBySeries.Equals("series", StringComparison.OrdinalIgnoreCase))
-        {
-            if (!config.Search.ForceMinimumCustomFormat)
-            {
-                _logger.LogDebug("Custom format check skipped: series search requires ForceMinimumCustomFormat");
-                return false;
-            }
-
-            var seriesIds = records.Where(r => r.SeriesId.HasValue)
-                .Select(r => r.SeriesId!.Value).Distinct().ToList();
-            var series = await _dbContext.Series.AsNoTracking()
-                .Where(s => s.ArrInstance == arrName && seriesIds.Contains(s.ArrId))
-                .ToListAsync(ct);
-            foreach (var row in series)
-                _logger.LogTrace("Custom format catalog input: seriesId={MediaId}; minimum={Minimum}", row.ArrId, row.MinCustomFormatScore ?? 0);
-            return records.Any(r => r.SeriesId.HasValue &&
-                series.Any(s => s.ArrId == r.SeriesId.Value &&
-                    r.CustomFormatScore!.Value < (s.MinCustomFormatScore ?? 0)));
-        }
-
-        var episodeIds = records.SelectMany(r => r.EpisodeIds).Distinct().ToList();
-        var episodes = await _dbContext.Episodes.AsNoTracking()
-            .Where(e => episodeIds.Contains(e.ArrId) && e.ArrInstance == arrName && e.EpisodeFileId > 0)
-            .ToListAsync(ct);
-        foreach (var row in episodes)
-            _logger.LogTrace("Custom format catalog input: episodeId={MediaId}; existing={Existing}; minimum={Minimum}; fileId={FileId}", row.ArrId, row.CustomFormatScore ?? 0, row.MinCustomFormatScore ?? 0, row.EpisodeFileId);
-        return records.Any(r => episodes.Any(e => r.EpisodeIds.Contains(e.ArrId) &&
-            r.CustomFormatScore!.Value < (e.CustomFormatScore ?? 0) &&
-            (!config.Search.ForceMinimumCustomFormat ||
-                r.CustomFormatScore.Value < (e.MinCustomFormatScore ?? 0))));
-    }
-
-    private async Task<bool> CheckLidarrCfUnmetAsync(ArrInstanceConfig config, string downloadId, CancellationToken ct)
-    {
-        var client = new LidarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
-        var queue = await client.GetAllQueueAsync(ct: ct);
-        var record = queue.FirstOrDefault(r =>
-            string.Equals(r.DownloadId, downloadId, StringComparison.OrdinalIgnoreCase));
-
-        if (record?.CustomFormatScore == null || record.AlbumId == null)
-        {
-            _logger.LogDebug("Custom format check skipped: matchingQueueRow={Found}; queueScore={Score}; albumId={MediaId}", record != null, record?.CustomFormatScore, record?.AlbumId);
-            return false;
-        }
-
-        var arrName = _config.ArrInstances.FirstOrDefault(kv =>
-            kv.Value == config).Key ?? "";
-
-        var modelEntry = await _dbContext.Albums.AsNoTracking()
-            .FirstOrDefaultAsync(a => a.ArrId == record.AlbumId && a.ArrInstance == arrName, ct);
-
-        if (modelEntry == null)
-        {
-            _logger.LogDebug("Custom format check skipped: no synchronized catalog row for matching queue item");
-            return false;
-        }
-
-        var cfUnmet = record.CustomFormatScore < (modelEntry.CustomFormatScore ?? 0);
-        if (config.Search.ForceMinimumCustomFormat)
-            cfUnmet = cfUnmet && record.CustomFormatScore < (modelEntry.MinCustomFormatScore ?? 0);
-        _logger.LogTrace("Custom format comparison: queued={Queued}; existing={Existing}; minimum={Minimum}; unmet={Unmet}",
-            record.CustomFormatScore, modelEntry.CustomFormatScore ?? 0, modelEntry.MinCustomFormatScore ?? 0, cfUnmet);
-        return cfUnmet;
     }
 
     /// <summary>
@@ -485,6 +172,7 @@ public class ArrImportService : IArrImportService
     /// </summary>
     public async Task<bool> BlocklistAndReSearchAsync(string hash, string category, CancellationToken cancellationToken = default)
     {
+        using var failureObservation = FailureObservation.Begin();
         using var scope = _logger.BeginScope(new Dictionary<string, object>
         {
             ["Operation"] = "BlocklistReplacement",
@@ -527,7 +215,7 @@ public class ArrImportService : IArrImportService
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            await ObserveAsync("replacement", category, hash, false, cancellationToken, DiagnosticText.Error(ex));
+            await ObserveAsync("replacement", category, hash, false, cancellationToken, DiagnosticText.Error(ex), error: ex);
             _logger.LogError(ex, "Error blocklisting torrent {Hash} in {Category}", hash, category);
             return false;
         }
@@ -666,43 +354,26 @@ public class ArrImportService : IArrImportService
         return null;
     }
 
-    private async Task<bool> CheckReadarrCfUnmetAsync(ArrInstanceConfig config, string downloadId, CancellationToken ct)
-    {
-        var client = new ReadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
-        var queue = await client.GetAllQueueAsync(ct: ct);
-        var record = queue.FirstOrDefault(r =>
-            string.Equals(r.DownloadId, downloadId, StringComparison.OrdinalIgnoreCase));
-
-        if (record?.CustomFormatScore == null || record.BookId == null)
-        {
-            _logger.LogDebug("Custom format check skipped: matchingQueueRow={Found}; queueScore={Score}; bookId={MediaId}", record != null, record?.CustomFormatScore, record?.BookId);
-            return false;
-        }
-
-        var arrName = _config.ArrInstances.FirstOrDefault(kv =>
-            kv.Value == config).Key ?? "";
-
-        var modelEntry = await _dbContext.Books.AsNoTracking()
-            .FirstOrDefaultAsync(b => b.ArrId == record.BookId && b.ArrInstance == arrName, ct);
-
-        if (modelEntry == null)
-        {
-            _logger.LogDebug("Custom format check skipped: no synchronized book catalog row");
-            return false;
-        }
-
-        var cfUnmet = record.CustomFormatScore < (modelEntry.CustomFormatScore ?? 0);
-        if (config.Search.ForceMinimumCustomFormat)
-            cfUnmet = cfUnmet && record.CustomFormatScore < (modelEntry.MinCustomFormatScore ?? 0);
-        _logger.LogTrace("Custom format comparison: queued={Queued}; existing={Existing}; minimum={Minimum}; unmet={Unmet}",
-            record.CustomFormatScore, modelEntry.CustomFormatScore ?? 0, modelEntry.MinCustomFormatScore ?? 0, cfUnmet);
-        return cfUnmet;
-    }
-
     /// <summary>
-    /// Per-Arr <c>ImportMode</c> wins; otherwise <see cref="SettingsConfig.ImportMode"/>; otherwise Auto.
+    /// Preserve source files until HnR clearance permits the configured import mode.
     /// Null/blank means the per-Arr TOML key was omitted — use Settings, not Auto.
     /// </summary>
+    internal async Task<string> ResolveProtectedImportModeAsync(TorrentInfo torrent, ArrInstanceConfig instance, CancellationToken ct)
+    {
+        var mode = ResolveImportMode(instance, _config.Settings);
+        if (instance.Torrent.RescueBlockedImports || mode.Equals("Copy", StringComparison.OrdinalIgnoreCase) || _seedingService == null)
+            return "Copy";
+        try
+        {
+            return await _seedingService.HnrAllowsDeleteAsync(torrent, "import source preservation", ct) ? mode : "Copy";
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Import will preserve source files for {Hash}: tracker clearance is unavailable", torrent.Hash);
+            return "Copy";
+        }
+    }
+
     internal static string ResolveImportMode(ArrInstanceConfig instance, SettingsConfig settings)
     {
         var perArr = instance.ImportMode?.Trim();

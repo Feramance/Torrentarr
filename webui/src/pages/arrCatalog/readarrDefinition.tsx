@@ -184,7 +184,7 @@ const READARR_INSTANCE_COLUMNS: AppColumnDef<ReadarrInstanceRow>[] = [
   },
   {
     id: "reason",
-    header: "Reason",
+    header: "Search reason",
     cell: ({ row }) => {
       const a = row.original.author as Record<string, unknown>;
       const reason =
@@ -238,7 +238,7 @@ export const READARR_DEFINITION: ArrCatalogDefinition<
   arrType: "readarr",
   searchPlaceholder: "Filter authors",
   initialFilters: { onlyMissing: false, reasonFilter: "all" },
-  filterControls: createStandardArrFilters<ReadarrFilters>("All Authors"),
+  filterControls: createStandardArrFilters<ReadarrFilters>("All authors"),
   aggregate: {
     basePageSize: READARR_PAGE_SIZE,
     initialRollup: READARR_INITIAL_ROLLUP,
@@ -281,7 +281,7 @@ export const READARR_DEFINITION: ArrCatalogDefinition<
       const seen = new Set(prev.seenInstances);
       seen.add(instKey);
       return {
-        authors: prev.authors + (response.total ?? 0),
+        authors: prev.authors + (response.author_total ?? response.total ?? 0),
         available: prev.available + (counts.available ?? 0),
         monitored: prev.monitored + (counts.monitored ?? 0),
         missing: prev.missing + (counts.missing ?? 0),
@@ -359,19 +359,11 @@ export const READARR_DEFINITION: ArrCatalogDefinition<
           total: response.total ?? rows.length,
         };
       },
-      isCatalogEmpty: (response) => {
-        const rows = response.authors ?? [];
-        const total = response.total ?? 0;
-        if (rows.length === 0 && total === 0) {
-          return true;
-        }
-        return (
-          total === 0 &&
-          (response.book_total ?? 0) === 0 &&
-          (response.counts?.monitored ?? 0) === 0 &&
-          (response.counts?.available ?? 0) === 0
-        );
-      },
+      isCatalogEmpty: (response) =>
+        (response.author_total ??
+          response.total ??
+          response.authors?.length ??
+          0) === 0,
       keepAllPages: false,
       errorMessage: (category) => `Failed to load ${category} authors`,
     }),
@@ -439,7 +431,6 @@ export const READARR_DEFINITION: ArrCatalogDefinition<
       | undefined;
     return String(a?.["name"] ?? extras.authorId ?? "Author");
   },
-  getModalMaxWidth: () => 720,
   renderModalBody: ({ extras }) => {
     const authorId = Number(extras.authorId ?? 0);
     return (
@@ -471,9 +462,7 @@ interface ReadarrAggregateBodyProps {
   readonly aggregatePageSize: number;
   readonly summary: ArrCatalogSummary;
   readonly lastUpdated: string | null;
-  readonly isAggFiltered: boolean;
   readonly onPageChange: (page: number) => void;
-  readonly onRefresh: () => void;
   readonly onRowSelect: (row: ReadarrAggRow) => void;
   readonly browseMode: "list" | "icon";
   readonly iconGridRef: RefCallback<HTMLElement | null>;
@@ -493,9 +482,7 @@ function ReadarrAggregateBody({
   aggregatePageSize,
   summary,
   lastUpdated,
-  isAggFiltered,
   onPageChange,
-  onRefresh,
   onRowSelect,
   browseMode,
   iconGridRef,
@@ -525,6 +512,9 @@ function ReadarrAggregateBody({
           ) : null}
           <div className="arr-movie-tile__title">{name}</div>
           {readarrAuthorTileStats(author)}
+          <div className="arr-movie-tile__quality">
+            {String(author?.["qualityProfileName"] || "—")}
+          </div>
         </ArrCatalogIconTile>
       );
     },
@@ -535,51 +525,21 @@ function ReadarrAggregateBody({
   const effectiveLoading = loading || waitingForStableEmpty;
   const summaryLine = (
     <>
-      Author grid below: one tile or row per author (same idea as Lidarr
-      artists). Book figures are catalog rollups, not the browse rows.{" "}
-      {lastUpdated ? `(updated ${lastUpdated})` : ""}
-      <br />
-      <strong>Authors in catalog:</strong>{" "}
-      {summary.total.toLocaleString(undefined, { maximumFractionDigits: 0 })} •{" "}
-      <strong>Book catalog — available:</strong>{" "}
-      {summary.available.toLocaleString(undefined, {
-        maximumFractionDigits: 0,
-      })}{" "}
-      • <strong>Monitored:</strong>{" "}
-      {summary.monitored.toLocaleString(undefined, {
-        maximumFractionDigits: 0,
-      })}{" "}
-      • <strong>Missing:</strong>{" "}
-      {summary.missing.toLocaleString(undefined, { maximumFractionDigits: 0 })}
-      {typeof summary.rollupTotalBooksHint === "number" ? (
-        <>
-          {" "}
-          • <strong>Book rows (SQLite):</strong>{" "}
-          {summary.rollupTotalBooksHint.toLocaleString(undefined, {
-            maximumFractionDigits: 0,
-          })}
-        </>
-      ) : null}
-      {isAggFiltered && total < summary.total ? (
-        <>
-          {" "}
-          • <strong>Filtered authors:</strong>{" "}
-          {total.toLocaleString(undefined, { maximumFractionDigits: 0 })}
-        </>
-      ) : null}
+      <strong>Authors:</strong> {total.toLocaleString()}
+      {total < summary.total && ` of ${summary.total.toLocaleString()}`}
+      {lastUpdated && <span className="hint"> · Updated {lastUpdated}</span>}
     </>
   );
 
   const showCatalogEmptyHint =
     !effectiveLoading &&
     total === 0 &&
-    summary.monitored === 0 &&
+    summary.total === 0 &&
     instanceCount > 0;
 
   return (
     <ArrCatalogStandardBody
       summaryLine={summaryLine}
-      onRefresh={onRefresh}
       loading={effectiveLoading}
       loadingHint={`Loading ${arrTypeLabel("readarr")} library…`}
       emptyOrder="syncFirst"
@@ -648,7 +608,6 @@ function ReadarrInstanceBody({
   showCatalogEmptyHint,
   onRowSelect,
   setPage,
-  refresh,
 }: ReadarrInstanceBodyProps): JSX.Element {
   const columns = READARR_INSTANCE_COLUMNS;
   const renderIconTile = useCallback(
@@ -666,6 +625,9 @@ function ReadarrInstanceBody({
         >
           <div className="arr-movie-tile__title">{name}</div>
           {readarrAuthorTileStats(author)}
+          <div className="arr-movie-tile__quality">
+            {String(author?.["qualityProfileName"] || "—")}
+          </div>
         </ArrCatalogIconTile>
       );
     },
@@ -675,16 +637,14 @@ function ReadarrInstanceBody({
   const effectiveLoading = loading || waitingForStableEmpty;
   const summaryLine = (
     <>
-      <strong>Authors:</strong>{" "}
-      {totalItems.toLocaleString(undefined, { maximumFractionDigits: 0 })}
-      {lastUpdated ? ` (updated ${lastUpdated})` : ""}
+      <strong>Authors:</strong> {totalItems.toLocaleString()}
+      {lastUpdated && <span className="hint"> · Updated {lastUpdated}</span>}
     </>
   );
 
   return (
     <ArrCatalogStandardBody
       summaryLine={summaryLine}
-      onRefresh={refresh}
       loading={effectiveLoading}
       loadingHint="Loading…"
       emptyOrder="syncFirst"

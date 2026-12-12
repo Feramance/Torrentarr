@@ -1,3 +1,5 @@
+using Torrentarr.Core.Models;
+
 namespace Torrentarr.Core.Services;
 
 /// <summary>Category arguments are resolved owner categories, not raw client subcategories.</summary>
@@ -9,14 +11,26 @@ public interface IArrImportService
         string category,
         CancellationToken cancellationToken = default);
 
-    Task<bool> IsImportedAsync(string hash, string category, DateTimeOffset historySince, CancellationToken cancellationToken = default);
+    Task<ImportResult> TriggerImportAsync(TorrentInfo torrent, string category, CancellationToken cancellationToken = default)
+        => TriggerImportAsync(torrent.Hash, torrent.ContentPath, category, cancellationToken);
+
+    Task<bool> IsImportedAsync(TorrentInfo torrent, string category, DateTimeOffset historySince, CancellationToken cancellationToken = default);
+
+    Task ParkFailedTorrentAsync(TorrentInfo torrent, string category, bool blocklist, bool replace,
+        CancellationToken ct = default) => Task.CompletedTask;
+
+    Task ReconcileFailedTorrentMovesAsync(string category, CancellationToken ct = default) => Task.CompletedTask;
+
+    Task ReconcileImportRescuesAsync(string category, CancellationToken ct = default) => Task.CompletedTask;
+
+    Task<ImportRescueOutcome> TryRescueImportAsync(TorrentInfo torrent, string category, CancellationToken ct = default)
+        => Task.FromResult(ImportRescueOutcome.NotApplicable);
 
     Task MarkAsImportedAsync(string instanceId, string hash, IEnumerable<string> tags, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Check if a torrent's custom format score is unmet per Arr queue data.
-    /// Matches qBitrr's custom_format_unmet_check (arss.py:6255-6324).
-    /// Returns true if the torrent should be deleted due to unmet CF requirements.
+    /// Check whether an Arr queue score fails an applicable custom-format threshold.
+    /// A failed score is a removal candidate that still requires fresh evidence and policy checks.
     /// </summary>
     Task<bool> IsCustomFormatUnmetAsync(string hash, string category, CancellationToken cancellationToken = default);
 
@@ -28,9 +42,12 @@ public interface IArrImportService
     Task<bool> BlocklistAndReSearchAsync(string hash, string category, CancellationToken cancellationToken = default);
 }
 
+public enum ImportRescueOutcome { NotApplicable, Pending, Confirmed, Unconfirmed }
+
 public class ImportResult
 {
     public bool Success { get; set; }
+    public bool Deferred { get; set; }
     public string Message { get; set; } = "";
     public int? CommandId { get; set; }
 }

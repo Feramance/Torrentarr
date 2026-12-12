@@ -1,6 +1,14 @@
+import { EmptyState } from "../components/EmptyState";
+import { LiveSwitch } from "../components/LiveSwitch";
+import {
+  LoadingState,
+  RefreshButton,
+  ViewError,
+} from "../components/ViewFeedback";
 import {
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -23,14 +31,15 @@ import { isDarkTheme } from "../utils/theme";
 import { useInterval } from "../hooks/useInterval";
 import { IconImage } from "../components/IconImage";
 import { CopyButton } from "../components/CopyButton";
+import type { NavigateTabDetail } from "../utils/navigateTab";
 import Select from "react-select";
 import { getSelectStyles } from "../config/reactSelectTheme";
 import RefreshIcon from "../icons/refresh-arrow.svg";
 import DownloadIcon from "../icons/download.svg";
-import LiveIcon from "../icons/live-streaming.svg";
 
 interface LogsViewProps {
   active: boolean;
+  relatedLogs?: NavigateTabDetail["relatedLogs"];
 }
 
 type LiveTransport = "sse" | "poll";
@@ -81,7 +90,7 @@ function lineMatchesLevel(line: string, levels: Set<string>): boolean {
   return levels.size === 0 || levels.has(logLevel(line) ?? "");
 }
 
-export function LogsView({ active }: LogsViewProps): JSX.Element {
+export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
   const [pageVisible, setPageVisible] = useState(!document.hidden);
   useEffect(() => {
     const changed = () => setPageVisible(!document.hidden);
@@ -99,6 +108,9 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
   const [forcePoll, setForcePoll] = useState(false);
   const [offsetFromEnd, setOffsetFromEnd] = useState(0);
   const [loadingList, setLoadingList] = useState(false);
+  const [listError, setListError] = useState("");
+  const [contentError, setContentError] = useState("");
+  const [searchError, setSearchError] = useState("");
   const [loadingContent, setLoadingContent] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [hasMoreAbove, setHasMoreAbove] = useState(true);
@@ -109,6 +121,31 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
   const [searchMatches, setSearchMatches] = useState<LogSearchMatch[]>([]);
   const [searchTruncated, setSearchTruncated] = useState(false);
   const [showSearchPanel, setShowSearchPanel] = useState(false);
+  const [dismissedRelated, setDismissedRelated] =
+    useState<NavigateTabDetail["relatedLogs"]>();
+  const related = relatedLogs !== dismissedRelated ? relatedLogs : undefined;
+  const [relatedResult, setRelatedResult] = useState<{
+    request: NonNullable<typeof relatedLogs>;
+    matches?: LogSearchMatch[];
+    truncated?: boolean;
+    error?: boolean;
+  }>();
+  const relatedFile = useMemo(() => {
+    if (!related) return undefined;
+    const prefix = related.stream + "-";
+    const streamFiles = files
+      .filter(
+        (file) =>
+          file.startsWith(prefix) &&
+          /^\d{8}(?:_\d{3,})?\.log$/.test(file.slice(prefix.length)),
+      )
+      .sort();
+    const day = related.startedAt?.slice(0, 10).replaceAll("-", "");
+    return (
+      streamFiles.find((file) => file === `${prefix}${day}.log`) ??
+      streamFiles.at(-1)
+    );
+  }, [related, files]);
   const [pendingScrollLine, setPendingScrollLine] = useState<number | null>(
     null,
   );
@@ -137,6 +174,19 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
   const isDark = isDarkTheme(theme);
   const selectStyles = useMemo(() => getSelectStyles(isDark), [isDark]);
   const [lazyLogEpoch, setLazyLogEpoch] = useState(0);
+  const loadedSearchLabel = useId();
+  const labelLoadedSearch = useCallback(
+    (viewer: HTMLDivElement | null) => {
+      // The viewer's search options do not expose its input label.
+      const input = viewer?.querySelector<HTMLInputElement>(
+        ".react-lazylog-searchbar-input",
+      );
+      if (!input) return;
+      input.id = `${loadedSearchLabel}-input`;
+      input.setAttribute("aria-labelledby", loadedSearchLabel);
+    },
+    [loadedSearchLabel],
+  );
   const prevActiveRef = useRef(active);
 
   if (selectedRef.current !== selected) {
@@ -213,38 +263,35 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
     [],
   );
 
-  const loadList = useCallback(
-    async (background = false) => {
-      if (!background) setLoadingList(true);
-      try {
-        const data = await getLogs();
-        const list = (data.files ?? []).map((file) =>
-          typeof file === "string" ? file : file.name,
-        );
-        setFiles(list);
-        if (list.length) {
-          setSelected((prev) => {
-            const aggregate = newestAggregate(list);
-            if (followAggregateRef.current && aggregate) return aggregate;
-            if (prev && list.includes(prev)) {
-              return prev;
-            }
-            return (
-              aggregate ?? list.find((file) => file === "All.log") ?? list[0]
-            );
-          });
-        } else {
-          setSelected("");
-        }
-      } catch (error) {
-        if (!background)
-          push(describeError(error, "Failed to refresh log list"), "error");
-      } finally {
-        if (!background) setLoadingList(false);
+  const loadList = useCallback(async (background = false) => {
+    if (!background) setLoadingList(true);
+    try {
+      const data = await getLogs();
+      const list = (data.files ?? []).map((file) =>
+        typeof file === "string" ? file : file.name,
+      );
+      setFiles(list);
+      setListError("");
+      if (list.length) {
+        setSelected((prev) => {
+          const aggregate = newestAggregate(list);
+          if (followAggregateRef.current && aggregate) return aggregate;
+          if (prev && list.includes(prev)) {
+            return prev;
+          }
+          return (
+            aggregate ?? list.find((file) => file === "All.log") ?? list[0]
+          );
+        });
+      } else {
+        setSelected("");
       }
-    },
-    [push],
-  );
+    } catch (error) {
+      setListError(describeError(error, "Failed to refresh log list"));
+    } finally {
+      if (!background) setLoadingList(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (!active) return;
@@ -254,6 +301,40 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
     return () => window.clearTimeout(id);
   }, [active, loadList]);
 
+  useEffect(() => {
+    if (!active || !related || !relatedFile) return;
+    let current = true;
+    const id = window.setTimeout(() => {
+      followAggregateRef.current = false;
+      setSelected(relatedFile);
+      if (!related.runId) return;
+      void searchLogs(
+        relatedFile,
+        `\\| Operation\\[${related.operation ?? "MaintenanceRun"}\\] \\| CycleId\\[${related.runId}\\](?: \\||$)`,
+        {
+          regex: true,
+          caseSensitive: true,
+          includeRotated: true,
+          includeDates: true,
+          context: 2,
+        },
+      ).then(
+        (result) =>
+          current &&
+          setRelatedResult({
+            request: related,
+            matches: result.matches,
+            truncated: result.truncated,
+          }),
+        () => current && setRelatedResult({ request: related, error: true }),
+      );
+    }, 0);
+    return () => {
+      current = false;
+      window.clearTimeout(id);
+    };
+  }, [active, related, relatedFile]);
+
   const fetchTail = useCallback(
     async (showLoading: boolean = false) => {
       if (!selected) return;
@@ -261,6 +342,7 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
       closeStream();
       setTailReady(0);
       if (showLoading) setLoadingContent(true);
+      setContentError("");
       try {
         const pending = pendingMatchRef.current;
         if (pending && pending.file === selected) {
@@ -299,7 +381,7 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
         if (selectedRef.current !== selected || windowEpoch.current !== epoch)
           return;
         setTailReady(0);
-        push(describeError(error, `Failed to read ${selected}`), "error");
+        setContentError(describeError(error, `Failed to read ${selected}`));
       } finally {
         if (
           showLoading &&
@@ -309,7 +391,7 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
           setLoadingContent(false);
       }
     },
-    [selected, applyPayload, push, closeStream],
+    [selected, applyPayload, closeStream],
   );
 
   const loadMoreAbove = useCallback(async () => {
@@ -578,7 +660,7 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
     });
   }, []);
 
-  const filteredText = useMemo(() => {
+  const filteredLines = useMemo(() => {
     let currentLevel: string | undefined;
     const filtered = lines.filter((line) => {
       currentLevel = logLevel(line) ?? currentLevel;
@@ -589,13 +671,15 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
           : lineMatchesLevel(line, levelFilters))
       );
     });
-    return filtered.join("\n");
+    return filtered;
   }, [lines, levelFilters]);
+  const filteredText = filteredLines.join("\n");
 
   const runServerSearch = useCallback(async () => {
     if (!selected || !searchQuery.trim()) return;
     const epoch = windowEpoch.current;
     setSearching(true);
+    setSearchError("");
     setShowSearchPanel(true);
     try {
       const result = await searchLogs(selected, searchQuery, {
@@ -607,15 +691,13 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
         return;
       setSearchMatches(result.matches);
       setSearchTruncated(result.truncated);
-      if (result.matches.length === 0) {
-        push("No matches found", "info");
-      }
     } catch (error) {
-      push(describeError(error, "Search failed"), "error");
+      if (selectedRef.current === selected && windowEpoch.current === epoch)
+        setSearchError(describeError(error, "Search failed"));
     } finally {
       setSearching(false);
     }
-  }, [selected, searchQuery, includeRotated, push]);
+  }, [selected, searchQuery, includeRotated]);
 
   const openSearchMatch = useCallback(
     async (match: LogSearchMatch) => {
@@ -652,29 +734,29 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
     [selected, applyPayload, closeStream, push],
   );
 
-  const liveButtonLabel = liveUpdates
-    ? atTailWindow
-      ? "Live"
-      : "Paused"
-    : "Paused";
-
   const viewerText = useMemo(
     () => colourLog(filteredText || " ", isDark),
     [filteredText, isDark],
   );
 
+  const correlation =
+    relatedResult?.request === related ? relatedResult : undefined;
+  const displayedMatches = related?.runId
+    ? correlation?.matches ?? []
+    : searchMatches;
   return (
     <section className="card logs-view" aria-label="Logs">
       <div className="card-body logs-view__body">
-        <div className="logs-toolbar">
+        <div className="logs-toolbar page-toolbar">
           <div className="logs-toolbar__file field">
-            <label htmlFor="logs-file-select">Log File</label>
+            <label htmlFor="logs-file-select">Log file</label>
             <Select
               inputId="logs-file-select"
               options={files.map((f) => ({ value: f, label: f }))}
               value={selected ? { value: selected, label: selected } : null}
               onChange={(option) => {
                 followAggregateRef.current = false;
+                if (related) setDismissedRelated(related);
                 const next = option?.value || "";
                 if (next !== selected) {
                   setSelected(next);
@@ -685,28 +767,18 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
             />
           </div>
           <div className="logs-toolbar__actions">
-            <button
-              type="button"
-              className={`btn ${liveUpdates ? "" : "ghost"}`}
-              onClick={() => setLiveUpdates((v) => !v)}
-              title="Toggle live updates"
-              aria-pressed={liveUpdates}
-            >
-              <IconImage src={LiveIcon} />
-              <span
-                className={`logs-live-dot ${
-                  liveUpdates && atTailWindow ? "logs-live-dot--on" : ""
-                }`}
-              />
-              {liveButtonLabel}
-            </button>
+            <LiveSwitch
+              label="Stream logs"
+              checked={liveUpdates}
+              onChange={setLiveUpdates}
+            />
             <label className="hint inline logs-toolbar__check">
               <input
                 type="checkbox"
                 checked={follow}
                 onChange={(event) => setFollow(event.target.checked)}
               />
-              <span>Follow</span>
+              <span>Follow latest</span>
             </label>
             <button
               type="button"
@@ -760,33 +832,26 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
                     disabled={loadingList}
                   >
                     <IconImage src={RefreshIcon} />
-                    Reload List
-                  </button>
-                  <button
-                    type="button"
-                    className="btn small ghost"
-                    role="menuitem"
-                    onClick={() => {
-                      handleRefreshLogs();
-                      setShowMoreMenu(false);
-                    }}
-                    disabled={!selected || loadingContent}
-                  >
-                    <IconImage src={RefreshIcon} />
-                    Refresh
+                    Reload file list
                   </button>
                 </div>
               ) : null}
             </div>
           </div>
+          <RefreshButton
+            loading={loadingContent}
+            disabled={!selected}
+            onRefresh={handleRefreshLogs}
+          />
         </div>
 
         <div className="logs-toolbar__meta hint">
           <span>{selected || "No file"}</span>
           <span>·</span>
           <span>
-            {lines.length.toLocaleString()} loaded lines
-            {levelFilters.size > 0 ? " (filtered)" : ""}
+            {levelFilters.size > 0
+              ? `${filteredLines.length.toLocaleString()} of ${lines.length.toLocaleString()} loaded lines`
+              : `${lines.length.toLocaleString()} loaded lines`}
           </span>
           {hasMoreAbove && (
             <span>
@@ -802,6 +867,23 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
           )}
         </div>
 
+        {liveUpdates && !atTailWindow && (
+          <p className="hint" role="status">
+            Streaming is paused while viewing older lines.
+          </p>
+        )}
+        {listError && (
+          <ViewError message={listError} onRetry={() => void loadList()} />
+        )}
+        {contentError && (
+          <ViewError message={contentError} onRetry={handleRefreshLogs} />
+        )}
+        {searchError && (
+          <ViewError
+            message={searchError}
+            onRetry={() => void runServerSearch()}
+          />
+        )}
         <div
           className="logs-level-chips"
           role="group"
@@ -832,61 +914,97 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
           )}
         </div>
 
-        <div className="logs-search-bar">
-          <input
-            className="logs-search-input"
-            type="search"
-            placeholder="Search log file on server…"
-            title="Server-side search across the selected log file (and rotated files if enabled). Use the viewer's find control to search loaded lines only."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                void runServerSearch();
-              }
-            }}
-            disabled={!selected}
-          />
-          <label className="hint inline logs-toolbar__check">
-            <input
-              type="checkbox"
-              checked={includeRotated}
-              onChange={(e) => setIncludeRotated(e.target.checked)}
-            />
-            <span>Include rotated</span>
-          </label>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => void runServerSearch()}
-            disabled={!selected || !searchQuery.trim() || searching}
-          >
-            {searching ? "Searching…" : "Search file"}
-          </button>
-          <button
-            type="button"
-            className="btn ghost"
-            onClick={() => setShowSearchPanel((v) => !v)}
-            disabled={searchMatches.length === 0 && !showSearchPanel}
-          >
-            {showSearchPanel ? "Hide results" : "Show results"}
-            {searchMatches.length > 0 ? ` (${searchMatches.length})` : ""}
-          </button>
-        </div>
+        {!related?.runId && (
+          <div className="logs-search-bar">
+            <label className="field toolbar-search">
+              Search file
+              <input
+                className="logs-search-input"
+                type="search"
+                placeholder="Search log file on server…"
+                title="Server-side search across the selected log file (and rotated files if enabled). Use the viewer's find control to search loaded lines only."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    void runServerSearch();
+                  }
+                }}
+                disabled={!selected}
+              />
+            </label>
+            <label className="hint inline logs-toolbar__check">
+              <input
+                type="checkbox"
+                checked={includeRotated}
+                onChange={(e) => setIncludeRotated(e.target.checked)}
+              />
+              <span>Include rotated</span>
+            </label>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => void runServerSearch()}
+              disabled={!selected || !searchQuery.trim() || searching}
+            >
+              {searching ? "Searching…" : "Search file"}
+            </button>
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => setShowSearchPanel((v) => !v)}
+              disabled={searchMatches.length === 0 && !showSearchPanel}
+            >
+              {showSearchPanel ? "Hide results" : "Show results"}
+              {searchMatches.length > 0 ? ` (${searchMatches.length})` : ""}
+            </button>
+          </div>
+        )}
 
-        {showSearchPanel && (
+        {related && (
+          <div className="actions">
+            <span role="status">
+              {loadingList
+                ? "Loading log streams…"
+                : !relatedFile
+                  ? "This log stream is unavailable or has expired."
+                  : !related.runId
+                    ? "Browsing the worker stream"
+                    : correlation?.error
+                      ? "Related log search failed."
+                      : !correlation
+                        ? related.operation === "SearchSubmission"
+                          ? "Searching for the search decision…"
+                          : "Searching for the maintenance run…"
+                        : correlation.truncated
+                          ? "The search reached its limit. Older records may be unavailable in these results."
+                          : displayedMatches.length === 0
+                            ? "No retained logs matched this run."
+                            : `${related.operation === "SearchSubmission" ? "Search decision" : "Maintenance run"} ${related.runId}`}
+            </span>
+            <button
+              type="button"
+              className="btn ghost small"
+              onClick={() => setDismissedRelated(related)}
+            >
+              Return to log browsing
+            </button>
+          </div>
+        )}
+        {(related?.runId ? displayedMatches.length > 0 : showSearchPanel) && (
           <div className="logs-search-results">
-            {searchMatches.length === 0 ? (
-              <div className="hint">No search results</div>
+            {displayedMatches.length === 0 ? (
+              !searching &&
+              !searchError && <EmptyState title="No search results" />
             ) : (
               <>
-                {searchTruncated && (
+                {!related && searchTruncated && (
                   <div className="hint logs-search-truncated">
                     Results truncated — refine your query for more precision.
                   </div>
                 )}
                 <ul className="logs-search-list">
-                  {searchMatches.map((match) => (
+                  {displayedMatches.map((match) => (
                     <li
                       key={`${match.file}:${match.line}:${match.text.slice(0, 40)}`}
                     >
@@ -911,39 +1029,30 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
         )}
 
         <div className="logs-viewer">
-          {loadingContent && (
-            <div className="logs-viewer__overlay">
-              <span className="spinner" />
-              Loading logs…
-            </div>
+          {(loadingContent || loadingList) && !lines.length && (
+            <LoadingState>Loading logs…</LoadingState>
           )}
-          {hasMoreAbove && lines.length > 0 && (
-            <div className="logs-viewer__older">
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={() => void loadMoreAbove()}
-                disabled={loadingMore}
+          {filteredLines.length > 0 ? (
+            <div
+              key={`${lazyLogEpoch}-${selected}`}
+              ref={labelLoadedSearch}
+              className="logs-viewer__lazy"
+            >
+              <label
+                className="logs-viewer__search-label"
+                id={loadedSearchLabel}
+                htmlFor={`${loadedSearchLabel}-input`}
               >
-                {loadingMore ? (
-                  <>
-                    <span className="spinner" />
-                    Loading…
-                  </>
-                ) : (
-                  "Load older logs"
-                )}
-              </button>
-            </div>
-          )}
-          {lines.length > 0 || loadingContent ? (
-            <div className="logs-viewer__lazy">
+                Find in loaded lines
+              </label>
               <LazyLog
-                key={`${lazyLogEpoch}-${selected}`}
                 text={viewerText}
                 follow={follow}
                 enableSearch
                 enableSearchNavigation
+                internacionalization={{
+                  searchBar: { searchPlaceholder: "Search text…" },
+                }}
                 caseInsensitive
                 selectableLines
                 extraLines={1}
@@ -959,10 +1068,38 @@ export function LogsView({ active }: LogsViewProps): JSX.Element {
               />
             </div>
           ) : (
-            <div className="logs-viewer__empty">
-              {selected
-                ? "This log file is empty."
-                : "Select a log file to view…"}
+            !loadingContent &&
+            !loadingList &&
+            !contentError &&
+            !listError && (
+              <EmptyState
+                title={
+                  lines.length > 0
+                    ? "No loaded lines match these filters"
+                    : selected
+                      ? "This log file is empty."
+                      : "Select a log file to view."
+                }
+              />
+            )
+          )}
+          {hasMoreAbove && lines.length > 0 && (
+            <div className="logs-viewer__older">
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => void loadMoreAbove()}
+                disabled={loadingMore}
+              >
+                {loadingMore ? (
+                  <>
+                    <span className="spinner" />
+                    Loading…
+                  </>
+                ) : (
+                  "Load older"
+                )}
+              </button>
             </div>
           )}
         </div>

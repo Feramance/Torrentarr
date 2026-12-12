@@ -1,7 +1,11 @@
 using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
+using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.DependencyInjection;
+using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 using Xunit;
 
@@ -41,10 +45,73 @@ public class ConfigurationEventAuthenticationTests(AuthEnabledWebApplicationFact
     [InlineData("/web/stats/events")]
     public async Task Events_RequireAuthentication(string endpoint)
     {
-        using var client = factory.CreateClient(new Microsoft.AspNetCore.Mvc.Testing.WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
         client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         using var response = await client.GetAsync(endpoint, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+}
+
+[Collection("HostWebCatalog")]
+public class ConfigurationEventPolicyTransitionTests
+{
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task EnablingAuthenticationClosesAnonymousStreamsAndPreservesBearerAccess(bool standalone, bool passwordSetup)
+    {
+        await using var host = standalone ? null : new TorrentarrWebApplicationFactory();
+        await using var web = standalone ? new StandaloneRadarrEndpointTests.StandaloneFactory() : null;
+        var options = new WebApplicationFactoryClientOptions { AllowAutoRedirect = false, HandleCookies = false };
+        using var anonymous = standalone ? web!.CreateClient(options) : host!.CreateClient(options);
+        using var bearer = standalone ? web!.CreateClient(options) : host!.CreateClient(options);
+        anonymous.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+
+        var services = standalone ? web!.Services : host!.Services;
+        var config = services.GetRequiredService<TorrentarrConfig>();
+        bearer.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", config.WebUI.Token);
+        var reloader = services.GetRequiredService<IConfigReloader>();
+
+        const string eventsPath = "/web/config/events";
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var anonymousResponse = await anonymous.GetAsync(eventsPath, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        using var bearerResponse = await bearer.GetAsync(eventsPath, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        anonymousResponse.EnsureSuccessStatusCode();
+        bearerResponse.EnsureSuccessStatusCode();
+
+        using var anonymousEvents = new StreamReader(await anonymousResponse.Content.ReadAsStreamAsync(timeout.Token));
+        using var bearerEvents = new StreamReader(await bearerResponse.Content.ReadAsStreamAsync(timeout.Token));
+        (await anonymousEvents.ReadLineAsync(timeout.Token)).Should().StartWith("data: ");
+        (await anonymousEvents.ReadLineAsync(timeout.Token)).Should().BeEmpty();
+        (await bearerEvents.ReadLineAsync(timeout.Token)).Should().StartWith("data: ");
+        (await bearerEvents.ReadLineAsync(timeout.Token)).Should().BeEmpty();
+
+        if (passwordSetup)
+        {
+            using var setup = await bearer.PostAsJsonAsync("/web/auth/set-password",
+                new { username = "fixture", password = "fixture-password" }, timeout.Token);
+            setup.EnsureSuccessStatusCode();
+            // The test hosts stop the file watcher. Emit a status update to exercise the still-open bearer stream.
+            reloader.Acknowledge("auth-transition-test", reloader.Revision);
+        }
+        else
+        {
+            var candidate = new ConfigurationLoader(reloader.ConfigPath).Load();
+            candidate.WebUI.AuthDisabled = false;
+            candidate.WebUI.Theme = "Dark";
+            reloader.Apply(candidate).Should().BeTrue();
+        }
+
+        (await anonymousEvents.ReadLineAsync(timeout.Token)).Should().BeNull();
+        (await bearerEvents.ReadLineAsync(timeout.Token)).Should()
+            .Contain(passwordSetup ? "auth-transition-test" : "\"theme\":\"Dark\"");
+        using var rejected = await anonymous.GetAsync(eventsPath, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        rejected.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await bearer.GetAsync("/api/config/status", timeout.Token)).StatusCode.Should().Be(HttpStatusCode.OK);
+        (await bearer.PostAsJsonAsync("/api/config", new { changes = new Dictionary<string, object>() }, timeout.Token))
+            .StatusCode.Should().Be(HttpStatusCode.OK);
     }
 }

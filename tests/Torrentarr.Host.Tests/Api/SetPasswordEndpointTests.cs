@@ -75,7 +75,13 @@ public class SetPasswordEndpointTests : IClassFixture<TorrentarrWebApplicationFa
         reset.StatusCode.Should().Be(HttpStatusCode.Forbidden);
         using var login = await client.PostAsJsonAsync("/web/login", credentials);
         login.StatusCode.Should().Be(HttpStatusCode.OK);
-        using var sessionReset = await client.PostAsJsonAsync(path, new { username = "fixture", password = "replacement-password" });
+        var session = await client.GetFromJsonAsync<JsonElement>("/web/session");
+        using var sessionRequest = new HttpRequestMessage(HttpMethod.Post, path)
+        {
+            Content = JsonContent.Create(new { username = "fixture", password = "replacement-password" })
+        };
+        sessionRequest.Headers.Add("X-CSRF-Token", session.GetProperty("csrfToken").GetString());
+        using var sessionReset = await client.SendAsync(sessionRequest);
         sessionReset.StatusCode.Should().Be(HttpStatusCode.OK);
     }
 
@@ -419,8 +425,7 @@ public class SetupRequiredTests : IClassFixture<LocalAuthNoPasswordWebApplicatio
 }
 
 /// <summary>
-/// GET /web/token when auth is disabled (AuthDisabled=true) — must return the token
-/// without any credentials, because the endpoint is not gated when auth is off.
+/// The API token requires a bearer credential even when browser auth is disabled.
 /// Uses the base (AuthDisabled=true) factory.
 /// </summary>
 [Collection("HostWeb")]
@@ -434,13 +439,11 @@ public class TokenNoAuthTests : IClassFixture<TorrentarrWebApplicationFactory>
     }
 
     [Fact]
-    public async Task GetWebToken_WithoutCredentials_WhenAuthDisabled_Returns200()
+    public async Task GetWebToken_WithoutCredentials_WhenAuthDisabled_Returns401()
     {
         _factory.SetConfigEnv();
         var client = _factory.CreateClientWithoutApiToken();
         var response = await client.GetAsync("/web/token");
-        response.StatusCode.Should().Be(HttpStatusCode.OK);
-        using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        doc.RootElement.GetProperty("token").GetString().Should().NotBeNullOrEmpty();
+        response.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
     }
 }

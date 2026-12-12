@@ -1,3 +1,4 @@
+using Torrentarr.Infrastructure.Endpoints;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Data.Sqlite;
@@ -124,6 +125,8 @@ public class TorrentarrWebApplicationFactory : WebApplicationFactory<Program>, I
                 .ToList();
             foreach (var d in hostedDescriptors)
                 services.Remove(d);
+            services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<List<TagMigrationResult>>>());
+            services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<ConfigurationRenameResult>>());
 
             // Remove the singleton ArrWorkerManager (registered separately) and replace with stub.
             services.RemoveAll<ArrWorkerManager>();
@@ -400,6 +403,23 @@ public class MultiQBitPlaceholderWebApplicationFactory : TorrentarrWebApplicatio
         UserName = "CHANGE_ME"
         Password = "CHANGE_ME"
         ManagedCategories = []
+
+        [Radarr-legacy]
+        URI = "http://radarr.example:7878"
+        APIKey = "radarr-key"
+        Category = "legacy-movies"
+        Managed = false
+
+        [Radarr-legacy.EntrySearch]
+        SearchMissing = true
+
+        [Radarr-legacy.EntrySearch.Overseerr]
+        SearchOverseerrRequests = true
+        OverseerrURI = "https://overseerr.example/proxy"
+        OverseerrAPIKey = "legacy-request-key"
+        ApprovedOnly = false
+        SkipTLSVerify = true
+        Is4K = true
         """;
 }
 
@@ -540,6 +560,9 @@ public static class CatalogTestDataSeeder
                 Monitored = true,
                 MovieFileId = 10,
                 Title = "Available",
+                CustomFormatScore = 0,
+                MinCustomFormatScore = -5,
+                CustomFormatNames = ["HDR"],
                 ArrId = 101
             },
             new Torrentarr.Infrastructure.Database.Models.MoviesFilesModel
@@ -572,6 +595,7 @@ public static class CatalogTestDataSeeder
             EntryId = 1,
             ArrInstance = instance,
             Title = "Show",
+            MinCustomFormatScore = 100,
             ArrId = 201
         });
         db.Episodes.AddRange(
@@ -582,6 +606,8 @@ public static class CatalogTestDataSeeder
                 SeriesId = 1,
                 Monitored = true,
                 EpisodeFileId = 5,
+                CustomFormatScore = -3,
+                CustomFormatNames = ["WEB"],
                 ArrId = 301
             },
             new Torrentarr.Infrastructure.Database.Models.EpisodeFilesModel
@@ -616,6 +642,9 @@ public static class CatalogTestDataSeeder
                 ArrInstance = instance,
                 ArtistId = 401,
                 Title = "Album A",
+                CustomFormatScore = 200,
+                MinCustomFormatScore = 50,
+                CustomFormatNames = [],
                 Monitored = true,
                 HasFile = true,
                 ArrId = 501
@@ -671,6 +700,9 @@ public static class CatalogTestDataSeeder
                 EntryId = 10,
                 ArrInstance = instance,
                 Title = "Dune",
+                CustomFormatScore = 300,
+                MinCustomFormatScore = 10,
+                CustomFormatNames = ["EPUB"],
                 Monitored = true,
                 HasFile = true,
                 ArrId = 801,

@@ -19,9 +19,8 @@ internal sealed class TorrentClientConfigDocument
 public class ConfigurationLoader
 {
     private const string ReleaseConfigVersion = "7.0.0";
-    private static readonly Version TrackerProtectionSchemaVersion = new(6, 20, 5);
-    private static readonly Version ExpectedSchemaVersion = Version.Parse(ReleaseConfigVersion) < TrackerProtectionSchemaVersion
-        ? TrackerProtectionSchemaVersion
+    private static readonly Version ExpectedSchemaVersion = Version.Parse(ReleaseConfigVersion) < TrackerRecoveryMigration.SchemaVersion
+        ? TrackerRecoveryMigration.SchemaVersion
         : Version.Parse(ReleaseConfigVersion);
 
     /// <summary>Expected config schema version, including migrations ahead of the last release.</summary>
@@ -195,7 +194,7 @@ public class ConfigurationLoader
 
         if (tomlTable.TryGetValue("Trackers", out var trackerRows))
             config.Trackers = ReadTrackerRows(trackerRows).Select(ParseScopedTracker).ToList();
-        if (ConfigValidationHelper.ValidateHnrModes(config) is { } hnrError)
+        if (ConfigValidationHelper.ValidateProtection(config) is { } hnrError)
             throw new InvalidDataException(hnrError);
         if (TrackerRules.Validate(config) is { } trackerError)
             throw new InvalidDataException(trackerError);
@@ -422,13 +421,18 @@ public class ConfigurationLoader
 
         if (MaintenanceSimplificationMigration.Migrate(root)) changed = true;
         if (StorageConfigMigration.Migrate(root)) changed = true;
+        if (currentVersion < TrackerRecoveryMigration.SchemaVersion && TrackerRecoveryMigration.Migrate(root)) changed = true;
 
         // Validate and fill missing config values with defaults
         if (ValidateAndFillConfig(root))
             changed = true;
 
         if (MigrateTrackerScopes(root)) changed = true;
-        if (currentVersion < TrackerProtectionSchemaVersion && MigrateTrackerProtection(root)) changed = true;
+        if (UnifiedProtectionMigration.Migrate(root, currentVersion < UnifiedProtectionMigration.SchemaVersion))
+        {
+            changed = true;
+            Console.WriteLine("Migrated HnR protection: incomplete torrents at or above the download threshold are always preserved; seeding observations restart conservatively.");
+        }
 
         // Bump ConfigVersion to this build's expected when the file is older or equal; never downgrade a newer
         // ConfigVersion (forward-compatible / prerelease configs) just because ValidateAndFill added keys.
@@ -444,28 +448,6 @@ public class ConfigurationLoader
             }
         }
 
-        return changed;
-    }
-
-    private static bool MigrateTrackerProtection(TomlTable root)
-    {
-        if (!root.TryGetValue("Trackers", out var rows)) return false;
-        var changed = false;
-        foreach (var rule in ReadTrackerRows(rows))
-        {
-            if (rule.ContainsKey("Protection") || ResolveHnrMode(rule) is not ("and" or "or" or "ratio" or "time"))
-                continue;
-            MigrateHnrModeField(rule);
-            rule["Protection"] = new TomlTable
-            {
-                ["Policy"] = "custom",
-                ["MinimumSeedHours"] = Math.Max(0, ReadMinSeedingTimeDays(rule) ?? 0) * 24.0,
-                ["DownloadThresholdPercent"] = rule.TryGetValue("HitAndRunMinimumDownloadPercent", out var threshold)
-                    ? Convert.ToDouble(threshold) : 10.0,
-                ["RequireLegacyClearance"] = true
-            };
-            changed = true;
-        }
         return changed;
     }
 
@@ -1051,6 +1033,7 @@ public class ConfigurationLoader
         {
             var settingsDefaults = new (string Key, object Default)[]
             {
+                ("HistoryRetentionDays", (long)30),
                 ("ConsoleLevel", "INFO"),
                 ("Logging", true),
                 ("NoInternetSleepTimer", (long)15),
@@ -1238,70 +1221,6 @@ public class ConfigurationLoader
             }
         }
 
-        // --- HnR defaults on CategorySeeding and Tracker sections ---
-        var hnrDefaults = new Dictionary<string, object>
-        {
-            ["HitAndRunMode"] = "disabled",
-            ["MinSeedRatio"] = 1.0,
-            ["MinSeedingTimeDays"] = (long)0,
-            ["HitAndRunMinimumDownloadPercent"] = (long)10,
-            ["HitAndRunPartialSeedRatio"] = 1.0,
-            ["TrackerUpdateBuffer"] = (long)0
-        };
-
-        foreach (var kvp in root)
-        {
-            if (kvp.Value is not TomlTable section) continue;
-
-            // qBit.CategorySeeding
-            if ((kvp.Key.Equals("qBit", StringComparison.OrdinalIgnoreCase) ||
-                 kvp.Key.StartsWith("qBit-", StringComparison.OrdinalIgnoreCase)) &&
-                section.TryGetValue("CategorySeeding", out var csObj) && csObj is TomlTable catSeeding)
-            {
-                foreach (var (field, defaultVal) in hnrDefaults)
-                {
-                    if (ShouldFillHnrField(catSeeding, field))
-                    {
-                        catSeeding[field] = defaultVal;
-                        changed = true;
-                    }
-                }
-            }
-
-            // qBit.Trackers
-            if (section.TryGetValue("Trackers", out var trObj))
-            {
-                foreach (var trackerTable in GetTrackerTables(trObj))
-                {
-                    foreach (var (field, defaultVal) in hnrDefaults)
-                    {
-                        if (ShouldFillHnrField(trackerTable, field))
-                        {
-                            trackerTable[field] = defaultVal;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-
-            // Arr.Torrent.Trackers
-            if (section.TryGetValue("Torrent", out var tObj) && tObj is TomlTable torrentTable &&
-                torrentTable.TryGetValue("Trackers", out var atrObj))
-            {
-                foreach (var trackerTable in GetTrackerTables(atrObj))
-                {
-                    foreach (var (field, defaultVal) in hnrDefaults)
-                    {
-                        if (ShouldFillHnrField(trackerTable, field))
-                        {
-                            trackerTable[field] = defaultVal;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-
         return changed;
     }
 
@@ -1348,8 +1267,24 @@ public class ConfigurationLoader
         if (table.TryGetValue("AutoUpdateEnabled", out var autoUpdate))
             settings.AutoUpdateEnabled = Convert.ToBoolean(autoUpdate);
 
+        if (table.TryGetValue("HistoryRetentionDays", out var retention))
+            settings.HistoryRetentionDays = Convert.ToInt32(retention);
+        if (settings.HistoryRetentionDays <= 0) throw new FormatException("HistoryRetentionDays must be positive.");
+
         if (table.TryGetValue("AutoUpdateCron", out var updateCron))
             settings.AutoUpdateCron = updateCron?.ToString() ?? "0 3 * * 0";
+        if (table.TryGetValue("SharedFileFilters", out var sharedFilters) && sharedFilters is IEnumerable<object> filterDefinitions)
+            settings.SharedFileFilters = filterDefinitions.OfType<TomlTable>().Select(row => new SharedFileFilterDefinition
+            {
+                Name = row.TryGetValue("Name", out var name) ? name?.ToString() ?? "" : "",
+                Source = row.TryGetValue("Source", out var source) ? source?.ToString() ?? "" : ""
+            }).ToList();
+        if (table.TryGetValue("IssueAlertsEnabled", out var issueAlertsEnabled))
+            settings.IssueAlertsEnabled = Convert.ToBoolean(issueAlertsEnabled);
+        if (table.TryGetValue("IssueAlertsSecretUrl", out var issueAlertsUrl))
+            settings.IssueAlertsSecretUrl = issueAlertsUrl?.ToString() ?? "";
+        if (table.TryGetValue("IssueAlertTypes", out var issueAlertTypes) && issueAlertTypes is TomlArray alertArray)
+            settings.IssueAlertTypes = alertArray.Select(x => x?.ToString() ?? "").ToList();
 
         if (table.TryGetValue("AutoUpdateChannel", out var updateChannel))
             settings.AutoUpdateChannel = NormalizeAutoUpdateChannel(updateChannel?.ToString());
@@ -1379,6 +1314,8 @@ public class ConfigurationLoader
     private QBitConfig ParseQBit(TomlTable table)
     {
         var qbit = new QBitConfig();
+        if (table.TryGetValue("TrackerRecoveryEnabled", out var recoveryEnabled))
+            qbit.TrackerRecoveryEnabled = Convert.ToBoolean(recoveryEnabled);
         if (table.TryGetValue("TorrentScanIntervalSeconds", out var scanInterval))
             qbit.TorrentScanIntervalSeconds = Convert.ToInt32(scanInterval);
 
@@ -1404,6 +1341,8 @@ public class ConfigurationLoader
             qbit.Password = password?.ToString() ?? "CHANGE_ME";
         else
             qbit.Password = "CHANGE_ME";
+        if (table.TryGetValue("AuthMode", out var authMode)) qbit.AuthMode = authMode?.ToString() ?? "";
+        if (table.TryGetValue("APIKey", out var apiKey)) qbit.APIKey = apiKey?.ToString() ?? "";
 
         if (table.TryGetValue("SkipTLSVerify", out var skipTls))
             qbit.SkipTLSVerify = Convert.ToBoolean(skipTls);
@@ -1435,31 +1374,6 @@ public class ConfigurationLoader
         return qbit;
     }
 
-    /// <summary>
-    /// Canonical <c>MinSeedingTimeDays</c> wins when present, including explicit <c>0</c>.
-    /// qBitrr <c>MinSeedingTime</c> is days; legacy <c>MinSeedTime</c> values of 86400+ are seconds.
-    /// </summary>
-    private static int? ReadMinSeedingTimeDays(TomlTable table)
-    {
-        if (table.TryGetValue("MinSeedingTimeDays", out var canonical))
-            return Convert.ToInt32(canonical);
-
-        if (table.TryGetValue("MinSeedingTime", out var minSeedingTime))
-            return Convert.ToInt32(minSeedingTime);
-
-        if (table.TryGetValue("MinSeedTime", out var minSeedTime))
-            return ConvertMinSeedTimeAliasToDays(minSeedTime);
-
-        return null;
-    }
-
-    private static int ConvertMinSeedTimeAliasToDays(object? alias)
-    {
-        var value = Convert.ToInt32(alias);
-        // Historic CategorySeeding MinSeedTime was often seconds (86400 = 1 day).
-        return value >= 86400 ? value / 86400 : value;
-    }
-
     private static bool HasMinSeedingTimeAlias(TomlTable table) =>
         table.ContainsKey("MinSeedingTime") || table.ContainsKey("MinSeedTime");
 
@@ -1476,7 +1390,7 @@ public class ConfigurationLoader
         {
             if (protection is not TomlTable policy)
                 throw new InvalidDataException("Tracker Protection must be a table.");
-            tracker.Protection = TomlSerializer.Deserialize<TrackerProtectionConfig>(TomlSerializer.Serialize(policy));
+            tracker.Protection = TomlSerializer.Deserialize<ProtectionOverrideConfig>(TomlSerializer.Serialize(policy));
         }
 
         if (table.TryGetValue("Name", out var name))
@@ -1500,22 +1414,6 @@ public class ConfigurationLoader
         if (table.TryGetValue("RemoveTorrent", out var removeTorrent))
             tracker.RemoveTorrent = Convert.ToInt32(removeTorrent);
 
-        if (table.TryGetValue("HitAndRunMode", out var hnrMode))
-            tracker.HitAndRunMode = ParseHitAndRunMode(hnrMode);
-
-        if (table.TryGetValue("MinSeedRatio", out var minRatio))
-            tracker.MinSeedRatio = Convert.ToDouble(minRatio);
-
-        var trackerMinSeedingDays = ReadMinSeedingTimeDays(table);
-        if (trackerMinSeedingDays.HasValue)
-            tracker.MinSeedingTimeDays = trackerMinSeedingDays;
-
-        if (table.TryGetValue("HitAndRunMinimumDownloadPercent", out var hnrMinDlPct))
-            tracker.HitAndRunMinimumDownloadPercent = Convert.ToInt32(hnrMinDlPct);
-
-        if (table.TryGetValue("HitAndRunPartialSeedRatio", out var hnrPartialRatio))
-            tracker.HitAndRunPartialSeedRatio = Convert.ToDouble(hnrPartialRatio);
-
         if (table.TryGetValue("DownloadRateLimit", out var downloadLimit))
             tracker.DownloadRateLimit = Convert.ToInt32(downloadLimit);
 
@@ -1528,9 +1426,6 @@ public class ConfigurationLoader
         // qBitrr Arr tracker sections use MaximumETA (not MaxETA)
         if (table.TryGetValue("MaximumETA", out var maximumEta))
             tracker.MaxETA = DurationParser.ParseToSeconds(maximumEta);
-
-        if (table.TryGetValue("TrackerUpdateBuffer", out var trackerUpdateBuffer))
-            tracker.TrackerUpdateBuffer = DurationParser.ParseToSeconds(trackerUpdateBuffer, 0);
 
         if (table.TryGetValue("SuperSeedMode", out var superSeedMode))
             tracker.SuperSeedMode = Convert.ToBoolean(superSeedMode);
@@ -1551,6 +1446,8 @@ public class ConfigurationLoader
     private CategorySeedingConfig ParseCategorySeeding(TomlTable table)
     {
         var seeding = new CategorySeedingConfig();
+        if (table.TryGetValue("Protection", out var protection) && protection is TomlTable policy)
+            seeding.Protection = TomlSerializer.Deserialize<ProtectionOverrideConfig>(TomlSerializer.Serialize(policy));
 
         if (table.TryGetValue("DownloadRateLimitPerTorrent", out var downloadLimit))
             seeding.DownloadRateLimitPerTorrent = Convert.ToInt32(downloadLimit);
@@ -1570,27 +1467,12 @@ public class ConfigurationLoader
         if (table.TryGetValue("RemoveTorrent", out var removeTorrent))
             seeding.RemoveTorrent = Convert.ToInt32(removeTorrent);
 
-        if (table.TryGetValue("HitAndRunMode", out var hnrMode))
-            seeding.HitAndRunMode = ParseHitAndRunMode(hnrMode) ?? "disabled";
-
-        if (table.TryGetValue("MinSeedRatio", out var minRatio))
-            seeding.MinSeedRatio = Convert.ToDouble(minRatio);
-
-        var seedingMinSeedingDays = ReadMinSeedingTimeDays(table);
-        if (seedingMinSeedingDays.HasValue)
-            seeding.MinSeedingTimeDays = seedingMinSeedingDays.Value;
-
-        if (table.TryGetValue("HitAndRunMinimumDownloadPercent", out var hnrMinDlPct))
-            seeding.HitAndRunMinimumDownloadPercent = Convert.ToInt32(hnrMinDlPct);
-
-        if (table.TryGetValue("HitAndRunPartialSeedRatio", out var hnrPartialRatio))
-            seeding.HitAndRunPartialSeedRatio = Convert.ToDouble(hnrPartialRatio);
-
-        if (table.TryGetValue("TrackerUpdateBuffer", out var trackerUpdateBuffer))
-            seeding.TrackerUpdateBuffer = DurationParser.ParseToSeconds(trackerUpdateBuffer, 0);
-
         if (table.TryGetValue("StalledDelay", out var stalledDelay))
             seeding.StalledDelay = DurationParser.ParseToMinutes(stalledDelay, -1);
+        if (table.TryGetValue("MinimumReportedSeeders", out var minimumReportedSeeders))
+            seeding.MinimumReportedSeeders = Convert.ToInt32(minimumReportedSeeders);
+        if (table.TryGetValue("MinimumUploadInactivitySeconds", out var minimumUploadInactivity))
+            seeding.MinimumUploadInactivitySeconds = Convert.ToInt32(minimumUploadInactivity);
 
         if (table.TryGetValue("IgnoreTorrentsYoungerThan", out var ignoreYounger))
             seeding.IgnoreTorrentsYoungerThan = DurationParser.ParseToSeconds(ignoreYounger, 180);
@@ -1610,6 +1492,8 @@ public class ConfigurationLoader
     private CategorySeedingCategoryOverride? ParseCategorySeedingOverride(TomlTable table)
     {
         var category = new CategorySeedingCategoryOverride();
+        if (table.TryGetValue("Protection", out var protection) && protection is TomlTable policy)
+            category.Protection = TomlSerializer.Deserialize<ProtectionOverrideConfig>(TomlSerializer.Serialize(policy));
         if (table.TryGetValue("Name", out var name))
             category.Name = name?.ToString()?.Trim() ?? "";
         if (string.IsNullOrWhiteSpace(category.Name))
@@ -1627,19 +1511,12 @@ public class ConfigurationLoader
             category.RemoveTorrent = Convert.ToInt32(removeTorrent);
         else if (table.TryGetValue("RemoveMode", out var removeMode))
             category.RemoveTorrent = Convert.ToInt32(removeMode);
-        if (table.TryGetValue("HitAndRunMode", out var hnrMode))
-            category.HitAndRunMode = ParseHitAndRunMode(hnrMode);
-        if (table.TryGetValue("MinSeedRatio", out var minRatio))
-            category.MinSeedRatio = Convert.ToDouble(minRatio);
-        category.MinSeedingTimeDays = ReadMinSeedingTimeDays(table);
-        if (table.TryGetValue("HitAndRunMinimumDownloadPercent", out var hnrMinimum))
-            category.HitAndRunMinimumDownloadPercent = Convert.ToInt32(hnrMinimum);
-        if (table.TryGetValue("HitAndRunPartialSeedRatio", out var partialRatio))
-            category.HitAndRunPartialSeedRatio = Convert.ToDouble(partialRatio);
-        if (table.TryGetValue("TrackerUpdateBuffer", out var updateBuffer))
-            category.TrackerUpdateBuffer = DurationParser.ParseToSeconds(updateBuffer, 0);
         if (table.TryGetValue("StalledDelay", out var stalledDelayOverride))
             category.StalledDelay = DurationParser.ParseToMinutes(stalledDelayOverride, -1);
+        if (table.TryGetValue("MinimumReportedSeeders", out var minimumReportedSeeders))
+            category.MinimumReportedSeeders = Convert.ToInt32(minimumReportedSeeders);
+        if (table.TryGetValue("MinimumUploadInactivitySeconds", out var minimumUploadInactivity))
+            category.MinimumUploadInactivitySeconds = Convert.ToInt32(minimumUploadInactivity);
         if (table.TryGetValue("IgnoreTorrentsYoungerThan", out var ignoreOverride))
             category.IgnoreTorrentsYoungerThan = DurationParser.ParseToSeconds(ignoreOverride, 180);
         return category;
@@ -1763,6 +1640,8 @@ public class ConfigurationLoader
         if (table.TryGetValue("Authority", out var v)) oidc.Authority = v?.ToString() ?? "";
         if (table.TryGetValue("ClientId", out v)) oidc.ClientId = v?.ToString() ?? "";
         if (table.TryGetValue("ClientSecret", out v)) oidc.ClientSecret = v?.ToString() ?? "";
+        if (table.TryGetValue("AdminClaimType", out v)) oidc.AdminClaimType = v?.ToString() ?? "";
+        if (table.TryGetValue("AdminClaimValue", out v)) oidc.AdminClaimValue = v?.ToString() ?? "";
         if (table.TryGetValue("Scopes", out v)) oidc.Scopes = v?.ToString() ?? "openid profile";
         if (table.TryGetValue("CallbackPath", out v)) oidc.CallbackPath = v?.ToString() ?? "/signin-oidc";
         if (table.TryGetValue("RequireHttpsMetadata", out v)) oidc.RequireHttpsMetadata = Convert.ToBoolean(v);
@@ -1857,6 +1736,20 @@ public class ConfigurationLoader
         if (table.TryGetValue("CaseSensitiveMatches", out var caseSensitive))
             torrent.CaseSensitiveMatches = Convert.ToBoolean(caseSensitive);
 
+        if (table.TryGetValue("SharedFileFilters", out var sharedFilters) && sharedFilters is TomlArray sharedArray)
+            torrent.SharedFileFilters = sharedArray.Select(x => x?.ToString() ?? "").ToList();
+        if (table.TryGetValue("FailedTorrentAction", out var failedAction))
+            torrent.FailedTorrentAction = failedAction?.ToString() ?? "";
+        if (table.TryGetValue("FailedTorrentDestinations", out var failedRoutes) && failedRoutes is IEnumerable<object> routes)
+            torrent.FailedTorrentDestinations = routes.OfType<TomlTable>().Select(row => new FailedTorrentDestination
+            {
+                Client = row.TryGetValue("Client", out var client) ? client?.ToString() ?? "" : "",
+                Category = row.TryGetValue("Category", out var category) ? category?.ToString() ?? "" : ""
+            }).ToList();
+        if (table.TryGetValue("RescueBlockedImports", out var rescueBlockedImports))
+            torrent.RescueBlockedImports = Convert.ToBoolean(rescueBlockedImports);
+        if (table.TryGetValue("RequireImportConfirmationBeforeRemoval", out var requireImportConfirmation))
+            torrent.RequireImportConfirmationBeforeRemoval = Convert.ToBoolean(requireImportConfirmation);
         if (table.TryGetValue("FolderExclusionRegex", out var folderExclusions) && folderExclusions is TomlArray folderArray)
             torrent.FolderExclusionRegex = folderArray.Select(x => x?.ToString() ?? "").ToList();
 
@@ -1880,6 +1773,12 @@ public class ConfigurationLoader
 
         if (table.TryGetValue("DoNotRemoveSlow", out var doNotRemoveSlow))
             torrent.DoNotRemoveSlow = Convert.ToBoolean(doNotRemoveSlow);
+        if (table.TryGetValue("RespectAlternateSpeedLimits", out var respectAlternateSpeedLimits))
+            torrent.RespectAlternateSpeedLimits = Convert.ToBoolean(respectAlternateSpeedLimits);
+        if (table.TryGetValue("MetadataStallMinutes", out var metadataStallMinutes))
+            torrent.MetadataStallMinutes = Convert.ToInt32(metadataStallMinutes);
+        if (table.TryGetValue("ResetStallOnDownloadProgress", out var resetStallOnDownloadProgress))
+            torrent.ResetStallOnDownloadProgress = Convert.ToBoolean(resetStallOnDownloadProgress);
 
         if (table.TryGetValue("StalledDelay", out var stalledDelay))
             torrent.StalledDelay = DurationParser.ParseToMinutes(stalledDelay, 15);
@@ -1953,6 +1852,23 @@ public class ConfigurationLoader
 
         if (table.TryGetValue("SearchLimit", out var searchLimit))
             search.SearchLimit = Convert.ToInt32(searchLimit);
+        if (table.TryGetValue("RecentGrabCooldownMinutes", out var grabCooldown))
+            search.RecentGrabCooldownMinutes = Convert.ToInt32(grabCooldown);
+        if (table.TryGetValue("ActiveDownloadCeiling", out var activeDownloadCeiling))
+            search.ActiveDownloadCeiling = Convert.ToInt32(activeDownloadCeiling);
+
+        if (table.TryGetValue("IncludeTags", out var includeTags) && includeTags is TomlArray included)
+            search.IncludeTags = included.Select(x => x?.ToString() ?? "").ToList();
+        if (table.TryGetValue("ExcludeTags", out var excludeTags) && excludeTags is TomlArray excluded)
+            search.ExcludeTags = excluded.Select(x => x?.ToString() ?? "").ToList();
+        if (table.TryGetValue("UnsuccessfulSearchRestMinutes", out var restMinutes))
+            search.UnsuccessfulSearchRestMinutes = Convert.ToInt32(restMinutes);
+        if (table.TryGetValue("RequireRadarrAvailability", out var availability))
+            search.RequireRadarrAvailability = Convert.ToBoolean(availability);
+        if (table.TryGetValue("QuietHoursEnabled", out var quietEnabled)) search.QuietHoursEnabled = Convert.ToBoolean(quietEnabled);
+        if (table.TryGetValue("QuietHoursStart", out var quietStart)) search.QuietHoursStart = quietStart.ToString() ?? "";
+        if (table.TryGetValue("QuietHoursEnd", out var quietEnd)) search.QuietHoursEnd = quietEnd.ToString() ?? "";
+        if (table.TryGetValue("QuietHoursTimeZone", out var quietZone)) search.QuietHoursTimeZone = quietZone.ToString() ?? "";
 
         if (table.TryGetValue("SearchByYear", out var searchByYear))
             search.SearchByYear = Convert.ToBoolean(searchByYear);
@@ -2228,6 +2144,14 @@ public class ConfigurationLoader
         sb.AppendLine($"FFprobeAutoUpdate = {config.Settings.FFprobeAutoUpdate.ToString().ToLower()}");
         sb.AppendLine($"AutoUpdateEnabled = {config.Settings.AutoUpdateEnabled.ToString().ToLower()}");
         sb.AppendLine($"AutoUpdateCron = \"{EscapeTomlString(config.Settings.AutoUpdateCron)}\"");
+        if (config.Settings.SharedFileFilters.Count > 0)
+            sb.AppendLine($"SharedFileFilters = [{string.Join(", ", config.Settings.SharedFileFilters.Select(item => "{ Name = \"" + EscapeTomlString(item.Name) + "\", Source = \"" + EscapeTomlString(item.Source) + "\" }"))}]");
+        sb.AppendLine($"HistoryRetentionDays = {config.Settings.HistoryRetentionDays}");
+        if (config.Settings.IssueAlertsEnabled) sb.AppendLine("IssueAlertsEnabled = true");
+        if (!string.IsNullOrEmpty(config.Settings.IssueAlertsSecretUrl))
+            sb.AppendLine($"IssueAlertsSecretUrl = \"{EscapeTomlString(config.Settings.IssueAlertsSecretUrl)}\"");
+        if (config.Settings.IssueAlertTypes.Count > 0)
+            sb.AppendLine($"IssueAlertTypes = [{string.Join(", ", config.Settings.IssueAlertTypes.Select(type => $"\"{EscapeTomlString(type)}\""))}]");
         sb.AppendLine($"AutoUpdateChannel = \"{EscapeTomlString(config.Settings.AutoUpdateChannel)}\"");
         sb.AppendLine($"AutoRestartProcesses = {config.Settings.AutoRestartProcesses.ToString().ToLower()}");
         sb.AppendLine($"MaxProcessRestarts = {config.Settings.MaxProcessRestarts}");
@@ -2284,6 +2208,8 @@ public class ConfigurationLoader
             sb.AppendLine($"ClientSecret = \"{EscapeTomlString(o.ClientSecret)}\"");
             sb.AppendLine($"Scopes = \"{EscapeTomlString(o.Scopes)}\"");
             sb.AppendLine($"CallbackPath = \"{EscapeTomlString(o.CallbackPath)}\"");
+            sb.AppendLine($"AdminClaimType = \"{EscapeTomlString(o.AdminClaimType)}\"");
+            sb.AppendLine($"AdminClaimValue = \"{EscapeTomlString(o.AdminClaimValue)}\"");
             sb.AppendLine($"RequireHttpsMetadata = {o.RequireHttpsMetadata.ToString().ToLower()}");
         }
         sb.AppendLine();
@@ -2302,7 +2228,10 @@ public class ConfigurationLoader
             sb.AppendLine($"Port = {qbit.Port}");
             sb.AppendLine($"UserName = \"{EscapeTomlString(qbit.UserName)}\"");
             sb.AppendLine($"Password = \"{EscapeTomlString(qbit.Password)}\"");
+            if (qbit.AuthMode != "legacy") sb.AppendLine($"AuthMode = \"{EscapeTomlString(qbit.AuthMode)}\"");
+            if (!string.IsNullOrEmpty(qbit.APIKey)) sb.AppendLine($"APIKey = \"{EscapeTomlString(qbit.APIKey)}\"");
             sb.AppendLine($"SkipTLSVerify = {qbit.SkipTLSVerify.ToString().ToLower()}");
+            sb.AppendLine($"TrackerRecoveryEnabled = {qbit.TrackerRecoveryEnabled.ToString().ToLowerInvariant()}");
             sb.AppendLine($"TorrentScanIntervalSeconds = {qbit.TorrentScanIntervalSeconds}");
             if (!string.IsNullOrEmpty(qbit.DownloadPath))
                 sb.AppendLine($"DownloadPath = \"{EscapeTomlString(qbit.DownloadPath)}\"");
@@ -2318,13 +2247,13 @@ public class ConfigurationLoader
             sb.AppendLine(FormattableString.Invariant($"MaxUploadRatio = {qbit.CategorySeeding.MaxUploadRatio}"));
             sb.AppendLine($"MaxSeedingTime = {qbit.CategorySeeding.MaxSeedingTime}");
             if (qbit.CategorySeeding.RemoveTorrent.HasValue) sb.AppendLine($"RemoveTorrent = {qbit.CategorySeeding.RemoveTorrent}");
-            sb.AppendLine($"HitAndRunMode = \"{qbit.CategorySeeding.HitAndRunMode}\"");
-            sb.AppendLine(FormattableString.Invariant($"MinSeedRatio = {qbit.CategorySeeding.MinSeedRatio}"));
-            sb.AppendLine($"MinSeedingTimeDays = {qbit.CategorySeeding.MinSeedingTimeDays}");
-            sb.AppendLine($"HitAndRunMinimumDownloadPercent = {qbit.CategorySeeding.HitAndRunMinimumDownloadPercent}");
-            sb.AppendLine(FormattableString.Invariant($"HitAndRunPartialSeedRatio = {qbit.CategorySeeding.HitAndRunPartialSeedRatio}"));
-            sb.AppendLine($"TrackerUpdateBuffer = {qbit.CategorySeeding.TrackerUpdateBuffer}");
+            if (qbit.CategorySeeding.Protection != null)
+                sb.AppendLine("Protection = " + ProtectionInline(qbit.CategorySeeding.Protection));
             sb.AppendLine($"StalledDelay = {qbit.CategorySeeding.StalledDelay}");
+            if (qbit.CategorySeeding.MinimumReportedSeeders != 0)
+                sb.AppendLine($"MinimumReportedSeeders = {qbit.CategorySeeding.MinimumReportedSeeders}");
+            if (qbit.CategorySeeding.MinimumUploadInactivitySeconds != 0)
+                sb.AppendLine($"MinimumUploadInactivitySeconds = {qbit.CategorySeeding.MinimumUploadInactivitySeconds}");
             sb.AppendLine($"IgnoreTorrentsYoungerThan = {qbit.CategorySeeding.IgnoreTorrentsYoungerThan}");
             foreach (var category in qbit.CategorySeeding.Categories.Where(category => !string.IsNullOrWhiteSpace(category.Name)))
             {
@@ -2336,13 +2265,10 @@ public class ConfigurationLoader
                 if (category.MaxUploadRatio.HasValue) sb.AppendLine(FormattableString.Invariant($"MaxUploadRatio = {category.MaxUploadRatio.Value}"));
                 if (category.MaxSeedingTime.HasValue) sb.AppendLine($"MaxSeedingTime = {category.MaxSeedingTime.Value}");
                 if (category.RemoveTorrent.HasValue) sb.AppendLine($"RemoveTorrent = {category.RemoveTorrent.Value}");
-                if (category.HitAndRunMode != null) sb.AppendLine($"HitAndRunMode = \"{EscapeTomlString(category.HitAndRunMode)}\"");
-                if (category.MinSeedRatio.HasValue) sb.AppendLine(FormattableString.Invariant($"MinSeedRatio = {category.MinSeedRatio.Value}"));
-                if (category.MinSeedingTimeDays.HasValue) sb.AppendLine($"MinSeedingTimeDays = {category.MinSeedingTimeDays.Value}");
-                if (category.HitAndRunMinimumDownloadPercent.HasValue) sb.AppendLine($"HitAndRunMinimumDownloadPercent = {category.HitAndRunMinimumDownloadPercent.Value}");
-                if (category.HitAndRunPartialSeedRatio.HasValue) sb.AppendLine(FormattableString.Invariant($"HitAndRunPartialSeedRatio = {category.HitAndRunPartialSeedRatio.Value}"));
-                if (category.TrackerUpdateBuffer.HasValue) sb.AppendLine($"TrackerUpdateBuffer = {category.TrackerUpdateBuffer.Value}");
+                if (category.Protection != null) sb.AppendLine("Protection = " + ProtectionInline(category.Protection));
                 if (category.StalledDelay.HasValue) sb.AppendLine($"StalledDelay = {category.StalledDelay.Value}");
+                if (category.MinimumReportedSeeders.HasValue) sb.AppendLine($"MinimumReportedSeeders = {category.MinimumReportedSeeders}");
+                if (category.MinimumUploadInactivitySeconds.HasValue) sb.AppendLine($"MinimumUploadInactivitySeconds = {category.MinimumUploadInactivitySeconds}");
                 if (category.IgnoreTorrentsYoungerThan.HasValue) sb.AppendLine($"IgnoreTorrentsYoungerThan = {category.IgnoreTorrentsYoungerThan.Value}");
             }
             sb.AppendLine();
@@ -2380,6 +2306,14 @@ public class ConfigurationLoader
             // Torrent section
             sb.AppendLine($"[{kvp.Key}.Torrent]");
             sb.AppendLine($"CaseSensitiveMatches = {instance.Torrent.CaseSensitiveMatches.ToString().ToLower()}");
+            if (instance.Torrent.SharedFileFilters.Count > 0)
+                sb.AppendLine($"SharedFileFilters = [{string.Join(", ", instance.Torrent.SharedFileFilters.Select(QuoteTomlPattern))}]");
+            if (instance.Torrent.FailedTorrentAction != FailedTorrentRouting.Existing)
+                sb.AppendLine($"FailedTorrentAction = \"{EscapeTomlString(instance.Torrent.FailedTorrentAction)}\"");
+            if (instance.Torrent.FailedTorrentDestinations.Count > 0)
+                sb.AppendLine($"FailedTorrentDestinations = [{string.Join(", ", instance.Torrent.FailedTorrentDestinations.Select(route => "{ Client = \"" + EscapeTomlString(route.Client) + "\", Category = \"" + EscapeTomlString(route.Category) + "\" }"))}]");
+            if (instance.Torrent.RescueBlockedImports) sb.AppendLine("RescueBlockedImports = true");
+            if (instance.Torrent.RequireImportConfirmationBeforeRemoval) sb.AppendLine("RequireImportConfirmationBeforeRemoval = true");
             sb.AppendLine($"FolderExclusionRegex = [{string.Join(", ", instance.Torrent.FolderExclusionRegex.Select(QuoteTomlPattern))}]");
             sb.AppendLine($"FileNameExclusionRegex = [{string.Join(", ", instance.Torrent.FileNameExclusionRegex.Select(QuoteTomlPattern))}]");
             // Use TOML literal strings (single-quoted) for file extensions so backslashes
@@ -2390,6 +2324,9 @@ public class ConfigurationLoader
             sb.AppendLine($"MaximumETA = {instance.Torrent.MaximumETA}");
             sb.AppendLine(FormattableString.Invariant($"MaximumDeletablePercentage = {instance.Torrent.MaximumDeletablePercentage}"));
             sb.AppendLine($"DoNotRemoveSlow = {instance.Torrent.DoNotRemoveSlow.ToString().ToLower()}");
+            if (instance.Torrent.RespectAlternateSpeedLimits) sb.AppendLine("RespectAlternateSpeedLimits = true");
+            if (instance.Torrent.MetadataStallMinutes != 0) sb.AppendLine($"MetadataStallMinutes = {instance.Torrent.MetadataStallMinutes}");
+            if (instance.Torrent.ResetStallOnDownloadProgress) sb.AppendLine("ResetStallOnDownloadProgress = true");
             sb.AppendLine($"StalledDelay = {instance.Torrent.StalledDelay}");
             sb.AppendLine($"ReSearchStalled = {instance.Torrent.ReSearchStalled.ToString().ToLower()}");
             sb.AppendLine();
@@ -2409,7 +2346,6 @@ public class ConfigurationLoader
             // HnR settings are now tracker-only (removed from SeedingMode in v5.9.1)
             sb.AppendLine();
 
-
             // EntrySearch section
             sb.AppendLine($"[{kvp.Key}.EntrySearch]");
             sb.AppendLine($"SearchMissing = {instance.Search.SearchMissing.ToString().ToLower()}");
@@ -2419,6 +2355,21 @@ public class ConfigurationLoader
             }
             sb.AppendLine($"Unmonitored = {instance.Search.Unmonitored.ToString().ToLower()}");
             sb.AppendLine($"SearchLimit = {instance.Search.SearchLimit}");
+            if (instance.Search.RecentGrabCooldownMinutes != 0)
+                sb.AppendLine($"RecentGrabCooldownMinutes = {instance.Search.RecentGrabCooldownMinutes}");
+            if (instance.Search.ActiveDownloadCeiling != 0)
+                sb.AppendLine($"ActiveDownloadCeiling = {instance.Search.ActiveDownloadCeiling}");
+            if (instance.Search.IncludeTags.Count > 0)
+                sb.AppendLine($"IncludeTags = [{string.Join(", ", instance.Search.IncludeTags.Select(tag => "\"" + EscapeTomlString(tag) + "\""))}]");
+            if (instance.Search.ExcludeTags.Count > 0)
+                sb.AppendLine($"ExcludeTags = [{string.Join(", ", instance.Search.ExcludeTags.Select(tag => "\"" + EscapeTomlString(tag) + "\""))}]");
+            if (instance.Search.UnsuccessfulSearchRestMinutes > 0)
+                sb.AppendLine($"UnsuccessfulSearchRestMinutes = {instance.Search.UnsuccessfulSearchRestMinutes}");
+            if (instance.Search.RequireRadarrAvailability) sb.AppendLine("RequireRadarrAvailability = true");
+            if (instance.Search.QuietHoursEnabled) sb.AppendLine("QuietHoursEnabled = true");
+            sb.AppendLine($"QuietHoursStart = \"{EscapeTomlString(instance.Search.QuietHoursStart)}\"");
+            sb.AppendLine($"QuietHoursEnd = \"{EscapeTomlString(instance.Search.QuietHoursEnd)}\"");
+            sb.AppendLine($"QuietHoursTimeZone = \"{EscapeTomlString(instance.Search.QuietHoursTimeZone)}\"");
             if (ArrSectionHelper.SupportsSearchByYear(instance.Type))
             {
                 sb.AppendLine($"SearchByYear = {instance.Search.SearchByYear.ToString().ToLower()}");
@@ -2477,22 +2428,15 @@ public class ConfigurationLoader
     }
 
     /// <summary>
-    /// Parse HitAndRunMode from TOML value — accepts string ("and"/"or"/"disabled") or legacy bool (true→"and", false→"disabled").
+    /// Keep sparse protection overrides inline without changing the following TOML section.
     /// </summary>
-    private static string? ParseHitAndRunMode(object? value)
+    private static string ProtectionInline(ProtectionOverrideConfig protection)
     {
-        if (value is string s)
-        {
-            var lower = s.Trim().ToLowerInvariant();
-            return lower is "true" ? "and" : lower is "false" ? "disabled" : lower;
-        }
-        if (value is bool b)
-            return b ? "and" : "disabled";
-        // Try string conversion for other types
-        var str = value?.ToString()?.Trim().ToLowerInvariant();
-        if (str is "true") return "and";
-        if (str is "false") return "disabled";
-        return str;
+        var obj = Newtonsoft.Json.Linq.JObject.FromObject(protection);
+        return "{ " + string.Join(", ", obj.Properties().Where(p => p.Value.Type != Newtonsoft.Json.Linq.JTokenType.Null)
+            .Select(p => p.Name + " = " + (p.Value.Type == Newtonsoft.Json.Linq.JTokenType.String
+                ? "\"" + EscapeTomlString(p.Value.ToString()) + "\""
+                : p.Value.ToString(Newtonsoft.Json.Formatting.None)))) + " }";
     }
 
     /// <summary>

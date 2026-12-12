@@ -39,7 +39,7 @@ LocalAuthEnabled = false
 OIDCEnabled = false
 # For local auth: Username = ""
 # PasswordHash is set via login page or POST /web/auth/set-password (never store plain password)
-# Optional OIDC: [WebUI.OIDC] with Authority, ClientId, ClientSecret, Scopes, CallbackPath, RequireHttpsMetadata
+# Optional OIDC: [WebUI.OIDC] with Authority, ClientId, ClientSecret, Scopes, AdminClaimType, AdminClaimValue, CallbackPath, RequireHttpsMetadata
 
 # Live updates
 LiveArr = true
@@ -149,7 +149,7 @@ Token = ""
 
 Bearer token for API authentication. All `/api/*` requests require this token (via `Authorization: Bearer` header or `?token=` on GET). When empty at startup, Torrentarr generates a secure token and saves it to config so the API is never unprotected.
 
-When **AuthDisabled** is false (browser login enabled), users can still authenticate via this token (Bearer in the browser) or by logging in with local username/password or OIDC; after login, the session cookie grants access and `/web/token` returns the API token for the frontend.
+When **AuthDisabled** is false (browser login enabled), users can still authenticate via this token (Bearer in the browser) or by logging in with local username/password or OIDC; after login, the session cookie grants browser access. API clients continue to use the bearer token.
 
 For full authentication options (local login, OIDC, legacy AuthMode), see [WebUI Authentication](webui-authentication.md).
 
@@ -384,6 +384,8 @@ Authority = "https://auth.example.com/application/o/torrentarr"
 ClientId = "your-client-id"
 ClientSecret = "your-client-secret"
 Scopes = "openid profile"
+AdminClaimType = "groups"
+AdminClaimValue = "torrentarr-admins"
 CallbackPath = "/signin-oidc"
 RequireHttpsMetadata = true
 ```

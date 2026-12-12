@@ -277,6 +277,7 @@ public class ArrWorkerManager : BackgroundService
         // Ensure qBit category exists and tracker tags are pre-created
         try
         {
+            using var processing = ConfigMutationGuard.EnterProcessing();
             using var initScope = _scopeFactory.CreateScope();
             var ensure = initScope.ServiceProvider.GetRequiredService<QBitCategoryEnsureService>();
             await ensure.EnsureCategoryOnAllInstancesAsync(arrCfg.Category, ct);
@@ -339,6 +340,7 @@ public class ArrWorkerManager : BackgroundService
         {
             while (!ct.IsCancellationRequested)
             {
+                using var history = WorkerHistory.Begin(_scopeFactory, _logger, instanceName, "torrent", arrCfg);
                 using var configuration = _config.BeginOperation();
                 var intervals = TorrentScanSchedule.Intervals(_config);
                 var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -409,6 +411,7 @@ public class ArrWorkerManager : BackgroundService
         {
             while (!ct.IsCancellationRequested)
             {
+                using var history = WorkerHistory.Begin(_scopeFactory, _logger, instanceName, "search", arrCfg);
 
                 try
                 {
@@ -688,6 +691,7 @@ public class ArrWorkerManager : BackgroundService
     {
         try
         {
+            using var processing = ConfigMutationGuard.EnterProcessing();
             _logger.LogInformation("Starting torrent monitoring for {Instance}", instanceName);
             using var scope = _scopeFactory.CreateScope();
             var processor = scope.ServiceProvider.GetRequiredService<ITorrentProcessor>();
@@ -696,6 +700,10 @@ public class ArrWorkerManager : BackgroundService
 
             var pathTracker = scope.ServiceProvider.GetRequiredService<IImportPathTracker>();
             ClientDownloadPaths.Clean(_config, pathTracker);
+        }
+        catch (ConfigurationBusyException)
+        {
+            _logger.LogDebug("Torrent processing deferred for {Instance} because configuration is changing", instanceName);
         }
         catch (Exception ex)
         {
@@ -1118,7 +1126,7 @@ public class ArrWorkerManager : BackgroundService
         _logger.LogDebug("Script Config:  PrioritizeTodaysReleases={Today}", searchConfig.PrioritizeTodaysReleases);
         _logger.LogDebug("Script Config:  SearchBySeries={BySeries}", searchConfig.SearchBySeries);
         _logger.LogDebug("Script Config:  SearchOmbiRequests={Ombi}", searchConfig.Ombi?.SearchOmbiRequests ?? false);
-        _logger.LogDebug("Script Config:  SearchOverseerrRequests={Overseerr}", searchConfig.Overseerr?.SearchOverseerrRequests ?? false);
+        _logger.LogDebug("Script Config:  Seerr request search enabled={Seerr}", searchConfig.Overseerr?.SearchOverseerrRequests ?? false);
 
         var qbitCfg = _config.QBitInstances.Values.FirstOrDefault(q =>
             q.ManagedCategories.Contains(arrCfg.Category));
@@ -1131,9 +1139,6 @@ public class ArrWorkerManager : BackgroundService
             _logger.LogDebug("Script Config:  RemoveTorrent={Remove}", seeding.RemoveTorrent);
             _logger.LogDebug("Script Config:  UploadRateLimitPerTorrent={ULimit}", seeding.UploadRateLimitPerTorrent);
             _logger.LogDebug("Script Config:  DownloadRateLimitPerTorrent={DLimit}", seeding.DownloadRateLimitPerTorrent);
-            _logger.LogDebug("Script Config:  HitAndRunMode={HNR}", seeding.HitAndRunMode);
-            _logger.LogDebug("Script Config:  MinSeedRatio={MinRatio}", seeding.MinSeedRatio);
-            _logger.LogDebug("Script Config:  MinSeedingTimeDays={MinDays}", seeding.MinSeedingTimeDays);
         }
 
         _logger.LogDebug("Script Config:  Category={Category}", arrCfg.Category);

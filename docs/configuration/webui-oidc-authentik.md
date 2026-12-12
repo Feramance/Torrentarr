@@ -29,7 +29,7 @@ On the **Configure OAuth2/OpenId Provider** page:
 - **Scopes:** Include at least `openid` and `profile` (or match what you will set in Torrentarr's **Scopes**).
 - **Provider slug:** Choose a slug that is **not** a reserved name (e.g. avoid `authorize`, `token`, `userinfo`) to prevent URL clashes with Authentik's endpoints. For example use `torrentarr` or `torrentarr-webui`. See [Authentik issue #7419](https://github.com/goauthentik/authentik/issues/7419) for details.
 
-Optional: If you need refresh tokens, configure the `offline_access` scope mapping in Authentik. Torrentarr's authorization code flow works with the access token only, so this is optional.
+Restrict the Authentik application to the administrators who should use Torrentarr. Configure an ID token property mapping that emits the administrator claim. The sample below expects a `groups` claim containing `torrentarr-admins`. Select the scope mapping that emits the claim and request its scope in Torrentarr.
 
 ---
 
@@ -83,6 +83,8 @@ Authority = "https://auth.example.com/application/o/torrentarr"
 ClientId = "your-client-id-from-authentik"
 ClientSecret = "your-client-secret-from-authentik"
 Scopes = "openid profile"
+AdminClaimType = "groups"
+AdminClaimValue = "torrentarr-admins"
 CallbackPath = "/signin-oidc"
 RequireHttpsMetadata = true
 ```
@@ -102,7 +104,8 @@ If Torrentarr is behind a reverse proxy:
 
 - Serve Torrentarr over HTTPS at the **same** public URL you configured as the redirect URI in Authentik (e.g. `https://torrentarr.example.com`).
 - Ensure the path `/signin-oidc` is proxied to Torrentarr so the OIDC callback reaches the app.
-- Preserve the request path and host/forwarded headers so Torrentarr and the IdP see the same callback URL.
+- Preserve the request path and public host and pass `X-Forwarded-Proto: https` through a trusted proxy. Keep the HTTP backend private and include any Torrentarr URL base in the IdP redirect URI.
+- After setup, confirm an assigned administrator can sign in and log out, and a user without the admin claim cannot obtain a Torrentarr session.
 
 ---
 

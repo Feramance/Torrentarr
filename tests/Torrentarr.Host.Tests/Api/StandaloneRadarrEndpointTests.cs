@@ -1,4 +1,5 @@
 extern alias Standalone;
+using Torrentarr.Infrastructure.Endpoints;
 
 using System.Text.Json;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -101,7 +102,7 @@ public class StandaloneRadarrEndpointTests
         var login = await browser.PostAsJsonAsync("/new/web/login", new { username = "fixture", password = "fixture-password" });
         login.EnsureSuccessStatusCode();
         login.Headers.GetValues("Set-Cookie").Should().Contain(value => value.Contains("path=/new/", StringComparison.OrdinalIgnoreCase));
-        (await browser.GetAsync("/new/web/token")).StatusCode.Should().Be(System.Net.HttpStatusCode.OK);
+        (await browser.GetFromJsonAsync<JsonElement>("/new/web/session")).GetProperty("authenticated").GetBoolean().Should().BeTrue();
         candidate = new ConfigurationLoader(reloader.ConfigPath).Load();
         candidate.WebUI.UrlBase = "";
         reloader.Apply(candidate).Should().BeTrue();
@@ -130,6 +131,33 @@ public class StandaloneRadarrEndpointTests
         var response = await client.PostAsJsonAsync("/web/arr/test-connection", new { arrType = "radarr", instanceKey = "Radarr-original", uri = "ftp://edited" });
         var result = await response.Content.ReadFromJsonAsync<JsonElement>();
         result.GetProperty("message").GetString().Should().Be("URI must use http or https scheme");
+    }
+
+    [Fact]
+    public async Task StandaloneTorrentTagMigrationQueuesWhileSettingsCanBeSaved()
+    {
+        await using var factory = new StandaloneFactory();
+        using var client = factory.CreateClient();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var reloader = factory.Services.GetRequiredService<IConfigReloader>();
+        using var processing = ConfigMutationGuard.EnterProcessing(reloader.ConfigPath);
+        using var migration = await client.PostAsJsonAsync("/web/torrent-tag-migration",
+            new { clients = new[] { new { clientId = "missing", legacyTags = new[] { "qBitrr-ignored" } } } }, deadline.Token);
+        migration.StatusCode.Should().Be(System.Net.HttpStatusCode.Accepted);
+        using var saved = await client.PostAsJsonAsync("/web/config", new { changes = new Dictionary<string, object> { ["Settings.LoopSleepTimer"] = 13 } }, deadline.Token);
+        saved.EnsureSuccessStatusCode();
+        while (true)
+        {
+            var job = await client.GetFromJsonAsync<JsonElement>(migration.Headers.Location, deadline.Token);
+            var state = job.GetProperty("state").GetString();
+            if (state is "completed" or "failed")
+            {
+                state.Should().Be("completed", job.ToString());
+                job.GetProperty("result")[0].GetProperty("error").GetString().Should().Contain("unavailable");
+                break;
+            }
+            await Task.Delay(50, deadline.Token);
+        }
     }
 
     [Theory]
@@ -352,7 +380,7 @@ public class StandaloneRadarrEndpointTests
             changes,
             renames = new Dictionary<string, string> { ["qBit"] = "qBit-renamed" }
         });
-        response.EnsureSuccessStatusCode();
+        await BackgroundOperationAssertions.RenameCompletedAsync(client, response);
         var state = await db.TorrentLibrary.AsNoTracking().SingleAsync(t => t.Hash == "rename-state");
         state.QbitInstance.Should().Be("qBit-renamed"); state.Imported.Should().BeTrue(); state.FreeSpacePaused.Should().BeTrue();
 
@@ -405,7 +433,7 @@ public class StandaloneRadarrEndpointTests
                 }
             }
         });
-        response.EnsureSuccessStatusCode();
+        await BackgroundOperationAssertions.RenameCompletedAsync(client, response);
         var saved = new ConfigurationLoader(factory.Services.GetRequiredService<IConfigReloader>().ConfigPath).Load();
         saved.TorrentClients.Should().NotContainKey("old");
         saved.TorrentClients["renamed"].Password.Should().Be("secret");
@@ -432,7 +460,34 @@ public class StandaloneRadarrEndpointTests
         File.Exists(factory.ConfigPath + ".rename.json").Should().BeFalse();
     }
 
-    private sealed class StandaloneFactory : WebApplicationFactory<Standalone::Program>
+    [Theory]
+    [InlineData("/web/config")]
+    [InlineData("/web/config/full")]
+    public async Task ConfigReadsExposeWebhookDestinationAndRedactCredentials(string endpoint)
+    {
+        await using var factory = new StandaloneFactory();
+        using var client = factory.CreateClient();
+        var config = factory.Services.GetRequiredService<TorrentarrConfig>();
+        const string webhook = "https://alerts.example/webhook?token=delivery-key";
+        config.Settings.IssueAlertsSecretUrl = webhook;
+        config.WebUI.OIDC = new OIDCConfig { ClientSecret = "oidc-fixture-key" };
+        var arr = config.ArrInstances.Values.Single();
+        arr.APIKey = "arr-fixture-key";
+        arr.Search.Ombi = new OmbiConfig { OmbiAPIKey = "ombi-fixture-key" };
+        arr.Search.Overseerr = new OverseerrConfig { OverseerrAPIKey = "overseerr-fixture-key" };
+        config.TorrentClients["seedbox"] = new QBitConfig { Password = "client-fixture-password" };
+
+        using var document = JsonDocument.Parse(await client.GetStringAsync(endpoint));
+        var settingsKey = endpoint.EndsWith("/full") ? "settings" : "Settings";
+        document.RootElement.GetProperty(settingsKey).GetProperty("IssueAlertsSecretUrl")
+            .GetString().Should().Be(webhook);
+        var payload = document.RootElement.GetRawText();
+        foreach (var secret in new[] { "standalone-test", "oidc-fixture-key", "arr-fixture-key",
+                     "ombi-fixture-key", "overseerr-fixture-key", "client-fixture-password" })
+            payload.Should().NotContain(secret);
+    }
+
+    internal sealed class StandaloneFactory : WebApplicationFactory<Standalone::Program>
     {
         private readonly string _directory = Path.Combine(Path.GetTempPath(), "standalone-radarr-" + Guid.NewGuid());
         private readonly SqliteConnection _connection = new("Data Source=:memory:");
@@ -470,6 +525,8 @@ public class StandaloneRadarrEndpointTests
             builder.ConfigureServices(services =>
             {
                 services.RemoveAll<IHostedService>();
+                services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<List<TagMigrationResult>>>());
+                services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<ConfigurationRenameResult>>());
                 services.RemoveAll<DbContextOptions<TorrentarrDbContext>>();
                 services.RemoveAll<DbContextOptions>();
                 services.AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(_connection));

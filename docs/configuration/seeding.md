@@ -1,4 +1,4 @@
-﻿# Seeding configuration
+# Seeding configuration
 
 Seeding policies control ordinary removal and rate limits. Hit & Run protection is
 a separate prerequisite: meeting an ordinary removal limit never overrides an unmet
@@ -38,26 +38,26 @@ Port = 8080
 MaxUploadRatio = -1.0
 MaxSeedingTime = -1
 RemoveTorrent = -1
-HitAndRunMode = 'disabled'
+Protection = { Enabled = false }
 
 [[Trackers]]
 ClientIds = ["seedbox"]
 Name = 'TorrentLeech Power User'
 URI = 'https://tracker.torrentleech.org'
 Priority = 0
-Protection = { Policy = 'torrentleech-power', AllowClientRatioClearance = false, AdditionalSeedHours = 6.0, AccountingGraceMinutes = 60, RecoveryReserveHours = 6.0 }
+Protection = { Enabled = true, Policy = 'torrentleech-power', AllowClientRatioClearance = false, AdditionalSeedHours = 6.0, AccountingGraceMinutes = 60, RecoveryReserveHours = 6.0 }
 
 [[Trackers]]
 ClientIds = ["seedbox"]
 Name = 'TorrentLeech alternate host'
 URI = 'https://tracker.tleechreload.org'
-Protection = { Policy = 'torrentleech-power', AllowClientRatioClearance = false }
+Protection = { Enabled = true, Policy = 'torrentleech-power', AllowClientRatioClearance = false }
 
 [[Trackers]]
 ClientIds = ["seedbox"]
 Name = 'OnlyEncodes'
 URI = 'https://tracker.onlyencodes.cc'
-Protection = { Policy = 'onlyencodes', AllowClientRatioClearance = false, FulfillmentHours = 168.0, DeadlineStart = 'added', AdditionalSeedHours = 6.0, AccountingGraceMinutes = 60, RecoveryReserveHours = 6.0 }
+Protection = { Enabled = true, Policy = 'onlyencodes', AllowClientRatioClearance = false, FulfillmentHours = 168.0, DeadlineStart = 'added', AdditionalSeedHours = 6.0, AccountingGraceMinutes = 60, RecoveryReserveHours = 6.0 }
 ```
 
 Replace the example tracker hosts with the hosts actually reported by your client;
@@ -70,17 +70,17 @@ observations; it does not invent past tracker credit.
 
 | Tracker | Completed torrent clearance | Partial download | Fulfillment deadline |
 | --- | --- | --- | --- |
-| TorrentLeech Power User | Eight days of seeding OR tracker-recorded ratio 1.0 | At least 10% downloaded requires ratio 1.0; elapsed time cannot clear it | Eight days is a minimum, not a deadline |
-| OnlyEncodes | 48 hours after completion, regardless of ratio and freeleech | Above 10% remains protected; incomplete downloads cannot clear by ratio/time | User-supplied text says both 198 hours and seven days; default warnings use 168 hours from start, awaiting confirmation |
+| TorrentLeech Power User | Eight days of seeding OR tracker-recorded ratio 1.0 | At or above 10%, preserve until complete; neither ratio nor time clears an incomplete download | Eight days is a minimum, not a deadline |
+| OnlyEncodes | 48 hours after completion, regardless of ratio and freeleech | At or above 10%, preserve until complete; incomplete downloads cannot clear by ratio/time | User-supplied text says both 198 hours and seven days; default warnings use 168 hours from start, awaiting confirmation |
 | Unknown private tracker | Preserve and report until configured | Preserve and report | Unknown |
 
 TorrentLeech rules are documented in its [HnR rules](https://wiki.torrentleech.org/doku.php/hnr)
 and [user classes](https://wiki.torrentleech.org/doku.php/user_classes). Freeleech
 remains protected. OnlyEncodes rules above are supplied by the account owner; its
 0.4 overall account-ratio requirement is separate from per-torrent seed-time clearance.
-A tracker that is configured with `HitAndRunMode = 'disabled'` and no `Protection`
-has no clearance obligation and is treated as eligible. Only a private tracker with
-no matching configuration stays `unknown` and is preserved.
+A matching tracker with no configured protection inherits client/category protection.
+`Protection.Enabled = false` explicitly disables that rule's inherited requirement;
+other applicable tracker obligations still apply. Unknown private trackers remain preserved.
 
 ### Protection controls
 
@@ -88,13 +88,13 @@ Each tracker row may have a Protection table. New tracker policies use the follo
 
 | Key | Default and meaning |
 | --- | --- |
+| Enabled | Omitted fields inherit. The root default is true; false explicitly disables the inherited requirement |
+| CompletionMode | `or` by default; `time`, `ratio`, `and`, or `or` for completed torrents only |
 | Policy | `custom`; also `torrentleech-power` and `onlyencodes` |
 | MinimumSeedHours | 48 hours for custom; presets enforce 192/48 hours respectively |
 | MinimumRatio | 1.0 for custom; TorrentLeech preset uses 1.0 |
 | AllowClientRatioClearance | false; client ratio alone does not prove tracker acceptance; OnlyEncodes never clears by ratio |
-| PartialPolicy | `preserve`; custom may use `ratio`; presets enforce their rules above |
-| DownloadThresholdPercent | 10%; presets enforce their 10% thresholds |
-| ThresholdInclusive | true for custom/TorrentLeech; OnlyEncodes is strictly above 10% |
+| DownloadThresholdPercent | 10%; presets enforce 10%. Preservation starts at exactly the threshold for every policy |
 | FulfillmentHours | absent means no deadline for custom/TorrentLeech; OnlyEncodes defaults to an unconfirmed 168-hour warning window |
 | DeadlineStart | `added`; optional `completed` for a configured custom deadline |
 | AdditionalSeedHours | Six additional observed hours after the mandatory minimum |
@@ -105,13 +105,13 @@ Duration/ratio values must be finite and non-negative; a fulfillment window must
 positive. Zero extra margin, accounting grace or reserve disables that allowance.
 Minimum time, extra seed margin, accounting grace, recovery reserve, cleanup delay,
 and fulfillment deadline are different controls. Zero accounting grace still requires two distinct qualifying observations. Grace resets after
-an unhealthy observation or a gap longer than twice the configured scan interval.
+an unhealthy observation or a gap longer than the greater of three minutes and twice the configured scan interval.
 Extra seeding after fulfillment is permitted.
 
 ### Local observations and uncertainty
 
 Observations are durable by client, torrent and tracker/policy. Credit only accrues
-between healthy, complete, actively seeding observations no more than 330 seconds
+between healthy, complete, actively seeding observations no more than the greater of three minutes and twice the client scan interval
 apart, bounded by both wall time and client counter increases. Paused, queued,
 checking and errored periods earn no local credit. Counter rollback or changed
 completion resets accumulated credit; outages and restart gaps receive no invented
@@ -176,6 +176,34 @@ separate from mandatory completion-based protection observations.
 
 -1 never; 1 ratio; 2 time; 3 either; 4 both. HnR protection still gates removal.
 
+### Retirement guards
+
+Two optional controls apply to automatic retirement of completed torrents after
+the usual ratio or time limits. Tracker protection still applies. Both controls
+default to zero, which disables them independently.
+
+```toml
+[qBit.CategorySeeding]
+MinimumReportedSeeders = 3
+MinimumUploadInactivitySeconds = 3600
+```
+
+`MinimumReportedSeeders` uses qBittorrent's reported swarm seeder count. A
+reported zero is a count. Missing, unsupported, or stale values hold retirement.
+`MinimumUploadInactivitySeconds` uses persisted observations of the uploaded
+payload counter. A fresh unchanged counter must span the configured window. [qBittorrent's torrent status serialization](https://github.com/qbittorrent/qBittorrent/blob/master/src/webui/api/serialize/serialize_torrent.cpp), [libtorrent's payload counters](https://libtorrent.org/reference-Torrent_Status.html#all-time-upload-all-time-download)
+Uploads, counter resets, identity changes, and missing observations restart the
+window. A gap longer than twice the client scan interval breaks continuity.
+
+Open **Settings → Torrent Clients**, edit the client, and find both controls in
+**Seeding and Hit & Run**. Use the same keys in `TorrentClient.<id>.CategorySeeding`. Category overrides
+inherit the client defaults when blank. Enter zero in an override to disable
+that guard for the category. The client editor shows the resulting requirements.
+The Host retains inactive observation rows for up to seven days. Disabling the
+inactivity guard stops recording samples for that policy. The normal scan gap
+rule applies when it is enabled again. Debug logs show the latest evidence,
+observation age, and threshold.
+
 ### RemoveDeadTrackers
 
 Legacy compatibility flag. True reports matching tracker failures and preserves
@@ -209,43 +237,33 @@ tracker actions. `SortTorrents` applies only to managed torrents matching an ena
 rule by announce host or configured tag. The tracker editor leaves optional overrides
 inherited until configured.
 
-### HitAndRunMode
+### Unified protection and migration (7.0.1)
 
-- `and` requires every configured ratio and time condition.
-- `or` accepts either configured condition.
-- `ratio` requires a positive ratio target and uses the partial-download ratio for incomplete torrents.
-- `time` requires a positive seed-time target. Incomplete torrents above the download threshold stay protected until completion.
-- `disabled` turns off the Hit & Run rule.
+All HnR rules use one protection evaluator. Incomplete downloads at or above the
+configured threshold are always preserved, regardless of ratio, seed counters or
+deadline. The highest observed download percentage persists across rechecks.
+Only a new torrent incarnation resets that evidence. Unknown evidence blocks clearance.
 
-Enabled rules confirm qualifying client readings with healthy tracker observations
-and accounting grace. The default grace is 60 minutes. A tracker using the
-Hit & Run thresholds can configure its own grace. The time condition uses
-client-reported seeding time minus the tracker update buffer.
+Client defaults live in `CategorySeeding.Protection`; category overrides use
+`CategorySeeding.Categories[].Protection`; tracker rules use `Trackers[].Protection`.
+Overrides are sparse: omitted fields inherit client → category → tracker settings.
+Every independently applicable tracker obligation must clear.
 
-### MinSeedRatio
+Old HnR modes and minimums are imported once into Protection and removed from saved
+configuration. Completed ratio/time AND/OR requirements are retained; the old tracker
+update buffer is added to the extra seed margin in hours. Partial-ratio overrides,
+legacy selectors and exclusive threshold switches are removed. New API writes reject
+those removed settings. The original config is backed up before a migrated file is written.
 
-Legacy minimum client-estimated ratio; finite counters are required. Missing or
-unhealthy tracker evidence cannot clear a legacy rule.
+Migration retains historical threshold evidence but starts seed observations and
+accounting grace afresh. Client seed counters are not imported as trusted credit.
+Existing torrents may therefore be retained longer. Native-limit ownership records
+remain intact, and old maintenance approvals must be previewed again.
 
-### MinSeedingTimeDays
-
-Legacy minimum seeding days. `MinSeedingTime` is an accepted legacy alias in tracker
-rows. New policies use MinimumSeedHours instead.
-
-### HitAndRunMinimumDownloadPercent
-
-Legacy threshold before an obligation applies. New presets enforce their tracker
-thresholds and preserve a previously crossed threshold.
-
-### HitAndRunPartialSeedRatio
-
-Legacy partial-download ratio requirement. Partial time cannot replace a preset's
-mandatory ratio or completion requirement.
-
-### TrackerUpdateBuffer
-
-Legacy accounting allowance in seconds, preserved when explicitly configured.
-New policies expose AccountingGraceMinutes and AdditionalSeedHours independently.
+Before re-enabling automatic maintenance, review decisions for partial, completed,
+missing-file and unhealthy-tracker torrents and confirm the new configuration loaded.
+Do not assume a paused torrent is safe to resume without known pause ownership.
+This does not remove warnings already recorded by the tracker.
 
 ## Native stop limits
 
@@ -270,3 +288,66 @@ of a tracker warning. Do not remove/re-add a torrent to try to erase an obligati
 
 See [Maintenance recovery](../features/torrent-maintenance.md) and
 [maintenance configuration](maintenance.md) for safe repair and storage controls.
+
+## Recovering private-tracker torrents
+
+Tracker DNS errors occur on the torrent-client host, which may use a different
+resolver, VPN, or proxy from Torrentarr. A reachable qBittorrent WebUI does not prove
+working announces. Torrentarr reports failed tracker accounting by client and
+hostname; local seeding counters do not replace tracker credit during an outage.
+
+`scripts/restore_hnr.py` is a one-off recovery utility, using Python 3.11+ standard
+libraries. Its `--plan` mode reads the configured clients, a consistent database
+snapshot, archived `.torrent` files, and mounted media libraries. It creates a
+private, resumable metadata index and a hash-keyed manifest. Archive filenames are
+never accepted as proof of torrent identity. Keep the manifest, index, and backups
+outside version control; torrent metadata contains private announce credentials.
+
+```sh
+python3 scripts/restore_hnr.py --plan \
+  --config /private/config.toml --database /private/torrentarr.db \
+  --archive /torrents/torrents --data-root /torrents \
+  --library-root /movies --library-root /series \
+  --manifest /private/hnr-recovery/manifest.json
+```
+
+Before `--apply`, back up client settings and affected metadata, hold Arr workers
+and client maintenance, and set the client removal mode to Never remove. Supply
+that held configuration and the same data root and approved media roots:
+
+```sh
+python3 scripts/restore_hnr.py --apply \
+  --config /private/config.toml --data-root /torrents \
+  --library-root /movies --library-root /series \
+  --manifest /private/hnr-recovery/manifest.json
+```
+
+Use `--stage-only` with `--apply` to register metadata and reusable content stopped
+before a later verification pass. Run the same manifest without `--stage-only` to
+continue rechecks and verified starts.
+
+Recovery adds missing metadata stopped in `hnr-recovery` with the `torrentarr-recovery-hold` tag, uses
+existing files without overwriting collisions, and performs a real piece recheck
+before starting a complete torrent. Library matches use sizes and available piece
+samples; qBittorrent's full recheck remains the final integrity check. Copies must
+preserve enabled configured disk reserves as well as the utility's minimum reserve.
+For NAS media, use a single mount of the common parent when possible: separate
+mounts can reject hardlinks even when they report the same device ID.
+Missing or ambiguous content remains stopped: the utility does not download missing
+data, force-start queued uploads, rewrite tracker credentials, or remove existing
+torrents. Already-running torrents are left alone.
+
+Successful starts require working tracker evidence, retain queue limits, restore
+known original categories, and remove recovery-owned hold tags. Original
+native stop limits are recorded in the manifest for reconciliation with Torrentarr's
+ownership ledger. Rerun the same manifest after a long recheck or after a queued
+torrent starts seeding to continue verification. Review queued, missing-content,
+missing-metadata, verification, and storage-reserve blockers individually. Keep
+recovery holds until decisions have been reviewed. Restore original automation
+settings after quarantining unresolved candidates. HnR clearance depends on the
+tracker's records.
+
+Add `torrentarr-ignored` manually in qBittorrent to skip automated actions on
+a torrent. Torrentarr also honors the legacy `qBitrr-ignored` spelling, including
+in Tagless mode. Both forms preserve file-ownership evidence for cleanup and
+exclude the torrent from automated recovery.

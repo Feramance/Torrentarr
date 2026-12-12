@@ -86,17 +86,17 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         _queuePage = page => page == 1
             ? """{"page":1,"pageSize":1,"totalRecords":2,"records":[{"id":1,"downloadId":"OTHER"}]}"""
             : """{"page":2,"pageSize":1,"totalRecords":2,"records":[{"id":2,"downloadId":"HASH"}]}""";
-        (await service.IsImportedAsync("hash", "media", added)).Should().BeFalse();
+        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added)).Should().BeFalse();
         _requests.Should().Contain(request => request.Path.Contains("page=2"));
 
         _queuePage = page => page == 1
             ? """{"page":1,"pageSize":1,"totalRecords":2,"records":[{"id":1,"downloadId":"OTHER"}]}"""
             : """{"page":2,"pageSize":1,"totalRecords":2,"records":[]}""";
-        (await service.IsImportedAsync("hash", "media", added)).Should().BeFalse();
+        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added)).Should().BeFalse();
 
         _queuePage = _ => """{"page":1,"pageSize":1,"totalRecords":0,"records":[]}""";
-        (await service.IsImportedAsync("hash", "media", added)).Should().BeTrue();
-        (await service.IsImportedAsync("hash", "media", added.AddSeconds(2))).Should().BeFalse();
+        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added)).Should().BeTrue();
+        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added.AddSeconds(2))).Should().BeFalse();
     }
 
     [Theory]
@@ -578,27 +578,27 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    public async Task QueueServices_HandleEveryEpisodeWithoutDuplicatingQueueRows(bool forceMinimum, bool expected)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task QueueServices_HandleEveryEpisodeWithoutDuplicatingQueueRows(bool forceMinimum)
     {
         _queueJson = "{\"records\":[{\"id\":1,\"seriesId\":7,\"downloadId\":\"ABC\",\"episodeIds\":[1,2],\"customFormatScore\":10}]}";
         var cfg = new TorrentarrConfig();
         var arr = new ArrInstanceConfig { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv" };
         arr.ReSearch = true;
-        arr.Search.CustomFormatUnmetSearch = true;
+        arr.Search.CustomFormatUnmetSearch = false;
         arr.Search.SearchBySeries = "false";
         arr.Search.ForceMinimumCustomFormat = forceMinimum;
         cfg.ArrInstances["Sonarr-test"] = arr;
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         db.Episodes.AddRange(
-            new EpisodeFilesModel { ArrId = 1, ArrInstance = "Sonarr-test", ArrSeriesId = 7, SeasonNumber = 1, Monitored = true, EpisodeFileId = 8, CustomFormatScore = 5 },
+            new EpisodeFilesModel { ArrId = 1, ArrInstance = "Sonarr-test", ArrSeriesId = 7, SeasonNumber = 1, Monitored = true, EpisodeFileId = 8, CustomFormatScore = 5, MinCustomFormatScore = 5 },
             new EpisodeFilesModel { ArrId = 2, ArrInstance = "Sonarr-test", ArrSeriesId = 7, SeasonNumber = 1, Monitored = true, EpisodeFileId = 9, CustomFormatScore = 20, MinCustomFormatScore = 5 });
         await db.SaveChangesAsync();
         var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
             new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-        (await service.IsCustomFormatUnmetAsync("abc", "tv")).Should().Be(expected);
+        (await service.IsCustomFormatUnmetAsync("abc", "tv")).Should().BeTrue();
         (await service.BlocklistAndReSearchAsync("abc", "tv")).Should().BeTrue();
         _requests.Single(r => r.Method == "POST").Body.Should().Contain("\"episodeIds\":[1,2]");
         var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator());
@@ -817,6 +817,25 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
             new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
         (await service.IsCustomFormatUnmetAsync("abc", "tv")).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task CustomFormatUnmet_UnresolvedEpisodeTargetsCannotAuthorizeRemoval()
+    {
+        _queueJson = """{"records":[{"id":11,"downloadId":"ABC","seriesId":7,"customFormatScore":0}]}""";
+        var cfg = new TorrentarrConfig();
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv" };
+        arr.Search.ForceMinimumCustomFormat = true;
+        cfg.ArrInstances["Sonarr-test"] = arr;
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        db.Series.Add(new SeriesFilesModel { ArrId = 7, ArrInstance = "Sonarr-test", MinCustomFormatScore = 10 });
+        await db.SaveChangesAsync();
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
+            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
+
+        (await service.IsCustomFormatUnmetAsync("abc", "tv")).Should().BeFalse();
+        (await service.ConfirmCustomFormatUnmetAsync("abc", "tv", CancellationToken.None)).Should().BeFalse();
     }
 
     [Theory]

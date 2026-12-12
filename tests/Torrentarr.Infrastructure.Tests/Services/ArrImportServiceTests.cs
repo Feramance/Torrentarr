@@ -1,7 +1,10 @@
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Services;
@@ -16,6 +19,27 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 /// </summary>
 public class ArrImportServiceTests
 {
+    [Theory]
+    [InlineData("Move", false, false, "Copy")]
+    [InlineData("Auto", false, false, "Copy")]
+    [InlineData("Move", true, false, "Move")]
+    [InlineData("Auto", true, false, "Auto")]
+    [InlineData("Move", true, true, "Copy")]
+    [InlineData("Copy", false, false, "Copy")]
+    public async Task ProtectedImports_PreserveSeedingSources(string mode, bool cleared, bool unavailable, string expected)
+    {
+        var config = new TorrentarrConfig();
+        var seeding = new Mock<ISeedingService>();
+        var check = seeding.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), "import source preservation", It.IsAny<CancellationToken>()));
+        if (unavailable) check.ThrowsAsync(new IOException("Tracker inspection failed"));
+        else check.ReturnsAsync(cleared);
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, config,
+            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db, seedingService: seeding.Object);
+        (await service.ResolveProtectedImportModeAsync(new(), new() { ImportMode = mode }, default)).Should().Be(expected);
+    }
+
     private static ArrImportService CreateService(TorrentarrConfig? config = null)
     {
         config ??= new TorrentarrConfig();
@@ -161,7 +185,7 @@ public class ArrImportServiceTests
     {
         var svc = CreateService();
 
-        var result = await svc.IsImportedAsync("abc123", "radarr-hd", DateTimeOffset.UtcNow);
+        var result = await svc.IsImportedAsync(new() { Hash = "abc123" }, "radarr-hd", DateTimeOffset.UtcNow);
 
         result.Should().BeFalse();
     }
@@ -173,7 +197,7 @@ public class ArrImportServiceTests
         cts.Cancel();
         var svc = CreateService();
 
-        var act = async () => await svc.IsImportedAsync("abc123", "radarr-hd", DateTimeOffset.UtcNow, cts.Token);
+        var act = async () => await svc.IsImportedAsync(new() { Hash = "abc123" }, "radarr-hd", DateTimeOffset.UtcNow, cts.Token);
 
         await act.Should().ThrowAsync<OperationCanceledException>();
     }
@@ -201,7 +225,7 @@ public class ArrImportServiceTests
 
         var svc = CreateService(config);
 
-        var result = await svc.IsImportedAsync("abc123def4567890123456789012345678901234", "radarr-hd", DateTimeOffset.UtcNow);
+        var result = await svc.IsImportedAsync(new() { Hash = "abc123def4567890123456789012345678901234" }, "radarr-hd", DateTimeOffset.UtcNow);
 
         result.Should().BeFalse("history request errors must fail closed, not assume import completed");
     }
@@ -225,7 +249,7 @@ public class ArrImportServiceTests
 
         var svc = CreateService(config);
 
-        var result = await svc.IsImportedAsync("abc123def4567890123456789012345678901234", "readarr-books", DateTimeOffset.UtcNow);
+        var result = await svc.IsImportedAsync(new() { Hash = "abc123def4567890123456789012345678901234" }, "readarr-books", DateTimeOffset.UtcNow);
 
         result.Should().BeFalse("Readarr history request errors must fail closed");
     }
@@ -312,7 +336,7 @@ public class ArrImportServiceTests
     [Fact]
     public async Task MarkAsImportedAsync_EmptyTagList_UsesDefaultTag()
     {
-        // The service substitutes "qbitrr-imported" when the caller passes no tags.
+        // The service substitutes "torrentarr-imported" when the caller passes no tags.
         // With no qBit clients the call still completes without error.
         var svc = CreateService();
 

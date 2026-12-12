@@ -1,9 +1,15 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { getTorrentAutomationStatus } from "../api/client";
 import type { TorrentAutomationStatus } from "../api/types";
 import { useInterval } from "../hooks/useInterval";
+import type { NavigateTabDetail } from "../utils/navigateTab";
 
 const unknownReasons = {
+  "invalid-protection-evidence": {
+    label: "Protection evidence needs review",
+    guidance:
+      "Keep this torrent running and inspect its protection history before permitting removal.",
+  },
   "tracker-accounting-unconfirmed": {
     label: "Tracker accounting unconfirmed",
   },
@@ -20,9 +26,31 @@ const unknownReasons = {
   { label: string; guidance?: string }
 >;
 
-export function TorrentAutomationIssues({ clientId }: { clientId: string }) {
+export function TorrentAutomationIssues({
+  clientId,
+  protectionRequest,
+}: {
+  clientId: string;
+  protectionRequest?: {
+    group: NonNullable<NavigateTabDetail["qbitProtection"]>;
+  };
+}) {
   const [status, setStatus] = useState<TorrentAutomationStatus>();
   const [error, setError] = useState("");
+  const [dismissedRequest, setDismissedRequest] =
+    useState<typeof protectionRequest>();
+  const group =
+    protectionRequest !== dismissedRequest
+      ? protectionRequest?.group
+      : undefined;
+  const panel = useRef<HTMLDetailsElement>(null);
+  const summary = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (protectionRequest && panel.current) {
+      panel.current.open = true;
+      summary.current?.focus();
+    }
+  }, [protectionRequest, clientId]);
   const refresh = useCallback(async () => {
     try {
       setStatus(await getTorrentAutomationStatus());
@@ -47,23 +75,52 @@ export function TorrentAutomationIssues({ clientId }: { clientId: string }) {
       .filter(
         (p) =>
           p.state === "unknown" ||
+          p.seedingInProgress ||
           p.deadlineRisk !== "none" ||
-          p.nativeStopLimitRisk,
+          p.trackerRegistrationRejected ||
+          p.nativeStopLimitRisk ||
+          p.storagePauseRisk,
       ) ?? [];
   const recovery = status?.recovery?.filter(selected) ?? [];
   const trackerIssues = status?.trackerIssues?.filter(selected) ?? [];
+  const failedTrackers = new Set(
+    protection
+      .filter((p) => p.state === "unknown" && p.trackerStatus === 4)
+      .map((p) => `${p.clientInstanceId}|${p.tracker}`),
+  ).size;
+  const protectionIssueCount =
+    status?.protectionIssues?.filter(selected).length ??
+    failedTrackers +
+      protection.filter(
+        (item) =>
+          item.nativeStopLimitRisk ||
+          item.storagePauseRisk ||
+          ["warning", "critical", "unachievable"].includes(item.deadlineRisk),
+      ).length;
   const issueCount =
-    protection.filter(
-      (item) =>
-        item.nativeStopLimitRisk ||
-        ["warning", "critical", "unachievable"].includes(item.deadlineRisk),
-    ).length +
+    protectionIssueCount +
     recovery.filter((item) => item.stage !== "new" && item.stage !== "checked")
       .length +
     trackerIssues.filter((issue) => issue.requiresAttention !== false).length;
+  const visible =
+    group === "protection"
+      ? protection.filter(
+          (p) =>
+            p.deadlineRisk !== "none" ||
+            p.storagePauseRisk ||
+            p.nativeStopLimitRisk,
+        )
+      : group === "registration"
+        ? protection.filter(
+            (p) => p.trackerRegistrationRejected || p.trackerReviewRequired,
+          )
+        : [...protection, ...recovery, ...trackerIssues];
   return (
-    <details className="config-section">
-      <summary>Torrent automation · {issueCount} issues</summary>
+    <details ref={panel} className="config-section">
+      <summary ref={summary}>
+        Torrent automation · {issueCount}{" "}
+        {issueCount === 1 ? "issue" : "issues"}
+      </summary>
       {error && <p role="status">{error}</p>}
       {status?.inspections?.filter(selected).map((i) => (
         <p key={i.clientInstanceId}>
@@ -78,7 +135,21 @@ export function TorrentAutomationIssues({ clientId }: { clientId: string }) {
           .
         </p>
       ))}
-      {[...protection, ...recovery, ...trackerIssues].map((item, index) => {
+      {group && (
+        <p>
+          {group === "protection"
+            ? "Tracker obligation risks"
+            : "Tracker registration rejections"}{" "}
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => setDismissedRequest(protectionRequest)}
+          >
+            Show all issues
+          </button>
+        </p>
+      )}
+      {visible.map((item, index) => {
         const explanation =
           "unknownReason" in item && item.unknownReason
             ? unknownReasons[item.unknownReason]
@@ -94,18 +165,46 @@ export function TorrentAutomationIssues({ clientId }: { clientId: string }) {
               </>
             )}
             {item.reason}
+            {"deadlineMissed" in item &&
+              item.deadlineMissed &&
+              " The configured deadline has passed. Keep the torrent seeding while the obligation is outstanding."}
+            {"estimatedLocalClearance" in item &&
+              item.estimatedLocalClearance &&
+              ` Estimated local clearance ${new Date(item.estimatedLocalClearance).toLocaleString()} if seeding continues.`}
+            {"recoveryStatus" in item &&
+              item.recoveryStatus &&
+              ` ${item.recoveryStatus}`}
+            {"expectedTrackerAnnounce" in item &&
+              item.expectedTrackerAnnounce &&
+              ` Scheduled announce expected by ${new Date(item.expectedTrackerAnnounce).toLocaleString()}.`}
+            {"nextTrackerRetry" in item &&
+              item.nextTrackerRetry &&
+              ` Next tracker retry: ${new Date(item.nextTrackerRetry).toLocaleString()}.`}
+            {"trackerMessage" in item &&
+              item.trackerMessage &&
+              ` ${item.trackerMessage}`}
+            {"recoveryExcluded" in item &&
+              item.recoveryExcluded &&
+              " Review the exclusion. If a recovery manifest owns the hold, verify the payload and announce before releasing it."}
+            {"storagePauseRisk" in item &&
+              item.storagePauseRisk &&
+              " Restore free space above the configured reserve so Torrentarr can resume this torrent."}
+            {"trackerReviewRequired" in item &&
+              item.trackerReviewRequired &&
+              " Preserve the entry and its files while the tracker rejects registration."}
             {explanation &&
               "guidance" in explanation &&
               ` ${explanation.guidance}`}
           </p>
         );
       })}
-      {status &&
-        protection.length === 0 &&
-        recovery.length === 0 &&
-        trackerIssues.length === 0 && (
-          <p>No reported recovery or protection issues.</p>
-        )}
+      {status && visible.length === 0 && (
+        <p>
+          {group
+            ? "No current torrents match this issue group."
+            : "No reported recovery or protection issues."}
+        </p>
+      )}
     </details>
   );
 }

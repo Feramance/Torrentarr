@@ -1,5 +1,6 @@
+import { AuthCard, AuthFormError } from "./components/AuthCard";
 import React, { useCallback, useEffect, useState, type JSX } from "react";
-import { getMeta, logout, fetchWebToken } from "./api/client";
+import { getMeta, getSession, logout, useCookieSession } from "./api/client";
 import type { MetaResponse } from "./api/types";
 import { LoginPage } from "./pages/LoginPage";
 
@@ -19,20 +20,17 @@ class ErrorBoundary extends React.Component<
   render() {
     if (this.state.hasError) {
       return (
-        <div className="login-page">
-          <div className="login-card">
-            <h2 className="login-title">Something went wrong</h2>
-            <p className="login-error" role="alert">
-              {this.state.error?.message}
-            </p>
-            <button
-              onClick={() => window.location.reload()}
-              className="btn primary login-submit"
-            >
-              Reload Page
-            </button>
-          </div>
-        </div>
+        <AuthCard>
+          <p className="login-subtitle">Something went wrong</p>
+          <AuthFormError>{this.state.error?.message}</AuthFormError>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="btn primary login-submit"
+          >
+            Reload page
+          </button>
+        </AuthCard>
       );
     }
     return this.props.children;
@@ -46,19 +44,6 @@ interface AuthInfo {
   localAuthEnabled: boolean;
   oidcEnabled: boolean;
   setupRequired: boolean;
-}
-
-function readStoredToken(): string | null {
-  try {
-    return (
-      localStorage.getItem("token") ||
-      localStorage.getItem("webui-token") ||
-      localStorage.getItem("webui_token") ||
-      null
-    );
-  } catch {
-    return null;
-  }
 }
 
 function authInfoFromMeta(meta: MetaResponse): AuthInfo {
@@ -96,78 +81,16 @@ function AuthGate({
     setAuthState("loading");
     setInitialMeta(null);
 
-    const existingToken = readStoredToken();
-
     try {
-      if (existingToken) {
-        // Token present: parallelize meta + session token refresh to shorten boot waterfall.
-        const [metaResult, tokenResult] = await Promise.allSettled([
-          getMeta(),
-          fetchWebToken(),
-        ]);
-
-        if (metaResult.status === "rejected") {
-          const error = metaResult.reason;
-          const detail =
-            error instanceof Error && error.message.trim().length > 0
-              ? error.message
-              : "Unable to reach Torrentarr backend";
-          setAuthBootstrapError(detail);
-          setAuthState("error");
-          return;
-        }
-
-        const meta = metaResult.value;
-        setInitialMeta(meta);
-        const info = authInfoFromMeta(meta);
-        setAuthInfo(info);
-
-        if (!info.authRequired) {
-          setAuthState("authenticated");
-          return;
-        }
-
-        const token =
-          tokenResult.status === "fulfilled" ? tokenResult.value : null;
-        if (token) {
-          try {
-            localStorage.setItem("token", token);
-          } catch {
-            /* Cookie authentication remains available. */
-          }
-          setAuthState("authenticated");
-        } else {
-          setAuthState("unauthenticated");
-        }
-        return;
-      }
-
       const meta = await getMeta();
       setInitialMeta(meta);
       const info = authInfoFromMeta(meta);
       setAuthInfo(info);
-
-      if (!info.authRequired) {
-        setAuthState("authenticated");
-        return;
-      }
-
-      // Auth required but no stored token — try session cookie via /web/token.
-      try {
-        const token = await fetchWebToken();
-        if (token) {
-          try {
-            localStorage.setItem("token", token);
-          } catch {
-            /* Cookie authentication remains available. */
-          }
-          setAuthState("authenticated");
-        } else {
-          setAuthState("unauthenticated");
-        }
-      } catch {
-        setAuthState("unauthenticated");
-      }
+      useCookieSession(
+        info.authRequired && (info.localAuthEnabled || info.oidcEnabled),
+      );
+      const authenticated = !info.authRequired || (await getSession());
+      setAuthState(authenticated ? "authenticated" : "unauthenticated");
     } catch (error) {
       const detail =
         error instanceof Error && error.message.trim().length > 0
@@ -187,22 +110,19 @@ function AuthGate({
   }, [checkAuth]);
 
   const handleSignOut = useCallback(async () => {
-    await logout();
-    setInitialMeta(null);
-    setAuthState("unauthenticated");
+    try {
+      await logout();
+      setInitialMeta(null);
+      setAuthState("unauthenticated");
+    } catch (error) {
+      setAuthBootstrapError(
+        error instanceof Error ? error.message : "Could not sign out.",
+      );
+      setAuthState("error");
+    }
   }, []);
 
-  const handleLoginSuccess = useCallback(async () => {
-    const token = await fetchWebToken().catch(() => null);
-    if (token) {
-      try {
-        localStorage.setItem("token", token);
-      } catch {
-        /* Cookie authentication remains available. */
-      }
-    }
-    setAuthState("authenticated");
-  }, []);
+  const handleLoginSuccess = checkAuth;
 
   if (authState === "loading") {
     return (
@@ -225,22 +145,19 @@ function AuthGate({
 
   if (authState === "error") {
     return (
-      <div className="login-page">
-        <div className="login-card">
-          <h1 className="login-title">Torrentarr</h1>
-          <p className="login-subtitle">Unable to reach backend</p>
-          <p className="login-error">
-            {authBootstrapError ?? "Failed to load authentication state."}
-          </p>
-          <button
-            className="btn primary login-submit"
-            type="button"
-            onClick={() => void checkAuth()}
-          >
-            Retry
-          </button>
-        </div>
-      </div>
+      <AuthCard>
+        <p className="login-subtitle">Unable to reach backend</p>
+        <AuthFormError>
+          {authBootstrapError ?? "Failed to load authentication state."}
+        </AuthFormError>
+        <button
+          className="btn primary login-submit"
+          type="button"
+          onClick={() => void checkAuth()}
+        >
+          Retry
+        </button>
+      </AuthCard>
     );
   }
 

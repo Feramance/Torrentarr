@@ -15,6 +15,42 @@ namespace Torrentarr.Host.Tests.Api;
 public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory>
 {
     [Theory]
+    [InlineData("/web/config", "Trackers.Protection.PartialPolicy")]
+    [InlineData("/api/config", "qBit.CategorySeeding.HitAndRunMode")]
+    public async Task RemovedProtectionKeysAreRejectedWithoutSaving(string endpoint, string key)
+    {
+        using var client = _factory.CreateClientWithApiToken();
+        var loader = _factory.Services.GetRequiredService<ConfigurationLoader>();
+        var before = File.ReadAllText(loader.ConfigPath);
+        using var response = await client.PostAsJsonAsync(endpoint, new { changes = new Dictionary<string, object> { [key] = "ratio" } });
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await response.Content.ReadAsStringAsync()).Should().Contain("removed").And.Contain("Protection");
+        File.ReadAllText(loader.ConfigPath).Should().Be(before);
+    }
+
+    [Theory]
+    [InlineData("/web/config")]
+    [InlineData("/api/config")]
+    public async Task ConfigReadsExposeTheSavedWebhookDestination(string endpoint)
+    {
+        using var client = _factory.CreateClientWithApiToken();
+        var settings = _factory.Services.GetRequiredService<TorrentarrConfig>().Settings;
+        var original = settings.IssueAlertsSecretUrl;
+        const string webhook = "https://alerts.example/webhook?token=delivery-key";
+        try
+        {
+            settings.IssueAlertsSecretUrl = webhook;
+            using var document = JsonDocument.Parse(await client.GetStringAsync(endpoint));
+            document.RootElement.GetProperty("Settings").GetProperty("IssueAlertsSecretUrl")
+                .GetString().Should().Be(webhook);
+        }
+        finally
+        {
+            settings.IssueAlertsSecretUrl = original;
+        }
+    }
+
+    [Theory]
     [InlineData("/web/config")]
     [InlineData("/api/config")]
     public async Task ScopedTrackerRulesArePublishedAndReferencesFollowRenames(string endpoint)
@@ -51,10 +87,10 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
                     new
                     {
                         Name = "Shared", URI = "https://tracker.example", ClientIds = new[] { first, second },
-                        HitAndRunMode = "ratio", MinSeedRatio = 1.5,
-                        Protection = new { RequireLegacyClearance = true, MinimumSeedHours = 48 }
+
+                        Protection = new { Enabled = true, CompletionMode = "ratio", AllowClientRatioClearance = true, MinimumRatio = 1.5,  MinimumSeedHours = 48 }
                     },
-                    new { Name = "Override", URI = "https://tracker.example", ArrInstances = new[] { firstArr, secondArr }, HitAndRunMode = "time", MinSeedingTimeDays = 2 }
+                    new { Protection = new { Enabled = true, CompletionMode = "time", AllowClientRatioClearance = true, MinimumSeedHours = (2) * 24.0 }, Name = "Override", URI = "https://tracker.example", ArrInstances = new[] { firstArr, secondArr },  }
                 }
             });
             (await save.Content.ReadAsStringAsync()).Should().Contain("applied");
@@ -63,9 +99,9 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
             using var document = JsonDocument.Parse(await client.GetStringAsync(endpoint));
             var rules = document.RootElement.GetProperty("Trackers");
             rules.GetArrayLength().Should().Be(2);
-            rules[0].GetProperty("HitAndRunMode").GetString().Should().Be("ratio");
-            rules[1].GetProperty("HitAndRunMode").GetString().Should().Be("time");
-            rules[0].GetProperty("Protection").GetProperty("RequireLegacyClearance").GetBoolean().Should().BeTrue();
+            rules[0].GetProperty("Protection").GetProperty("CompletionMode").GetString().Should().Be("ratio");
+            rules[1].GetProperty("Protection").GetProperty("CompletionMode").GetString().Should().Be("time");
+            rules[0].GetProperty("Protection").TryGetProperty("RequireLegacyClearance", out _).Should().BeFalse();
 
             var before = File.ReadAllText(loader.ConfigPath);
             using var invalid = await Save(new()
@@ -78,6 +114,12 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
             (await deletion.Content.ReadAsStringAsync()).Should().Contain("Shared").And.Contain(first);
             File.ReadAllText(loader.ConfigPath).Should().Be(before);
 
+            using var stateScope = _factory.Services.CreateScope();
+            var stateDb = stateScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            var oldRestKey = firstArr.ToUpperInvariant() + "||search-rest:fixture:1:MOVIE";
+            var newRestKey = renamedArr.ToUpperInvariant() + "||search-rest:fixture:1:MOVIE";
+            stateDb.MaintenanceState.Add(new() { Key = oldRestKey, Data = "{\"SearchRestUntil\":123}" });
+            await stateDb.SaveChangesAsync();
             using var rename = await Save(new()
             {
                 [$"TorrentClient.{first}"] = null,
@@ -87,10 +129,13 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
                 [$"{renamedArr}.Category"] = "tracker-movies",
                 [$"{renamedArr}.Managed"] = false
             }, new() { [first] = renamed, [firstArr] = renamedArr });
-            rename.EnsureSuccessStatusCode();
+            await BackgroundOperationAssertions.RenameCompletedAsync(client, rename);
             cfg.Trackers[0].ClientIds.Should().Equal(renamed, second);
             cfg.Trackers[1].ArrInstances.Should().Equal(renamedArr, secondArr);
             loader.Load(false).Trackers.Should().BeEquivalentTo(cfg.Trackers, o => o.WithStrictOrdering());
+            (await stateDb.MaintenanceState.AsNoTracking().AnyAsync(row => row.Key == oldRestKey)).Should().BeFalse();
+            (await stateDb.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == newRestKey)).Data.Should().Contain("123");
+            await stateDb.MaintenanceState.Where(row => row.Key == newRestKey).ExecuteDeleteAsync();
         }
         finally
         {
@@ -252,63 +297,72 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
     [InlineData("/web/config", true)]
     [InlineData("/api/config", false)]
     [InlineData("/api/config", true)]
-    public async Task RenameClient_PreservesPasswordAndStoredState(string endpoint, bool canonical)
+    public async Task RenameClient_PreservesCredentialsAndStoredState(string endpoint, bool canonical)
     {
         var client = _factory.CreateClientWithApiToken();
         using var scope = _factory.Services.CreateScope();
         var config = scope.ServiceProvider.GetRequiredService<Torrentarr.Core.Configuration.TorrentarrConfig>();
         var prefix = canonical ? "TorrentClient." : "";
+        var suffix = Guid.NewGuid().ToString("N")[..8];
+        var sourceName = $"qBit-before-{suffix}";
+        var targetName = $"qBit-after-{suffix}";
         var source = new Torrentarr.Core.Configuration.QBitConfig()
         {
             Host = "fixture",
             Disabled = true,
             Password = "secret",
+            AuthMode = "api-key",
+            APIKey = "qbt_ABCDEFGHIJKLMNOPQRSTUVWXYZ01",
         };
-        if (canonical) config.TorrentClients["qBit-before"] = source;
-        else config.QBitInstances["qBit-before"] = source;
+        if (canonical) config.TorrentClients[sourceName] = source;
+        else config.QBitInstances[sourceName] = source;
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         db.TorrentLibrary.Add(new()
         {
             Hash = "rename-state",
-            QbitInstance = "qBit-before",
+            QbitInstance = sourceName,
             Imported = true,
             AllowedSeeding = true,
             AllowedStalled = true,
             FreeSpacePaused = true
         });
-        db.OperationalIssues.Add(new() { Code = "rename.test", Category = "system", ClientInstance = "qBit-before", FirstObserved = DateTime.UtcNow, LastObserved = DateTime.UtcNow });
+        db.OperationalIssues.Add(new() { Code = "rename.test", Category = "system", ClientInstance = sourceName, FirstObserved = DateTime.UtcNow, LastObserved = DateTime.UtcNow });
         await db.SaveChangesAsync();
         try
         {
             var response = await client.PostAsJsonAsync(endpoint, new
             {
-                renames = new Dictionary<string, string> { ["qBit-before"] = "qBit-after" },
+                renames = new Dictionary<string, string> { [sourceName] = targetName },
                 changes = new Dictionary<string, object?>
                 {
-                    [prefix + "qBit-before"] = null,
-                    [prefix + "qBit-after.Host"] = "fixture",
-                    [prefix + "qBit-after.Disabled"] = true,
-                    [prefix + "qBit-after.Password"] = "[redacted]",
+                    [prefix + sourceName] = null,
+                    [$"{prefix}{targetName}.Host"] = "fixture",
+                    [$"{prefix}{targetName}.Disabled"] = true,
+                    [$"{prefix}{targetName}.Password"] = "[redacted]",
+                    [$"{prefix}{targetName}.APIKey"] = "[redacted]",
                 }
             });
-            response.EnsureSuccessStatusCode();
+            await BackgroundOperationAssertions.RenameCompletedAsync(client, response);
             var state = await db.TorrentLibrary.AsNoTracking().SingleAsync(t => t.Hash == "rename-state");
-            state.QbitInstance.Should().Be("qBit-after");
-            (await db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "rename.test")).ClientInstance.Should().Be("qBit-after");
+            state.QbitInstance.Should().Be(targetName);
+            (await db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "rename.test")).ClientInstance.Should().Be(targetName);
             state.Imported.Should().BeTrue(); state.AllowedSeeding.Should().BeTrue();
             state.AllowedStalled.Should().BeTrue(); state.FreeSpacePaused.Should().BeTrue();
             var clients = Torrentarr.Core.Configuration.TorrentClientConfigExtensions.GetAllTorrentClients(config);
-            clients.Should().NotContainKey("qBit-before");
-            clients["qBit-after"].Password.Should().Be("secret");
+            clients.Should().NotContainKey(sourceName);
+            clients[targetName].Password.Should().Be("secret");
+            clients[targetName].APIKey.Should().Be(source.APIKey);
+            var redactedConfig = await client.GetStringAsync(endpoint);
+            redactedConfig.Should().NotContain(source.APIKey);
         }
         finally
         {
             await db.OperationalIssues.Where(i => i.Code == "rename.test").ExecuteDeleteAsync();
             await db.TorrentLibrary.Where(t => t.Hash == "rename-state").ExecuteDeleteAsync();
-            config.QBitInstances.Remove("qBit-before");
-            config.QBitInstances.Remove("qBit-after");
-            config.TorrentClients.Remove("qBit-before");
-            config.TorrentClients.Remove("qBit-after");
+            config.QBitInstances.Remove(sourceName);
+            config.QBitInstances.Remove(targetName);
+            config.TorrentClients.Remove(sourceName);
+            config.TorrentClients.Remove(targetName);
         }
     }
 
@@ -317,13 +371,21 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
     [InlineData("/api/config")]
     [InlineData("/WEB/CONFIG/")]
     [InlineData("/web/auth/set-password")]
-    public async Task ConfigurationWrites_Return409DuringExclusiveChanges(string endpoint)
+    public async Task ConfigurationWrites_ResumeAfterExclusiveChange(string endpoint)
     {
-        var client = _factory.CreateClientWithApiToken();
-        var loader = _factory.Services.GetRequiredService<Torrentarr.Core.Configuration.ConfigurationLoader>();
-        using var external = new FileStream(loader.ConfigPath + ".write-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-        var response = await client.PostAsJsonAsync(endpoint, new { changes = new { }, username = "user", password = "password" });
-        response.StatusCode.Should().Be(HttpStatusCode.Conflict);
+        using var client = _factory.CreateClientWithApiToken();
+        client.Timeout = TimeSpan.FromSeconds(10);
+        var loader = _factory.Services.GetRequiredService<ConfigurationLoader>();
+        Task<HttpResponseMessage> save;
+        using (var external = new FileStream(loader.ConfigPath + ".write-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+        {
+            save = client.PostAsJsonAsync(endpoint, new { changes = new { } });
+            await Task.Delay(150);
+            save.IsCompleted.Should().BeFalse();
+        }
+        using var response = await save;
+        response.StatusCode.Should().NotBe(HttpStatusCode.Conflict);
+        if (!endpoint.EndsWith("set-password")) response.EnsureSuccessStatusCode();
     }
 
     [Fact]
@@ -470,23 +532,53 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
                 ["Radarr-RoundTrip.Category"] = "movies-roundtrip",
                 ["Radarr-RoundTrip.Managed"] = true,
                 ["Radarr-RoundTrip.ImportMode"] = "Copy",
+                ["Radarr-RoundTrip.Torrent.RescueBlockedImports"] = true,
                 ["Radarr-RoundTrip.EntrySearch.SearchMissing"] = false,
-                ["Radarr-RoundTrip.EntrySearch.DoUpgradeSearch"] = true
+                ["Radarr-RoundTrip.EntrySearch.DoUpgradeSearch"] = true,
+                ["Radarr-RoundTrip.EntrySearch.UnsuccessfulSearchRestMinutes"] = 60,
+                ["Radarr-RoundTrip.EntrySearch.IncludeTags"] = new[] { "wanted" },
+                ["Radarr-RoundTrip.EntrySearch.ExcludeTags"] = new[] { "skip" },
+                ["Radarr-RoundTrip.EntrySearch.RequireRadarrAvailability"] = true,
+                ["Radarr-RoundTrip.EntrySearch.QuietHoursEnabled"] = true,
+                ["Radarr-RoundTrip.EntrySearch.QuietHoursStart"] = "23:30",
+                ["Radarr-RoundTrip.EntrySearch.QuietHoursEnd"] = "06:15",
+                ["Radarr-RoundTrip.EntrySearch.QuietHoursTimeZone"] = "Europe/Malta"
             }
         };
         var post = await client.PostAsync("/web/config", new StringContent(
             JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json"));
         post.StatusCode.Should().Be(HttpStatusCode.OK);
 
+        var partial = await client.PostAsJsonAsync("/web/config", new
+        {
+            changes = new Dictionary<string, object>
+            {
+                ["Radarr-RoundTrip.ReSearch"] = false,
+                ["Radarr-RoundTrip.Torrent.RequireImportConfirmationBeforeRemoval"] = true
+            }
+        });
+        partial.StatusCode.Should().Be(HttpStatusCode.OK);
+        var update = JsonDocument.Parse(await partial.Content.ReadAsStringAsync()).RootElement;
+        update.GetProperty("reloadType").GetString().Should().Be("live");
         var get = await client.GetAsync("/web/config");
         get.StatusCode.Should().Be(HttpStatusCode.OK);
         var json = JsonDocument.Parse(await get.Content.ReadAsStringAsync()).RootElement;
         json.TryGetProperty("Radarr-RoundTrip", out var arr).Should().BeTrue();
         arr.GetProperty("ImportMode").GetString().Should().Be("Copy");
+        arr.GetProperty("Torrent").GetProperty("RescueBlockedImports").GetBoolean().Should().BeTrue();
+        arr.GetProperty("Torrent").GetProperty("RequireImportConfirmationBeforeRemoval").GetBoolean().Should().BeTrue();
         arr.TryGetProperty("EntrySearch", out var entrySearch).Should().BeTrue("Search must serialize as EntrySearch");
         arr.TryGetProperty("Search", out _).Should().BeFalse();
         entrySearch.GetProperty("SearchMissing").GetBoolean().Should().BeFalse();
         entrySearch.GetProperty("DoUpgradeSearch").GetBoolean().Should().BeTrue();
+        entrySearch.GetProperty("UnsuccessfulSearchRestMinutes").GetInt32().Should().Be(60);
+        entrySearch.GetProperty("IncludeTags")[0].GetString().Should().Be("wanted");
+        entrySearch.GetProperty("ExcludeTags")[0].GetString().Should().Be("skip");
+        entrySearch.GetProperty("RequireRadarrAvailability").GetBoolean().Should().BeTrue();
+        entrySearch.GetProperty("QuietHoursEnabled").GetBoolean().Should().BeTrue();
+        entrySearch.GetProperty("QuietHoursStart").GetString().Should().Be("23:30");
+        entrySearch.GetProperty("QuietHoursEnd").GetString().Should().Be("06:15");
+        entrySearch.GetProperty("QuietHoursTimeZone").GetString().Should().Be("Europe/Malta");
 
         var cleanup = new
         {

@@ -59,3 +59,99 @@ Issue details show the affected subject's evidence and next action. HTTP request
 Rechecks deferred by an active recovery claim or safety limit are recorded as skipped with a reason, rather than as client failures. Missing unselected or incomplete torrent files retain ownership protection without generating missing-file warnings. Successfully checked orphan prerequisites clear their old alerts even when another selected operation is blocked.
 
 Scheduled previews also reconcile older alerts for the operations they inspect; previews with temporary configuration overrides do not clear production alerts. Tracker observations expire from their original fetch time, and unknown states are rechecked sooner. Recovered or removed torrents clear their tracker alerts during host inspections, without waiting for an Arr worker cycle. Ordinary user pauses remain protected without being counted as automation issues unless an actual protection risk is present.
+
+
+## Library-aware hardlink auditing
+
+Open **Maintenance → Storage → Hardlink audit** for the selected client. The
+library-entry budget is under **Advanced**.
+
+Enable `Maintenance.Hardlinks.CountLinksInsideRoot` to distinguish a library link
+from copies linked only inside download or cross-seed folders. List local library
+and ignored roots explicitly. Each root must match a `Maintenance.PathMappings`
+local root. Configure the corresponding client path even when library files are
+outside the torrent download mappings.
+
+```toml
+[[TorrentClient.seedbox.Maintenance.PathMappings]]
+ClientPath = '/library'
+LocalPath = '/data/library'
+
+[[TorrentClient.seedbox.Maintenance.PathMappings]]
+ClientPath = '/library/cross-seed'
+LocalPath = '/data/library/cross-seed'
+
+[TorrentClient.seedbox.Maintenance.Hardlinks]
+Enabled = true
+CountLinksInsideRoot = true
+LibraryRoots = ['/data/library']
+IgnoredRoots = ['/data/library/cross-seed']
+MaxInspectedEntriesPerRun = 10000
+MaxInspectedTorrentsPerRun = 1000
+RemoveClearedTag = true
+Tag = 'noHL'
+```
+
+The audit examines the largest mapped torrent file, using device and inode
+identity to find a different directory entry in the library scope. A cross-seed
+link outside that scope supplies no library evidence. Nested library roots are
+scanned once. Ignored subtrees are excluded, and an ignored root containing an
+entire library root makes coverage unknown.
+
+Root-aware inspection supports 64-bit Linux with local ext2/3/4, XFS, Btrfs,
+tmpfs, and OverlayFS mounts providing complete `statx` identity. CIFS/SMB,
+NFS, other filesystems, and other operating systems produce an explicit unknown
+result. The ordinary link-count audit remains available independently.
+
+The scan uses directory handles and refuses symlinks, special files, nested
+filesystem mounts, missing paths, incomplete identity, and changing files or
+directories. It stops after the entry budget, thirty seconds, or sixty-four
+nested directory levels. A preview shares one coverage pass among its selected
+torrents. Execution rechecks coverage and shares the configured entry budget
+across its actions. A budget-limited run may require another normal run.
+
+Complete coverage without a library link can propose the missing-hardlink tag.
+A verified library link can remove only a tag recorded as applied by Torrentarr,
+when `RemoveClearedTag` is enabled. Incomplete coverage preserves tags and shows
+the reason in maintenance diagnostics. This tool performs tag changes only.
+
+## Automatic tracker recovery
+
+`TrackerRecoveryEnabled = true` on each torrent client enables automatic retries for
+recoverable tracker failures, including torrents outside Arr categories. Retries
+wait 10, 20, then 40 minutes, capped at once per hour, and request at most two torrents
+per client per protection inspection. Cooldowns survive restarts. Successful fresh
+tracker observations reset them. Client-provided minimum/next announce times are
+respected. Rate-limit messages impose a shared cooldown across torrents on the same
+tracker and client (at least ten minutes, or the advertised wait when longer),
+including when the client still labels the tracker working. Uncontacted copies are
+excluded from tracker-failure affected counts; actual deadline risks remain visible
+separately. Registration, credential and peer-limit rejections
+are retained for attention instead of repeatedly announced.
+
+Torrentarr resumes protected pauses only when it owns the pause and fresh inventory
+confirms native limits are cleared. Manual pauses and ignored/excluded torrents are
+preserved. The free-space allocator reserves active downloads first when it has a
+Torrentarr-owned pause with an upcoming HnR deadline. It then gives that pause
+priority within the available capacity above the reserve.
+
+Schema 7.0.2 enables automatic unregistered cleanup for existing clients, even when
+previously disabled or manual. Its operation scope becomes `all`; other operations
+retain their existing scope and previously inactive operations remain inactive.
+Existing exclusions, schedules, action caps, repair delays and recycle settings
+remain in force. Set `Maintenance.Operations.UnregisteredCleanup.ExecutionMode` to
+`manual`, or its `Enabled` to `false`, to stop automatic cleanup after migration.
+The migration runs once and subsequent configuration saves preserve those choices.
+
+An operation's `Scope` can be `inherit` (the default), `all`, `managed`, or `explicit`.
+It overrides shared category scope only for that operation. Shared and operation
+exclusions still apply. Unregistered cleanup requires repeated, definitive
+registration rejection from the same tracker over the sustained-failure interval,
+followed by fresh tracker evidence and the ordinary removal and HnR checks.
+Eligible cleanup removes the torrent client entry and keeps its files. Torrentarr
+records mapped files so later orphan scans also preserve them. When orphan scanning
+is configured, cleanup requires mapped file evidence. Unknown obligations keep
+the entry protected. Local file rechecks belong to error recovery.
+
+Issue technical details show recovery activity, next retry and unresolved blockers.
+Accepted requests alone never establish tracker credit or resolve an issue.

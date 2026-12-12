@@ -26,6 +26,116 @@ public class ConfigurationLoaderTests : IDisposable
 
     private void WriteToml(string content) => File.WriteAllText(_tempFilePath, content);
 
+    [Fact]
+    public void FailedTorrentDestinationsRoundTripWithExistingPolicyDefault()
+    {
+        new TorrentConfig().FailedTorrentAction.Should().Be(FailedTorrentRouting.Existing);
+        WriteToml("""
+            [Radarr-Movies.Torrent]
+            FailedTorrentAction = 'move'
+            FailedTorrentDestinations = [{Client = 'qBit', Category = 'parked/a'}, {Client = 'qBit-seedbox', Category = 'parked/b'}]
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        loader.SaveConfig(loader.Load());
+        var torrent = loader.Load().ArrInstances["Radarr-Movies"].Torrent;
+        torrent.FailedTorrentAction.Should().Be(FailedTorrentRouting.Move);
+        torrent.FailedTorrentDestinations.Select(row => (row.Client, row.Category))
+            .Should().Equal(("qBit", "parked/a"), ("qBit-seedbox", "parked/b"));
+    }
+
+    [Fact]
+    public void ProactiveSearchGatesRoundTripWithDisabledDefaults()
+    {
+        var defaults = new SearchConfig();
+        defaults.IncludeTags.Should().BeEmpty();
+        defaults.RequireRadarrAvailability.Should().BeFalse();
+        defaults.QuietHoursEnabled.Should().BeFalse();
+        WriteToml("[Radarr-Movies.EntrySearch]\nUnsuccessfulSearchRestMinutes = 60\nIncludeTags = ['wanted']\nExcludeTags = ['skip']\nRequireRadarrAvailability = true\nQuietHoursEnabled = true\nQuietHoursStart = '23:30'\nQuietHoursEnd = '06:15'\nQuietHoursTimeZone = 'Europe/Malta'\n");
+        var loader = new ConfigurationLoader(_tempFilePath);
+        loader.SaveConfig(loader.Load());
+        var search = loader.Load().ArrInstances["Radarr-Movies"].Search;
+        search.UnsuccessfulSearchRestMinutes.Should().Be(60);
+        search.IncludeTags.Should().Equal("wanted");
+        search.ExcludeTags.Should().Equal("skip");
+        search.RequireRadarrAvailability.Should().BeTrue();
+        search.QuietHoursEnabled.Should().BeTrue();
+        search.QuietHoursStart.Should().Be("23:30");
+        search.QuietHoursEnd.Should().Be("06:15");
+        search.QuietHoursTimeZone.Should().Be("Europe/Malta");
+    }
+
+    [Theory]
+    [InlineData("Radarr-Movies")]
+    [InlineData("Sonarr-TV")]
+    [InlineData("Lidarr-Music")]
+    [InlineData("Readarr-Books")]
+    public void ImportRescue_OptInRoundTripsAndDefaultsOff(string instance)
+    {
+        new TorrentConfig().RescueBlockedImports.Should().BeFalse();
+        WriteToml($"[{instance}.Torrent]\nRescueBlockedImports = true\n");
+        var loader = new ConfigurationLoader(_tempFilePath);
+        var config = loader.Load();
+        config.ArrInstances[instance].Torrent.RescueBlockedImports.Should().BeTrue();
+        loader.SaveConfig(config);
+        loader.Load().ArrInstances[instance].Torrent.RescueBlockedImports.Should().BeTrue();
+    }
+
+    [Fact]
+    public void ImportConfirmationDefaultsOffAndCanBeEnabledPerIntegration()
+    {
+        WriteToml("[Radarr-Movies.Torrent]\nRequireImportConfirmationBeforeRemoval = true\n[Sonarr-TV.Torrent]\n");
+        var loader = new ConfigurationLoader(_tempFilePath);
+        loader.SaveConfig(loader.Load());
+        var config = loader.Load();
+        config.ArrInstances["Radarr-Movies"].Torrent.RequireImportConfirmationBeforeRemoval.Should().BeTrue();
+        config.ArrInstances["Sonarr-TV"].Torrent.RequireImportConfirmationBeforeRemoval.Should().BeFalse();
+    }
+
+    [Fact]
+    public void RootHardlinkSettings_RoundTripThroughLegacyClientSections()
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetTempPath());
+        WriteToml($$"""
+            [qBit.Maintenance]
+            PathMappings = [{ ClientPath = '/library', LocalPath = '{{root}}' }]
+            [qBit.Maintenance.Hardlinks]
+            CountLinksInsideRoot = true
+            LibraryRoots = ['{{root}}']
+            IgnoredRoots = []
+            MaxInspectedEntriesPerRun = 123
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        var config = loader.Load();
+        config.QBitInstances["qBit"].Maintenance.Hardlinks.LibraryRoots.Should().Equal(root);
+        loader.SaveConfig(config);
+        var result = loader.Load().QBitInstances["qBit"].Maintenance.Hardlinks;
+        result.CountLinksInsideRoot.Should().BeTrue();
+        result.LibraryRoots.Should().Equal(root);
+        result.IgnoredRoots.Should().BeEmpty();
+        result.MaxInspectedEntriesPerRun.Should().Be(123);
+    }
+
+    [Fact]
+    public void SharedFileFilters_LoadAndRoundTripDefinitionsAndReferences()
+    {
+        WriteToml("""
+            [Settings]
+            SharedFileFilters = [{ Name = "reviewed", Source = "filters/reviewed.txt" }]
+            [Sonarr-TV.Torrent]
+            SharedFileFilters = ["reviewed"]
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        var config = loader.Load();
+        config.Settings.SharedFileFilters.Should().ContainSingle();
+        config.Settings.SharedFileFilters[0].Source.Should().Be("filters/reviewed.txt");
+        config.ArrInstances["Sonarr-TV"].Torrent.SharedFileFilters.Should().Equal("reviewed");
+        loader.SaveConfig(config);
+        var reloaded = loader.Load();
+        reloaded.Settings.SharedFileFilters.Should().ContainSingle();
+        reloaded.Settings.SharedFileFilters[0].Name.Should().Be("reviewed");
+        reloaded.ArrInstances["Sonarr-TV"].Torrent.SharedFileFilters.Should().Equal("reviewed");
+    }
+
     [Theory]
     [InlineData("true", "series")]
     [InlineData("false", "episode")]
@@ -44,6 +154,25 @@ public class ConfigurationLoaderTests : IDisposable
         loader.SaveConfig(config);
         new ConfigurationLoader(_tempFilePath).Load().ArrInstances["Sonarr-TV"].Search.SearchBySeries.Should().Be(expected);
         File.ReadAllText(_tempFilePath).Should().Contain($"SearchBySeries = \"{expected}\"");
+    }
+
+    [Fact]
+    public void SearchPacing_RoundTripsPerInstanceAndDefaultsToDisabled()
+    {
+        WriteToml("""
+            [Radarr-Movies.EntrySearch]
+            RecentGrabCooldownMinutes = 30
+            ActiveDownloadCeiling = 4
+            [Sonarr-TV.EntrySearch]
+            SearchMissing = true
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        loader.SaveConfig(loader.Load());
+        var config = loader.Load();
+        config.ArrInstances["Radarr-Movies"].Search.RecentGrabCooldownMinutes.Should().Be(30);
+        config.ArrInstances["Radarr-Movies"].Search.ActiveDownloadCeiling.Should().Be(4);
+        config.ArrInstances["Sonarr-TV"].Search.RecentGrabCooldownMinutes.Should().Be(0);
+        config.ArrInstances["Sonarr-TV"].Search.ActiveDownloadCeiling.Should().Be(0);
     }
 
     [Fact]
@@ -82,7 +211,7 @@ public class ConfigurationLoaderTests : IDisposable
         config.QBitInstances["qBit"].Host.Should().Be("192.168.1.100");
         config.QBitInstances["qBit"].Port.Should().Be(8090);
         config.QBitInstances["qBit"].CategorySeeding.MaxUploadRatio.Should().BeApproximately(2.5, 0.001);
-        config.QBitInstances["qBit"].CategorySeeding.HitAndRunMode.Should().Be("and"); // legacy true → "and"
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("and"); // legacy true → "and"
     }
 
     [Fact]
@@ -200,7 +329,7 @@ public class ConfigurationLoaderTests : IDisposable
         category.Name.Should().Be("movies");
         category.MaxUploadRatio.Should().Be(3.5);
         category.MaxSeedingTime.Should().Be(7200);
-        category.HitAndRunMode.Should().Be("or");
+        category.Protection!.CompletionMode.Should().Be("or");
 
         loader.SaveConfig(config);
         var reloaded = loader.Load().QBitInstances["qBit"].CategorySeeding.Categories.Should().ContainSingle().Subject;
@@ -249,11 +378,11 @@ public class ConfigurationLoaderTests : IDisposable
 
         var saved = File.ReadAllText(_tempFilePath);
         saved.Should().Contain("MaxUploadRatio = 3.5");
-        saved.Should().Contain("MinSeedRatio = 1.25");
-        saved.Should().Contain("HitAndRunPartialSeedRatio = 0.75");
+        saved.Should().Contain("MinimumRatio = 1.25");
+        saved.Should().NotContain("HitAndRunPartialSeedRatio");
         var loaded = loader.Load();
         loaded.QBitInstances["qBit"].Password.Should().Be("a\"b\\c");
-        loaded.QBitInstances["qBit"].CategorySeeding.MinSeedRatio.Should().Be(1.5);
+        loaded.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1.5);
         loaded.QBitInstances["qBit"].CategorySeeding.Categories.Should().ContainSingle();
         var torrent = loaded.ArrInstances["Radarr-Movies"].Torrent;
         torrent.MaximumDeletablePercentage.Should().Be(0.85);
@@ -395,8 +524,8 @@ public class ConfigurationLoaderTests : IDisposable
 
         config.QBitInstances["qBit"].ManagedCategories.Should().NotBeNull();
         config.QBitInstances["qBit"].CategorySeeding.Should().NotBeNull();
-        config.QBitInstances["qBit"].CategorySeeding.HitAndRunMode.Should().Be("disabled");
-        config.QBitInstances["qBit"].CategorySeeding.MinSeedRatio.Should().Be(1.0);
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.Enabled.Should().BeFalse();
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio.Should().Be(1.0);
     }
 
     [Fact]
@@ -495,7 +624,7 @@ public class ConfigurationLoaderTests : IDisposable
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
         // HitAndRunClearMode should take priority and be consolidated into HitAndRunMode
-        config.QBitInstances["qBit"].CategorySeeding.HitAndRunMode.Should().Be("or");
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("or");
     }
 
     [Fact]
@@ -511,7 +640,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.HitAndRunMode.Should().Be("and");
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.CompletionMode.Should().Be("and");
     }
 
     [Fact]
@@ -527,7 +656,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.HitAndRunMode.Should().Be("disabled");
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.Enabled.Should().BeFalse();
     }
 
     [Fact]
@@ -550,7 +679,7 @@ public class ConfigurationLoaderTests : IDisposable
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
 
-        config.Trackers.Single(t => t.ArrInstances != null).HitAndRunMode.Should().Be("and");
+        config.Trackers.Single(t => t.ArrInstances != null).Protection!.CompletionMode.Should().Be("and");
     }
 
     // --- ValidateAndFillConfig ---
@@ -976,8 +1105,8 @@ public class ConfigurationLoaderTests : IDisposable
         reloaded.Trackers[0].Uri.Should().Be("https://tracker.example.com/announce");
         reloaded.Trackers[0].SortTorrents.Should().BeTrue();
         reloaded.Trackers[0].Priority.Should().Be(10);
-        reloaded.Trackers[0].HitAndRunMode.Should().Be("and");
-        reloaded.Trackers[0].MinSeedRatio.Should().Be(2.0);
+        reloaded.Trackers[0].Protection!.CompletionMode.Should().Be("and");
+        reloaded.Trackers[0].Protection!.MinimumRatio.Should().Be(2.0);
         reloaded.Settings.LoopSleepTimer.Should().Be(10);
     }
 
@@ -1001,9 +1130,9 @@ public class ConfigurationLoaderTests : IDisposable
         loader.SaveConfig(config);
 
         var content = File.ReadAllText(_tempFilePath);
-        content.Should().Contain("MinSeedingTimeDays = 2");
+        content.Should().Contain("MinimumSeedHours = 48");
         new ConfigurationLoader(_tempFilePath).Load()
-            .Trackers[0].MinSeedingTimeDays.Should().Be(2);
+            .Trackers[0].Protection!.MinimumSeedHours.Should().Be(48);
     }
 
     [Fact]
@@ -1484,7 +1613,7 @@ public class ConfigurationLoaderTests : IDisposable
             """);
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
-        config.Trackers[0].MinSeedingTimeDays.Should().Be(4);
+        config.Trackers[0].Protection!.MinimumSeedHours.Should().Be(96);
     }
 
     [Fact]
@@ -1503,7 +1632,7 @@ public class ConfigurationLoaderTests : IDisposable
             """);
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
-        config.Trackers[0].MinSeedingTimeDays.Should().Be(2);
+        config.Trackers[0].Protection!.MinimumSeedHours.Should().Be(48);
     }
 
     [Fact]
@@ -1523,7 +1652,7 @@ public class ConfigurationLoaderTests : IDisposable
         var loader = new ConfigurationLoader(_tempFilePath);
         var config = loader.Load();
 
-        config.QBitInstances["qBit"].CategorySeeding.MinSeedingTimeDays.Should().Be(1);
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(24);
         File.ReadAllText(_tempFilePath).Should().NotContain("MinSeedingTimeDays = 0");
     }
 
@@ -1543,7 +1672,7 @@ public class ConfigurationLoaderTests : IDisposable
             """);
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
-        config.QBitInstances["qBit"].CategorySeeding.MinSeedingTimeDays.Should().Be(0);
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(0);
     }
 
     [Fact]
@@ -1561,7 +1690,7 @@ public class ConfigurationLoaderTests : IDisposable
             """);
 
         var config = new ConfigurationLoader(_tempFilePath).Load();
-        config.QBitInstances["qBit"].CategorySeeding.MinSeedingTimeDays.Should().Be(3);
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours.Should().Be(72);
     }
 
     [Fact]

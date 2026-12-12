@@ -41,7 +41,7 @@ export const FIELD_TOOLTIPS: Record<string, string> = {
     "Interface address for the built-in WebUI. 0.0.0.0 binds on all interfaces.",
   "WebUI.Port": "Port number for the built-in WebUI.",
   "WebUI.Token":
-    "Bearer token used when authentication is enabled. Does not enable auth by itself. Available via /api/token and /web/token when authorized.",
+    "Bearer token for API integrations. To rotate it, enter or generate a new value and update API clients.",
   "WebUI.AuthDisabled":
     "When true, no login is required and the full admin API is open (including token retrieval, config, and self-update). Set false to require login.",
   "WebUI.AllowInsecureExposure":
@@ -185,34 +185,10 @@ export const FIELD_TOOLTIPS: Record<string, string> = {
     'Maximum seeding duration (-1 = no limit from this source; accepts values like "2w"). A positive tracker value overrides; tracker -1 does not clear this limit.',
   "Torrent.SeedingMode.RemoveTorrent":
     "Removal policy: -1 do not remove, 1 remove on ratio, 2 remove on time, 3 remove on ratio or time, 4 remove on ratio and time.",
-  "CategorySeeding.HitAndRunMode":
-    "Hit and Run mode: and = require both ratio and time to clear; or = either clears; disabled = no HnR.",
-  "CategorySeeding.MinSeedRatio":
-    "Minimum seed ratio before removal allowed for managed categories (HnR protection).",
-  "CategorySeeding.MinSeedingTimeDays":
-    "Minimum seeding time in days for managed categories (HnR protection). 0 = ratio only.",
-  "CategorySeeding.HitAndRunMinimumDownloadPercent":
-    "Minimum download percentage (0-100) before a torrent is considered for HnR. Below this threshold, the torrent can be safely removed. Default: 10.",
-  "CategorySeeding.HitAndRunPartialSeedRatio":
-    "Minimum ratio for partial downloads in managed categories (HnR protection).",
-  "CategorySeeding.TrackerUpdateBuffer":
-    "Extra seconds buffer for tracker stats lag in managed categories.",
   "CategorySeeding.StalledDelay":
     "Minutes to allow stalled downloads before removal for qBit-managed categories (-1 = disabled, 0 = infinite).",
   "CategorySeeding.IgnoreTorrentsYoungerThan":
     "Ignore torrents younger than this many seconds for stalled removal; last_activity must also be older than this.",
-  HitAndRunMode:
-    "Hit and Run mode: and = require both ratio and time; or = either clears; disabled = no HnR.",
-  MinSeedRatio:
-    "Minimum seed ratio before HnR obligation is cleared (e.g. 1.0 for 1:1 ratio).",
-  MinSeedingTimeDays:
-    "Minimum seeding time in days before HnR obligation is cleared. 0 = ratio only.",
-  HitAndRunMinimumDownloadPercent:
-    "Minimum download percentage (0-100) before a torrent is considered for HnR. Below this threshold, the torrent can be safely removed. Default: 10.",
-  HitAndRunPartialSeedRatio:
-    "Minimum ratio for partial downloads (>=threshold but <100% complete). Time does not apply to partials.",
-  TrackerUpdateBuffer:
-    "Extra seconds to wait after meeting HnR criteria. Accounts for tracker stats lag (~30 min behind client).",
   SortTorrents:
     "When enabled (on any tracker), Torrentarr reorders torrents in the qBittorrent queue by tracker priority (highest first). Requires qBittorrent Torrent Queuing to be enabled.",
 };

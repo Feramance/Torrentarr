@@ -12,6 +12,7 @@ import type {
   LogsListResponse,
   LogFileInfo,
   ProcessesResponse,
+  SearchDecisionResponse,
   QbitCategoriesResponse,
   RadarrMoviesResponse,
   RestartResponse,
@@ -25,6 +26,8 @@ import type {
   LogSearchResponse,
   LogTailPayload,
   QbitOverviewResponse,
+  QbitTorrentPage,
+  QbitTorrentOverview,
   ConfigSchemaResponse,
   TorrentClientInfo,
   MaintenanceOperation,
@@ -34,6 +37,39 @@ import type {
 } from "./types";
 
 export type { LogFileInfo };
+
+export function sendIssueAlertTest(): Promise<{ success: boolean }> {
+  return fetchJson("/web/issues/alerts/test", { method: "POST" });
+}
+
+export interface FileFilterPreview {
+  available: boolean;
+  reason: string | null;
+  lists: {
+    name: string;
+    source: string | null;
+    loadedAt: string | null;
+    checkedAt: string | null;
+    error: string | null;
+  }[];
+}
+
+export function getFileFilterPreview(
+  instance: string,
+  path: string,
+): Promise<FileFilterPreview> {
+  return fetchJson(
+    `/web/file-filters/preview?instance=${encodeURIComponent(instance)}&path=${encodeURIComponent(path)}`,
+  );
+}
+
+export function getSearchDecisions(
+  instance: string,
+): Promise<SearchDecisionResponse> {
+  return fetchJson(
+    `/web/processes/${encodeURIComponent(instance)}/search-activity`,
+  );
+}
 export class AuthError extends Error {
   code?: string;
   constructor(message: string, code?: string) {
@@ -204,7 +240,24 @@ function createRequestKey(
   return `${method}:${url}:${body}`;
 }
 
-function resolveToken(): string | null {
+let cookieSessionMode = false;
+let csrfToken: string | null = null;
+
+export function useCookieSession(enabled: boolean): void {
+  cookieSessionMode = enabled;
+  csrfToken = null;
+  if (enabled) {
+    clearStoredToken();
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("token")) {
+      url.searchParams.delete("token");
+      window.history.replaceState({}, "", url.toString());
+    }
+  }
+}
+
+export function resolveToken(): string | null {
+  if (cookieSessionMode) return null;
   for (const key of TOKEN_STORAGE_KEYS) {
     for (const name of ["localStorage", "sessionStorage"] as const) {
       try {
@@ -258,11 +311,16 @@ function buildInit(
   token: string | null,
 ): RequestInit {
   const headers = new Headers(init?.headers || {});
+  if (!headers.has("Accept")) headers.set("Accept", "application/json");
   Object.entries(JSON_HEADERS).forEach(([key, value]) => {
     if (!headers.has(key)) headers.set(key, value);
   });
   if (token && !headers.has("Authorization")) {
     headers.set("Authorization", `Bearer ${token}`);
+  }
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (csrfToken && !["GET", "HEAD", "OPTIONS"].includes(method)) {
+    headers.set("X-CSRF-Token", csrfToken);
   }
   return {
     ...init,
@@ -293,9 +351,9 @@ async function fetchJson<T>(
   input: RequestInfo | URL,
   init?: RequestInit,
 ): Promise<T> {
-  // Only deduplicate GET requests (safe to share)
+  // Abortable requests belong to the caller that owns their signal.
   const method = init?.method || "GET";
-  if (method === "GET") {
+  if (method === "GET" && !init?.signal) {
     const key = createRequestKey(input, init);
     const path = extractRequestPath(input);
     const ttlMs = resolveGetTtlMs(path);
@@ -390,8 +448,67 @@ export async function getMeta(params?: {
   return meta;
 }
 
+export interface TagMigrationClient {
+  clientId: string;
+  legacyTags: string[];
+}
+
+export interface BackgroundOperation<T> {
+  id: string;
+  state: "queued" | "running" | "completed" | "failed";
+  result?: T | null;
+  error?: string | null;
+}
+
+export interface TagMigrationResult {
+  clientId: string;
+  tagsMigrated: number;
+  torrentsUpdated: number;
+  error: string | null;
+}
+
+type TagMigrationJob = BackgroundOperation<TagMigrationResult[]>;
+
+export function getTagMigrationStatus() {
+  return fetchJson<{
+    clients: TagMigrationClient[];
+    unavailableClients: string[];
+    job?: TagMigrationJob | null;
+  }>("/web/torrent-tag-migration");
+}
+
+export function getTagMigrationJob(id: string) {
+  return fetchJson<TagMigrationJob>(
+    `/web/torrent-tag-migration/${encodeURIComponent(id)}`,
+  );
+}
+
+export function migrateTorrentTags(clients: TagMigrationClient[]) {
+  return fetchJson<TagMigrationJob>("/web/torrent-tag-migration", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clients }),
+  });
+}
+
 export async function getStatus(): Promise<StatusResponse> {
   return fetchJson<StatusResponse>("/web/status");
+}
+
+export function getFailedTorrentDestinations(category: string) {
+  return fetchJson<
+    {
+      client: string;
+      available: boolean;
+      categories: {
+        name: string;
+        arrOwner: string | null;
+        unavailableReason: string | null;
+      }[];
+    }[]
+  >(
+    `/web/config/failed-torrent-destinations?category=${encodeURIComponent(category)}`,
+  );
 }
 
 export async function getQbitCategories(): Promise<QbitCategoriesResponse> {
@@ -400,9 +517,12 @@ export async function getQbitCategories(): Promise<QbitCategoriesResponse> {
 
 export async function getQbitOverview(
   instance?: string,
+  options?: { summaryOnly: boolean; search?: string },
 ): Promise<QbitOverviewResponse> {
   const params = new URLSearchParams();
   if (instance) params.set("instance", instance);
+  if (options?.summaryOnly) params.set("summary_only", "true");
+  if (options?.search) params.set("q", options.search);
   const query = params.toString();
   const data = await fetchJson<QbitOverviewResponse>(
     `/web/qbit/overview${query ? `?${query}` : ""}`,
@@ -412,17 +532,43 @@ export async function getQbitOverview(
     categories: data.categories.map((cat) => ({
       ...cat,
       qbitInstance: cat.qbitInstance ?? cat.instance ?? "",
-      torrents: cat.torrents.map((t) => ({
-        ...t,
-        tags: Array.isArray(t.tags)
-          ? t.tags
-          : String(t.tags ?? "")
-              .split(",")
-              .map((tag) => tag.trim())
-              .filter(Boolean),
-      })),
+      torrents: cat.torrents.map(normalizeQbitTorrent),
     })),
   };
+}
+
+function normalizeQbitTorrent(
+  torrent: QbitTorrentOverview,
+): QbitTorrentOverview {
+  return {
+    ...torrent,
+    tags: Array.isArray(torrent.tags)
+      ? torrent.tags
+      : String(torrent.tags ?? "")
+          .split(",")
+          .map((tag) => tag.trim())
+          .filter(Boolean),
+  };
+}
+
+export async function getQbitTorrentPage(
+  instance: string,
+  category: string,
+  page: number,
+  search: string,
+  signal?: AbortSignal,
+): Promise<QbitTorrentPage> {
+  const params = new URLSearchParams({
+    instance,
+    category,
+    page: String(page),
+    q: search,
+  });
+  const result = await fetchJson<QbitTorrentPage>(
+    `/web/qbit/overview/torrents?${params}`,
+    { signal },
+  );
+  return { ...result, torrents: result.torrents.map(normalizeQbitTorrent) };
 }
 
 export async function getConfigSchema(): Promise<ConfigSchemaResponse> {
@@ -504,6 +650,7 @@ export async function searchLogs(
     maxMatches?: number;
     context?: number;
     includeRotated?: boolean;
+    includeDates?: boolean;
   },
 ): Promise<LogSearchResponse> {
   const params = new URLSearchParams();
@@ -514,6 +661,7 @@ export async function searchLogs(
     params.set("max_matches", String(options.maxMatches));
   if (options?.context != null) params.set("context", String(options.context));
   if (options?.includeRotated === false) params.set("include_rotated", "0");
+  if (options?.includeDates) params.set("include_dates", "1");
   return fetchJson<LogSearchResponse>(
     `/web/logs/${encodeURIComponent(name)}/search?${params}`,
   );
@@ -685,11 +833,32 @@ export async function getConfig(): Promise<ConfigDocument> {
 
 export async function updateConfig(
   payload: ConfigUpdatePayload,
+  onRenameStatus?: (state: "queued" | "running") => void,
 ): Promise<ConfigUpdateResponse> {
-  const result = await fetchJson<ConfigUpdateResponse>("/web/config", {
+  const submitted = await fetchJson<
+    ConfigUpdateResponse | BackgroundOperation<ConfigUpdateResponse>
+  >("/web/config", {
     method: "POST",
     body: JSON.stringify(payload),
   });
+  let result: ConfigUpdateResponse;
+  if ("id" in submitted) {
+    let job = submitted;
+    while (job.state === "queued" || job.state === "running") {
+      onRenameStatus?.(job.state);
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 750));
+      job = await fetchJson<BackgroundOperation<ConfigUpdateResponse>>(
+        `/web/config/rename-jobs/${encodeURIComponent(job.id)}`,
+      );
+    }
+    if (!job.result || job.state === "failed")
+      throw new Error(
+        job.error ?? "The rename did not finish. Refresh settings and retry.",
+      );
+    result = job.result;
+  } else {
+    result = submitted;
+  }
   if (result.application)
     window.dispatchEvent(
       new CustomEvent("torrentarr:configuration", {
@@ -737,8 +906,13 @@ export async function testArrConnection(
   });
 }
 
-export async function getToken(): Promise<{ token: string }> {
-  return fetchJson<{ token: string }>("/web/token");
+export async function getSession(): Promise<boolean> {
+  const session = await fetchJson<{
+    authenticated: boolean;
+    csrfToken: string | null;
+  }>("/web/session", { cache: "no-store" });
+  csrfToken = session.csrfToken;
+  return session.authenticated;
 }
 
 export interface SetPasswordRequest {
@@ -790,10 +964,19 @@ export async function login(
   return (await response.json()) as { success: boolean };
 }
 
-/** Navigate to /web/logout to sign out the session cookie; server redirects to /login. Clears stored API token. */
-export function logout(): void {
+export async function logout(): Promise<void> {
+  if (cookieSessionMode && csrfToken) {
+    const response = await fetch(
+      webPath("/web/logout"),
+      buildInit({ method: "POST" }, null),
+    );
+    if (!response.ok)
+      throw new Error("Could not sign out. Reload and try again.");
+  }
   clearStoredToken();
-  window.location.href = webPath("/web/logout");
+  csrfToken = null;
+  invalidateGetCache(["/web/"]);
+  window.location.href = webPath("/login");
 }
 
 export async function getTorrentsDistribution(): Promise<TorrentDistribution> {
@@ -913,13 +1096,6 @@ export async function getLogDelta(
   return getLogTailJson(name, { sinceBytes, inode, lines });
 }
 
-export async function fetchWebToken(): Promise<string | null> {
-  try {
-    return (await getToken()).token || null;
-  } catch {
-    return null;
-  }
-}
 export async function refreshUrlBaseFromMeta(): Promise<MetaResponse> {
   clearUrlBaseCache();
   invalidateGetCache(["/web/meta"]);
@@ -981,17 +1157,45 @@ export async function getIssuesSummary(): Promise<
 > {
   return fetchJson("/web/issues/summary");
 }
+export async function setIssueGroupDismissal(id: number, dismissed: boolean) {
+  await fetchWithAuthRetry(
+    `/web/issues/${id}/dismissal`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dismissed }),
+    },
+    async (response) => {
+      if (!response.ok) await handleJson(response);
+    },
+  );
+}
 export async function getIssueDetails(
   id: number,
   page = 0,
+  filters: {
+    state?: string;
+    category?: string;
+    severity?: string;
+    instance?: string;
+    q?: string;
+  } = {},
 ): Promise<{
   available: boolean;
   total: number;
   items: import("./types").OperationalIssue[];
   page: number;
   pageSize: number;
-}> {
-  return fetchJson(`/web/issues/${id}?page=${page}`);
+} | null> {
+  const params = new URLSearchParams({ page: String(page) });
+  Object.entries(filters).forEach(([key, value]) => {
+    if (value) params.set(key, value);
+  });
+  return fetchWithAuthRetry(
+    `/web/issues/${id}?${params}`,
+    undefined,
+    async (response) => (response.status === 404 ? null : handleJson(response)),
+  );
 }
 
 export function watchStatistics(
@@ -1037,5 +1241,15 @@ export function getArrActivity(
   if (worker) params.set("worker", worker);
   return fetchJson<import("./types").ArrActivityHistory>(
     `/web/statistics/arr-activity?${params}`,
+  );
+}
+
+export function getWorkerHistory(worker = "", type = "", cursor?: number) {
+  const params = new URLSearchParams();
+  if (worker) params.set("worker", worker);
+  if (type) params.set("type", type);
+  if (cursor != null) params.set("cursor", String(cursor));
+  return fetchJson<import("./types").WorkerHistoryResponse>(
+    `/web/history?${params}`,
   );
 }

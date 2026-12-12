@@ -48,11 +48,11 @@ public sealed class TaglessInstanceScopeTests
     }
 
     [Theory]
-    [InlineData(typeof(TorrentProcessor), "qBitrr-allowed_seeding")]
-    [InlineData(typeof(TorrentProcessor), "qBitrr-free_space_paused")]
-    [InlineData(typeof(FreeSpaceService), "qBitrr-free_space_paused")]
-    [InlineData(typeof(SeedingService), "qBitrr-allowed_seeding")]
-    [InlineData(typeof(SeedingService), "qBitrr-free_space_paused")]
+    [InlineData(typeof(TorrentProcessor), TorrentTags.AllowedSeeding)]
+    [InlineData(typeof(TorrentProcessor), TorrentTags.FreeSpacePaused)]
+    [InlineData(typeof(FreeSpaceService), TorrentTags.FreeSpacePaused)]
+    [InlineData(typeof(SeedingService), TorrentTags.AllowedSeeding)]
+    [InlineData(typeof(SeedingService), TorrentTags.FreeSpacePaused)]
     public void HasTag_TaglessMode_ReadsStateForTorrentQbitInstance(Type serviceType, string tag)
     {
         using var db = CreateDbWithDuplicateHashRows();
@@ -79,14 +79,16 @@ public sealed class TaglessInstanceScopeTests
             QBitInstanceName = "qBit"
         };
 
-        InvokeHasTag(typeof(TorrentProcessor), db, config, torrent, "qBitrr-allowed_seeding")
+        InvokeHasTag(typeof(TorrentProcessor), db, config, torrent, TorrentTags.AllowedSeeding)
             .Should().BeTrue();
-        InvokeHasTag(typeof(FreeSpaceService), db, config, torrent, "qBitrr-free_space_paused")
+        InvokeHasTag(typeof(FreeSpaceService), db, config, torrent, TorrentTags.FreeSpacePaused)
             .Should().BeTrue();
     }
 
-    [Fact]
-    public void HasTag_TaglessMode_HonorsLiveQbitrrIgnoredTag()
+    [Theory]
+    [InlineData("qBitrr-ignored, other")]
+    [InlineData("torrentarr-ignored, other")]
+    public void HasTag_TaglessMode_HonorsLiveIgnoreTag(string tags)
     {
         using var db = CreateDbWithDuplicateHashRows();
         var config = new TorrentarrConfig { Settings = { Tagless = true } };
@@ -94,14 +96,14 @@ public sealed class TaglessInstanceScopeTests
         {
             Hash = "abc123",
             QBitInstanceName = "qBit-seedbox",
-            Tags = "qBitrr-ignored, other"
+            Tags = tags
         };
 
-        InvokeHasTag(typeof(TorrentProcessor), db, config, torrent, "qBitrr-ignored").Should().BeTrue();
-        InvokeHasTag(typeof(SeedingService), db, config, torrent, "qBitrr-ignored").Should().BeTrue();
+        InvokeHasTag(typeof(TorrentProcessor), db, config, torrent, TorrentTags.Ignored).Should().BeTrue();
+        InvokeHasTag(typeof(SeedingService), db, config, torrent, TorrentTags.Ignored).Should().BeTrue();
 
         torrent.Tags = "other";
-        InvokeHasTag(typeof(TorrentProcessor), db, config, torrent, "qBitrr-ignored").Should().BeFalse();
+        InvokeHasTag(typeof(TorrentProcessor), db, config, torrent, TorrentTags.Ignored).Should().BeFalse();
     }
 
     [Theory]

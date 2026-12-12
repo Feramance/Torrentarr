@@ -2,8 +2,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { AuthGate } from "../../AuthGate";
 vi.mock("../../api/client", () => ({
-  getMeta: vi.fn(async () => ({ auth_required: true })),
-  fetchWebToken: vi.fn(async () => "cookie-token"),
+  getMeta: vi.fn(async () => ({ auth_required: true, oidc_enabled: true })),
+  getSession: vi.fn(async () => true),
+  useCookieSession: vi.fn(),
   logout: vi.fn(),
 }));
 afterEach(() => vi.restoreAllMocks());

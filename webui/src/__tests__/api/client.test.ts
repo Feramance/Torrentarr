@@ -15,7 +15,8 @@ import {
   getConfig,
   updateConfig,
   login,
-  getToken,
+  getSession,
+  useCookieSession,
   getMeta,
   setPassword,
   AuthError,
@@ -260,26 +261,31 @@ describe("login", () => {
   });
 });
 
-// ── getToken ──────────────────────────────────────────────────────────────────
-
-describe("getToken", () => {
-  it("returns token on 200", async () => {
+describe("getSession", () => {
+  it("uses the cookie and antiforgery token without the legacy shared token", async () => {
+    localStorage.setItem("token", "legacy-api-token");
+    useCookieSession(true);
+    let authHeaders: string | null = null;
+    let csrfHeader: string | null = null;
     server.use(
-      http.get("/web/token", () =>
-        HttpResponse.json({ token: "my-api-token" }),
+      http.get("/web/session", () =>
+        HttpResponse.json({ authenticated: true, csrfToken: "test-csrf" }),
       ),
+      http.post("/web/auth/set-password", ({ request }) => {
+        authHeaders = request.headers.get("Authorization");
+        csrfHeader = request.headers.get("X-CSRF-Token");
+        return HttpResponse.json({ success: true });
+      }),
     );
-    const result = await getToken();
-    expect(result.token).toBe("my-api-token");
-  });
-
-  it("throws on 401", async () => {
-    server.use(
-      http.get("/web/token", () =>
-        HttpResponse.json({ error: "Unauthorized" }, { status: 401 }),
-      ),
-    );
-    await expect(getToken()).rejects.toThrow("Unauthorized");
+    try {
+      await expect(getSession()).resolves.toBe(true);
+      await setPassword({ username: "admin", password: "example-password" });
+      expect(localStorage.getItem("token")).toBeNull();
+      expect(authHeaders).toBeNull();
+      expect(csrfHeader).toBe("test-csrf");
+    } finally {
+      useCookieSession(false);
+    }
   });
 });
 

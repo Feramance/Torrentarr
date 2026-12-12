@@ -180,14 +180,15 @@ public partial class ReadarrClient : IArrActivityClient
             ?? throw new IOException("Arr returned an invalid command inventory.");
     }
 
-    public async Task<bool> DeleteFromQueueAsync(int id, bool removeFromClient = true, bool blocklist = false, CancellationToken ct = default, bool skipRedownload = false, bool throwOnFailure = false)
+    public async Task<bool> DeleteFromQueueAsync(int id, bool removeFromClient = true, bool blocklist = false, CancellationToken ct = default, bool skipRedownload = false, bool throwOnFailure = false, bool singleAttempt = false)
     {
         var request = new RestRequest($"/api/v1/queue/{id}", Method.Delete);
         AddApiKeyHeader(request);
         request.AddQueryParameter("removeFromClient", removeFromClient.ToString().ToLower());
         request.AddQueryParameter("blocklist", blocklist.ToString().ToLower());
         request.AddQueryParameter("skipRedownload", skipRedownload.ToString().ToLowerInvariant());
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
+        var response = singleAttempt ? await ArrClientResponse.ExecuteOnceAsync(_client, request, ct)
+            : await ArrClientResponse.ExecuteAsync(_client, request, ct);
         if (throwOnFailure) ArrClientResponse.EnsureSuccess(response, $"DELETE queue/{id} (blocklist={blocklist})");
         return response.IsSuccessful;
     }
@@ -243,13 +244,9 @@ public partial class ReadarrClient : IArrActivityClient
         request.AddQueryParameter("authorId", authorId.ToString());
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<ReadarrBookFile>>(response.Content) ?? new List<ReadarrBookFile>();
-        }
-
-        return new List<ReadarrBookFile>();
+        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/bookfile");
+        return JsonConvert.DeserializeObject<List<ReadarrBookFile>>(response.Content ?? "")
+            ?? throw new IOException("Readarr did not return a book file inventory.");
     }
 
     public async Task<bool> RescanAsync(CancellationToken ct = default)
@@ -406,6 +403,9 @@ public class ReadarrBookFile
 
     [JsonProperty("size")]
     public long Size { get; set; }
+
+    [JsonProperty("customFormats")]
+    public List<CustomFormat>? CustomFormats { get; set; }
 
     [JsonProperty("customFormatScore")]
     public int? CustomFormatScore { get; set; }

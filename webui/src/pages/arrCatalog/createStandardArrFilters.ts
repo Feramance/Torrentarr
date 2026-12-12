@@ -1,11 +1,11 @@
 import type { ArrCatalogFilterSelectSpec } from "./definition";
 
 const REASON_FILTER_OPTIONS = [
-  { value: "all", label: "All Reasons" },
-  { value: "Not being searched", label: "Not Being Searched" },
+  { value: "all", label: "All reasons" },
+  { value: "Not being searched", label: "Not being searched" },
   { value: "Missing", label: "Missing" },
   { value: "Quality", label: "Quality" },
-  { value: "CustomFormat", label: "Custom Format" },
+  { value: "CustomFormat", label: "Custom format" },
   { value: "Upgrade", label: "Upgrade" },
 ] as const;
 
@@ -28,7 +28,7 @@ export function createStandardArrFilters<
       mode: "always",
       options: [
         { value: "all", label: allItemsLabel },
-        { value: "missing", label: "Missing Only" },
+        { value: "missing", label: "Missing only" },
       ],
       getValue: (f) => (f.onlyMissing ? "missing" : "all"),
       setValue: (prev, next) =>
@@ -36,7 +36,7 @@ export function createStandardArrFilters<
     },
     {
       id: "reason",
-      label: "Search Reason",
+      label: "Search reason",
       mode: "always",
       options: [...REASON_FILTER_OPTIONS],
       getValue: (f) => f.reasonFilter,

@@ -32,6 +32,7 @@ public enum MaintenanceActionKind
     DeleteOrphanFile = 16,
     DeleteEmptyOrphanDirectory = 17,
     ParkTorrent = 18,
+    RemoveUnregisteredEntry = 19,
     DeleteExpiredRecycleItem = 13
 }
 
@@ -272,11 +273,14 @@ public sealed class MaintenanceInspectionStatus
 
 public sealed class TorrentAutomationStatus
 {
+    public List<ProtectionIssueSummary>? ProtectionIssues { get; init; }
     public List<TorrentAutomationIssue> TrackerIssues { get; init; } = [];
     public List<ProtectionDecision> Protection { get; init; } = [];
     public List<MaintenanceRecoveryStatus> Recovery { get; init; } = [];
     public List<MaintenanceInspectionStatus> Inspections { get; init; } = [];
 }
+
+public sealed record ProtectionIssueSummary(string ClientInstanceId, string Code, string Subject, string Title, int AffectedTorrents);
 
 public sealed record RecycleEntry(string Key, string ClientInstanceId, string Source, string Destination,
     DateTimeOffset RecycledAt, string State, string? TorrentHash = null);
@@ -294,4 +298,8 @@ public sealed record RecycleFileSnapshot(string Path, long Bytes, long LastWrite
 public sealed record TorrentAutomationIssue(string ClientInstanceId, string TorrentHash, string TorrentName, string Reason, long AddedOn)
 {
     public bool RequiresAttention { get; init; } = true;
+    public bool HeldByHnr { get; init; }
+    public DateTimeOffset? ObservedAt { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool Cleared { get; init; }
 }

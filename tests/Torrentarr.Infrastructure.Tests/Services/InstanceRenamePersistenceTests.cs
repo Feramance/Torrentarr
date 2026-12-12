@@ -116,7 +116,12 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         MaintenancePersistence.Write(_db, key, new RecycleEntry(key, "qBit-before", "/downloads/media", oldPath, DateTimeOffset.UtcNow, "needs-recovery", "abc"));
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "recovery:ErrorRecovery"), new RecoveryIncident { AddedOn = 1, Attempts = 1, Stage = "unconfirmed" });
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "protection:tracker:policy"), new ProtectionObservation { AddedOn = 1, SeedSeconds = 123 });
+        var preserved = new[] { "/downloads/media" };
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "registration-preserved-files"), preserved);
         await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+        var preservedKey = MaintenancePersistence.Key("qBit-after", "abc", "registration-preserved-files");
+        JArray.Parse(_db.MaintenanceState.AsNoTracking().Single(row => row.Key == preservedKey).Data)
+            .Values<string>().Should().Equal(preserved);
         var entry = Newtonsoft.Json.JsonConvert.DeserializeObject<RecycleEntry>(_db.MaintenanceState.AsNoTracking().Single(row => row.Key == RecycleLedger.Key("qBit-after", newPath)).Data)!;
         entry.ClientInstanceId.Should().Be("qBit-after"); entry.Destination.Should().Be(newPath); entry.State.Should().Be("needs-recovery");
         File.ReadAllText(newPath).Should().Be("keep"); File.Exists(oldPath).Should().BeFalse();
@@ -140,8 +145,13 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         _db.SearchActivity.Add(new() { Category = "Radarr-before", Summary = "Last search", Timestamp = "2026-10-15T10:00:00Z" });
         _db.SearchActivity.Add(new() { Category = "other", Summary = "Other search" });
         await _db.SaveChangesAsync();
+        var key = MaintenancePersistence.Key("qBit-before", "abc", "import-plan");
+        MaintenancePersistence.Write(_db, key, new ImportPlanReceipt { Instance = "Radarr-before", Server = "original-server" });
         var renames = new JObject { ["Radarr-before"] = "Radarr-after" };
         await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+        var plan = MaintenancePersistence.Read<ImportPlanReceipt>(_db, key);
+        plan.Instance.Should().Be("Radarr-after");
+        plan.Server.Should().Be("original-server");
         await _db.Database.OpenConnectionAsync();
         foreach (var type in _db.Model.GetEntityTypes().Where(t => t.FindProperty("ArrInstance") != null))
         {

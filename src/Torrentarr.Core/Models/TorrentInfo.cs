@@ -7,6 +7,22 @@ namespace Torrentarr.Core.Models;
 /// </summary>
 public class TorrentInfo
 {
+    public const string ManualIgnoreTag = TorrentTags.Ignored;
+    public const string RecoveryHoldTag = "torrentarr-recovery-hold";
+
+    public static bool IsReservedAutomationTag(string tag) =>
+        TorrentTags.Equivalent(tag.Trim(), ManualIgnoreTag)
+        || TorrentTags.Equivalent(tag.Trim(), RecoveryHoldTag);
+
+    public bool IsAutomationExcluded() => Tags?.Split(',', StringSplitOptions.RemoveEmptyEntries)
+        .Any(IsReservedAutomationTag) == true;
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public long ObservedAtUnixSeconds { get; set; }
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public string? ObservedRetirementState { get; set; }
+
     [JsonProperty("hash")]
     public string Hash { get; set; } = "";
 
@@ -43,8 +59,11 @@ public class TorrentInfo
     [JsonProperty("tracker")]
     public string Tracker { get; set; } = "";
 
-    [JsonProperty("uploaded")]
-    public long Uploaded { get; set; }
+    [JsonProperty("uploaded", NullValueHandling = NullValueHandling.Ignore)]
+    public long Uploaded { get => ObservedUploaded ?? 0; set => ObservedUploaded = value; }
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public long? ObservedUploaded { get; private set; }
 
     [JsonProperty("downloaded")]
     public long Downloaded { get; set; }
@@ -94,17 +113,26 @@ public class TorrentInfo
     [JsonProperty("private")]
     public bool? IsPrivate { get; set; }
 
-    [JsonProperty("num_complete")]
-    public int CompletePeers { get; set; }
+    [JsonProperty("num_complete", NullValueHandling = NullValueHandling.Ignore)]
+    public int CompletePeers { get => ObservedSeeders ?? 0; set => ObservedSeeders = value; }
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public int? ObservedSeeders { get; private set; }
 
     [JsonProperty("dlspeed")]
     public long DownloadSpeed { get; set; }
     [JsonProperty("upspeed")]
     public long UploadSpeed { get; set; }
     [JsonProperty("num_seeds")]
-    public int NumSeeds { get; set; }
+    public int NumSeeds { get => ObservedConnectedSeeds ?? 0; set => ObservedConnectedSeeds = value; }
+    public bool ShouldSerializeNumSeeds() => ObservedConnectedSeeds.HasValue;
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public int? ObservedConnectedSeeds { get; private set; }
     [JsonProperty("num_leechs")]
-    public int NumLeechs { get; set; }
+    public int NumLeechs { get => ObservedConnectedLeechers ?? 0; set => ObservedConnectedLeechers = value; }
+    public bool ShouldSerializeNumLeechs() => ObservedConnectedLeechers.HasValue;
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public int? ObservedConnectedLeechers { get; private set; }
     [JsonProperty("num_incomplete")]
     public int IncompletePeers { get; set; }
     [JsonProperty("total_size")]
@@ -169,6 +197,14 @@ public class TorrentInfo
 /// </summary>
 public class TorrentTracker
 {
+    public static bool IsFailureStatus(int? status) => status is 4 or 5 or 6;
+
+    [JsonProperty("next_announce")]
+    public long? NextAnnounce { get; set; }
+
+    [JsonProperty("min_announce")]
+    public long? MinAnnounce { get; set; }
+
     [JsonProperty("url")]
     public string Url { get; set; } = "";
 

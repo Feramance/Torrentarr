@@ -17,6 +17,29 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class TorrentProcessorImportAllowlistTests : IDisposable
 {
+    [Fact]
+    public async Task NewProtection_RestoresOnlyRecordedFilePriorities()
+    {
+        var torrent = Torrent("/downloads/Movie");
+        var cleared = true;
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(s => s.HnrAllowsDeleteAsync(torrent, It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => cleared);
+        var excluded = TorrentFile(1, "Movie/sample.txt");
+        var userDisabled = TorrentFile(2, "Movie/user.txt");
+        userDisabled.Priority = 0;
+        var client = new FileClient([TorrentFile(0, "Movie/movie.mkv"), excluded, userDisabled]);
+        var processor = CreateProcessor(seeding.Object);
+        Ready(await ApplyAsync(processor, torrent, Config(false), client, false)).Should().BeTrue();
+        SharedFileFilterPriorities.Read(_db, torrent).Entries.Should().ContainSingle().Which.Index.Should().Be(1);
+        excluded.Priority = 0;
+        cleared = false;
+        Ready(await ApplyAsync(processor, torrent, Config(false), client, false)).Should().BeTrue();
+        SharedFileFilterPriorities.Read(_db, torrent).Entries.Should().BeEmpty();
+        client.PriorityCalls.Should().Be(2, "only Torrentarr's recorded priority is restored");
+        userDisabled.Priority.Should().Be(0);
+    }
+
     private readonly SqliteConnection _connection;
     private readonly TorrentarrDbContext _db;
 
@@ -276,7 +299,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     {
         var torrent = Torrent("/downloads/Movie");
         var seeding = new Mock<ISeedingService>();
-        seeding.Setup(s => s.HnrAllowsDeleteAsync(torrent, "all files excluded by import allowlist", It.IsAny<CancellationToken>()))
+        seeding.Setup(s => s.HnrAllowsDeleteAsync(torrent, "file filtering", It.IsAny<CancellationToken>()))
             .ReturnsAsync(false);
         var client = new FileClient([TorrentFile(0, "Movie/sample.txt")]);
 
@@ -284,7 +307,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
 
         Ready(result).Should().BeFalse();
         Deleted(result).Should().BeFalse();
-        client.PriorityCalls.Should().Be(1);
+        client.PriorityCalls.Should().Be(0);
         seeding.VerifyAll();
     }
 
@@ -305,7 +328,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
             await File.WriteAllTextAsync(excludedPath, "sample");
             var torrent = Torrent(content.FullName);
             var seeding = new Mock<ISeedingService>();
-            seeding.Setup(s => s.HnrAllowsDeleteAsync(torrent, "excluded file cleanup by import allowlist", It.IsAny<CancellationToken>()))
+            seeding.Setup(s => s.HnrAllowsDeleteAsync(torrent, "file filtering", It.IsAny<CancellationToken>()))
                 .ReturnsAsync(false);
             var client = new FileClient([TorrentFile(0, "Movie/movie.mkv"), TorrentFile(1, "Movie/sample" + extension)]);
 
@@ -367,7 +390,9 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     public async Task AllowlistWarning_ReportsChangesAndRecurrenceAfterResolution()
     {
         var logger = new Mock<ILogger<TorrentProcessor>>();
-        var processor = CreateProcessor(logger: logger.Object);
+        var protection = new Mock<ISeedingService>();
+        protection.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        var processor = CreateProcessor(protection.Object, logger: logger.Object);
         var torrent = Torrent("/downloads/Movie");
         var client = new FileClient([TorrentFile(0, "Movie/bad.exe")]);
         await ApplyAsync(processor, torrent, Config(false), client, true);
@@ -379,7 +404,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
             && i.Arguments[2]?.ToString()?.StartsWith("Import blocked by file allowlist") == true).ToList();
         logs.Count(i => (LogLevel)i.Arguments[0]! == LogLevel.Warning).Should().Be(3);
         logs.Count(i => (LogLevel)i.Arguments[0]! == LogLevel.Debug).Should().Be(1);
-        client.PriorityCalls.Should().Be(3);
+        client.PriorityCalls.Should().Be(0, "HnR protection preserves downloads while import rejection is reported");
     }
 
     [Theory]
@@ -528,13 +553,17 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     [Theory]
     [InlineData("hnr.protected", LogLevel.Information)]
     [InlineData("hnr.unknown", LogLevel.Information)]
+    [InlineData("hnr.unknown.deadline-unachievable,seeding.limit", LogLevel.Information)]
+    [InlineData("hnr.protected.deadline-critical,seeding.limit", LogLevel.Information)]
+    [InlineData("hnr.unknown.native-stop-risk.deadline-warning", LogLevel.Information)]
+    [InlineData("hnr.protected.deadline-critical,client.disconnected", LogLevel.Warning)]
     [InlineData("hnr.protected.native-stop-risk", LogLevel.Information)]
     [InlineData("hnr.protected,seeding.limit", LogLevel.Information)]
     [InlineData("stalled.grace", LogLevel.Information)]
     [InlineData("torrent.minimum-age,seeding.minimum,seeding.removal-disabled", LogLevel.Information)]
     [InlineData("hnr.unknown,seeding.limit", LogLevel.Information)]
     [InlineData("torrent.changed", LogLevel.Information)]
-    [InlineData("hnr.protected.deadline-warning,stalled.grace", LogLevel.Warning)]
+    [InlineData("hnr.protected.deadline-warning,stalled.grace", LogLevel.Information)]
     [InlineData("storage.mapping", LogLevel.Warning)]
     public async Task RemovalDiagnostics_ReportIssuesIndependentlyOfLogSuppression(string code, LogLevel firstLevel)
     {
@@ -577,7 +606,14 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         config ?? new TorrentarrConfig(),
         cache ?? new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
         new DatabaseRestartCoordinator(),
-        seedingService: seeding, safeDeletion: deletion, issues: issues);
+        seedingService: seeding ?? ClearedProtection(), safeDeletion: deletion, issues: issues);
+
+    private static ISeedingService ClearedProtection()
+    {
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        return seeding.Object;
+    }
 
     private static ArrInstanceConfig Config(bool autoDelete) => new()
     {
@@ -593,6 +629,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
     private static TorrentInfo Torrent(string contentPath) => new()
     {
         Hash = "allowlist-hash",
+        AddedOn = 1,
         Name = "Movie",
         Category = "radarr",
         ContentPath = contentPath,

@@ -64,7 +64,7 @@ public sealed class LiveWebConfiguration
             context.Response.Headers["X-Accel-Buffering"] = "no";
             var id = Guid.NewGuid();
             using var writing = new SemaphoreSlim(1, 1);
-            using var stopped = CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, app.Lifetime.ApplicationStopping);
+            using var stopped = context.CreateWebUIStreamLifetime(app.Lifetime.ApplicationStopping);
             string? last = null;
             async Task SendAsync()
             {
@@ -91,6 +91,12 @@ public sealed class LiveWebConfiguration
                             }
                         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
                         if (json == last) return;
+                        // Polling can observe the new config before the reload notification.
+                        if (!context.HasCurrentWebUIStreamPolicy())
+                        {
+                            stopped.Cancel();
+                            return;
+                        }
                         await context.Response.WriteAsync($"data: {json}\n\n", timeout.Token);
                         await context.Response.Body.FlushAsync(timeout.Token);
                         last = json;

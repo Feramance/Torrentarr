@@ -6,9 +6,8 @@ This page describes Torrentarr's WebUI authentication options: token-only, local
 
 ## Overview
 
-- **AuthDisabled = true (default for existing configs):** No login screen. The WebUI and API are protected only by the [Token](webui.md#token) (or are public until Torrentarr has run once and auto-generated a token). Use this when you rely on the API token or a reverse proxy for access control.
-
-- **AuthDisabled = false:** Browser users must log in or present the Bearer token. At least one of **LocalAuthEnabled** or **OIDCEnabled** should be true so the login page offers a sign-in method. The API token still works for `/api/*` (Bearer or `?token=` on GET). After a successful login (local or OIDC), a session cookie grants access to the WebUI and `/web/token` returns the API token for the frontend. Use **Log out** in the app bar (or `GET`/`POST` `/web/logout`) to sign out and return to the login page.
+- **AuthDisabled = true:** The WebUI is open. The API still requires the configured token. Use this only when another access control, such as a trusted reverse proxy, protects the WebUI.
+- **AuthDisabled = false:** Sign in to the WebUI with local credentials or OIDC. API clients can continue to use `Authorization: Bearer <WebUI.Token>` regardless of the browser sign-in method. The WebUI uses a session cookie after sign-in. **Log out** ends the Torrentarr session using `POST /web/logout`.
 
 **New installs:** When Torrentarr runs for the first time and creates the config file (it did not exist before), the generated config has **AuthDisabled = false** and **LocalAuthEnabled = true** by default. The user is shown a welcome screen to create an admin username and password before accessing the rest of the WebUI. Existing configs (file already present) are unchanged and keep **AuthDisabled = true** unless you edit the auth settings.
 
@@ -51,7 +50,7 @@ OIDCEnabled = false
 **Type:** Boolean
 **Default:** `false`
 
-When `true` (and **AuthDisabled** is false), the login page offers "Sign in with OIDC." Requires a **[WebUI.OIDC]** block with at least **Authority** and **ClientId** (and **ClientSecret** for confidential clients).
+When `true` (and **AuthDisabled** is false), the login page offers "Sign in with OIDC." Requires a **[WebUI.OIDC]** block with **Authority**, **ClientId**, **AdminClaimType**, and **AdminClaimValue**. Confidential clients also require **ClientSecret**.
 
 ---
 
@@ -111,9 +110,11 @@ When **OIDCEnabled** is true, add a **\[WebUI.OIDC]** table with your identity p
 | **Authority** | string | `""` | IdP issuer URL (no trailing slash). Example: `https://auth.example.com/application/o/torrentarr`. |
 | **ClientId** | string | `""` | OAuth2 client id. |
 | **ClientSecret** | string | `""` | OAuth2 client secret (required for confidential clients). |
-| **Scopes** | string | `"openid profile"` | Space-separated scopes. |
+| **Scopes** | string | `"openid profile"` | Space-separated scopes. Include `openid` and any scope that emits the admin claim. |
+| **AdminClaimType** | string | `""` | Exact name of the claim the IdP puts in the ID token. |
+| **AdminClaimValue** | string | `""` | Exact claim value Torrentarr requires for administrative access. |
 | **CallbackPath** | string | `"/signin-oidc"` | Path Torrentarr uses for the OIDC callback. Must match the **redirect URI** configured at the IdP. |
-| **RequireHttpsMetadata** | boolean | `true` | Whether to require HTTPS when fetching IdP metadata. Set `false` only for local HTTP IdPs (e.g. dev). |
+| **RequireHttpsMetadata** | boolean | `true` | Keep `true`. Torrentarr requires HTTPS discovery for OIDC. |
 
 When Torrentarr is behind a reverse proxy, the redirect URI the IdP must allow is the **public** URL, e.g. `https://torrentarr.example.com/signin-oidc` (same scheme, host, and path as users use to reach Torrentarr).
 
@@ -164,6 +165,8 @@ Authority = "https://auth.example.com/application/o/myapp"
 ClientId = "your-client-id"
 ClientSecret = "your-client-secret"
 Scopes = "openid profile"
+AdminClaimType = "groups"
+AdminClaimValue = "torrentarr-admins"
 CallbackPath = "/signin-oidc"
 RequireHttpsMetadata = true
 ```
@@ -185,11 +188,19 @@ Authority = "https://auth.example.com/application/o/myapp"
 ClientId = "your-client-id"
 ClientSecret = "your-client-secret"
 Scopes = "openid profile"
+AdminClaimType = "groups"
+AdminClaimValue = "torrentarr-admins"
 CallbackPath = "/signin-oidc"
 RequireHttpsMetadata = true
 ```
 
 ---
+
+## Upgrading an OIDC deployment
+
+Configure the required admin claim before upgrading and verify that the IdP emits it in the ID token. Keep the IdP application assigned to administrators only. Check the exact HTTPS callback, including any public URL base, then test sign-in and logout through your proxy. Users sign in again after the upgrade. Rotate `WebUI.Token` if an earlier version supplied it to signed-in browsers, and update any API clients using the old token. Framework-dependent installations require a patched .NET runtime (10.0.16 or later).
+
+Torrentarr logout clears the local cookie. The IdP may still have its own session. Removing IdP access blocks new Torrentarr sign-ins. An already-issued Torrentarr OIDC session can last up to eight hours. Restarting Torrentarr or changing its OIDC policy ends existing OIDC sessions and closes their event streams. Streams also close when their session expires. Enabling authentication closes streams that were opened anonymously.
 
 ## Troubleshooting
 
@@ -201,16 +212,16 @@ RequireHttpsMetadata = true
 
 ### OIDC redirect or callback errors
 
-- **Redirect URI:** The URI registered at the IdP must match exactly: same scheme, host, and path as Torrentarr’s public URL (e.g. `https://torrentarr.example.com/signin-oidc`). No trailing slash on the path unless **CallbackPath** includes it.
+- **Redirect URI:** The URI registered at the IdP must match exactly: same scheme, host, and path as Torrentarr’s public URL (e.g. `https://torrentarr.example.com/signin-oidc`). Include the configured **UrlBase** in the registered public redirect URI. Use a dedicated **CallbackPath** without a trailing slash.
 - **Authority:** Use the IdP issuer URL **without** a trailing slash (Torrentarr trims it).
-- **HTTPS:** If **RequireHttpsMetadata** is true, the IdP’s metadata URL must be HTTPS. For local or HTTP-only IdPs, set **RequireHttpsMetadata** = false (dev only).
+- **HTTPS:** Serve the public challenge and callback over HTTPS and keep the IdP discovery URL on HTTPS. Keep the Torrentarr HTTP listener private and pass the public host and scheme through the trusted proxy.
 
 ---
 
 ## Deployment and security
 
-- **CORS:** Set `WebUI.CorsAllowedOrigins` to exact HTTP(S) origins, such as `["https://torrentarr.example.com", "http://localhost:5173"]`. Do not include paths, trailing slashes, wildcards, or credentials. Only listed origins receive cross-origin access with credentials; an omitted or empty list preserves access from any origin without credentials. The setting appears under Settings → Interface & Access → API access and applies live in both Host and standalone WebUI. Authentication still applies; CORS does not restrict non-browser clients.
-- **HTTPS:** In production, serve Torrentarr over HTTPS (e.g. behind a reverse proxy with TLS). Session cookies use `SecurePolicy=SameAsRequest`, so they are only sent over HTTPS when the request is HTTPS.
+- **CORS:** Set `WebUI.CorsAllowedOrigins` to exact HTTP(S) origins, such as `["https://torrentarr.example.com", "http://localhost:5173"]`. Do not include paths, trailing slashes, wildcards, or credentials. Only list origins you trust to administer Torrentarr. Listed origins receive cross-origin access with credentials; an omitted or empty list preserves access from any origin without credentials. The setting appears under Settings → Interface & Access → API access and applies live in both Host and standalone WebUI. Authentication still applies; CORS does not restrict non-browser clients.
+- **HTTPS:** Serve Torrentarr over HTTPS. OIDC session cookies always carry the `Secure` attribute.
 - **Disabling authentication:** The configuration editor asks for confirmation before changing `AuthDisabled` to true. Confirming edits the draft; save the section to apply it.
 
 ---
@@ -222,8 +233,9 @@ Before tagging a release, the following are verified:
 - **Login:** BCrypt verification runs before username check to avoid timing-based username enumeration; same generic "Unauthorized" on failure. Rate limit: 10 attempts per 15 minutes per IP.
 - **Set-password:** Setup token compared with constant-time `TokenEquals`; rate limit: 5 attempts per 15 minutes per IP. No token or password in logs.
 - **API token:** Bearer and `?token=` (GET only) compared with constant-time `TokenEquals`. Prefer `Authorization: Bearer`; query token can leak via Referer or server logs.
-- **OIDC:** Public paths `/signin-oidc` and `/web/auth/oidc/challenge` allow **GET only**; POST to these paths requires authentication. Authority and ClientId are validated before challenge.
-- **Cookies:** Session cookie is HttpOnly, SameSite=Lax, SecurePolicy=SameAsRequest.
+- **OIDC:** Authorization code flow uses S256 PKCE. The callback validates the IdP response and required admin claim before issuing a session.
+- **Cookies:** Browser cookies are HttpOnly and SameSite=Lax. Cookie-authenticated writes require the antiforgery token from `GET /web/session`, sent in `X-CSRF-Token`.
+- **Credential access:** `GET /api/token` and `GET /web/token` require the existing bearer credential. A browser session alone cannot read it.
 - **Rate limit key:** Uses `Connection.RemoteIpAddress`. When behind a reverse proxy, configure forwarded headers so the client IP is set correctly (see "Running behind a reverse proxy" above).
 
 ---

@@ -5,6 +5,7 @@ import {
   type JSX,
   type SyntheticEvent,
 } from "react";
+import { resolveToken } from "../../api/client";
 import { enqueuePosterReveal } from "../../utils/posterLoadQueue";
 import {
   POSTER_MAX_RETRIES,
@@ -17,20 +18,6 @@ interface ArrPosterImageProps {
   src: string;
   alt: string;
   className?: string;
-}
-
-function getToken(): string | null {
-  try {
-    return (
-      localStorage.getItem("token") ||
-      localStorage.getItem("webui-token") ||
-      sessionStorage.getItem("token") ||
-      sessionStorage.getItem("webui-token") ||
-      sessionStorage.getItem("webui_token")
-    );
-  } catch {
-    return null;
-  }
 }
 
 async function finalizePosterDisplay(img: HTMLImageElement): Promise<void> {
@@ -97,7 +84,7 @@ export function ArrPosterImage({
   };
 
   const displaySrc = withPosterRetryParam(src, attempt);
-  const token = getToken();
+  const token = resolveToken();
 
   useEffect(() => {
     cancelledRef.current = false;

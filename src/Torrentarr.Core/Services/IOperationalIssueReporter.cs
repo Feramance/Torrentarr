@@ -1,20 +1,45 @@
+using Torrentarr.Core.Models;
+
 namespace Torrentarr.Core.Services;
+
+public sealed record IssueEvidence(string? Detail = null, string[]? Operations = null,
+    int? AffectedFiles = null, int? AffectedTorrents = null, MaintenanceDiagnosticExample[]? Files = null,
+    TorrentRemovalEvidence? Removal = null, FailureDiagnosis? Failure = null, string[]? TorrentHashes = null);
+
+public sealed record TorrentRemovalEvidence(string Name, string Category, string Intent,
+    string? Context, IReadOnlyList<RemovalBlocker> Blockers);
 
 public sealed record OperationalIssueReport(string Code, string Category, string Title, string Impact,
     string Remediation, string ArrInstance = "", string ClientInstance = "", string SubjectType = "service",
-    string SubjectId = "", string Severity = "error", string Target = "logs");
+    string SubjectId = "", string Severity = "error", string Target = "logs", IssueEvidence? Evidence = null);
 
-public sealed record PendingOperationalIssue(OperationalIssueReport Report, bool Resolved, DateTime ObservedAt, long ConfigurationRevision = 0, DateTime? FirstObserved = null);
+public sealed record PendingOperationalIssue(OperationalIssueReport Report, bool Resolved, DateTime ObservedAt, long ConfigurationRevision = 0, DateTime? FirstObserved = null, string? Resolution = null, DateTime? VerificationStartedAt = null);
 
 public interface IOperationalIssueReporter
 {
     Task ReportAsync(OperationalIssueReport report, CancellationToken ct = default);
     Task ResolveAsync(OperationalIssueReport report, CancellationToken ct = default);
+    Task ResolveVerifiedAsync(OperationalIssueReport report, DateTime verificationStartedAt, string resolution, CancellationToken ct = default)
+        => ResolveAsync(report, ct);
+    Task ResolveLocalProtectionAsync(OperationalIssueReport report, CancellationToken ct = default) => ResolveAsync(report, ct);
+    Task ConsolidateAsync(OperationalIssueReport report, CancellationToken ct = default) => ResolveAsync(report, ct);
+    Task DeferRoutineTrackerRecoveryAsync(OperationalIssueReport report, CancellationToken ct = default) => ConsolidateAsync(report, ct);
     IReadOnlyList<PendingOperationalIssue> Pending { get; }
 }
 
 public static class OperationalIssueEvidence
 {
     public static OperationalIssueReport WithEvidence(this OperationalIssueReport report, string evidence)
-        => report with { Impact = $"{report.Impact} Evidence: {DiagnosticText.Safe(evidence)}" };
+        => report with { Evidence = (report.Evidence ?? new IssueEvidence()) with { Detail = evidence } };
+
+    public static OperationalIssueReport WithFailure(this OperationalIssueReport report, FailureDiagnosis? failure)
+        => failure == null ? report : report with
+        {
+            Title = failure.Cause == "unknown" ? report.Title : $"{failure.Dependency}: {failure.Summary}",
+            Remediation = failure.Remediation,
+            Evidence = (report.Evidence ?? new IssueEvidence()) with { Failure = failure }
+        };
+
+    public static OperationalIssueReport WithFailure(this OperationalIssueReport report, Exception error, string dependency, string operation)
+        => report.WithFailure(FailureDiagnostics.FromException(error, dependency, operation));
 }

@@ -1,3 +1,4 @@
+import { resolveToken } from "../../api/client";
 import type { JSX, MouseEvent } from "react";
 
 interface ArrExternalLinkProps {
@@ -14,7 +15,7 @@ export function ArrExternalLink({
     return null;
   }
   const openAuthenticated = async (event: MouseEvent<HTMLAnchorElement>) => {
-    const token = localStorage.getItem("token");
+    const token = resolveToken();
     if (!token) return;
     event.preventDefault();
     const target = window.open("", "_blank");
@@ -38,53 +39,14 @@ export function ArrExternalLink({
     }
   };
   return (
-    <div className="arr-detail-actions">
-      <a
-        className="btn small outline"
-        href={href}
-        target="_blank"
-        rel="noreferrer"
-        onClick={openAuthenticated}
-      >
-        Open in {instanceLabel}
-      </a>
-    </div>
-  );
-}
-
-interface ArrInstanceHintProps {
-  readonly instanceLabel?: string | null;
-  readonly qualityProfileName?: string | null;
-}
-
-/** Instance + quality profile hint line (Sonarr series group, Lidarr artist). */
-export function ArrInstanceHint({
-  instanceLabel,
-  qualityProfileName,
-}: ArrInstanceHintProps): JSX.Element | null {
-  const hintLabel =
-    instanceLabel != null && String(instanceLabel).trim() !== ""
-      ? String(instanceLabel).trim()
-      : null;
-  const profileName = qualityProfileName?.trim()
-    ? qualityProfileName.trim()
-    : null;
-  if (hintLabel == null && !profileName) {
-    return null;
-  }
-  return (
-    <p className="hint" style={{ margin: 0 }}>
-      {hintLabel != null ? (
-        <>
-          <strong>Instance:</strong> {hintLabel}
-        </>
-      ) : null}
-      {hintLabel != null && profileName ? <> • </> : null}
-      {profileName ? (
-        <>
-          <strong>Profile:</strong> {profileName}
-        </>
-      ) : null}
-    </p>
+    <a
+      className="btn small outline arr-detail-overview__action"
+      href={href}
+      target="_blank"
+      rel="noreferrer"
+      onClick={openAuthenticated}
+    >
+      Open in {instanceLabel}
+    </a>
   );
 }

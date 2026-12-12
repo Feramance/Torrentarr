@@ -2,9 +2,9 @@ using Torrentarr.Core.Models;
 using Torrentarr.Core.Interfaces;
 using Newtonsoft.Json;
 using RestSharp;
-using RestSharp.Authenticators;
 using Torrentarr.Infrastructure.Http;
 using Torrentarr.Core.Services;
+using System.Net;
 
 namespace Torrentarr.Infrastructure.ApiClients.QBittorrent;
 
@@ -18,6 +18,8 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     private readonly int _port;
     private readonly string _username;
     private readonly string _password;
+    private readonly string? _apiKey;
+    private bool UsesBypass => _apiKey == null && _username.Length == 0 && _password.Length == 0;
     private string? _cookie;
     private Version? _version;
     private DateTimeOffset _versionAt;
@@ -25,6 +27,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     private readonly SemaphoreSlim _versionGate = new(1, 1);
 
     public TorrentClientIdentity Identity { get; }
+    internal string TagLockEndpoint { get; }
     public TorrentClientCapabilities Capabilities => TorrentClientCapabilities.QBittorrent;
     public string? LastConnectionFailure { get; private set; }
     public TorrentClientConnectionFailureKind LastConnectionFailureKind { get; private set; }
@@ -32,13 +35,14 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     /// <summary>Set when <see cref="LoginAsync"/> returns false; includes HTTP status and cookie names.</summary>
     public string? LastLoginFailure { get; private set; }
 
-    public QBittorrentClient(string host, int port, string username, string password, bool skipTlsVerify = false, string instanceId = "qBit")
+    public QBittorrentClient(string host, int port, string username, string password, bool skipTlsVerify = false, string instanceId = "qBit", string? apiKey = null)
     {
         Identity = new TorrentClientIdentity(instanceId, "qbittorrent");
         _host = host;
         _port = port;
         _username = username;
         _password = password;
+        _apiKey = apiKey;
 
         // Host may already include a protocol prefix (e.g. "http://192.168.0.240")
         // Avoid double-prefix like "http://http://..."
@@ -49,28 +53,36 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         else
             baseUrl = $"http://{host}:{port}";
 
-        _client = new RestClient(TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify));
+        TagLockEndpoint = new Uri(baseUrl).GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
+        var options = TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify);
+        if (apiKey != null) options.FollowRedirects = false;
+        _client = new RestClient(options);
+        if (apiKey != null) _client.AddDefaultHeader("Authorization", $"Bearer {apiKey}");
     }
 
     public void Dispose() => _client.Dispose();
 
-    private async Task<RestResponse> ExecuteAsync(RestRequest request, CancellationToken ct)
+    private async Task<RestResponse> ExecuteAsync(RestRequest request, CancellationToken ct, bool recordHistory = true)
     {
         using var scope = Serilog.Context.LogContext.PushProperty("ClientInstance", Identity.InstanceId);
-        return await HttpRetryHelper.ExecuteQBitAsync(_client, request, ct);
+        return recordHistory
+            ? await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
+                () => HttpRetryHelper.ExecuteQBitAsync(_client, request, ct), Identity.InstanceId)
+            : await HttpRetryHelper.ExecuteQBitAsync(_client, request, ct);
     }
 
-    private async Task<RestResponse> ExecuteAuthenticatedAsync(RestRequest request, CancellationToken ct)
-    {
-        var response = await ExecuteAsync(request, ct);
-        if (response.StatusCode == System.Net.HttpStatusCode.Forbidden && await LoginAsync(ct))
+    private Task<RestResponse> ExecuteAuthenticatedAsync(RestRequest request, CancellationToken ct) =>
+        Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request, async () =>
         {
-            Serilog.Log.Debug("qBittorrent session renewed for {ClientInstance}; retrying {Method} {Route}", Identity.InstanceId, request.Method, request.Resource.Split('?', '#')[0]);
-            request.AddOrUpdateHeader("Cookie", _cookie!);
-            response = await ExecuteAsync(request, ct);
-        }
-        return response;
-    }
+            var response = await ExecuteAsync(request, ct, recordHistory: false);
+            if (_apiKey == null && !UsesBypass && response.StatusCode == HttpStatusCode.Forbidden && await LoginAsync(ct))
+            {
+                Serilog.Log.Debug("qBittorrent session renewed for {ClientInstance}; retrying {Method} {Route}", Identity.InstanceId, request.Method, request.Resource.Split('?', '#')[0]);
+                request.AddOrUpdateHeader("Cookie", _cookie!);
+                response = await ExecuteAsync(request, ct, recordHistory: false);
+            }
+            return response;
+        }, Identity.InstanceId, ct);
 
     private async Task<Version?> DetectVersionAsync(CancellationToken ct)
     {
@@ -85,7 +97,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                     @"^[vV]?(\d+\.\d+(?:\.\d+)?)(?:[-+].*|(?:alpha|beta|rc)\d*)?$",
                     System.Text.RegularExpressions.RegexOptions.IgnoreCase);
                 if (!match.Success || !Version.TryParse(match.Groups[1].Value, out var detectedVersion))
-                    throw new HttpRequestException("Unrecognized qBittorrent version.");
+                    throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "version probe", "malformed-response"));
                 _version = detectedVersion;
                 _versionAt = Clock.GetUtcNow();
             }
@@ -105,15 +117,18 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var response = await ExecuteAuthenticatedAsync(request, ct);
         ct.ThrowIfCancellationRequested();
         if (!response.IsSuccessful)
-            Serilog.Log.Warning("qBittorrent [{Instance}] {Operation} rejected for {Hash}: HTTP {Status}, {ResponseStatus}",
-                Identity.InstanceId, request.Resource, hash, (int)response.StatusCode, response.ResponseStatus);
+        {
+            var diagnosis = ResponseFailure.Diagnose(response, "qBittorrent", request.Resource)!;
+            Serilog.Log.Warning("qBittorrent [{Instance}] {Operation} unsuccessful for {Hash}: {Summary}; cause={Cause}; HTTP {Status}, {ResponseStatus}",
+                Identity.InstanceId, request.Resource, hash, diagnosis.Summary, diagnosis.Cause, (int)response.StatusCode, response.ResponseStatus);
+        }
         return response.IsSuccessful;
     }
 
     private static List<T> ReadInventoryList<T>(RestResponse response)
     {
         if (!response.IsSuccessful)
-            throw new HttpRequestException($"Torrent inventory request failed (HTTP {(int)response.StatusCode}).", null, response.StatusCode);
+            throw new DependencyHttpException(ResponseFailure.Diagnose(response, "qBittorrent", "inventory")!, response.ErrorException);
         try
         {
             return JsonConvert.DeserializeObject<List<T>>(response.Content ?? "")
@@ -121,7 +136,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         }
         catch (JsonException)
         {
-            throw new HttpRequestException("Torrent inventory response is not a valid array.");
+            throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "inventory", "malformed-response"));
         }
     }
 
@@ -135,6 +150,17 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         LastLoginFailure = null;
         LastConnectionFailure = null;
         LastConnectionFailureKind = TorrentClientConnectionFailureKind.Unknown;
+        if (_apiKey != null) return await VerifyApiKeyAsync(ct);
+        if (UsesBypass)
+        {
+            var probe = await ExecuteAsync(new RestRequest("/api/v2/app/version"), ct);
+            ct.ThrowIfCancellationRequested();
+            if (probe.IsSuccessful && IsVersionText(probe.Content?.Trim())) return true;
+            LastConnectionFailureKind = TorrentClientConnectionFailureKind.Transient;
+            LastLoginFailure = LastConnectionFailure =
+                $"Could not verify client-configured authentication bypass (HTTP {(int)probe.StatusCode}; {probe.ResponseStatus}).";
+            return false;
+        }
         var request = new RestRequest("/api/v2/auth/login", Method.Post);
         request.AddParameter("username", _username);
         request.AddParameter("password", _password);
@@ -163,6 +189,28 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             : TorrentClientConnectionFailureKind.Transient;
         var transport = response.ErrorException == null ? response.ResponseStatus.ToString() : DiagnosticText.Error(response.ErrorException);
         LastConnectionFailure = $"Login endpoint=/api/v2/auth/login; HTTP {(int)response.StatusCode} {response.StatusCode}; failure={LastConnectionFailureKind}; {failureReason}; transport={transport}";
+        return false;
+    }
+
+    private async Task<bool> VerifyApiKeyAsync(CancellationToken ct)
+    {
+        var response = await ExecuteAsync(new RestRequest("/api/v2/app/webapiVersion"), ct);
+        ct.ThrowIfCancellationRequested();
+        var status = response.StatusCode;
+        if (response.IsSuccessful && Version.TryParse(response.Content?.Trim(), out var version)
+            && version >= new Version(2, 14, 1)) return true;
+
+        LastConnectionFailureKind = status == HttpStatusCode.Unauthorized
+            ? TorrentClientConnectionFailureKind.AuthenticationRejected
+            : TorrentClientConnectionFailureKind.Transient;
+        LastLoginFailure = LastConnectionFailure = status switch
+        {
+            HttpStatusCode.Unauthorized => "qBittorrent rejected the API key. Check whether it was rotated.",
+            HttpStatusCode.Forbidden => "qBittorrent denied API-key access (HTTP 403). Verify the key and that the server supports API keys (qBittorrent 5.2+).",
+            HttpStatusCode.OK or HttpStatusCode.NotFound => "API-key support was not confirmed. Verify the qBittorrent endpoint and WebAPI version (2.14.1+).",
+            0 => $"Unable to reach qBittorrent ({response.ResponseStatus}).",
+            _ => $"qBittorrent API-key verification failed (HTTP {(int)status})."
+        };
         return false;
     }
 
@@ -213,9 +261,17 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
         var response = await ExecuteAuthenticatedAsync(request, ct);
         if (!response.IsSuccessful)
-            throw new HttpRequestException($"Torrent version request failed (HTTP {(int)response.StatusCode}).", null, response.StatusCode);
-        return response.Content ?? "";
+            throw new DependencyHttpException(ResponseFailure.Diagnose(response, "qBittorrent", "version probe")!, response.ErrorException);
+        var version = response.Content ?? "";
+        if (_apiKey == null) return version;
+        version = version.Trim();
+        if (!IsVersionText(version))
+            throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "version probe", "malformed-response"));
+        return version;
     }
+
+    private static bool IsVersionText(string? text) => text != null && System.Text.RegularExpressions.Regex.IsMatch(text,
+        @"^[vV]?\d+\.\d+(?:\.\d+)?(?:[-+][a-zA-Z0-9.+-]+|(?:alpha|beta|rc)\d*)?$");
 
     /// <summary>
     /// Get all torrents
@@ -267,7 +323,8 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
         // A retry could hide whether an earlier delete reached the server.
         using var scope = Serilog.Context.LogContext.PushProperty("ClientInstance", Identity.InstanceId);
-        var response = await HttpRetryHelper.ExecuteQBitOnceAsync(_client, request, ct);
+        var response = await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
+            () => HttpRetryHelper.ExecuteQBitOnceAsync(_client, request, ct), Identity.InstanceId, ct);
         if (response.IsSuccessful) return true;
         ct.ThrowIfCancellationRequested();
         if ((int)response.StatusCode is >= 400 and < 500
@@ -358,7 +415,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     /// <summary>
     /// Add tags to torrents
     /// </summary>
-    public async Task<bool> AddTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default)
+    public Task<bool> AddTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default)
     {
         var request = new RestRequest("api/v2/torrents/addTags", Method.Post);
         AddAuthCookie(request);
@@ -366,14 +423,13 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", string.Join("|", hashes));
         request.AddParameter("tags", string.Join(",", tags));
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
     /// Remove tags from torrents
     /// </summary>
-    public async Task<bool> RemoveTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default)
+    public Task<bool> RemoveTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default)
     {
         var request = new RestRequest("api/v2/torrents/removeTags", Method.Post);
         AddAuthCookie(request);
@@ -381,40 +437,39 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", string.Join("|", hashes));
         request.AddParameter("tags", string.Join(",", tags));
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
     /// Create tags in qBittorrent
     /// </summary>
-    public async Task<bool> CreateTagsAsync(List<string> tags, CancellationToken ct = default)
+    public Task<bool> CreateTagsAsync(List<string> tags, CancellationToken ct = default)
     {
         var request = new RestRequest("api/v2/torrents/createTags", Method.Post);
         AddAuthCookie(request);
 
         request.AddParameter("tags", string.Join(",", tags));
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return ExecuteMutationAsync(request, null, ct);
     }
 
-    /// <summary>
-    /// Get all tags
-    /// </summary>
+    public Task<bool> DeleteTagsAsync(List<string> tags, CancellationToken ct = default)
+    {
+        if (tags.Count == 0) return Task.FromResult(true);
+        var request = new RestRequest("api/v2/torrents/deleteTags", Method.Post);
+        AddAuthCookie(request);
+        request.AddParameter("tags", string.Join(",", tags));
+        return ExecuteMutationAsync(request, null, ct);
+    }
+
+    /// <summary>Get the tag inventory. An unavailable inventory is an error.</summary>
     public async Task<List<string>> GetTagsAsync(CancellationToken ct = default)
     {
         var request = new RestRequest("api/v2/torrents/tags", Method.Get);
         AddAuthCookie(request);
-
-        var response = await ExecuteAsync(request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<string>>(response.Content) ?? new List<string>();
-        }
-
-        return new List<string>();
+        var response = await ExecuteAuthenticatedAsync(request, ct);
+        ct.ThrowIfCancellationRequested();
+        return ReadInventoryList<string>(response);
     }
 
     /// <summary>
@@ -454,6 +509,14 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     /// <summary>
     /// Recheck torrent
     /// </summary>
+    public async Task<bool> ReannounceTorrentsAsync(List<string> hashes, CancellationToken ct = default)
+    {
+        var request = new RestRequest("api/v2/torrents/reannounce", Method.Post);
+        AddAuthCookie(request);
+        request.AddParameter("hashes", string.Join("|", hashes));
+        return await ExecuteMutationAsync(request, string.Join("|", hashes), ct);
+    }
+
     public async Task<bool> RecheckTorrentsAsync(List<string> hashes, CancellationToken ct = default)
     {
         var request = new RestRequest("api/v2/torrents/recheck", Method.Post);
@@ -717,6 +780,15 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         }
 
         return null;
+    }
+
+    public async Task<bool?> GetAlternateSpeedLimitsStateAsync(CancellationToken ct = default)
+    {
+        var request = new RestRequest("/api/v2/transfer/speedLimitsMode");
+        AddAuthCookie(request);
+        var response = await ExecuteAuthenticatedAsync(request, ct);
+        ct.ThrowIfCancellationRequested();
+        return response.IsSuccessful ? response.Content?.Trim() switch { "0" => false, "1" => true, _ => null } : null;
     }
 
     /// <summary>

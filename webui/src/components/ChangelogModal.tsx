@@ -3,7 +3,7 @@ import ReactMarkdown from "react-markdown";
 import type { MetaResponse } from "../api/types";
 import { webPath } from "../api/urlBase";
 import { IconImage } from "./IconImage";
-import CloseIcon from "../icons/close.svg";
+import { ShellDialog } from "./ShellDialog";
 import ExternalIcon from "../icons/github.svg";
 import UpdateIcon from "../icons/up-arrow.svg";
 import DownloadIcon from "../icons/download.svg";
@@ -29,6 +29,7 @@ export interface ChangelogModalProps {
   readonly binaryDownloadSize?: number | null;
   readonly binaryDownloadError?: string | null;
   readonly onClose: () => void;
+  readonly returnFocus?: HTMLElement | null;
   readonly onUpdate?: () => void;
 }
 
@@ -47,29 +48,19 @@ function changelogTitle(
   currentVersion: string,
   updateInProgress: boolean,
   updateChannel?: MetaResponse["update_channel"],
-): { readonly id: string; readonly text: string } {
+): string {
   const channel = updateChannel ?? "latest";
   switch (variant) {
     case "welcome":
-      return {
-        id: "welcome-title",
-        text: `🎉 Welcome to Torrentarr ${formatVersionLabel(currentVersion)}!`,
-      };
+      return `🎉 Welcome to Torrentarr ${formatVersionLabel(currentVersion)}!`;
     case "upToDate":
-      return {
-        id: "already-up-to-date-title",
-        text:
-          channel === "nightly"
-            ? "✓ You're current on the nightly channel"
-            : channel === "stable"
-              ? "✓ You're on the latest stable version"
-              : "✓ You're on the latest version",
-      };
+      return channel === "nightly"
+        ? "✓ You're current on the nightly channel"
+        : channel === "stable"
+          ? "✓ You're on the latest stable version"
+          : "✓ You're on the latest version";
     case "updateAvailable":
-      return {
-        id: "changelog-title",
-        text: updateInProgress ? "⚙️ Updating..." : "🚀 Update Available",
-      };
+      return updateInProgress ? "⚙️ Updating..." : "🚀 Update Available";
   }
 }
 
@@ -91,6 +82,7 @@ export function ChangelogModal({
   binaryDownloadSize = null,
   binaryDownloadError = null,
   onClose,
+  returnFocus,
   onUpdate,
 }: ChangelogModalProps): JSX.Element {
   const [countdown, setCountdown] = useState<number | null>(null);
@@ -170,191 +162,170 @@ export function ChangelogModal({
   }
 
   return (
-    <div className="modal-backdrop" role="presentation">
-      <div
-        className="modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={title.id}
-        onClick={(event) => event.stopPropagation()}
-      >
-        <div className="modal-header">
-          <h2 id={title.id}>{title.text}</h2>
-          {variant !== "welcome" ? (
-            <button
-              className="btn ghost"
-              type="button"
-              onClick={onClose}
-              disabled={
-                variant === "updateAvailable" ? updateInProgress : false
-              }
-            >
-              <IconImage src={CloseIcon} />
-              Close
-            </button>
-          ) : null}
-        </div>
-        <div className="modal-body changelog-modal__body">
-          <div className="changelog-meta">
-            {variant === "updateAvailable" ? (
-              <>
-                <div className="version-comparison">
-                  <span className="version-item">
-                    <strong>Current:</strong>{" "}
-                    <span className="version-badge version-current">
-                      {formatVersionLabel(currentVersion)}
-                    </span>
+    <ShellDialog
+      title={title}
+      className="changelog-dialog"
+      onClose={onClose}
+      returnFocus={returnFocus}
+      busy={updateDisabled}
+      dismissOnOutside={false}
+    >
+      <div className="modal-body changelog-modal__body">
+        <div className="changelog-meta">
+          {variant === "updateAvailable" ? (
+            <>
+              <div className="version-comparison">
+                <span className="version-item">
+                  <strong>Current:</strong>{" "}
+                  <span className="version-badge version-current">
+                    {formatVersionLabel(currentVersion)}
                   </span>
-                  <span className="version-arrow">→</span>
-                  <span className="version-item">
-                    <strong>
-                      {updateChannel === "nightly"
-                        ? "Nightly:"
-                        : updateChannel === "stable"
-                          ? "Stable:"
-                          : "Latest:"}
-                    </strong>{" "}
-                    <span className="version-badge version-latest">
-                      {latestVersion
-                        ? formatVersionLabel(latestVersion)
-                        : "Unknown"}
-                    </span>
+                </span>
+                <span className="version-arrow">→</span>
+                <span className="version-item">
+                  <strong>
+                    {updateChannel === "nightly"
+                      ? "Nightly:"
+                      : updateChannel === "stable"
+                        ? "Stable:"
+                        : "Latest:"}
+                  </strong>{" "}
+                  <span className="version-badge version-latest">
+                    {latestVersion
+                      ? formatVersionLabel(latestVersion)
+                      : "Unknown"}
                   </span>
+                </span>
+              </div>
+              <p
+                style={{
+                  marginTop: "0.5rem",
+                  color: "var(--text-secondary)",
+                  fontSize: "0.875rem",
+                }}
+              >
+                Channel: <strong>{updateChannel}</strong>
+                {installationType ? (
+                  <>
+                    {" "}
+                    · Install: <strong>{installationType}</strong>
+                  </>
+                ) : null}
+              </p>
+              {statusMessage ? (
+                <div className={`update-status ${statusClass}`}>
+                  {statusMessage}
                 </div>
-                <p
-                  style={{
-                    marginTop: "0.5rem",
-                    color: "var(--text-secondary)",
-                    fontSize: "0.875rem",
-                  }}
+              ) : null}
+            </>
+          ) : variant === "welcome" ? (
+            <p style={{ marginBottom: "1rem", color: "var(--text-secondary)" }}>
+              You&apos;ve been updated to version{" "}
+              <strong>{formatVersionLabel(currentVersion)}</strong>. Here&apos;s
+              what&apos;s new in this release:
+            </p>
+          ) : (
+            <p style={{ marginBottom: "1rem", color: "var(--text-secondary)" }}>
+              Current version:{" "}
+              <strong>{formatVersionLabel(currentVersion)}</strong>
+            </p>
+          )}
+        </div>
+        {showReleaseNotes ? (
+          <div className="changelog-section">
+            <h3>
+              {variant === "updateAvailable" ? "What's New" : "Release Notes"}
+            </h3>
+            <div className="changelog-body markdown-content">
+              <ReactMarkdown>
+                {changelogText ||
+                  (variant === "updateAvailable"
+                    ? "No changelog provided."
+                    : "No changelog available for this version.")}
+              </ReactMarkdown>
+            </div>
+          </div>
+        ) : null}
+      </div>
+      <div className="modal-footer">
+        <div className="changelog-links">
+          {(changelogUrl || repositoryUrl) && (
+            <a
+              className="btn ghost small"
+              href={changelogUrl ?? repositoryUrl}
+              target="_blank"
+              rel="noreferrer"
+            >
+              <IconImage src={ExternalIcon} />
+              {changelogGithubLinkLabel(variant)}
+            </a>
+          )}
+        </div>
+        <div className="changelog-buttons">
+          {variant === "updateAvailable" ? (
+            isSourceInstall ? (
+              <div className="update-status text-danger">
+                {installationType === "docker"
+                  ? "Update the container image and recreate the container using your existing Docker Compose configuration."
+                  : "Update the source checkout and rebuild Torrentarr using your existing installation configuration."}
+              </div>
+            ) : nightlyUnsupported ? (
+              <div className="update-status text-danger">
+                Nightly channel is not supported for binary installations.
+                Switch to latest or stable in Settings, or update manually.
+              </div>
+            ) : (
+              <>
+                <button
+                  className="btn primary"
+                  type="button"
+                  onClick={onUpdate}
+                  disabled={updateDisabled}
                 >
-                  Channel: <strong>{updateChannel}</strong>
-                  {installationType ? (
-                    <>
-                      {" "}
-                      · Install: <strong>{installationType}</strong>
-                    </>
-                  ) : null}
-                </p>
-                {statusMessage ? (
-                  <div className={`update-status ${statusClass}`}>
-                    {statusMessage}
+                  <IconImage src={UpdateIcon} />
+                  {updateDisabled ? "Updating..." : "Update Now"}
+                </button>
+                {isBinaryInstall && binaryDownloadUrl ? (
+                  <a
+                    className="btn ghost"
+                    href={webPath("/web/download-update")}
+                    download={binaryDownloadName ?? undefined}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ marginLeft: "0.5rem" }}
+                  >
+                    <IconImage src={DownloadIcon} />
+                    Download
+                    {binaryDownloadSize && binaryDownloadSize > 0 ? (
+                      <span
+                        style={{
+                          marginLeft: "0.5rem",
+                          opacity: 0.8,
+                          fontSize: "0.875rem",
+                        }}
+                      >
+                        ({(binaryDownloadSize / (1024 * 1024)).toFixed(1)} MB)
+                      </span>
+                    ) : null}
+                  </a>
+                ) : null}
+                {isBinaryInstall && binaryDownloadError ? (
+                  <div
+                    className="update-status text-danger"
+                    style={{ marginTop: "0.5rem" }}
+                  >
+                    {binaryDownloadError}
                   </div>
                 ) : null}
               </>
-            ) : variant === "welcome" ? (
-              <p
-                style={{ marginBottom: "1rem", color: "var(--text-secondary)" }}
-              >
-                You&apos;ve been updated to version{" "}
-                <strong>{formatVersionLabel(currentVersion)}</strong>.
-                Here&apos;s what&apos;s new in this release:
-              </p>
-            ) : (
-              <p
-                style={{ marginBottom: "1rem", color: "var(--text-secondary)" }}
-              >
-                Current version:{" "}
-                <strong>{formatVersionLabel(currentVersion)}</strong>
-              </p>
-            )}
-          </div>
-          {showReleaseNotes ? (
-            <div className="changelog-section">
-              <h3>
-                {variant === "updateAvailable" ? "What's New" : "Release Notes"}
-              </h3>
-              <div className="changelog-body markdown-content">
-                <ReactMarkdown>
-                  {changelogText ||
-                    (variant === "updateAvailable"
-                      ? "No changelog provided."
-                      : "No changelog available for this version.")}
-                </ReactMarkdown>
-              </div>
-            </div>
-          ) : null}
-        </div>
-        <div className="modal-footer">
-          <div className="changelog-links">
-            {(changelogUrl || repositoryUrl) && (
-              <a
-                className="btn ghost small"
-                href={changelogUrl ?? repositoryUrl}
-                target="_blank"
-                rel="noreferrer"
-              >
-                <IconImage src={ExternalIcon} />
-                {changelogGithubLinkLabel(variant)}
-              </a>
-            )}
-          </div>
-          <div className="changelog-buttons">
-            {variant === "updateAvailable" ? (
-              isSourceInstall ? (
-                <div className="update-status text-danger">
-                  {installationType === "docker"
-                    ? "Update the container image and recreate the container using your existing Docker Compose configuration."
-                    : "Update the source checkout and rebuild Torrentarr using your existing installation configuration."}
-                </div>
-              ) : nightlyUnsupported ? (
-                <div className="update-status text-danger">
-                  Nightly channel is not supported for binary installations.
-                  Switch to latest or stable in Settings, or update manually.
-                </div>
-              ) : (
-                <>
-                  <button
-                    className="btn primary"
-                    type="button"
-                    onClick={onUpdate}
-                    disabled={updateDisabled}
-                  >
-                    <IconImage src={UpdateIcon} />
-                    {updateDisabled ? "Updating..." : "Update Now"}
-                  </button>
-                  {isBinaryInstall && binaryDownloadUrl ? (
-                    <a
-                      className="btn ghost"
-                      href={webPath("/web/download-update")}
-                      download={binaryDownloadName ?? undefined}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{ marginLeft: "0.5rem" }}
-                    >
-                      <IconImage src={DownloadIcon} />
-                      Download
-                      {binaryDownloadSize && binaryDownloadSize > 0 ? (
-                        <span
-                          style={{
-                            marginLeft: "0.5rem",
-                            opacity: 0.8,
-                            fontSize: "0.875rem",
-                          }}
-                        >
-                          ({(binaryDownloadSize / (1024 * 1024)).toFixed(1)} MB)
-                        </span>
-                      ) : null}
-                    </a>
-                  ) : null}
-                  {isBinaryInstall && binaryDownloadError ? (
-                    <div
-                      className="update-status text-danger"
-                      style={{ marginTop: "0.5rem" }}
-                    >
-                      {binaryDownloadError}
-                    </div>
-                  ) : null}
-                </>
-              )
-            ) : (
-              <button className="btn primary" type="button" onClick={onClose}>
-                {changelogPrimaryLabel(variant)}
-              </button>
-            )}
-          </div>
+            )
+          ) : (
+            <button className="btn primary" type="button" onClick={onClose}>
+              {changelogPrimaryLabel(variant)}
+            </button>
+          )}
         </div>
       </div>
-    </div>
+    </ShellDialog>
   );
 }

@@ -1,9 +1,11 @@
+import { FailedTorrentDestinations } from "./FailedTorrentDestinations";
 import { useContext } from "react";
 import { ConfigFieldSearch } from "./ConfigFieldSearch";
-import { PathMappingsEditor } from "./PathMappingsEditor";
+import { SharedFileFilterPreview } from "../../components/SharedFileFilterPreview";
+import { ConfigCollectionEditor } from "./ConfigCollectionEditor";
 import React, {
-  useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -34,7 +36,7 @@ import AddIcon from "../../icons/plus.svg";
 import DeleteIcon from "../../icons/trash.svg";
 import RefreshIcon from "../../icons/refresh-arrow.svg";
 import VisibilityIcon from "../../icons/visibility.svg";
-import { extractTooltipSummary, hitAndRunModeLabel } from "./configFields";
+import { extractTooltipSummary, completionModeLabel } from "./configFields";
 import {
   fieldErrorDataPath,
   findFieldErrorMessage,
@@ -42,17 +44,23 @@ import {
 } from "./configDocumentUtils";
 import {
   QBIT_SECTION_REGEX,
-  SERVARR_SECTION_REGEX,
+  REDACTED_PLACEHOLDER,
   type FieldDefinition,
   type ValidationError,
 } from "./configTypes";
 
-function FieldErrorText({ message }: { message?: string }): JSX.Element | null {
+function FieldErrorText({
+  message,
+  id,
+}: {
+  message?: string;
+  id?: string;
+}): JSX.Element | null {
   if (!message) {
     return null;
   }
   return (
-    <div className="field-error" role="alert">
+    <div className="field-error" role="alert" id={id}>
       {message}
     </div>
   );
@@ -77,7 +85,8 @@ export interface FieldGroupProps {
   state: ConfigDocument | ConfigDocument[keyof ConfigDocument] | null;
   basePath: string[];
   onChange: (path: string[], def: FieldDefinition, value: unknown) => void;
-  onRenameSection?: (oldName: string, newName: string) => void;
+  onRenameSection?: (oldName: string, newName: string) => string | void;
+  onNameError?: (error: string) => void;
   qualityProfiles?: Array<{ id: number; name: string }>;
   sectionKey?: string;
   /** Full-path validation errors for the open config section/modal. */
@@ -331,6 +340,7 @@ export function FieldGroup({
   basePath,
   onChange,
   onRenameSection,
+  onNameError,
   qualityProfiles = [],
   sectionKey,
   validationErrors = [],
@@ -397,8 +407,13 @@ export function FieldGroup({
     };
 
     return (
-      <section className="config-section">
-        <h3 className="config-section__heading">{title}</h3>
+      <section
+        className="config-section"
+        data-field-path={`${sectionName}.EntrySearch.QualityProfileMappings`}
+      >
+        <h3 className="config-section__heading" tabIndex={-1}>
+          {title}
+        </h3>
         <div className="config-section__body">
           <div className="field-description" style={{ marginBottom: "1rem" }}>
             Map main quality profile names to temporary profile names. Items
@@ -413,8 +428,8 @@ export function FieldGroup({
             </div>
           ) : !hasProfiles ? (
             <div className="alert info">
-              ℹ️ Click "Test Connection" above to load quality profiles from
-              your {sectionName} instance
+              ℹ️ Click "Test Connection" to load quality profiles from your{" "}
+              {sectionName} instance
             </div>
           ) : (
             <>
@@ -422,8 +437,11 @@ export function FieldGroup({
                 {mappingEntries.map(([mainProfile, tempProfile], index) => (
                   <div key={index} className="profile-mapping-row">
                     <div className="field">
-                      <label>Main Profile</label>
+                      <label htmlFor={`main-profile-${index}`}>
+                        Main Profile
+                      </label>
                       <Select
+                        inputId={`main-profile-${index}`}
                         options={qualityProfiles.map((p) => ({
                           value: p.name,
                           label: p.name,
@@ -447,8 +465,11 @@ export function FieldGroup({
                       />
                     </div>
                     <div className="field">
-                      <label>Temp Profile</label>
+                      <label htmlFor={`temp-profile-${index}`}>
+                        Temp Profile
+                      </label>
                       <Select
+                        inputId={`temp-profile-${index}`}
                         options={qualityProfiles.map((p) => ({
                           value: p.name,
                           label: p.name,
@@ -534,6 +555,7 @@ export function FieldGroup({
           placeholder={field.placeholder}
           expectedPrefix={expectedPrefix}
           onRename={(newName) => onRenameSection?.(sectionName, newName)}
+          onNameError={onNameError}
         />
       );
     }
@@ -554,11 +576,6 @@ export function FieldGroup({
         ? `Enable or disable ${field.label}.`
         : `Set the ${field.label} value.`);
 
-    const isArrInstance =
-      (basePath.length > 0 && SERVARR_SECTION_REGEX.test(basePath[0] ?? "")) ||
-      (!!sectionName && SERVARR_SECTION_REGEX.test(sectionName));
-    const isArrApiKey =
-      isArrInstance && (field.path?.[field.path.length - 1] ?? "") === "APIKey";
     const errorMessage = findFieldErrorMessage(
       validationErrors,
       pathSegments,
@@ -572,6 +589,28 @@ export function FieldGroup({
       .filter(Boolean)
       .join(" ");
 
+    if (pathSegments.join(".") === "Torrent.FailedTorrentDestinations") {
+      if (
+        getValue(state as ConfigDocument, [
+          ...basePath,
+          "Torrent",
+          "FailedTorrentAction",
+        ]) !== "move"
+      )
+        return null;
+      return (
+        <FailedTorrentDestinations
+          key={key}
+          dataPath={dataPath}
+          category={String(
+            getValue(state as ConfigDocument, [...basePath, "Category"]) ?? "",
+          )}
+          value={Array.isArray(rawValue) ? rawValue : []}
+          onChange={(value) => onChange(path, field, value)}
+        />
+      );
+    }
+
     if (field.secure) {
       return (
         <SecureField
@@ -581,7 +620,7 @@ export function FieldGroup({
           description={description}
           value={String(rawValue ?? "")}
           placeholder={field.placeholder}
-          canRefresh={!isArrApiKey}
+          isWebApiToken={key === "WebUI.Token"}
           onChange={(val) => onChange(path, field, val)}
           errorMessage={errorMessage}
           dataFieldPath={dataPath}
@@ -662,21 +701,27 @@ export function FieldGroup({
       }
 
       const optionLabel = (value: string) =>
-        field.path?.at(-1) === "HitAndRunMode"
-          ? hitAndRunModeLabel(value) ?? value
-          : field.path?.at(-1) === "SearchBySeries"
-            ? {
-                smart: "Smart",
-                series: "Series",
-                season: "Season",
-                episode: "Episode",
-              }[value] ?? value
-            : field.path?.at(-1) === "ExecutionMode"
-              ? {
-                  manual: "Manual",
-                  automatic: "Automatic",
-                }[value] ?? value
-              : value;
+        field.path?.at(-1) === "FailedTorrentAction"
+          ? value === "move"
+            ? "Move to a category and keep files"
+            : "Use existing policy"
+          : field.path?.at(-1) === "AuthMode" && value === "api-key"
+            ? "API key"
+            : field.path?.at(-1) === "CompletionMode"
+              ? completionModeLabel(value)
+              : field.path?.at(-1) === "SearchBySeries"
+                ? {
+                    smart: "Smart",
+                    series: "Series",
+                    season: "Season",
+                    episode: "Episode",
+                  }[value] ?? value
+                : field.path?.at(-1) === "ExecutionMode"
+                  ? {
+                      manual: "Manual",
+                      automatic: "Automatic",
+                    }[value] ?? value
+                  : value;
       return (
         <div key={key} className={fieldClassName} data-field-path={dataPath}>
           <label htmlFor={dataPath} title={tooltip}>
@@ -792,7 +837,7 @@ export function FieldGroup({
     }
     if (field.type === "collection") {
       return (
-        <PathMappingsEditor
+        <ConfigCollectionEditor
           key={key}
           field={field}
           value={rawValue}
@@ -827,17 +872,38 @@ export function FieldGroup({
           <label htmlFor={dataPath} title={tooltip}>
             {field.label}
           </label>
-          <TagInput
-            ariaLabel={field.label}
-            value={tags}
-            onChange={(newTags) => {
-              onChange(path, field, newTags);
-            }}
-            placeholder={field.placeholder}
-          />
+          {field.options?.length ? (
+            <Select
+              isMulti
+              inputId={dataPath}
+              aria-label={field.label}
+              aria-invalid={errorMessage ? true : undefined}
+              options={field.options.map((value) => ({ label: value, value }))}
+              value={tags.map((value) => ({ label: value, value }))}
+              onChange={(selection) =>
+                onChange(
+                  path,
+                  field,
+                  selection.map(({ value }) => value),
+                )
+              }
+              styles={selectStyles}
+            />
+          ) : (
+            <TagInput
+              id={dataPath}
+              invalid={Boolean(errorMessage)}
+              ariaLabel={field.label}
+              value={tags}
+              onChange={(newTags) => onChange(path, field, newTags)}
+              placeholder={field.placeholder}
+            />
+          )}
           {description && (
             <div className="field-description">{description}</div>
           )}
+          {pathSegments.join(".") === "Torrent.SharedFileFilters" &&
+            sectionName && <SharedFileFilterPreview instance={sectionName} />}
           {renderReloadHint(field)}
           <FieldErrorText message={errorMessage} />
         </div>
@@ -889,71 +955,14 @@ export function FieldGroup({
   return <div className="field-grid">{renderedFields}</div>;
 }
 
-export function TrackerCard({
-  title,
-  onClose,
-  children,
-  fields,
-  state,
-  basePath,
-  onChange,
-  onDelete,
-}: {
-  title: string;
-  onClose: () => void;
-  children?: React.ReactNode;
-  fields: FieldDefinition[];
-  state: ConfigDocument | null;
-  basePath: string[];
-  onChange: (path: string[], def: FieldDefinition, value: unknown) => void;
-  onDelete: () => void;
-}): JSX.Element {
-  // state is the individual tracker object, so read with basePath=[]
-  // but onChange needs the full basePath to update the correct location in formState
-  const wrappedOnChange = useCallback(
-    (path: string[], def: FieldDefinition, value: unknown) => {
-      onChange([...basePath, ...path], def, value);
-    },
-    [basePath, onChange],
-  );
-  return (
-    <section className="card tracker-card">
-      <header className="card-header">
-        <h4>{title}</h4>
-        <button className="btn ghost" type="button" onClick={onClose}>
-          Close
-        </button>
-        <button
-          className="btn danger ghost"
-          type="button"
-          aria-label={`Remove ${title}`}
-          onClick={onDelete}
-        >
-          <IconImage src={DeleteIcon} />
-        </button>
-      </header>
-      <div className="card-body">
-        {children}
-        <FieldGroup
-          title={null}
-          fields={fields}
-          state={state}
-          basePath={[]}
-          sectionKey={basePath.join(".")}
-          onChange={wrappedOnChange}
-        />
-      </div>
-    </section>
-  );
-}
-
 export interface SectionNameFieldProps {
   label: string;
   currentName: string;
   placeholder?: string;
   tooltip?: string;
   expectedPrefix?: string;
-  onRename: (newName: string) => void;
+  onRename: (newName: string) => string | void;
+  onNameError?: (error: string) => void;
 }
 
 export function SectionNameField({
@@ -963,8 +972,15 @@ export function SectionNameField({
   tooltip,
   expectedPrefix,
   onRename,
+  onNameError,
 }: SectionNameFieldProps): JSX.Element {
   const [value, setValue] = useState(currentName);
+  const [error, setError] = useState("");
+  const errorId = useId();
+  const showError = (message: string) => {
+    setError(message);
+    onNameError?.(message);
+  };
   const description =
     extractTooltipSummary(tooltip) ?? `Rename the ${currentName} instance.`;
 
@@ -978,7 +994,7 @@ export function SectionNameField({
   const commit = () => {
     const trimmed = value.trim();
     if (!trimmed) {
-      setValue(currentName);
+      showError("Enter an instance name.");
       return;
     }
 
@@ -999,10 +1015,7 @@ export function SectionNameField({
 
       // Validate format
       if (adjustedName !== "qBit" && !adjustedName.match(/^qBit-.+$/)) {
-        alert(
-          `qBit instance name must match format: qBit-NAME\nExample: qBit-seedbox`,
-        );
-        setValue(currentName);
+        showError("Use a name like qBit-seedbox.");
         return;
       }
     } else {
@@ -1016,19 +1029,16 @@ export function SectionNameField({
       // Enforce format: (Rad|Son|Lid|Read)arr-.+ (prefix-suffix with at least one character after dash)
       const formatRegex = /^(Radarr|Sonarr|Lidarr|Readarr)-.+$/;
       if (!formatRegex.test(adjustedName)) {
-        // Invalid format - show error and reset
-        alert(
-          `Instance name must match format: ${expectedPrefix || "(Rad|Son|Lid|Read)arr"}-(name)\nExample: ${expectedPrefix || "Radarr"}-Movies`,
-        );
-        setValue(currentName);
+        showError(`Use a name like ${expectedPrefix || "Radarr"}-Movies.`);
         return;
       }
     }
 
     if (adjustedName !== currentName) {
-      onRename(adjustedName);
+      showError(onRename(adjustedName) ?? "");
     } else {
       setValue(currentName); // Reset if no actual change
+      showError("");
     }
   };
 
@@ -1045,6 +1055,8 @@ export function SectionNameField({
       {description ? <p className="field-description">{description}</p> : null}
       <input
         aria-label={label}
+        aria-invalid={Boolean(error)}
+        aria-describedby={error ? errorId : undefined}
         type="text"
         value={value}
         placeholder={placeholder}
@@ -1054,12 +1066,17 @@ export function SectionNameField({
           if (event.key === "Enter") {
             event.preventDefault();
             commit();
-          } else if (event.key === "Escape") {
+          } else if (
+            event.key === "Escape" &&
+            (value !== currentName || error)
+          ) {
             event.preventDefault();
             setValue(currentName);
+            showError("");
           }
         }}
       />
+      <FieldErrorText id={errorId} message={error} />
     </div>
   );
 }
@@ -1070,7 +1087,7 @@ export interface SecureFieldProps {
   placeholder?: string;
   tooltip?: string;
   description?: string;
-  canRefresh?: boolean;
+  isWebApiToken?: boolean;
   onChange: (value: string) => void;
   errorMessage?: string;
   dataFieldPath?: string;
@@ -1082,19 +1099,24 @@ export function SecureField({
   placeholder,
   tooltip,
   description,
-  canRefresh = true,
+  isWebApiToken = false,
   onChange,
   errorMessage,
   dataFieldPath,
 }: SecureFieldProps): JSX.Element {
   const [showValue, setShowValue] = useState(false);
+  const isRedacted = value === REDACTED_PLACEHOLDER;
+
+  const updateValue = (nextValue: string) => {
+    onChange(nextValue);
+  };
 
   const handleRefresh = () => {
     const bytes = crypto.getRandomValues(new Uint8Array(16));
     const newKey = Array.from(bytes, (byte) =>
       byte.toString(16).padStart(2, "0"),
     ).join("");
-    onChange(newKey);
+    updateValue(newKey);
   };
 
   return (
@@ -1110,28 +1132,35 @@ export function SecureField({
           id={dataFieldPath}
           aria-label={label}
           type={showValue ? "text" : "password"}
-          value={value}
-          placeholder={placeholder}
-          onChange={(event) => onChange(event.target.value)}
+          value={isRedacted ? "" : value}
+          placeholder={
+            isRedacted && !showValue
+              ? "Value stored. Enter a replacement."
+              : placeholder
+          }
+          onChange={(event) => updateValue(event.target.value)}
           aria-invalid={errorMessage ? true : undefined}
         />
-        <button
-          type="button"
-          className="btn ghost"
-          aria-label={`${showValue ? "Hide" : "Show"} ${label}`}
-          onClick={() => setShowValue(!showValue)}
-        >
-          <IconImage src={VisibilityIcon} />
-        </button>
-        {canRefresh && (
-          <button
-            type="button"
-            className="btn ghost"
-            aria-label={`Generate ${label}`}
-            onClick={handleRefresh}
-          >
-            <IconImage src={RefreshIcon} />
-          </button>
+        {isWebApiToken && (
+          <>
+            <button
+              type="button"
+              className="btn ghost"
+              aria-label={`${showValue ? "Hide" : "Show"} ${label}`}
+              disabled={isRedacted}
+              onClick={() => setShowValue((visible) => !visible)}
+            >
+              <IconImage src={VisibilityIcon} />
+            </button>
+            <button
+              type="button"
+              className="btn ghost"
+              aria-label={`Generate ${label}`}
+              onClick={handleRefresh}
+            >
+              <IconImage src={RefreshIcon} />
+            </button>
+          </>
         )}
       </div>
       {description && <div className="field-description">{description}</div>}

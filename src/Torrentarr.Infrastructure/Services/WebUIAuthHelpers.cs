@@ -2,6 +2,8 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.AspNetCore.Http;
+using Newtonsoft.Json.Linq;
+using System.Text.RegularExpressions;
 using Torrentarr.Core.Configuration;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -10,6 +12,23 @@ namespace Torrentarr.Infrastructure.Services;
 public static class WebUIAuthHelpers
 {
     public const string RedactedPlaceholder = "[redacted]";
+    public const string SensitiveKeyPattern = @"(apikey|api_key|token|password|secret|passkey|credential)";
+
+    public static JObject RedactConfigResponse(JObject config, bool redactEmptyValues = true)
+    {
+        foreach (var property in config.Descendants().OfType<JProperty>())
+        {
+            if (property.Value.Type != JTokenType.String ||
+                property.Path.Equals("Settings.IssueAlertsSecretUrl", StringComparison.OrdinalIgnoreCase) ||
+                !Regex.IsMatch(property.Name, SensitiveKeyPattern, RegexOptions.IgnoreCase))
+                continue;
+
+            var value = property.Value.ToString().Trim();
+            if (redactEmptyValues || (value.Length > 0 && value != "CHANGE_ME"))
+                property.Value = RedactedPlaceholder;
+        }
+        return config;
+    }
 
     /// <summary>
     /// Config APIs must not accept direct PasswordHash writes (including clearing to empty).
@@ -59,7 +78,7 @@ public static class WebUIAuthHelpers
         return CryptographicOperations.FixedTimeEquals(aHash, bHash);
     }
 
-    /// <summary>Returns true if the path and method are allowed without authentication (login page, assets, health, web/login, web/logout, set-password, OIDC).</summary>
+    /// <summary>Returns true for wildcard listener addresses.</summary>
     public static bool IsPublicBindHost(string? host) =>
         host is "0.0.0.0" or "::" or "[::]";
 
@@ -97,7 +116,7 @@ public static class WebUIAuthHelpers
         return request.Query["token"];
     }
 
-    /// <summary>Returns true if the path and method are allowed without authentication (login page, assets, health, web/login, web/logout, set-password, OIDC).</summary>
+    /// <summary>Returns true when the endpoint can handle requests without an authenticated session.</summary>
     public static bool IsPublicPath(string path, string method)
     {
         if (string.IsNullOrEmpty(path) || path.Equals("/", StringComparison.OrdinalIgnoreCase)) return true;
@@ -113,11 +132,11 @@ public static class WebUIAuthHelpers
         if (path.Equals("/sw.js", StringComparison.OrdinalIgnoreCase)) return true;
         if (path.Equals("/web/meta", StringComparison.OrdinalIgnoreCase)) return true;
         if (path.Equals("/web/login", StringComparison.OrdinalIgnoreCase) && (method == "GET" || method == "POST")) return true;
-        if (path.Equals("/web/logout", StringComparison.OrdinalIgnoreCase) && (method == "GET" || method == "POST")) return true;
+        if (path.Equals("/web/session", StringComparison.OrdinalIgnoreCase) && method == "GET") return true;
+        if (path.Equals("/web/token", StringComparison.OrdinalIgnoreCase) && method == "GET") return true;
         if (path.Equals("/web/auth/set-password", StringComparison.OrdinalIgnoreCase) && method == "POST") return true;
-        // OIDC: only GET allowed (challenge redirect; callback with code in query)
-        if (path.StartsWith("/signin-oidc", StringComparison.OrdinalIgnoreCase) && method == "GET") return true;
-        if (path.StartsWith("/web/auth/oidc/challenge", StringComparison.OrdinalIgnoreCase) && method == "GET") return true;
+        // The OIDC handler processes callbacks before this access check.
+        if (path.Equals("/web/auth/oidc/challenge", StringComparison.OrdinalIgnoreCase) && method == "GET") return true;
         return false;
     }
 

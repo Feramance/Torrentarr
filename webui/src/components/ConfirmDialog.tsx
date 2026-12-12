@@ -1,26 +1,31 @@
-import { useEffect, useRef, type JSX } from "react";
-import { IconImage } from "./IconImage";
-import CloseIcon from "../icons/close.svg";
+import { useEffect, useId, useRef, type JSX, type ReactNode } from "react";
 
 interface ConfirmDialogProps {
   title: string;
-  message: string;
+  message: ReactNode;
+  busy?: boolean;
+  confirmDisabled?: boolean;
   confirmLabel?: string;
   cancelLabel?: string;
   onConfirm: () => void;
   onCancel: () => void;
+  onDismiss?: () => void;
   danger?: boolean;
 }
 
 export function ConfirmDialog({
   title,
   message,
+  busy = false,
+  confirmDisabled = false,
   confirmLabel = "Confirm",
   cancelLabel = "Cancel",
   onConfirm,
   onCancel,
+  onDismiss = onCancel,
   danger = false,
 }: ConfirmDialogProps): JSX.Element {
+  const titleId = useId();
   const dialog = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -36,7 +41,7 @@ export function ConfirmDialog({
         onKeyDown={(event) => {
           if (event.key === "Escape") {
             event.preventDefault();
-            onCancel();
+            if (!busy) onDismiss();
           }
           if (event.key !== "Tab") return;
           const buttons = dialog.current?.querySelectorAll<HTMLButtonElement>(
@@ -54,26 +59,37 @@ export function ConfirmDialog({
           }
         }}
         aria-modal="true"
-        aria-labelledby="confirm-dialog-title"
+        aria-labelledby={titleId}
+        aria-busy={busy}
         style={{ maxWidth: "500px" }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
-          <h2 id="confirm-dialog-title">{title}</h2>
-          <button className="btn ghost" onClick={onCancel} aria-label="Close">
-            <IconImage src={CloseIcon} />
+          <h2 id={titleId}>{title}</h2>
+          <button
+            className="btn ghost"
+            onClick={onDismiss}
+            disabled={busy}
+            aria-label={cancelLabel === "Close" ? "Close dialog" : "Close"}
+          >
+            Close
           </button>
         </div>
         <div className="modal-body">
-          <p style={{ margin: 0, lineHeight: 1.6 }}>{message}</p>
+          {typeof message === "string" ? (
+            <p style={{ margin: 0, lineHeight: 1.6 }}>{message}</p>
+          ) : (
+            message
+          )}
         </div>
         <div className="modal-footer">
-          <button className="btn ghost" onClick={onCancel}>
+          <button className="btn ghost" onClick={onCancel} disabled={busy}>
             {cancelLabel}
           </button>
           <button
             className={`btn ${danger ? "danger" : "primary"}`}
             onClick={onConfirm}
+            disabled={busy || confirmDisabled}
           >
             {confirmLabel}
           </button>
