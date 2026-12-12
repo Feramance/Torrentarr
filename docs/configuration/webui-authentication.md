@@ -200,7 +200,7 @@ RequireHttpsMetadata = true
 
 Configure the required admin claim before upgrading and verify that the IdP emits it in the ID token. Keep the IdP application assigned to administrators only. Check the exact HTTPS callback, including any public URL base, then test sign-in and logout through your proxy. Users sign in again after the upgrade. Rotate `WebUI.Token` if an earlier version supplied it to signed-in browsers, and update any API clients using the old token. Framework-dependent installations require a patched .NET runtime (10.0.16 or later).
 
-Torrentarr logout clears the local cookie. The IdP may still have its own session. Removing IdP access blocks new Torrentarr sign-ins. An already-issued Torrentarr OIDC session can last up to eight hours. Restarting Torrentarr or changing its OIDC policy ends existing OIDC sessions and closes their event streams. Streams also close when their session expires.
+Torrentarr logout clears the local cookie. The IdP may still have its own session. Removing IdP access blocks new Torrentarr sign-ins. An already-issued Torrentarr OIDC session can last up to eight hours. Restarting Torrentarr or changing its OIDC policy ends existing OIDC sessions and closes their event streams. Streams also close when their session expires. Enabling authentication closes streams that were opened anonymously.
 
 ## Troubleshooting
 

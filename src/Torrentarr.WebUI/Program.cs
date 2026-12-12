@@ -406,6 +406,7 @@ app.MapPost("/web/auth/set-password", async (HttpContext ctx, TorrentarrConfig c
         cfg.WebUI.LocalAuthEnabled = prevLocalAuthEnabled;
         return Results.Json(new { error = "Failed to save configuration" }, statusCode: 500);
     }
+    if (prevAuthDisabled) ctx.RequestServices.RefreshWebUIAuthentication();
     return Results.Ok(new { success = true });
 });
 

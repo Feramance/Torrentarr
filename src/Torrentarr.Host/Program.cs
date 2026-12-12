@@ -1226,6 +1226,7 @@ try
             cfg.WebUI.LocalAuthEnabled = prevLocalAuthEnabled;
             return Results.Json(new { error = "Failed to save configuration" }, statusCode: 500);
         }
+        if (prevAuthDisabled) ctx.RequestServices.RefreshWebUIAuthentication();
         log.LogInformation("Password set for user {User}", cfg.WebUI.Username);
         return Results.Ok(new { success = true });
     });

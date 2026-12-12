@@ -69,7 +69,7 @@ public static class WebUIAuthentication
                         valid = context.Request.IsHttps && ConfiguredOidc(config.LatestWebUI) != null &&
                             stamp == generation.Id && context.Properties.ExpiresUtc != null;
                         if (valid && context.Properties.ExpiresUtc is { } expires)
-                            context.HttpContext.Features.Set(new OidcSessionLifetime(expires, generation.Revoked.Token));
+                            context.HttpContext.Features.Set(new WebUIStreamAuthorization(generation.Revoked.Token, expires));
                     }
                     else
                     {
@@ -161,36 +161,43 @@ public static class WebUIAuthentication
 
     public static void WatchWebUIAuthentication(this IServiceProvider services)
     {
-        var policy = services.GetRequiredService<OidcPolicy>();
         services.GetRequiredService<IConfigReloader>().ConfigReloaded += (_, args) =>
         {
-            if (!args.Success) return;
-            policy.Current();
-            services.GetRequiredService<IOptionsMonitorCache<OpenIdConnectOptions>>().Clear();
-            services.GetRequiredService<IOptionsMonitorCache<CookieAuthenticationOptions>>().Clear();
+            if (args.Success) services.RefreshWebUIAuthentication();
         };
+    }
+
+    public static void RefreshWebUIAuthentication(this IServiceProvider services)
+    {
+        services.GetRequiredService<OidcPolicy>().Current();
+        services.GetRequiredService<IOptionsMonitorCache<OpenIdConnectOptions>>().Clear();
+        services.GetRequiredService<IOptionsMonitorCache<CookieAuthenticationOptions>>().Clear();
     }
 
     public static CancellationTokenSource CreateWebUIStreamLifetime(this HttpContext context,
         CancellationToken additionalCancellation = default)
     {
-        var session = context.Features.Get<OidcSessionLifetime>();
-        if (session == null)
+        var authorization = context.Features.Get<WebUIStreamAuthorization>();
+        if (authorization == null)
             return CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, additionalCancellation);
 
         var lifetime = CancellationTokenSource.CreateLinkedTokenSource(
-            context.RequestAborted, additionalCancellation, session.PolicyRevoked);
-        var remaining = session.ExpiresUtc - DateTimeOffset.UtcNow;
-        if (remaining <= TimeSpan.Zero) lifetime.Cancel();
-        else lifetime.CancelAfter(remaining);
+            context.RequestAborted, additionalCancellation, authorization.PolicyRevoked);
+        if (authorization.ExpiresUtc is { } expires)
+        {
+            var remaining = expires - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero) lifetime.Cancel();
+            else lifetime.CancelAfter(remaining);
+        }
         return lifetime;
     }
 
     internal static bool HasCurrentWebUIStreamPolicy(this HttpContext context)
     {
-        var session = context.Features.Get<OidcSessionLifetime>();
-        return session == null ||
-            session.PolicyRevoked == context.RequestServices.GetRequiredService<OidcPolicy>().Current().Revoked.Token;
+        var authorization = context.Features.Get<WebUIStreamAuthorization>();
+        if (authorization == null) return true;
+        context.RequestServices.GetRequiredService<OidcPolicy>().Current();
+        return !authorization.PolicyRevoked.IsCancellationRequested;
     }
 
     public static void UseWebUIAccessControl(this IApplicationBuilder app) => app.Use(async (context, next) =>
@@ -204,7 +211,7 @@ public static class WebUIAuthentication
 
         if (MatchesToken(token, web))
         {
-            context.Features.Set<OidcSessionLifetime>(null);
+            context.Features.Set<WebUIStreamAuthorization>(null);
             context.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "api")], "Bearer"));
             await next(context);
             return;
@@ -225,7 +232,18 @@ public static class WebUIAuthentication
                 return;
             }
 
-            if (authenticated || web.AuthDisabled || WebUIAuthHelpers.IsPublicPath(path, request.Method))
+            var admitted = authenticated || WebUIAuthHelpers.IsPublicPath(path, request.Method);
+            if (!admitted && web.AuthDisabled)
+            {
+                var policyRevoked = context.RequestServices.GetRequiredService<OidcPolicy>().GetOpenAccessToken();
+                if (!policyRevoked.IsCancellationRequested)
+                {
+                    context.Features.Set(new WebUIStreamAuthorization(policyRevoked));
+                    admitted = true;
+                }
+            }
+
+            if (admitted)
             {
                 await next(context);
                 return;
@@ -322,7 +340,7 @@ public static class WebUIAuthentication
         properties?.Items.TryGetValue(OidcStamp, out var stamp) == true &&
         stamp == generation.Id && generation == policy.Current();
 
-    private sealed record OidcSessionLifetime(DateTimeOffset ExpiresUtc, CancellationToken PolicyRevoked);
+    private sealed record WebUIStreamAuthorization(CancellationToken PolicyRevoked, DateTimeOffset? ExpiresUtc = null);
 
     internal sealed record OidcGeneration(string Fingerprint, WebUIConfig Settings)
     {
@@ -335,6 +353,16 @@ public static class WebUIAuthentication
     {
         private readonly object _gate = new();
         private OidcGeneration _current = new(OidcSettingsStamp(config.LatestWebUI), config.LatestWebUI);
+        private CancellationTokenSource? _openAccess = config.LatestWebUI.AuthDisabled ? new() : null;
+
+        public CancellationToken GetOpenAccessToken()
+        {
+            lock (_gate)
+            {
+                Current();
+                return _openAccess?.Token ?? new CancellationToken(canceled: true);
+            }
+        }
 
         public OidcGeneration Current()
         {
@@ -346,6 +374,17 @@ public static class WebUIAuthentication
 
                 var previous = _current;
                 _current = new(fingerprint, web);
+                if (web.AuthDisabled)
+                {
+                    _openAccess ??= new();
+                }
+                else
+                {
+                    var previousOpenAccess = _openAccess;
+                    _openAccess = null;
+                    previousOpenAccess?.Cancel();
+                }
+
                 // Reload observers must wait until cancellation reaches the old streams.
                 previous.Revoked.Cancel();
                 return _current;
