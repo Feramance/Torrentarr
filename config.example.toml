@@ -170,6 +170,9 @@ SearchOnly = false
 ProcessingOnly = false
 
 [Radarr-Movies.Torrent]
+StallCheckAvailability = true
+StallMinimumDownloadSpeed = 0 # Bytes per second
+ReSearchStalled = false
 # Optional targeted Copy imports. Equal/higher per-item custom-format scores may override quality/cutoff policy.
 RescueBlockedImports = false
 RequireImportConfirmationBeforeRemoval = false

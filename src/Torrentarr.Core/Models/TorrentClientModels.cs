@@ -36,8 +36,13 @@ public sealed record TorrentClientCapabilities(
         Reannounce: true);
 }
 
+public sealed record NativeShareLimits(double? Ratio, double? SeedingMinutes, double? InactiveMinutes, string? Mode, string? Action);
+
 public class TorrentClientCategory
 {
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public NativeShareLimits? ShareLimits { get; set; }
+
     [JsonProperty("name")]
     public string Name { get; set; } = "";
 

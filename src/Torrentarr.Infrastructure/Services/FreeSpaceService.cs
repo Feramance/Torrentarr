@@ -287,7 +287,7 @@ public class FreeSpaceService(
                     if (stopped && marked) ClaimPause(item);
                     if (!stopped) await ClearPauseAsync(item, cancellationToken);
                     var needed = Math.Max(0, torrent.AmountLeft);
-                    var fits = rows[0].Space != null && remaining >= needed;
+                    var fits = rows[0].Space != null && remaining > needed;
                     if (!fits) capacityBlocked = true;
                     if (!fits && !stopped)
                     {

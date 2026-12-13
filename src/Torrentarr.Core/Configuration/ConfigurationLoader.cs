@@ -1783,6 +1783,18 @@ public class ConfigurationLoader
         if (table.TryGetValue("StalledDelay", out var stalledDelay))
             torrent.StalledDelay = DurationParser.ParseToMinutes(stalledDelay, 15);
 
+        if (table.TryGetValue("StallCheckAvailability", out var checkAvailability))
+            torrent.StallCheckAvailability = checkAvailability is bool enabled
+                ? enabled : throw new FormatException("StallCheckAvailability must be a boolean.");
+        if (table.TryGetValue("StallMinimumDownloadSpeed", out var minimumSpeed))
+        {
+            if (minimumSpeed is bool || !double.TryParse(Convert.ToString(minimumSpeed, System.Globalization.CultureInfo.InvariantCulture),
+                    System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var speed)
+                || !double.IsFinite(speed) || speed < 0)
+                throw new FormatException("StallMinimumDownloadSpeed must be a finite, nonnegative number.");
+            torrent.StallMinimumDownloadSpeed = speed;
+        }
+
         if (table.TryGetValue("ReSearchStalled", out var reSearchStalled))
             torrent.ReSearchStalled = Convert.ToBoolean(reSearchStalled);
 
@@ -2328,6 +2340,8 @@ public class ConfigurationLoader
             if (instance.Torrent.MetadataStallMinutes != 0) sb.AppendLine($"MetadataStallMinutes = {instance.Torrent.MetadataStallMinutes}");
             if (instance.Torrent.ResetStallOnDownloadProgress) sb.AppendLine("ResetStallOnDownloadProgress = true");
             sb.AppendLine($"StalledDelay = {instance.Torrent.StalledDelay}");
+            sb.AppendLine($"StallCheckAvailability = {instance.Torrent.StallCheckAvailability.ToString().ToLowerInvariant()}");
+            sb.AppendLine(FormattableString.Invariant($"StallMinimumDownloadSpeed = {instance.Torrent.StallMinimumDownloadSpeed}"));
             sb.AppendLine($"ReSearchStalled = {instance.Torrent.ReSearchStalled.ToString().ToLower()}");
             sb.AppendLine();
 

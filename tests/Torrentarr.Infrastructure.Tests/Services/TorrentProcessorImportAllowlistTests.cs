@@ -647,7 +647,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         bool completed)
     {
         var method = typeof(TorrentProcessor).GetMethod("ApplyFileFilterAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
-        var task = (Task)method.Invoke(processor, [torrent, config, client, completed, CancellationToken.None])!;
+        var task = (Task)method.Invoke(processor, [torrent, config, client, completed, CancellationToken.None, null])!;
         await task;
         return task.GetType().GetProperty("Result")!.GetValue(task)!;
     }

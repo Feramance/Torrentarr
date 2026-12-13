@@ -168,9 +168,13 @@ export const FIELD_TOOLTIPS: Record<string, string> = {
     "Upper bound for completion percentage when deciding to delete a torrent.",
   "Torrent.DoNotRemoveSlow": "Ignore slow torrents when pruning.",
   "Torrent.StalledDelay":
-    "Minutes to allow stalled torrents before taking action (-1 disables, 0 is infinite).",
+    "Stall grace in minutes. Use -1 for infinite grace or 0 for immediate cleanup.",
+  "Torrent.StallCheckAvailability":
+    "Check availability when an inspected download is at or below the speed threshold.",
+  "Torrent.StallMinimumDownloadSpeed":
+    "Maximum reported download speed in bytes per second for an availability-based stall.",
   "Torrent.ReSearchStalled":
-    "Re-run searches for stalled torrents before or after removal depending on configuration.",
+    "Blocklist the release in Arr during stalled grace while keeping the torrent in the client. Searching requires ReSearch.",
   "Torrent.RemoveDeadTrackers": "Remove trackers flagged as dead.",
   "Torrent.RemoveTrackerWithMessage":
     "Tracker status messages that should trigger tracker removal when RemoveDeadTrackers is enabled.",
@@ -186,7 +190,7 @@ export const FIELD_TOOLTIPS: Record<string, string> = {
   "Torrent.SeedingMode.RemoveTorrent":
     "Removal policy: -1 do not remove, 1 remove on ratio, 2 remove on time, 3 remove on ratio or time, 4 remove on ratio and time.",
   "CategorySeeding.StalledDelay":
-    "Minutes to allow stalled downloads before removal for qBit-managed categories (-1 = disabled, 0 = infinite).",
+    "Minutes to allow stalled downloads before removal for qBit-managed categories (-1 = infinite grace, 0 = immediate cleanup).",
   "CategorySeeding.IgnoreTorrentsYoungerThan":
     "Ignore torrents younger than this many seconds for stalled removal; last_activity must also be older than this.",
   SortTorrents:

@@ -430,6 +430,8 @@ public class TorrentConfig
     public int MetadataStallMinutes { get; set; }
     public bool ResetStallOnDownloadProgress { get; set; }
     public int StalledDelay { get; set; } = 15;
+    public bool StallCheckAvailability { get; set; } = true;
+    public double StallMinimumDownloadSpeed { get; set; }
     public bool ReSearchStalled { get; set; }
     public bool? RemoveDeadTrackers { get; set; }
     public List<string>? RemoveTrackerWithMessage { get; set; }

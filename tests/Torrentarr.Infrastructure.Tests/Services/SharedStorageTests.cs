@@ -114,6 +114,8 @@ public sealed class SharedStorageTests : IDisposable
         _disks[Root("one")] = new("shared", 1000, 149);
         (await Process()).Resumed.Should().Be(0);
         _disks[Root("one")] = new("shared", 1000, 150);
+        (await Process()).Resumed.Should().Be(0);
+        _disks[Root("one")] = new("shared", 1000, 151);
         (await Process()).Resumed.Should().Be(1);
         client.Verify(c => c.PauseTorrentAsync("one", It.IsAny<CancellationToken>()), Times.Once);
         client.Verify(c => c.ResumeTorrentAsync("one", It.IsAny<CancellationToken>()), Times.Once);

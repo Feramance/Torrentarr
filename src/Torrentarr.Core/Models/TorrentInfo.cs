@@ -95,8 +95,11 @@ public class TorrentInfo
     [JsonProperty("amount_left")]
     public long AmountLeft { get; set; }
 
-    [JsonProperty("availability")]
-    public double Availability { get; set; }
+    [JsonProperty("availability", NullValueHandling = NullValueHandling.Ignore)]
+    public double Availability { get => ReportedAvailability ?? 0; set => ReportedAvailability = value; }
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public double? ReportedAvailability { get; private set; }
 
     [JsonProperty("eta")]
     public long Eta { get; set; }
@@ -119,8 +122,11 @@ public class TorrentInfo
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public int? ObservedSeeders { get; private set; }
 
-    [JsonProperty("dlspeed")]
-    public long DownloadSpeed { get; set; }
+    [JsonProperty("dlspeed", NullValueHandling = NullValueHandling.Ignore)]
+    public long DownloadSpeed { get => ReportedDownloadSpeed ?? 0; set => ReportedDownloadSpeed = value; }
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public long? ReportedDownloadSpeed { get; private set; }
     [JsonProperty("upspeed")]
     public long UploadSpeed { get; set; }
     [JsonProperty("num_seeds")]
@@ -139,12 +145,28 @@ public class TorrentInfo
     public long TotalSize { get; set; }
     [JsonProperty("time_active")]
     public long TimeActive { get; set; }
-    [JsonProperty("ratio_limit")]
-    public double RatioLimit { get; set; }
-    [JsonProperty("seeding_time_limit")]
-    public long SeedingTimeLimit { get; set; }
+    [JsonProperty("ratio_limit", NullValueHandling = NullValueHandling.Ignore)]
+    public double RatioLimit { get => ReportedRatioLimit ?? 0; set => ReportedRatioLimit = value; }
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public double? ReportedRatioLimit { get; private set; }
+
+    [JsonProperty("seeding_time_limit", NullValueHandling = NullValueHandling.Ignore)]
+    public long SeedingTimeLimit { get => ReportedSeedingTimeLimit ?? 0; set => ReportedSeedingTimeLimit = value; }
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public long? ReportedSeedingTimeLimit { get; private set; }
+
     [JsonProperty("inactive_seeding_time_limit")]
     public long? InactiveSeedingTimeLimit { get; set; }
+
+    [JsonProperty("max_ratio")]
+    [System.Text.Json.Serialization.JsonIgnore]
+    public double? EffectiveRatioLimit { get; set; }
+    [JsonProperty("max_seeding_time")]
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long? EffectiveSeedingTimeLimit { get; set; }
+    [JsonProperty("max_inactive_seeding_time")]
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long? EffectiveInactiveSeedingTimeLimit { get; set; }
     [JsonProperty("share_limit_action")]
     [System.Text.Json.Serialization.JsonIgnore]
     public string? ShareLimitAction { get; set; }

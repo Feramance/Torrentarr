@@ -108,6 +108,14 @@ Old global CompletedDownloadFolder, FreeSpaceFolder, FreeSpace and AutoPauseResu
 are migration inputs. They are no longer current global controls. Review disabled
 monitors after ambiguous multi-client migration. See [storage migration](../configuration/config-file.md#client-download-paths-and-free-space-monitors).
 
+## Arr stall safeguards
+
+Under an Arr integration's **Stall safeguards**, use **Check availability for
+stalls** to enable the check and **Stall download speed threshold (B/s)** to set
+its maximum speed. **Re-Search Stalled** allows early Arr blocklisting during
+grace. The behavior summary also shows when blocklisting and replacement can
+occur. [Torrent configuration](../configuration/torrents.md#stallcheckavailability-and-stallminimumdownloadspeed)
+
 ## Maintenance tools
 
 Open **Maintenance** from the sidebar. The torrent-client editor shows a compact summary and an **Open Shared Settings** shortcut selecting that saved client. Save a new or renamed client before using it. The shortcut preserves other unsaved client edits.

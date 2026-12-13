@@ -60,7 +60,11 @@ public static class ConfigSchemaBuilder
                 }],
             ["qBit"] = TorrentClientFields().Where(f => f.key != "Type").Select(f => f with { section = "qBit" }).ToList(),
             ["TorrentClient"] = TorrentClientFields(),
-            ["Arr"] = [.. Qbitrr5146ConfigSchema.Arr.Where(field => !UnifiedProtectionMigration.RemovedKeys.Contains(field.path.LastOrDefault())).Select(ClarifyTrackerMessages).Select(ClarifySearchScope),
+            ["Arr"] = [.. Qbitrr5146ConfigSchema.Arr.Where(field => !UnifiedProtectionMigration.RemovedKeys.Contains(field.path.LastOrDefault())).Select(ClarifyTrackerMessages).Select(ClarifySearchScope)
+                .Select(field => field.key == "Torrent.ReSearchStalled" ? RuntimeField(field) with
+                {
+                    comments = "Blocklist the stalled release in Arr during grace, keeping the torrent in the client. Replacement searches require ReSearch."
+                } : field),
                 RuntimeField(Field("EntrySearch.RecentGrabCooldownMinutes", "number", "Recent grab cooldown (minutes)", 0, minimum: 0)) with
                 { section = "Arr", description = "Defer proactive searches for items grabbed recently according to Arr history. Zero disables the cooldown." },
                 RuntimeField(Field("EntrySearch.ActiveDownloadCeiling", "number", "Active-download ceiling", 0, minimum: 0)) with
@@ -94,6 +98,10 @@ public static class ConfigSchemaBuilder
                 { section = "Arr", arrKinds = ["radarr", "sonarr", "lidarr", "readarr"], description = "Turn on to keep completed torrents and their downloaded files until import is confirmed. By default, cleanup can proceed once seeding limits and Hit & Run obligations are met. Active or uncertain imports still hold removal." },
                 RuntimeField(Field("Torrent.SharedFileFilters", "tags", "Shared file filter lists", Array.Empty<string>())) with
                 { section = "Arr", description = "Names of additional exclusion lists defined in general settings. Unavailable lists hold torrent processing and import." },
+                RuntimeField(Field("Torrent.StallCheckAvailability", "checkbox", "Check availability for stalls", true)) with
+                { section = "Arr", description = "Consider availability below 1 when download speed is at or below the stall threshold." },
+                RuntimeField(Field("Torrent.StallMinimumDownloadSpeed", "number", "Stall download speed threshold (B/s)", 0, minimum: 0)) with
+                { section = "Arr", description = "Maximum reported speed for an availability-based stall. Zero keeps any moving download out of this check." },
                 RuntimeField(Field("Torrent.MetadataStallMinutes", "number", "Metadata stall grace (minutes)", 0, minimum: 0)) with
                 { section = "Arr", description = "Require this much continuously observed metadata waiting in addition to ordinary stalled grace. Zero keeps existing behavior." },
                 RuntimeField(Field("Torrent.RespectAlternateSpeedLimits", "checkbox", "Hold slow downloads under alternate speed limits", false)) with

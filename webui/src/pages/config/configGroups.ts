@@ -180,6 +180,8 @@ export function arrTorrentGroups(
       [
         "Torrent.DoNotRemoveSlow",
         "Torrent.StalledDelay",
+        "Torrent.StallCheckAvailability",
+        "Torrent.StallMinimumDownloadSpeed",
         "Torrent.ReSearchStalled",
         "Torrent.MetadataStallMinutes",
         "Torrent.ResetStallOnDownloadProgress",

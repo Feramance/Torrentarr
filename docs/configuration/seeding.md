@@ -17,6 +17,21 @@ Custom-format failures, failed categories, missing files, Arr errors, and mainte
 cannot bypass these checks. HnR always retains its own veto. Changed torrent activity,
 category, location, or re-addition invalidates an earlier removal decision.
 
+## Finished uploads that are paused
+
+Torrentarr recognizes `pausedUP` on qBittorrent 4 and `stoppedUP` on qBittorrent 5.
+In managed categories it can resume finished torrents, including manually paused
+ones, after checking files and applicable priorities on the owning client.
+It resumes when the effective removal threshold is unmet or when verified HnR
+obligations still require seeding. An all-excluded torrent retained for HnR can seed
+but is withheld from automatic import.
+
+The `qBitrr-ignored` tag skips automatic inspection, import, and resume.
+The free-space pause marker and tracker cooldowns withhold resume. A torrent stays
+paused when tracker-dependent removal limits cannot be verified or removal is due
+and HnR is unknown. Native share limits that would stop or remove the torrent
+also withhold resume. A rejected resume is evaluated again on the next scan.
+
 ## Configuration structure
 
 Each torrent client has its own `CategorySeeding`. Configure tracker rules under

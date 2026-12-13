@@ -655,7 +655,7 @@ public class SeedingService : ISeedingService
             }
             var metadata = torrent.State.Equals("metaDL", StringComparison.OrdinalIgnoreCase) || torrent.State.Equals("forcedMetaDL", StringComparison.OrdinalIgnoreCase);
             var stalled = torrent.State.Equals("stalledDL", StringComparison.OrdinalIgnoreCase);
-            var unavailable = (torrent.State.Equals("downloading", StringComparison.OrdinalIgnoreCase) || torrent.State.Equals("forcedDL", StringComparison.OrdinalIgnoreCase)) && torrent.Availability < 1;
+            var unavailable = TorrentProcessor.AvailabilityIndicatesStall(torrent, arr);
             if (intent == TorrentRemovalIntent.StalledDownload && !metadata && !stalled && !unavailable)
                 Block("stalled.trigger-cleared", $"State={torrent.State}; availability={torrent.Availability}; progress={torrent.Progress:P1}", "Wait for a fresh stalled-download evaluation; the original trigger no longer applies.");
             var reference = metadata ? torrent.AddedOn : torrent.LastActivity;
@@ -724,6 +724,16 @@ public class SeedingService : ISeedingService
         var allowed = await HnrAllowsDeleteAsync(torrent, "seeding limit", cancellationToken);
         _logger.LogDebug("Seeding removal decision for {Hash}: limits met; HnR clearance={Allowed}", torrent.Hash, allowed);
         return allowed;
+    }
+
+    public bool? FinishedUploadLimitsMet(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers)
+    {
+        var rules = GetTrackerList(torrent);
+        var policy = GetEffectiveSeedingConfig(torrent, SelectTrackerConfig(rules, trackers));
+        if (policy.RemoveTorrent == -1) return false;
+        if (!double.IsFinite(torrent.Ratio) || torrent.Ratio < 0 || torrent.SeedingTime < 0) return null;
+        if (rules.Count > 0 && torrent.IsPrivate != false && !trackers.Any(t => t.Tier >= 0)) return null;
+        return RemovalLimitsMet(torrent, policy, trackers);
     }
 
     private async Task<bool> ObservedRemovalLimitsMetAsync(TorrentInfo torrent, CancellationToken ct)

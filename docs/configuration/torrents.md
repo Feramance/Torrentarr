@@ -435,11 +435,7 @@ Maximum time a torrent can remain stalled before removal.
 StalledDelay = 30  # 30 minutes
 ```
 
-**Stalled conditions:**
-
-- No download/upload progress
-- No seeds available
-- Tracker offline
+The client can report `stalledDL`, `metaDL`, or `forcedMetaDL`. An inspected torrent in `downloading` can also qualify through the availability and speed settings below. Metadata grace is measured from when the torrent was added. Payload stall grace uses the last activity timestamp.
 
 **Values:**
 
@@ -468,6 +464,23 @@ StalledDelay = -1
 
 ---
 
+### StallCheckAvailability and StallMinimumDownloadSpeed
+
+Set these options in each Arr instance's `.Torrent` section.
+
+```toml
+[Sonarr-TV.Torrent]
+StallCheckAvailability = true
+StallMinimumDownloadSpeed = 0
+```
+
+With availability checks enabled, an inspected torrent in `downloading` can qualify
+when it reports availability from zero up to but below 1 and a nonnegative download
+speed at or below the threshold. The threshold is a finite number in bytes per
+second. At the default of 0, any positive speed keeps the download out of this check.
+Missing or invalid readings cannot trigger this rule. Set `StallCheckAvailability = false`
+to skip availability checks. Explicit stalled download and metadata states still qualify.
+
 ### qBittorrent stall safeguards
 
 These opt-in settings are under **Stall safeguards** in the Arr integration editor.
@@ -488,25 +501,19 @@ threshold and resets. [qBittorrent WebAPI transfer methods](https://github.com/q
 **Type:** Boolean
 **Default:** `false`
 
-Trigger a new search **before** removing a stalled torrent.
+With `ReSearchStalled = true`, Torrentarr can blocklist the Arr queue entry during
+positive or infinite grace. The torrent stays in the client. If the Arr instance
+also has `ReSearch = true`, Torrentarr requests a replacement. A release that
+recovers after blocklisting may require manual import.
+
+With `ReSearchStalled = false` or `StalledDelay = 0`, Torrentarr waits for
+confirmed client removal before blocklisting and requesting any replacement.
+An explicit failed-category move uses the queue entry when it verifies and parks
+the torrent.
 
 ```toml
 ReSearchStalled = true
 ```
-
-**When enabled:**
-
-1. Torrent detected as stalled
-2. Torrentarr triggers Arr to search for alternatives
-3. Original stalled torrent is removed
-
-**When disabled:**
-
-1. Torrent detected as stalled
-2. Torrent is removed
-3. Arr's natural retry logic handles re-search
-
-**Recommendation:** `false` to avoid aggressive re-searching; let Arr handle retries
 
 ---
 

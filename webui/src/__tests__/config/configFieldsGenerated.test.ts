@@ -33,6 +33,30 @@ describe("generated config schema", () => {
     expect(hasRescue("Lidarr-Music")).toBe(true);
     expect(hasRescue("Readarr-Books")).toBe(true);
   });
+  it("exposes both live Arr availability stall settings", () => {
+    const fields = getArrFieldSets("Sonarr-TV").torrentFields;
+    expect(fields).toContainEqual(
+      expect.objectContaining({
+        path: ["Torrent", "StallCheckAvailability"],
+        default: true,
+      }),
+    );
+    expect(fields).toContainEqual(
+      expect.objectContaining({
+        path: ["Torrent", "StallMinimumDownloadSpeed"],
+        default: 0,
+        minimum: 0,
+      }),
+    );
+    expect(
+      CONFIG_SCHEMA.sections.Arr.filter(
+        (field) =>
+          field.key.startsWith("Torrent.Stall") &&
+          field.key !== "Torrent.StalledDelay",
+      ),
+    ).toHaveLength(2);
+  });
+
   it("offers shared search gates and restricts availability to Radarr", () => {
     for (const name of [
       "Radarr-Movies",

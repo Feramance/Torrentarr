@@ -171,6 +171,12 @@ internal static class TrackerRecovery
 
         if (stopped && decisions.Any(d => d.State != "eligible"))
         {
+            if (TorrentProcessor.IsFinishedPausedUpload(torrent)
+                && CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, torrent.ClientInstanceId) != null)
+            {
+                Describe("Waiting for the torrent scan to verify finished-upload resume eligibility.");
+                return false;
+            }
             if (decisions.Any(d => d.StoragePauseRisk)
                 || TorrentTags.Has(torrent.Tags, TorrentTags.FreeSpacePaused)
                 || FreeSpaceService.OwnsStoragePause(torrent, torrent.ClientInstanceId, db)

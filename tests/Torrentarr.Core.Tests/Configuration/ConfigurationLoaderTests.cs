@@ -27,6 +27,37 @@ public class ConfigurationLoaderTests : IDisposable
     private void WriteToml(string content) => File.WriteAllText(_tempFilePath, content);
 
     [Fact]
+    public void ArrStallAvailabilitySettingsRoundTripAndDefaultPerInstance()
+    {
+        WriteToml("""
+            [Settings]
+            [Sonarr-TV.Torrent]
+            StallCheckAvailability = false
+            StallMinimumDownloadSpeed = 12.5
+            [Radarr-Movies.Torrent]
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        loader.SaveConfig(loader.Load());
+        var arr = loader.Load().ArrInstances;
+        arr["Sonarr-TV"].Torrent.StallCheckAvailability.Should().BeFalse();
+        arr["Sonarr-TV"].Torrent.StallMinimumDownloadSpeed.Should().Be(12.5);
+        arr["Radarr-Movies"].Torrent.StallCheckAvailability.Should().BeTrue();
+        arr["Radarr-Movies"].Torrent.StallMinimumDownloadSpeed.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("-1")]
+    [InlineData("inf")]
+    [InlineData("nan")]
+    [InlineData("false")]
+    public void ArrStallAvailabilityRejectsInvalidSpeed(string value)
+    {
+        WriteToml($"[Settings]\n[Sonarr-TV.Torrent]\nStallMinimumDownloadSpeed = {value}\n");
+        var loader = new ConfigurationLoader(_tempFilePath);
+        FluentActions.Invoking(() => loader.Load()).Should().Throw<FormatException>().WithMessage("*StallMinimumDownloadSpeed*");
+    }
+
+    [Fact]
     public void FailedTorrentDestinationsRoundTripWithExistingPolicyDefault()
     {
         new TorrentConfig().FailedTorrentAction.Should().Be(FailedTorrentRouting.Existing);

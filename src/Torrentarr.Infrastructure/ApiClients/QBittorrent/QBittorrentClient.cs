@@ -782,6 +782,33 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         return null;
     }
 
+    public async Task<NativeShareLimits?> GetGlobalShareLimitsAsync(CancellationToken ct = default)
+    {
+        var request = new RestRequest("api/v2/app/preferences");
+        AddAuthCookie(request);
+        var response = await ExecuteAuthenticatedAsync(request, ct);
+        if (!response.IsSuccessful || string.IsNullOrEmpty(response.Content)) return null;
+
+        var preferences = Newtonsoft.Json.Linq.JObject.Parse(response.Content);
+        double? ReadLimit(string key) => (bool?)preferences[key + "_enabled"] switch
+        {
+            false => -1,
+            true => (double?)preferences[key],
+            _ => null
+        };
+        return new(ReadLimit("max_ratio"), ReadLimit("max_seeding_time"),
+            ReadLimit("max_inactive_seeding_time"),
+            (string?)preferences["share_limits_mode"] ?? "MatchAny",
+            (int?)preferences["max_ratio_act"] switch
+            {
+                0 => "Stop",
+                1 => "Remove",
+                2 => "EnableSuperSeeding",
+                3 => "RemoveWithContent",
+                _ => null
+            });
+    }
+
     public async Task<bool?> GetAlternateSpeedLimitsStateAsync(CancellationToken ct = default)
     {
         var request = new RestRequest("/api/v2/transfer/speedLimitsMode");
@@ -823,7 +850,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     async Task<Dictionary<string, TorrentClientCategory>> ITorrentClient.GetCategoriesAsync(CancellationToken ct)
         => (await GetCategoriesAsync(ct)).ToDictionary(
             pair => pair.Key,
-            pair => new TorrentClientCategory { Name = pair.Value.Name, SavePath = pair.Value.SavePath });
+            pair => new TorrentClientCategory { Name = pair.Value.Name, SavePath = pair.Value.SavePath, ShareLimits = pair.Value.ShareLimits });
 
     async Task<TorrentPropertiesRecord?> ITorrentClient.GetTorrentPropertiesAsync(string hash, CancellationToken ct)
     {
@@ -910,6 +937,19 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 /// </summary>
 public class CategoryInfo
 {
+    [JsonProperty("ratio_limit")]
+    public double? RatioLimit { get; set; }
+    [JsonProperty("seeding_time_limit")]
+    public long? SeedingTimeLimit { get; set; }
+    [JsonProperty("inactive_seeding_time_limit")]
+    public long? InactiveSeedingTimeLimit { get; set; }
+    [JsonProperty("share_limits_mode")]
+    public string? ShareLimitsMode { get; set; }
+    [JsonProperty("share_limit_action")]
+    public string? ShareLimitAction { get; set; }
+
+    internal NativeShareLimits ShareLimits => new(RatioLimit, SeedingTimeLimit, InactiveSeedingTimeLimit, ShareLimitsMode, ShareLimitAction);
+
     [JsonProperty("name")]
     public string Name { get; set; } = "";
 

@@ -124,6 +124,31 @@ public sealed class FreeSpaceReviewTests : IDisposable
     private async Task<bool> Resume() => (await Service().ProcessAsync(new HashSet<string> { "movies", "" })).Resumed > 0;
 
     [Theory]
+    [InlineData("pausedDL")]
+    [InlineData("stoppedDL")]
+    public async Task MarkedDownloadWaitsUntilItFitsAboveReserve(string state)
+    {
+        var torrent = new TorrentInfo
+        {
+            Hash = "reserved",
+            State = state,
+            Category = "movies",
+            AddedOn = 1,
+            Tags = "qBitrr-free_space_paused",
+            AmountLeft = 90
+        };
+        var client = Client("client", true, torrent);
+        SetLimit("10");
+        var service = new SharedDiskService(_config, _registry.Object, _db, "disk");
+        var categories = new HashSet<string> { "movies" };
+
+        (await service.ProcessAsync(categories)).Resumed.Should().Be(0);
+        client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        torrent.AmountLeft = 89;
+        (await service.ProcessAsync(categories)).Resumed.Should().Be(1);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task OwnedPauseSurvivesRecheckAndMissingTagAcrossServiceInstances(bool readded)
@@ -593,7 +618,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
     [InlineData(true)]
     public async Task OwnedSubcategory_ResumesAfterSpaceRecovers(bool tags)
     {
-        var torrent = new TorrentInfo { Hash = "child", Category = "movies/4k", State = "pausedDL", Tags = "qBitrr-free_space_paused", AmountLeft = 90 };
+        var torrent = new TorrentInfo { Hash = "child", Category = "movies/4k", State = "pausedDL", Tags = "qBitrr-free_space_paused", AmountLeft = 89 };
         var client = Client("one", tags, torrent);
         _config.TorrentClients["one"].ManagedCategories = ["movies"];
         _config.TorrentClients["one"].MatchSubcategories = true;

@@ -182,20 +182,29 @@ export function getArrTorrentHandlingSummary(
   );
 
   // 2. If the download stalls
+  blocks.push(
+    torrent.StallCheckAvailability === false
+      ? "Availability checks are disabled. The client’s stalled download and metadata states still qualify."
+      : `After file inspection, a download with availability below 1 can qualify as stalled at ${torrent.StallMinimumDownloadSpeed ?? 0} B/s or below.`,
+  );
   if (!Number.isFinite(stalledDelayMin) || stalledDelayMin < 0) {
     blocks.push(
       "Stalled downloads have infinite grace and are not removed through stalled handling.",
     );
   } else if (stalledDelayMin === 0) {
     blocks.push(
-      "Stalled downloads are cleaned up immediately after the age gate.",
+      "Stalled downloads can be cleaned up once the age and removal checks clear.",
     );
   } else {
     blocks.push(
-      `If the download stops progressing for ${formatMinutes(stalledDelayMin)}, it is treated as stalled and will be removed after that delay. ` +
-        `Before removing, ${reSearchStalled ? "a replacement is searched for." : "no replacement search is performed."}`,
+      `Stalled downloads have ${formatMinutes(stalledDelayMin)} of grace before cleanup can proceed.`,
     );
   }
+  blocks.push(
+    reSearchStalled && stalledDelayMin !== 0
+      ? "Arr can blocklist the release during grace while the torrent remains in the client. A replacement search requires ReSearch."
+      : "Arr blocklisting follows confirmed client removal. A replacement search requires ReSearch.",
+  );
 
   // 3. When seeding
   const seeding = getVal<Record<string, unknown>>(

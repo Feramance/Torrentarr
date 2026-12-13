@@ -70,6 +70,9 @@ public interface ISeedingService
     /// </summary>
     Task<bool> ShouldRemoveTorrentAsync(TorrentInfo torrent, CancellationToken cancellationToken = default);
 
+    /// <summary>Return ordinary finished-upload removal eligibility from already refreshed tracker evidence.</summary>
+    bool? FinishedUploadLimitsMet(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers) => null;
+
     /// <summary>Structured tracker obligations; unavailable implementations cannot authorize activity changes.</summary>
     List<ProtectionDecision> GetProtectionDecisions(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers, bool observe = false) => [];
 

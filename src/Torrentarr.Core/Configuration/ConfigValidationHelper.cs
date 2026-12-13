@@ -178,6 +178,8 @@ public static class ConfigValidationHelper
         }
         foreach (var (id, arr) in config.ArrInstances)
         {
+            if (!double.IsFinite(arr.Torrent.StallMinimumDownloadSpeed) || arr.Torrent.StallMinimumDownloadSpeed < 0)
+                return $"Integration '{id}': StallMinimumDownloadSpeed must be a finite, nonnegative number.";
             if (arr.Torrent.MetadataStallMinutes < 0)
                 return $"Integration '{id}': MetadataStallMinutes must be zero or positive.";
             if (arr.Search.UnsuccessfulSearchRestMinutes is < 0 or > 10080)

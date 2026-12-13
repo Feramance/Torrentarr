@@ -147,6 +147,7 @@ function fields(
               section !== "TrackerProtection" &&
               !f.key.includes("Protection."))) &&
           f.kind === "number" &&
+          f.key !== "Torrent.StallMinimumDownloadSpeed" &&
           !Number.isInteger(Number(value))
         )
           return `${f.label} must be a whole number.`;

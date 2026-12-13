@@ -48,6 +48,8 @@ justify optimistic free-space decisions.
 For each filesystem the manager budgets current free bytes, the largest reserve,
 and remaining downloading work. It pauses downloading work when capacity is
 insufficient and resumes only work carrying Torrentarr's own free-space pause marker.
+This includes `pausedDL` on qBittorrent 4 and `stoppedDL` on qBittorrent 5. A
+marked download remains paused until its remaining bytes fit above the reserve.
 Manually paused downloads stay unmarked. A failed pause rolls back a newly created
 marker; lost markers on tagless clients are stored in SQLite per client/hash.
 Completed seeders are not paused as a space-saving substitute. Unresolved pressure

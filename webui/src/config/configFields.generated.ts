@@ -10058,12 +10058,12 @@ export const CONFIG_SCHEMA = {
         "label": "Re-Search Stalled",
         "kind": "checkbox",
         "default": false,
-        "comments": "Re-search stalled torrents when StalledDelay is enabled and you want to re-search before removing the stalled torrent, or only after the torrent is removed.",
+        "comments": "Blocklist the stalled release in Arr during grace, keeping the torrent in the client. Replacement searches require ReSearch.",
         "required": false,
         "secure": false,
         "uiExpose": true,
-        "applyLive": null,
-        "requiresRestart": null
+        "applyLive": true,
+        "requiresRestart": false
       },
       {
         "section": "Arr",
@@ -10562,6 +10562,43 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Names of additional exclusion lists defined in general settings. Unavailable lists hold torrent processing and import."
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "Torrent",
+          "StallCheckAvailability"
+        ],
+        "key": "Torrent.StallCheckAvailability",
+        "label": "Check availability for stalls",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Check availability for stalls. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Consider availability below 1 when download speed is at or below the stall threshold."
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "Torrent",
+          "StallMinimumDownloadSpeed"
+        ],
+        "key": "Torrent.StallMinimumDownloadSpeed",
+        "label": "Stall download speed threshold (B/s)",
+        "kind": "number",
+        "default": 0,
+        "comments": "Stall download speed threshold (B/s). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Maximum reported speed for an availability-based stall. Zero keeps any moving download out of this check.",
+        "minimum": 0
       },
       {
         "section": "Arr",
