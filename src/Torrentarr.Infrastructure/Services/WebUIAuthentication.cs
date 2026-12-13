@@ -92,6 +92,7 @@ public static class WebUIAuthentication
                     void AttachStream(CancellationToken policy)
                     {
                         if (!items.TryGetValue(SessionId, out var id) || context.Properties.ExpiresUtc is not { } expires
+                            || expires <= DateTimeOffset.UtcNow
                             || !sessions.TryGet(id, out var session) || policy.IsCancellationRequested)
                         {
                             valid = false;
@@ -209,7 +210,7 @@ public static class WebUIAuthentication
         {
             var remaining = expires - DateTimeOffset.UtcNow;
             if (remaining <= TimeSpan.Zero) lifetime.Cancel();
-            else lifetime.CancelAfter(remaining);
+            else lifetime.CancelAfter(TimeSpan.FromMilliseconds(Math.Ceiling(remaining.TotalMilliseconds)));
         }
         return lifetime;
     }

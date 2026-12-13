@@ -156,6 +156,12 @@ public class OidcEndpointTests
             }
 
             (await reader.ReadToEndAsync(timeout.Token)).Trim().Should().BeEmpty();
+            if (scenario == "stream-expiry")
+            {
+                // The stream timer and cookie validation take separate wall-clock samples.
+                while ((await Session()).GetProperty("authenticated").GetBoolean())
+                    await Task.Delay(TimeSpan.FromMilliseconds(20), timeout.Token);
+            }
             (await Session()).GetProperty("authenticated").GetBoolean().Should().BeFalse();
             return;
         }
@@ -214,10 +220,10 @@ public class OidcEndpointTests
                 services.Configure<CookieAuthenticationOptions>(CookieAuthenticationDefaults.AuthenticationScheme, options =>
                 {
                     var signingIn = options.Events.OnSigningIn;
-                    options.Events.OnSigningIn = async context =>
+                    options.Events.OnSigningIn = context =>
                     {
-                        await signingIn(context);
-                        context.Properties.ExpiresUtc = DateTimeOffset.UtcNow.AddSeconds(5);
+                        context.Properties.ExpiresUtc = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 5);
+                        return signingIn(context);
                     };
                 });
 
