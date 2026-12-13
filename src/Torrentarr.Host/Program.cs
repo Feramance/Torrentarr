@@ -1955,6 +1955,8 @@ static (TorrentarrConfig? updatedConfig, IResult? error) ApplyDottedConfigChange
     var updatedConfig = new TorrentarrConfig { Trackers = TrackerRules.ReadJson(currentObj["Trackers"]) };
     if (currentObj["Settings"] is Newtonsoft.Json.Linq.JObject settingsObj)
         updatedConfig.Settings = settingsObj.ToObject<SettingsConfig>(serializer) ?? new SettingsConfig();
+    if (updatedConfig.Settings.IssueAlertsSecretUrl == REDACTED_PLACEHOLDER)
+        updatedConfig.Settings.IssueAlertsSecretUrl = cfg.Settings.IssueAlertsSecretUrl;
     updatedConfig.Settings.ConfigVersion = cfg.Settings.ConfigVersion;
     if (currentObj["WebUI"] is Newtonsoft.Json.Linq.JObject webuiObj)
         updatedConfig.WebUI = webuiObj.ToObject<WebUIConfig>(serializer) ?? new WebUIConfig();

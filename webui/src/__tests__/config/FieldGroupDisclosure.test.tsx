@@ -117,8 +117,8 @@ it("separates the scrollable client summary and fields from dialog actions", asy
   expect(onClose).toHaveBeenCalledOnce();
 });
 
-it("only reveals and generates the Web API token", () => {
-  const webhook = "https://alerts.example/webhook";
+it("keeps the stored webhook private and lets an administrator clear it", async () => {
+  const onChange = vi.fn();
   render(
     <FieldGroup
       fields={[
@@ -143,7 +143,8 @@ it("only reveals and generates the Web API token", () => {
         {
           path: ["Settings", "IssueAlertsSecretUrl"],
           label: "Webhook destination",
-          type: "text",
+          type: "password",
+          secure: true,
         },
         {
           path: ["WebUI", "Token"],
@@ -155,9 +156,9 @@ it("only reveals and generates the Web API token", () => {
       basePath={[]}
       state={{
         TorrentClient: { seedbox: { Password: "[redacted]" } },
-        Settings: { IssueAlertsSecretUrl: webhook },
+        Settings: { IssueAlertsSecretUrl: "[redacted]" },
       }}
-      onChange={vi.fn()}
+      onChange={onChange}
     />,
   );
 
@@ -166,9 +167,19 @@ it("only reveals and generates the Web API token", () => {
     "type",
     "password",
   );
-  expect(
-    screen.getByRole("textbox", { name: "Webhook destination" }),
-  ).toHaveValue(webhook);
+  expect(screen.getByLabelText("Webhook destination")).toHaveValue("");
+  expect(screen.getByLabelText("Webhook destination")).toHaveAttribute(
+    "type",
+    "password",
+  );
+  await userEvent.click(
+    screen.getByRole("button", { name: "Clear destination" }),
+  );
+  expect(onChange).toHaveBeenCalledWith(
+    ["Settings", "IssueAlertsSecretUrl"],
+    expect.objectContaining({ secure: true }),
+    "",
+  );
   expect(screen.getAllByRole("button", { name: /^Show / })).toEqual([
     screen.getByRole("button", { name: "Show Web API token" }),
   ]);

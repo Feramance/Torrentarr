@@ -23,12 +23,15 @@ public static class WebUIAuthentication
     private const string OidcScheme = OpenIdConnectDefaults.AuthenticationScheme;
     private const string OidcStamp = "torrentarr:oidc";
     private const string LocalStamp = "torrentarr:local";
+    private const string SessionId = "torrentarr:session";
     private const string CsrfHeader = "X-CSRF-Token";
 
     public static void AddWebUIAuthentication(this IServiceCollection services, TorrentarrConfig config, string basePath)
     {
         var oidcPolicy = new OidcPolicy(config);
         services.AddSingleton(oidcPolicy);
+        var sessions = new BrowserSessions();
+        services.AddSingleton(sessions);
         var keyPath = Directory.CreateDirectory(Path.Combine(basePath, "data-protection-keys"));
         services.AddDataProtection().PersistKeysToFileSystem(keyPath).SetApplicationName("Torrentarr");
         services.AddLogging(logging => logging.AddFilter(
@@ -56,9 +59,13 @@ public static class WebUIAuthentication
                     if (context.Properties.Items.ContainsKey(OidcStamp))
                         context.CookieOptions.Secure = true;
                     else
-                        context.Properties.Items[LocalStamp] = LocalSettingsStamp(config.WebUI);
+                        context.Properties.Items[LocalStamp] = oidcPolicy.CurrentLocal().Stamp;
+                    var expires = context.Properties.ExpiresUtc ?? DateTimeOffset.UtcNow + options.ExpireTimeSpan;
+                    context.Properties.ExpiresUtc = expires;
+                    context.Properties.Items[SessionId] = sessions.Create(expires);
                     return Task.CompletedTask;
                 };
+                options.SlidingExpiration = false;
                 options.Events.OnValidatePrincipal = context =>
                 {
                     var items = context.Properties.Items;
@@ -68,16 +75,30 @@ public static class WebUIAuthentication
                         var generation = oidcPolicy.Current();
                         valid = context.Request.IsHttps && ConfiguredOidc(config.LatestWebUI) != null &&
                             stamp == generation.Id && context.Properties.ExpiresUtc != null;
-                        if (valid && context.Properties.ExpiresUtc is { } expires)
-                            context.HttpContext.Features.Set(new WebUIStreamAuthorization(generation.Revoked.Token, expires));
+                        if (valid)
+                            AttachStream(generation.Revoked.Token);
                     }
                     else
                     {
-                        valid = config.WebUI.LocalAuthEnabled && items.TryGetValue(LocalStamp, out stamp) &&
-                            stamp == LocalSettingsStamp(config.WebUI);
+                        var local = oidcPolicy.CurrentLocal();
+                        valid = config.LatestWebUI.LocalAuthEnabled && items.TryGetValue(LocalStamp, out stamp)
+                            && stamp == local.Stamp;
+                        if (valid)
+                            AttachStream(local.Revoked);
                     }
                     if (!valid) context.RejectPrincipal();
                     return Task.CompletedTask;
+
+                    void AttachStream(CancellationToken policy)
+                    {
+                        if (!items.TryGetValue(SessionId, out var id) || context.Properties.ExpiresUtc is not { } expires
+                            || !sessions.TryGet(id, out var session) || policy.IsCancellationRequested)
+                        {
+                            valid = false;
+                            return;
+                        }
+                        context.HttpContext.Features.Set(new WebUIStreamAuthorization(policy, expires, session));
+                    }
                 };
             })
             .AddOpenIdConnect(OidcScheme, options =>
@@ -170,6 +191,7 @@ public static class WebUIAuthentication
     public static void RefreshWebUIAuthentication(this IServiceProvider services)
     {
         services.GetRequiredService<OidcPolicy>().Current();
+        services.GetRequiredService<OidcPolicy>().CurrentLocal();
         services.GetRequiredService<IOptionsMonitorCache<OpenIdConnectOptions>>().Clear();
         services.GetRequiredService<IOptionsMonitorCache<CookieAuthenticationOptions>>().Clear();
     }
@@ -182,7 +204,7 @@ public static class WebUIAuthentication
             return CancellationTokenSource.CreateLinkedTokenSource(context.RequestAborted, additionalCancellation);
 
         var lifetime = CancellationTokenSource.CreateLinkedTokenSource(
-            context.RequestAborted, additionalCancellation, authorization.PolicyRevoked);
+            context.RequestAborted, additionalCancellation, authorization.PolicyRevoked, authorization.SessionRevoked);
         if (authorization.ExpiresUtc is { } expires)
         {
             var remaining = expires - DateTimeOffset.UtcNow;
@@ -196,8 +218,10 @@ public static class WebUIAuthentication
     {
         var authorization = context.Features.Get<WebUIStreamAuthorization>();
         if (authorization == null) return true;
-        context.RequestServices.GetRequiredService<OidcPolicy>().Current();
-        return !authorization.PolicyRevoked.IsCancellationRequested;
+        var policy = context.RequestServices.GetRequiredService<OidcPolicy>();
+        policy.Current();
+        policy.CurrentLocal();
+        return !authorization.PolicyRevoked.IsCancellationRequested && !authorization.SessionRevoked.IsCancellationRequested;
     }
 
     public static void UseWebUIAccessControl(this IApplicationBuilder app) => app.Use(async (context, next) =>
@@ -281,6 +305,9 @@ public static class WebUIAuthentication
         });
         app.MapPost("/web/logout", async (HttpContext context, TorrentarrConfig config) =>
         {
+            var ticket = await context.AuthenticateAsync(CookieScheme);
+            if (ticket.Properties?.Items.TryGetValue(SessionId, out var id) == true)
+                context.RequestServices.GetRequiredService<BrowserSessions>().Revoke(id);
             await context.SignOutAsync(CookieScheme);
             return Results.Redirect(UrlBaseHelper.WithUrlBase(UrlBaseHelper.NormalizeUrlBase(config.WebUI.UrlBase), "/login"));
         });
@@ -340,7 +367,41 @@ public static class WebUIAuthentication
         properties?.Items.TryGetValue(OidcStamp, out var stamp) == true &&
         stamp == generation.Id && generation == policy.Current();
 
-    private sealed record WebUIStreamAuthorization(CancellationToken PolicyRevoked, DateTimeOffset? ExpiresUtc = null);
+    private sealed record WebUIStreamAuthorization(CancellationToken PolicyRevoked,
+        DateTimeOffset? ExpiresUtc = null, CancellationToken SessionRevoked = default);
+
+    private sealed class BrowserSessions
+    {
+        private sealed record Session(DateTimeOffset Expires, CancellationTokenSource Revoked);
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Session> _sessions = new();
+
+        public string Create(DateTimeOffset expires)
+        {
+            foreach (var (id, session) in _sessions)
+                if (session.Expires <= DateTimeOffset.UtcNow) Revoke(id);
+            var key = Guid.NewGuid().ToString("N");
+            _sessions[key] = new(expires, new());
+            return key;
+        }
+
+        public bool TryGet(string? id, out CancellationToken token)
+        {
+            token = default;
+            if (id == null || !_sessions.TryGetValue(id, out var session)) return false;
+            if (session.Expires <= DateTimeOffset.UtcNow)
+            {
+                Revoke(id);
+                return false;
+            }
+            token = session.Revoked.Token;
+            return !token.IsCancellationRequested;
+        }
+
+        public void Revoke(string? id)
+        {
+            if (id != null && _sessions.TryRemove(id, out var session)) session.Revoked.Cancel();
+        }
+    }
 
     internal sealed record OidcGeneration(string Fingerprint, WebUIConfig Settings)
     {
@@ -353,6 +414,27 @@ public static class WebUIAuthentication
     {
         private readonly object _gate = new();
         private OidcGeneration _current = new(OidcSettingsStamp(config.LatestWebUI), config.LatestWebUI);
+        private string _localFingerprint = LocalSettingsStamp(config.LatestWebUI);
+        private string _localStamp = Guid.NewGuid().ToString("N");
+        private CancellationTokenSource _localRevoked = new();
+
+        public (string Stamp, CancellationToken Revoked) CurrentLocal()
+        {
+            lock (_gate)
+            {
+                var stamp = LocalSettingsStamp(config.LatestWebUI);
+                if (stamp != _localFingerprint)
+                {
+                    var previous = _localRevoked;
+                    _localFingerprint = stamp;
+                    _localStamp = Guid.NewGuid().ToString("N");
+                    _localRevoked = new();
+                    previous.Cancel();
+                }
+                return (_localStamp, _localRevoked.Token);
+            }
+        }
+
         private CancellationTokenSource? _openAccess = config.LatestWebUI.AuthDisabled ? new() : null;
 
         public CancellationToken GetOpenAccessToken()

@@ -4,7 +4,7 @@ import { AuthGate } from "../../AuthGate";
 vi.mock("../../api/client", () => ({
   getMeta: vi.fn(async () => ({ auth_required: true, oidc_enabled: true })),
   getSession: vi.fn(async () => true),
-  useCookieSession: vi.fn(),
+  setCookieSessionMode: vi.fn(),
   logout: vi.fn(),
 }));
 afterEach(() => vi.restoreAllMocks());

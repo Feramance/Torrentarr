@@ -135,13 +135,10 @@ preserved. The free-space allocator reserves active downloads first when it has 
 Torrentarr-owned pause with an upcoming HnR deadline. It then gives that pause
 priority within the available capacity above the reserve.
 
-Schema 7.0.2 enables automatic unregistered cleanup for existing clients, even when
-previously disabled or manual. Its operation scope becomes `all`; other operations
-retain their existing scope and previously inactive operations remain inactive.
-Existing exclusions, schedules, action caps, repair delays and recycle settings
-remain in force. Set `Maintenance.Operations.UnregisteredCleanup.ExecutionMode` to
-`manual`, or its `Enabled` to `false`, to stop automatic cleanup after migration.
-The migration runs once and subsequent configuration saves preserve those choices.
+Schema 7.0.2 preserves existing unregistered cleanup settings. Enable automatic
+cleanup explicitly in the client’s maintenance settings. If a prior build already
+rewrote the settings, compare the pre-upgrade backup with the current configuration
+and restore the affected settings individually. Keep any later operator changes.
 
 An operation's `Scope` can be `inherit` (the default), `all`, `managed`, or `explicit`.
 It overrides shared category scope only for that operation. Shared and operation

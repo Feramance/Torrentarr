@@ -334,7 +334,7 @@ public partial class ArrImportService
     private static SearchCandidate[] ParkingCandidates(string type, int? id, int? series = null) =>
         id is > 0 ? [new() { ArrId = id.Value, Type = type, SeriesId = series, Reason = "Retry" }] : [];
 
-    private static ParkingQueue OpenParkingQueue(ArrInstanceConfig arr)
+    private static ParkingQueue OpenParkingQueue(ArrInstanceConfig arr, bool allowSeriesFallback = false)
     {
         switch (arr.Type.ToLowerInvariant())
         {
@@ -346,8 +346,11 @@ public partial class ArrImportService
             case "sonarr":
                 var s = new SonarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
                 return new(s, async ct => (await s.GetAllQueueAsync(ct)).Select(row =>
-                    new ParkingQueueRow(row.Id, row.DownloadId, row.EpisodeIds.SelectMany(id =>
-                        ParkingCandidates("Episode", id, row.SeriesId)).ToArray())).ToArray(),
+                    new ParkingQueueRow(row.Id, row.DownloadId,
+                        allowSeriesFallback && row.EpisodeIds.All(id => id <= 0) && row.SeriesId is > 0
+                            && arr.Search.SearchBySeries.Equals("series", StringComparison.OrdinalIgnoreCase)
+                            ? [new SearchCandidate { Type = "Episode", SeriesId = row.SeriesId, Reason = "Retry" }]
+                            : row.EpisodeIds.SelectMany(id => ParkingCandidates("Episode", id, row.SeriesId)).ToArray())).ToArray(),
                     (id, block, ct) => s.DeleteFromQueueAsync(id, false, block, ct, skipRedownload: true, throwOnFailure: true, singleAttempt: true));
             case "lidarr":
                 var l = new LidarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
@@ -357,7 +360,9 @@ public partial class ArrImportService
             case "readarr":
                 var b = new ReadarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
                 return new(b, async ct => (await b.GetAllQueueAsync(ct)).Select(row =>
-                    new ParkingQueueRow(row.Id, row.DownloadId, ParkingCandidates("Book", row.BookId))).ToArray(),
+                    new ParkingQueueRow(row.Id, row.DownloadId, allowSeriesFallback && row.BookId is not > 0 && row.AuthorId is > 0
+                        ? [new SearchCandidate { Type = "Author", ArrId = row.AuthorId.Value, AuthorId = row.AuthorId, Reason = "Retry" }]
+                        : ParkingCandidates("Book", row.BookId))).ToArray(),
                     (id, block, ct) => b.DeleteFromQueueAsync(id, false, block, ct, skipRedownload: true, throwOnFailure: true, singleAttempt: true));
             default: throw new IOException("This Arr adapter has no verified queue-only removal.");
         }

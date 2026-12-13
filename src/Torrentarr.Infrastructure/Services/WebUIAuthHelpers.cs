@@ -19,7 +19,6 @@ public static class WebUIAuthHelpers
         foreach (var property in config.Descendants().OfType<JProperty>())
         {
             if (property.Value.Type != JTokenType.String ||
-                property.Path.Equals("Settings.IssueAlertsSecretUrl", StringComparison.OrdinalIgnoreCase) ||
                 !Regex.IsMatch(property.Name, SensitiveKeyPattern, RegexOptions.IgnoreCase))
                 continue;
 

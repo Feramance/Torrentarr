@@ -621,6 +621,7 @@ export function FieldGroup({
           value={String(rawValue ?? "")}
           placeholder={field.placeholder}
           isWebApiToken={key === "WebUI.Token"}
+          allowClear={key === "Settings.IssueAlertsSecretUrl"}
           onChange={(val) => onChange(path, field, val)}
           errorMessage={errorMessage}
           dataFieldPath={dataPath}
@@ -1088,6 +1089,7 @@ export interface SecureFieldProps {
   tooltip?: string;
   description?: string;
   isWebApiToken?: boolean;
+  allowClear?: boolean;
   onChange: (value: string) => void;
   errorMessage?: string;
   dataFieldPath?: string;
@@ -1100,6 +1102,7 @@ export function SecureField({
   tooltip,
   description,
   isWebApiToken = false,
+  allowClear = false,
   onChange,
   errorMessage,
   dataFieldPath,
@@ -1141,6 +1144,15 @@ export function SecureField({
           onChange={(event) => updateValue(event.target.value)}
           aria-invalid={errorMessage ? true : undefined}
         />
+        {allowClear && value && (
+          <button
+            type="button"
+            className="btn ghost"
+            onClick={() => updateValue("")}
+          >
+            Clear destination
+          </button>
+        )}
         {isWebApiToken && (
           <>
             <button

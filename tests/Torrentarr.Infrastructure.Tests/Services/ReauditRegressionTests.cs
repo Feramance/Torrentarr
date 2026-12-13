@@ -31,6 +31,60 @@ public sealed class ReauditRegressionTests
     private static ArrInstanceConfig Config(string type, string url) => new() { Type = type, URI = url, APIKey = "test", Category = "media", ReSearch = true };
 
     [Theory]
+    [InlineData("unique", true)]
+    [InlineData("duplicate", false)]
+    [InlineData("unavailable", false)]
+    [InlineData("row-changed", false)]
+    [InlineData("recovered", false)]
+    [InlineData("removed", true)]
+    public async Task StalledBlocklistRequiresVerifiedClientAndQueueRow(string scenario, bool shouldBlocklist)
+    {
+        using var stub = new ArrStub();
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances["Arr"] = Config("radarr", stub.Url);
+        cfg.ArrInstances["Arr"].Torrent.ReSearchStalled = true;
+        cfg.TorrentClients["owner"] = new() { Host = "http://owner.example" };
+        cfg.TorrentClients["other"] = new() { Host = "http://other.example" };
+        var torrent = new TorrentInfo { Hash = "ABC", ClientInstanceId = "owner", Category = "media", AddedOn = 42, State = "stalledDL" };
+        TorrentInfo? current = torrent;
+        var owner = new Mock<ITorrentClient>();
+        owner.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(() => current);
+        var other = new Mock<ITorrentClient>();
+        other.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(scenario == "duplicate" ? new TorrentInfo { Hash = "ABC", State = "uploading" } : null);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("owner")).Returns(owner.Object);
+        if (scenario != "unavailable") registry.Setup(r => r.GetClient("other")).Returns(other.Object);
+
+        await using (var original = new TorrentarrDbContext(options))
+        {
+            await original.Database.EnsureCreatedAsync();
+            var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, original);
+            await service.PrepareStalledBlocklistAsync(torrent, "media");
+        }
+
+        if (scenario == "row-changed") stub.QueueId = 2;
+        if (scenario == "recovered") torrent.State = "uploading";
+        if (scenario == "removed") current = null;
+        await using var db = new TorrentarrDbContext(options);
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
+        await imports.ProcessStalledBlocklistAsync(torrent, "media", removed: scenario == "removed");
+
+        stub.Deletes.Should().Be(shouldBlocklist ? 1 : 0);
+        var retries = await db.SonarrSearchRetries.ToListAsync();
+        if (shouldBlocklist)
+        {
+            stub.LastDelete.Should().Contain("/queue/1").And.Contain("removeFromClient=false");
+            retries.Should().ContainSingle().Which.BlocklistPending.Should().BeFalse();
+        }
+        else
+            retries.Should().BeEmpty();
+    }
+
+    [Theory]
     [InlineData("radarr")]
     [InlineData("sonarr")]
     [InlineData("lidarr")]
@@ -427,6 +481,8 @@ public sealed class ReauditRegressionTests
         public bool RejectCapacity { get; set; }
         public bool RejectDelete { get; set; }
         public int Deletes, Puts, Searches;
+        public int QueueId = 1;
+        public string LastDelete = "";
         public ArrStub()
         {
             var socket = new TcpListener(IPAddress.Loopback, 0); socket.Start(); var port = ((IPEndPoint)socket.LocalEndpoint).Port; socket.Stop();
@@ -439,8 +495,8 @@ public sealed class ReauditRegressionTests
                     var path = context.Request.Url!.AbsolutePath; var method = context.Request.HttpMethod; var body = "[]";
                     if (path.EndsWith("/api")) body = "{\"current\":\"v3\"}";
                     else if (path.EndsWith("/system/status")) body = """{"version":"4.0.0","appName":"Sonarr"}""";
-                    else if (path.EndsWith("/queue")) body = Deletes > 0 ? """{"page":1,"pageSize":1000,"totalRecords":0,"records":[]}""" : """{"page":1,"pageSize":1000,"totalRecords":1,"records":[{"id":1,"downloadId":"ABC","movieId":42,"albumId":42,"bookId":42,"episodeIds":[42],"seriesId":7}]}""";
-                    else if (method == "DELETE") { if (RejectDelete) context.Response.StatusCode = 400; else Deletes++; body = "{}"; }
+                    else if (path.EndsWith("/queue")) body = Deletes > 0 ? """{"page":1,"pageSize":1000,"totalRecords":0,"records":[]}""" : $$"""{"page":1,"pageSize":1000,"totalRecords":1,"records":[{"id":{{QueueId}},"downloadId":"ABC","movieId":42,"albumId":42,"bookId":42,"episodeIds":[42],"seriesId":7}]}""";
+                    else if (method == "DELETE") { LastDelete = context.Request.RawUrl ?? ""; if (RejectDelete) context.Response.StatusCode = 400; else Deletes++; body = "{}"; }
                     else if (method == "PUT") { Puts++; body = "{}"; }
                     else if (path.EndsWith("/command"))
                     {

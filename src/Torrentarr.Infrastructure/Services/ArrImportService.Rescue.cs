@@ -75,6 +75,7 @@ public partial class ArrImportService
     public async Task ReconcileImportRescuesAsync(string category, CancellationToken ct = default)
     {
         await ReconcileMissingImportPlansAsync(category, ct);
+        await ReconcileRemovedStalledBlocklistsAsync(category, ct);
         if (!_dbContext.Database.IsSqlite()) return;
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();

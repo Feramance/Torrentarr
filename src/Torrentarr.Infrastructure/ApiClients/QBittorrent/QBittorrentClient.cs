@@ -292,6 +292,17 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         return ReadInventoryList<TorrentInfo>(response);
     }
 
+    public virtual async Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
+    {
+        if (hash.Length is not (40 or 64) || !hash.All(Uri.IsHexDigit))
+            throw new ArgumentException("Expected a torrent info hash.", nameof(hash));
+        var request = new RestRequest("/api/v2/torrents/info", Method.Get).AddQueryParameter("hashes", hash);
+        AddAuthCookie(request);
+        var response = await ExecuteAuthenticatedAsync(request, ct);
+        ct.ThrowIfCancellationRequested();
+        return ReadInventoryList<TorrentInfo>(response).SingleOrDefault(torrent => torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+    }
+
     /// <summary>
     /// Add torrent from URL
     /// </summary>

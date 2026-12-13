@@ -14,8 +14,7 @@ public partial class TorrentProcessor
 
     private async Task<TorrentInfo?> ReadPausedUploadAsync(ITorrentClient client, TorrentInfo observed, CancellationToken ct)
     {
-        var current = (await client.GetTorrentsAsync(cancellationToken: ct))
-            .FirstOrDefault(candidate => candidate.Hash.Equals(observed.Hash, StringComparison.OrdinalIgnoreCase));
+        var current = await client.GetTorrentAsync(observed.Hash, ct);
         if (current == null || current.AddedOn <= 0 || !SeedingService.SameRemovalCandidate(observed, current)
             || !IsFinishedPausedUpload(current) || current.IsAutomationExcluded())
             return null;

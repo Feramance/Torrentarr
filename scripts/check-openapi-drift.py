@@ -9,6 +9,7 @@ from copy import deepcopy
 from openapi_status import STATUS_SCHEMA
 from openapi_roadmap import EXTENSION_PATHS as ROADMAP_PATHS
 from openapi_statistics import EXTENSION_PATHS as STATISTICS_PATHS, apply as apply_statistics
+from openapi_web_auth import apply as apply_web_auth
 from openapi_maintenance import EXTENSION_PATHS as MAINTENANCE_PATHS, apply as apply_maintenance
 from openapi_tag_migration import EXTENSION_PATHS as TAG_MIGRATION_PATHS
 from pathlib import Path
@@ -390,6 +391,7 @@ def main(argv: list[str]) -> int:
         return 2
     torrentarr = load(argv[1])
     qbitrr = load(argv[2])
+    apply_web_auth(qbitrr)
     errors = compare(torrentarr, qbitrr) + maintenance_drift(torrentarr) + statistics_drift(torrentarr)
     if errors:
         print(f"OpenAPI parity failed with {len(errors)} difference(s):")

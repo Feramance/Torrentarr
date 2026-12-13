@@ -39,6 +39,11 @@ public interface IArrImportService
     /// Used by ReSearchStalled: removes from queue with blocklist=true so Arr re-searches.
     /// Matches qBitrr's process_entries + _process_failed_individual.
     /// </summary>
+    Task PrepareStalledBlocklistAsync(TorrentInfo torrent, string category, CancellationToken ct = default)
+        => Task.CompletedTask;
+    Task ProcessStalledBlocklistAsync(TorrentInfo torrent, string category, bool removed, CancellationToken ct = default)
+        => Task.CompletedTask;
+
     Task<bool> BlocklistAndReSearchAsync(string hash, string category, CancellationToken cancellationToken = default);
 }
 

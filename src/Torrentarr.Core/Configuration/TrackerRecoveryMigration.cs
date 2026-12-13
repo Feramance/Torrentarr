@@ -1,9 +1,8 @@
 using Tomlyn.Model;
-using Torrentarr.Core.Models;
 
 namespace Torrentarr.Core.Configuration;
 
-/// <summary>Enable tracker recovery without activating unrelated maintenance operations.</summary>
+/// <summary>Enable tracker recovery without changing maintenance policy.</summary>
 public static class TrackerRecoveryMigration
 {
     public static readonly Version SchemaVersion = new(7, 0, 2);
@@ -17,28 +16,14 @@ public static class TrackerRecoveryMigration
         foreach (var client in clients)
         {
             client.TryAdd("TrackerRecoveryEnabled", true);
-            var maintenance = Table(client, "Maintenance");
-            var policies = Table(maintenance, "Operations");
-            if (!maintenance.TryGetValue("Enabled", out var enabled) || enabled is not true)
-                foreach (var operation in Enum.GetValues<MaintenanceOperation>().Where(op => op != MaintenanceOperation.UnregisteredCleanup))
-                    Table(policies, operation.ToString())["Enabled"] = false;
-            maintenance["Enabled"] = true;
-            var unregistered = Table(maintenance, "Unregistered");
-            unregistered["Enabled"] = true;
-            if (unregistered.TryGetValue("Messages", out var configuredMessages) && configuredMessages is TomlArray messages
+            if (client.TryGetValue("Maintenance", out var maintenanceValue) && maintenanceValue is TomlTable maintenance
+                && maintenance.TryGetValue("Unregistered", out var unregisteredValue) && unregisteredValue is TomlTable unregistered
+                && unregistered.TryGetValue("Messages", out var configuredMessages) && configuredMessages is TomlArray messages
+                && messages.OfType<string>().Count() == messages.Count
                 && messages.Cast<string>().SequenceEqual(new[] { "unregistered torrent", "torrent not registered", "torrent not found", "torrent not authorized" }))
                 foreach (var message in new UnregisteredMaintenanceConfig().Messages.Skip(4)) messages.Add(message);
-            var cleanup = Table(policies, nameof(MaintenanceOperation.UnregisteredCleanup));
-            cleanup["Enabled"] = true;
-            cleanup["ExecutionMode"] = "automatic";
-            cleanup["Scope"] = "all";
         }
         return clients.Count > 0;
     }
 
-    private static TomlTable Table(TomlTable parent, string key)
-    {
-        if (!parent.TryGetValue(key, out var value)) { var table = new TomlTable(); parent[key] = table; return table; }
-        return value as TomlTable ?? throw new InvalidDataException($"{key} must be a table.");
-    }
 }

@@ -87,6 +87,39 @@ public class LoginEndpointTests : IClassFixture<LocalAuthWebApplicationFactory>
         session.GetProperty("authenticated").GetBoolean().Should().BeFalse();
     }
 
+    [Fact]
+    public async Task LogoutClosesOnlyTheCurrentBrowserEventStream()
+    {
+        _factory.SetConfigEnv();
+        var options = new WebApplicationFactoryClientOptions { AllowAutoRedirect = false };
+        using var first = _factory.CreateClient(options);
+        using var second = _factory.CreateClient(options);
+        var credentials = new
+        {
+            username = LocalAuthWebApplicationFactory.TestUsername,
+            password = LocalAuthWebApplicationFactory.TestPassword
+        };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var firstLogin = await first.PostAsJsonAsync("/web/login", credentials, timeout.Token);
+        firstLogin.EnsureSuccessStatusCode();
+        using var secondLogin = await second.PostAsJsonAsync("/web/login", credentials, timeout.Token);
+        secondLogin.EnsureSuccessStatusCode();
+        var session = await first.GetFromJsonAsync<JsonElement>("/web/session", timeout.Token);
+
+        using var response = await first.GetAsync("/web/config/events", HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        response.EnsureSuccessStatusCode();
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(timeout.Token));
+        (await reader.ReadLineAsync(timeout.Token)).Should().StartWith("data: ");
+        using var logout = new HttpRequestMessage(HttpMethod.Post, "/web/logout");
+        logout.Headers.Add("X-CSRF-Token", session.GetProperty("csrfToken").GetString());
+        using var result = await first.SendAsync(logout, timeout.Token);
+        result.StatusCode.Should().Be(HttpStatusCode.Redirect);
+
+        (await reader.ReadToEndAsync(timeout.Token)).Trim().Should().BeEmpty();
+        var otherSession = await second.GetFromJsonAsync<JsonElement>("/web/session", timeout.Token);
+        otherSession.GetProperty("authenticated").GetBoolean().Should().BeTrue();
+    }
+
 }
 
 /// <summary>

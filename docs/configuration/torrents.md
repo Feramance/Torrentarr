@@ -508,6 +508,10 @@ recovers after blocklisting may require manual import.
 
 With `ReSearchStalled = false` or `StalledDelay = 0`, Torrentarr waits for
 confirmed client removal before blocklisting and requesting any replacement.
+Torrentarr verifies the Arr queue rows against the torrent's client and checks
+configured clients for other copies of the same hash. A duplicate, unavailable
+client inventory, or changed queue identity holds the Arr action and replacement
+search. After a confirmed removal, Torrentarr can retry a saved queue action.
 An explicit failed-category move uses the queue entry when it verifies and parks
 the torrent.
 

@@ -16,7 +16,7 @@ import {
   updateConfig,
   login,
   getSession,
-  useCookieSession,
+  setCookieSessionMode,
   getMeta,
   setPassword,
   AuthError,
@@ -264,7 +264,7 @@ describe("login", () => {
 describe("getSession", () => {
   it("uses the cookie and antiforgery token without the legacy shared token", async () => {
     localStorage.setItem("token", "legacy-api-token");
-    useCookieSession(true);
+    setCookieSessionMode(true);
     let authHeaders: string | null = null;
     let csrfHeader: string | null = null;
     server.use(
@@ -284,7 +284,7 @@ describe("getSession", () => {
       expect(authHeaders).toBeNull();
       expect(csrfHeader).toBe("test-csrf");
     } finally {
-      useCookieSession(false);
+      setCookieSessionMode(false);
     }
   });
 });

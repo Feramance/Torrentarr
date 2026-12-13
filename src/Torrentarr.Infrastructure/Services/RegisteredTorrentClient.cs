@@ -58,6 +58,7 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
     public Task<bool> LoginAsync(CancellationToken ct = default) => UseAsync(() => client.LoginAsync(ct));
     public Task<string> GetVersionAsync(CancellationToken ct = default) => UseAsync(() => client.GetVersionAsync(ct));
     public Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null, CancellationToken cancellationToken = default) => UseAsync(() => client.GetTorrentsAsync(category, sort, cancellationToken));
+    public Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentAsync(hash, ct));
     public Task<bool> AddTorrentAsync(string url, string? category = null, string? savePath = null, CancellationToken ct = default) => UseAsync(() => client.AddTorrentAsync(url, category, savePath, ct));
     public Task<bool> DeleteTorrentsAsync(List<string> hashes, bool deleteFiles = false, CancellationToken ct = default) => UseAsync(() => client.DeleteTorrentsAsync(hashes, deleteFiles, ct));
     public Task<bool> PauseTorrentsAsync(List<string> hashes, CancellationToken ct = default) => UseAsync(() => client.PauseTorrentsAsync(hashes, ct));

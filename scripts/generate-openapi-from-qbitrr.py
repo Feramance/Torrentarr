@@ -10,6 +10,7 @@ import urllib.request
 from copy import deepcopy
 from openapi_status import STATUS_SCHEMA
 from openapi_statistics import EXTENSION_PATHS as STATISTICS_PATHS, apply as apply_statistics
+from openapi_web_auth import apply as apply_web_auth
 from openapi_maintenance import apply as apply_maintenance
 from openapi_tag_migration import apply as apply_tag_migration
 from openapi_roadmap import apply as apply_roadmap
@@ -187,6 +188,7 @@ def main() -> int:
     apply_tag_migration(spec)
     apply_statistics(spec)
     apply_roadmap(spec)
+    apply_web_auth(spec)
 
     out = sys.argv[1] if len(sys.argv) > 1 else OUT_PATH
     with open(out, "w", encoding="utf-8") as f:

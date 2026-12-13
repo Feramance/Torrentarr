@@ -463,7 +463,7 @@ public class StandaloneRadarrEndpointTests
     [Theory]
     [InlineData("/web/config")]
     [InlineData("/web/config/full")]
-    public async Task ConfigReadsExposeWebhookDestinationAndRedactCredentials(string endpoint)
+    public async Task ConfigReadsRedactWebhookDestinationAndCredentials(string endpoint)
     {
         await using var factory = new StandaloneFactory();
         using var client = factory.CreateClient();
@@ -480,7 +480,7 @@ public class StandaloneRadarrEndpointTests
         using var document = JsonDocument.Parse(await client.GetStringAsync(endpoint));
         var settingsKey = endpoint.EndsWith("/full") ? "settings" : "Settings";
         document.RootElement.GetProperty(settingsKey).GetProperty("IssueAlertsSecretUrl")
-            .GetString().Should().Be(webhook);
+            .GetString().Should().Be("[redacted]");
         var payload = document.RootElement.GetRawText();
         foreach (var secret in new[] { "standalone-test", "oidc-fixture-key", "arr-fixture-key",
                      "ombi-fixture-key", "overseerr-fixture-key", "client-fixture-password" })

@@ -13,7 +13,7 @@ public sealed class TrackerRecoveryMigrationTests
     [Theory]
     [InlineData("qBit-box")]
     [InlineData("TorrentClient.box")]
-    public void MigrationEnablesOnlyCleanupAndPreservesExistingLimits(string section)
+    public void MigrationPreservesExplicitCleanupPolicyAndLimits(string section)
     {
         var root = TomlSerializer.Deserialize<TomlTable>($$"""
             [{{section}}]
@@ -26,6 +26,9 @@ public sealed class TrackerRecoveryMigrationTests
             GraceMinutes = 37
             MaxPerTrackerPerRun = 0
             [{{section}}.Maintenance.Operations.UnregisteredCleanup]
+            Enabled = false
+            ExecutionMode = 'manual'
+            Scope = 'explicit'
             Schedule = '*/9 * * * *'
             ExcludedCategories = ['archive']
             """)!;
@@ -38,9 +41,11 @@ public sealed class TrackerRecoveryMigrationTests
         cfg.Maintenance.Unregistered.MaxPerTrackerPerRun.Should().Be(0);
         cfg.Maintenance.ExcludedTags.Should().Equal("keep");
         foreach (var operation in Enum.GetValues<MaintenanceOperation>())
-            MaintenanceRequirements.Enabled(operation, cfg.Maintenance).Should().Be(operation == MaintenanceOperation.UnregisteredCleanup);
+            MaintenanceRequirements.Enabled(operation, cfg.Maintenance).Should().BeFalse();
         var policy = cfg.Maintenance.Operations["UnregisteredCleanup"];
-        policy.Scope.Should().Be("all"); policy.ExecutionMode.Should().Be("automatic");
+        policy.Enabled.Should().BeFalse();
+        policy.Scope.Should().Be("explicit");
+        policy.ExecutionMode.Should().Be("manual");
         policy.Schedule.Should().Be("*/9 * * * *"); policy.ExcludedCategories.Should().Equal("archive");
         MaintenanceConfigValidation.Validate(cfg.Maintenance).Should().BeNull();
     }
@@ -60,7 +65,8 @@ public sealed class TrackerRecoveryMigrationTests
             var config = loader.Load();
             var client = config.GetTorrentClient(id)!;
             client.TrackerRecoveryEnabled.Should().BeTrue();
-            client.Maintenance.Operations["UnregisteredCleanup"].Scope.Should().Be("all");
+            client.Maintenance.Operations.Should().NotContainKey("UnregisteredCleanup");
+            client.Maintenance.Operations["UnregisteredCleanup"] = new();
             client.TrackerRecoveryEnabled = false;
             client.Maintenance.Operations["UnregisteredCleanup"].ExecutionMode = "manual";
             client.Maintenance.Operations["UnregisteredCleanup"].Scope = "managed";

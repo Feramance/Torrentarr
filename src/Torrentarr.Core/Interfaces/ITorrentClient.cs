@@ -20,6 +20,8 @@ public interface ITorrentClient
     Task<bool> LoginAsync(CancellationToken ct = default);
     Task<string> GetVersionAsync(CancellationToken ct = default);
     Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null, CancellationToken cancellationToken = default);
+    async Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
+        => (await GetTorrentsAsync(cancellationToken: ct)).FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
     Task<bool> AddTorrentAsync(string url, string? category = null, string? savePath = null, CancellationToken ct = default);
     /// <summary>Returns false for a definite rejection; throws when the remote removal outcome is uncertain.</summary>
     Task<bool> DeleteTorrentsAsync(List<string> hashes, bool deleteFiles = false, CancellationToken ct = default);

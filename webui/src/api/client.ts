@@ -243,7 +243,7 @@ function createRequestKey(
 let cookieSessionMode = false;
 let csrfToken: string | null = null;
 
-export function useCookieSession(enabled: boolean): void {
+export function setCookieSessionMode(enabled: boolean): void {
   cookieSessionMode = enabled;
   csrfToken = null;
   if (enabled) {

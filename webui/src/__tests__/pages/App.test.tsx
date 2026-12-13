@@ -51,7 +51,7 @@ vi.mock("../../api/client", async (importOriginal) => {
     })),
     getMeta: vi.fn(async () => metaWithSetup),
     getSession: vi.fn(async () => false),
-    useCookieSession: vi.fn(),
+    setCookieSessionMode: vi.fn(),
     login: vi.fn(),
     setPassword: vi.fn(async () => ({ success: true })),
   };

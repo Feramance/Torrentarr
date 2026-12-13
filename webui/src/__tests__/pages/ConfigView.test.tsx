@@ -2211,7 +2211,7 @@ it("focuses the affected free-space monitor and preserves edits on fallback", as
 });
 
 it("edits General using the existing Settings keys", async () => {
-  const originalWebhook = "https://alerts.example/original";
+  const originalWebhook = "[redacted]";
   const newWebhook = "https://alerts.example/replacement";
   let changes: Record<string, unknown> = {};
   server.use(
@@ -2240,10 +2240,8 @@ it("edits General using the existing Settings keys", async () => {
   });
   expect(category).toHaveValue("failed");
   fireEvent.change(category, { target: { value: "failed-updated" } });
-  const webhook = within(general).getByRole("textbox", {
-    name: "Webhook destination",
-  });
-  expect(webhook).toHaveValue(originalWebhook);
+  const webhook = within(general).getByLabelText("Webhook destination");
+  expect(webhook).toHaveValue("");
   fireEvent.change(webhook, { target: { value: newWebhook } });
   await userEvent.click(
     within(general).getByRole("button", { name: "Save", exact: true }),

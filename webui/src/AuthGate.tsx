@@ -1,6 +1,11 @@
 import { AuthCard, AuthFormError } from "./components/AuthCard";
 import React, { useCallback, useEffect, useState, type JSX } from "react";
-import { getMeta, getSession, logout, useCookieSession } from "./api/client";
+import {
+  getMeta,
+  getSession,
+  logout,
+  setCookieSessionMode,
+} from "./api/client";
 import type { MetaResponse } from "./api/types";
 import { LoginPage } from "./pages/LoginPage";
 
@@ -86,7 +91,7 @@ function AuthGate({
       setInitialMeta(meta);
       const info = authInfoFromMeta(meta);
       setAuthInfo(info);
-      useCookieSession(
+      setCookieSessionMode(
         info.authRequired && (info.localAuthEnabled || info.oidcEnabled),
       );
       const authenticated = !info.authRequired || (await getSession());

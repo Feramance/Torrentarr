@@ -51,6 +51,8 @@ the destination or selected types starts a new policy when the Host next checks
 the settings. Earlier issues stay in Issues. The Host retains transitions for
 30 days and keeps openings for active issues so it can associate a later
 resolution. Config reads redact the destination.
+Enter a replacement in **Webhook destination**, or choose **Clear destination**,
+then save the configuration.
 
 `POST /web/issues/alerts/test` uses existing WebUI authentication. The Host
 also supports the token-authenticated `POST /api/issues/alerts/test` alias.

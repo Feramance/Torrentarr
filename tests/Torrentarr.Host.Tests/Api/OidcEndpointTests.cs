@@ -31,6 +31,7 @@ public class OidcEndpointTests
     [InlineData(false, "rollback")]
     [InlineData(true, "rollback")]
     [InlineData(false, "stream-expiry")]
+    [InlineData(false, "stream-logout")]
     [InlineData(false, "claim")]
     [InlineData(false, "issuer")]
     [InlineData(false, "audience")]
@@ -43,15 +44,15 @@ public class OidcEndpointTests
     [InlineData(false, "changed")]
     public async Task SignIn_UsesCodeFlowAndRequiresAValidAdminIdentity(bool standalone, string scenario)
     {
-        var streamScenario = scenario is "rollback" or "stream-expiry";
+        var streamScenario = scenario is "rollback" or "stream-expiry" or "stream-logout";
         using var provider = new TestProvider(scenario);
         await using var host = standalone ? null : new TorrentarrWebApplicationFactory();
         await using var web = standalone ? new StandaloneRadarrEndpointTests.StandaloneFactory("/nested") : null;
 
         var configPath = standalone ? web!.ConfigPath : host!.TempConfigPath;
-        var toml = File.ReadAllText(configPath).Replace("AuthDisabled = true", "AuthDisabled = false");
+        var toml = File.ReadAllText(configPath).ReplaceLineEndings("\n").Replace("AuthDisabled = true", "AuthDisabled = false");
         toml = toml.Replace("[WebUI]", "[WebUI]\nOIDCEnabled = true");
-        toml = toml.Replace("\nOIDCEnabled = false", "");
+        toml = toml.Replace("\nOIDCEnabled = false\n", "\n");
         toml = standalone
             ? toml.Replace("[WebUI]", "[WebUI]\nBehindHttpsProxy = true")
             : toml.Replace("[WebUI]", "[WebUI]\nUrlBase = '/nested'");
@@ -146,6 +147,12 @@ public class OidcEndpointTests
                 reloader.Apply(disabled).Should().BeTrue();
                 // Both transitions are published before this client makes another request.
                 reloader.Apply(new ConfigurationLoader(configPath).Load()).Should().BeTrue();
+            }
+            if (scenario == "stream-logout")
+            {
+                using var streamLogout = new HttpRequestMessage(HttpMethod.Post, prefix + "/web/logout");
+                streamLogout.Headers.Add("X-CSRF-Token", session.GetProperty("csrfToken").GetString());
+                (await client.SendAsync(streamLogout, timeout.Token)).StatusCode.Should().Be(HttpStatusCode.Redirect);
             }
 
             (await reader.ReadToEndAsync(timeout.Token)).Trim().Should().BeEmpty();
