@@ -132,6 +132,7 @@ public sealed class MaintenanceStatus
     public List<MaintenanceInspectionStatus> Inspections { get; init; } = new();
     public bool Running { get; init; }
     public MaintenanceRunSummary? CurrentRun { get; init; }
+    public List<MaintenanceRunSummary> CurrentRuns { get; init; } = new();
     public MaintenanceRunSummary? LastRun { get; init; }
     public Dictionary<string, bool> Armed { get; init; } = new();
     public Dictionary<string, List<MaintenanceOperation>> ArmedOperations { get; init; } = new();
