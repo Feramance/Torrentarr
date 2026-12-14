@@ -258,9 +258,10 @@ public sealed class ReauditRegressionTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task SafeDeletionRecordsAuthorizationBeforeSendingTheClientRequest(bool responseLost)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task SafeDeletionRecordsAuthorizationBeforeSendingTheClientRequest(bool responseLost, bool clientChanged)
     {
         using var stub = new ArrStub();
         await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
@@ -295,12 +296,16 @@ public sealed class ReauditRegressionTests
         await db.Database.EnsureCreatedAsync();
         var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
         await imports.PrepareStalledBlocklistAsync(torrent, "media");
+        var queueKey = MaintenancePersistence.Key("owner", torrent.Hash, "stalled-queue");
+        string? QueueStage() => Newtonsoft.Json.Linq.JObject.Parse(
+            db.MaintenanceState.AsNoTracking().Single(row => row.Key == queueKey).Data).Value<string>("Stage");
+        if (clientChanged)
+            registry.Setup(r => r.GetClient("owner")).Returns(() =>
+                QueueStage() == "removing" ? null : client.Object);
         client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()))
-            .Returns(async () =>
+            .ReturnsAsync(() =>
             {
-                var queueKey = MaintenancePersistence.Key("owner", torrent.Hash, "stalled-queue");
-                var queueReceipt = await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == queueKey);
-                Newtonsoft.Json.Linq.JObject.Parse(queueReceipt.Data).Value<string>("Stage").Should().Be("removing");
+                QueueStage().Should().Be("removing");
                 TorrentStateCommands.PendingCommand(db, torrent).Should().BeEquivalentTo(new
                 {
                     Kind = TorrentStateCommands.Remove,
@@ -314,7 +319,14 @@ public sealed class ReauditRegressionTests
             Mock.Of<IPathMappingService>(), config, NullLogger<SafeDeletionService>.Instance,
             services.GetRequiredService<IServiceScopeFactory>());
 
-        if (responseLost)
+        if (clientChanged)
+        {
+            await FluentActions.Awaiting(() => deletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.StalledDownload))
+                .Should().ThrowAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>();
+            QueueStage().Should().Be("prepared");
+            client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+        else if (responseLost)
             await FluentActions.Awaiting(() => deletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.StalledDownload))
                 .Should().ThrowAsync<HttpRequestException>();
         else

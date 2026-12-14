@@ -102,12 +102,15 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var removalOutcome = "not-dispatched";
         async Task<bool> SendQueueTrackedDeletionAsync(bool deleteFiles)
         {
-            if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
-                || !ReferenceEquals(client, _registry.GetClient(clientInstanceId)))
-                throw new IOException("Configuration or torrent client changed before removal.");
-            removalOutcome = "uncertain";
             bool removed;
-            try { removed = await client.DeleteTorrentsAsync([hash], deleteFiles, ct); }
+            try
+            {
+                if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                    || !ReferenceEquals(client, _registry.GetClient(clientInstanceId)))
+                    throw new MutationNotDispatchedException("Configuration or torrent client changed before removal.");
+                removalOutcome = "uncertain";
+                removed = await client.DeleteTorrentsAsync([hash], deleteFiles, ct);
+            }
             catch (MutationNotDispatchedException)
             {
                 removalOutcome = "not-dispatched";
