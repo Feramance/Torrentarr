@@ -452,7 +452,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     }
 
     internal static bool IsAutomatic(TorrentarrConfig config, TorrentClientInstanceConfig? client, MaintenanceOperation operation)
-        => config.IsOperationCurrent && client is { Disabled: false }
+        => config.IsOperationCurrent() && client is { Disabled: false }
             && MaintenanceRequirements.Enabled(operation, client.Maintenance)
             && MaintenancePolicies.Mode(client.Maintenance, operation) == "automatic";
 
@@ -576,7 +576,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var locks = plan.ClientInstanceIds.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
             .Select(id => _instanceLocks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1))).ToList();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, _config.ConfigurationChangedToken);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, _config.GetConfigurationChangedToken());
         using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(linked.Token, lifetime.Token);
         var hardlinkScans = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var run = new MaintenanceRunSummary
@@ -642,7 +642,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 try
                 {
                     var cfg = _config.GetTorrentClient(action.ClientInstanceId);
-                    if (!_config.IsOperationCurrent || ConfigMutationGuard.IsRenamePending() || cfg?.Maintenance.Enabled != true || !MaintenanceRequirements.Enabled(action.Operation, cfg.Maintenance) || (!once && !CanRunAutomatically(action.ClientInstanceId, action.Operation))
+                    if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending() || cfg?.Maintenance.Enabled != true || !MaintenanceRequirements.Enabled(action.Operation, cfg.Maintenance) || (!once && !CanRunAutomatically(action.ClientInstanceId, action.Operation))
                         || plan.ConfigurationFingerprint != Fingerprint())
                         throw new OperationCanceledException("Automatic maintenance is no longer enabled or configuration changed.");
                     string? budgetReason = null;

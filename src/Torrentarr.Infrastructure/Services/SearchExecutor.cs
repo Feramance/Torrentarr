@@ -97,7 +97,7 @@ public class SearchExecutor : ISearchExecutor
 
         void RequireCurrentConfiguration()
         {
-            if (!_config.IsOperationCurrent || ConfigMutationGuard.IsRenamePending())
+            if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
                 throw new ConfigurationBusyException("Search deferred because a newer configuration is pending.");
         }
 

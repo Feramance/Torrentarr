@@ -226,7 +226,7 @@ public class QBitCategoryWorkerManager : BackgroundService
             while (!ct.IsCancellationRequested)
             {
                 using var configuration = _config.BeginAutomationOperation();
-                var configChanged = _config.ConfigurationChangedToken;
+                var configChanged = _config.GetConfigurationChangedToken();
                 using var cycle = CancellationTokenSource.CreateLinkedTokenSource(ct, configChanged);
                 using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(cycle.Token, ct);
                 var intervals = TorrentScanSchedule.Intervals(_config);

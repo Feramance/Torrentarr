@@ -67,7 +67,7 @@ public sealed class ConfigReloaderTests : IDisposable
         config.Apply(new TorrentarrConfig { Settings = new() { LoopSleepTimer = 5 } }, 1);
         using (config.BeginOperation())
         {
-            var changed = config.ConfigurationChangedToken;
+            var changed = config.GetConfigurationChangedToken();
             config.Apply(new TorrentarrConfig { Settings = new() { LoopSleepTimer = 30 } }, 2);
             changed.IsCancellationRequested.Should().BeTrue();
             config.Revision.Should().Be(1);
@@ -75,7 +75,7 @@ public sealed class ConfigReloaderTests : IDisposable
         }
         config.Revision.Should().Be(2);
         config.Settings.LoopSleepTimer.Should().Be(30);
-        config.ConfigurationChangedToken.IsCancellationRequested.Should().BeFalse();
+        config.GetConfigurationChangedToken().IsCancellationRequested.Should().BeFalse();
     }
 
     [Fact]
@@ -118,7 +118,7 @@ public sealed class ConfigReloaderTests : IDisposable
             called.Should().BeFalse();
             pending.SetResult();
             worker.ReloadConfig().Should().BeTrue();
-            workerConfig.ConfigurationChangedToken.IsCancellationRequested.Should().BeTrue();
+            workerConfig.GetConfigurationChangedToken().IsCancellationRequested.Should().BeTrue();
         }
         using (workerConfig.BeginOperation())
         {
@@ -141,7 +141,7 @@ public sealed class ConfigReloaderTests : IDisposable
         worker.ReloadConfig().Should().BeTrue();
         using (workerConfig.BeginOperation("Radarr"))
         {
-            var token = workerConfig.ConfigurationChangedToken;
+            var token = workerConfig.GetConfigurationChangedToken();
             var candidate = Copy(hostConfig);
             candidate.ArrInstances["Sonarr"].Search.SearchLimit = 12;
             candidate.WebUI.Theme = "Light";
@@ -149,7 +149,7 @@ public sealed class ConfigReloaderTests : IDisposable
             ConfigMutationGuard.AdmitAction(() => true).Should().BeTrue();
             worker.ReloadConfig().Should().BeTrue();
             token.IsCancellationRequested.Should().BeFalse();
-            workerConfig.IsOperationCurrent.Should().BeTrue();
+            workerConfig.IsOperationCurrent().Should().BeTrue();
             candidate = Copy(hostConfig);
             candidate.ArrInstances["Radarr"].Search.SearchLimit = 7;
             host.Apply(candidate).Should().BeTrue();
@@ -157,7 +157,7 @@ public sealed class ConfigReloaderTests : IDisposable
             stale.Should().Throw<ConfigurationBusyException>();
             worker.ReloadConfig().Should().BeTrue();
             token.IsCancellationRequested.Should().BeTrue();
-            workerConfig.IsOperationCurrent.Should().BeFalse();
+            workerConfig.IsOperationCurrent().Should().BeFalse();
         }
         workerConfig.ArrInstances["Radarr"].Search.SearchLimit.Should().Be(7);
     }
@@ -188,7 +188,7 @@ public sealed class ConfigReloaderTests : IDisposable
                 host.Apply(candidate).Should().BeTrue();
                 (await delivered.Task.WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(host.Revision);
                 workerConfig.Revision.Should().Be(old);
-                workerConfig.ConfigurationChangedToken.IsCancellationRequested.Should().BeTrue();
+                workerConfig.GetConfigurationChangedToken().IsCancellationRequested.Should().BeTrue();
             }
             workerConfig.Settings.LoopSleepTimer.Should().Be(30);
         }
@@ -222,6 +222,20 @@ public sealed class ConfigReloaderTests : IDisposable
         }
         finally { release.TrySetResult(); await reader; }
         host.Apply(new TorrentarrConfig { Settings = new() { LoopSleepTimer = 30 } }).Should().BeTrue();
+    }
+
+    [Fact]
+    public void ComponentRevision_RemainsInvalidAfterRelevantChangeIsReverted()
+    {
+        var original = new TorrentarrConfig();
+        original.ArrInstances["Radarr"] = new() { URI = "http://fixture", Category = "movies" };
+        var first = ConfigurationDependencies.Calculate(Newtonsoft.Json.JsonConvert.SerializeObject(original), 1);
+        var updated = Copy(original);
+        updated.ArrInstances["Radarr"].Search.SearchLimit = 12;
+        var second = ConfigurationDependencies.Calculate(Newtonsoft.Json.JsonConvert.SerializeObject(updated), 2, first);
+        var third = ConfigurationDependencies.Calculate(Newtonsoft.Json.JsonConvert.SerializeObject(original), 3, second);
+        third["Radarr"].Revision.Should().Be(3);
+        third[string.Empty].Revision.Should().Be(1);
     }
 
     [Fact]

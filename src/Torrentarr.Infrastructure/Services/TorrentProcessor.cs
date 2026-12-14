@@ -120,7 +120,7 @@ public partial class TorrentProcessor : ITorrentProcessor
     private async Task<bool> HandleProtectedPauseAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
     {
         if (_seedingService == null || IsFinishedPausedUpload(torrent) || !(torrent.IsStopped || torrent.State.Contains("paused", StringComparison.OrdinalIgnoreCase)) || HasTag(torrent, IgnoredTag)
-            || HasTag(torrent, FreeSpacePausedTag) || !_config.IsOperationCurrent
+            || HasTag(torrent, FreeSpacePausedTag) || !_config.IsOperationCurrent()
             || _config.GetTorrentClient(torrent.ClientInstanceId) is not { Disabled: false } settings
             || ResolveOwner(torrent) == null) return false;
         var pause = MaintenancePersistence.Read<PauseOwnership>(_dbContext,
@@ -146,7 +146,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
         if (TrackerRecovery.ResumeCooldownActive(_dbContext, current.ClientInstanceId, trackers, _clock.GetUtcNow()))
             return true;
-        if (!_config.IsOperationCurrent) return false;
+        if (!_config.IsOperationCurrent()) return false;
         return LogActionResult(current, "resume for HnR", await client.ResumeTorrentsAsync([current.Hash], ct));
     }
 
@@ -251,7 +251,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             {
                 foreach (var torrent in torrents)
                 {
-                    if (!_config.IsOperationCurrent || ConfigMutationGuard.IsRenamePending())
+                    if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
                         throw new ConfigurationBusyException("Torrent processing deferred for a configuration change.");
                     using var historySubject = WorkerHistory.ForSubject("torrent", torrent.Hash, torrent.Name);
                     try

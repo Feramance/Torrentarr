@@ -145,7 +145,7 @@ public class ArrMediaService : IArrMediaService
             await AddPlansAsync(await GetUpgradeCandidatesAsync(name, arr, ct));
         if (version != await SearchCatalogState.ReadAsync(_dbContext, catalogKey, ct)
             || year != await SearchCatalogState.ReadAsync(_dbContext, SearchCatalogState.YearKey(name), ct)
-            || !_config.IsOperationCurrent) return null;
+            || !_config.IsOperationCurrent()) return null;
         // A successful submission in the first pass normally clears the same candidate from the upgrade pass.
         var unique = plans.DistinctBy(plan =>
         {

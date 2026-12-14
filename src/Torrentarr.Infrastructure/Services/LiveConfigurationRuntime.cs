@@ -34,7 +34,7 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
         void UpdateLogging(object? sender, ConfigReloadedEventArgs args)
         {
             if (!args.Success) return;
-            levelSwitch.MinimumLevel = ParseLevel(config.LatestConsoleLevel);
+            levelSwitch.MinimumLevel = ParseLevel(config.GetLatestConsoleLevel());
             Interlocked.Exchange(ref loggingApplied, args.Revision);
         }
         reloader.ConfigReloaded += UpdateLogging;
@@ -46,11 +46,11 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                 var revision = reloader.Revision;
                 if (revision != applied)
                 {
-                    var changed = config.ConfigurationChangedToken;
+                    var changed = config.GetConfigurationChangedToken();
                     try
                     {
                         using var operation = config.BeginOperation();
-                        changed = config.ConfigurationChangedToken;
+                        changed = config.GetConfigurationChangedToken();
                         using var cycle = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, changed);
                         if (Interlocked.Read(ref loggingApplied) != revision)
                         {
