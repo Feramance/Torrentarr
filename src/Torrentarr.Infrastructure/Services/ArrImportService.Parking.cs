@@ -136,8 +136,23 @@ public partial class ArrImportService
                 throw new IOException("The torrent changed before the category update.");
             if (_seedingService == null || !await _seedingService.HnrAllowsDeleteAsync(current!, "failed torrent parking", token))
                 throw new IOException("HnR clearance changed before the category update; preserving the source category.");
-            if (!await client.SetCategoryAsync([expected.Hash], destination, token))
-                throw new IOException("The client did not confirm the category update.");
+            if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
+            var command = TorrentStateCommands.TryDispatch(_dbContext, current!, TorrentStateCommands.Park, destination);
+            if (command == null) return;
+            using var failure = FailureObservation.Begin();
+            bool accepted;
+            try
+            {
+                accepted = await client.SetCategoryAsync([expected.Hash], destination, token);
+            }
+            catch
+            {
+                TorrentStateCommands.RecordOutcome(_dbContext, command, "uncertain");
+                throw;
+            }
+            TorrentStateCommands.RecordOutcome(_dbContext, command, accepted ? "awaiting-observation"
+                : TorrentStateCommands.IsDefinitiveRejection(failure.Failure) ? "rejected" : "uncertain");
+            if (!accepted) throw new IOException("The client did not confirm the category update.");
             await FinishParkingAsync(instance, arr, expected.ClientInstanceId, expected.Hash, receipt, queue, token);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -182,10 +197,11 @@ public partial class ArrImportService
             try
             {
                 var receipt = FailedTorrentReceipt.Parse(row.Data);
+                var observedAt = DateTime.UtcNow.Ticks;
                 var current = await ReadParkingTorrentAsync(clientId, hash, budget.Token);
                 if (current?.IsAutomationExcluded() == true || receipt.Stage == "moving" && current?.Category == receipt.Source) continue;
-                if (current == null || !FreeSpacePauseGuard.TryEnter(_dbContext, current, out var pauseLease)) continue;
-                using var locked = pauseLease;
+                if (current == null) continue;
+                TorrentStateCommands.Reconcile(_dbContext, current, observedAt, TorrentStateCommands.Park);
                 using var queue = OpenParkingQueue(arr);
                 await FinishParkingAsync(instance, arr, clientId, hash, receipt, queue, budget.Token);
             }
@@ -212,8 +228,10 @@ public partial class ArrImportService
             SavePath = receipt.SavePath,
             ContentPath = receipt.ContentPath
         };
+        var observedAt = DateTime.UtcNow.Ticks;
         var current = await ReadParkingTorrentAsync(clientId, hash, ct);
         if (current != null && (current.IsAutomationExcluded() || FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current))) return;
+        if (current != null) TorrentStateCommands.Reconcile(_dbContext, current, observedAt, TorrentStateCommands.Park);
         var settings = _config.GetTorrentClient(clientId);
         if (!SameParkingPayload(expected, current) || current!.Category != receipt.Destination
             || settings == null || ParkingClientIdentity(settings) != receipt.ClientHost

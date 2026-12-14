@@ -160,6 +160,16 @@ public static class MaintenanceRecovery
     public static async Task<bool> RequestAsync(TorrentarrDbContext db, ITorrentClient client, TorrentInfo torrent, string kind, ErrorRecoveryConfig cfg, CancellationToken ct)
         => (await RequestWithResultAsync(db, client, torrent, kind, cfg, ct)).Success;
 
+    internal static bool HasPendingRecheck(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        var prefix = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:");
+        return db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix)).Select(s => s.Data).AsEnumerable()
+            .Select(data => Newtonsoft.Json.JsonConvert.DeserializeObject<RecoveryIncident>(data))
+            .Any(s => s is { Stage: "requested" or "checking", RequestedAt: not null, CompletedAt: null }
+                && s.AddedOn == torrent.AddedOn
+                && DateTimeOffset.UtcNow < (s.RequestExpiresAt ?? s.RequestedAt.Value.AddHours(1)));
+    }
+
     public static async Task<SafeDeletionResult> RequestWithResultAsync(TorrentarrDbContext db, ITorrentClient client, TorrentInfo torrent, string kind, ErrorRecoveryConfig cfg, CancellationToken ct)
     {
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:" + kind);
@@ -178,7 +188,8 @@ public static class MaintenanceRecovery
                 .Select(s => Newtonsoft.Json.JsonConvert.DeserializeObject<RecoveryIncident>(s.Data))
                 .Any(s => s is { Stage: "requested" or "checking", CompletedAt: null, RequestedAt: not null }
                     && DateTimeOffset.UtcNow < (s.RequestExpiresAt ?? s.RequestedAt.Value.AddHours(1)));
-            if (active || state.Stage is "requested" or "checking" or "unconfirmed")
+            if (active || TorrentStateCommands.PendingCommand(db, torrent) != null
+                || state.Stage is "requested" or "checking" or "unconfirmed")
                 return new(false, true, 0, "Recheck deferred: a recovery claim is active or its outcome is unconfirmed.", Deferred: true);
             if (!client.Capabilities.Recheck)
                 return new(false, true, 0, "Recheck deferred: this client does not support rechecks.", Deferred: true);

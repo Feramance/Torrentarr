@@ -79,8 +79,6 @@ public partial class ArrImportService
             using var configuration = _config.BeginOperation();
             using var processing = ConfigMutationGuard.EnterProcessing();
             if (!_config.IsOperationCurrent()) return;
-            if (!FreeSpacePauseGuard.TryEnter(_dbContext, torrent, out var pauseLease)) return;
-            using var locked = pauseLease;
             var raw = await ReadParkingReceiptAsync(key, ct);
             var action = raw == null ? null : JsonConvert.DeserializeObject<StalledQueueAction>(raw);
             if (action == null || action.AddedOn != torrent.AddedOn || action.Stage == "done") return;
@@ -126,9 +124,18 @@ public partial class ArrImportService
                 if (rows.Length == 0) break;
 
                 var row = rows[0];
-                action = action with { InFlightRow = row.Id };
-                if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;
-                raw = JsonConvert.SerializeObject(action);
+                // Commit the queue-only intent and recheck storage evidence in the
+                // same short transaction. The Arr request never holds a database writer.
+                // Its own InFlightRow receipt protects against duplicate blocklisting.
+                await using (var rowTransaction = await _dbContext.Database.BeginTransactionAsync(ct))
+                {
+                    if (!removed && (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current!)
+                        || TorrentStateCommands.PendingCommand(_dbContext, current!) != null)) return;
+                    action = action with { InFlightRow = row.Id };
+                    if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;
+                    raw = JsonConvert.SerializeObject(action);
+                    await rowTransaction.CommitAsync(ct);
+                }
                 try
                 {
                     if (!await queue.Remove(row.Id, true, ct))

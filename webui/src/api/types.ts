@@ -817,6 +817,7 @@ export interface MaintenanceStatus {
   }[];
   running: boolean;
   currentRun?: MaintenanceRunSummary;
+  currentRuns?: MaintenanceRunSummary[];
   lastRun?: MaintenanceRunSummary;
   armed: Record<string, boolean>;
   armedOperations: Record<string, MaintenanceOperation[]>;

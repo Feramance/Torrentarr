@@ -99,6 +99,12 @@ public sealed class SharedStorageTests : IDisposable
         var service = new FixtureService(_config, _registry.Object, _db, _disks);
         var categories = new HashSet<string> { "movies" };
         (await service.ProcessScheduledAsync(categories, schedule)).Paused.Should().Be(2);
+        // A new incarnation can be paused at the next due pass. An acknowledged but
+        // unobserved pause of the same download should not be sent again every scan.
+        var firstTorrent = (await first.Object.GetTorrentsAsync()).Single();
+        var secondTorrent = (await second.Object.GetTorrentsAsync()).Single();
+        firstTorrent.AddedOn += 10;
+        secondTorrent.AddedOn += 10;
         clock.Now += TimeSpan.FromSeconds(60);
         (await service.ProcessScheduledAsync(categories, schedule)).Paused.Should().Be(shared ? 2 : 1);
         clock.Now += TimeSpan.FromSeconds(30);

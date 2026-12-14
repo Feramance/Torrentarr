@@ -5,6 +5,7 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -185,12 +186,41 @@ public class FreeSpaceService(
             return new(0, 0, 0, false);
         }
         var inventory = await FreeSpaceInventory.ReadAsync(config, registry, logger, cancellationToken);
+        // A confirmed resume is reconciled before its commitment is released. Preserve
+        // the command evidence if updating its pause markers or timestamp fails.
+        foreach (var item in inventory.Torrents)
+        {
+            var pendingCommand = TorrentStateCommands.PendingCommand(db, item.Torrent);
+            if (pendingCommand is { Kind: TorrentStateCommands.Resume }
+                && TorrentStateCommands.CanObserveOutcome(pendingCommand, item.ObservationStartedAt)
+                && TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(item.Torrent.State))
+            {
+                try
+                {
+                    var current = await ReadCurrentAsync(item, cancellationToken);
+                    if (current == null || !TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(current.Torrent.State)) continue;
+                    await FinishResumeAsync(current, cancellationToken);
+                    if (OwnsRoutinePause(current))
+                        MaintenancePersistence.Write(db, MaintenancePersistence.Key(current.InstanceName, current.Torrent.Hash, "routine-pause"), new PauseOwnership());
+                    TorrentStateCommands.Reconcile(db, current.Torrent, item.ObservationStartedAt, TorrentStateCommands.Resume);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogWarning(ex, "FreeSpace: [{Client}] Resume observed but pause evidence could not be reconciled for {Hash}",
+                        item.InstanceName, item.Torrent.Hash);
+                }
+            }
+            else
+                TorrentStateCommands.Reconcile(db, item.Torrent, item.ObservationStartedAt);
+        }
+        TorrentStateCommands.ReconcileAbsent(db, inventory);
         var assignments = inventory.Torrents.Select(item => (Item: item, Monitor: Match(item, monitors))).ToList();
         if (schedule != null && inventory.Complete)
             await RestoreLegacyClaimsAsync(assignments.Where(a => a.Monitor != null).Select(a => a.Item), cancellationToken);
         var allocationComplete = inventory.Complete && assignments.All(a => a.Monitor != null
             || !TorrentPolicyHelper.IsFreeSpaceDownloadState(a.Item.Torrent.State)
-            || TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(a.Item.Torrent.State));
+            || TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(a.Item.Torrent.State)
+                && TorrentStateCommands.PendingCommand(db, a.Item.Torrent) == null);
         if (!allocationComplete) logger.LogWarning("FreeSpace: unresolved download locations; automatic resumes withheld");
         static string Key(Monitor m) => m.Space?.Identity ?? $"unavailable:{m.Client}:{m.Config.Path}";
         int paused = 0, resumed = 0;
@@ -218,12 +248,15 @@ public class FreeSpaceService(
                     && (owner != null && managedCategories.Contains(owner)
                         || string.IsNullOrEmpty(item.Torrent.Category) && managedCategories.Contains(""));
             }
-            foreach (var item in items.Where(i => !Managed(i) && TorrentPolicyHelper.IsFreeSpaceDownloadState(i.Torrent.State)
-                && !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(i.Torrent.State))) Reserve(Math.Max(0, item.Torrent.AmountLeft));
+            var pending = items.ToDictionary(i => i, i => TorrentStateCommands.PendingCommand(db, i.Torrent));
+            foreach (var item in items.Where(i => !Managed(i) && (pending[i] != null
+                || TorrentPolicyHelper.IsFreeSpaceDownloadState(i.Torrent.State)
+                    && !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(i.Torrent.State)))) Reserve(Math.Max(0, item.Torrent.AmountLeft));
 
             var safe = rows.All(m => m.Space != null) && allocationComplete;
             var capacityBlocked = false;
             var actionFailed = false;
+            var allocationUncertain = false;
             var resumes = new List<(FreeSpaceTorrent Item, Func<Task> Run)>();
             var managed = items.Where(Managed).ToArray();
             var urgent = new Dictionary<FreeSpaceTorrent, DateTimeOffset>();
@@ -247,10 +280,11 @@ public class FreeSpaceService(
                     }
             }
 
-            var ordered = urgent.Count == 0 ? managed.OrderBy(i => i.Torrent.AddedOn)
-                : managed.OrderBy(i => !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(i.Torrent.State) ? 0
-                        : urgent.ContainsKey(i) ? 1 : 2)
-                    .ThenBy(i => urgent.GetValueOrDefault(i)).ThenBy(i => i.Torrent.AddedOn);
+            // Pending commands can still consume storage. Account for them before allocating new resumes.
+            var ordered = managed.OrderBy(i => pending[i] != null ? 0 : 1)
+                .ThenBy(i => urgent.Count == 0 ? 0 : !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(i.Torrent.State) ? 0
+                    : urgent.ContainsKey(i) ? 1 : 2)
+                .ThenBy(i => urgent.GetValueOrDefault(i)).ThenBy(i => i.Torrent.AddedOn);
             foreach (var item in ordered)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -260,14 +294,34 @@ public class FreeSpaceService(
                 try
                 {
                     var torrent = item.Torrent;
-                    if (!FreeSpacePauseGuard.TryEnter(db, torrent, out var pauseLease))
-                        throw new IOException("A stall action is using this torrent's free-space lock.");
-                    using var lease = pauseLease;
+                    var download = TorrentPolicyHelper.IsFreeSpaceDownloadState(torrent.State);
+                    var stopped = TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(torrent.State);
+                    var needed = Math.Max(0, torrent.AmountLeft);
+                    var fits = rows[0].Space != null && remaining > needed;
+
+                    var retryInterval = config.GetTorrentClient(item.InstanceName)!.TorrentScanIntervalSeconds;
+                    var retry = pending[item] is { } prior && download
+                        && TorrentStateCommands.CanRetry(prior, stopped ? TorrentStateCommands.Resume : TorrentStateCommands.Pause,
+                            item.ObservationStartedAt, retryInterval)
+                        && (stopped ? fits && safe : !fits);
+                    if (pending[item] != null && !retry)
+                    {
+                        // Include outstanding downloads even during a transient recheck or a
+                        // category change. No other torrent is affected if the budget covers it.
+                        Reserve(needed);
+                        if (!fits)
+                        {
+                            safe = false;
+                            allocationUncertain = true;
+                            resumesWithheld = true;
+                        }
+                        logger.LogDebug("FreeSpace: [{Client}] Awaiting reconciliation of {Action} for {Hash}",
+                            item.InstanceName, pending[item]!.Kind, torrent.Hash);
+                        continue;
+                    }
                     await RetireOldClaimAsync(item, cancellationToken);
                     var marked = await HasMarker(item, cancellationToken);
                     var claim = marked ? FreeSpacePauseGuard.Read(db, torrent) : new PauseOwnership();
-                    var download = TorrentPolicyHelper.IsFreeSpaceDownloadState(torrent.State);
-                    var stopped = TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(torrent.State);
                     logger.LogInformation("FreeSpace: [{Client}] Evaluating [{Name}] ({Hash}): state={State}, marker={Marked}, remaining={Remaining}, needed={Needed}, resumesAllowed={Safe}",
                         item.InstanceName, torrent.Name, torrent.Hash, torrent.State, marked, remaining, torrent.AmountLeft, safe);
                     operation = "reconcile pause marker";
@@ -289,8 +343,6 @@ public class FreeSpaceService(
                         continue;
                     }
                     if (stopped && marked) ClaimPause(item, observedStopped: true);
-                    var needed = Math.Max(0, torrent.AmountLeft);
-                    var fits = rows[0].Space != null && remaining > needed;
                     // A client snapshot can still look stalled while a previously accepted pause takes effect.
                     // Keep the claim until the download actually runs again or a managed resume succeeds.
                     if (!stopped && marked && fits)
@@ -314,12 +366,68 @@ public class FreeSpaceService(
                             resumesWithheld = true;
                             continue;
                         }
-                        if (!await HasClientMarker(current, cancellationToken)) await SetMarker(current, true, cancellationToken);
-                        ClaimPause(current, observedStopped: false);
-                        await FreeSpaceInventory.PauseAndRollbackMarkerAsync(current.Client, torrent.Hash,
-                            () => claim.Owned ? Task.CompletedTask : ClearPauseAsync(current, CancellationToken.None), cancellationToken);
+                        var command = TorrentStateCommands.TryDispatch(db, current.Torrent, TorrentStateCommands.Pause,
+                            observationStartedAt: current.ObservationStartedAt, retryIntervalSeconds: retryInterval);
+                        if (command == null)
+                        {
+                            Reserve(needed);
+                            safe = false;
+                            allocationUncertain = true;
+                            resumesWithheld = true;
+                            continue;
+                        }
+                        using var failure = FailureObservation.Begin();
+                        var sent = false;
+                        try
+                        {
+                            if (!await HasClientMarker(current, cancellationToken)) await SetMarker(current, true, cancellationToken);
+                            ClaimPause(current, observedStopped: false);
+                            if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
+                            {
+                                TorrentStateCommands.RecordOutcome(db, command, "superseded");
+                                if (!claim.Owned) await ClearPauseAsync(current, CancellationToken.None);
+                                Reserve(needed);
+                                safe = false;
+                                resumesWithheld = true;
+                                continue;
+                            }
+                            sent = true;
+                            if (!await current.Client.PauseTorrentAsync(torrent.Hash, cancellationToken))
+                            {
+                                if (TorrentStateCommands.IsDefinitiveRejection(failure.Failure))
+                                {
+                                    TorrentStateCommands.RecordOutcome(db, command, "rejected");
+                                    if (!claim.Owned) await ClearPauseAsync(current, CancellationToken.None);
+                                }
+                                else TorrentStateCommands.RecordOutcome(db, command, "uncertain");
+                                throw new IOException("Torrent client did not confirm free-space pause.");
+                            }
+                            TorrentStateCommands.RecordOutcome(db, command, "awaiting-observation");
+                        }
+                        catch (Exception ex)
+                        {
+                            // If dispatch or persistence failed, do not erase the recorded intent.
+                            // The next observation can reconcile it without assuming a rejection.
+                            TorrentStateCommands.RecordOutcome(db, command, sent && ex is not MutationNotDispatchedException ? "uncertain" : "not-dispatched");
+                            throw;
+                        }
                         paused++;
                         logger.LogInformation("FreeSpace: [{Client}] Paused {Hash}: insufficient available storage", item.InstanceName, torrent.Hash);
+                        // An acknowledgement is not proof of a stopped download. Keep its
+                        // allocation until an observation after the request confirms it.
+                        var observed = await ReadCurrentAsync(current, cancellationToken);
+                        if (observed != null && TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(observed.Torrent.State))
+                        {
+                            ClaimPause(observed, observedStopped: true);
+                            TorrentStateCommands.Reconcile(db, observed.Torrent, observed.ObservationStartedAt, TorrentStateCommands.Pause);
+                        }
+                        else
+                        {
+                            Reserve(needed);
+                            safe = false;
+                            allocationUncertain = true;
+                            resumesWithheld = true;
+                        }
                     }
                     else if (fits && (!stopped || safe))
                     {
@@ -328,9 +436,6 @@ public class FreeSpaceService(
                         {
                             async Task ResumeAsync()
                             {
-                                if (!FreeSpacePauseGuard.TryEnter(db, torrent, out var resumeLease))
-                                    throw new IOException("A stall action is using this torrent's free-space lock.");
-                                using var locked = resumeLease;
                                 var fresh = await ReadCurrentAsync(item, cancellationToken);
                                 if (fresh == null || !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(fresh.Torrent.State)
                                     || fresh.Torrent.AmountLeft != torrent.AmountLeft
@@ -355,10 +460,32 @@ public class FreeSpaceService(
                                     }
                                 }
                                 if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
-                                await FreeSpaceInventory.ResumeAndClearMarkerAsync(item.Client, torrent.Hash,
-                                    () => ClearClientMarkerAsync(fresh, CancellationToken.None), cancellationToken);
-                                if (routineOwned)
-                                    MaintenancePersistence.Write(db, MaintenancePersistence.Key(item.InstanceName, torrent.Hash, "routine-pause"), new PauseOwnership());
+                                var command = TorrentStateCommands.TryDispatch(db, current, TorrentStateCommands.Resume,
+                                    observationStartedAt: fresh.ObservationStartedAt, retryIntervalSeconds: retryInterval);
+                                if (command == null)
+                                {
+                                    resumesWithheld = true;
+                                    logger.LogDebug("FreeSpace: [{Client}] Resume superseded by another state action for {Hash}",
+                                        item.InstanceName, torrent.Hash);
+                                    return;
+                                }
+                                using var failure = FailureObservation.Begin();
+                                try
+                                {
+                                    if (!await item.Client.ResumeTorrentAsync(torrent.Hash, cancellationToken))
+                                    {
+                                        TorrentStateCommands.RecordOutcome(db, command,
+                                            TorrentStateCommands.IsDefinitiveRejection(failure.Failure) ? "rejected" : "uncertain");
+                                        throw new IOException("Torrent client did not confirm free-space resume.");
+                                    }
+                                    TorrentStateCommands.RecordOutcome(db, command, "awaiting-observation");
+                                    // Preserve all pause reasons until a later inventory confirms the download is active.
+                                }
+                                catch (Exception ex)
+                                {
+                                    TorrentStateCommands.RecordOutcome(db, command, ex is MutationNotDispatchedException ? "not-dispatched" : "uncertain");
+                                    throw;
+                                }
                                 resumed++;
                                 logger.LogInformation("FreeSpace: [{Client}] Resumed {Hash}: storage allocation permits download", item.InstanceName, torrent.Hash);
                             }
@@ -395,6 +522,7 @@ public class FreeSpaceService(
                 : !inventory.Complete ? "A torrent client's inventory is unavailable; resumes withheld."
                 : !allocationComplete ? "An active download's storage path could not be matched; resumes withheld."
                 : actionFailed ? "A client action or marker update failed; resumes withheld."
+                : allocationUncertain ? "A pending pause-state reconciliation prevents a safe allocation."
                 : capacityBlocked || remaining < 0 ? "Remaining downloads exceed the space available above the reserve."
                 : null;
             foreach (var row in rows)
@@ -421,13 +549,14 @@ public class FreeSpaceService(
     private static async Task<FreeSpaceTorrent?> ReadCurrentAsync(FreeSpaceTorrent item, CancellationToken ct)
     {
         var inspected = item.Torrent;
+        var observedAt = DateTime.UtcNow.Ticks;
         var current = await item.Client.GetTorrentAsync(inspected.Hash, ct);
         if (current == null || current.AddedOn != inspected.AddedOn || current.Category != inspected.Category
             || !current.Hash.Equals(inspected.Hash, StringComparison.OrdinalIgnoreCase)
             || current.SavePath != inspected.SavePath || current.ContentPath != inspected.ContentPath
             || current.IsAutomationExcluded()) return null;
         current.ClientInstanceId = item.InstanceName;
-        return item with { Torrent = current };
+        return item with { Torrent = current, ObservationStartedAt = observedAt };
     }
 
     private bool OwnsRoutinePause(FreeSpaceTorrent item)
@@ -513,22 +642,15 @@ public class FreeSpaceService(
         var directory = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "logs");
         try
         {
-            var deferred = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (candidates.Count > 0 && Directory.Exists(directory))
                 foreach (var item in LegacyFreeSpacePauses.Find(LegacyFreeSpacePauses.ReadLogs(directory), candidates, ct))
                 {
-                    if (!FreeSpacePauseGuard.TryEnter(db, item.Torrent, out var pauseLease))
-                    {
-                        deferred.Add(item.InstanceName);
-                        continue;
-                    }
-                    using var locked = pauseLease;
                     var current = await ReadCurrentAsync(item, ct);
                     if (current == null || !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(current.Torrent.State)) continue;
                     ClaimPause(current, observedStopped: true);
                     logger.LogInformation("FreeSpace: [{Client}] Restored verified legacy pause ownership for {Hash}", item.InstanceName, item.Torrent.Hash);
                 }
-            foreach (var group in groups.Where(group => !deferred.Contains(group.Key)))
+            foreach (var group in groups)
                 MaintenancePersistence.Write(db, MaintenancePersistence.Key(group.Key, "", "legacy-storage-pause-reviewed"), new PauseOwnership { Owned = true });
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

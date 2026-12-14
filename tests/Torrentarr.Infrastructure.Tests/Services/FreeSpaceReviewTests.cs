@@ -15,6 +15,98 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class FreeSpaceReviewTests : IDisposable
 {
+    [Fact]
+    public async Task ReceiptRetentionKeepsUncertainAndRecentCommands()
+    {
+        var now = DateTimeOffset.UtcNow;
+        foreach (var (key, stage, receiptAge) in new[]
+        {
+            ("old|state-command", "confirmed", 8),
+            ("pending|state-command", "uncertain", 8),
+            ("recent|state-command", "confirmed", 1),
+            ("tag|tag-command:TORRENTARR-EXAMPLE", "confirmed", 8),
+            ("unrelated|free-space-pause", "confirmed", 8)
+        })
+            MaintenancePersistence.Write(_db, key, new { Stage = stage, RecordedAt = now.AddDays(-receiptAge).UtcTicks });
+
+        (await ArrActivityCollector.PruneCommandReceiptsAsync(_db, now)).Should().Be(2);
+        _db.MaintenanceState.Select(row => row.Key).Should().BeEquivalentTo(
+            "pending|state-command", "recent|state-command", "unrelated|free-space-pause");
+    }
+
+    [Fact]
+    public async Task RoutineResumeDefersToStorageAndKeepsOwnershipUntilObserved()
+    {
+        var torrent = new TorrentInfo { Hash = "owned", ClientInstanceId = "one", AddedOn = 1, State = "pausedDL" };
+        var client = Client("one", true, torrent);
+        client.Setup(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var routineKey = MaintenancePersistence.Key("one", torrent.Hash, "routine-pause");
+        var storageKey = FreeSpacePauseGuard.Key(torrent);
+        var ownership = new PauseOwnership { Owned = true, AddedOn = 1 };
+        MaintenancePersistence.Write(_db, routineKey, ownership);
+        MaintenancePersistence.Write(_db, storageKey, ownership);
+
+        (await TorrentStateCommands.SetRunningAsync(_db, client.Object, torrent, true, DateTime.UtcNow.Ticks, default)).Should().BeFalse();
+        client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        MaintenancePersistence.Write(_db, storageKey, new PauseOwnership());
+
+        (await TorrentStateCommands.SetRunningAsync(_db, client.Object, torrent, true, DateTime.UtcNow.Ticks, default)).Should().BeTrue();
+        MaintenancePersistence.Read<PauseOwnership>(_db, routineKey).Owned.Should().BeTrue();
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().NotBeNull();
+
+        torrent.State = "downloading";
+        TorrentStateCommands.Reconcile(_db, torrent, DateTime.UtcNow.Ticks, nonStorageOnly: true);
+        MaintenancePersistence.Read<PauseOwnership>(_db, routineKey).Owned.Should().BeFalse();
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task RecheckAndOrdinaryStateChangesDeferOnlyIncompatibleDispatch()
+    {
+        var torrent = new TorrentInfo { Hash = "checking", ClientInstanceId = "one", AddedOn = 1, State = "pausedDL" };
+        var client = Client("one", true, torrent);
+        client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var previouslySent = TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.RoutinePause);
+        Assert.NotNull(previouslySent);
+
+        var first = await MaintenanceRecovery.RequestWithResultAsync(_db, client.Object, torrent, "ErrorRecovery", new(), default);
+        first.Deferred.Should().BeTrue();
+        client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+
+        TorrentStateCommands.RecordOutcome(_db, previouslySent, "confirmed");
+        (await MaintenanceRecovery.RequestWithResultAsync(_db, client.Object, torrent, "ErrorRecovery", new(), default))
+            .Success.Should().BeTrue();
+        TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Park).Should().BeNull();
+        TorrentStateCommands.TryDispatch(_db,
+            new TorrentInfo { ClientInstanceId = "one", Hash = "unrelated", AddedOn = 1 }, TorrentStateCommands.Park)
+            .Should().NotBeNull();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PlacementBlocksAnIncompatibleCommandUntilFreshTargetIsObserved(bool category)
+    {
+        var torrent = new TorrentInfo { Hash = "moving", ClientInstanceId = "one", AddedOn = 1, State = "downloading" };
+        var client = Client("one", true, torrent);
+        client.Setup(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "new", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        client.Setup(c => c.SetAutomaticManagementAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var target = category ? "new" : null;
+
+        var result = await TorrentStateCommands.ChangePlacementAsync(_db, _config, client.Object, torrent, target, DateTime.UtcNow.Ticks, default);
+        result.Success.Should().BeTrue();
+        TorrentStateCommands.PendingCommand(_db, torrent)?.Stage.Should().Be("awaiting-observation");
+        TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Delete).Should().BeNull();
+        if (category) torrent.Category = target!;
+        else torrent.AutoManaged = true;
+        torrent.State = "moving";
+        TorrentStateCommands.Reconcile(_db, torrent, DateTime.UtcNow.Ticks, nonStorageOnly: true);
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().NotBeNull();
+        torrent.State = "downloading";
+        TorrentStateCommands.Reconcile(_db, torrent, DateTime.UtcNow.Ticks, nonStorageOnly: true);
+        TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Delete).Should().NotBeNull();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -117,23 +209,170 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
     private FreeSpaceService Service() => new(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db);
 
+    [Theory]
+    [InlineData("dispatching", false)]
+    [InlineData("uncertain", true)]
+    [InlineData("awaiting-observation", true)]
+    public void RetryWaitsForLocalDispatchToFinish(string stage, bool canRetry)
+    {
+        var torrent = new TorrentInfo { ClientInstanceId = "one", Hash = "retry", AddedOn = 1, State = "downloading" };
+        var first = TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Pause)!;
+        MaintenancePersistence.Write(_db, first.Key, first.Receipt with
+        {
+            Stage = stage,
+            RecordedAt = DateTime.UtcNow.AddMinutes(-2).Ticks
+        });
+
+        var retry = TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Pause,
+            observationStartedAt: DateTime.UtcNow.Ticks);
+        (retry != null).Should().Be(canRetry);
+    }
+
     [Fact]
-    public void FreeSpaceAndStallActionsCannotHoldTheSameDatabaseLock()
+    public void SameIncarnationNeedsAnObservationAfterTransportEnded()
+    {
+        var torrent = new TorrentInfo { ClientInstanceId = "one", Hash = "early", AddedOn = 1, State = "downloading" };
+        var first = TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Pause)!;
+        var started = first.Receipt with { RecordedAt = DateTime.UtcNow.AddSeconds(-10).Ticks };
+        MaintenancePersistence.Write(_db, first.Key, started);
+
+        torrent.State = "stoppedDL";
+        var early = started.RecordedAt + TimeSpan.TicksPerSecond;
+        TorrentStateCommands.Reconcile(_db, torrent, early);
+        TorrentStateCommands.PendingCommand(_db, torrent)?.Stage.Should().Be("dispatching");
+
+        TorrentStateCommands.RecordOutcome(_db, first with { Receipt = started }, "awaiting-observation");
+        TorrentStateCommands.Reconcile(_db, torrent, early);
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().NotBeNull();
+        TorrentStateCommands.Reconcile(_db, torrent, DateTime.UtcNow.Ticks);
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void InterruptedCommandCanSettleWhenOriginalIncarnationDisappears(bool absent)
+    {
+        var torrent = new TorrentInfo { ClientInstanceId = "one", Hash = "old", AddedOn = 1 };
+        var first = TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Delete)!;
+        var observedAt = first.Receipt.RecordedAt + 1;
+        if (absent)
+        {
+            var inventory = new FreeSpaceInventory();
+            inventory.ObservedClients["one"] = observedAt;
+            TorrentStateCommands.ReconcileAbsent(_db, inventory);
+        }
+        else
+        {
+            var replacement = new TorrentInfo { ClientInstanceId = "one", Hash = "old", AddedOn = 2 };
+            TorrentStateCommands.Reconcile(_db, replacement, observedAt);
+        }
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
+    }
+
+    [Fact]
+    public void StaleIncarnationCannotReplaceOrSettleNewerDispatch()
+    {
+        var current = new TorrentInfo { ClientInstanceId = "one", Hash = "shared", AddedOn = 2 };
+        var stale = new TorrentInfo { ClientInstanceId = "one", Hash = "shared", AddedOn = 1 };
+        var command = TorrentStateCommands.TryDispatch(_db, current, TorrentStateCommands.Delete)!;
+        var observedAt = command.Receipt.RecordedAt + 1;
+
+        TorrentStateCommands.Reconcile(_db, stale, observedAt);
+        TorrentStateCommands.PendingCommand(_db, current).Should().NotBeNull();
+        TorrentStateCommands.TryDispatch(_db, stale, TorrentStateCommands.Delete,
+            observationStartedAt: observedAt).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task ReloadRejectedBeforeDispatchReleasesRoutinePauseClaim()
+    {
+        var torrent = new TorrentInfo { ClientInstanceId = "one", Hash = "shared", AddedOn = 1 };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new Torrentarr.Infrastructure.Http.MutationNotDispatchedException("Configuration changed."));
+
+        await Assert.ThrowsAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>(() =>
+            TorrentStateCommands.SetRunningAsync(_db, client.Object, torrent, false, DateTime.UtcNow.Ticks,
+                CancellationToken.None, ownRoutinePause: true));
+
+        Assert.Null(TorrentStateCommands.PendingCommand(_db, torrent));
+        Assert.False(MaintenancePersistence.Read<PauseOwnership>(
+            _db, MaintenancePersistence.Key("one", "shared", "routine-pause")).Owned);
+        Assert.NotNull(TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Delete));
+    }
+
+    [Fact]
+    public void ConflictingDispatchIsRecordedWithoutProcessOwnedTorrentLocks()
     {
         var directory = Directory.CreateTempSubdirectory();
         try
         {
             var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
-                .UseSqlite($"Data Source={Path.Combine(directory.FullName, "torrentarr.db")}").Options;
+                .UseSqlite($"Data Source={Path.Combine(directory.FullName, "torrentarr.db")};Pooling=False").Options;
             using var host = new TorrentarrDbContext(options);
             using var worker = new TorrentarrDbContext(options);
-            var torrent = new TorrentInfo { ClientInstanceId = "qBit", Hash = "abc" };
-            var workerTorrent = new TorrentInfo { ClientInstanceId = "QBIT", Hash = "ABC" };
-            Assert.True(FreeSpacePauseGuard.TryEnter(host, torrent, out var hostLease));
-            using (hostLease)
-                Assert.False(FreeSpacePauseGuard.TryEnter(worker, workerTorrent, out _));
-            Assert.True(FreeSpacePauseGuard.TryEnter(worker, workerTorrent, out var workerLease));
-            workerLease?.Dispose();
+            host.Database.EnsureCreated();
+            var torrent = new TorrentInfo { ClientInstanceId = "qBit", Hash = "abc", AddedOn = 1, State = "downloading" };
+            var workerTorrent = new TorrentInfo { ClientInstanceId = "QBIT", Hash = "ABC", AddedOn = 1 };
+            var pause = TorrentStateCommands.TryDispatch(host, torrent, TorrentStateCommands.Pause);
+            Assert.NotNull(pause);
+            Assert.Null(TorrentStateCommands.TryDispatch(worker, workerTorrent, TorrentStateCommands.Remove));
+            Assert.NotNull(TorrentStateCommands.TryDispatch(worker,
+                new TorrentInfo { ClientInstanceId = "QBIT", Hash = "unrelated", AddedOn = 1 }, TorrentStateCommands.Remove));
+            TorrentStateCommands.RecordOutcome(host, pause!, "awaiting-observation");
+            torrent.State = "stoppedDL";
+            TorrentStateCommands.Reconcile(worker, torrent, DateTime.UtcNow.Ticks);
+            Assert.Null(TorrentStateCommands.PendingCommand(host, torrent));
+            Assert.Empty(directory.GetFiles("*.lock"));
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("downloading", 20, 1)]
+    [InlineData("stoppedDL", 20, 1)]
+    [InlineData("downloading", 100, 0)]
+    public async Task PendingCommand_OnlyWithholdsOtherResumesWhenCapacityCannotBeReserved(
+        string state, long bytes, int expectedResumes)
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={Path.Combine(directory.FullName, "torrentarr.db")};Pooling=False").Options;
+            using var db = new TorrentarrDbContext(options);
+            using var worker = new TorrentarrDbContext(options);
+            db.Database.EnsureCreated();
+            var busy = new TorrentInfo
+            {
+                Hash = "busy",
+                ClientInstanceId = "one",
+                AddedOn = 1,
+                Category = "movies",
+                State = state,
+                AmountLeft = bytes
+            };
+            var candidate = new TorrentInfo
+            {
+                Hash = "candidate",
+                ClientInstanceId = "one",
+                AddedOn = 2,
+                Category = "movies",
+                State = "stoppedDL",
+                AmountLeft = 10,
+                Tags = TorrentTags.FreeSpacePaused
+            };
+            var client = Client("one", true, busy, candidate);
+            SetLimit("10");
+            var service = new SharedDiskService(_config, _registry.Object, db, "other");
+            Assert.NotNull(TorrentStateCommands.TryDispatch(worker, busy, TorrentStateCommands.Remove));
+            var result = await service.ProcessAsync(new HashSet<string> { "movies" });
+            result.Resumed.Should().Be(expectedResumes);
+            client.Verify(c => c.ResumeTorrentAsync("candidate", It.IsAny<CancellationToken>()), Times.Exactly(expectedResumes));
+            client.Verify(c => c.ResumeTorrentAsync("busy", It.IsAny<CancellationToken>()), Times.Never);
+            client.Verify(c => c.PauseTorrentAsync("busy", It.IsAny<CancellationToken>()), Times.Never);
+            Assert.Empty(directory.GetFiles("*.lock"));
         }
         finally { directory.Delete(recursive: true); }
     }
@@ -277,6 +516,9 @@ public sealed class FreeSpaceReviewTests : IDisposable
         torrent.State = "pausedDL";
         SetLimit("1");
         (await Resume()).Should().BeTrue();
+        (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).FreeSpacePaused.Should().BeTrue();
+        torrent.State = "downloading";
+        (await Resume()).Should().BeFalse();
         (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).FreeSpacePaused.Should().BeFalse();
         client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
         client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
@@ -328,6 +570,39 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     [Fact]
+    public async Task AcknowledgedPause_DoesNotReleaseCapacityUntilStoppedStateIsObserved()
+    {
+        var candidate = new TorrentInfo { Hash = "candidate", AddedOn = 1, State = "stoppedDL", Category = "movies", AmountLeft = 10, Tags = TorrentTags.FreeSpacePaused };
+        var active = new TorrentInfo { Hash = "active", AddedOn = 2, State = "downloading", Category = "movies", AmountLeft = 90 };
+        var client = Client("one", true, candidate, active);
+        SetLimit("10");
+        var service = new SharedDiskService(_config, _registry.Object, _db, "other");
+        var categories = new HashSet<string> { "movies" };
+        var first = await service.ProcessAsync(categories);
+        first.Paused.Should().Be(1);
+        first.Resumed.Should().Be(0);
+        active.State = "stoppedDL";
+        var second = await service.ProcessAsync(categories);
+        second.Resumed.Should().Be(1);
+        client.Verify(c => c.ResumeTorrentAsync("candidate", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task UnobservedResume_RetainsAllocationAcrossPasses()
+    {
+        var first = new TorrentInfo { Hash = "first", AddedOn = 1, State = "stoppedDL", Category = "movies", AmountLeft = 60, Tags = TorrentTags.FreeSpacePaused };
+        var second = new TorrentInfo { Hash = "second", AddedOn = 2, State = "stoppedDL", Category = "movies", AmountLeft = 60, Tags = TorrentTags.FreeSpacePaused };
+        var client = Client("one", true, first, second);
+        SetLimit("10");
+        var service = new SharedDiskService(_config, _registry.Object, _db, "other");
+        var categories = new HashSet<string> { "movies" };
+        (await service.ProcessAsync(categories)).Resumed.Should().Be(1);
+        (await service.ProcessAsync(categories)).Resumed.Should().Be(0);
+        client.Verify(c => c.ResumeTorrentAsync("first", It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.ResumeTorrentAsync("second", It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
     public async Task FailedProtectivePause_DiscardsEarlierPlannedResume()
     {
         var paused = new TorrentInfo { Hash = "paused", State = "pausedDL", Category = "movies", Tags = "qBitrr-free_space_paused", AmountLeft = 1, AddedOn = 1 };
@@ -371,11 +646,9 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     [Theory]
-    [InlineData(true, true)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(false, false)]
-    public async Task MarkerCleanupFailure_RestoresPauseOrClearsMarkerOnNextActivePass(bool tags, bool restorePause)
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MarkerCleanupFailure_ReconcilesOnNextActivePassWithoutRepausing(bool tags)
     {
         var torrent = new TorrentInfo
         {
@@ -394,11 +667,10 @@ public sealed class FreeSpaceReviewTests : IDisposable
             .ReturnsAsync(() => { if (rejectClear) return false; torrent.Tags = ""; return true; });
         client.Setup(c => c.ResumeTorrentAsync("abc", It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => { torrent.State = "downloading"; return true; });
-        client.Setup(c => c.PauseTorrentAsync("abc", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => { if (restorePause) torrent.State = "pausedDL"; return restorePause; });
+        (await Resume()).Should().BeTrue();
         (await Resume()).Should().BeFalse();
-        torrent.State.Should().Be(restorePause ? "pausedDL" : "downloading");
-        client.Verify(c => c.PauseTorrentAsync("abc", It.Is<CancellationToken>(ct => !ct.CanBeCanceled)), Times.Once);
+        torrent.State.Should().Be("downloading");
+        client.Verify(c => c.PauseTorrentAsync("abc", It.IsAny<CancellationToken>()), Times.Never);
         if (!tags) (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).FreeSpacePaused.Should().BeTrue();
         rejectClear = false;
         if (!tags) await _db.Database.ExecuteSqlRawAsync("DROP TRIGGER reject_clear");
@@ -407,7 +679,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         else torrent.Tags.Should().BeEmpty();
         torrent.State = "pausedDL";
         (await Resume()).Should().BeFalse();
-        client.Verify(c => c.ResumeTorrentAsync("abc", It.IsAny<CancellationToken>()), Times.Exactly(restorePause ? 2 : 1));
+        client.Verify(c => c.ResumeTorrentAsync("abc", It.IsAny<CancellationToken>()), Times.Once());
     }
 
     [Theory]
@@ -504,7 +776,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         var summary = logger.Entries.Single(e => e.Message.Contains("cycle completed"));
         summary.Message.Should().Contain($"paused={(accepted && !resume ? 1 : 0)}")
             .And.Contain($"resumed={(accepted && resume ? 1 : 0)}")
-            .And.Contain($"resumesWithheld={!accepted}");
+            .And.Contain($"resumesWithheld={!accepted || !resume}");
         if (!accepted)
         {
             var failure = logger.Entries.Single(e => e.Exception != null);

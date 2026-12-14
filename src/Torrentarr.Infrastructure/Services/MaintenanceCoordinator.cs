@@ -27,11 +27,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     private readonly IServiceScopeFactory _scopes;
     private readonly IConfigReloader? _reloader;
     private readonly ConcurrentDictionary<string, MaintenancePlan> _plans = new();
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _instanceLocks = new(StringComparer.OrdinalIgnoreCase);
     private readonly List<MaintenanceRunSummary> _history = new();
     private readonly object _stateLock = new();
-    private CancellationTokenSource? _activeCancellation;
-    private MaintenanceRunSummary? _current;
+    private readonly Dictionary<string, (MaintenanceRunSummary Run, CancellationTokenSource Cancellation)> _activeRuns = new();
+    private readonly List<MaintenanceAction> _activeActions = new();
     private MaintenanceRunSummary? _last;
     private readonly TorrentAutomationService? _automation;
 
@@ -64,6 +63,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var automation = _automation?.GetStatus();
         lock (_stateLock)
         {
+            var runs = _activeRuns.Values.Select(r => r.Run).OrderBy(r => r.StartedAt).ToList();
             return new MaintenanceStatus
             {
                 ConfigurationFingerprint = Fingerprint(),
@@ -81,8 +81,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 Protection = automation?.Protection ?? [],
                 Inspections = automation?.Inspections ?? [],
                 Recovery = automation?.Recovery ?? [],
-                Running = _current != null,
-                CurrentRun = _current,
+                Running = runs.Count > 0,
+                CurrentRun = runs.FirstOrDefault(),
+                CurrentRuns = runs,
                 LastRun = _last,
                 Armed = _config.GetAllTorrentClients().ToDictionary(
                     pair => pair.Key, _ => false, StringComparer.OrdinalIgnoreCase),
@@ -496,7 +497,19 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
 
     public void Cancel()
     {
-        lock (_stateLock) _activeCancellation?.Cancel();
+        CancellationTokenSource[] active;
+        lock (_stateLock) active = _activeRuns.Values.Select(r => r.Cancellation).ToArray();
+        foreach (var cancellation in active)
+            try { cancellation.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
+    public bool Cancel(string runId)
+    {
+        CancellationTokenSource? cancellation;
+        lock (_stateLock) cancellation = _activeRuns.TryGetValue(runId, out var active) ? active.Cancellation : null;
+        if (cancellation == null) return false;
+        try { cancellation.Cancel(); return true; }
+        catch (ObjectDisposedException) { return false; }
     }
 
     public IReadOnlyList<MaintenanceRunSummary> GetHistory(int limit = 50)
@@ -573,8 +586,6 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     {
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
-        var locks = plan.ClientInstanceIds.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
-            .Select(id => _instanceLocks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1))).ToList();
         using var linked = _config.BeginCycle(outerCt);
         var hardlinkScans = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var run = new MaintenanceRunSummary
@@ -589,35 +600,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         using var runScope = _logger.BeginScope(new Dictionary<string, object> { ["Operation"] = "MaintenanceRun", ["CycleId"] = run.RunId });
         var clientNames = string.Join(",", run.ClientInstanceIds).Replace("\r", "").Replace("\n", "");
         _logger.LogInformation("Maintenance run started: trigger={Trigger}; clients={Clients}; planned={Planned}; blocked={Blocked}", DiagnosticText.Safe(trigger), DiagnosticText.Safe(clientNames), run.Planned, run.Blocked);
-        lock (_stateLock)
-        {
-            if (_current != null) throw new InvalidOperationException("A maintenance run is already active.");
-            _current = run;
-            _activeCancellation = linked.Lifetime;
-        }
-
-        var acquired = new List<SemaphoreSlim>(locks.Count);
-        try
-        {
-            foreach (var gate in locks)
-            {
-                await gate.WaitAsync(outerCt);
-                acquired.Add(gate);
-            }
-        }
-        catch
-        {
-            lock (_stateLock)
-            {
-                if (ReferenceEquals(_current, run))
-                {
-                    _current = null;
-                    _activeCancellation = null;
-                }
-            }
-            foreach (var gate in acquired) gate.Release();
-            throw;
-        }
+        lock (_stateLock) _activeRuns.Add(run.RunId, (run, linked.Lifetime));
 
         try
         {
@@ -635,6 +618,12 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 linked.Token.ThrowIfCancellationRequested();
                 if (action.BlockedReason != null)
                 {
+                    continue;
+                }
+                if (!TryAdmitAction(action))
+                {
+                    run.Skipped++;
+                    run.SkippedReasons.Add($"{action.TorrentName ?? action.Path}: A conflicting maintenance mutation is already in progress; review again after it completes.");
                     continue;
                 }
                 try
@@ -672,6 +661,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         run.Skipped++; run.SkippedReasons.Add($"{action.TorrentName ?? action.Path}: {staleReason}");
                         continue;
                     }
+                    if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
+                        throw new OperationCanceledException("Maintenance configuration changed during validation.");
                     SafeDeletionResult result;
                     if (action.Kind == MaintenanceActionKind.DeleteExpiredRecycleItem)
                     {
@@ -733,6 +724,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     run.Errors.Add($"{action.ClientInstanceId}: {action.Kind} for {action.TorrentName ?? action.TorrentHash ?? action.Path ?? action.Id}: {ex.Message}");
                     _logger.LogError(ex, "Maintenance action {ActionId} failed", action.Id);
                 }
+                finally
+                {
+                    lock (_stateLock) _activeActions.Remove(action);
+                }
             }
             using (var cursorScope = _scopes.CreateScope())
             {
@@ -754,11 +749,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 _last = run;
                 _history.Add(run);
                 if (_history.Count > 500) _history.RemoveRange(0, _history.Count - 500);
-                _current = null;
-                _activeCancellation = null;
+                _activeRuns.Remove(run.RunId);
+                AppendHistory(run);
             }
-            AppendHistory(run);
-            foreach (var gate in acquired) gate.Release();
         }
         return run;
     }
@@ -770,6 +763,39 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 | (p.Key.Equals(action.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
                     ? MaintenanceRequirements.For(action.Operation, p.Value.Maintenance) & InventoryRequirements.Trackers : InventoryRequirements.None), StringComparer.OrdinalIgnoreCase);
         return _inventory.CollectAsync(requirements, ct);
+    }
+
+    // Admission tracks only actual incompatible mutations, not ownership of a client or torrent.
+    // No action waits for another run; an overlapping action is skipped and must be revalidated.
+    private bool TryAdmitAction(MaintenanceAction action)
+    {
+        lock (_stateLock)
+        {
+            if (_activeActions.Any(other => ActionsConflict(action, other))) return false;
+            _activeActions.Add(action);
+            return true;
+        }
+    }
+
+    internal static bool ActionsConflict(MaintenanceAction a, MaintenanceAction b)
+    {
+        static bool ChangesFiles(MaintenanceAction action) => action.Kind is
+            MaintenanceActionKind.QuarantineFile or MaintenanceActionKind.DeleteOrphanFile
+            or MaintenanceActionKind.DeleteEmptyOrphanDirectory or MaintenanceActionKind.RecycleContent
+            or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.DeleteExpiredRecycleItem
+            or MaintenanceActionKind.RegisterRecycleEntry;
+        // File ownership can overlap across clients and aliases. Do not execute two file
+        // mutations against potentially shared storage at once until both are revalidated.
+        if (ChangesFiles(a) && ChangesFiles(b)) return true;
+        if (a.TorrentHash == null || b.TorrentHash == null
+            || !a.ClientInstanceId.Equals(b.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+            || !a.TorrentHash.Equals(b.TorrentHash, StringComparison.OrdinalIgnoreCase)) return false;
+        static bool IsTag(MaintenanceAction action) => action.Kind is MaintenanceActionKind.AddTag or MaintenanceActionKind.RemoveTag;
+        if (IsTag(a) && IsTag(b))
+            return TorrentTags.Split(a.Arguments.GetValueOrDefault("tag", ""))
+                .Any(tag => TorrentTags.Split(b.Arguments.GetValueOrDefault("tag", "")).Any(other => TorrentTags.Equivalent(tag, other)));
+        // Category and run-state changes can invalidate each other's protection evidence.
+        return true;
     }
 
     private async Task<SafeDeletionResult> ApplyActionAsync(MaintenanceAction action, TorrentInventory inventory, CancellationToken ct)
@@ -815,10 +841,6 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         MaintenancePersistence.Key(action.ClientInstanceId, action.TorrentHash!, "tag:" + tag.ToUpperInvariant()), new TagOwnership { Owned = adding, AddedOn = tagTorrent.AddedOn });
                 }
                 return Result(success);
-            case MaintenanceActionKind.SetCategory:
-                return Result(await client.SetCategoryAsync([action.TorrentHash!], action.Arguments["category"], ct));
-            case MaintenanceActionKind.SetAutomaticManagement:
-                return Result(await client.SetAutomaticManagementAsync([action.TorrentHash!], true, ct));
             case MaintenanceActionKind.Recheck:
                 {
                     using var recoveryScope = _scopes.CreateScope();
@@ -826,10 +848,33 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     var torrent = inventory.Torrents.Single(t => t.Torrent.ClientInstanceId == action.ClientInstanceId && t.Torrent.Hash == action.TorrentHash).Torrent;
                     return await MaintenanceRecovery.RequestWithResultAsync(db, client, torrent, action.Operation.ToString(), _config.GetTorrentClient(action.ClientInstanceId)!.Maintenance.ErrorRecovery, ct);
                 }
+            case MaintenanceActionKind.SetCategory:
+            case MaintenanceActionKind.SetAutomaticManagement:
             case MaintenanceActionKind.Resume:
-                return Result(await client.ResumeTorrentsAsync([action.TorrentHash!], ct));
             case MaintenanceActionKind.ParkTorrent:
-                return Result(await client.PauseTorrentsAsync([action.TorrentHash!], ct));
+                {
+                    using var commandScope = _scopes.CreateScope();
+                    var db = commandScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+                    var observedAt = DateTime.UtcNow.Ticks;
+                    var torrent = await client.GetTorrentAsync(action.TorrentHash!, ct);
+                    var planned = inventory.Torrents.Single(t => t.Torrent.ClientInstanceId == action.ClientInstanceId
+                        && t.Torrent.Hash == action.TorrentHash).Torrent;
+                    if (torrent == null || torrent.IsAutomationExcluded() || torrent.Tags != planned.Tags
+                        || torrent.AutoManaged != planned.AutoManaged || !SeedingService.SameRemovalCandidate(planned, torrent)
+                        || torrent.State.Equals("moving", StringComparison.OrdinalIgnoreCase))
+                        return new(false, true, 0, "Torrent state changed after review.", Deferred: true);
+                    torrent.ClientInstanceId = action.ClientInstanceId;
+                    if (action.Kind == MaintenanceActionKind.SetCategory)
+                    {
+                        if (!action.Arguments.TryGetValue("category", out var category) || category == null)
+                            return new(false, true, 0, "A category change requires an explicit target category.", Deferred: true);
+                        return await TorrentStateCommands.ChangePlacementAsync(db, _config, client, torrent, category, observedAt, ct);
+                    }
+                    if (action.Kind == MaintenanceActionKind.SetAutomaticManagement)
+                        return await TorrentStateCommands.ChangePlacementAsync(db, _config, client, torrent, null, observedAt, ct);
+                    return Result(await TorrentStateCommands.SetRunningAsync(db, client, torrent,
+                        action.Kind == MaintenanceActionKind.Resume, observedAt, ct));
+                }
             case MaintenanceActionKind.RemoveUnregisteredEntry:
                 return await _deletion.RemoveUnregisteredTorrentAsync(action.ClientInstanceId, action.TorrentHash!, inventory,
                     action.Arguments["registration"], ct);

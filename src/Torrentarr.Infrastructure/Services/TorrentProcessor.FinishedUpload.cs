@@ -63,6 +63,7 @@ public partial class TorrentProcessor
             return;
         }
 
+        var observedAt = DateTime.UtcNow.Ticks;
         var beforeResume = await ReadPausedUploadAsync(client, current, ct);
         if (beforeResume == null || beforeResume.Tags != current.Tags || beforeResume.Ratio != current.Ratio
             || beforeResume.SeedingTime != current.SeedingTime || NativeLimits(beforeResume) != NativeLimits(current)
@@ -70,11 +71,8 @@ public partial class TorrentProcessor
             || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
             return;
 
-        if (LogActionResult(current, "resume finished upload", await client.ResumeTorrentsAsync([current.Hash], ct)))
-        {
-            MaintenancePersistence.Write(_dbContext, MaintenancePersistence.Key(current.ClientInstanceId, current.Hash, "routine-pause"), new PauseOwnership());
+        if (await SetRoutineRunningAsync(client, beforeResume, true, observedAt, "resume finished upload", ct))
             _cache.AddToIgnoreCache(current.ClientInstanceId, current.Hash, TimeSpan.FromSeconds(Math.Max(0, ignoreYoungerThan)));
-        }
     }
 
     private static NativeShareLimits NativeLimits(TorrentInfo torrent) => new(

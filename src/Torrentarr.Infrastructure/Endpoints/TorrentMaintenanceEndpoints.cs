@@ -54,6 +54,8 @@ public static class TorrentMaintenanceEndpoints
             catch (InvalidOperationException ex) { return Results.Conflict(new { error = ex.Message }); }
         });
         app.MapPost(prefix + "/maintenance/cancel", (IMaintenanceCoordinator cleanup) => { cleanup.Cancel(); return Results.Accepted(); });
+        app.MapPost(prefix + "/maintenance/cancel/{runId}", (string runId, IMaintenanceCoordinator cleanup) =>
+            cleanup.Cancel(runId) ? Results.Accepted() : Results.NotFound());
     }
 
 }

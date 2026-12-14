@@ -299,6 +299,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     await observations.WaitAsync(inspectionCt);
                     try
                     {
+                        TorrentStateCommands.Reconcile(db, torrent, inspectionStarted.UtcTicks, nonStorageOnly: true);
                         foreach (var operation in new[] { MaintenanceOperation.ErrorRecovery, MaintenanceOperation.RepairPaused })
                         {
                             var failed = operation == MaintenanceOperation.ErrorRecovery && MaintenanceRecovery.IsError(torrent, cfg.Maintenance);
@@ -315,7 +316,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
 
                         if (seeding != null)
                         {
-                            if (_config.Revision != _config.LatestRevision) throw new OperationCanceledException("Configuration changed during inspection.");
+                            if (!_config.IsOperationCurrent()) throw new OperationCanceledException("Configuration changed during inspection.");
 
                             if (freshTrackers)
                             {

@@ -10,6 +10,7 @@ import { get, set } from "lodash-es";
 import {
   ConfigApiError,
   applyMaintenance,
+  cancelMaintenanceRun,
   getConfig,
   getConfigSchema,
   updateConfig,
@@ -359,7 +360,11 @@ export function MaintenanceView({
   const selectedHistory = history.filter((run) =>
     run.clientInstanceIds.includes(clientId),
   );
-  const running = status?.running || false;
+  const currentRuns =
+    status?.currentRuns ?? (status?.currentRun ? [status.currentRun] : []);
+  const clientRunning = currentRuns.some((run) =>
+    run.clientInstanceIds.includes(clientId),
+  );
   const ready =
     !!plan &&
     !expired &&
@@ -398,7 +403,9 @@ export function MaintenanceView({
             <>
               <button
                 className="btn primary"
-                disabled={!loaded || !clientId || !dirty || busy || running}
+                disabled={
+                  !loaded || !clientId || !dirty || busy || clientRunning
+                }
                 onClick={() => void save()}
               >
                 Save
@@ -571,10 +578,7 @@ export function MaintenanceView({
                             result.operation === tool.operation,
                         );
                       const latest = selectedHistory.find(includesTool);
-                      const toolRunning =
-                        running &&
-                        status?.currentRun &&
-                        includesTool(status.currentRun);
+                      const toolRunning = currentRuns.some(includesTool);
                       return (
                         <section
                           className="config-section manage-tool"
@@ -661,7 +665,7 @@ export function MaintenanceView({
                                 disabled={
                                   dirty ||
                                   busy ||
-                                  running ||
+                                  toolRunning ||
                                   !operationStatus?.enabled
                                 }
                                 onClick={() => preview(tool.operation)}
@@ -673,7 +677,7 @@ export function MaintenanceView({
                                   "automatic" && (
                                   <button
                                     className="btn"
-                                    disabled={dirty || busy || running}
+                                    disabled={dirty || busy || toolRunning}
                                     onClick={() =>
                                       void act(async () => {
                                         const result =
@@ -700,23 +704,23 @@ export function MaintenanceView({
               ))}
           </>
         )}
-        {running && (
-          <p role="status">
-            Run in progress: {status?.currentRun?.applied ?? 0} applied,{" "}
-            {status?.currentRun?.failed ?? 0} failed. An action already sent may
-            finish after cancellation.{" "}
+        {currentRuns.map((run) => (
+          <p role="status" key={run.runId}>
+            Run in progress ({run.clientInstanceIds.join(", ")}): {run.applied}{" "}
+            applied, {run.failed} failed. An action already sent may finish
+            after cancellation.{" "}
             <button
               className="btn"
               onClick={() =>
-                void act(async () => {
-                  await maintenanceCommand("cancel");
-                })
+                void cancelMaintenanceRun(run.runId)
+                  .then(refresh)
+                  .catch((e) => setError(String(e)))
               }
             >
               Cancel run
             </button>
           </p>
-        )}
+        ))}
         {previewSection === section && (
           <section className="config-section">
             <h2 className="config-section__heading">
@@ -839,7 +843,7 @@ export function MaintenanceView({
               )}
               <button
                 className="btn primary"
-                disabled={!ready || busy || running}
+                disabled={!ready || busy || clientRunning}
                 onClick={() =>
                   void act(async () => {
                     const reviewed = plan!;
