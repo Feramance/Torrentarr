@@ -139,6 +139,50 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     [Theory]
+    [InlineData("downloading", 20, false, 1)]
+    [InlineData("stoppedDL", 20, true, 1)]
+    [InlineData("downloading", 100, false, 0)]
+    public async Task ContestedPauseState_OnlyWithholdsOtherResumesWhenCapacityCannotBeReserved(
+        string state, long bytes, bool marked, int expectedResumes)
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={Path.Combine(directory.FullName, "torrentarr.db")}").Options;
+            using var db = new TorrentarrDbContext(options);
+            using var worker = new TorrentarrDbContext(options);
+            db.Database.EnsureCreated();
+            var busy = new TorrentInfo
+            {
+                Hash = "busy", ClientInstanceId = "one", AddedOn = 1, Category = "movies",
+                State = state, AmountLeft = bytes, Tags = marked ? TorrentTags.FreeSpacePaused : ""
+            };
+            var candidate = new TorrentInfo
+            {
+                Hash = "candidate", ClientInstanceId = "one", AddedOn = 2, Category = "movies",
+                State = "stoppedDL", AmountLeft = 10, Tags = TorrentTags.FreeSpacePaused
+            };
+            var client = Client("one", true, busy, candidate);
+            SetLimit("10");
+            var service = new SharedDiskService(_config, _registry.Object, db, "other");
+            Assert.True(FreeSpacePauseGuard.TryEnter(worker, busy, out var lease));
+            using (lease)
+            {
+                // Make sure this fixture represents independent lock buckets.
+                Assert.True(FreeSpacePauseGuard.TryEnter(worker, candidate, out var otherLease));
+                otherLease?.Dispose();
+                var result = await service.ProcessAsync(new HashSet<string> { "movies" });
+                result.Resumed.Should().Be(expectedResumes);
+                client.Verify(c => c.ResumeTorrentAsync("candidate", It.IsAny<CancellationToken>()), Times.Exactly(expectedResumes));
+                client.Verify(c => c.ResumeTorrentAsync("busy", It.IsAny<CancellationToken>()), Times.Never);
+                client.Verify(c => c.PauseTorrentAsync("busy", It.IsAny<CancellationToken>()), Times.Never);
+            }
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Theory]
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(true, true)]

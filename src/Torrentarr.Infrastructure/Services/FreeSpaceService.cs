@@ -224,6 +224,7 @@ public class FreeSpaceService(
             var safe = rows.All(m => m.Space != null) && allocationComplete;
             var capacityBlocked = false;
             var actionFailed = false;
+            var allocationUncertain = false;
             var resumes = new List<(FreeSpaceTorrent Item, Func<Task> Run)>();
             var managed = items.Where(Managed).ToArray();
             var urgent = new Dictionary<FreeSpaceTorrent, DateTimeOffset>();
@@ -260,14 +261,46 @@ public class FreeSpaceService(
                 try
                 {
                     var torrent = item.Torrent;
+                    var download = TorrentPolicyHelper.IsFreeSpaceDownloadState(torrent.State);
+                    var stopped = TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(torrent.State);
+                    var needed = Math.Max(0, torrent.AmountLeft);
+                    var fits = rows[0].Space != null && remaining > needed;
+
+                    // An inventory observation needs no exclusive access. Only take the legacy
+                    // guard for paths that may change pause ownership or the client state.
+                    var persisted = MaintenancePersistence.Read<PauseOwnership>(db, StoragePauseKey(item));
+                    if (persisted.AddedOn == 0 && !persisted.Owned && !await HasClientMarker(item, cancellationToken))
+                    {
+                        if (!download || stopped && !OwnsRoutinePause(item))
+                            continue;
+                        if (!stopped && fits)
+                        {
+                            Reserve(needed);
+                            continue;
+                        }
+                    }
+
                     if (!FreeSpacePauseGuard.TryEnter(db, torrent, out var pauseLease))
-                        throw new IOException("A stall action is using this torrent's free-space lock.");
+                    {
+                        // A busy torrent may still consume its entire remaining payload.
+                        // Preserve that commitment instead of failing otherwise safe resumes.
+                        if (download && fits)
+                            Reserve(needed);
+                        else
+                        {
+                            if (download) Reserve(needed);
+                            safe = false;
+                            allocationUncertain = true;
+                            resumesWithheld = true;
+                        }
+                        logger.LogDebug("FreeSpace: [{Client}] Deferred pause-state reconciliation for {Hash}; allocationSafe={Safe}",
+                            item.InstanceName, torrent.Hash, safe);
+                        continue;
+                    }
                     using var lease = pauseLease;
                     await RetireOldClaimAsync(item, cancellationToken);
                     var marked = await HasMarker(item, cancellationToken);
                     var claim = marked ? FreeSpacePauseGuard.Read(db, torrent) : new PauseOwnership();
-                    var download = TorrentPolicyHelper.IsFreeSpaceDownloadState(torrent.State);
-                    var stopped = TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(torrent.State);
                     logger.LogInformation("FreeSpace: [{Client}] Evaluating [{Name}] ({Hash}): state={State}, marker={Marked}, remaining={Remaining}, needed={Needed}, resumesAllowed={Safe}",
                         item.InstanceName, torrent.Name, torrent.Hash, torrent.State, marked, remaining, torrent.AmountLeft, safe);
                     operation = "reconcile pause marker";
@@ -289,8 +322,6 @@ public class FreeSpaceService(
                         continue;
                     }
                     if (stopped && marked) ClaimPause(item, observedStopped: true);
-                    var needed = Math.Max(0, torrent.AmountLeft);
-                    var fits = rows[0].Space != null && remaining > needed;
                     // A client snapshot can still look stalled while a previously accepted pause takes effect.
                     // Keep the claim until the download actually runs again or a managed resume succeeds.
                     if (!stopped && marked && fits)
@@ -329,7 +360,14 @@ public class FreeSpaceService(
                             async Task ResumeAsync()
                             {
                                 if (!FreeSpacePauseGuard.TryEnter(db, torrent, out var resumeLease))
-                                    throw new IOException("A stall action is using this torrent's free-space lock.");
+                                {
+                                    // This candidate's bytes are already reserved by this pass.
+                                    // Other allocated resumes do not depend on its success.
+                                    resumesWithheld = true;
+                                    logger.LogDebug("FreeSpace: [{Client}] Deferred resume for {Hash}; storage allocation retained",
+                                        item.InstanceName, torrent.Hash);
+                                    return;
+                                }
                                 using var locked = resumeLease;
                                 var fresh = await ReadCurrentAsync(item, cancellationToken);
                                 if (fresh == null || !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(fresh.Torrent.State)
@@ -395,11 +433,12 @@ public class FreeSpaceService(
                 : !inventory.Complete ? "A torrent client's inventory is unavailable; resumes withheld."
                 : !allocationComplete ? "An active download's storage path could not be matched; resumes withheld."
                 : actionFailed ? "A client action or marker update failed; resumes withheld."
+                : allocationUncertain ? "A pending pause-state reconciliation prevents a safe allocation."
                 : capacityBlocked || remaining < 0 ? "Remaining downloads exceed the space available above the reserve."
                 : null;
             foreach (var row in rows)
                 observations?.Set(row.Client, row.Config.Path, new(Math.Max(0, available - reserve - Math.Max(0, remaining)),
-                    Math.Max(0, remaining), DateTimeOffset.UtcNow, reason, !allocationComplete || actionFailed));
+                    Math.Max(0, remaining), DateTimeOffset.UtcNow, reason, !allocationComplete || actionFailed || allocationUncertain));
         }
         if (due != null) schedule!.Complete(due, intervals);
         var markedCount = 0;
