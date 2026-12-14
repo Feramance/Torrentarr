@@ -19,7 +19,7 @@ internal sealed class TorrentClientConfigDocument
 public class ConfigurationLoader
 {
     // Bumped only by the release workflow (.bumpversion.cfg). Never edit by hand.
-    private const string ReleaseConfigVersion = "7.0.0";
+    private const string ReleaseConfigVersion = "7.1.0";
     private static readonly Version ExpectedSchemaVersion = Version.Parse(ReleaseConfigVersion);
 
     /// <summary>Expected config schema version, owned by the release workflow.</summary>

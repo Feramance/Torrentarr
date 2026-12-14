@@ -74,7 +74,7 @@ Use `IssueAlertsEnabled`, `IssueAlertsSecretUrl`, and `IssueAlertTypes` to confi
 ```toml
 [Settings]
 # Internal config schema version - DO NOT MODIFY
-ConfigVersion = "7.0.0"
+ConfigVersion = "7.1.0"
 
 # Logging
 ConsoleLevel = "INFO"
@@ -125,7 +125,7 @@ qBitrr HnR field compatibility; old files can be imported but new writes use Pro
 ### ConfigVersion
 
 ```toml
-ConfigVersion = "7.0.0"
+ConfigVersion = "7.1.0"
 ```
 
 **Type:** String
@@ -1132,7 +1132,7 @@ Absolute minimum configuration to get started:
 
 ```toml
 [Settings]
-ConfigVersion = "7.0.0"
+ConfigVersion = "7.1.0"
 
 [WebUI]
 Host = "0.0.0.0"
