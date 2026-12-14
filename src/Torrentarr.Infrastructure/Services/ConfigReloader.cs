@@ -201,6 +201,7 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
                             ?? throw new InvalidDataException();
                         if (snapshot.Revision > Revision)
                             Publish(snapshot, JsonConvert.SerializeObject(snapshot.Config));
+                        else _error = null;
                         return true;
                     }
                     // Do not rewrite a user's partially saved file with migration defaults.

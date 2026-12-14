@@ -225,6 +225,21 @@ public sealed class ConfigReloaderTests : IDisposable
     }
 
     [Fact]
+    public void SnapshotRoundTrip_UsesConfiguredListsInsteadOfAppendingDefaults()
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.PingURLS = ["fixture"];
+        config.ArrInstances["Radarr"] = new() { URI = "http://fixture", Category = "movies" };
+        config.ArrInstances["Radarr"].Torrent.FileExtensionAllowlist = [".mp4"];
+        config.ArrInstances["Radarr"].Torrent.FolderExclusionRegex = [];
+        var copy = Copy(config);
+        copy.Settings.PingURLS.Should().Equal("fixture");
+        copy.ArrInstances["Radarr"].Torrent.FileExtensionAllowlist.Should().Equal(".mp4");
+        copy.ArrInstances["Radarr"].Torrent.FolderExclusionRegex.Should().BeEmpty();
+        Newtonsoft.Json.JsonConvert.SerializeObject(copy).Should().Be(Newtonsoft.Json.JsonConvert.SerializeObject(config));
+    }
+
+    [Fact]
     public void ComponentRevision_RemainsInvalidAfterRelevantChangeIsReverted()
     {
         var original = new TorrentarrConfig();

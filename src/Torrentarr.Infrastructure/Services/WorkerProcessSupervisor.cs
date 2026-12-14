@@ -71,7 +71,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                     await StopRemovedWorkersAsync(stoppingToken);
                     nextMonitor = DateTimeOffset.UtcNow.AddSeconds(5);
                 }
-                else if (_reloader?.GetStatus().State == "pending")
+                else if (_reloader?.GetStatus()?.State == "pending")
                 {
                     // Delivery acknowledgement does not require the full health/restart pass.
                     await GetProcessStatusAsync();
@@ -81,7 +81,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 if (delay <= TimeSpan.Zero) continue;
                 if (_reloader != null)
                 {
-                    if (_reloader.GetStatus().State == "pending" && delay > TimeSpan.FromSeconds(1))
+                    if (_reloader.GetStatus()?.State == "pending" && delay > TimeSpan.FromSeconds(1))
                         delay = TimeSpan.FromSeconds(1);
                     await _reloader.WaitForChangeAsync(revision, delay, stoppingToken);
                 }

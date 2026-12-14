@@ -174,6 +174,7 @@ public class SettingsConfig
     public string RecheckCategory { get; set; } = "recheck";
     public bool Tagless { get; set; } = false;
     public int IgnoreTorrentsYoungerThan { get; set; } = 180;
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> PingURLS { get; set; } = new() { "one.one.one.one", "dns.google.com" };
     public bool FFprobeAutoUpdate { get; set; } = true;
     public bool AutoUpdateEnabled { get; set; } = false;
@@ -350,6 +351,7 @@ public class UnregisteredMaintenanceConfig
     public int MaxPerTrackerPerRun { get; set; } = 10;
     public bool CompletedOnly { get; set; }
     public bool ParkIncomplete { get; set; }
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> Messages { get; set; } = new()
     {
         "unregistered torrent", "torrent not registered", "torrent not found", "torrent not authorized",
@@ -517,8 +519,11 @@ public class TorrentConfig
     public bool RequireImportConfirmationBeforeRemoval { get; set; }
     public List<string> SharedFileFilters { get; set; } = [];
     public bool CaseSensitiveMatches { get; set; }
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> FolderExclusionRegex { get; set; } = new() { @"\bextras?\b", @"\bfeaturettes?\b", @"\bsamples?\b", @"\bscreens?\b" };
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> FileNameExclusionRegex { get; set; } = new() { @"\bsample\b", @"brarbg.com\b", @"\btrailer\b" };
+    [JsonProperty(ObjectCreationHandling = ObjectCreationHandling.Replace)]
     public List<string> FileExtensionAllowlist { get; set; } = new() { ".mp4", ".mkv", ".sub", ".ass", ".srt", ".!qB", ".parts" };
     public bool AutoDelete { get; set; }
     public int IgnoreTorrentsYoungerThan { get; set; } = 180;
