@@ -457,7 +457,7 @@ class ArrWorkerService : BackgroundService
         var scannedConnectionRevision = _qbitManager.ConnectionRevision;
         while (!cancellationToken.IsCancellationRequested)
         {
-            using var configuration = _config.BeginOperation();
+            using var configuration = _config.BeginOperation(_context.InstanceName);
             using var identity = _context.BeginOperation();
             _runtimeMetrics.InstanceName = _context.InstanceName;
             using var history = WorkerHistory.Begin(_serviceProvider.GetRequiredService<IServiceScopeFactory>(), _logger,
@@ -577,7 +577,7 @@ class ArrWorkerService : BackgroundService
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            using var configuration = _config.BeginOperation();
+            using var configuration = _config.BeginOperation(_context.InstanceName);
             using var identity = _context.BeginOperation();
             _runtimeMetrics.InstanceName = _context.InstanceName;
             using var history = WorkerHistory.Begin(_serviceProvider.GetRequiredService<IServiceScopeFactory>(), _logger,
@@ -673,7 +673,7 @@ class ArrWorkerService : BackgroundService
     private void RequireCurrentConfiguration()
     {
         // A rename may have completed while this cycle was awaiting connectivity.
-        if (_reloader != null && (!_reloader.ReloadConfig() || _config.Revision != _config.LatestRevision))
+        if (_reloader != null && (!_reloader.ReloadConfig() || !_config.IsOperationCurrent))
             throw new ConfigurationBusyException("Configuration changed before processing started.");
     }
 

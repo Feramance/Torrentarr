@@ -97,14 +97,14 @@ public class SearchExecutor : ISearchExecutor
 
         void RequireCurrentConfiguration()
         {
-            if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
+            if (!_config.IsOperationCurrent || ConfigMutationGuard.IsRenamePending())
                 throw new ConfigurationBusyException("Search deferred because a newer configuration is pending.");
         }
 
         async Task WaitAsync(TimeSpan delay)
         {
             if (_configReloader != null)
-                await _configReloader.WaitForChangeAsync(_config.Revision, delay, cancellationToken);
+                await _configReloader.WaitForChangeAsync(_config.LatestRevision, delay, cancellationToken);
             else
                 await Task.Delay(delay, Clock, cancellationToken);
             RequireCurrentConfiguration();

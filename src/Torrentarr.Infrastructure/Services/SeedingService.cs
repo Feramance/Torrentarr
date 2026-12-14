@@ -93,7 +93,7 @@ public class SeedingService : ISeedingService
     private async Task FlushTrackerObservationsAsync(TrackerScan scan, CancellationToken ct)
     {
         if (scan.Observations.Count == 0) return;
-        if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
+        if (!_config.IsOperationCurrent || ConfigMutationGuard.IsRenamePending())
         {
             scan.Observations.Clear();
             scan.Deferred = true;
@@ -384,7 +384,7 @@ public class SeedingService : ISeedingService
 
     public bool HnrAllowsDelete(TorrentInfo torrent, IReadOnlyList<TorrentTracker> torrentTrackers)
     {
-        if (_config.Revision != _config.LatestRevision || !double.IsFinite(torrent.Progress)
+        if (!_config.IsOperationCurrent || !double.IsFinite(torrent.Progress)
             || torrent.Progress is < 0 or > 1 || !double.IsFinite(torrent.Ratio) || torrent.Ratio < 0 || torrent.SeedingTime < 0)
             return false;
         return GetProtectionDecisions(torrent, torrentTrackers).All(d => d.State == "eligible");
@@ -622,7 +622,7 @@ public class SeedingService : ISeedingService
         var cfg = _config.GetTorrentClient(torrent.ClientInstanceId);
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         if (cfg?.Disabled != false) Block("client.disabled", $"Client '{torrent.ClientInstanceId}' is {(cfg == null ? "not configured" : "disabled")}", "Enable/configure this client before requesting removal.");
-        if (_config.Revision != _config.LatestRevision) Block("config.pending", $"Applied revision {_config.Revision}; accepted revision {_config.LatestRevision}", "Wait for configuration activation to complete.");
+        if (!_config.IsOperationCurrent) Block("config.pending", $"Applied revision {_config.Revision}; accepted revision {_config.LatestRevision}", "Wait for configuration activation to complete.");
         if (torrent.AddedOn <= 0 || torrent.AddedOn > now) Block("torrent.added-on", $"Invalid AddedOn={torrent.AddedOn}; now={now}", "Refresh torrent metadata from the client.");
         if (!double.IsFinite(torrent.Progress) || torrent.Progress is < 0 or > 1 || !double.IsFinite(torrent.Ratio) || torrent.Ratio < 0 || torrent.SeedingTime < 0)
             Block("torrent.invalid-evidence", $"Progress={torrent.Progress}, ratio={torrent.Ratio}, seedingTime={torrent.SeedingTime}s", "Refresh invalid client statistics; removal remains blocked until evidence is valid.");
@@ -1127,7 +1127,7 @@ public class SeedingService : ISeedingService
 
                 foreach (var torrent in completedTorrents)
                 {
-                    if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
+                    if (!_config.IsOperationCurrent || ConfigMutationGuard.IsRenamePending()) return;
                     try
                     {
                         await UpdateSingleTorrentSeedingTagAsync(client, torrent, cancellationToken);
@@ -1144,7 +1144,7 @@ public class SeedingService : ISeedingService
                 {
                     foreach (var torrent in torrents.Where(t => !t.IsAutomationExcluded()))
                     {
-                        if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
+                        if (!_config.IsOperationCurrent || ConfigMutationGuard.IsRenamePending()) return;
                         if (skip.Contains(torrent.Hash)) continue;
                         try
                         {
@@ -1186,7 +1186,7 @@ public class SeedingService : ISeedingService
     {
         if (torrent.IsAutomationExcluded()) return;
         var client = GetClient(torrent);
-        if (client == null || !client.Capabilities.PerTorrentLimits || _config.Revision != _config.LatestRevision) return;
+        if (client == null || !client.Capabilities.PerTorrentLimits || !_config.IsOperationCurrent) return;
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "native-limits");
         var state = MaintenancePersistence.Read<ProtectionObservation>(_dbContext, key);
         if (state.AddedOn != torrent.AddedOn) state = new();

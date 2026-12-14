@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using Tomlyn.Serialization;
 using System.Text.Json.Serialization;
 
@@ -21,12 +22,15 @@ public class TorrentarrConfig
         public CancellationTokenSource Superseded { get; } = new();
     }
     private State _state = new(new(), new(), new(), new(), new(), new(), 0);
-    private readonly AsyncLocal<State?> _operation = new();
+    private sealed record OperationState(State Snapshot, string? ArrInstance, JObject? Dependencies, CancellationTokenSource Invalidated);
+    private readonly AsyncLocal<OperationState?> _operation = new();
+    private readonly object _operationGate = new();
+    private readonly HashSet<OperationState> _scopedOperations = new();
     private string? _publicationPath;
 
     // Only the real publisher/worker transport binds a configuration to a shared snapshot.
     public void BindPublicationPath(string path) => Volatile.Write(ref _publicationPath, Path.GetFullPath(path));
-    private State Current => _operation.Value ?? Volatile.Read(ref _state);
+    private State Current => _operation.Value?.Snapshot ?? Volatile.Read(ref _state);
     public SettingsConfig Settings { get => Current.Settings; set => _state = _state with { Settings = value }; }
     public Dictionary<string, QBitConfig> QBitInstances { get => Current.QBitInstances; set => _state = _state with { QBitInstances = value }; }
     public Dictionary<string, TorrentClientInstanceConfig> TorrentClients { get => Current.TorrentClients; set => _state = _state with { TorrentClients = value }; }
@@ -40,27 +44,65 @@ public class TorrentarrConfig
     public long LatestRevision => Volatile.Read(ref _state).Revision;
     // Operations retain a coherent snapshot, but can stop scheduling work as soon as it is superseded.
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
-    public CancellationToken ConfigurationChangedToken => Current.Superseded.Token;
+    public CancellationToken ConfigurationChangedToken => _operation.Value?.Invalidated.Token ?? Current.Superseded.Token;
+    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
+    public bool IsOperationCurrent => _operation.Value is { ArrInstance: not null } operation
+        ? !operation.Invalidated.IsCancellationRequested : Revision == LatestRevision;
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
     public WebUIConfig LatestWebUI => Volatile.Read(ref _state).WebUI;
 
     public void Apply(TorrentarrConfig source, long revision)
     {
-        var previous = Interlocked.Exchange(ref _state, new(source.Settings, source.QBitInstances, source.TorrentClients,
-            source.WebUI, source.ArrInstances, source.Trackers, revision));
-        // CancelAsync marks the token cancelled synchronously without executing arbitrary callbacks
-        // under the publisher's lock. Old scopes own their token until they are collected.
-        _ = previous.Superseded.CancelAsync();
-        TorrentPolicyHelper.InvalidateMonitoredPolicyCategoriesCache(this);
+        var next = new State(source.Settings, source.QBitInstances, source.TorrentClients,
+            source.WebUI, source.ArrInstances, source.Trackers, revision);
+        lock (_operationGate)
+        {
+            // Only independent, explicitly classified dependencies may survive a publication.
+            // Unknown/shared changes remain conservative and invalidate the affected operation.
+            var view = new TorrentarrConfig { _state = next };
+            var fingerprints = new Dictionary<string, JObject>(StringComparer.OrdinalIgnoreCase);
+            foreach (var operation in _scopedOperations)
+            {
+                if (operation.ArrInstance is not { } name || operation.Invalidated.IsCancellationRequested) continue;
+                if (!fingerprints.TryGetValue(name, out var fingerprint))
+                    fingerprints[name] = fingerprint = ConfigurationDependencies.ForArr(view, name);
+                if (!JToken.DeepEquals(operation.Dependencies, fingerprint))
+                    _ = operation.Invalidated.CancelAsync();
+            }
+            var previous = Interlocked.Exchange(ref _state, next);
+            // CancelAsync marks cancellation synchronously without running arbitrary callbacks
+            // under the publisher's lock. Outstanding scopes retain their own tokens.
+            _ = previous.Superseded.CancelAsync();
+        }
     }
 
-    public IDisposable BeginOperation()
+    public IDisposable BeginOperation() => BeginOperation(null);
+
+    public IDisposable BeginOperation(string? arrInstance)
     {
-        var previous = _operation.Value;
-        _operation.Value = Current;
+        // Nested operations must not silently switch snapshots or broaden authorization.
+        if (_operation.Value != null) return new Operation(() => { });
+        OperationState operation;
+        lock (_operationGate)
+        {
+            var snapshot = Volatile.Read(ref _state);
+            var view = new TorrentarrConfig { _state = snapshot };
+            var dependencies = arrInstance == null ? null : ConfigurationDependencies.ForArr(view, arrInstance);
+            operation = new(snapshot, arrInstance, dependencies,
+                arrInstance == null ? snapshot.Superseded : new CancellationTokenSource());
+            if (arrInstance != null) _scopedOperations.Add(operation);
+            _operation.Value = operation;
+        }
         var path = Volatile.Read(ref _publicationPath);
-        var admission = path == null ? null : ConfigMutationGuard.BeginActionScope(path, Current.Revision);
-        return new Operation(() => { admission?.Dispose(); _operation.Value = previous; });
+        var admission = path == null ? null : ConfigMutationGuard.BeginActionScope(path, operation.Snapshot.Revision,
+            operation.ArrInstance, operation.Dependencies, operation.Invalidated.Token);
+        return new Operation(() =>
+        {
+            admission?.Dispose();
+            _operation.Value = null;
+            if (operation.ArrInstance != null)
+                lock (_operationGate) _scopedOperations.Remove(operation);
+        });
     }
     private sealed class Operation(Action release) : IDisposable
     {

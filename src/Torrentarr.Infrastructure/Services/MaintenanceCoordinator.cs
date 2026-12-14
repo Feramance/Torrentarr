@@ -452,7 +452,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     }
 
     internal static bool IsAutomatic(TorrentarrConfig config, TorrentClientInstanceConfig? client, MaintenanceOperation operation)
-        => config.Revision == config.LatestRevision && client is { Disabled: false }
+        => config.IsOperationCurrent && client is { Disabled: false }
             && MaintenanceRequirements.Enabled(operation, client.Maintenance)
             && MaintenancePolicies.Mode(client.Maintenance, operation) == "automatic";
 
@@ -640,7 +640,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 try
                 {
                     var cfg = _config.GetTorrentClient(action.ClientInstanceId);
-                    if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending() || cfg?.Maintenance.Enabled != true || !MaintenanceRequirements.Enabled(action.Operation, cfg.Maintenance) || (!once && !CanRunAutomatically(action.ClientInstanceId, action.Operation))
+                    if (!_config.IsOperationCurrent || ConfigMutationGuard.IsRenamePending() || cfg?.Maintenance.Enabled != true || !MaintenanceRequirements.Enabled(action.Operation, cfg.Maintenance) || (!once && !CanRunAutomatically(action.ClientInstanceId, action.Operation))
                         || plan.ConfigurationFingerprint != Fingerprint())
                         throw new OperationCanceledException("Automatic maintenance is no longer enabled or configuration changed.");
                     string? budgetReason = null;

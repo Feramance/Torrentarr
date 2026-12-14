@@ -110,7 +110,7 @@ public partial class ArrImportService
             var now = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
             receipt = previous == null ? null : ImportPlanReceipt.Parse(previous);
             readable = true;
-            if (_config.Revision != _config.LatestRevision) return Held("Configuration activation is pending.");
+            if (!_config.IsOperationCurrent) return Held("Configuration activation is pending.");
             if (receipt != null && receipt.Files.Any(file => file.State == "pending"))
                 return Held("Import submission is awaiting reconciliation.");
             var same = receipt != null && receipt.AddedOn == torrent.AddedOn && receipt.Server == ArrActivityTracking.ServerKey(arr)
@@ -268,7 +268,7 @@ public partial class ArrImportService
 
     private async Task<bool> StoreImportPlanAsync(string key, ImportPlanReceipt receipt, string? previous, CancellationToken ct)
     {
-        if (_config.Revision != _config.LatestRevision || !_dbContext.Database.IsSqlite()) return false;
+        if (!_config.IsOperationCurrent || !_dbContext.Database.IsSqlite()) return false;
         var data = JsonConvert.SerializeObject(receipt);
         return await _dbContext.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key,Data) VALUES ({key},{data}) ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data WHERE Data={previous ?? ""}", ct) == 1;
     }
@@ -705,7 +705,7 @@ public partial class ArrImportService
         if (!_dbContext.Database.IsSqlite()) return;
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
-        if (_config.Revision != _config.LatestRevision) return;
+        if (!_config.IsOperationCurrent) return;
         var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr)) return;
         var server = ArrActivityTracking.ServerKey(arr);
@@ -723,7 +723,7 @@ public partial class ArrImportService
         budget.CancelAfter(TimeSpan.FromSeconds(30));
         foreach (var row in rows)
         {
-            if (budget.IsCancellationRequested || _config.Revision != _config.LatestRevision) break;
+            if (budget.IsCancellationRequested || !_config.IsOperationCurrent) break;
             cursor.Position = row.Key;
             try
             {

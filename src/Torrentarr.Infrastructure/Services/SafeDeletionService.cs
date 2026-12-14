@@ -143,7 +143,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 using var scope = _scopes?.CreateScope();
                 var seeding = scope?.ServiceProvider.GetService<ISeedingService>();
                 var db = scope?.ServiceProvider.GetService<TorrentarrDbContext>();
-                if (db == null || seeding?.HnrAllowsDelete(current, trackers) != true || _config.Revision != _config.LatestRevision
+                if (db == null || seeding?.HnrAllowsDelete(current, trackers) != true || !_config.IsOperationCurrent
                     || !MaintenanceCoordinator.IsCategoryAndTagInScope(current, cfg, _config, MaintenanceOperation.UnregisteredCleanup)
                     || !MaintenanceCoordinator.IsOperationScope(current, cfg.Maintenance, MaintenanceOperation.UnregisteredCleanup)
                     || MaintenanceRecovery.BlocksAutomaticRemoval(db, current, cfg.Maintenance.ErrorRecovery))
@@ -169,7 +169,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (deleteFiles && !client.Capabilities.ContentDeletion)
                 return new(false, true, 0, $"Client '{clientInstanceId}' does not support native content deletion. Recycling is disabled; no local files were touched.");
             if (!await InspectedPayloadStillPresentAsync(ct)) return new(false, true, 0, payloadChanged);
-            if (allowUnconfirmedImport && _config.Revision != _config.LatestRevision)
+            if (allowUnconfirmedImport && !_config.IsOperationCurrent)
                 return new(false, true, 0, "Configuration changed before removal.", Deferred: true);
             await RecordQueueDeletionAsync(rejected: false, ct);
             return await SendQueueTrackedDeletionAsync(deleteFiles)
@@ -310,7 +310,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (skippedFiles.Any(file => GetRecycleSource(file, cfg) != null))
                 throw new IOException("A previously missing file appeared during recycling. Refresh inventory before retrying.");
             if (!await InspectedPayloadStillPresentAsync(ct)) throw new IOException(payloadChanged);
-            if (allowUnconfirmedImport && _config.Revision != _config.LatestRevision)
+            if (allowUnconfirmedImport && !_config.IsOperationCurrent)
                 throw new IOException("Configuration changed before removal.");
             await RecordQueueDeletionAsync(rejected: false, ct);
             removalAttempted = true;
@@ -415,7 +415,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
     {
         RemovalDecision Block(string code, string reason, string next) => new([new(code, DiagnosticText.Safe(reason), next)]);
         if (_scopes == null) return Block("removal.services-unavailable", "No service scope factory is registered for final protection checks", "Restore seeding/protection service registration.");
-        if (_config.Revision != _config.LatestRevision) return Block("config.pending", $"Applied revision={_config.Revision}; accepted={_config.LatestRevision}", "Wait for configuration activation.");
+        if (!_config.IsOperationCurrent) return Block("config.pending", $"Applied revision={_config.Revision}; accepted={_config.LatestRevision}", "Wait for configuration activation.");
         if (_config.GetTorrentClient(instanceId)?.Disabled != false) return Block("client.disabled", $"Client '{instanceId}' is disabled or unconfigured", "Enable/configure this client.");
         try
         {
@@ -485,7 +485,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             }
             var decision = await seeding.EvaluateRemovalAsync(current, intent, ct);
             if (allowUnconfirmedImport && decision?.Allowed == true
-                && (_config.Revision != _config.LatestRevision
+                && (!_config.IsOperationCurrent
                     || await HasUnconfirmedRemovalHoldAsync(rescueDb!, current, intent, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct)))
                 return Block("import.changed", "Import or retention evidence changed during removal authorization.", "Wait for a fresh scan.");
             if (allowUnconfirmedImport && decision == null)
@@ -570,8 +570,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     public Task<SafeDeletionResult> DeleteOrphanFileAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default)
     {
-         using var configuration = _config.BeginOperation();
-       var cfg = _config.GetTorrentClient(clientInstanceId);
+        using var configuration = _config.BeginOperation();
+        var cfg = _config.GetTorrentClient(clientInstanceId);
         if (cfg == null || cfg.Disabled || !MaintenanceRequirements.Enabled(MaintenanceOperation.OrphanScan, cfg.Maintenance)
             || cfg.Maintenance.RecycleBin.Enabled)
             return Task.FromResult(new SafeDeletionResult(false, true, 0, "Permanent orphan deletion is not enabled."));
@@ -594,8 +594,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     public Task<SafeDeletionResult> DeleteEmptyOrphanDirectoryAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default)
     {
-         using var configuration = _config.BeginOperation();
-       var cfg = _config.GetTorrentClient(clientInstanceId);
+        using var configuration = _config.BeginOperation();
+        var cfg = _config.GetTorrentClient(clientInstanceId);
         var full = Path.GetFullPath(localPath);
         if (cfg == null || cfg.Disabled || !MaintenanceRequirements.Enabled(MaintenanceOperation.OrphanScan, cfg.Maintenance))
             return Task.FromResult(new SafeDeletionResult(false, true, 0, "Orphan cleanup is not enabled."));
@@ -616,8 +616,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     public async Task<SafeDeletionResult> QuarantineFileAsync(string clientInstanceId, string localPath, CancellationToken ct = default)
     {
-         using var configuration = _config.BeginOperation();
-       var cfg = _config.GetTorrentClient(clientInstanceId);
+        using var configuration = _config.BeginOperation();
+        var cfg = _config.GetTorrentClient(clientInstanceId);
         if (cfg == null) return new(false, true, 0, "Torrent client is unconfigured.");
         var validation = ValidateFileSource(localPath, cfg);
         if (validation != null) return new(false, true, 0, validation);
@@ -739,8 +739,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     public Task<long> PurgeRecycleEntryAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files, CancellationToken ct = default)
     {
-         using var configuration = _config.BeginOperation();
-       var cfg = _config.GetTorrentClient(clientInstanceId) ?? throw new InvalidOperationException("Unknown client.");
+        using var configuration = _config.BeginOperation();
+        var cfg = _config.GetTorrentClient(clientInstanceId) ?? throw new InvalidOperationException("Unknown client.");
         var entry = Ledger.Read().SingleOrDefault(e => e.Key == key && e.ClientInstanceId.Equals(clientInstanceId, StringComparison.OrdinalIgnoreCase));
         if (entry == null || entry.State != "committed" || !cfg.Maintenance.RecycleBin.Enabled || !cfg.Maintenance.RecycleBin.RetentionEnabled
             || (DateTimeOffset.UtcNow - entry.RecycledAt).TotalDays < cfg.Maintenance.RecycleBin.RetentionDays)

@@ -27,17 +27,19 @@ public static class ConfigMutationGuard
     }
     private static readonly AsyncLocal<ProcessingScope?> Processing = new();
     private static readonly TimeSpan RetryInterval = TimeSpan.FromMilliseconds(100);
-    private sealed record ActionScope(string Path, long Revision);
+    private sealed record ActionScope(string Path, long Revision, string? ArrInstance,
+        Newtonsoft.Json.Linq.JObject? Dependencies, CancellationToken Invalidated);
     private static readonly AsyncLocal<ActionScope?> CurrentAction = new();
     private sealed class ScopeLease(Action release) : IDisposable
     {
         public void Dispose() => release();
     }
 
-    internal static IDisposable BeginActionScope(string path, long revision)
+    internal static IDisposable BeginActionScope(string path, long revision, string? arrInstance,
+        Newtonsoft.Json.Linq.JObject? dependencies, CancellationToken invalidated)
     {
         var previous = CurrentAction.Value;
-        CurrentAction.Value = new(path, revision);
+        CurrentAction.Value = new(path, revision, arrInstance, dependencies, invalidated);
         return new ScopeLease(() => CurrentAction.Value = previous);
     }
 
@@ -55,12 +57,23 @@ public static class ConfigMutationGuard
             var snapshotPath = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(scope.Path), "active-config.json");
             using var stream = File.OpenRead(snapshotPath);
             using var snapshot = System.Text.Json.JsonDocument.Parse(stream);
-            if (!snapshot.RootElement.TryGetProperty("Revision", out var revision)
-                || !revision.TryGetInt64(out var published) || published != scope.Revision)
+            if (scope.Invalidated.IsCancellationRequested
+                || !snapshot.RootElement.TryGetProperty("Revision", out var revision)
+                || !revision.TryGetInt64(out var published) || published < scope.Revision)
                 throw new ConfigurationBusyException("Configuration changed before action admission.");
+            if (published != scope.Revision)
+            {
+                // A worker can lag delivery of an unrelated change; admit only when its
+                // explicitly classified dependencies are still identical to the published snapshot.
+                var candidate = scope.ArrInstance == null ? null
+                    : Newtonsoft.Json.JsonConvert.DeserializeObject<ConfigurationSnapshot>(snapshot.RootElement.GetRawText());
+                if (candidate == null || !Newtonsoft.Json.Linq.JToken.DeepEquals(scope.Dependencies,
+                    ConfigurationDependencies.ForArr(candidate.Config, scope.ArrInstance!)))
+                    throw new ConfigurationBusyException("Configuration changed before action admission.");
+            }
             return lease;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or Newtonsoft.Json.JsonException)
         {
             lease.Dispose();
             throw new ConfigurationBusyException("The current configuration could not be verified before action admission.");

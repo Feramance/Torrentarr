@@ -82,7 +82,7 @@ internal static class TrackerRecovery
     {
         if (settings.Disabled) return "The torrent client is disabled.";
         if (requireTrackerRecovery && !settings.TrackerRecoveryEnabled) return "Automatic tracker recovery is disabled for this client.";
-        if (config.Revision != config.LatestRevision) return "Waiting for the latest configuration to take effect.";
+        if (!config.IsOperationCurrent) return "Waiting for the latest configuration to take effect.";
         if (torrent.IsAutomationExcluded()) return "A manual ignore or recovery hold tag excludes this torrent from automation.";
         if (settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase))
             return $"Category '{DiagnosticText.Safe(torrent.Category)}' is excluded from automatic recovery.";
@@ -197,7 +197,7 @@ internal static class TrackerRecovery
                 || current.RatioLimit != -1 || current.SeedingTimeLimit != -1 || current.InactiveSeedingTimeLimit is not (null or -1)
                 || current.IsAutomationExcluded() || TorrentTags.Has(current.Tags, TorrentTags.FreeSpacePaused)
                 || TorrentTags.MatchAny(current.Tags, settings.Maintenance.ExcludedTags) != null
-                || config.Revision != config.LatestRevision)
+                || !config.IsOperationCurrent)
             { Describe("Fresh torrent state does not permit automatic resume."); return false; }
             Describe(await client.ResumeTorrentAsync(torrent.Hash, ct)
                 ? "Resume requested; waiting for a fresh observation." : "Client did not confirm automatic resume. " + failureObservation.Failure?.Summary);

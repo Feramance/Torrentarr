@@ -128,7 +128,7 @@ public partial class ArrImportService
                 await claim.CommitAsync(token);
             }
             if (receipt.Stage != "moving") throw new IOException("The category no longer agrees with the saved move.");
-            if (_config.Revision != _config.LatestRevision) return;
+            if (!_config.IsOperationCurrent) return;
             // Re-read after recording the intent. A manually managed torrent retains its storage path on category change.
             current = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
             if (!SameParkingPayload(expected, current) || current!.Category != receipt.Source
@@ -173,7 +173,7 @@ public partial class ArrImportService
         budget.CancelAfter(TimeSpan.FromSeconds(30));
         foreach (var row in rows)
         {
-            if (budget.IsCancellationRequested || _config.Revision != _config.LatestRevision) break;
+            if (budget.IsCancellationRequested || !_config.IsOperationCurrent) break;
             cursor.Position = row.Key;
             var separator = row.Key.IndexOf('|');
             if (separator <= 0 || row.Key.Length <= separator + 16) continue;
@@ -255,7 +255,7 @@ public partial class ArrImportService
                 break;
             }
             var rowId = matches[0].Id;
-            if (_config.Revision != _config.LatestRevision) return;
+            if (!_config.IsOperationCurrent) return;
             if (receipt.Blocklist)
             {
                 // Reserve this side effect before sending it so ambiguous responses cannot double-blocklist.
@@ -345,7 +345,7 @@ public partial class ArrImportService
 
     private async Task<bool> StoreParkingAsync(string key, FailedTorrentReceipt receipt, string? previous, CancellationToken ct)
     {
-        if (_config.Revision != _config.LatestRevision) return false;
+        if (!_config.IsOperationCurrent) return false;
         var data = JsonConvert.SerializeObject(receipt);
         return await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {data})

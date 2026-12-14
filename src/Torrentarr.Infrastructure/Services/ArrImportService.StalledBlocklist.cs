@@ -27,7 +27,7 @@ public partial class ArrImportService
     {
         if (!_dbContext.Database.IsSqlite() || torrent.AddedOn <= 0) return;
         using var configuration = _config.BeginOperation();
-        if (_config.Revision != _config.LatestRevision) return;
+        if (!_config.IsOperationCurrent) return;
         var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr) || requireStall && FailedTorrentRouting.Enabled(arr))
             return;
@@ -77,7 +77,7 @@ public partial class ArrImportService
         {
             using var configuration = _config.BeginOperation();
             using var processing = ConfigMutationGuard.EnterProcessing();
-            if (_config.Revision != _config.LatestRevision) return;
+            if (!_config.IsOperationCurrent) return;
             if (!FreeSpacePauseGuard.TryEnter(_dbContext, torrent, out var pauseLease)) return;
             using var locked = pauseLease;
             var raw = await ReadParkingReceiptAsync(key, ct);
@@ -114,7 +114,7 @@ public partial class ArrImportService
                         || savedRow != QueueRowEvidence(row) || confirmed.Contains(row.Id))
                     || action.Rows.Except(confirmed).Except(rows.Select(row => row.Id)).Any())
                     throw new IOException("The verified Arr queue rows changed before blocklisting could be confirmed.");
-                if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
+                if (!_config.IsOperationCurrent || ConfigMutationGuard.IsRenamePending()) return;
 
                 if (removed && action.Stage != "removed")
                 {
@@ -179,7 +179,7 @@ public partial class ArrImportService
         {
             foreach (var row in rows)
             {
-                if (_config.Revision != _config.LatestRevision) return;
+                if (!_config.IsOperationCurrent) return;
                 cursor.Position = row.Key;
                 var action = JsonConvert.DeserializeObject<StalledQueueAction>(row.Data)!;
                 await ProcessStalledBlocklistAsync(new TorrentInfo
