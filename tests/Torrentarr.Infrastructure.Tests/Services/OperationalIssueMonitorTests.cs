@@ -12,6 +12,292 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class OperationalIssueMonitorTests
 {
+    [Fact]
+    public void NetworkIncidentsIncludeDisabledPoliciesButKeepIndependentTrackerRejections()
+    {
+        var failures = new[] { "first.example", "second.example" }.Select(host => new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = host,
+            Tracker = host,
+            TrackerStatus = 4,
+            TrackerMessage = "Host not found",
+            State = "eligible"
+        }).ToList();
+        OperationalIssueMonitor.TrackerAccountingIssues(failures).Should().ContainSingle().Which.Code.Should().Be("automation.client-network");
+        failures.Add(new()
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "peer-conflict",
+            Tracker = "first.example",
+            TrackerStatus = 4,
+            TrackerMessage = "You already have 3 peers on this torrent",
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed"
+        });
+        OperationalIssueMonitor.TrackerAccountingIssues(failures).Select(r => r.Code)
+            .Should().BeEquivalentTo(["automation.client-network", "automation.tracker-peer-limit"]);
+    }
+
+    [Fact]
+    public void HealthyTrackerDeadlineRisks_AreOneTrackerIssueWithAllAffectedTorrents()
+    {
+        var decisions = Enumerable.Range(0, 16).Select(i => new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "hash-" + i,
+            Tracker = "tracker.example",
+            TrackerStatus = 2,
+            State = "protected",
+            DeadlineRisk = "unachievable"
+        }).ToArray();
+        var issue = OperationalIssueMonitor.ProtectionIssues(decisions).Should().ContainSingle().Subject;
+        issue.Code.Should().Be("automation.protection");
+        issue.Severity.Should().Be("warning");
+        issue.SubjectType.Should().Be("tracker");
+        issue.SubjectId.Should().Be("tracker.example");
+        issue.Evidence!.AffectedTorrents.Should().Be(16);
+        decisions[0].State = "unknown";
+        decisions[0].UnknownReason = "tracker-accounting-unconfirmed";
+        decisions[0].NativeStopLimitRisk = true;
+        OperationalIssueMonitor.ProtectionIssues(decisions).Should().ContainSingle().Which.Evidence!.AffectedTorrents.Should().Be(16,
+            "independent native stop risks must not be hidden by tracker accounting failures");
+    }
+
+    [Theory]
+    [InlineData("none", false, false)]
+    [InlineData("warning", false, true)]
+    [InlineData("none", true, true)]
+    public void StoragePauseOnlyNeedsAnIssueWhenThereIsAnActionableProtectionRisk(string deadline, bool nativeLimit, bool reported)
+    {
+        var decision = new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "paused",
+            Tracker = "tracker.example",
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed",
+            TrackerStatus = 4,
+            StoragePauseRisk = true,
+            DeadlineRisk = deadline,
+            NativeStopLimitRisk = nativeLimit
+        };
+        OperationalIssueMonitor.ProtectionIssues([decision]).Should().HaveCount(reported ? 1 : 0);
+    }
+
+    [Fact]
+    public void RoutineTrackerRecoveryStaysInAutomationWhileIndependentRisksRemainActionable()
+    {
+        var seeding = new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "seeding",
+            Tracker = "tracker.example",
+            State = "protected",
+            TrackerStatus = 2,
+            DeadlineMissed = true,
+            DeadlineRisk = "unachievable",
+            SeedingInProgress = true
+        };
+        OperationalIssueMonitor.ProtectionIssues([seeding]).Should().BeEmpty();
+        seeding.NativeStopLimitRisk = true;
+        OperationalIssueMonitor.ProtectionIssues([seeding]).Should().ContainSingle();
+
+        var throttled = new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "limited",
+            Tracker = "tracker.example",
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed",
+            TrackerStatus = 5,
+            TrackerMessage = "Please respect the min interval.",
+            DeadlineRisk = "unachievable",
+            AnnounceCooldownUntil = DateTimeOffset.UtcNow.AddMinutes(5)
+        };
+        OperationalIssueMonitor.TrackerAccountingIssues([throttled]).Should().BeEmpty();
+        OperationalIssueMonitor.ProtectionIssues([throttled]).Should().BeEmpty();
+        throttled.AnnounceCooldownUntil = DateTimeOffset.UtcNow.AddMinutes(-1);
+        OperationalIssueMonitor.TrackerAccountingIssues([throttled]).Should().ContainSingle().Which.Severity.Should().Be("warning");
+        throttled.TrackerMessage = "unregistered torrent";
+        throttled.AnnounceCooldownUntil = DateTimeOffset.UtcNow.AddMinutes(5);
+        OperationalIssueMonitor.TrackerAccountingIssues([throttled]).Should().ContainSingle().Which.Code.Should().Be("automation.tracker-registration");
+    }
+
+    [Fact]
+    public void RejectedProtectedTorrentRequiresTrackerReview()
+    {
+        var issue = OperationalIssueMonitor.TrackerAccountingIssues([new()
+        {
+            ClientInstanceId = "client", TorrentHash = "protected", Tracker = "tracker.example",
+            TrackerStatus = 4, TrackerMessage = "Torrent has been deleted.", State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed", TrackerReviewRequired = true
+        }]).Should().ContainSingle().Subject;
+
+        issue.Title.Should().Contain("Tracker review required");
+        issue.Impact.Should().Contain("Tracker review is required for 1 torrent");
+    }
+
+    [Fact]
+    public void SharedDnsFailure_IsOneClientIssueIncludingAllDeadlineConsequences()
+    {
+        var decisions = Enumerable.Range(0, 16).Select(i => new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "hash-" + i,
+            TorrentName = "Torrent " + i,
+            Tracker = i % 2 == 0 ? "first.example" : "second.example",
+            TrackerStatus = 4,
+            TrackerMessage = "Host not found",
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed",
+            DeadlineRisk = "unachievable",
+            RemainingSeedSeconds = 194400
+        }).ToArray();
+        var report = OperationalIssueMonitor.TrackerAccountingIssues(decisions).Should().ContainSingle().Subject;
+        report.Code.Should().Be("automation.client-network");
+        report.Evidence!.Failure!.Confidence.Should().Be("suspected");
+        report.ClientInstance.Should().Be("client");
+        report.SubjectType.Should().Be("client");
+        report.Severity.Should().Be("error");
+        report.Evidence!.AffectedTorrents.Should().Be(16);
+        report.Evidence.Files.Should().HaveCount(5);
+        report.Impact.Should().Contain("first.example").And.Contain("second.example").And.Contain("16 torrent(s) have HnR deadline risks");
+        IssueAlertDispatcher.TypeFor(report.Code).Should().Be("tracker");
+        decisions.Should().OnlyContain(p => p.State == "unknown", "report consolidation never authorizes deletion");
+    }
+
+    [Theory]
+    [InlineData("You already have 3 peers on this torrent. Ignoring.", "automation.tracker-peer-limit")]
+    [InlineData("Torrent has been deleted.", "automation.tracker-registration")]
+    [InlineData("This torrent does not exist.", "automation.tracker-registration")]
+    [InlineData("Host not found", "automation.tracker-accounting")]
+    public void TrackerSpecificFailures_AreNotLabeledClientInternetOutages(string message, string code)
+    {
+        var decisions = new[] { "one", "two" }.Select(hash => new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = hash,
+            Tracker = "tracker.example",
+            TrackerStatus = 4,
+            TrackerMessage = message,
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed",
+            DeadlineRisk = "unachievable"
+        });
+        var report = OperationalIssueMonitor.TrackerAccountingIssues(decisions).Should().ContainSingle().Subject;
+        report.Code.Should().Be(code);
+        report.Evidence!.AffectedTorrents.Should().Be(2);
+        report.Severity.Should().Be("error");
+    }
+
+    [Theory]
+    [InlineData("Too many requests", "rate-limit")]
+    [InlineData("Invalid passkey", "authentication")]
+    public void TrackerAccountingRetainsIdentityAndReportsSpecificCause(string message, string cause)
+    {
+        var decision = new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = "hash",
+            Tracker = "tracker.example",
+            TrackerStatus = 4,
+            TrackerMessage = message,
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed"
+        };
+        var issue = OperationalIssueMonitor.TrackerAccountingIssues([decision]).Should().ContainSingle().Subject;
+        issue.Code.Should().Be("automation.tracker-accounting");
+        issue.Evidence!.Failure!.Cause.Should().Be(cause);
+        issue.Evidence.Failure.Confidence.Should().Be("reported");
+        decision.State.Should().Be("unknown", "classification never changes protection decisions");
+    }
+
+    [Fact]
+    public void UncontactedPausedTrackers_DoNotCreateAnOutage_AndClientFailuresStaySeparate()
+    {
+        var uncontacted = new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "paused",
+            TorrentHash = "hash",
+            Tracker = "tracker.example",
+            TrackerStatus = 0,
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed"
+        };
+        OperationalIssueMonitor.TrackerAccountingIssues([uncontacted]).Should().BeEmpty();
+        var failures = new[] { "client-a", "client-b" }.SelectMany(client => new[] { "first.example", "second.example" }
+            .Select(host => new Torrentarr.Core.Models.ProtectionDecision
+            {
+                ClientInstanceId = client,
+                TorrentHash = host,
+                Tracker = host,
+                TrackerStatus = 4,
+                TrackerMessage = "Host not found",
+                State = "unknown",
+                UnknownReason = "tracker-accounting-unconfirmed"
+            }));
+        OperationalIssueMonitor.TrackerAccountingIssues(failures).Should().HaveCount(2)
+            .And.OnlyContain(r => r.Code == "automation.client-network");
+    }
+
+    [Theory]
+    [InlineData("fresh", true)]
+    [InlineData("failed", false)]
+    [InlineData("stale", false)]
+    [InlineData("missing-torrent", false)]
+    [InlineData("other-client", false)]
+    [InlineData("unexpected-blocker", false)]
+    [InlineData("malformed", false)]
+    [InlineData("null-code", false)]
+    public void OldHnrDeferralsRequireFreshMatchingInspectionAndNoUnexpectedBlockers(string scenario, bool expected)
+    {
+        var when = DateTimeOffset.UtcNow;
+        List<RemovalBlocker> blockers = [new("hnr.unknown.deadline-unachievable", "Tracker credit unverified", "Keep protected"),
+            new("seeding.limit", "Seeding limits unmet", "Keep seeding")];
+        if (scenario == "unexpected-blocker") blockers.Add(new("storage.mapping", "Mapping unavailable", "Fix mapping"));
+        if (scenario == "null-code") blockers.Add(new(null!, "Invalid evidence", "Refresh evidence"));
+        var issue = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        {
+            Code = "torrent.removal.SeedingLimit",
+            ClientInstance = "client",
+            SubjectType = "torrent",
+            SubjectId = "hash",
+            LastObserved = when.AddMinutes(-1).UtcDateTime,
+            EvidenceJson = scenario == "malformed" ? "{" : System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(
+                Removal: new("torrent", "category", "SeedingLimit", null, blockers)))
+        };
+        var state = new Torrentarr.Core.Models.TorrentAutomationStatus
+        {
+            Inspections = [new() { ClientInstanceId = "client", LastSucceededAt = scenario == "stale" ? when.AddMinutes(-2) : when,
+                ConsecutiveFailures = scenario == "failed" ? 1 : 0 }],
+            Protection = scenario == "missing-torrent" ? [] : [new() { ClientInstanceId = scenario == "other-client" ? "other" : "client",
+                TorrentHash = "hash", State = "unknown", DeadlineRisk = "unachievable" }]
+        };
+        OperationalIssueMonitor.CanResolveHnrDeferral(issue, state).Should().Be(expected);
+    }
+
+    [Fact]
+    public void TrackerAccountingFailuresAreGroupedAndSanitized_AndHealthyEvidenceClearsTheGroup()
+    {
+        var failures = new[] { "a", "b" }.Select(hash => new Torrentarr.Core.Models.ProtectionDecision
+        {
+            ClientInstanceId = "client",
+            TorrentHash = hash,
+            Tracker = "tracker.example",
+            State = "unknown",
+            UnknownReason = "tracker-accounting-unconfirmed",
+            TrackerStatus = 4,
+            TrackerMessage = "Host not found https://tracker.example/announce/passkey?token=secret"
+        }).ToArray();
+        var issue = OperationalIssueMonitor.TrackerAccountingIssues(failures).Should().ContainSingle().Subject;
+        issue.SubjectId.Should().Be("tracker.example");
+        issue.Impact.Should().Contain("affected torrents=2").And.Contain("Host not found").And.NotContain("token=secret");
+        IssueAlertDispatcher.TypeFor(issue.Code).Should().Be("tracker");
+        foreach (var decision in failures) decision.State = "protected";
+        OperationalIssueMonitor.TrackerAccountingIssues(failures).Should().BeEmpty();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

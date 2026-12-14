@@ -13,6 +13,41 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class ProtectionLimitTests
 {
+    [Fact]
+    public async Task PartialLimitClear_PreservesOriginalLimitsUntilVerified()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new();
+        var (service, client, db) = Create(config);
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            IsPrivate = true,
+            RatioLimit = 2,
+            SeedingTimeLimit = 120,
+            InactiveSeedingTimeLimit = 30
+        };
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        torrent.RatioLimit.Should().Be(2);
+        torrent.SeedingTimeLimit.Should().Be(120, "an accepted request does not prove application");
+        service.GetProtectionDecisions(torrent, []).Should().ContainSingle().Which.NativeStopLimitRisk.Should().BeTrue();
+        // The next inventory confirms only one of the requested changes.
+        torrent.RatioLimit = -1;
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        var saved = MaintenancePersistence.Read<ProtectionObservation>(db, MaintenancePersistence.Key("client", "hash", "native-limits"));
+        saved.PreviousRatioLimit.Should().Be(2);
+        saved.PreviousTimeLimit.Should().Be(120);
+        saved.PreviousInactiveTimeLimit.Should().Be(30);
+        client.Verify(c => c.SetShareLimitsAsync("hash", -1, -1, -1, It.IsAny<CancellationToken>()), Times.Exactly(2));
+        // Risk clears only when a later inventory observes every native limit cleared.
+        torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
+        service.GetProtectionDecisions(torrent, []).Should().ContainSingle().Which.NativeStopLimitRisk.Should().BeFalse();
+        client.Verify(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>()), Times.Never());
+    }
+
     private static (SeedingService Service, Mock<ITorrentClient> Client, TorrentarrDbContext Db) Create(
         TorrentarrConfig? config = null, TimeProvider? clock = null)
     {
@@ -27,6 +62,60 @@ public sealed class ProtectionLimitTests
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("client")).Returns(client.Object);
         return (new SeedingService(NullLogger<SeedingService>.Instance, db, config ?? new TorrentarrConfig(), registry.Object, clock: clock), client, db);
+    }
+
+    [Theory]
+    [InlineData(.05, 40, false)]
+    [InlineData(.05, 40, true)]
+    [InlineData(1, 100, true)]
+    public void HistoricalThresholdEvidenceSurvivesButSeedingCreditRestarts(double progress, double historicalPercent, bool observe)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { Trackers = [new() { Uri = "tracker.example", Protection = new() { Policy = "onlyencodes" } }] };
+        var (service, _, db) = Create(config);
+        using var database = db;
+        MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", "hash", "protection:tracker.example:old-policy"),
+            new ProtectionObservation
+            {
+                AddedOn = 1,
+                CompletionOn = progress == 1 ? 2 : 0,
+                MaximumDownloadPercent = historicalPercent,
+                SeedSeconds = 300000,
+                ClientSeedSeconds = 300000,
+                EligibleSince = DateTimeOffset.UnixEpoch.AddHours(1)
+            });
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            CompletionOn = progress == 1 ? 2 : 0,
+            Progress = progress,
+            SeedingTime = 300000,
+            Ratio = 100,
+            State = "stalledUP",
+            IsPrivate = true
+        };
+        List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }];
+        var decision = service.GetProtectionDecisions(torrent, trackers, observe: observe).Should().ContainSingle().Subject;
+        decision.State.Should().Be("protected");
+        decision.ObservedSeedSeconds.Should().Be(0);
+        service.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
+        var peak = MaintenancePersistence.Read<ProtectionObservation>(db, MaintenancePersistence.Key("client", "hash", "protection-progress"));
+        if (observe) peak.MaximumDownloadPercent.Should().Be(historicalPercent);
+    }
+
+    [Fact]
+    public void ReaddedTorrentDoesNotInheritAnOlderIncarnationsThreshold()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { Trackers = [new() { Uri = "tracker.example", Protection = new() { Policy = "onlyencodes" } }] };
+        var (service, _, db) = Create(config);
+        using var database = db;
+        MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", "hash", "protection-progress"),
+            new ProtectionObservation { AddedOn = 1, MaximumDownloadPercent = 100 });
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Hash = "hash", AddedOn = 2, Progress = .05, IsPrivate = true };
+        service.HnrAllowsDelete(torrent, [new() { Url = "https://tracker.example/announce", Status = 2 }]).Should().BeTrue();
     }
 
     [Theory]
@@ -60,92 +149,40 @@ public sealed class ProtectionLimitTests
         service.HnrAllowsDelete(torrent, trackers).Should().BeTrue();
     }
 
+    [Fact]
+    public void ShortScanIntervalCreditsHealthySeedingAcrossBudgetedInspectionSweepsButNotLongGaps()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { TorrentScanIntervalSeconds = 15 };
+        config.Trackers = [new() { ClientIds = ["client"], Uri = "tracker.example", Protection = new() { Policy = "onlyencodes" } }];
+        var clock = new TestClock();
+        var (service, _, db) = Create(config, clock);
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            CompletionOn = 2,
+            Progress = 1,
+            SeedingTime = 1000,
+            State = "stalledUP",
+            IsPrivate = true
+        };
+        List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }];
+        service.GetProtectionDecisions(torrent, trackers, observe: true);
+        clock.Advance(TimeSpan.FromSeconds(70)); torrent.SeedingTime += 70;
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Single().ObservedSeedSeconds.Should().Be(70);
+        clock.Advance(TimeSpan.FromMinutes(4)); torrent.SeedingTime += 240;
+        service.GetProtectionDecisions(torrent, trackers, observe: true).Single().ObservedSeedSeconds.Should().Be(70);
+        service.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
+    }
+
     private sealed class TestClock : TimeProvider
     {
         private DateTimeOffset _now = DateTimeOffset.UnixEpoch.AddDays(1);
         public override DateTimeOffset GetUtcNow() => _now;
         public void Advance(TimeSpan elapsed) => _now += elapsed;
-    }
-
-    [Theory]
-    [InlineData("ratio", 1, 0, 1, true)]
-    [InlineData("ratio", 0, 86400, 1, false)]
-    [InlineData("ratio", 1, 0, 0.5, true)]
-    [InlineData("time", 0, 86400, 1, true)]
-    [InlineData("time", 2, 0, 1, false)]
-    [InlineData("time", 2, 86400, 0.5, false)]
-    [InlineData("time", 0, 0, 0.05, true)]
-    [InlineData("or", 1, 0, 1, true)]
-    [InlineData("or", 0, 86400, 1, true)]
-    [InlineData("and", 1, 0, 1, false)]
-    [InlineData("and", 1, 86400, 1, true)]
-    [InlineData("and", 1, 0, 0.5, true)]
-    [InlineData("and", 0, 0, 0.05, true)]
-    public void ObservationsConfirmLegacyClearance(string mode, double ratio, int seconds, double progress, bool eligible)
-    {
-        var config = new TorrentarrConfig
-        {
-            TorrentClients = new() { ["client"] = new() },
-            Trackers = [new()
-            {
-                ClientIds = ["client"], Uri = "tracker.example", HitAndRunMode = mode,
-                MinSeedRatio = 1, MinSeedingTimeDays = 1,
-                Protection = new() { RequireLegacyClearance = true, MinimumSeedHours = 48, AccountingGraceMinutes = 0 }
-            }]
-        };
-        var (service, _, db) = Create(config);
-        using (db)
-        {
-            var torrent = new TorrentInfo
-            {
-                ClientInstanceId = "client",
-                Hash = "hash",
-                Progress = progress,
-                Ratio = ratio,
-                SeedingTime = seconds
-            };
-            List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }];
-            service.GetProtectionDecisions(torrent, trackers, observe: true);
-            service.HnrAllowsDelete(torrent, trackers).Should().Be(progress < 0.1);
-            service.GetProtectionDecisions(torrent, trackers, observe: true);
-            service.HnrAllowsDelete(torrent, trackers).Should().Be(eligible);
-        }
-    }
-
-    [Theory]
-    [InlineData("unhealthy")]
-    [InlineData("stale")]
-    [InlineData("ratio")]
-    [InlineData("seed-time")]
-    [InlineData("re-added")]
-    [InlineData("completion")]
-    public void LegacyConfirmationRequiresRecentContinuousEvidence(string interruption)
-    {
-        var observation = new ProtectionObservation();
-        var torrent = new TorrentInfo { AddedOn = 1, CompletionOn = 2, Ratio = 2, SeedingTime = 120 };
-        var start = DateTimeOffset.UnixEpoch.AddHours(1);
-        var gap = TimeSpan.FromMinutes(2);
-        var grace = TimeSpan.FromMinutes(1);
-        bool Confirm(int seconds, bool qualifies = true, bool observe = true) =>
-            TrackerProtectionEvaluator.ConfirmLegacyClearance(observation, torrent, qualifies, start.AddSeconds(seconds), gap, grace, observe);
-
-        Confirm(0).Should().BeFalse();
-        Confirm(59).Should().BeFalse();
-        Confirm(60, observe: false).Should().BeFalse();
-        Confirm(60).Should().BeTrue();
-        var next = 61;
-        switch (interruption)
-        {
-            case "unhealthy": Confirm(next++, qualifies: false).Should().BeFalse(); break;
-            case "stale": next = 181; break;
-            case "ratio": torrent.Ratio--; break;
-            case "seed-time": torrent.SeedingTime--; break;
-            case "re-added": torrent.AddedOn++; break;
-            case "completion": torrent.CompletionOn++; break;
-        }
-        Confirm(next, observe: false).Should().BeFalse();
-        Confirm(next).Should().BeFalse();
-        Confirm(next + 60).Should().BeTrue();
     }
 
     [Theory]
@@ -359,7 +396,7 @@ public sealed class ProtectionLimitTests
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new()
         {
-            CategorySeeding = { HitAndRunMode = categoryProtection ? "and" : "disabled", MinSeedRatio = 1 }
+            CategorySeeding = { Protection = new() { Enabled = categoryProtection, CompletionMode = "and", AllowClientRatioClearance = true, MinimumRatio = 1 }, }
         };
         var (service, client, db) = Create(config);
         await using var context = db;

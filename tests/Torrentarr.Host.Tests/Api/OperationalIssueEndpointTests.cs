@@ -37,6 +37,57 @@ public sealed class OperationalIssueEndpointTests
     }
 
     [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
+    public async Task DismissalHidesOnlyCurrentWarningsAndSurvivesRepeatedObservations(string prefix)
+    {
+        using var factory = new IssueFactory();
+        using var client = factory.CreateClientWithApiToken();
+        var reporter = factory.Services.GetRequiredService<IOperationalIssueReporter>();
+        var warning = new OperationalIssueReport("test.dismissal", "automation", "Test warning", "Impact", "Remediation",
+            ClientInstance: "qBit-General", SubjectId: "warning", Severity: "warning");
+        var second = warning with { SubjectId = "second" };
+        var error = warning with { SubjectId = "error", Severity = "error" };
+        await reporter.ReportAsync(warning);
+        await reporter.ReportAsync(second);
+        await reporter.ReportAsync(error);
+        factory.Clock.Advance();
+
+        async Task<JsonElement> Group(string state) =>
+            (await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state={state}&q=Test%20warning"))
+            .GetProperty("items")[0];
+        var id = (await Group("active")).GetProperty("id").GetInt64();
+        var route = $"{prefix}/issues/{id}/dismissal";
+        async Task SetDismissed(bool dismissed) =>
+            (await client.PutAsJsonAsync(route, new { dismissed })).StatusCode.Should().Be(HttpStatusCode.NoContent);
+
+        await SetDismissed(true);
+        (await Group("active")).GetProperty("severity").GetString().Should().Be("error");
+        (await Group("active")).GetProperty("affected").GetInt32().Should().Be(1);
+        (await Group("dismissed")).GetProperty("affected").GetInt32().Should().Be(2);
+        var detail = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues/{id}?state=dismissed");
+        detail.GetProperty("total").GetInt32().Should().Be(2);
+        var summary = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues/summary");
+        summary.GetProperty("counts").EnumerateArray().Single(item => item.GetProperty("code").GetString() == warning.Code)
+            .GetProperty("affected").GetInt32().Should().Be(1);
+
+        await reporter.ReportAsync(warning);
+        (await Group("dismissed")).GetProperty("affected").GetInt32().Should().Be(2);
+        await SetDismissed(false);
+        (await Group("active")).GetProperty("affected").GetInt32().Should().Be(3);
+        await SetDismissed(true);
+        await reporter.ReportAsync(warning with { Severity = "error" });
+        (await Group("active")).GetProperty("affected").GetInt32().Should().Be(2);
+        (await Group("dismissed")).GetProperty("affected").GetInt32().Should().Be(1);
+
+        await reporter.ResolveAsync(second);
+        factory.Clock.Advance(1);
+        await reporter.ReportAsync(second);
+        factory.Clock.Advance();
+        (await Group("active")).GetProperty("affected").GetInt32().Should().Be(3);
+    }
+
+    [Theory]
     [InlineData(TorrentRemovalIntent.RejectedByAllowlist, false)]
     [InlineData(TorrentRemovalIntent.StalledDownload, false)]
     [InlineData(TorrentRemovalIntent.StalledDownload, true)]
@@ -110,6 +161,10 @@ public sealed class OperationalIssueEndpointTests
             group.GetProperty("affected").GetInt32().Should().Be(1);
             group.GetProperty("occurrences").GetInt32().Should().Be(occurrences);
             group.GetProperty("impact").GetString().Should().Contain("Original blocker evidence");
+            var blocker = group.GetProperty("examples")[0].GetProperty("evidence").GetProperty("removal").GetProperty("blockers")[0];
+            blocker.GetProperty("code").GetString().Should().Be("test.blocker");
+            blocker.GetProperty("reason").GetString().Should().Be("Original blocker evidence");
+            blocker.GetProperty("remediation").GetString().Should().Be("Retry after recovery");
         }
 
         await Scan();
@@ -154,11 +209,12 @@ public sealed class OperationalIssueEndpointTests
         using var factory = new IssueFactory(); using var client = factory.CreateClientWithApiToken();
         var reporter = factory.Services.GetRequiredService<IOperationalIssueReporter>();
         var issue = new OperationalIssueReport("test.profile", "automation", "Search skipped", "Original profile preserved.", "Check profiles.", ArrInstance: "Sonarr-TV", SubjectId: "1", Severity: "warning");
-        await reporter.ReportAsync(issue); await reporter.ReportAsync(issue with { SubjectId = "2" });
+        await reporter.ReportAsync(issue.WithEvidence("password=private-test-value"));
+        await reporter.ReportAsync(issue with { SubjectId = "2" });
         factory.Clock.Advance(29);
         var hidden = await client.GetFromJsonAsync<JsonElement>(prefix + "/issues");
         hidden.GetProperty("total").GetInt32().Should().Be(0);
-        await reporter.ReportAsync(issue);
+        await reporter.ReportAsync(issue.WithEvidence("password=private-test-value"));
         factory.Clock.Advance(1);
         var newError = issue with { SubjectId = "new-error", Severity = "error" };
         await reporter.ReportAsync(newError);
@@ -173,6 +229,17 @@ public sealed class OperationalIssueEndpointTests
         await reporter.ResolveAsync(issue);
         var active = await client.GetFromJsonAsync<JsonElement>(prefix + "/issues");
         active.GetProperty("items")[0].GetProperty("affected").GetInt32().Should().Be(1);
+        var activeGroup = active.GetProperty("items")[0];
+        activeGroup.GetProperty("hasResolvedItems").GetBoolean().Should().BeTrue();
+        var scopedDetails = prefix + "/issues/" + activeGroup.GetProperty("id").GetInt64();
+        var activeItems = await client.GetFromJsonAsync<JsonElement>(scopedDetails + "?state=active");
+        activeItems.GetProperty("total").GetInt32().Should().Be(1);
+        var recoveredItems = await client.GetFromJsonAsync<JsonElement>(scopedDetails + "?state=resolved&severity=warning&page_size=1");
+        recoveredItems.GetProperty("total").GetInt32().Should().Be(1);
+        var recoveredItem = recoveredItems.GetProperty("items")[0];
+        recoveredItem.GetProperty("subjectId").GetString().Should().Be("1");
+        recoveredItem.GetProperty("evidence").GetProperty("detail").GetString().Should().NotContain("private-test-value");
+        recoveredItem.TryGetProperty("evidenceJson", out _).Should().BeFalse();
         var history = await client.GetFromJsonAsync<JsonElement>(prefix + "/issues?state=resolved");
         history.GetProperty("items")[0].GetProperty("affected").GetInt32().Should().Be(2);
         (await client.GetAsync(prefix + "/issues?state=invalid")).StatusCode.Should().Be(HttpStatusCode.BadRequest);
@@ -271,6 +338,7 @@ public sealed class OperationalIssueEndpointTests
         var group = response.GetProperty("items")[0];
         var example = group.GetProperty("examples")[0];
         example.GetProperty("subjectName").GetString().Should().Be(matches == 1 ? "Anime episode" : null);
+        example.GetProperty("relatedLogStream").GetString().Should().Be("worker-Sonarr-Anime");
         example.GetProperty("subjectCategory").GetString().Should().Be(matches == 1 ? "sonarr-anime/season" : "sonarr-anime");
         example.GetProperty("clientInstance").GetString().Should().BeEmpty();
         var history = await client.GetFromJsonAsync<JsonElement>("/web/issues/" + group.GetProperty("id").GetInt64());

@@ -15,6 +15,10 @@ import * as api from "../../api/client";
 vi.mock("@melloware/react-logviewer", () => ({
   LazyLog: ({ text }: { text: string }) => (
     <div data-testid="lazy-log">
+      <input
+        className="react-lazylog-searchbar-input"
+        aria-label="Search Log"
+      />
       {text.replace(
         new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g"),
         "",
@@ -63,11 +67,14 @@ const payload = {
   rotated: false,
   truncated: false,
 };
-function view(active = true) {
+function view(
+  active = true,
+  relatedLogs?: Parameters<typeof LogsView>[0]["relatedLogs"],
+) {
   return render(
     <ToastProvider>
       <WebUIProvider>
-        <LogsView active={active} />
+        <LogsView active={active} relatedLogs={relatedLogs} />
       </WebUIProvider>
     </ToastProvider>,
   );
@@ -91,6 +98,37 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 describe("log viewer parity", () => {
+  it("selects the run's log day and can return to normal browsing when history has expired", async () => {
+    vi.mocked(api.getLogs).mockResolvedValue({
+      files: ["all-20261117.log", "all-20261116.log", "worker-A-20261116.log"],
+    });
+    const runId = "0123456789abcdef0123456789abcdef";
+    vi.mocked(api.searchLogs).mockResolvedValue({
+      query: runId,
+      truncated: false,
+      matches: [],
+      files_searched: ["all-20261116.log"],
+    });
+    view(true, { stream: "all", runId, startedAt: "2026-11-16T23:59:00Z" });
+    expect(
+      await screen.findByText("No retained logs matched this run."),
+    ).toBeVisible();
+    expect(api.searchLogs).toHaveBeenCalledWith(
+      "all-20261116.log",
+      expect.stringContaining(runId),
+      {
+        regex: true,
+        caseSensitive: true,
+        includeRotated: true,
+        includeDates: true,
+        context: 2,
+      },
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Return to log browsing" }),
+    );
+    expect(screen.getByRole("button", { name: "Search file" })).toBeVisible();
+  });
   it("falls back to delta polling after repeated stream failures", async () => {
     view();
     await waitFor(() => expect(Stream.instances.length).toBeGreaterThan(0));
@@ -107,9 +145,14 @@ describe("log viewer parity", () => {
     view();
     await waitFor(() => expect(Stream.instances.length).toBe(1));
     const old = Stream.instances[0];
-    fireEvent.click(screen.getByRole("button", { name: "More" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Refresh" }));
+    expect(
+      screen.getByRole("textbox", { name: "Find in loaded lines" }),
+    ).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await waitFor(() => expect(Stream.instances.length).toBeGreaterThan(1));
+    expect(
+      screen.getByRole("textbox", { name: "Find in loaded lines" }),
+    ).toBeVisible();
     expect(old.close).toHaveBeenCalled();
     act(() => old.send("append", "obsolete append\n"));
     act(() => Stream.instances.at(-1)!.send("append", "fresh append\n"));
@@ -125,11 +168,23 @@ describe("log viewer parity", () => {
     expect(screen.getByTestId("lazy-log")).toHaveTextContent("failed");
     expect(screen.getByTestId("lazy-log")).not.toHaveTextContent("ready");
   });
+  it("shows a zero-match state and the actual filtered line count", async () => {
+    view();
+    await screen.findByTestId("lazy-log");
+    fireEvent.click(screen.getByRole("button", { name: "WARNING" }));
+    expect(
+      screen.getByText("No loaded lines match these filters"),
+    ).toBeVisible();
+    expect(screen.getByText(/^0 of .* loaded lines$/)).toBeVisible();
+    expect(screen.queryByTestId("lazy-log")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
+    expect(screen.getByTestId("lazy-log")).toHaveTextContent("ready");
+  });
   it("keeps Follow independent from Live and closes streams when inactive", async () => {
     const { rerender } = view();
     await waitFor(() => expect(Stream.instances.length).toBeGreaterThan(0));
     const stream = Stream.instances.at(-1)!;
-    fireEvent.click(screen.getByLabelText("Follow"));
+    fireEvent.click(screen.getByLabelText("Follow latest"));
     expect(stream.close).not.toHaveBeenCalled();
     rerender(
       <ToastProvider>
@@ -158,7 +213,7 @@ describe("log viewer parity", () => {
     await screen.findByTestId("lazy-log");
     expect(screen.getByText(/2 loaded lines/)).toBeInTheDocument();
     expect(screen.getByText(/Earlier entries are on disk/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Load older logs/ }));
+    fireEvent.click(screen.getByRole("button", { name: /Load older/ }));
     await waitFor(() =>
       expect(api.getLogTailJson).toHaveBeenCalledWith(
         "All.log",
@@ -231,7 +286,7 @@ it("serializes slow polls and discards their results after switching files", asy
       await vi.advanceTimersByTimeAsync(3600);
     });
     expect(api.getLogDelta).toHaveBeenCalledTimes(1);
-    fireEvent.keyDown(screen.getByLabelText("Log File"), { key: "ArrowDown" });
+    fireEvent.keyDown(screen.getByLabelText("Log file"), { key: "ArrowDown" });
     fireEvent.click(screen.getByText("Other.log"));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
@@ -327,7 +382,7 @@ it("preserves an explicitly selected historical log during rollover", async () =
     files: ["all-20261031.log", "all-20261029.log"],
   });
   fireEvent.click(screen.getByRole("button", { name: "More" }));
-  fireEvent.click(screen.getByRole("menuitem", { name: "Reload List" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "Reload file list" }));
   await waitFor(() => expect(api.getLogs).toHaveBeenCalledTimes(2));
   expect(api.getLogTailJson).not.toHaveBeenCalledWith(
     "all-20261031.log",
@@ -335,7 +390,7 @@ it("preserves an explicitly selected historical log during rollover", async () =
   );
 });
 
-it("keeps background rollover discovery failures quiet", async () => {
+it("shows a retryable failure and keeps the loaded lines during background rollover discovery", async () => {
   vi.useFakeTimers();
   try {
     vi.mocked(api.getLogs).mockResolvedValue({ files: ["all-20261030.log"] });
@@ -353,9 +408,9 @@ it("keeps background rollover discovery failures quiet", async () => {
       await vi.advanceTimersByTimeAsync(15050);
     });
     expect(api.getLogs).toHaveBeenCalledTimes(2);
-    expect(
-      screen.queryByText(/Failed to refresh log list/),
-    ).not.toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /temporarily unavailable/,
+    );
     expect(screen.getByTestId("lazy-log")).toHaveTextContent("ready");
   } finally {
     vi.useRealTimers();

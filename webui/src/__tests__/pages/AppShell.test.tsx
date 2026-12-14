@@ -18,6 +18,10 @@ import * as api from "../../api/client";
 vi.mock("../../api/client", async (original) => ({
   ...(await original<typeof import("../../api/client")>()),
   getStatus: vi.fn(),
+  getTagMigrationStatus: vi.fn(async () => ({
+    clients: [],
+    unavailableClients: [],
+  })),
   getConfig: vi.fn(async () => ({ WebUI: { LiveArr: false } })),
 }));
 vi.mock("../../pages/ProcessesView", () => ({
@@ -82,7 +86,7 @@ describe("configured navigation", () => {
       "Sonarr",
       "Lidarr",
       "Readarr",
-      "Torrent Clients",
+      "Torrent Overview",
     ])
       expect(
         screen.queryByRole("button", { name, exact: true }),
@@ -96,9 +100,7 @@ describe("configured navigation", () => {
   it("shows configured offline instances, retains page state and removes deleted tabs", async () => {
     vi.mocked(api.getStatus).mockResolvedValue(offline);
     view();
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Expand Readarr" }),
-    );
+    fireEvent.click(await screen.findByRole("button", { name: "Readarr" }));
     fireEvent.click(
       screen.getByRole("button", {
         name: "Readarr-books",
@@ -115,7 +117,7 @@ describe("configured navigation", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Processes", exact: true }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Expand Readarr" }));
+    fireEvent.click(screen.getByRole("button", { name: "Readarr" }));
     fireEvent.click(
       screen.getByRole("button", { name: "Readarr-books", exact: true }),
     );
@@ -123,23 +125,19 @@ describe("configured navigation", () => {
     expect(scrollTo).toHaveBeenLastCalledWith(0, 420);
     Object.defineProperty(window, "scrollY", { value: 0, configurable: true });
     scrollTo.mockRestore();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Expand Torrent Clients" }),
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Torrent Overview" }));
     expect(
       screen.getByRole("button", { name: "transmission", exact: true }),
     ).toBeInTheDocument();
     vi.mocked(api.getStatus).mockRejectedValueOnce(new Error("offline"));
     saved();
     await waitFor(() => expect(api.getStatus).toHaveBeenCalledTimes(3));
-    expect(
-      screen.getByRole("button", { name: "Expand Readarr" }),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Readarr" })).toBeInTheDocument();
     vi.mocked(api.getStatus).mockResolvedValue(empty);
     saved();
     await waitFor(() =>
       expect(
-        screen.queryByRole("button", { name: "Expand Readarr" }),
+        screen.queryByRole("button", { name: "Readarr" }),
       ).not.toBeInTheDocument(),
     );
     await waitFor(() =>
@@ -199,7 +197,7 @@ it("dismisses Display from its trigger or an outside control", () => {
   expect(trigger).toHaveFocus();
 
   fireEvent.click(trigger);
-  const outside = screen.getByRole("switch");
+  const outside = screen.getByRole("button", { name: "Check Updates" });
   outside.focus();
   fireEvent.click(outside);
   expect(trigger).toHaveAttribute("aria-expanded", "false");
@@ -225,9 +223,51 @@ it("opens Display inside the navigation drawer and closes it first on Escape", (
   );
   expect(display).not.toBeInTheDocument();
   expect(drawer).toBeInTheDocument();
+  expect(document.documentElement.style.overflow).toBe("hidden");
+  expect(document.body.style.overflow).toBe("hidden");
   expect(trigger).toHaveAttribute("aria-expanded", "false");
   expect(trigger).toHaveFocus();
 });
+
+it.each(["close", "escape", "navigation", "unmount"])(
+  "restores scrolling after navigation drawer %s",
+  (action) => {
+    const rootOverflow = document.documentElement.style.overflow;
+    const bodyOverflow = document.body.style.overflow;
+    document.documentElement.style.overflow = "auto";
+    document.body.style.overflow = "scroll";
+    const { unmount } = view();
+    try {
+      const trigger = screen.getByRole("button", { name: "Menu", exact: true });
+      trigger.focus();
+      const focus = vi.spyOn(trigger, "focus");
+      fireEvent.click(trigger);
+      const drawer = screen.getByRole("dialog", { name: "Navigation" });
+      expect(document.documentElement.style.overflow).toBe("hidden");
+      expect(document.body.style.overflow).toBe("hidden");
+      if (action === "unmount") unmount();
+      else if (action === "escape")
+        fireEvent(drawer, new Event("cancel", { cancelable: true }));
+      else
+        fireEvent.click(
+          within(drawer).getByRole("button", {
+            name: action === "close" ? "Close Navigation" : "History",
+            exact: true,
+          }),
+        );
+      expect(
+        screen.queryByRole("dialog", { name: "Navigation" }),
+      ).not.toBeInTheDocument();
+      expect(document.documentElement.style.overflow).toBe("auto");
+      expect(document.body.style.overflow).toBe("scroll");
+      expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    } finally {
+      unmount();
+      document.documentElement.style.overflow = rootOverflow;
+      document.body.style.overflow = bodyOverflow;
+    }
+  },
+);
 
 it("closes the navigation drawer after switching pages and on Escape", async () => {
   view();
@@ -240,7 +280,9 @@ it("closes the navigation drawer after switching pages and on Escape", async () 
   fireEvent.click(within(dialog).getByRole("button", { name: "General" }));
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   await waitFor(() =>
-    expect(screen.getByRole("heading", { name: "General" })).toHaveFocus(),
+    expect(
+      screen.getByRole("heading", { name: "Settings / General" }),
+    ).toHaveFocus(),
   );
   expect(screen.getByRole("button", { name: "General" })).toHaveAttribute(
     "aria-current",
@@ -272,7 +314,7 @@ it("expands Arr choices in the drawer before navigating", async () => {
     }),
   );
   expect(
-    within(drawer).getByRole("button", { name: "All Radarr" }),
+    within(drawer).getByRole("button", { name: "All instances" }),
   ).toBeInTheDocument();
   expect(
     screen.getByRole("dialog", { name: "Navigation" }),
@@ -283,7 +325,7 @@ it("expands Arr choices in the drawer before navigating", async () => {
     screen.queryByRole("dialog", { name: "Navigation" }),
   ).not.toBeInTheDocument();
   expect(
-    await screen.findByRole("heading", { name: "Radarr-4K" }),
+    await screen.findByRole("heading", { name: "Radarr / Radarr-4K" }),
   ).toBeVisible();
 });
 
@@ -322,7 +364,7 @@ it("expands the rail for instance selection and collapses after choosing", async
   });
   view();
   const shell = document.querySelector(".console-shell");
-  await screen.findByRole("button", { name: "Expand Radarr" });
+  await screen.findByRole("button", { name: "Radarr" });
   fireEvent.click(screen.getByRole("button", { name: "Collapse navigation" }));
   fireEvent.click(screen.getByRole("button", { name: "Radarr", exact: true }));
   expect(shell).toHaveAttribute("data-nav", "expanded");
@@ -331,7 +373,7 @@ it("expands the rail for instance selection and collapses after choosing", async
   fireEvent.click(screen.getByRole("button", { name: "Radarr-4K" }));
   expect(shell).toHaveAttribute("data-nav", "collapsed");
   expect(
-    await screen.findByRole("heading", { name: "Radarr-4K" }),
+    await screen.findByRole("heading", { name: "Radarr / Radarr-4K" }),
   ).toBeVisible();
 });
 
@@ -345,7 +387,7 @@ it("collapses an expanded Arr section when leaving that view", async () => {
   });
   view();
   const disclosure = await screen.findByRole("button", {
-    name: "Expand Radarr",
+    name: "Radarr",
   });
   fireEvent.click(disclosure);
   expect(screen.getByRole("button", { name: "Radarr-4K" })).toBeInTheDocument();
@@ -392,7 +434,7 @@ it("clears a stale client focus when Arr navigation requests all clients", async
   vi.mocked(api.getStatus).mockResolvedValue(offline);
   view();
   fireEvent.click(
-    await screen.findByRole("button", { name: "Expand Torrent Clients" }),
+    await screen.findByRole("button", { name: "Torrent Overview" }),
   );
   await screen.findByRole("button", { name: "transmission", exact: true });
   sessionStorage.setItem("torrentarr:focusQbitInstance", "stale");
@@ -416,7 +458,7 @@ it("expands configured instances in the main navigation without replacing the ac
   });
   view();
   const disclosure = await screen.findByRole("button", {
-    name: "Expand Radarr",
+    name: "Radarr",
   });
   expect(disclosure).toHaveAttribute("aria-expanded", "false");
   fireEvent.click(disclosure);
@@ -428,7 +470,7 @@ it("expands configured instances in the main navigation without replacing the ac
     "page",
   );
   expect(
-    screen.getByRole("button", { name: "All Radarr" }),
+    screen.getByRole("button", { name: "All instances" }),
   ).toBeInTheDocument();
 });
 
@@ -450,12 +492,12 @@ it("keeps only one navigation section expanded at a time", async () => {
     },
   });
   view();
-  const radarr = await screen.findByRole("button", { name: "Expand Radarr" });
+  const radarr = await screen.findByRole("button", { name: "Radarr" });
   fireEvent.click(radarr);
   expect(screen.getByRole("button", { name: "Radarr-4K" })).toBeInTheDocument();
 
   const clients = screen.getByRole("button", {
-    name: "Expand Torrent Clients",
+    name: "Torrent Overview",
   });
   fireEvent.click(clients);
   expect(radarr).toHaveAttribute("aria-expanded", "false");
@@ -478,9 +520,9 @@ it("shows a collapsed section for a single configured instance", async () => {
     },
   });
   view();
-  const radarr = await screen.findByRole("button", { name: "Expand Radarr" });
+  const radarr = await screen.findByRole("button", { name: "Radarr" });
   const clients = screen.getByRole("button", {
-    name: "Expand Torrent Clients",
+    name: "Torrent Overview",
   });
   expect(radarr).toHaveAttribute("aria-expanded", "false");
   expect(clients).toHaveAttribute("aria-expanded", "false");
@@ -494,14 +536,16 @@ it("shows a collapsed section for a single configured instance", async () => {
     screen.getByRole("button", { name: "Radarr-HD", exact: true }),
   ).toBeInTheDocument();
   expect(
-    screen.queryByRole("button", { name: "All Radarr" }),
+    screen.queryByRole("button", { name: "All instances" }),
   ).not.toBeInTheDocument();
 
   fireEvent.click(
     screen.getByRole("button", { name: "Radarr-HD", exact: true }),
   );
   expect(await screen.findByLabelText("catalog filter")).toBeInTheDocument();
-  expect(screen.getByRole("heading", { name: "Radarr-HD" })).toBeVisible();
+  expect(
+    screen.getByRole("heading", { name: "Radarr / Radarr-HD" }),
+  ).toBeVisible();
 });
 
 it("reveals Settings from the icon rail and opens General from the number shortcut", async () => {
@@ -516,11 +560,13 @@ it("reveals Settings from the icon rail and opens General from the number shortc
   expect(settings).toHaveAttribute("aria-expanded", "true");
   fireEvent.click(screen.getByRole("button", { name: "Interface & Access" }));
   expect(
-    await screen.findByRole("heading", { name: "Interface & Access" }),
+    await screen.findByRole("heading", {
+      name: "Settings / Interface & Access",
+    }),
   ).toBeInTheDocument();
-  fireEvent.keyDown(window, { key: "4" });
+  fireEvent.keyDown(window, { key: "5" });
   expect(
-    await screen.findByRole("heading", { name: "General" }),
+    await screen.findByRole("heading", { name: "Settings / General" }),
   ).toBeInTheDocument();
 });
 
@@ -528,11 +574,13 @@ it("maps legacy navigation events to the corresponding Settings sections", async
   view();
   act(() => requestNavigateTab({ tab: "config" }));
   expect(
-    await screen.findByRole("heading", { name: "General" }),
+    await screen.findByRole("heading", { name: "Settings / General" }),
   ).toBeInTheDocument();
   act(() => requestNavigateTab({ tab: "maintenance", manageClientId: "one" }));
   expect(
-    await screen.findByRole("heading", { name: "Shared Settings" }),
+    await screen.findByRole("heading", {
+      name: "Maintenance / Shared Settings",
+    }),
   ).toBeInTheDocument();
   expect(
     screen.getByRole("button", { name: "Shared Settings" }),
@@ -559,14 +607,16 @@ it("opens Maintenance as a sibling of Settings from the mobile drawer and keyboa
   expect(maintenance).toHaveAttribute("aria-expanded", "true");
   fireEvent.click(drawer.getByRole("button", { name: "Recent Runs" }));
   expect(
-    await screen.findByRole("heading", { name: "Recent Runs" }),
+    await screen.findByRole("heading", { name: "Maintenance / Recent Runs" }),
   ).toHaveFocus();
   expect(screen.getByRole("button", { name: "Recent Runs" })).toHaveAttribute(
     "aria-current",
     "page",
   );
-  fireEvent.keyDown(window, { key: "5" });
+  fireEvent.keyDown(window, { key: "6" });
   expect(
-    await screen.findByRole("heading", { name: "Shared Settings" }),
+    await screen.findByRole("heading", {
+      name: "Maintenance / Shared Settings",
+    }),
   ).toBeVisible();
 });

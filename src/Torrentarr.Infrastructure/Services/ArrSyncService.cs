@@ -1,3 +1,4 @@
+using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Services;
 using Torrentarr.Core.Configuration;
@@ -15,7 +16,7 @@ namespace Torrentarr.Infrastructure.Services;
 /// Called once at worker startup and periodically during the worker loop.
 ///
 /// SyncAsync updates catalog and search metadata; SyncQueueAsync updates downloads;
-/// MarkRequestsAsync applies Ombi/Overseerr request flags.
+/// MarkRequestsAsync applies Ombi and Seerr request flags.
 /// </summary>
 public class ArrSyncService
 {
@@ -30,6 +31,7 @@ public class ArrSyncService
     private readonly ITorrentClientRegistry? _torrents;
     private readonly ISafeDeletionService? _deletion;
     private readonly IOperationalIssueReporter? _issues;
+    private readonly IArrImportService? _imports;
 
     public ArrSyncService(ILogger<ArrSyncService> logger, TorrentarrConfig config,
         TorrentarrDbContext db, DatabaseRestartCoordinator restartCoordinator)
@@ -40,7 +42,7 @@ public class ArrSyncService
         TorrentarrConfig config,
         TorrentarrDbContext db,
         DatabaseRestartCoordinator restartCoordinator,
-        ITorrentClientRegistry? torrents, ISafeDeletionService? deletion, IOperationalIssueReporter? issues = null)
+        ITorrentClientRegistry? torrents, ISafeDeletionService? deletion, IOperationalIssueReporter? issues = null, IArrImportService? imports = null)
     {
         _logger = logger;
         _config = config;
@@ -49,12 +51,16 @@ public class ArrSyncService
         _torrents = torrents;
         _deletion = deletion;
         _issues = issues;
+        _imports = imports;
     }
 
     public async Task SyncAsync(string instanceName, CancellationToken ct = default)
     {
+        using var failureObservation = FailureObservation.Begin();
         using var logScope = _logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instanceName, ["Operation"] = "CatalogSync" });
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        using var history = WorkerHistory.ObserveCatalog();
+        using var action = WorkerHistory.Active("Refreshing Arr catalog");
         _logger.LogInformation("[{Instance}] Starting sync for Arr instance {Name}", instanceName, instanceName);
 
         if (!_config.ArrInstances.TryGetValue(instanceName, out var arrConfig))
@@ -74,6 +80,14 @@ public class ArrSyncService
 
         try
         {
+            if (_imports != null)
+            {
+                await _imports.ReconcileImportRescuesAsync(arrConfig.Category, ct);
+                await _imports.ReconcileFailedTorrentMovesAsync(arrConfig.Category, ct);
+            }
+            var catalog = new SearchCatalogState(ArrActivityTracking.ServerKey(arrConfig), arrConfig.Category,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds(), false, Guid.NewGuid().ToString("N"));
+            if (_db.Database.IsSqlite()) MaintenancePersistence.Write(_db, SearchCatalogState.ObservationKey(instanceName), catalog);
             switch (arrConfig.Type.ToLowerInvariant())
             {
                 case "radarr":
@@ -97,7 +111,17 @@ public class ArrSyncService
                     return;
             }
 
-            if (_issues != null) await _issues.ResolveAsync(SyncIssue(instanceName, "catalog"), ct);
+            if (_db.Database.IsSqlite())
+                MaintenancePersistence.Write(_db, SearchCatalogState.ObservationKey(instanceName),
+                    catalog with { Ready = true, At = DateTimeOffset.UtcNow.ToUnixTimeSeconds() });
+            if (_issues != null)
+            {
+                if (failureObservation.Failure is { } failure)
+                    await _issues.ReportAsync(SyncIssue(instanceName, "catalog").WithFailure(failure)
+                        .WithEvidence("Sync finished with incomplete dependency observations; existing sync policy was applied.") with
+                    { Impact = "Synchronization finished with incomplete dependency evidence; inspect the affected operation before treating the catalog as current." }, ct);
+                else await _issues.ResolveAsync(SyncIssue(instanceName, "catalog"), ct);
+            }
             _logger.LogInformation("[{Instance}] Sync completed for {Name}; elapsed={ElapsedMs:F1}ms", instanceName, instanceName, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -106,10 +130,18 @@ public class ArrSyncService
         }
         catch (Exception ex)
         {
-            if (_issues != null) await _issues.ReportAsync(SyncIssue(instanceName, "catalog").WithEvidence(DiagnosticText.Error(ex)), ct);
+            if (_issues != null) await _issues.ReportAsync(SyncIssue(instanceName, "catalog").WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "sync"), ct);
             _logger.LogError(ex, "[{Instance}] ArrSyncService: error syncing {Type} instance {Name}", instanceName, arrConfig.Type, instanceName);
             throw;
         }
+    }
+
+    public void RecordSearchYear(string instance, ArrInstanceConfig arr, int? year)
+    {
+        if (!_db.Database.IsSqlite() || !SearchYearCursor.ShouldFilter(arr)) return;
+        MaintenancePersistence.Write(_db, SearchCatalogState.YearKey(instance),
+            new SearchCatalogState(ArrActivityTracking.ServerKey(arr), arr.Category, 0, true, "",
+                SearchDecisionHistory.SettingsKey(arr), year));
     }
 
     /// <summary>
@@ -118,6 +150,7 @@ public class ArrSyncService
     /// </summary>
     public async Task SyncQueueAsync(string instanceName, CancellationToken ct = default)
     {
+        using var failureObservation = FailureObservation.Begin();
         using var logScope = _logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instanceName });
         if (!_config.ArrInstances.TryGetValue(instanceName, out var arrConfig))
         {
@@ -154,18 +187,64 @@ public class ArrSyncService
                     return;
             }
             _logger.LogInformation("Queue database sync completed for {Instance}", instanceName);
-            if (_issues != null) await _issues.ResolveAsync(SyncIssue(instanceName, "queue"), ct);
+            if (_issues != null)
+            {
+                if (failureObservation.Failure is { } failure)
+                    await _issues.ReportAsync(SyncIssue(instanceName, "queue").WithFailure(failure)
+                        .WithEvidence("Sync finished with incomplete dependency observations; existing sync policy was applied.") with
+                    { Impact = "Synchronization finished with incomplete dependency evidence; inspect the affected operation before treating the catalog as current." }, ct);
+                else await _issues.ResolveAsync(SyncIssue(instanceName, "queue"), ct);
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            if (_issues != null) await _issues.ReportAsync(SyncIssue(instanceName, "queue").WithEvidence(DiagnosticText.Error(ex)), ct);
+            if (_issues != null) await _issues.ReportAsync(SyncIssue(instanceName, "queue").WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "sync"), ct);
             _logger.LogError(ex, "ArrSyncService: error syncing queue for {Name}", instanceName);
         }
     }
 
     private static OperationalIssueReport SyncIssue(string instance, string kind) => new("arr.sync." + kind, "system", "Arr " + kind + " synchronization failed",
         "The last confirmed queue or catalog state is retained.", "Check Arr connectivity and application logs; incomplete queues are never used to prune records.", ArrInstance: instance);
+
+    internal static List<string>? GetCustomFormatNames(IEnumerable<List<CustomFormat>?> fileFormats)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var allKnown = true;
+        var hasFiles = false;
+        foreach (var formats in fileFormats)
+        {
+            hasFiles = true;
+            if (formats is null)
+            {
+                allKnown = false;
+                continue;
+            }
+
+            foreach (var format in formats)
+            {
+                if (string.IsNullOrWhiteSpace(format?.Name))
+                    allKnown = false;
+                else
+                    names.Add(format.Name.Trim());
+            }
+        }
+
+        return names.Count > 0 || (hasFiles && allKnown)
+            ? names.OrderBy(name => name, StringComparer.OrdinalIgnoreCase).ToList()
+            : null;
+    }
+
+    private static int InstalledMovieFileId(RadarrMovie movie) => !movie.HasFile ? 0
+        : movie.MovieFileId > 0 ? movie.MovieFileId : movie.MovieFile?.Id ?? 0;
+
+    internal static MovieFile? ResolveInstalledMovieFile(RadarrMovie movie, int fileId, IReadOnlyDictionary<int, MovieFile> installedFiles)
+    {
+        if (!movie.HasFile || fileId <= 0) return null;
+        var file = installedFiles.GetValueOrDefault(fileId);
+        if (file?.Id == fileId && (file.MovieId == 0 || file.MovieId == movie.Id)) return file;
+        return movie.MovieFile?.Id == fileId ? movie.MovieFile : null;
+    }
 
     // ── Radarr ──────────────────────────────────────────────────────────────
 
@@ -176,7 +255,19 @@ public class ArrSyncService
 
         _logger.LogInformation("Started updating database for {Instance}", instanceName);
 
-        var movies = await client.GetMoviesAsync(ct);
+        var catalogStartedAt = DateTime.UtcNow;
+        var movies = await client.GetMovieCatalogAsync(ct);
+        Dictionary<int, MovieFile> installedFiles;
+        try
+        {
+            installedFiles = await client.GetInstalledMovieFilesAsync(
+                movies.Where(movie => movie.HasFile).Select(InstalledMovieFileId), ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogWarning(ex, "Unable to read installed movie file scores for {Instance}", instanceName);
+            installedFiles = [];
+        }
 
         var profiles = await client.GetQualityProfilesAsync(ct);
         var profileDict = profiles.ToDictionary(p => p.Id);
@@ -194,10 +285,13 @@ public class ArrSyncService
             apiTmdbIds.Add(movie.TmdbId);
 
             profileDict.TryGetValue(movie.QualityProfileId, out var profile);
-            var minCfScore = profile?.MinCustomFormatScore ?? 0;
-            var cfScore = movie.MovieFile?.CustomFormatScore ?? 0;
+            var minCfScore = profile?.MinCustomFormatScore;
+            var fileId = InstalledMovieFileId(movie);
+            var file = ResolveInstalledMovieFile(movie, fileId, installedFiles);
+            var cfScore = file?.CustomFormatScore;
+            var formatNames = GetCustomFormatNames([file?.CustomFormats]);
             var qualityMet = !movie.HasFile || !(movie.MovieFile?.QualityCutoffNotMet ?? false);
-            var customFormatMet = !movie.HasFile || cfScore >= minCfScore;
+            var customFormatMet = !movie.HasFile || !(cfScore < minCfScore);
             var isAvailable = MinimumAvailabilityCheck(movie.MinimumAvailability, movie.InCinemas, movie.DigitalRelease, movie.PhysicalRelease, movie.Year, movie.Title, _logger);
             var reason = DetermineReasonWithAvailability(movie.HasFile, qualityMet, customFormatMet, isAvailable, searchConfig);
             var searched = DetermineSearched(movie.HasFile, qualityMet, customFormatMet, searchConfig);
@@ -209,7 +303,7 @@ public class ArrSyncService
                 existing.Title = movie.Title;
                 existing.Monitored = movie.Monitored;
                 existing.Year = movie.Year;
-                existing.MovieFileId = movie.MovieFile?.Id ?? 0;
+                existing.MovieFileId = fileId;
                 existing.QualityProfileId = movie.QualityProfileId;
                 existing.QualityProfileName = profile?.Name;
                 existing.ArrId = movie.Id;
@@ -219,6 +313,7 @@ public class ArrSyncService
                 existing.PhysicalRelease = movie.PhysicalRelease;
                 existing.MinimumAvailability = movie.MinimumAvailability;
                 existing.CustomFormatScore = cfScore;
+                existing.CustomFormatNames = formatNames;
                 existing.QualityMet = qualityMet;
                 existing.MinCustomFormatScore = minCfScore;
                 existing.CustomFormatMet = customFormatMet;
@@ -236,7 +331,7 @@ public class ArrSyncService
                     Title = movie.Title,
                     Monitored = movie.Monitored,
                     Year = movie.Year,
-                    MovieFileId = movie.MovieFile?.Id ?? 0,
+                    MovieFileId = fileId,
                     QualityProfileId = movie.QualityProfileId,
                     QualityProfileName = profile?.Name,
                     ArrId = movie.Id,
@@ -246,6 +341,7 @@ public class ArrSyncService
                     PhysicalRelease = movie.PhysicalRelease,
                     MinimumAvailability = movie.MinimumAvailability,
                     CustomFormatScore = cfScore,
+                    CustomFormatNames = formatNames,
                     QualityMet = qualityMet,
                     MinCustomFormatScore = minCfScore,
                     CustomFormatMet = customFormatMet,
@@ -257,12 +353,39 @@ public class ArrSyncService
         }
 
         var toDelete = dbMovies.Values.Where(m => !apiTmdbIds.Contains(m.TmdbId)).ToList();
-        if (toDelete.Count > 0 && !ShouldSkipDestructiveDelete(movies.Count, dbMovies.Count, instanceName, "movies"))
+        var suspectCatalog = ShouldSkipDestructiveDelete(movies.Count, dbMovies.Count, instanceName, "movies");
+        if (toDelete.Count > 0 && !suspectCatalog)
             _db.Movies.RemoveRange(toDelete);
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        if (!suspectCatalog && _issues != null)
+            await ReconcileMissingMovieProfileIssuesAsync(instanceName, movies, catalogStartedAt, ct);
         _logger.LogInformation("[{Instance}] ArrSyncService: Radarr {Name} synced {Count} movies - Added: {Added}, Existing checked: {Updated}, Removal candidates: {Deleted}", instanceName, instanceName, movies.Count, added, updated, toDelete.Count);
         _logger.LogInformation("[{Instance}] Finished updating database for Radarr instance {Name}", instanceName, instanceName);
+    }
+
+    private async Task ReconcileMissingMovieProfileIssuesAsync(string instance, List<RadarrMovie> movies,
+        DateTime catalogStartedAt, CancellationToken ct)
+    {
+        var reports = await _db.OperationalIssues.AsNoTracking().Where(i => i.ArrInstance == instance
+            && i.Code == "profile.prepare" && i.SubjectType == "profile" && i.ResolvedAt == null
+            && i.LastObserved < catalogStartedAt).ToListAsync(ct);
+        if (reports.Count == 0) return;
+
+        var movieIds = movies.Select(movie => movie.Id).ToHashSet();
+        foreach (var issue in reports)
+        {
+            if (!int.TryParse(issue.SubjectId, out var id) || movieIds.Contains(id)
+                || issue.Evidence?.Failure is not { Dependency: "Arr", HttpStatus: 404 } failure
+                || !string.Equals(failure.Operation, $"GET /api/v3/movie/{id}", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var report = new OperationalIssueReport(issue.Code, issue.Category, issue.Title, issue.Impact,
+                issue.Remediation, issue.ArrInstance, issue.ClientInstance, issue.SubjectType, issue.SubjectId,
+                issue.Severity, issue.Target);
+            await _issues!.ResolveVerifiedAsync(report, catalogStartedAt,
+                "Movie absent from the verified Radarr catalog", ct);
+        }
     }
 
     private async Task SyncRadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
@@ -345,7 +468,7 @@ public class ArrSyncService
             apiIds.Add(series.Id);
 
             profileDict.TryGetValue(series.QualityProfileId, out var seriesProfile);
-            var seriesMinCfScore = seriesProfile?.MinCustomFormatScore ?? 0;
+            var seriesMinCfScore = seriesProfile?.MinCustomFormatScore;
 
             if (dbSeries.TryGetValue(series.Id, out var existing))
             {
@@ -440,13 +563,28 @@ public class ArrSyncService
 
             var seriesProfileId = seriesProfileById.GetValueOrDefault(sonarrId);
             profileDict.TryGetValue(seriesProfileId, out var seriesProfile);
-            var minCfScore = seriesProfile?.MinCustomFormatScore ?? 0;
+            var minCfScore = seriesProfile?.MinCustomFormatScore;
+            var supplementalFiles = new Dictionary<int, EpisodeFile>();
+            if (episodes.Any(ep => ep.HasFile && ep.EpisodeFileId > 0
+                && (ep.EpisodeFile?.Id != ep.EpisodeFileId || ep.EpisodeFile.CustomFormatScore is null || ep.EpisodeFile.CustomFormats is null)))
+            {
+                try
+                {
+                    supplementalFiles = (await client.GetEpisodeFilesAsync(sonarrId, ct)).ToDictionary(file => file.Id);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "Unable to read installed episode file scores for {Instance}/{SeriesId}", instanceName, sonarrId);
+                }
+            }
 
             foreach (var ep in episodes)
             {
-                var cfScore = ep.EpisodeFile?.CustomFormatScore ?? 0;
+                var embeddedFile = ep.HasFile && ep.EpisodeFileId > 0 && ep.EpisodeFile?.Id == ep.EpisodeFileId ? ep.EpisodeFile : null;
+                var file = ep.HasFile ? supplementalFiles.GetValueOrDefault(ep.EpisodeFileId) : null;
+                var cfScore = file?.CustomFormatScore ?? embeddedFile?.CustomFormatScore;
                 var qualityMet = !ep.HasFile || !(ep.EpisodeFile?.QualityCutoffNotMet ?? false);
-                var customFormatMet = !ep.HasFile || cfScore >= minCfScore;
+                var customFormatMet = !ep.HasFile || !(cfScore < minCfScore);
                 var isAvailable = CheckEpisodeAvailability(ep.AirDateUtc, ep.Title ?? "Unknown", _logger);
                 var reason = DetermineReasonWithAvailability(ep.HasFile, qualityMet, customFormatMet, isAvailable, searchConfig);
                 var searched = DetermineSearched(ep.HasFile, qualityMet, customFormatMet, searchConfig);
@@ -474,6 +612,7 @@ public class ArrSyncService
                 entity.ArrSeriesId = sonarrId;
                 entity.HasFile = ep.HasFile;
                 entity.CustomFormatScore = cfScore;
+                entity.CustomFormatNames = GetCustomFormatNames([file?.CustomFormats ?? embeddedFile?.CustomFormats]);
                 entity.QualityMet = qualityMet;
                 entity.MinCustomFormatScore = minCfScore;
                 entity.CustomFormatMet = customFormatMet;
@@ -550,10 +689,13 @@ public class ArrSyncService
     // ── Ombi / Overseerr request marking ────────────────────────────────────
 
     /// <summary>
-    /// Fetches approved requests from Ombi/Overseerr and marks matching DB entries as IsRequest=true.
+    /// Fetches eligible requests from Ombi and Seerr (including legacy Overseerr) and marks matching DB entries as IsRequest=true.
     /// Lidarr is not supported by either service.
     /// </summary>
-    public async Task MarkRequestsAsync(string instanceName, CancellationToken ct = default)
+    public Task MarkRequestsAsync(string instanceName, CancellationToken ct = default) =>
+        MarkRequestsAsync(instanceName, null, ct);
+
+    internal async Task MarkRequestsAsync(string instanceName, HttpClient? requestHttp, CancellationToken ct)
     {
         using var logScope = _logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instanceName });
         _logger.LogInformation("Evaluating request marking for {Instance}", instanceName);
@@ -591,72 +733,58 @@ public class ArrSyncService
         var requestTmdbIds = new HashSet<int>();
         var requestTvdbIds = new HashSet<int>();
 
-        var ombiHttp = ombi?.SkipTLSVerify == true ? _skipTlsHttpClient : _sharedHttpClient;
+        var ombiHttp = requestHttp ?? (ombi?.SkipTLSVerify == true ? _skipTlsHttpClient : _sharedHttpClient);
 
-        // ── Ombi ────────────────────────────────────────────────────────────
         if (useOmbi)
         {
             try
             {
-                var endpoint = arrConfig.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
-                    ? "/api/v1/Request/movie"
-                    : "/api/v1/Request/tvlite";
-                var req = new System.Net.Http.HttpRequestMessage(
-                    System.Net.Http.HttpMethod.Get,
-                    $"{ombi!.OmbiURI.TrimEnd('/')}{endpoint}");
+                var isMovie = arrConfig.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase);
+                var endpoint = isMovie ? "/api/v1/Request/movie" : "/api/v1/Request/tvlite";
+                using var req = new HttpRequestMessage(HttpMethod.Get, $"{ombi!.OmbiURI.TrimEnd('/')}{endpoint}");
                 req.Headers.Add("ApiKey", ombi.OmbiAPIKey);
-                var resp = await ombiHttp.SendAsync(req, ct);
-                if (resp.IsSuccessStatusCode)
+                using var resp = await ombiHttp.SendAsync(req, ct);
+                resp.EnsureSuccessStatusCode();
+                var requests = JArray.Parse(await resp.Content.ReadAsStringAsync(ct));
+                var ids = isMovie ? requestTmdbIds : requestTvdbIds;
+                foreach (var entry in requests)
                 {
-                    var json = await resp.Content.ReadAsStringAsync(ct);
-                    var requests = Newtonsoft.Json.JsonConvert.DeserializeObject<List<Newtonsoft.Json.Linq.JObject>>(json);
-                    if (requests != null)
-                    {
-                        foreach (var entry in requests)
-                        {
-                            if (ombi.ApprovedOnly && entry["denied"]?.ToObject<bool?>() == true)
-                                continue;
-                            if (arrConfig.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase))
-                            {
-                                var tmdbId = entry["theMovieDbId"]?.ToObject<int?>();
-                                if (tmdbId.HasValue && tmdbId.Value > 0)
-                                    requestTmdbIds.Add(tmdbId.Value);
-                            }
-                            else
-                            {
-                                var tvdbId = entry["tvDbId"]?.ToObject<int?>();
-                                if (tvdbId.HasValue && tvdbId.Value > 0)
-                                    requestTvdbIds.Add(tvdbId.Value);
-                            }
-                        }
-                    }
+                    if (entry is not JObject request)
+                        throw new Newtonsoft.Json.JsonException("Ombi response contains an invalid request.");
+                    var eligible = isMovie
+                        ? IsEligibleOmbiRequest(request, ombi.ApprovedOnly)
+                        : (request["childRequests"] as JArray)?.OfType<JObject>()
+                            .Any(child => IsEligibleOmbiRequest(child, ombi.ApprovedOnly)) == true;
+                    var id = request[isMovie ? "theMovieDbId" : "tvDbId"]?.ToObject<int?>() ?? 0;
+                    if (eligible && id > 0)
+                        ids.Add(id);
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 _logger.LogWarning(ex, "ArrSyncService: failed to fetch Ombi requests for {Name}", instanceName);
+                return;
             }
         }
 
-        // ── Overseerr ───────────────────────────────────────────────────────
         if (useOverseerr)
         {
             try
             {
                 var mediaType = arrConfig.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase) ? "movie" : "tv";
-                var fetched = await new OverseerrRequestFetcher(_logger)
+                var fetched = await new OverseerrRequestFetcher(_logger, requestHttp)
                     .FetchAsync(overseerr!, mediaType, ct);
-                foreach (var id in fetched.TmdbIds)
-                    requestTmdbIds.Add(id);
-                foreach (var id in fetched.TvdbIds)
-                    requestTvdbIds.Add(id);
+                requestTmdbIds.UnionWith(fetched.TmdbIds);
+                requestTvdbIds.UnionWith(fetched.TvdbIds);
             }
-            catch (Exception ex)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "ArrSyncService: failed to fetch Overseerr requests for {Name}", instanceName);
+                _logger.LogWarning(ex, "ArrSyncService: failed to fetch Seerr requests for {Name}", instanceName);
+                return;
             }
         }
 
+        ct.ThrowIfCancellationRequested();
         // ── Update DB ───────────────────────────────────────────────────────
         try
         {
@@ -693,11 +821,16 @@ public class ArrSyncService
                     requestSeriesIds.Count, instanceName);
             }
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             _logger.LogError(ex, "ArrSyncService: failed to update IsRequest flags for {Name}", instanceName);
         }
     }
+
+    private static bool IsEligibleOmbiRequest(JObject request, bool approvedOnly) =>
+        request["denied"]?.ToObject<bool?>() != true
+        && request["available"]?.ToObject<bool?>() != true
+        && (!approvedOnly || request["approved"]?.ToObject<bool?>() == true);
 
     // ── Lidarr ──────────────────────────────────────────────────────────────
 
@@ -857,8 +990,9 @@ public class ArrSyncService
         {
             artistProfileById.TryGetValue(albumEntity.ArtistId, out var artistProfileId);
             profileDict.TryGetValue(artistProfileId, out var profile);
-            var minCfScore = profile?.MinCustomFormatScore ?? 0;
+            var minCfScore = profile?.MinCustomFormatScore;
             albumEntity.MinCustomFormatScore = minCfScore;
+            albumEntity.CustomFormatNames = null;
 
             var hasAllTracks = percentOfTracksByArrId.GetValueOrDefault(lidarrAlbumId) == 100;
 
@@ -869,13 +1003,15 @@ public class ArrSyncService
                     var trackFiles = await client.GetTrackFilesByAlbumAsync(lidarrAlbumId, ct);
                     if (trackFiles.Count > 0)
                     {
-                        albumEntity.CustomFormatScore = trackFiles.Sum(tf => tf.CustomFormatScore ?? 0) / trackFiles.Count;
+                        albumEntity.CustomFormatNames = GetCustomFormatNames(trackFiles.Select(file => file.CustomFormats));
+                        albumEntity.CustomFormatScore = trackFiles.All(file => file.CustomFormatScore.HasValue)
+                            ? (int)(trackFiles.Sum(file => (long)file.CustomFormatScore!.Value) / trackFiles.Count) : null;
                         albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, trackFiles);
-                        albumEntity.CustomFormatMet = albumEntity.CustomFormatScore >= minCfScore;
+                        albumEntity.CustomFormatMet = !(albumEntity.CustomFormatScore < minCfScore);
                     }
                     else
                     {
-                        albumEntity.CustomFormatScore = 0;
+                        albumEntity.CustomFormatScore = null;
                         albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, trackFiles);
                         albumEntity.CustomFormatMet = true;
                     }
@@ -883,7 +1019,7 @@ public class ArrSyncService
                 catch (Exception ex)
                 {
                     _logger.LogDebug(ex, "ArrSyncService: failed to get track files for album {Id}", lidarrAlbumId);
-                    albumEntity.CustomFormatScore = 0;
+                    albumEntity.CustomFormatScore = null;
                     // API errors → treat quality unmet as false (QualityMet = hasAllTracks)
                     albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, trackFiles: null);
                     albumEntity.CustomFormatMet = true;
@@ -891,7 +1027,7 @@ public class ArrSyncService
             }
             else
             {
-                albumEntity.CustomFormatScore = 0;
+                albumEntity.CustomFormatScore = null;
                 albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, Array.Empty<TrackFile>());
                 albumEntity.CustomFormatMet = true;
             }
@@ -1163,6 +1299,7 @@ public class ArrSyncService
         var allBooks = await _db.Books.Where(b => b.ArrInstance == instanceName).ToListAsync(ct);
 
         var filesByBookId = new Dictionary<int, List<ReadarrBookFile>>();
+        var observedAuthors = new HashSet<int>();
         var authorIdsWithFiles = allBooks
             .Where(b => b.HasFile && b.ArrAuthorId > 0)
             .Select(b => b.ArrAuthorId)
@@ -1173,6 +1310,7 @@ public class ArrSyncService
             try
             {
                 var files = await client.GetBookFilesByAuthorAsync(authorId, ct);
+                observedAuthors.Add(authorId);
                 foreach (var file in files)
                 {
                     if (!filesByBookId.TryGetValue(file.BookId, out var list))
@@ -1183,7 +1321,7 @@ public class ArrSyncService
                     list.Add(file);
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogDebug(ex, "ArrSyncService: failed to get book files for author {Id}", authorId);
             }
@@ -1193,32 +1331,39 @@ public class ArrSyncService
         {
             authorProfileById.TryGetValue(bookEntity.ArrAuthorId, out var authorProfileId);
             profileDict.TryGetValue(authorProfileId, out var profile);
-            var minCfScore = profile?.MinCustomFormatScore ?? 0;
+            var minCfScore = profile?.MinCustomFormatScore;
             bookEntity.MinCustomFormatScore = minCfScore;
+            bookEntity.CustomFormatNames = null;
 
             if (bookEntity.HasFile)
             {
                 if (filesByBookId.TryGetValue(bookEntity.ArrId, out var bookFiles) && bookFiles.Count > 0)
                 {
                     // qBitrr uses the first book file's customFormatScore (not an average).
-                    bookEntity.CustomFormatScore = bookFiles[0].CustomFormatScore ?? 0;
+                    bookEntity.CustomFormatScore = bookFiles[0].CustomFormatScore;
+                    bookEntity.CustomFormatNames = GetCustomFormatNames([bookFiles[0].CustomFormats]);
                     bookEntity.BookFileId = bookFiles[0].Id > 0 ? bookFiles[0].Id : Math.Max(bookEntity.BookFileId, 1);
                     bookEntity.QualityMet = !bookFiles.Any(f => f.QualityCutoffNotMet);
-                    bookEntity.CustomFormatMet = (bookEntity.CustomFormatScore ?? 0) >= minCfScore;
+                    bookEntity.CustomFormatMet = !(bookEntity.CustomFormatScore < minCfScore);
                 }
-                else
+                else if (observedAuthors.Contains(bookEntity.ArrAuthorId))
                 {
                     // Stats claimed files but none were returned — treat as missing (qBitrr parity).
                     bookEntity.HasFile = false;
                     bookEntity.BookFileId = 0;
-                    bookEntity.CustomFormatScore = 0;
+                    bookEntity.CustomFormatScore = null;
                     bookEntity.QualityMet = true;
+                    bookEntity.CustomFormatMet = true;
+                }
+                else
+                {
+                    bookEntity.CustomFormatScore = null;
                     bookEntity.CustomFormatMet = true;
                 }
             }
             else
             {
-                bookEntity.CustomFormatScore = 0;
+                bookEntity.CustomFormatScore = null;
                 bookEntity.QualityMet = true;
                 bookEntity.CustomFormatMet = true;
             }
@@ -1756,6 +1901,18 @@ public class ArrSyncService
             if (!complete || matches.Count != 1)
             {
                 _logger.LogInformation("Arr cleanup blocked for {Hash}: owning client is unknown or ambiguous", downloadId);
+                continue;
+            }
+            if (_imports != null)
+            {
+                var rescue = await _imports.TryRescueImportAsync(matches[0].Torrent, cfg.Category, ct);
+                if (rescue is ImportRescueOutcome.Pending or ImportRescueOutcome.Confirmed) continue;
+            }
+            else if (cfg.Torrent.RescueBlockedImports) continue;
+            if (FailedTorrentRouting.Enabled(cfg))
+            {
+                if (_imports != null)
+                    await _imports.ParkFailedTorrentAsync(matches[0].Torrent, cfg.Category, blocklist: true, replace: cfg.ReSearch, ct);
                 continue;
             }
             var removal = await _deletion.RemoveTorrentAsync(matches[0].Instance, downloadId, true, ct);

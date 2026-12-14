@@ -14,9 +14,7 @@ public sealed record CategorySeedingApiPolicy(
     double MaxRatio,
     int MaxTime,
     int RemoveMode,
-    string HitAndRunMode,
-    double MinSeedRatio,
-    int MinSeedingTimeDays,
+    TrackerProtectionConfig? Protection,
     int DownloadLimit,
     int UploadLimit);
 
@@ -81,9 +79,7 @@ public static class CategorySeedingApiResolver
                 effective.MaxUploadRatio,
                 effective.MaxSeedingTime,
                 effective.RemoveTorrent ?? -1,
-                effective.HitAndRunMode,
-                effective.MinSeedRatio,
-                effective.MinSeedingTimeDays,
+                effective.Protection?.Resolve(),
                 effective.DownloadRateLimitPerTorrent,
                 effective.UploadRateLimitPerTorrent);
         }

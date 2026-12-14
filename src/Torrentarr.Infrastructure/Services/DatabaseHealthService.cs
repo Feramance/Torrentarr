@@ -43,13 +43,11 @@ public class DatabaseHealthService : IDatabaseHealthService
             result.WalSizeBytes = stats.WalSizeBytes;
             result.PageCount = stats.PageCount;
 
-            var connection = _dbContext.Database.GetDbConnection();
+            await using var connection = OpenProbeConnection(readOnly: true);
             await connection.OpenAsync(cancellationToken);
-
             await using var command = connection.CreateCommand();
-            command.CommandText = "PRAGMA integrity_check";
+            command.CommandText = "PRAGMA quick_check(1)";
             var checkResult = await command.ExecuteScalarAsync(cancellationToken);
-            await connection.CloseAsync();
 
             if (checkResult?.ToString() == "ok")
             {
@@ -65,6 +63,14 @@ public class DatabaseHealthService : IDatabaseHealthService
                 result.Message = $"Integrity check failed: {checkResult}";
                 _logger.LogWarning("Database integrity check failed: {Result}", checkResult);
             }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (SqliteWriteRetry.FindSqlite(ex) is { SqliteErrorCode: 5 or 6 })
+        {
+            result.Deferred = true;
+            result.Message = "Database quick check deferred while SQLite was busy.";
+            _logger.LogDebug("SQLite health check deferred due to contention");
+            return result;
         }
         catch (Exception ex)
         {
@@ -82,50 +88,48 @@ public class DatabaseHealthService : IDatabaseHealthService
     }
 
     public async Task<bool> CheckpointWalAsync(CancellationToken cancellationToken = default)
+        => await SampleWalAsync(cancellationToken) != null;
+
+    public async Task<DatabaseWalSample?> SampleWalAsync(CancellationToken cancellationToken = default)
     {
         try
         {
-            _logger.LogInformation("Starting WAL checkpoint for database: {Path}", _dbPath);
-
-            var connection = _dbContext.Database.GetDbConnection();
+            await using var connection = OpenProbeConnection(readOnly: false);
             await connection.OpenAsync(cancellationToken);
-
             await using var command = connection.CreateCommand();
-            command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
-            var result = await command.ExecuteReaderAsync(cancellationToken);
-
-            if (await result.ReadAsync(cancellationToken))
-            {
-                var busy = result.GetInt32(0);
-                var logPages = result.GetInt32(1);
-                var checkpointedPages = result.GetInt32(2);
-
-                await connection.CloseAsync();
-
-                if (busy == 0)
-                {
-                    _logger.LogInformation(
-                        "WAL checkpoint successful: {Checkpointed} frames checkpointed, {LogPages} pages in log",
-                        checkpointedPages, logPages);
-                    return true;
-                }
-                else
-                {
-                    _logger.LogWarning(
-                        "WAL checkpoint partially successful: busy={Busy}, log={LogPages}, checkpointed={CheckpointedPages}",
-                        busy, logPages, checkpointedPages);
-                    return true;
-                }
-            }
-
-            await connection.CloseAsync();
-            return true;
+            command.CommandText = "PRAGMA wal_checkpoint(PASSIVE)";
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return null;
+            var wal = new FileInfo(_dbPath + "-wal");
+            var sample = new DatabaseWalSample(reader.GetInt32(0), reader.GetInt64(1), reader.GetInt64(2),
+                wal.Exists ? wal.Length : 0);
+            _logger.LogDebug("SQLite passive checkpoint: busy={Busy}, frames={Frames}, checkpointed={Checkpointed}, remaining={Remaining}, walBytes={WalBytes}",
+                sample.Busy, sample.LogFrames, sample.CheckpointedFrames, sample.RemainingFrames, sample.WalSizeBytes);
+            return sample;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (SqliteWriteRetry.FindSqlite(ex) is { SqliteErrorCode: 5 or 6 })
+        {
+            _logger.LogDebug("SQLite passive checkpoint deferred due to contention");
+            return null;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "WAL checkpoint failed");
-            return false;
+            _logger.LogWarning(ex, "SQLite passive checkpoint could not run");
+            return null;
         }
+    }
+
+    private SqliteConnection OpenProbeConnection(bool readOnly)
+    {
+        var settings = new SqliteConnectionStringBuilder(_dbContext.Database.GetDbConnection().ConnectionString)
+        {
+            Pooling = false,
+            DefaultTimeout = 1
+        };
+        if (settings.Mode != SqliteOpenMode.Memory && settings.DataSource != ":memory:")
+            settings.Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWrite;
+        return new SqliteConnection(settings.ToString());
     }
 
     public async Task<bool> VacuumAsync(CancellationToken cancellationToken = default)
@@ -180,6 +184,9 @@ public class DatabaseHealthService : IDatabaseHealthService
                 throw new IOException("Backup destination resolves to the source database.");
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (new FileStream(temporary, options)) { }
 
             static SqliteConnection Open(string path, SqliteOpenMode mode) => new(
                 new SqliteConnectionStringBuilder { DataSource = path, Mode = mode, Pooling = false }.ToString());
@@ -228,6 +235,7 @@ public class DatabaseHealthService : IDatabaseHealthService
             _logger.LogWarning("WAL checkpoint failed during database maintenance");
 
         var health = await CheckHealthAsync(cancellationToken);
+        if (health.Deferred) return false;
         if (health.IsHealthy)
         {
             _logger.LogDebug("Database maintenance: health check passed");
@@ -259,7 +267,7 @@ public class DatabaseHealthService : IDatabaseHealthService
                 stats.WalSizeBytes = new FileInfo(walPath).Length;
             }
 
-            var connection = _dbContext.Database.GetDbConnection();
+            await using var connection = OpenProbeConnection(readOnly: true);
             await connection.OpenAsync(cancellationToken);
 
             await using (var command = connection.CreateCommand())

@@ -105,22 +105,20 @@ stateDiagram-v2
 
 ### What is a Stalled Torrent?
 
-A torrent is considered "stalled" when:
-
-- ✅ Download speed is 0 B/s
-- ✅ No peers available
-- ✅ Stuck at same completion percentage
-- ✅ Exceeds configured `StalledDelay` time
+Torrentarr recognizes qBittorrent's stalled download and metadata states. After
+file inspection, an Arr download may also qualify with availability below 1 and
+reported speed at or below `StallMinimumDownloadSpeed`. `StallCheckAvailability`
+enables this second check.
 
 ### Configuration
 
 ```toml
 [Radarr-Movies.Torrent]
 # Maximum stalled time before action (minutes)
-StalledDelay = 15  # Wait 15 minutes before marking as stalled
-
-# Actions for stalled torrents
-ReSearchStalled = false  # false = remove only, true = search then remove
+StalledDelay = 15
+StallCheckAvailability = true
+StallMinimumDownloadSpeed = 0 # Bytes per second
+ReSearchStalled = false
 ```
 
 ### Stalled Delay Values
@@ -195,31 +193,12 @@ ReSearchStalled = false  # false = remove only, true = search then remove
 
 ### Stalled Torrent Workflow
 
-```mermaid
-graph TD
-    A[Torrent Detected as Stalled] --> B{ReSearchStalled?}
-    B -->|true| C[Trigger Search in Arr]
-    B -->|false| D[Mark as Failed]
-    C --> E[Blacklist Release]
-    D --> E
-    E --> F[Remove Torrent]
-    F --> G[Notify Arr Instance]
-    G --> H{ReSearch Enabled?}
-    H -->|true| I[Arr Searches for New Release]
-    H -->|false| J[End]
-```
-
-**Actions taken:**
-
-1. ⏰ Torrentarr waits `StalledDelay` minutes
-2. 🔍 If `ReSearchStalled = true`, triggers Arr search **before** removal
-3. ❌ Marks torrent as failed in qBittorrent
-4. 🚫 Blacklists release in Arr instance
-5. 🗑️ Removes torrent and files
-6. 📢 Notifies Arr instance of failure
-7. 🔄 Arr searches for new release (if `ReSearch = true`)
-
----
+- During positive or infinite grace, `ReSearchStalled = true` can blocklist the
+  release in Arr while keeping the original torrent in qBittorrent.
+- With `ReSearchStalled = false` or zero grace, Torrentarr waits for confirmed
+  client removal before blocklisting. Arr `ReSearch` controls replacement searches.
+- Cleanup still requires minimum age, applicable removal rules, and verified HnR
+  clearance. A recovered torrent that was already blocklisted may need manual import.
 
 ## Slow Torrent Handling
 

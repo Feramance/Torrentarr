@@ -48,7 +48,7 @@ public class UrlBaseEndpointTests : IClassFixture<UrlBaseWebApplicationFactory>
             var login = await browser.PostAsJsonAsync("/new/web/login", new { username = "fixture", password = "fixture-password" });
             login.EnsureSuccessStatusCode();
             login.Headers.GetValues("Set-Cookie").Should().Contain(value => value.Contains("path=/new/", StringComparison.OrdinalIgnoreCase));
-            (await browser.GetAsync("/new/web/token")).StatusCode.Should().Be(System.Net.HttpStatusCode.OK);
+            (await browser.GetFromJsonAsync<System.Text.Json.JsonElement>("/new/web/session")).GetProperty("authenticated").GetBoolean().Should().BeTrue();
             candidate = new ConfigurationLoader(_factory.TempConfigPath).Load();
             candidate.WebUI.UrlBase = "";
             reloader.Apply(candidate).Should().BeTrue();
@@ -158,7 +158,7 @@ public class UrlBaseAuthRedirectEndpointTests : IClassFixture<UrlBaseAuthWebAppl
         });
         client.DefaultRequestHeaders.Accept.ParseAdd("text/html");
 
-        var response = await client.GetAsync("/web/token");
+        var response = await client.GetAsync("/web/config");
 
         response.StatusCode.Should().Be(HttpStatusCode.Redirect);
         response.Headers.Location!.ToString().Should().Be("/torrentarr/login");

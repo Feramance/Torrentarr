@@ -92,7 +92,6 @@ function ArrCatalogDetailModalHostInner<
     <ArrModal
       title={definition.getModalTitle(liveRow, extras)}
       onClose={onClose}
-      maxWidth={definition.getModalMaxWidth()}
     >
       {definition.renderModalBody({
         liveRow,

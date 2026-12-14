@@ -125,7 +125,7 @@ public sealed class TrackerScopeTests : IDisposable
         }
         var config = loader.Load();
         loader.SaveConfig(config);
-        loader.Load().Trackers.Single().HitAndRunMode.Should().Be(mode);
+        loader.Load().Trackers.Single().Protection!.CompletionMode.Should().Be(mode);
     }
 
     [Theory]
@@ -140,29 +140,29 @@ public sealed class TrackerScopeTests : IDisposable
         if (arrScope)
         {
             rule.ArrInstances = ["Sonarr-TV"];
-            rule.HitAndRunMode = mode;
+            rule.Protection = new() { Enabled = true, CompletionMode = mode, AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
         }
         else rule.ClientIds = ["seedbox"];
         config.Trackers = [rule];
-        var category = new CategorySeedingCategoryOverride { Name = "tv", HitAndRunMode = mode, MinSeedRatio = 2, MinSeedingTimeDays = 2 };
+        var category = new CategorySeedingCategoryOverride { Protection = new() { Enabled = true, CompletionMode = mode, AllowClientRatioClearance = true, MinimumRatio = 2, MinimumSeedHours = (2) * 24.0 }, Name = "tv", };
         client.CategorySeeding.Categories = [category];
 
-        ConfigValidationHelper.ValidateHnrModes(config).Should().BeNull();
+        ConfigValidationHelper.ValidateProtection(config).Should().BeNull();
 
         if (arrScope)
         {
-            category.HitAndRunMode = null;
-            category.MinSeedingTimeDays = null;
+            category.Protection = new() { Enabled = true, CompletionMode = null, AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+            rule.Protection!.MinimumSeedHours = 0;
         }
         else
         {
-            rule.MinSeedRatio = 0;
+            rule.Protection = new() { CompletionMode = mode, AllowClientRatioClearance = true, MinimumRatio = 0 };
         }
-        ConfigValidationHelper.ValidateHnrModes(config).Should().Contain("Private tracker").And.Contain("seedbox").And.Contain("tv");
+        ConfigValidationHelper.ValidateProtection(config).Should().Contain("Private tracker").And.Contain("seedbox");
 
-        rule.MinSeedingTimeDays = 3;
-        rule.MinSeedRatio = 3;
-        ConfigValidationHelper.ValidateHnrModes(config).Should().BeNull();
+        rule.Protection!.MinimumSeedHours = 3;
+        rule.Protection!.MinimumRatio = 3;
+        ConfigValidationHelper.ValidateProtection(config).Should().BeNull();
     }
 
     [Fact]
@@ -186,9 +186,9 @@ public sealed class TrackerScopeTests : IDisposable
         var loader = new ConfigurationLoader(ConfigPath);
         var config = loader.Load();
         var seeding = config.TorrentClients["seedbox"].CategorySeeding;
-        seeding.HitAndRunMode.Should().Be("and");
-        seeding.Categories.Single().HitAndRunMode.Should().Be("or");
-        config.Trackers.Single().HitAndRunMode.Should().Be("and");
+        seeding.Protection!.CompletionMode.Should().Be("and");
+        seeding.Categories.Single().Protection!.CompletionMode.Should().Be("or");
+        config.Trackers.Single().Protection!.CompletionMode.Should().Be("and");
         var migrated = File.ReadAllText(ConfigPath);
         migrated.Should().NotContain("HitAndRunClearMode");
         loader.Load();
@@ -216,7 +216,7 @@ public sealed class TrackerScopeTests : IDisposable
         var config = loader.LoadOrCreate().Config;
         config.QBitInstances["qBit"].CategorySeeding.StalledDelay.Should().Be(0);
         config.QBitInstances["qBit"].TorrentScanIntervalSeconds.Should().Be(30);
-        config.Trackers.Single().Protection.Should().BeNull();
+        config.Trackers.Single().Protection!.CompletionMode.Should().Be("or");
         ConfigurationLoader.ValidateConfigVersion(config).Message.Should().BeNull();
 
         config.Settings.ConfigVersion = "99.0.0-1";
@@ -252,18 +252,12 @@ public sealed class TrackerScopeTests : IDisposable
         var loader = new ConfigurationLoader(ConfigPath);
         var config = loader.Load();
         var rule = config.Trackers[0];
-        rule.HitAndRunMode.Should().Be(mode);
-        rule.MinSeedRatio.Should().Be(1.5);
-        if (mode is "and" or "or")
-            rule.Protection.Should().BeEquivalentTo(new TrackerProtectionConfig
-            {
-                RequireLegacyClearance = true,
-                MinimumSeedHours = 48,
-                DownloadThresholdPercent = 20
-            });
-        else
-            rule.Protection.Should().BeNull();
-        config.Trackers[1].Protection.Should().BeEquivalentTo(new TrackerProtectionConfig { Policy = "onlyencodes" });
+        rule.Protection!.CompletionMode.Should().Be(mode == "disabled" ? null : mode);
+        rule.Protection.MinimumRatio.Should().Be(1.5);
+        rule.Protection.MinimumSeedHours.Should().Be(48);
+        rule.Protection.DownloadThresholdPercent.Should().Be(20);
+        if (mode == "disabled") rule.Protection.Enabled.Should().BeFalse();
+        config.Trackers[1].Protection!.Resolve().Should().BeEquivalentTo(new TrackerProtectionConfig { Policy = "onlyencodes" });
 
         var migrated = File.ReadAllText(ConfigPath);
         loader.Load().Trackers.Should().BeEquivalentTo(config.Trackers);

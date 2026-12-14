@@ -8,6 +8,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Database.Models;
@@ -38,6 +40,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     private int _automaticSearches;
     private (bool Remove, bool Blocklist)? _deletion;
     private string? _queueJson;
+    private bool _consumeVerifiedRows;
     private Func<int, string>? _queuePage;
     private int _seriesProfile = 1;
     private string _commandsJson = "[]";
@@ -86,17 +89,17 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         _queuePage = page => page == 1
             ? """{"page":1,"pageSize":1,"totalRecords":2,"records":[{"id":1,"downloadId":"OTHER"}]}"""
             : """{"page":2,"pageSize":1,"totalRecords":2,"records":[{"id":2,"downloadId":"HASH"}]}""";
-        (await service.IsImportedAsync("hash", "media", added)).Should().BeFalse();
+        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added)).Should().BeFalse();
         _requests.Should().Contain(request => request.Path.Contains("page=2"));
 
         _queuePage = page => page == 1
             ? """{"page":1,"pageSize":1,"totalRecords":2,"records":[{"id":1,"downloadId":"OTHER"}]}"""
             : """{"page":2,"pageSize":1,"totalRecords":2,"records":[]}""";
-        (await service.IsImportedAsync("hash", "media", added)).Should().BeFalse();
+        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added)).Should().BeFalse();
 
         _queuePage = _ => """{"page":1,"pageSize":1,"totalRecords":0,"records":[]}""";
-        (await service.IsImportedAsync("hash", "media", added)).Should().BeTrue();
-        (await service.IsImportedAsync("hash", "media", added.AddSeconds(2))).Should().BeFalse();
+        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added)).Should().BeTrue();
+        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added.AddSeconds(2))).Should().BeFalse();
     }
 
     [Theory]
@@ -196,6 +199,8 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         {
             ArrInstance = "Sonarr-test",
             DownloadId = "A-invalid",
+            Server = ArrActivityTracking.ServerKey(arr),
+            OwnerCategory = arr.Category,
             CandidatesJson = failSubmission
                 ? """[{"ArrId":99,"SeriesId":7,"Reason":"Retry"},{"ArrId":1,"SeriesId":7,"Type":"Episode","Reason":"Retry"}]"""
                 : """[{"ArrId":99,"SeriesId":7,"Reason":"Retry"}]"""
@@ -204,6 +209,8 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         {
             ArrInstance = "Sonarr-test",
             DownloadId = "B-valid",
+            Server = ArrActivityTracking.ServerKey(arr),
+            OwnerCategory = arr.Category,
             CandidatesJson = """[{"ArrId":2,"SeriesId":7,"Type":"Episode","Reason":"Retry"}]"""
         });
         await db.SaveChangesAsync();
@@ -211,12 +218,12 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, cfg, db,
             new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
 
-        await SonarrRetryQueue.ExecuteAsync(db, executor, "Sonarr-test", NullLogger.Instance, default);
+        await SonarrRetryQueue.ExecuteAsync(db, executor, "Sonarr-test", NullLogger.Instance, default, arr);
 
         var search = JObject.Parse(_requests.Single(r => r.Method == "POST").Body);
         search["episodeIds"]!.ToObject<List<int>>()!.Should().Equal(failSubmission ? 1 : 2);
         (await db.SonarrSearchRetries.CountAsync()).Should().Be(failSubmission ? 2 : 1);
-        (await db.SonarrSearchRetries.FindAsync("Sonarr-test", "A-invalid")).Should().NotBeNull();
+        (await db.SonarrSearchRetries.FindAsync("Sonarr-test", "A-invalid", "")).Should().NotBeNull();
     }
 
     [Theory]
@@ -298,9 +305,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             AirDateUtc = DateTime.UtcNow.AddYears(-1)
         }));
         await db.SaveChangesAsync();
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-        (await service.BlocklistAndReSearchAsync("abc", "tv")).Should().BeFalse();
+        (await BlocklistVerifiedAsync(cfg, db)).Should().BeFalse();
         var pending = System.Text.Json.JsonSerializer.Deserialize<List<Torrentarr.Core.Services.SearchCandidate>>(
             (await db.SonarrSearchRetries.SingleAsync()).CandidatesJson)!;
         pending.Should().ContainSingle(c => c.ArrId == 2);
@@ -309,7 +314,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         var coordinator = new DatabaseRestartCoordinator();
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, cfg, db,
             new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
-        await SonarrRetryQueue.ExecuteAsync(db, executor, "Sonarr-test", NullLogger.Instance, default);
+        await SonarrRetryQueue.ExecuteAsync(db, executor, "Sonarr-test", NullLogger.Instance, default, arr);
         (await db.SonarrSearchRetries.ToListAsync()).Should().BeEmpty();
         _requests.Where(r => r.Method == "POST").Select(r => JObject.Parse(r.Body).Value<int>("seasonNumber"))
             .Should().Equal(1, 2);
@@ -333,9 +338,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
         await using (var db = new TorrentarrDbContext(options))
         {
-            var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-                new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-            (await service.BlocklistAndReSearchAsync("abc", "tv")).Should().BeFalse();
+            (await BlocklistVerifiedAsync(cfg, db)).Should().BeFalse();
             (await db.SonarrSearchRetries.SingleAsync()).CandidatesJson.Should().Contain("\"ArrId\":1").And.Contain("\"ArrId\":2");
             _automaticSearches.Should().Be(0);
             if (!failSubmission) _requests.Should().NotContain(r => r.Method == "POST");
@@ -347,12 +350,63 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         var coordinator = new DatabaseRestartCoordinator();
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, cfg, restarted,
             new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restarted, coordinator), coordinator);
-        await SonarrRetryQueue.ExecuteAsync(restarted, executor, "Sonarr-test", NullLogger.Instance, default);
+        await SonarrRetryQueue.ExecuteAsync(restarted, executor, "Sonarr-test", NullLogger.Instance, default, arr);
         (await restarted.SonarrSearchRetries.ToListAsync()).Should().BeEmpty();
         var body = JObject.Parse(_requests.Last(r => r.Method == "POST").Body);
         body.Value<string>("name").Should().Be("EpisodeSearch");
         body["episodeIds"]!.ToObject<List<int>>()!.Should().Equal(1, 2);
         _requests.Count(r => r.Method == "DELETE").Should().Be(1);
+    }
+
+    private async Task<bool> BlocklistVerifiedAsync(TorrentarrConfig config, TorrentarrDbContext db)
+    {
+        const string payload = "/downloads/fixture";
+        config.Settings.SearchLoopDelay = Math.Max(1, config.Settings.SearchLoopDelay);
+        var arr = config.ArrInstances["Sonarr-test"];
+        config.TorrentClients["fixture"] = new() { Host = "fixture" };
+        var torrent = new TorrentInfo { Hash = "abc", ClientInstanceId = "fixture", Category = "tv", ContentPath = payload, AddedOn = 1 };
+        TorrentInfo? current = torrent;
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => current);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("fixture")).Returns(client.Object);
+        var originalQueue = _queueJson;
+        var rows = (JArray)JObject.Parse(originalQueue!)["records"]!;
+        foreach (var row in rows.OfType<JObject>())
+            row["outputPath"] = payload;
+        _queueJson = new JObject { ["records"] = rows }.ToString(Formatting.None);
+        _consumeVerifiedRows = true;
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var fixtureDb = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await fixtureDb.Database.EnsureCreatedAsync();
+        var actionDb = db.Database.IsSqlite() ? db : fixtureDb;
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, actionDb);
+        try
+        {
+            await imports.PreparePostImportBlocklistAsync(torrent, "tv");
+            current = null;
+            await imports.ProcessStalledBlocklistAsync(torrent, "tv", removed: true);
+        }
+        finally
+        {
+            _consumeVerifiedRows = false;
+            _queueJson = originalQueue;
+        }
+        if (!await actionDb.MaintenanceState.AnyAsync(row => row.Key.EndsWith("|stalled-queue") && row.Data.Contains("\"Stage\":\"done\"")))
+            return false;
+        if (!arr.ReSearch) return true;
+        if (actionDb != db)
+        {
+            var retry = await actionDb.SonarrSearchRetries.AsNoTracking().SingleAsync();
+            db.SonarrSearchRetries.Add(retry);
+            await db.SaveChangesAsync();
+        }
+        var coordinator = new DatabaseRestartCoordinator();
+        var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
+        await SonarrRetryQueue.ExecuteAsync(db, executor, "Sonarr-test", NullLogger.Instance, default, arr);
+        return !await db.SonarrSearchRetries.AnyAsync();
     }
 
     [Theory]
@@ -578,28 +632,28 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    public async Task QueueServices_HandleEveryEpisodeWithoutDuplicatingQueueRows(bool forceMinimum, bool expected)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task QueueServices_HandleEveryEpisodeWithoutDuplicatingQueueRows(bool forceMinimum)
     {
         _queueJson = "{\"records\":[{\"id\":1,\"seriesId\":7,\"downloadId\":\"ABC\",\"episodeIds\":[1,2],\"customFormatScore\":10}]}";
         var cfg = new TorrentarrConfig();
         var arr = new ArrInstanceConfig { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv" };
         arr.ReSearch = true;
-        arr.Search.CustomFormatUnmetSearch = true;
+        arr.Search.CustomFormatUnmetSearch = false;
         arr.Search.SearchBySeries = "false";
         arr.Search.ForceMinimumCustomFormat = forceMinimum;
         cfg.ArrInstances["Sonarr-test"] = arr;
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         db.Episodes.AddRange(
-            new EpisodeFilesModel { ArrId = 1, ArrInstance = "Sonarr-test", ArrSeriesId = 7, SeasonNumber = 1, Monitored = true, EpisodeFileId = 8, CustomFormatScore = 5 },
+            new EpisodeFilesModel { ArrId = 1, ArrInstance = "Sonarr-test", ArrSeriesId = 7, SeasonNumber = 1, Monitored = true, EpisodeFileId = 8, CustomFormatScore = 5, MinCustomFormatScore = 5 },
             new EpisodeFilesModel { ArrId = 2, ArrInstance = "Sonarr-test", ArrSeriesId = 7, SeasonNumber = 1, Monitored = true, EpisodeFileId = 9, CustomFormatScore = 20, MinCustomFormatScore = 5 });
         await db.SaveChangesAsync();
         var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
             new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-        (await service.IsCustomFormatUnmetAsync("abc", "tv")).Should().Be(expected);
-        (await service.BlocklistAndReSearchAsync("abc", "tv")).Should().BeTrue();
+        (await service.IsCustomFormatUnmetAsync("abc", "tv")).Should().BeTrue();
+        (await BlocklistVerifiedAsync(cfg, db)).Should().BeTrue();
         _requests.Single(r => r.Method == "POST").Body.Should().Contain("\"episodeIds\":[1,2]");
         var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator());
         await sync.SyncQueueAsync("Sonarr-test");
@@ -622,9 +676,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         cfg.ArrInstances["Sonarr-test"] = arr;
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-        (await service.BlocklistAndReSearchAsync("abc", "tv")).Should().BeFalse();
+        (await BlocklistVerifiedAsync(cfg, db)).Should().BeFalse();
         var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator());
         await sync.SyncQueueAsync("Sonarr-test");
         var stored = await db.EpisodeQueue.SingleAsync();
@@ -655,9 +707,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         cfg.ArrInstances["Sonarr-test"] = arr;
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-        (await service.BlocklistAndReSearchAsync("abc", "tv")).Should().Be(command != null);
+        (await BlocklistVerifiedAsync(cfg, db)).Should().Be(command != null);
         _automaticSearches.Should().Be(0);
         var searches = _requests.Where(r => r.Method == "POST").ToList();
         if (command == null)
@@ -690,10 +740,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         var cfg = new TorrentarrConfig();
         cfg.ArrInstances["Sonarr-test"] = new ArrInstanceConfig
         { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv", ReSearch = true };
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-
-        (await service.BlocklistAndReSearchAsync("abc", "tv")).Should().BeFalse();
+        (await BlocklistVerifiedAsync(cfg, db)).Should().BeFalse();
         _requests.Should().NotContain(r => r.Method == "DELETE" || r.Method == "POST");
         (await db.SonarrSearchRetries.AsNoTracking().ToListAsync()).Should().BeEmpty();
     }
@@ -719,15 +766,16 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         cfg.ArrInstances["Sonarr-test"] = arr;
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-
-        (await service.BlocklistAndReSearchAsync("abc", "tv")).Should().BeFalse();
-        var retry = await db.SonarrSearchRetries.SingleAsync();
-        var candidates = System.Text.Json.JsonSerializer.Deserialize<List<SearchCandidate>>(retry.CandidatesJson)!;
-        candidates.Select(c => c.ArrId).Should().BeEquivalentTo(new[] { 1, 2, 3, 4 });
-        candidates.Should().OnlyContain(c => c.SeriesId == 7 && c.Type == "Episode" && c.Reason == "Retry");
-        retry.BlocklistPending.Should().Be(failDelete);
+        (await BlocklistVerifiedAsync(cfg, db)).Should().BeFalse();
+        if (failDelete)
+            (await db.SonarrSearchRetries.CountAsync()).Should().Be(0);
+        else
+        {
+            var retry = await db.SonarrSearchRetries.SingleAsync();
+            retry.BlocklistPending.Should().BeFalse();
+            var candidates = System.Text.Json.JsonSerializer.Deserialize<List<SearchCandidate>>(retry.CandidatesJson)!;
+            candidates.Select(c => c.ArrId).Should().BeEquivalentTo(new[] { 1, 2, 3, 4 });
+        }
         var deletes = _requests.Where(r => r.Method == "DELETE").Select(r => r.Path.Split('?')[0]).ToList();
         if (failDelete)
             deletes.Should().ContainSingle().Which.Should().EndWith("/queue/11");
@@ -752,12 +800,10 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv", ReSearch = false };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-
-        (await service.BlocklistAndReSearchAsync("abc", "tv")).Should().Be(!failDelete);
+        (await BlocklistVerifiedAsync(cfg, db)).Should().Be(!failDelete);
         _requests.Where(r => r.Method == "DELETE").Select(r => r.Path.Split('?')[0])
-            .Should().BeEquivalentTo(new[] { "/sonarr/api/v5/queue/11", "/sonarr/api/v5/queue/12" });
+            .Should().BeEquivalentTo(failDelete ? new[] { "/sonarr/api/v5/queue/11" }
+                : new[] { "/sonarr/api/v5/queue/11", "/sonarr/api/v5/queue/12" });
         _requests.Should().NotContain(r => r.Method == "POST");
         (await db.SonarrSearchRetries.ToListAsync()).Should().BeEmpty();
     }
@@ -778,10 +824,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         cfg.ArrInstances["Sonarr-test"] = arr;
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-
-        (await service.BlocklistAndReSearchAsync("abc", "tv")).Should().BeFalse();
+        (await BlocklistVerifiedAsync(cfg, db)).Should().BeFalse();
         (await db.SonarrSearchRetries.ToListAsync()).Should().BeEmpty();
         _requests.Should().NotContain(r => r.Method == "DELETE" || r.Method == "POST");
     }
@@ -819,6 +862,25 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         (await service.IsCustomFormatUnmetAsync("abc", "tv")).Should().BeTrue();
     }
 
+    [Fact]
+    public async Task CustomFormatUnmet_UnresolvedEpisodeTargetsCannotAuthorizeRemoval()
+    {
+        _queueJson = """{"records":[{"id":11,"downloadId":"ABC","seriesId":7,"customFormatScore":0}]}""";
+        var cfg = new TorrentarrConfig();
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv" };
+        arr.Search.ForceMinimumCustomFormat = true;
+        cfg.ArrInstances["Sonarr-test"] = arr;
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        db.Series.Add(new SeriesFilesModel { ArrId = 7, ArrInstance = "Sonarr-test", MinCustomFormatScore = 10 });
+        await db.SaveChangesAsync();
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
+            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
+
+        (await service.IsCustomFormatUnmetAsync("abc", "tv")).Should().BeFalse();
+        (await service.ConfirmCustomFormatUnmetAsync("abc", "tv", CancellationToken.None)).Should().BeFalse();
+    }
+
     [Theory]
     [InlineData("v3", false, false)]
     [InlineData("v3", false, true)]
@@ -837,9 +899,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         cfg.ArrInstances["Sonarr-test"] = arr;
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-        (await service.BlocklistAndReSearchAsync("abc", "tv")).Should().BeTrue();
+        (await BlocklistVerifiedAsync(cfg, db)).Should().BeTrue();
         _deletion.Should().Be((false, true));
         _automaticSearches.Should().Be(0);
         var commands = _requests.Where(r => r.Method == "POST").ToList();
@@ -881,9 +941,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                 AirDateUtc = DateTime.UtcNow.AddYears(-id)
             });
         await db.SaveChangesAsync();
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-        (await service.BlocklistAndReSearchAsync("abc", "tv")).Should().BeTrue();
+        (await BlocklistVerifiedAsync(cfg, db)).Should().BeTrue();
         var command = _requests.Single(r => r.Method == "POST");
         command.Path.Should().Be($"/sonarr/api/{version}/command");
         var body = JObject.Parse(command.Body);
@@ -981,9 +1039,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                 AirDateUtc = DateTime.UtcNow.AddYears(-1)
             });
         await db.SaveChangesAsync();
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
-        (await service.BlocklistAndReSearchAsync("abc", "tv")).Should().BeTrue();
+        (await BlocklistVerifiedAsync(cfg, db)).Should().BeTrue();
         var commands = _requests.Where(r => r.Method == "POST").Select(r => JObject.Parse(r.Body)).ToList();
         commands.Should().ContainSingle();
         commands.Should().OnlyContain(c => c.Value<string>("name") == "SeasonSearch" && c.Value<int>("seasonNumber") != 0);
@@ -1065,6 +1121,13 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                     _deletion = (query["removeFromClient"] != "false", query["blocklist"] == "true");
                     if (query["blocklist"] == "true" && query["skipRedownload"] != "true") _automaticSearches++;
                 }
+            }
+            if (_consumeVerifiedRows && ctx.Request.HttpMethod == "DELETE" && ctx.Response.StatusCode == 200
+                && int.TryParse(ctx.Request.Url!.AbsolutePath.Split('/')[^1], out var removedRow))
+            {
+                var queue = JObject.Parse(_queueJson!);
+                queue["records"] = new JArray(((JArray)queue["records"]!).Where(row => row.Value<int>("id") != removedRow));
+                _queueJson = queue.ToString(Formatting.None);
             }
             var bytes = Encoding.UTF8.GetBytes(json);
             ctx.Response.ContentType = "application/json";

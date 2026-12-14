@@ -15,11 +15,12 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 /// <summary>
 /// Pure-logic tests for SeedingService (no live qBit needed).
-/// Tests ExtractTrackerHost (static) and IsHnRSafeToRemoveAsync (pure calculation).
+/// Covers tracker matching, unified protection decisions, and ordinary seeding limits.
 /// </summary>
 public class SeedingServiceTests
 {
-    private static SeedingService CreateService(TorrentarrConfig? config = null, StalledUploadTracker? stalled = null, TorrentInfo? observed = null)
+    private static SeedingService CreateService(TorrentarrConfig? config = null, StalledUploadTracker? stalled = null,
+        TorrentInfo? observed = null, List<TorrentTracker>? trackerResponses = null)
     {
         var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
@@ -30,7 +31,7 @@ public class SeedingServiceTests
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(observed == null ? [] : [observed]);
         client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+            .ReturnsAsync(trackerResponses ?? [new() { Url = "https://tracker.example/announce", Status = 2 }]);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns(client.Object);
         return new SeedingService(NullLogger<SeedingService>.Instance, dbContext, config ?? new TorrentarrConfig(), registry.Object, stalled);
@@ -108,10 +109,10 @@ public class SeedingServiceTests
             ArrInstances = new() { ["Radarr-Movies"] = new() { Category = "movies" }, ["Sonarr-TV"] = new() { Category = "tv" } },
             Trackers =
             [
-                new() { Uri = "tracker.example", Name = "shared", ClientIds = ["one", "two"], Priority = 10,
-                    HitAndRunMode = "and", MinSeedRatio = 5 },
-                new() { Uri = "tracker.example", Name = "override", ArrInstances = ["Radarr-Movies", "Sonarr-TV"], Priority = 1,
-                    HitAndRunMode = "disabled" }
+                new() { Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, MinimumRatio = 5 }, Uri = "tracker.example", Name = "shared", ClientIds = ["one", "two"], Priority = 10,
+                     },
+                new() { Protection = new() { Enabled = false }, Uri = "tracker.example", Name = "override", ArrInstances = ["Radarr-Movies", "Sonarr-TV"], Priority = 1,
+                    }
             ]
         };
         var service = CreateService(config);
@@ -134,13 +135,38 @@ public class SeedingServiceTests
     }
 
     [Fact]
+    public async Task TrackerRulesOnlyCreateAndAssignNonReservedTags()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new()
+        {
+            Trackers = [new() { Uri = "https://tracker.example/announce", AddTags = ["QBITRR-IGNORED, tracker-tag", "torrentarr-recovery-hold"] }]
+        };
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTagsAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        client.Setup(c => c.CreateTagsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        client.Setup(c => c.GetTorrentTrackersAsync("hash", It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
+        (await service.EnsureAllTrackerTagsExistAsync()).Should().BeTrue();
+        await service.ApplyTrackerActionsForTorrentAsync(new() { ClientInstanceId = "client", Hash = "hash" });
+        client.Verify(c => c.CreateTagsAsync(It.Is<List<string>>(tags => tags.Count == 1 && tags[0] == "tracker-tag"), It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.Is<List<string>>(tags => tags.Count == 1 && tags[0] == "tracker-tag"), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
     public async Task ProtectedTorrent_DoesNotApplyConfiguredTrackerRemoval()
     {
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new()
         {
-            Trackers = [new() { Uri = "tracker.example", RemoveIfExists = true,
-            HitAndRunMode = "and", MinSeedRatio = 99 }]
+            Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, MinimumRatio = 99 }, Uri = "tracker.example", RemoveIfExists = true,
+             }]
         };
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var torrent = new TorrentInfo { ClientInstanceId = "client", Hash = "hash", AddedOn = 1, Progress = 1, IsPrivate = true };
@@ -190,11 +216,10 @@ public class SeedingServiceTests
         {
             CategorySeeding = new()
             {
+                Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, MinimumRatio = 2, MinimumSeedHours = (8) * 24.0 },
                 RemoveTorrent = 1,
                 MaxUploadRatio = 0.1,
-                HitAndRunMode = "and",
-                MinSeedRatio = 2,
-                MinSeedingTimeDays = 8
+
             }
         };
         var service = CreateService(config);
@@ -232,60 +257,47 @@ public class SeedingServiceTests
         var service = CreateService(config, observed: torrent);
         (await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.RejectedByCustomFormat)).Blockers.Should().Contain(b => b.Code == "seeding.limit");
         (await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit)).Blockers.Should().Contain(b => b.Code == "seeding.limit");
-        config.TorrentClients["client"].CategorySeeding.HitAndRunMode = "and";
-        config.TorrentClients["client"].CategorySeeding.MinSeedRatio = 2;
+        config.TorrentClients["client"].CategorySeeding.Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        config.TorrentClients["client"].CategorySeeding.Protection!.MinimumRatio = 2;
         (await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.RejectedByCustomFormat)).Allowed.Should().BeFalse();
     }
 
     [Theory]
-    [InlineData("and", 1, 1, 0.1, 80000, 1.0, 6460, false)]
-    [InlineData("and", 1, 1, 0.1, 90000, 1.0, 0, false)]
-    [InlineData("and", 1, 1, 1.0, 86460, 1.0, 0, true)]
-    [InlineData("or", 1, 1, 1.0, 100, 1.0, 86360, true)]
-    [InlineData("or", 1, 1, 0.1, 86460, 1.0, 0, true)]
-    [InlineData("and", 0, 1, 0.0, 86459, 1.0, 1, false)]
-    [InlineData("and", 1, 0, 0.1, 100, 1.0, 0, false)]
-    [InlineData("and", 0, 0, 0.0, 100, 1.0, 0, true)]
-    [InlineData("and", 1, 1, 0.1, 90000, 0.5, 0, false)]
-    [InlineData("and", 1, 1, 1.0, 100, 0.5, 0, true)]
-    [InlineData("and", 1, 1, 0.0, 0, 0.05, 0, true)]
-    public void HnrDiagnostics_UseClientTimeAndWaitForConfirmation(string mode, double minimumRatio,
-        int minimumDays, double ratio, long seedSeconds, double progress, double remaining, bool eligible)
+    [InlineData("and", 1.0)]
+    [InlineData("or", 1.0)]
+    [InlineData("time", 1.0)]
+    [InlineData("ratio", .5)]
+    [InlineData("and", .1)]
+    [InlineData("and", .05)]
+    public void HnrDiagnostics_UseFreshLocalObservations(string mode, double progress)
     {
         foreach (var trackerOverride in new[] { false, true })
         {
             var config = new TorrentarrConfig();
             config.TorrentClients["client"] = new()
             {
-                CategorySeeding = new()
-                {
-                    HitAndRunMode = mode,
-                    MinSeedRatio = minimumRatio,
-                    MinSeedingTimeDays = minimumDays,
-                    TrackerUpdateBuffer = 60
-                },
+                CategorySeeding = new() { Protection = new() { CompletionMode = mode, MinimumSeedHours = 24, AdditionalSeedHours = 1 } },
                 Trackers = trackerOverride ? [new() { Uri = "tracker.example" }] : []
             };
             var service = CreateService(config);
             var torrent = new TorrentInfo
             {
                 ClientInstanceId = "client",
+                Hash = "hash",
                 IsPrivate = trackerOverride,
-                Ratio = ratio,
-                SeedingTime = seedSeconds,
+                Ratio = 100,
+                SeedingTime = 9999999,
                 Progress = progress,
                 RatioLimit = -1,
                 SeedingTimeLimit = -1
             };
             var decision = service.GetProtectionDecisions(torrent,
                 [new() { Url = "https://tracker.example/announce", Status = 2 }]).Should().ContainSingle().Subject;
-            decision.State.Should().Be(progress < 0.1 ? "eligible" : "protected");
-            if (eligible && progress >= 0.1) decision.Reason.Should().Contain("Waiting for healthy confirmation");
-            decision.ObservedSeedSeconds.Should().Be(seedSeconds);
-            decision.RemainingSeedSeconds.Should().Be(remaining);
-            decision.LocalEstimate.Should().BeFalse();
-            decision.SeedAccountingDescription().Should().Contain("Client-reported").And.Contain("remaining time requirement");
-            decision.Reason.Should().Contain("tracker update buffer=60s").And.Contain("mode=" + mode);
+            decision.State.Should().Be(progress < .1 ? "eligible" : "protected");
+            decision.ObservedSeedSeconds.Should().Be(0);
+            decision.RemainingSeedSeconds.Should().Be(progress < .1 || mode == "ratio" ? 0 : 25 * 3600);
+            decision.LocalEstimate.Should().BeTrue();
+            decision.SeedAccountingDescription().Should().Contain("Locally observed seed=0s");
         }
     }
 
@@ -296,7 +308,7 @@ public class SeedingServiceTests
     public async Task RemovalDiagnostic_OnlyHealthyProtectionWaitsAreExpected(bool healthy, bool nativeRisk, string code)
     {
         var config = new TorrentarrConfig();
-        config.TorrentClients["client"] = new() { CategorySeeding = new() { HitAndRunMode = "and", MinSeedRatio = 1, MinSeedingTimeDays = 8, RemoveTorrent = 1, MaxUploadRatio = 0.01 } };
+        config.TorrentClients["client"] = new() { CategorySeeding = new() { Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, MinimumRatio = 1, MinimumSeedHours = (8) * 24.0 }, RemoveTorrent = 1, MaxUploadRatio = 0.01 } };
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var client = new Mock<ITorrentClient>();
         client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
@@ -318,7 +330,7 @@ public class SeedingServiceTests
         }, TorrentRemovalIntent.RejectedByAllowlist);
         decision.Blockers.Should().ContainSingle().Which.Code.Should().Be(code);
         decision.IsExpectedPolicyDeferral().Should().Be(code is "hnr.protected" or "hnr.protected.native-stop-risk" or "hnr.unknown");
-        decision.Reason.Should().Contain("Client-reported seed=480000s").And.Contain("remaining time requirement=211200s");
+        decision.Reason.Should().Contain("Locally observed seed=0s").And.Contain("remaining time requirement=712800s");
     }
 
     [Fact]
@@ -354,9 +366,36 @@ public class SeedingServiceTests
         protection.RemainingSeedSeconds.Should().Be(54 * 3600);
         protection.DeadlineRisk.Should().Be("unachievable");
         var decision = await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.RejectedByAllowlist);
-        decision.IsExpectedPolicyDeferral().Should().BeFalse();
+        decision.IsExpectedPolicyDeferral().Should().BeTrue("refusing removal is expected; the tracker incident reports the deadline risk");
+        decision.Allowed.Should().BeFalse();
+        OperationalIssueMonitor.ProtectionIssues([protection]).Should().ContainSingle().Which.Severity.Should().Be("warning");
         decision.Blockers.Should().Contain(b => b.Code == "hnr.protected.deadline-unachievable");
         decision.Reason.Should().Contain("Locally observed seed=0s").And.Contain("deadline risk=unachievable");
+    }
+
+    [Theory]
+    [InlineData("qBitrr-free_space_paused", "torrent.free-space-paused", true)]
+    [InlineData("qBitrr-ignored", "torrent.protected-tag", false)]
+    public async Task ProtectedTags_BlockRemovalAndDistinguishFreeSpaceDeferral(string tag, string code, bool expected)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new();
+        var torrent = new TorrentInfo
+        {
+            Hash = "hash",
+            ClientInstanceId = "client",
+            Tags = tag,
+            State = "stoppedDL",
+            IsPrivate = false,
+            Progress = 0.5,
+            AmountLeft = 100,
+            AddedOn = DateTimeOffset.UtcNow.AddDays(-1).ToUnixTimeSeconds()
+        };
+        var decision = await CreateService(config).EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit);
+
+        decision.Allowed.Should().BeFalse();
+        decision.Blockers.Should().Contain(b => b.Code == code);
+        decision.IsExpectedPolicyDeferral().Should().Be(expected, "the blockers were {0}", decision.Reason);
     }
 
     [Fact]
@@ -364,27 +403,26 @@ public class SeedingServiceTests
     {
         var baseConfig = new CategorySeedingConfig
         {
+            Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, MinimumRatio = 2.0 },
             MaxUploadRatio = 1.5,
             MaxSeedingTime = 3600,
-            HitAndRunMode = "and",
-            MinSeedRatio = 2.0,
+
             Categories =
             [
                 new CategorySeedingCategoryOverride
-                {
+                { Protection = new() { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true },
                     Name = "movies",
                     MaxUploadRatio = 4.0,
-                    HitAndRunMode = "or"
-                }
+                    }
             ]
         };
 
         var effective = SeedingService.ApplyCategoryOverride(baseConfig, "movies", matchSubcategories: false);
 
         effective.MaxUploadRatio.Should().Be(4.0);
-        effective.HitAndRunMode.Should().Be("or");
+        effective.Protection!.CompletionMode.Should().Be("or");
         effective.MaxSeedingTime.Should().Be(3600);
-        effective.MinSeedRatio.Should().Be(2.0);
+        effective.Protection!.MinimumRatio.Should().Be(2.0);
     }
 
     [Fact]
@@ -552,8 +590,6 @@ public class SeedingServiceTests
         SeedingService.TrackerMessageIndicatesDead(message).Should().Be(expected);
     }
 
-    // ── IsHnRSafeToRemoveAsync (pure logic) ────────────────────────────────────
-
     private static TorrentInfo MakeTorrent(double progress, double ratio, long seedingTimeSec)
         => new TorrentInfo
         {
@@ -568,123 +604,18 @@ public class SeedingServiceTests
             Tags = ""
         };
 
-    private static TrackerConfig HnrConfig(
-        string hnrMode = "or",
-        double minRatio = 1.0,
-        int minDays = 0,
-        int minDlPct = 10,
-        double partialRatio = 1.0,
-        int buffer = 0)
-        => new TrackerConfig
-        {
-            HitAndRunMode = hnrMode,
-            MinSeedRatio = minRatio,
-            MinSeedingTimeDays = minDays,
-            HitAndRunMinimumDownloadPercent = minDlPct,
-            HitAndRunPartialSeedRatio = partialRatio,
-            TrackerUpdateBuffer = buffer
-        };
-
-    [Fact]
-    public async Task IsHnRSafeToRemoveAsync_HnrModeOff_AlwaysTrue()
+    [Theory]
+    [InlineData("time")]
+    [InlineData("ratio")]
+    [InlineData("and")]
+    [InlineData("or")]
+    public void PartialAtThreshold_NeverClearsByRatioOrTime(string mode)
     {
-        var svc = CreateService();
-        var torrent = MakeTorrent(1.0, 0, 0);
-        var config = HnrConfig(hnrMode: "disabled");
-
-        var result = await svc.IsHnRSafeToRemoveAsync(torrent, config);
-
-        result.Should().BeTrue();
-    }
-
-    [Fact]
-    public async Task IsHnRSafeToRemoveAsync_ProgressBelowMinDownloadPct_SafeToRemove()
-    {
-        // progress < minDownloadPercent → safe (haven't downloaded enough to count)
-        var svc = CreateService();
-        var torrent = MakeTorrent(progress: 0.05, ratio: 0, seedingTimeSec: 0);
-        var config = HnrConfig(minDlPct: 10); // 10%
-
-        var result = await svc.IsHnRSafeToRemoveAsync(torrent, config);
-
-        result.Should().BeTrue();
-    }
-
-    [Fact]
-    public async Task IsHnRSafeToRemoveAsync_PartialProgress_RatioMet_SafeToRemove()
-    {
-        // partial (between minDl% and 100%) + ratio >= partialRatio → safe
-        var svc = CreateService();
-        var torrent = MakeTorrent(progress: 0.5, ratio: 1.0, seedingTimeSec: 0);
-        var config = HnrConfig(minDlPct: 10, partialRatio: 1.0);
-
-        var result = await svc.IsHnRSafeToRemoveAsync(torrent, config);
-
-        result.Should().BeTrue();
-    }
-
-    [Fact]
-    public async Task IsHnRSafeToRemoveAsync_PartialProgress_RatioNotMet_NotSafe()
-    {
-        var svc = CreateService();
-        var torrent = MakeTorrent(progress: 0.5, ratio: 0.5, seedingTimeSec: 0);
-        var config = HnrConfig(minDlPct: 10, partialRatio: 1.0);
-
-        var result = await svc.IsHnRSafeToRemoveAsync(torrent, config);
-
-        result.Should().BeFalse();
-    }
-
-    [Fact]
-    public async Task IsHnRSafeToRemoveAsync_FullDownload_RatioMet_Safe()
-    {
-        var svc = CreateService();
-        // minRatio=1.0, no time requirement
-        var torrent = MakeTorrent(progress: 1.0, ratio: 1.5, seedingTimeSec: 100);
-        var config = HnrConfig(minRatio: 1.0, minDays: 0);
-
-        var result = await svc.IsHnRSafeToRemoveAsync(torrent, config);
-
-        result.Should().BeTrue();
-    }
-
-    [Fact]
-    public async Task IsHnRSafeToRemoveAsync_FullDownload_TimeMet_Safe()
-    {
-        var svc = CreateService();
-        // minDays=1 → 86400 sec; torrent seeded for 90000 sec
-        var torrent = MakeTorrent(progress: 1.0, ratio: 0.0, seedingTimeSec: 90000);
-        var config = HnrConfig(minRatio: 0, minDays: 1); // no ratio requirement, time only
-
-        var result = await svc.IsHnRSafeToRemoveAsync(torrent, config);
-
-        result.Should().BeTrue();
-    }
-
-    [Fact]
-    public async Task IsHnRSafeToRemoveAsync_FullDownload_NeitherRatioNorTimeMet_NotSafe()
-    {
-        var svc = CreateService();
-        var torrent = MakeTorrent(progress: 1.0, ratio: 0.3, seedingTimeSec: 1000);
-        var config = HnrConfig(minRatio: 1.0, minDays: 2); // 2 days = 172800 sec
-
-        var result = await svc.IsHnRSafeToRemoveAsync(torrent, config);
-
-        result.Should().BeFalse();
-    }
-
-    [Fact]
-    public async Task IsHnRSafeToRemoveAsync_FullDownload_BothRatioAndTime_EitherMet_Safe()
-    {
-        // When both ratio and time requirements are set, either one being met is sufficient
-        var svc = CreateService();
-        // Ratio met, time not met
-        var torrent = MakeTorrent(progress: 1.0, ratio: 1.5, seedingTimeSec: 1000);
-        var config = HnrConfig(minRatio: 1.0, minDays: 2);
-
-        var result = await svc.IsHnRSafeToRemoveAsync(torrent, config);
-
-        result.Should().BeTrue();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { CategorySeeding = new() { Protection = new() { CompletionMode = mode, AllowClientRatioClearance = true } } };
+        var service = CreateService(config: config);
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Progress = .1, Ratio = 100, SeedingTime = 9999999, IsPrivate = false };
+        service.HnrAllowsDelete(torrent, [new() { Url = "https://tracker.example/announce", Status = 2 }]).Should().BeFalse();
     }
 
     // ── IsUploadingState / IsDownloadingState / IsStoppedState ──────────────────
@@ -765,9 +696,8 @@ public class SeedingServiceTests
             Trackers = new List<TrackerConfig>(),
             CategorySeeding = new CategorySeedingConfig
             {
-                HitAndRunMode = "and",
-                MinSeedRatio = 1.0,
-                MinSeedingTimeDays = 7
+                Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, MinimumRatio = 1.0, MinimumSeedHours = (7) * 24.0 },
+
             }
         };
         var svc = CreateService(config);
@@ -788,9 +718,8 @@ public class SeedingServiceTests
             Trackers = new List<TrackerConfig>(),
             CategorySeeding = new CategorySeedingConfig
             {
-                HitAndRunMode = "or",
-                MinSeedRatio = 1.0,
-                MinSeedingTimeDays = 1
+                Protection = new() { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true, MinimumRatio = 1.0, MinimumSeedHours = (1) * 24.0 },
+
             }
         };
         var svc = CreateService(config);
@@ -918,9 +847,9 @@ public class SeedingServiceTests
     public async Task ShouldRemoveTorrentAsync_StalledIdle_HnRUnmet_BlocksRemoval()
     {
         var config = TimeOnlySeedingConfig(limitSeconds: 60);
-        config.QBitInstances["qBit"].CategorySeeding.HitAndRunMode = "or";
-        config.QBitInstances["qBit"].CategorySeeding.MinSeedRatio = 2.0;
-        config.QBitInstances["qBit"].CategorySeeding.MinSeedingTimeDays = 7;
+        config.QBitInstances["qBit"].CategorySeeding.Protection = new() { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumRatio = 2.0;
+        config.QBitInstances["qBit"].CategorySeeding.Protection!.MinimumSeedHours = 168;
         var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
         var svc = CreateService(config, new StalledUploadTracker(time));
         var torrent = StalledTorrent(seedingTime: 0);
@@ -930,6 +859,55 @@ public class SeedingServiceTests
         (await svc.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
         time.Advance(TimeSpan.FromSeconds(60));
         (await svc.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(1, 0.1, false)]
+    [InlineData(1, 2, true)]
+    [InlineData(2, 0.1, true)]
+    [InlineData(3, 0.1, true)]
+    [InlineData(4, 0.1, false)]
+    [InlineData(4, 2, true)]
+    public async Task DisconnectedUploadUsesContinuousIdleTimeInTheConfiguredRemovalMode(int mode, double ratio, bool allowed)
+    {
+        var config = TimeOnlySeedingConfig(60);
+        config.QBitInstances["qBit"].CategorySeeding.RemoveTorrent = mode;
+        config.QBitInstances["qBit"].CategorySeeding.MaxUploadRatio = 1;
+        var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var torrent = StalledTorrent(seedingTime: 3600);
+        torrent.State = "uploading";
+        torrent.Ratio = ratio;
+        torrent.NumSeeds = torrent.NumLeechs = 0;
+        torrent.Uploaded = 100;
+        var service = CreateService(config, new StalledUploadTracker(time),
+            trackerResponses: [new() { Status = 4, Msg = "Timed out", Url = "https://tracker.example/announce" }]);
+
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().Be(mode == 1 && ratio >= 1);
+        time.Advance(TimeSpan.FromSeconds(60));
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().Be(allowed);
+    }
+
+    [Theory]
+    [InlineData("torrent has been deleted")]
+    [InlineData("your account has been banned")]
+    [InlineData("Timed out")]
+    public async Task DisconnectedUploadNeverOverridesHnrAtFinalRemoval(string message)
+    {
+        var config = TimeOnlySeedingConfig(60);
+        config.QBitInstances["qBit"].CategorySeeding.Protection = new() { Enabled = true };
+        var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var torrent = StalledTorrent(seedingTime: 0);
+        torrent.NumSeeds = torrent.NumLeechs = 0;
+        torrent.Uploaded = 100;
+        var service = CreateService(config, new StalledUploadTracker(time),
+            trackerResponses: [new() { Status = 4, Msg = message, Url = "https://tracker.example/announce" }]);
+
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
+        time.Advance(TimeSpan.FromSeconds(60));
+        (await service.SeedingLimitsMetAsync(torrent)).Should().BeTrue();
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
+        (await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit)).Blockers
+            .Should().Contain(b => b.Code.StartsWith("hnr.", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -964,9 +942,9 @@ public class SeedingServiceTests
         {
             CategorySeeding = new CategorySeedingConfig
             {
+                Protection = new() { Enabled = false },
                 RemoveTorrent = 2,
                 MaxSeedingTime = limitSeconds,
-                HitAndRunMode = "disabled"
             }
         };
         return config;
@@ -1034,7 +1012,7 @@ public class SeedingServiceTests
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new()
         {
-            Trackers = [new() { Uri = "tracker.example", HitAndRunMode = "disabled" }]
+            Trackers = [new() { Protection = new() { Enabled = false }, Uri = "tracker.example", }]
         };
         var svc = CreateService(config);
         var torrent = new TorrentInfo
@@ -1051,7 +1029,7 @@ public class SeedingServiceTests
             [new() { Url = "https://tracker.example/announce", Status = 2 }]).Should().ContainSingle().Subject;
 
         decision.State.Should().Be("eligible");
-        decision.Reason.Should().Contain("no active clearance requirements");
+        decision.Reason.Should().Contain("explicitly disabled");
     }
 
     [Fact]
@@ -1093,7 +1071,7 @@ public class SeedingServiceTests
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new()
         {
-            Trackers = [new() { Uri = "tracker.example", HitAndRunMode = "ratio", MinSeedRatio = 1 }]
+            Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "ratio", AllowClientRatioClearance = true, MinimumRatio = 1 }, Uri = "tracker.example", }]
         };
         var svc = CreateService(config);
         var torrent = new TorrentInfo { ClientInstanceId = "client", IsPrivate = true, Progress = 1, Ratio = 2 };
@@ -1104,7 +1082,7 @@ public class SeedingServiceTests
         ];
         var decisions = svc.GetProtectionDecisions(torrent, trackers);
         decisions.Should().Contain(d => d.Tracker == "tracker.example" && d.State == "unknown"
-            && d.UnknownReason == "tracker-accounting-unconfirmed" && d.Reason.Contains("requirements met=True"));
+            && d.UnknownReason == "tracker-accounting-unconfirmed" && d.Reason.Contains("Waiting for a healthy tracker response"));
         decisions.Should().Contain(d => d.Tracker == "unmatched.example" && d.UnknownReason == "no-matching-tracker-rule");
         svc.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
     }

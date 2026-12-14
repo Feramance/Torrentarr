@@ -58,6 +58,7 @@ it("preserves existing Sonarr season expansion when a fourth season arrives", ()
   const group = (count: number): SonarrSeriesGroup => ({
     instance: "Sonarr",
     series: "Example",
+    minCustomFormatScore: 25,
     episodes: Array.from({ length: count }, (_, i) => ({
       __instance: "Sonarr",
       series: "Example",
@@ -67,6 +68,9 @@ it("preserves existing Sonarr season expansion when a fourth season arrives", ()
       monitored: true,
       hasFile: true,
       airDate: "",
+      customFormatScore: i === 0 ? -8 : undefined,
+      customFormatNames:
+        i === 0 ? [count === 3 ? "HDR" : "Dolby Vision"] : undefined,
     })),
   });
   const { rerender } = render(
@@ -74,8 +78,13 @@ it("preserves existing Sonarr season expansion when a fourth season arrives", ()
   );
   const season = screen.getByText("Season 1 (1 episodes)").closest("details")!;
   expect(season.open).toBe(true);
+  expect(screen.getByText("25")).toBeInTheDocument();
+  expect(screen.getByText("Score -8")).toBeInTheDocument();
+  expect(screen.getByText("HDR")).toBeInTheDocument();
   rerender(<SonarrSeriesGroupDetailBody group={group(4)} category="series" />);
   expect(season.open).toBe(true);
+  expect(screen.getByText("Dolby Vision")).toBeInTheDocument();
+  expect(screen.queryByText("HDR")).not.toBeInTheDocument();
   expect(
     screen.getByText("Season 4 (1 episodes)").closest("details")!.open,
   ).toBe(false);

@@ -1,3 +1,4 @@
+import { LiveSwitch } from "./components/LiveSwitch";
 import {
   configSections,
   maintenanceSections,
@@ -30,7 +31,7 @@ import {
   getIssuesSummary,
 } from "./api/client";
 import { webPath } from "./api/urlBase";
-import type { ArrInfo, MetaResponse } from "./api/types";
+import type { ArrInfo, MetaResponse, StatusResponse } from "./api/types";
 import { arrTypeLabel } from "./config/arrSections";
 import { THEME_OPTIONS } from "./utils/theme";
 import { IconImage } from "./components/IconImage";
@@ -40,6 +41,7 @@ import UpdateIcon from "./icons/up-arrow.svg";
 import ProcessesIcon from "./icons/process.svg";
 import IssuesIcon from "./icons/alert.svg";
 import LogsIcon from "./icons/log.svg";
+import HistoryIcon from "./icons/history.svg";
 import RadarrIcon from "./icons/radarr.svg";
 import SonarrIcon from "./icons/sonarr.svg";
 import LidarrIcon from "./icons/lidarr.svg";
@@ -48,7 +50,10 @@ import QbitIcon from "./icons/qbittorrent.svg";
 import ConfigIcon from "./icons/gear.svg";
 import logoUrl from "./icons/logov2-clean.svg";
 import { ShellDialog } from "./components/ShellDialog";
-import { safeClick } from "./utils/safeClick";
+import {
+  TagMigrationPrompt,
+  useTagMigration,
+} from "./components/TagMigrationPrompt";
 import {
   NAVIGATE_TAB_EVENT,
   type NavigateTabDetail,
@@ -59,6 +64,7 @@ type Tab =
   | "issues"
   | "processes"
   | "logs"
+  | "history"
   | "radarr"
   | "sonarr"
   | "lidarr"
@@ -70,6 +76,10 @@ type Tab =
 const loadProcessesView = () =>
   import("./pages/ProcessesView").then((module) => ({
     default: module.ProcessesView,
+  }));
+const loadHistoryView = () =>
+  import("./pages/HistoryView").then((module) => ({
+    default: module.HistoryView,
   }));
 const loadLogsView = () =>
   import("./pages/LogsView").then((module) => ({ default: module.LogsView }));
@@ -93,6 +103,7 @@ const loadIssuesView = () =>
 const IssuesView = lazy(loadIssuesView);
 const ProcessesView = lazy(loadProcessesView);
 const LogsView = lazy(loadLogsView);
+const HistoryView = lazy(loadHistoryView);
 const ArrCatalogView = lazy(loadArrCatalogView);
 const QbitCategoriesView = lazy(loadQbitCategoriesView);
 const ConfigView = lazy(loadConfigView);
@@ -111,6 +122,7 @@ const TAB_PREFETCHERS: Record<Tab, () => Promise<unknown>> = {
   issues: loadIssuesView,
   processes: loadProcessesView,
   logs: loadLogsView,
+  history: loadHistoryView,
   radarr: loadArrCatalogView,
   sonarr: loadArrCatalogView,
   lidarr: loadArrCatalogView,
@@ -217,10 +229,20 @@ function AppShell({
     qbittorrent: false,
   });
   const [configSection, setConfigSection] = useState<ConfigSection>("general");
+  const [clientStatuses, setClientStatuses] =
+    useState<StatusResponse["qbitInstances"]>();
+  const tagMigration = useTagMigration(
+    clientStatuses &&
+      JSON.stringify(
+        Object.entries(clientStatuses)
+          .map(([id, status]) => [id, status.alive, status.host, status.port])
+          .sort(),
+      ),
+  );
   const [maintenanceSection, setMaintenanceSection] =
     useState<MaintenanceSection>("Shared Settings");
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const focusSettingsHeading = useRef(false);
+  const focusPageHeading = useRef(false);
   const [manageDirty, setManageDirty] = useState(false);
   const [manageKey, setManageKey] = useState(0);
   const [configDestination, setConfigDestination] =
@@ -228,7 +250,15 @@ function AppShell({
   const [manageClientRequest, setManageClientRequest] = useState<{
     id: string;
   }>();
+  const [qbitProtectionRequest, setQbitProtectionRequest] = useState<{
+    group: NonNullable<NavigateTabDetail["qbitProtection"]>;
+  }>();
   const [configDirty, setConfigDirty] = useState(false);
+  const [historySelection, setHistorySelection] = useState<{
+    worker: string;
+  }>();
+  const [relatedLogs, setRelatedLogs] =
+    useState<NavigateTabDetail["relatedLogs"]>();
   const [configKey, setConfigKey] = useState(0);
   const { push } = useToast();
   const { setValue: setSearchValue } = useSearch();
@@ -264,18 +294,17 @@ function AppShell({
           }
         });
       }
-      if (opensSettings && navigationOpen) focusSettingsHeading.current = true;
+      focusPageHeading.current = true;
       if (railSelectionPending) {
         setRailSelectionPending(false);
-        setNavCollapsed(!opensSettings);
-      } else if (opensSettings) {
-        setNavCollapsed(false);
+        setNavCollapsed(true);
       }
       setExpandedNav((current) =>
         opensSettings ? { [tabId]: true } : current[tabId] ? current : {},
       );
       setNavigationOpen(false);
       setDisplayTrigger(null);
+      if (tabId !== "qbittorrent") setQbitProtectionRequest(undefined);
       tabScroll.current[activeTab] = window.scrollY;
       startTransition(() => {
         setActiveTab(tabId);
@@ -287,7 +316,6 @@ function AppShell({
       activeTab,
       configDirty,
       manageDirty,
-      navigationOpen,
       markTabVisited,
       railSelectionPending,
       setSearchValue,
@@ -299,6 +327,8 @@ function AppShell({
   const [meta, setMeta] = useState<MetaResponse | null>(initialMeta);
   const [metaLoading, setMetaLoading] = useState(false);
   const [showChangelog, setShowChangelog] = useState(false);
+  const [changelogTrigger, setChangelogTrigger] =
+    useState<HTMLButtonElement | null>(null);
   const [showAlreadyUpToDateModal, setShowAlreadyUpToDateModal] =
     useState(false);
   const [updateBusy, setUpdateBusy] = useState(false);
@@ -340,16 +370,18 @@ function AppShell({
   };
 
   useEffect(() => {
-    if (
-      !navigationOpen &&
-      (activeTab === "config" || activeTab === "maintenance") &&
-      focusSettingsHeading.current
-    ) {
-      focusSettingsHeading.current = false;
+    if (!navigationOpen && focusPageHeading.current) {
+      focusPageHeading.current = false;
       if (!document.activeElement?.closest(".config-workspace__editor"))
         headingRef.current?.focus({ preventScroll: true });
     }
-  }, [activeTab, navigationOpen, configSection, maintenanceSection]);
+  }, [
+    activeTab,
+    navigationOpen,
+    configSection,
+    maintenanceSection,
+    instanceSelections,
+  ]);
 
   // Theme is now managed by WebUIContext and applied automatically
 
@@ -484,6 +516,7 @@ function AppShell({
           "processes",
           "issues",
           "logs",
+          "history",
           ...(configuredTabs.radarr ? (["radarr"] as Tab[]) : []),
           ...(configuredTabs.sonarr ? (["sonarr"] as Tab[]) : []),
           ...(configuredTabs.lidarr ? (["lidarr"] as Tab[]) : []),
@@ -528,6 +561,10 @@ function AppShell({
           instance: detail.issueInstance ?? "",
           category: detail.issueCategory ?? "automation",
         });
+      if (tab === "history")
+        setHistorySelection({ worker: detail.historyWorker ?? "" });
+      if (tab === "logs")
+        setRelatedLogs(detail.relatedLogs && { ...detail.relatedLogs });
       if (tab === "config") {
         const destination = detail.configDestination;
         setConfigSection(
@@ -545,6 +582,10 @@ function AppShell({
           setManageClientRequest({ id: detail.manageClientId });
       }
       switchTab(tab);
+      if (tab === "qbittorrent")
+        setQbitProtectionRequest(
+          detail.qbitProtection ? { group: detail.qbitProtection } : undefined,
+        );
       if (tab === "qbittorrent" && (detail.qbitCategory || detail.qbitInstance))
         selectInstance("qbittorrent", detail.qbitInstance ?? "aggregate");
       if (detail.qbitCategory) {
@@ -583,6 +624,7 @@ function AppShell({
       const status = await getStatus();
       const arrs: ArrInfo[] = Array.isArray(status.arrs) ? status.arrs : [];
       const qbitInstances = status.qbitInstances ?? {};
+      setClientStatuses(qbitInstances);
       const nextInstances: Partial<Record<Tab, string[]>> = {
         qbittorrent: Object.keys(qbitInstances).sort(),
       };
@@ -627,7 +669,7 @@ function AppShell({
           : nextTabs,
       );
     } catch {
-      // Silently fail - status is not critical
+      setClientStatuses(undefined);
     }
   }, []);
 
@@ -796,6 +838,7 @@ function AppShell({
       { id: "processes", label: "Processes", icon: ProcessesIcon },
       { id: "issues", label: "Issues", icon: IssuesIcon },
       { id: "logs", label: "Logs", icon: LogsIcon },
+      { id: "history", label: "History", icon: HistoryIcon },
     ];
     if (configuredTabs.radarr) {
       nextTabs.push({
@@ -828,7 +871,7 @@ function AppShell({
     if (configuredTabs.qbittorrent) {
       nextTabs.push({
         id: "qbittorrent",
-        label: "Torrent Clients",
+        label: "Torrent Overview",
         icon: QbitIcon,
       });
     }
@@ -882,23 +925,31 @@ function AppShell({
     }
   }, [tabs, activeTab, markTabVisited]);
 
-  const handleCheckUpdates = useCallback(async () => {
-    const data = await refreshMeta({ force: true });
-    if (data) {
-      if (data.update_available) {
-        setShowChangelog(true);
-      } else {
-        setShowAlreadyUpToDateModal(true);
+  const handleCheckUpdates = useCallback(
+    async (trigger: HTMLButtonElement) => {
+      const data = await refreshMeta({ force: true });
+      if (data) {
+        setChangelogTrigger(trigger);
+        if (data.update_available) {
+          setShowChangelog(true);
+        } else {
+          setShowAlreadyUpToDateModal(true);
+        }
       }
-    }
-  }, [refreshMeta]);
+    },
+    [refreshMeta],
+  );
 
-  const handleOpenChangelog = useCallback(() => {
-    setShowChangelog(true);
-    if (!meta?.changelog) {
-      void refreshMeta({ force: true, silent: true });
-    }
-  }, [meta?.changelog, refreshMeta]);
+  const handleOpenChangelog = useCallback(
+    (trigger: HTMLButtonElement) => {
+      setChangelogTrigger(trigger);
+      setShowChangelog(true);
+      if (!meta?.changelog) {
+        void refreshMeta({ force: true, silent: true });
+      }
+    },
+    [meta?.changelog, refreshMeta],
+  );
 
   const handleCloseChangelog = useCallback(() => {
     setShowChangelog(false);
@@ -1029,7 +1080,7 @@ function AppShell({
   const navigation = (scope: string) => (
     <nav className="nav" aria-label="Main navigation">
       {[
-        { label: "Monitor", ids: ["processes", "issues", "logs"] },
+        { label: "Monitor", ids: ["processes", "issues", "logs", "history"] },
         {
           label: "Libraries & clients",
           ids: ["radarr", "sonarr", "lidarr", "readarr", "qbittorrent"],
@@ -1073,6 +1124,7 @@ function AppShell({
                         onClick={() => {
                           if (scope === "sidebar" && navCollapsed) {
                             setNavCollapsed(false);
+                            setRailSelectionPending(true);
                             setExpandedNav({ [tab.id]: true });
                           } else {
                             setExpandedNav(expanded ? {} : { [tab.id]: true });
@@ -1080,7 +1132,7 @@ function AppShell({
                         }}
                       >
                         <IconImage
-                          src={ConfigIcon}
+                          src={tab.icon}
                           className="nav-utility-icon"
                         />
                         <span className="nav-label">{tab.label}</span>
@@ -1122,35 +1174,33 @@ function AppShell({
                       type="button"
                       className={activeTab === tab.id ? "active" : ""}
                       title={tab.label}
-                      onClick={safeClick(() => {
-                        if (instances) {
-                          if (scope === "drawer" && hasChoices) {
-                            setExpandedNav((value) =>
-                              value[tab.id] ? {} : { [tab.id]: true },
-                            );
-                            return;
-                          }
-                          if (
-                            scope === "sidebar" &&
-                            hasChoices &&
-                            instances.length > 1 &&
-                            (navCollapsed || railSelectionPending)
-                          ) {
-                            setNavCollapsed(false);
-                            setRailSelectionPending(true);
-                            setExpandedNav({ [tab.id]: true });
-                            return;
-                          }
-                          selectInstance(
-                            tab.id,
-                            instances.length === 1
-                              ? instances[0]!
-                              : "aggregate",
-                          );
-                          if (hasChoices) setExpandedNav({ [tab.id]: true });
+                      aria-current={
+                        !hasChoices && activeTab === tab.id ? "page" : undefined
+                      }
+                      aria-expanded={
+                        hasChoices
+                          ? Boolean(expandedNav[tab.id]) &&
+                            !(scope === "sidebar" && navCollapsed)
+                          : undefined
+                      }
+                      aria-controls={
+                        hasChoices ? `${scope}-nav-${tab.id}` : undefined
+                      }
+                      onClick={() => {
+                        if (!hasChoices) {
+                          switchTab(tab.id);
+                          return;
                         }
-                        switchTab(tab.id);
-                      })}
+                        if (scope === "sidebar" && navCollapsed) {
+                          setNavCollapsed(false);
+                          setRailSelectionPending(true);
+                          setExpandedNav({ [tab.id]: true });
+                          return;
+                        }
+                        setExpandedNav(
+                          expandedNav[tab.id] ? {} : { [tab.id]: true },
+                        );
+                      }}
                       onMouseEnter={() => prefetchTab(tab.id)}
                       onFocus={() => prefetchTab(tab.id)}
                     >
@@ -1159,6 +1209,14 @@ function AppShell({
                         className={instances ? undefined : "nav-utility-icon"}
                       />
                       <span className="nav-label">{tab.label}</span>
+                      {hasChoices && (
+                        <span
+                          className="settings-nav-chevron"
+                          aria-hidden="true"
+                        >
+                          {expandedNav[tab.id] ? "▾" : "▸"}
+                        </span>
+                      )}
                       {tab.id === "issues" && (
                         <span
                           className="issue-count"
@@ -1172,27 +1230,12 @@ function AppShell({
                         </span>
                       )}
                     </button>
-                    {hasChoices && (
-                      <button
-                        type="button"
-                        className="nav-disclosure"
-                        aria-label={`Expand ${tab.label}`}
-                        aria-expanded={!!expandedNav[tab.id]}
-                        aria-controls={`${scope}-nav-${tab.id}`}
-                        onClick={() =>
-                          setExpandedNav((value) =>
-                            value[tab.id] ? {} : { [tab.id]: true },
-                          )
-                        }
-                      >
-                        {expandedNav[tab.id] ? "▾" : "▸"}
-                      </button>
-                    )}
                   </div>
-                  {hasChoices && expandedNav[tab.id] && (
+                  {hasChoices && (
                     <div
                       className="nav-instances"
                       id={`${scope}-nav-${tab.id}`}
+                      hidden={!expandedNav[tab.id]}
                     >
                       {(instances?.length === 1
                         ? instances
@@ -1226,7 +1269,7 @@ function AppShell({
                           }}
                         >
                           {instance === "aggregate"
-                            ? `All ${tab.label}`
+                            ? "All instances"
                             : instance}
                         </button>
                       ))}
@@ -1293,13 +1336,13 @@ function AppShell({
   const activeTabLabel = tabs.find((tab) => tab.id === activeTab)?.label;
   const pageTitle =
     activeTab === "config"
-      ? configSections[configSection]
+      ? `Settings / ${configSections[configSection]}`
       : activeTab === "maintenance"
-        ? maintenanceSection
+        ? `Maintenance / ${maintenanceSection}`
         : selectedTabInstance && selectedTabInstance !== "aggregate"
-          ? selectedTabInstance
+          ? `${activeTabLabel} / ${selectedTabInstance}`
           : activeTabLabel && (navInstances[activeTab]?.length ?? 0) > 1
-            ? `All ${activeTabLabel}`
+            ? `${activeTabLabel} / All instances`
             : activeTabLabel;
   return (
     <div
@@ -1377,7 +1420,7 @@ function AppShell({
               <button
                 type="button"
                 className="btn small primary appbar__update"
-                onClick={handleOpenChangelog}
+                onClick={(event) => handleOpenChangelog(event.currentTarget)}
                 disabled={updateBusy || Boolean(updateState?.in_progress)}
                 aria-label="Update available"
               >
@@ -1388,6 +1431,14 @@ function AppShell({
             ) : null}
           </div>
           <div className="appbar__actions">
+            <TagMigrationPrompt
+              migration={tagMigration}
+              visible={
+                !showChangelog &&
+                !showWelcomeChangelog &&
+                !showAlreadyUpToDateModal
+              }
+            />
             {!isOnline && (
               <span
                 className="badge appbar__offline"
@@ -1400,29 +1451,17 @@ function AppShell({
                 Offline
               </span>
             )}
-            <div className="live-switch">
-              <span className="live-switch__label" id="live-switch-label">
-                Live
-              </span>
-              <button
-                type="button"
-                className={`live-switch__control${liveArr ? " live-switch__control--on" : ""}`}
-                role="switch"
-                aria-checked={liveArr}
-                aria-labelledby="live-switch-label"
-                title="Live queries to Arr services; local statistics refresh automatically"
-                aria-label="Live queries to Arr services; local statistics refresh automatically"
-                onClick={() => setLiveArr(!liveArr)}
-              >
-                <span className="live-switch__track" aria-hidden="true">
-                  <span className="live-switch__thumb" />
-                </span>
-              </button>
-            </div>
+            {["radarr", "sonarr", "lidarr", "readarr"].includes(activeTab) && (
+              <LiveSwitch
+                label="Live Arr queries"
+                checked={liveArr}
+                onChange={setLiveArr}
+              />
+            )}
             <button
               type="button"
               className="btn small ghost appbar__icon-button"
-              onClick={() => void handleCheckUpdates()}
+              onClick={(event) => void handleCheckUpdates(event.currentTarget)}
               disabled={metaLoading}
               aria-label="Check Updates"
               title="Check Updates"
@@ -1441,9 +1480,7 @@ function AppShell({
           </div>
         </div>
       </header>
-      <main
-        className={`container${activeTab === "config" && (configSection === "clients" || configSection === "integrations") ? " instance-page" : ""}`}
-      >
+      <main className="container">
         <Suspense fallback={<div className="loading">Loading...</div>}>
           <div className="view-transition">
             {visitedTabs.has("issues") && (
@@ -1459,9 +1496,20 @@ function AppShell({
                 <ProcessesView active={activeTab === "processes"} />
               </div>
             ) : null}
+            {visitedTabs.has("history") ? (
+              <div hidden={activeTab !== "history"}>
+                <HistoryView
+                  active={activeTab === "history"}
+                  selection={historySelection}
+                />
+              </div>
+            ) : null}
             {visitedTabs.has("logs") ? (
               <div hidden={activeTab !== "logs"}>
-                <LogsView active={activeTab === "logs"} />
+                <LogsView
+                  active={activeTab === "logs"}
+                  relatedLogs={relatedLogs}
+                />
               </div>
             ) : null}
             {visitedTabs.has("radarr") && visibleTabIds.has("radarr") ? (
@@ -1518,6 +1566,7 @@ function AppShell({
                 <QbitCategoriesView
                   active={activeTab === "qbittorrent"}
                   selectedInstance={instanceSelections.qbittorrent}
+                  protectionRequest={qbitProtectionRequest}
                   onSelectInstance={(instance) =>
                     selectInstance("qbittorrent", instance)
                   }
@@ -1549,6 +1598,8 @@ function AppShell({
                   section={configSection}
                   onSectionChange={setConfigSection}
                   destination={configDestination}
+                  clientStatuses={clientStatuses}
+                  tagMigration={tagMigration}
                 />
               </div>
             ) : null}
@@ -1574,6 +1625,7 @@ function AppShell({
             binaryDownloadSize={meta.binary_download_size}
             binaryDownloadError={meta.binary_download_error}
             onClose={handleCloseChangelog}
+            returnFocus={changelogTrigger}
             onUpdate={handleTriggerUpdate}
           />
         ) : null}
@@ -1596,6 +1648,7 @@ function AppShell({
             repositoryUrl={repositoryUrl}
             updateChannel={meta.update_channel}
             onClose={handleCloseAlreadyUpToDateModal}
+            returnFocus={changelogTrigger}
           />
         ) : null}
       </Suspense>

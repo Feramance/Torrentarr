@@ -30,7 +30,6 @@ function setup(
   current = instances,
 ) {
   const adapter = { ...RADARR_DEFINITION.aggregate, fetchPage };
-  const pushToast = vi.fn();
   const hook = renderHook(
     ({ current }: { current: ArrInfo[] }) =>
       useAggregateCatalogLoader({
@@ -43,11 +42,10 @@ function setup(
         initialFilters: RADARR_DEFINITION.initialFilters,
         adapter,
         aggregatePageSize: 50,
-        pushToast,
       }),
     { initialProps: { current } },
   );
-  return { ...hook, pushToast };
+  return hook;
 }
 afterEach(() => vi.useRealTimers());
 
@@ -55,7 +53,7 @@ it.each([false, true])(
   "clears loading when instances disappear and ignores stale failure=%s",
   async (failure) => {
     const old = deferred();
-    const { result, rerender, pushToast } = setup(vi.fn(() => old.promise));
+    const { result, rerender } = setup(vi.fn(() => old.promise));
     expect(result.current.loading).toBe(true);
     rerender({ current: [] });
     expect(result.current.loading).toBe(false);
@@ -72,7 +70,7 @@ it.each([false, true])(
         });
     });
     expect(result.current.loading).toBe(false);
-    expect(pushToast).not.toHaveBeenCalled();
+    expect(result.current.error).toBe("");
     expect(result.current.rows).toEqual([]);
     expect(result.current.summary.total).toBe(0);
   },
@@ -114,10 +112,10 @@ it("polls after replacement completion while an obsolete request is still pendin
 
 it("releases the current load after an error", async () => {
   const current = deferred();
-  const { result, pushToast } = setup(vi.fn(() => current.promise));
+  const { result } = setup(vi.fn(() => current.promise));
   await act(async () => current.reject(new Error("failed")));
   expect(result.current.loading).toBe(false);
-  expect(pushToast).toHaveBeenCalledWith("failed", "error");
+  expect(result.current.error).toBe("failed");
 });
 
 it("filters aggregate matches across instances and later fetched pages", async () => {

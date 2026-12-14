@@ -17,19 +17,8 @@ export function trackerRemovalLabel(value: unknown): string {
 }
 
 export function trackerRuleFields(rule: ConfigDocument): FieldDefinition[] {
-  const legacy =
-    !rule.Protection ||
-    (rule.Protection as ConfigDocument).RequireLegacyClearance;
   const protection = rule.Protection as ConfigDocument | undefined;
   const policy = protection?.Policy ?? "custom";
-  const legacyFields = [
-    "HitAndRunMode",
-    "MinSeedRatio",
-    "MinSeedingTimeDays",
-    "HitAndRunMinimumDownloadPercent",
-    "HitAndRunPartialSeedRatio",
-    "TrackerUpdateBuffer",
-  ];
   return [
     {
       label: "Remove Torrent",
@@ -40,25 +29,12 @@ export function trackerRuleFields(rule: ConfigDocument): FieldDefinition[] {
       parse: (value) =>
         removalValues[removalModes.indexOf(String(value))] ?? null,
     },
-    ...ARR_TRACKER_FIELDS.filter(
-      (field) => legacy || !legacyFields.includes(field.path?.[0] ?? ""),
-    ).map((field): FieldDefinition => {
+    ...ARR_TRACKER_FIELDS.map((field): FieldDefinition => {
       switch (field.path?.[0]) {
         case "MaximumETA":
           return { ...field, path: ["MaxETA"] };
         case "Name":
           return { ...field, required: false };
-        case "HitAndRunMode":
-          return {
-            ...field,
-            required: false,
-            options: ["Inherit", ...(field.options ?? [])],
-            format: (value) =>
-              value == null
-                ? "Inherit"
-                : String(field.format?.(value) ?? value),
-            parse: (value) => (value === "Inherit" ? null : value),
-          };
         case "SuperSeedMode":
           return {
             ...field,
@@ -73,7 +49,6 @@ export function trackerRuleFields(rule: ConfigDocument): FieldDefinition[] {
         case "MaxUploadRatio":
         case "DownloadRateLimit":
         case "UploadRateLimit":
-        case "TrackerUpdateBuffer":
           return {
             ...field,
             required: false,
@@ -89,11 +64,6 @@ export function trackerRuleFields(rule: ConfigDocument): FieldDefinition[] {
     ...(rule.Protection
       ? getTrackerProtectionFields().filter((field) => {
           const key = field.path?.at(-1) ?? "";
-          if (legacy)
-            return [
-              "RequireLegacyClearance",
-              "AccountingGraceMinutes",
-            ].includes(key);
           if (policy === "custom")
             return (
               key !== "MinimumRatio" ||
@@ -103,14 +73,13 @@ export function trackerRuleFields(rule: ConfigDocument): FieldDefinition[] {
             [
               "MinimumSeedHours",
               "MinimumRatio",
-              "PartialPolicy",
               "DownloadThresholdPercent",
+              "CompletionMode",
             ].includes(key)
           )
             return false;
           return (
-            policy !== "onlyencodes" ||
-            !["AllowClientRatioClearance", "ThresholdInclusive"].includes(key)
+            policy !== "onlyencodes" || key !== "AllowClientRatioClearance"
           );
         })
       : []),

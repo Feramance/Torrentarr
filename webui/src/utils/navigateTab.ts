@@ -6,6 +6,7 @@ export type NavigableTab =
   | "issues"
   | "processes"
   | "logs"
+  | "history"
   | "radarr"
   | "sonarr"
   | "lidarr"
@@ -23,6 +24,13 @@ export interface ConfigDestination {
 
 export interface NavigateTabDetail {
   tab: NavigableTab;
+  historyWorker?: string;
+  relatedLogs?: {
+    stream: string;
+    runId?: string;
+    startedAt?: string;
+    operation?: "SearchSubmission";
+  };
   manageClientId?: string;
   configDestination?: ConfigDestination;
   issueInstance?: string;
@@ -31,6 +39,7 @@ export interface NavigateTabDetail {
   /** When set with tab=qbittorrent, expand/focus this category after navigation. */
   qbitCategory?: string;
   qbitInstance?: string;
+  qbitProtection?: "protection" | "registration";
 }
 
 /** Dispatch a cross-component request to switch the active AppShell tab. */

@@ -44,7 +44,7 @@ export const maintenanceOperations: {
     category: "Recovery",
     group: "Recovery",
     description:
-      "Handle confirmed tracker registration failures with repair and recycling safeguards.",
+      "Remove eligible entries after sustained tracker rejection while keeping their files.",
     paths: ["Unregistered"],
     essential: ["Unregistered.CompletedOnly", "Unregistered.ParkIncomplete"],
   },
@@ -110,9 +110,14 @@ export const maintenanceOperations: {
     category: "Storage",
     group: "Storage",
     description:
-      "Find torrents without additional hardlinks and apply the configured tag.",
+      "Find torrents without additional hardlinks or a link in mapped library roots and apply the configured tag.",
     paths: ["Hardlinks"],
-    essential: ["Hardlinks.Tag"],
+    essential: [
+      "Hardlinks.Tag",
+      "Hardlinks.CountLinksInsideRoot",
+      "Hardlinks.LibraryRoots",
+      "Hardlinks.IgnoredRoots",
+    ],
   },
   {
     operation: "RecycleRetention",

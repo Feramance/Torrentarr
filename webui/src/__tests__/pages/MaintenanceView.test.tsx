@@ -196,6 +196,62 @@ beforeEach(() => {
     errors: [],
   });
 });
+it("scopes the maintenance card summary to its client and tool", async () => {
+  const result = {
+    clientInstanceId: "one",
+    operation: "OrphanScan",
+    state: "ready",
+    examined: 1,
+    excluded: 0,
+    uninspectable: 0,
+    actionable: 1,
+    blockedActions: 0,
+  } as const;
+  const run = {
+    runId: "run",
+    clientInstanceIds: ["one", "two"],
+    trigger: "automatic",
+    startedAt: "2026-01-01T00:00:00Z",
+    planned: 1,
+    applied: 1,
+    skipped: 0,
+    failed: 0,
+    blocked: 0,
+    pending: 0,
+    bytesMoved: 0,
+    result: "success",
+    errors: [],
+    diagnostics: [],
+    operationResults: [result],
+  };
+  const nextRun = "2026-01-02T00:00:00Z";
+  status.operations = status.operations?.map((operation) =>
+    operation.operation === "OrphanScan"
+      ? { ...operation, executionMode: "automatic", nextRun }
+      : operation,
+  );
+  status.running = true;
+  status.currentRun = run;
+  vi.mocked(api.getMaintenanceHistory).mockResolvedValue([run]);
+
+  show();
+  await loaded();
+  const tool = within(openTool("Orphan-file cleanup"));
+  expect(tool.getByText("Running", { exact: true })).toBeVisible();
+  expect(tool.getByText("success", { exact: true })).toBeVisible();
+  expect(tool.getByText("Automatic", { selector: "dd" })).toBeVisible();
+  expect(tool.getByText(new Date(nextRun).toLocaleString())).toBeVisible();
+  expect(
+    tool.getByRole("button", { name: "Check orphan-file cleanup" }),
+  ).toBeDisabled();
+  expect(tool.getByRole("button", { name: "Shared settings" })).toBeVisible();
+  fireEvent.change(screen.getByRole("combobox", { name: "Torrent client" }), {
+    target: { value: "two" },
+  });
+  expect(tool.queryByText("Running", { exact: true })).not.toBeInTheDocument();
+  expect(tool.getByText("Not run", { exact: true })).toBeVisible();
+});
+
 it("shows the selected category without scanning or mutating", async () => {
   show();
   await loaded();
@@ -220,6 +276,29 @@ it("shows the selected category without scanning or mutating", async () => {
   expect(api.previewMaintenance).not.toHaveBeenCalled();
   expect(api.updateConfig).not.toHaveBeenCalled();
   expect(api.maintenanceCommand).not.toHaveBeenCalled();
+});
+
+it("shows library and ignored roots together in the hardlink audit", async () => {
+  show();
+  await loaded();
+  const tool = openTool("Hardlink audit");
+  const audit = within(tool);
+  const advanced = audit
+    .getByRole("heading", { name: "Advanced" })
+    .closest("section")!;
+  const library = audit.getByRole("textbox", { name: "Library roots" });
+  const ignored = audit.getByRole("textbox", {
+    name: "Ignored hardlink roots",
+  });
+  expect(library).toBeVisible();
+  expect(ignored).toBeVisible();
+  expect(advanced).not.toContainElement(library);
+  expect(advanced).not.toContainElement(ignored);
+  expect(
+    within(advanced).getByRole("textbox", {
+      name: "Maximum library entries per audit",
+    }),
+  ).toBeVisible();
 });
 it("shows multiple tools and their advanced fields together", async () => {
   show();
@@ -291,7 +370,16 @@ it("expands failed run diagnostics without breaking the recent runs table", asyn
   await loaded();
   fireEvent.click(screen.getByRole("button", { name: "Recent Runs" }));
   const table = await screen.findByRole("table");
-  expect(table).toHaveStyle({ width: "100%", tableLayout: "fixed" });
+  expect(table).toHaveClass("history-table");
+  expect(
+    within(table).getByRole("columnheader", { name: "Actions" }),
+  ).toHaveClass("history-row-actions");
+  expect(
+    within(table).getByRole("button", { name: "Copy details" }).closest("td"),
+  ).toHaveClass("history-row-actions");
+  expect(
+    screen.queryByRole("button", { name: "Save" }),
+  ).not.toBeInTheDocument();
   expect(
     screen.getByText(/global ownership inventory incomplete/),
   ).toBeVisible();
@@ -324,7 +412,7 @@ it("saves only changed maintenance paths and never executes on save", async () =
   await loaded();
   openTool("Error recovery");
   await chooseRecycle();
-  fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() =>
     expect(api.updateConfig).toHaveBeenCalledWith({
       changes: {
@@ -335,9 +423,7 @@ it("saves only changed maintenance paths and never executes on save", async () =
   expect(api.previewMaintenance).not.toHaveBeenCalled();
   expect(api.applyMaintenance).not.toHaveBeenCalled();
   await waitFor(() =>
-    expect(
-      screen.getByRole("button", { name: "Save settings" }),
-    ).toBeDisabled(),
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled(),
   );
 });
 it("preserves a draft when switching clients is cancelled and discards only after confirmation", async () => {
@@ -373,7 +459,7 @@ it("reveals advanced validation errors and does not save invalid settings", asyn
     target: { value: "0" },
   });
   fireEvent.click(screen.getByRole("button", { name: "Storage" }));
-  fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(api.updateConfig).not.toHaveBeenCalled();
   await waitFor(() =>
     expect(screen.getAllByRole("alert").length).toBeGreaterThan(0),
@@ -386,7 +472,7 @@ it("keeps unsaved settings after a failed save", async () => {
   await loaded();
   openTool("Error recovery");
   await chooseRecycle();
-  fireEvent.click(screen.getByRole("button", { name: "Save settings" }));
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Save failed");
   expect(
     screen.getByText("recycle", { selector: "div[class*=singleValue]" }),
@@ -458,7 +544,7 @@ it("reveals an invalid schedule even while the tool is Manual", async () => {
     within(card).queryByLabelText("Operation schedule (UTC)"),
   ).not.toBeInTheDocument();
   await chooseRecycle();
-  await userEvent.click(screen.getByRole("button", { name: "Save settings" }));
+  await userEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(
     await within(card).findByLabelText("Operation schedule (UTC)"),
   ).toBeVisible();

@@ -1,0 +1,8 @@
+[Unit]
+Description=Verified online backup of the Torrentarr SQLite database
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash %h/Torrentarr/scripts/backup-database.sh
+TimeoutStartSec=2min
+UMask=0077

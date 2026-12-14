@@ -1,4 +1,7 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using System.Security.Cryptography;
+using System.Text;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
@@ -23,20 +26,75 @@ public sealed class RecoveryIncident
     public long AddedOn { get; set; }
 }
 
+internal sealed class RegistrationObservation
+{
+    public long AddedOn { get; set; }
+    public string TrackerKey { get; set; } = "";
+    public DateTimeOffset FirstRejected { get; set; }
+    public DateTimeOffset LastRejected { get; set; }
+}
+
 public static class MaintenanceRecovery
 {
     public static bool IsError(TorrentInfo torrent, MaintenanceConfig cfg) => cfg.ErrorRecovery.States.Any(s => torrent.State.Equals(s, StringComparison.OrdinalIgnoreCase));
     internal static bool MatchesUnregistered(TorrentTracker tracker, UnregisteredMaintenanceConfig config)
-        => tracker.Tier >= 0 && !string.IsNullOrWhiteSpace(tracker.Msg)
-            && config.Messages.Any(message => !string.IsNullOrWhiteSpace(message)
-                && tracker.Msg.Contains(message, StringComparison.OrdinalIgnoreCase));
+        => TrackerRecovery.IsRegistrationRejection(tracker)
+            && (TrackerRecovery.TerminalAccountRejection(tracker.Msg)
+                || config.Messages.Any(message => !string.IsNullOrWhiteSpace(message)
+                    && tracker.Msg!.Contains(message, StringComparison.OrdinalIgnoreCase)));
+
+    internal static string RegistrationTrackerKey(TorrentTracker tracker)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(tracker.Url)));
+
+    internal static bool RegistrationStillRejected(IEnumerable<TorrentTracker> trackers, UnregisteredMaintenanceConfig config, string trackerKey)
+        => !HealthyTracker(trackers) && trackers.Any(t => MatchesUnregistered(t, config) && RegistrationTrackerKey(t) == trackerKey);
+
+    private static string RegistrationKey(TorrentInfo torrent)
+        => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-registration");
+
+    internal static RegistrationObservation ReadRegistration(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        var state = MaintenancePersistence.Read<RegistrationObservation>(db, RegistrationKey(torrent));
+        return state.AddedOn == torrent.AddedOn ? state : new();
+    }
+
+    internal static async Task ObserveRegistrationAsync(TorrentarrDbContext db, TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers,
+        UnregisteredMaintenanceConfig config, DateTimeOffset now, CancellationToken ct)
+    {
+        var key = RegistrationKey(torrent);
+        var state = ReadRegistration(db, torrent);
+        var healthy = HealthyTracker(trackers);
+        var rejected = healthy ? [] : trackers.Where(t => MatchesUnregistered(t, config))
+            .Select(RegistrationTrackerKey).Order(StringComparer.Ordinal).ToArray();
+        if (rejected.Length == 0)
+        {
+            if (state.TrackerKey.Length > 0 && (healthy || now - state.LastRejected > TimeSpan.FromMinutes(6) || trackers.Any(t => t.Tier >= 0
+                && RegistrationTrackerKey(t) == state.TrackerKey && !string.IsNullOrWhiteSpace(t.Msg))))
+                await MaintenancePersistence.DeleteAsync(db, key, ct);
+            return;
+        }
+        if (now <= state.LastRejected) return;
+        if (!rejected.Contains(state.TrackerKey) || now - state.LastRejected > TimeSpan.FromMinutes(6))
+            state = new() { AddedOn = torrent.AddedOn, TrackerKey = rejected[0], FirstRejected = now };
+        state.LastRejected = now;
+        MaintenancePersistence.Write(db, key, state);
+    }
+
+    internal static bool RegistrationConfirmed(RegistrationObservation state, ErrorRecoveryConfig config, DateTimeOffset now)
+        => state.TrackerKey.Length > 0 && state.LastRejected > state.FirstRejected
+            && state.LastRejected - state.FirstRejected >= TimeSpan.FromMinutes(config.SustainedFailureMinutes)
+            && now >= state.LastRejected && now - state.LastRejected <= TimeSpan.FromMinutes(6);
 
     internal static bool ShouldParkIncomplete(TorrentInfo torrent, UnregisteredMaintenanceConfig config)
         => config.ParkIncomplete && double.IsFinite(torrent.Progress) && torrent.Progress is >= 0 and < 1;
 
     internal static bool CanParkDownload(TorrentInfo torrent) => torrent.State is "downloading" or "stalledDL" or "metaDL"
-        && !torrent.SuperSeeding
-        && !torrent.Tags.Split(',', StringSplitOptions.TrimEntries).Contains("qBitrr-ignored", StringComparer.OrdinalIgnoreCase);
+        && torrent.DownloadSpeed == 0 && !torrent.SuperSeeding
+        && !torrent.IsAutomationExcluded();
+
+    internal static bool CanRetireRejectedEntry(TorrentInfo torrent) => torrent.Progress == 1 && torrent.AmountLeft == 0
+        && torrent.UploadSpeed == 0 && torrent.NumLeechs == 0 && torrent.NumSeeds == 0 && !torrent.SuperSeeding
+        && !torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase);
     public static bool HealthyTracker(IEnumerable<TorrentTracker> trackers) => trackers.Any(t => t.Tier >= 0 && t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg));
     public static RecoveryIncident Read(TorrentarrDbContext db, TorrentInfo torrent, string kind)
     {
@@ -44,10 +102,21 @@ public static class MaintenanceRecovery
         return state.AddedOn != 0 && state.AddedOn != torrent.AddedOn ? new() : state;
     }
 
+    internal static Task<bool> ObserveAsync(TorrentarrDbContext db, TorrentInfo torrent, string kind, bool error,
+        ErrorRecoveryConfig cfg, DateTimeOffset now, CancellationToken ct, ILogger? logger = null, IOperationalIssueReporter? issues = null,
+        string instance = "")
+        => SqliteWriteRetry.RunAsync(db, "save recovery observation", token =>
+        {
+            token.ThrowIfCancellationRequested();
+            Observe(db, torrent, kind, error, cfg, now);
+            return Task.FromResult(true);
+        }, ct, logger, issues, instance, torrent.ClientInstanceId);
+
     public static void Observe(TorrentarrDbContext db, TorrentInfo torrent, string kind, bool error, ErrorRecoveryConfig cfg, DateTimeOffset now)
     {
         using var transaction = db.Database.BeginTransaction();
         var state = Read(db, torrent, kind);
+        if (state.LastObserved > now) return;
         if (state.AddedOn != 0 && state.AddedOn != torrent.AddedOn) state = new();
         state.AddedOn = torrent.AddedOn;
         state.TorrentName = torrent.Name;
@@ -115,6 +184,7 @@ public static class MaintenanceRecovery
             state.Attempts++; state.RequestedAt = DateTimeOffset.UtcNow; state.RequestExpiresAt = DateTimeOffset.UtcNow.AddMinutes(cfg.RecheckTimeoutMinutes); state.TorrentName = torrent.Name; state.Stage = "requested";
             MaintenancePersistence.Write(db, key, state); transaction.Commit();
         }
+        using var failureObservation = FailureObservation.Begin();
         var accepted = await client.RecheckTorrentsAsync([torrent.Hash], ct);
         if (!accepted)
         {
@@ -122,7 +192,7 @@ public static class MaintenanceRecovery
             var state = Read(db, torrent, kind); state.Attempts--; state.Stage = "rejected";
             MaintenancePersistence.Write(db, key, state); transaction.Commit();
         }
-        return new(accepted, true, 0, accepted ? null : "Torrent client rejected the recheck.");
+        return new(accepted, true, 0, accepted ? null : "Torrent client did not confirm the recheck. " + failureObservation.Failure?.Summary);
     }
 
     public static bool IsErrorState(TorrentInfo torrent, ErrorRecoveryConfig config) => torrent.State.Equals("error", StringComparison.OrdinalIgnoreCase)
@@ -140,14 +210,13 @@ public static class MaintenanceRecovery
     {
         var error = IsErrorState(torrent, config);
         if (!error && Read(db, torrent, "ErrorRecovery").Stage == "new") return false;
-        Observe(db, torrent, "ErrorRecovery", error, config, DateTimeOffset.UtcNow);
+        await ObserveAsync(db, torrent, "ErrorRecovery", error, config, DateTimeOffset.UtcNow, ct);
         var state = Read(db, torrent, "ErrorRecovery");
         if (!error) return false;
-        var tags = torrent.Tags.Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
         var eligible = config.Enabled && config.States.Contains(torrent.State, StringComparer.OrdinalIgnoreCase)
             && (config.IncludedCategories.Count == 0 || config.IncludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase))
             && !config.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
-            && !config.ExcludedTags.Intersect(tags, StringComparer.OrdinalIgnoreCase).Any()
+            && TorrentTags.MatchAny(torrent.Tags, config.ExcludedTags) == null
             && torrent.AddedOn > 0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds() - torrent.AddedOn >= Math.Max(minimumAgeSeconds, config.MinimumTorrentAgeMinutes * 60L);
         state.Reason = eligible ? "Repair is pending or exhausted; torrent is kept." : "Automatic repair is disabled, excluded, or waiting for its age grace; torrent is kept.";
         MaintenancePersistence.Write(db, MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:ErrorRecovery"), state);
@@ -175,6 +244,7 @@ public static class MaintenanceRecovery
             var hash = record.Key.Split('|')[1];
             if (!active.Contains(hash)) { db.MaintenanceState.Remove(record); continue; }
             var torrent = torrents.First(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+            if (torrent.IsAutomationExcluded()) continue;
             torrent.ClientInstanceId = client;
             // Keep completed evidence until category exit, without holding an active recheck claim.
             if (Read(db, torrent, "ExplicitRecheck").Stage is "requested" or "checking")

@@ -20,6 +20,7 @@ vi.mock("../../api/client", () => ({
   updateConfig: vi.fn(),
   getStatus: vi.fn(),
   getQbitOverview: vi.fn(),
+  getQbitTorrentPage: vi.fn(),
   getTransferHistory: vi.fn(async () => ({ series: [] })),
 }));
 const torrent = (
@@ -95,11 +96,31 @@ beforeEach(() => {
     },
     arrs: [],
   });
-  vi.mocked(api.getQbitOverview).mockResolvedValue({
-    instances: ["qBit-home"],
-    categories: [category()],
-    ready: true,
-  });
+  vi.mocked(api.getQbitOverview).mockImplementation(
+    async (_client, options) => {
+      const torrents =
+        options?.search === "Example" ? [torrent()] : category().torrents;
+      return {
+        instances: ["qBit-home"],
+        categories: [
+          { ...category(), torrentCount: torrents.length, torrents: [] },
+        ],
+        ready: true,
+      };
+    },
+  );
+  vi.mocked(api.getQbitTorrentPage).mockImplementation(
+    async (_client, _category, page, search) => {
+      const torrents = search === "Example" ? [torrent()] : category().torrents;
+      return {
+        torrents,
+        page,
+        total: torrents.length,
+        pageSize: 50,
+        observation: { observedAt: null, scanIntervalSeconds: 30, error: null },
+      };
+    },
+  );
 });
 describe("torrent overview parity", () => {
   it("refreshes transfer history when live updates are disabled", async () => {
@@ -117,7 +138,10 @@ describe("torrent overview parity", () => {
   it("loads the only configured instance instead of the aggregate view", async () => {
     view();
     await waitFor(() =>
-      expect(api.getQbitOverview).toHaveBeenCalledWith("qBit-home"),
+      expect(api.getQbitOverview).toHaveBeenCalledWith("qBit-home", {
+        summaryOnly: true,
+        search: "",
+      }),
     );
     expect(screen.queryByText(/All qBittorrent/)).not.toBeInTheDocument();
   });
@@ -130,6 +154,33 @@ describe("torrent overview parity", () => {
     expect(screen.getAllByText("private").length).toBe(2);
     expect(screen.getByText(/Average ratio 2.00/)).toBeInTheDocument();
   });
+  it("loads category pages only when expanded and keeps full totals", async () => {
+    vi.mocked(api.getQbitOverview).mockResolvedValue({
+      ready: true,
+      instances: ["qBit-home"],
+      categories: [{ ...category(), torrentCount: 601, torrents: [] }],
+    });
+    vi.mocked(api.getQbitTorrentPage).mockImplementation(
+      async (_client, _category, page) => ({
+        torrents: [torrent(page === 0 ? "First result" : "Next result")],
+        total: 601,
+        pageSize: 50,
+        page,
+        observation: { observedAt: null, scanIntervalSeconds: 30, error: null },
+      }),
+    );
+    view();
+    const categoryButton = await screen.findByRole("button", {
+      name: /movies.*601 torrents/,
+    });
+    expect(api.getQbitTorrentPage).not.toHaveBeenCalled();
+    fireEvent.click(categoryButton);
+    expect(await screen.findByText("First result")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Previous" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Next result")).toBeVisible();
+    expect(screen.getByText(/Page 2 of 13/)).toBeVisible();
+  });
   it("searches torrent names and recalculates the visible category summary", async () => {
     view();
     await screen.findByRole("button", { name: /movies.*Arr/ });
@@ -140,7 +191,7 @@ describe("torrent overview parity", () => {
       name: /movies.*Arr.*1 torrent/,
     });
     fireEvent.click(section);
-    expect(screen.getByText("Example")).toBeInTheDocument();
+    expect(await screen.findByText("Example")).toBeInTheDocument();
     expect(screen.queryByText("Downloading")).not.toBeInTheDocument();
   });
   it("handles mixed subcategory policies without crashing", async () => {
@@ -163,7 +214,7 @@ describe("torrent overview parity", () => {
     });
     view();
     expect(
-      await screen.findByText(/No qBittorrent instances found/),
+      await screen.findByText(/No torrent clients found/),
     ).toBeInTheDocument();
   });
   it("does not fetch an inactive overview", async () => {

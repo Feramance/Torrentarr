@@ -186,19 +186,16 @@ public sealed class AuditFixRegressionTests
         config.ArrInstances["Arr"].Category = "movies";
         var submitted = DateTimeOffset.UtcNow;
         var added = submitted.AddHours(-1);
-        var accepted = await service.TriggerImportAsync("TARGET", "/downloads/item", "movies");
-        accepted.Success.Should().BeTrue();
-        accepted.CommandId.Should().Be(42);
-        (await service.IsImportedAsync("TARGET", "movies", submitted)).Should().BeFalse();
+        (await service.IsImportedAsync(new() { Hash = "TARGET" }, "movies", submitted)).Should().BeFalse();
         stub.ImportHistoryDate = submitted.AddMinutes(-1);
-        (await service.IsImportedAsync("TARGET", "movies", submitted)).Should().BeFalse();
-        (await service.IsImportedAsync("TARGET", "movies", added)).Should().BeTrue();
+        (await service.IsImportedAsync(new() { Hash = "TARGET" }, "movies", submitted)).Should().BeFalse();
+        (await service.IsImportedAsync(new() { Hash = "TARGET" }, "movies", added)).Should().BeTrue();
         stub.ImportHistoryDate = submitted.AddSeconds(1);
-        (await service.IsImportedAsync("OTHER", "movies", submitted)).Should().BeFalse();
+        (await service.IsImportedAsync(new() { Hash = "OTHER" }, "movies", submitted)).Should().BeFalse();
         stub.QueuedDownloadId = "target";
-        (await service.IsImportedAsync("TARGET", "movies", submitted)).Should().BeFalse();
+        (await service.IsImportedAsync(new() { Hash = "TARGET" }, "movies", submitted)).Should().BeFalse();
         stub.QueuedDownloadId = "OTHER";
-        (await service.IsImportedAsync("TARGET", "movies", submitted)).Should().BeTrue();
+        (await service.IsImportedAsync(new() { Hash = "TARGET" }, "movies", submitted)).Should().BeTrue();
     }
 
     [Fact]

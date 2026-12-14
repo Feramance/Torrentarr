@@ -1,5 +1,6 @@
 import type { JSX, ReactNode, RefCallback } from "react";
-import React from "react";
+import React, { useMemo } from "react";
+import { EmptyState } from "../../components/EmptyState";
 import type { AppColumnDef } from "../../tableCore";
 import { StableTable } from "../../components/StableTable";
 import type { Hashable } from "../../utils/dataSync";
@@ -12,12 +13,7 @@ export function ArrCatalogSyncEmptyHint({
 }: {
   readonly message: string;
 }): JSX.Element {
-  return (
-    <div className="hint">
-      <p>{message}</p>
-      <p>{ARR_CATALOG_SYNC_HINT}</p>
-    </div>
-  );
+  return <EmptyState title={message} message={ARR_CATALOG_SYNC_HINT} />;
 }
 
 /** Renders the filtered-empty / no-match copy. */
@@ -26,7 +22,7 @@ export function ArrCatalogNoMatchHint({
 }: {
   readonly message: string;
 }): JSX.Element {
-  return <div className="hint">{message}</div>;
+  return <EmptyState title={message} />;
 }
 
 export type ArrCatalogEmptyBranchOrder = "syncFirst" | "noItemsFirst";
@@ -94,6 +90,26 @@ export function ArrCatalogListOrGrid<TRow extends Hashable>({
   iconGridRef,
   renderIconTile,
 }: ArrCatalogListOrGridProps<TRow>): JSX.Element | null {
+  const detailColumns = useMemo<AppColumnDef<TRow, unknown>[]>(
+    () => [
+      ...columns,
+      {
+        id: "details",
+        header: "Details",
+        size: 130,
+        cell: ({ row }) => (
+          <button
+            type="button"
+            className="btn small ghost"
+            onClick={() => onRowSelect(row.original)}
+          >
+            View details
+          </button>
+        ),
+      },
+    ],
+    [columns, onRowSelect],
+  );
   if (!rows.length) {
     return null;
   }
@@ -103,15 +119,13 @@ export function ArrCatalogListOrGrid<TRow extends Hashable>({
       rowOrder: readonly string[];
       columns: AppColumnDef<TRow, unknown>[];
       getRowKey: (row: TRow) => string;
-      onRowClick: (row: TRow) => void;
     }>;
     return (
       <StoreTable
         rowsStore={rowsStore}
         rowOrder={rowOrder}
-        columns={columns}
+        columns={detailColumns}
         getRowKey={getRowKey}
-        onRowClick={onRowSelect}
       />
     );
   }

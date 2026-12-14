@@ -1,0 +1,9 @@
+[Unit]
+Description=Run the Torrentarr database backup daily
+
+[Timer]
+OnCalendar=*-*-* 03:17:00 Europe/Berlin
+Persistent=true
+
+[Install]
+WantedBy=timers.target

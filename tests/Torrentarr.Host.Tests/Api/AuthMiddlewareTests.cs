@@ -34,6 +34,48 @@ public class AuthMiddlewareTests : IClassFixture<AuthEnabledWebApplicationFactor
     }
 
     [Fact]
+    public async Task TorrentTagMigration_RequiresApiAuthenticationAndExplicitSelection()
+    {
+        const string route = "/api/torrent-tag-migration";
+        _factory.SetConfigEnv();
+        using var anonymous = _factory.CreateClientWithoutApiToken();
+        using var authorized = _factory.CreateClientWithApiToken();
+        (await anonymous.GetAsync(route)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await anonymous.PostAsJsonAsync(route, new { clients = Array.Empty<object>() }))
+            .StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        var status = await authorized.GetFromJsonAsync<JsonElement>(route);
+        status.GetProperty("clients").GetArrayLength().Should().Be(0);
+        (await authorized.PostAsJsonAsync(route, new { clients = Array.Empty<object>() }))
+            .StatusCode.Should().Be(HttpStatusCode.BadRequest);
+    }
+
+    [Fact]
+    public async Task TorrentTagMigration_IsAcceptedUnderProcessingAndExposesItsOutcome()
+    {
+        const string route = "/api/torrent-tag-migration";
+        _factory.SetConfigEnv();
+        using var authorized = _factory.CreateClientWithApiToken();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var lease = Torrentarr.Core.Configuration.ConfigMutationGuard.EnterProcessing(_factory.TempConfigPath);
+        using var response = await authorized.PostAsJsonAsync(route,
+            new { clients = new[] { new { clientId = "missing", legacyTags = new[] { "qBitrr-ignored" } } } }, timeout.Token);
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.NotNull(response.Headers.Location);
+        var accepted = await response.Content.ReadFromJsonAsync<JsonElement>(timeout.Token);
+        accepted.GetProperty("state").GetString().Should().Be("queued");
+        while (true)
+        {
+            var job = await authorized.GetFromJsonAsync<JsonElement>(response.Headers.Location, timeout.Token);
+            if (job.GetProperty("state").GetString() == "completed")
+            {
+                job.GetProperty("result")[0].GetProperty("error").GetString().Should().Contain("unavailable");
+                break;
+            }
+            await Task.Delay(50, timeout.Token);
+        }
+    }
+
+    [Fact]
     public async Task GetWebStatus_WithBearer_Returns200()
     {
         _factory.SetConfigEnv();

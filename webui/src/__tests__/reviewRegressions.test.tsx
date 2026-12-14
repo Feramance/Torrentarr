@@ -60,11 +60,32 @@ it("generates a 128-bit hex credential without a weak random fallback", () => {
       return bytes;
     });
   const change = vi.fn();
-  render(<SecureField label="Token" value="" onChange={change} />);
+  render(
+    <SecureField label="Token" value="" onChange={change} isWebApiToken />,
+  );
   fireEvent.click(screen.getByRole("button", { name: /generate|refresh/i }));
   expect(random).toHaveBeenCalled();
   expect(change).toHaveBeenCalledWith("ab".repeat(16));
 });
+it("keeps the saved Web API token redacted and lets the operator reveal a replacement", () => {
+  const change = vi.fn();
+  const field = (value: string) => (
+    <SecureField label="Token" value={value} onChange={change} isWebApiToken />
+  );
+  const { rerender } = render(field("[redacted]"));
+  expect(screen.getByLabelText("Token")).toHaveValue("");
+  expect(screen.getByRole("button", { name: "Show Token" })).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("Token"), {
+    target: { value: "draft-token" },
+  });
+  expect(change).toHaveBeenCalledWith("draft-token");
+
+  rerender(field("draft-token"));
+  fireEvent.click(screen.getByRole("button", { name: "Show Token" }));
+  expect(screen.getByLabelText("Token")).toHaveAttribute("type", "text");
+  expect(screen.getByLabelText("Token")).toHaveValue("draft-token");
+});
+
 it("shows a repeated toast immediately after dismissal", () => {
   let actions!: ReturnType<typeof useToast>;
   function Harness() {

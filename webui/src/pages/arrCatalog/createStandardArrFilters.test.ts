@@ -83,11 +83,11 @@ describe("createStandardArrFilters", () => {
   it("exposes all standard reason labels", () => {
     const labels = filters[1]?.options.map((o) => o.label) ?? [];
     expect(labels).toEqual([
-      "All Reasons",
-      "Not Being Searched",
+      "All reasons",
+      "Not being searched",
       "Missing",
       "Quality",
-      "Custom Format",
+      "Custom format",
       "Upgrade",
     ]);
   });

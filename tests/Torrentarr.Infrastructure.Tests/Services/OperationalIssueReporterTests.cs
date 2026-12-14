@@ -13,14 +13,35 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public sealed class OperationalIssueReporterTests
 {
     [Fact]
+    public async Task ConsolidationIsRecordedWithoutClaimingHnrRecovery()
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+        using (var scope = services.CreateScope()) await scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>().Database.EnsureCreatedAsync();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, new());
+        var issue = new OperationalIssueReport("automation.protection", "automation", "Deadline risk", "Credit unverified", "Keep protected",
+            ClientInstance: "client", SubjectType: "torrent", SubjectId: "hash");
+        await reporter.ReportAsync(issue);
+        await reporter.ConsolidateAsync(issue);
+        using var read = services.CreateScope();
+        var record = await read.ServiceProvider.GetRequiredService<TorrentarrDbContext>().OperationalIssues.AsNoTracking().SingleAsync();
+        record.ResolvedAt.Should().NotBeNull();
+        record.Resolution.Should().Contain("Consolidated").And.Contain("HnR protection remains active").And.NotContain("Verified recovery");
+    }
+
+    [Fact]
     public async Task PendingEvidenceIsRedactedEvenWhenPersistenceIsUnavailable()
     {
         await using var services = new ServiceCollection().BuildServiceProvider();
         using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, new());
-        await reporter.ReportAsync(new("test.failure", "system", "Failed", "GET https://user:secret@host/announce/passkey?token=secret", "password=secret"));
+        await reporter.ReportAsync(new("test.failure", "system", "Failed", "GET https://user:secret@host/announce/passkey?token=secret", "password=secret", Evidence: new IssueEvidence(Failure: new FailureDiagnosis(
+            "https://user:secret@host/private", "GET https://host/passkey?token=secret", "token=secret", "observed",
+            "password=secret", "cookie=secret", TransportStatus: "apikey=secret"))));
         var pending = reporter.Pending.Should().ContainSingle().Subject.Report;
         pending.Impact.Should().Contain("host").And.NotContain("secret").And.NotContain("/passkey");
         pending.Remediation.Should().NotContain("secret");
+        System.Text.Json.JsonSerializer.Serialize(pending.Evidence!.Failure).Should().NotContain("secret").And.NotContain("passkey");
     }
 
     [Fact]

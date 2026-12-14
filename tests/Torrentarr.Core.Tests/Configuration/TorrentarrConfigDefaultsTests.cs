@@ -91,12 +91,7 @@ public class TorrentarrConfigDefaultsTests
     {
         var categorySeeding = new CategorySeedingConfig();
 
-        categorySeeding.HitAndRunMode.Should().Be("disabled");
-        categorySeeding.MinSeedRatio.Should().Be(1.0);
-        categorySeeding.MinSeedingTimeDays.Should().Be(0);
-        categorySeeding.HitAndRunMinimumDownloadPercent.Should().Be(10);
-        categorySeeding.HitAndRunPartialSeedRatio.Should().Be(1.0);
-        categorySeeding.TrackerUpdateBuffer.Should().Be(0);
+        categorySeeding.Protection.Should().BeNull();
         categorySeeding.StalledDelay.Should().Be(-1);
     }
 
@@ -105,12 +100,7 @@ public class TorrentarrConfigDefaultsTests
     {
         var tracker = new TrackerConfig();
 
-        tracker.HitAndRunMode.Should().BeNull(); // string? defaults to null
-        tracker.MinSeedRatio.Should().BeNull();
-        tracker.MinSeedingTimeDays.Should().BeNull();
-        tracker.HitAndRunMinimumDownloadPercent.Should().BeNull();
-        tracker.HitAndRunPartialSeedRatio.Should().BeNull();
-        tracker.TrackerUpdateBuffer.Should().BeNull();
+        tracker.Protection.Should().BeNull();
     }
 
     [Fact]
@@ -118,20 +108,15 @@ public class TorrentarrConfigDefaultsTests
     {
         var tracker = new TrackerConfig
         {
-            HitAndRunMode = "and",
-            MinSeedRatio = 1.5,
-            MinSeedingTimeDays = 3,
-            HitAndRunMinimumDownloadPercent = 15,
-            HitAndRunPartialSeedRatio = 2.0,
-            TrackerUpdateBuffer = 300
+            Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, MinimumRatio = 1.5, MinimumSeedHours = (3) * 24.0, DownloadThresholdPercent = 15, AdditionalSeedHours = (300) / 3600.0 },
+
         };
 
-        tracker.HitAndRunMode.Should().Be("and");
-        tracker.MinSeedRatio.Should().Be(1.5);
-        tracker.MinSeedingTimeDays.Should().Be(3);
-        tracker.HitAndRunMinimumDownloadPercent.Should().Be(15);
-        tracker.HitAndRunPartialSeedRatio.Should().Be(2.0);
-        tracker.TrackerUpdateBuffer.Should().Be(300);
+        tracker.Protection!.CompletionMode.Should().Be("and");
+        tracker.Protection!.MinimumRatio.Should().Be(1.5);
+        tracker.Protection!.MinimumSeedHours.Should().Be(72);
+        tracker.Protection!.DownloadThresholdPercent.Should().Be(15);
+        tracker.Protection!.AdditionalSeedHours.Should().Be(300 / 3600.0);
     }
 
     [Fact]

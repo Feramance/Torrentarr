@@ -272,7 +272,7 @@ The #1 reason Torrentarr doesn't process torrents is **mismatched categories**.
 3. **Enable re-search for stalled:**
    ```toml
    [Radarr-Movies.Torrent]
-   ReSearchStalled = true  # Search before removing
+   ReSearchStalled = true  # Blocklist in Arr during grace
 ```
 
 4. **Check logs for stall detection:**

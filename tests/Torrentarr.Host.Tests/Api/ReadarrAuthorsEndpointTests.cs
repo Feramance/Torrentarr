@@ -85,5 +85,9 @@ public class ReadarrAuthorsEndpointTests : IClassFixture<ArrCatalogWebApplicatio
         var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
         json.GetProperty("author").GetProperty("name").GetString().Should().Be("Frank Herbert");
         json.GetProperty("books").GetArrayLength().Should().Be(2);
+        var book = json.GetProperty("books").EnumerateArray().Select(b => b.GetProperty("book")).Single(b => b.GetProperty("hasFile").GetBoolean());
+        book.GetProperty("customFormatScore").GetInt32().Should().Be(300);
+        book.GetProperty("minCustomFormatScore").GetInt32().Should().Be(10);
+        book.GetProperty("customFormatNames")[0].GetString().Should().Be("EPUB");
     }
 }

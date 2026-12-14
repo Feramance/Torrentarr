@@ -68,7 +68,7 @@ public class ConnectivityService : IConnectivityService
         }
         if (_issues != null)
         {
-            var issue = new OperationalIssueReport("network.internet", "system", "Internet connectivity is unavailable", "Internet-dependent work is delayed.", "Check the host network, DNS and configured connectivity hosts.");
+            var issue = new OperationalIssueReport("network.internet", "system", "Configured connectivity checks failed", "The connectivity gate is closed; host internet connectivity has not been established.", "Check the host network, DNS and configured connectivity hosts.");
             if (connected) await _issues.ResolveAsync(issue, ct); else await _issues.ReportAsync(issue.WithEvidence(evidence ?? "Connectivity could not be established; no additional probe evidence was supplied."), ct);
         }
     }
@@ -83,7 +83,7 @@ public class ConnectivityService : IConnectivityService
             var qbitReachable = await IsQBittorrentReachableAsync(cancellationToken);
             if (qbitReachable)
             {
-                _logger.LogTrace("qBittorrent is reachable - connectivity confirmed");
+                _logger.LogTrace("qBittorrent API is reachable; connectivity gate satisfied, tracker and internet reachability remain unverified");
                 await SetStateAsync(true, cancellationToken);
                 return true;
             }
@@ -106,7 +106,7 @@ public class ConnectivityService : IConnectivityService
 
             await SetStateAsync(false, cancellationToken, $"qBittorrent version probes failed; HTTP/TCP probe targets: {string.Join(", ", failed.Select(DiagnosticText.Safe))}; no successful response.");
             _logger.LogWarning(
-                "No internet connectivity detected (qBittorrent unreachable; failed probes: {Hosts})",
+                "Configured connectivity checks failed (qBittorrent API unreachable; failed host probes: {Hosts}); internet outage is unconfirmed",
                 failed.Count == 0 ? "(no PingURLS configured)" : string.Join(", ", failed));
             return false;
         }

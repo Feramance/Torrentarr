@@ -116,3 +116,74 @@ it("separates the scrollable client summary and fields from dialog actions", asy
   await userEvent.click(close);
   expect(onClose).toHaveBeenCalledOnce();
 });
+
+it("keeps the stored webhook private and lets an administrator clear it", async () => {
+  const onChange = vi.fn();
+  render(
+    <FieldGroup
+      fields={[
+        {
+          path: ["TorrentClient", "seedbox", "Password"],
+          label: "Client password",
+          type: "password",
+          secure: true,
+        },
+        {
+          path: ["Radarr", "APIKey"],
+          label: "API key",
+          type: "password",
+          secure: true,
+        },
+        {
+          path: ["Integration", "Token"],
+          label: "Integration token",
+          type: "password",
+          secure: true,
+        },
+        {
+          path: ["Settings", "IssueAlertsSecretUrl"],
+          label: "Webhook destination",
+          type: "password",
+          secure: true,
+        },
+        {
+          path: ["WebUI", "Token"],
+          label: "Web API token",
+          type: "password",
+          secure: true,
+        },
+      ]}
+      basePath={[]}
+      state={{
+        TorrentClient: { seedbox: { Password: "[redacted]" } },
+        Settings: { IssueAlertsSecretUrl: "[redacted]" },
+      }}
+      onChange={onChange}
+    />,
+  );
+
+  expect(screen.getByLabelText("Client password")).toHaveValue("");
+  expect(screen.getByLabelText("Client password")).toHaveAttribute(
+    "type",
+    "password",
+  );
+  expect(screen.getByLabelText("Webhook destination")).toHaveValue("");
+  expect(screen.getByLabelText("Webhook destination")).toHaveAttribute(
+    "type",
+    "password",
+  );
+  await userEvent.click(
+    screen.getByRole("button", { name: "Clear destination" }),
+  );
+  expect(onChange).toHaveBeenCalledWith(
+    ["Settings", "IssueAlertsSecretUrl"],
+    expect.objectContaining({ secure: true }),
+    "",
+  );
+  expect(screen.getAllByRole("button", { name: /^Show / })).toEqual([
+    screen.getByRole("button", { name: "Show Web API token" }),
+  ]);
+  expect(screen.getAllByRole("button", { name: /^Generate / })).toEqual([
+    screen.getByRole("button", { name: "Generate Web API token" }),
+  ]);
+});

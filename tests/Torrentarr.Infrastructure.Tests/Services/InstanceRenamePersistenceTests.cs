@@ -116,7 +116,12 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         MaintenancePersistence.Write(_db, key, new RecycleEntry(key, "qBit-before", "/downloads/media", oldPath, DateTimeOffset.UtcNow, "needs-recovery", "abc"));
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "recovery:ErrorRecovery"), new RecoveryIncident { AddedOn = 1, Attempts = 1, Stage = "unconfirmed" });
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "protection:tracker:policy"), new ProtectionObservation { AddedOn = 1, SeedSeconds = 123 });
+        var preserved = new[] { "/downloads/media" };
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "registration-preserved-files"), preserved);
         await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+        var preservedKey = MaintenancePersistence.Key("qBit-after", "abc", "registration-preserved-files");
+        JArray.Parse(_db.MaintenanceState.AsNoTracking().Single(row => row.Key == preservedKey).Data)
+            .Values<string>().Should().Equal(preserved);
         var entry = Newtonsoft.Json.JsonConvert.DeserializeObject<RecycleEntry>(_db.MaintenanceState.AsNoTracking().Single(row => row.Key == RecycleLedger.Key("qBit-after", newPath)).Data)!;
         entry.ClientInstanceId.Should().Be("qBit-after"); entry.Destination.Should().Be(newPath); entry.State.Should().Be("needs-recovery");
         File.ReadAllText(newPath).Should().Be("keep"); File.Exists(oldPath).Should().BeFalse();
@@ -124,6 +129,54 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         recovery.Attempts.Should().Be(1); recovery.Stage.Should().Be("unconfirmed");
         MaintenancePersistence.Read<ProtectionObservation>(_db, MaintenancePersistence.Key("qBit-after", "abc", "protection:tracker:policy")).SeedSeconds.Should().Be(123);
         _db.MaintenanceState.AsNoTracking().Should().NotContain(row => row.Key.StartsWith("QBIT-BEFORE|"));
+    }
+
+    [Fact]
+    public async Task RenameUpdatesBothOwnersOfAnInFlightQueueAction()
+    {
+        _before.ArrInstances["Radarr-before"] = new();
+        _after.ArrInstances["Radarr-after"] = new();
+        _loader.SaveConfig(_before);
+        _renames["Radarr-before"] = "Radarr-after";
+        var oldKey = MaintenancePersistence.Key("qBit-before", "abc", "stalled-queue");
+        MaintenancePersistence.Write(_db, oldKey, new { Client = "qBit-before", Arr = "Radarr-before", Stage = "removing", Server = "same-server" });
+
+        _db.SonarrSearchRetries.AddRange(
+            new SonarrSearchRetry { ArrInstance = "Radarr-before", DownloadId = "abc", BlocklistPending = true },
+            new SonarrSearchRetry { ArrInstance = "Radarr-before", DownloadId = "abc", ActionId = "first" },
+            new SonarrSearchRetry { ArrInstance = "Radarr-before", DownloadId = "abc", ActionId = "second" });
+        await _db.SaveChangesAsync();
+
+        await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+
+        var key = MaintenancePersistence.Key("qBit-after", "abc", "stalled-queue");
+        var row = await _db.MaintenanceState.AsNoTracking().SingleAsync();
+        row.Key.Should().Be(key);
+        var receipt = JObject.Parse(row.Data);
+        receipt.Value<string>("Client").Should().Be("qBit-after");
+        receipt.Value<string>("Arr").Should().Be("Radarr-after");
+        receipt.Value<string>("Stage").Should().Be("removing");
+        receipt.Value<string>("Server").Should().Be("same-server");
+        var renamedRetries = await _db.SonarrSearchRetries.AsNoTracking().ToListAsync();
+        renamedRetries.Should().OnlyContain(retry => retry.ArrInstance == "Radarr-after");
+        renamedRetries.Select(retry => retry.ActionId).Should().BeEquivalentTo(new[] { "", "first", "second" });
+    }
+
+    [Fact]
+    public async Task ArrRename_MigratesPendingCommandReceipts()
+    {
+        _before.ArrInstances["Radarr-before"] = new();
+        _after.ArrInstances["Radarr-after"] = new();
+        var renames = new JObject { ["Radarr-before"] = "Radarr-after" };
+        _db.ArrActivityOperations.AddRange(
+            new() { Instance = "Radarr-before", CommandId = 7, Type = "radarr", Kind = "search", Server = "server", ClientInstance = "qBit-before", DownloadId = "abc", SubmittedAt = 1 },
+            new() { Instance = "other", CommandId = 8, Type = "radarr", Kind = "search", Server = "server", ClientInstance = "qBit-before", DownloadId = "def", SubmittedAt = 2 });
+        await _db.SaveChangesAsync();
+
+        await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+
+        (await _db.ArrActivityOperations.AsNoTracking().OrderBy(operation => operation.CommandId).Select(operation => operation.Instance).ToListAsync())
+            .Should().Equal("Radarr-after", "other");
     }
 
     [Fact]
@@ -140,8 +193,13 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         _db.SearchActivity.Add(new() { Category = "Radarr-before", Summary = "Last search", Timestamp = "2026-10-15T10:00:00Z" });
         _db.SearchActivity.Add(new() { Category = "other", Summary = "Other search" });
         await _db.SaveChangesAsync();
+        var key = MaintenancePersistence.Key("qBit-before", "abc", "import-plan");
+        MaintenancePersistence.Write(_db, key, new ImportPlanReceipt { Instance = "Radarr-before", Server = "original-server" });
         var renames = new JObject { ["Radarr-before"] = "Radarr-after" };
         await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+        var plan = MaintenancePersistence.Read<ImportPlanReceipt>(_db, key);
+        plan.Instance.Should().Be("Radarr-after");
+        plan.Server.Should().Be("original-server");
         await _db.Database.OpenConnectionAsync();
         foreach (var type in _db.Model.GetEntityTypes().Where(t => t.FindProperty("ArrInstance") != null))
         {

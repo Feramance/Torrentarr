@@ -40,14 +40,20 @@ export function ShellDialog({
   children,
   className = "",
   anchor,
+  returnFocus,
   preferAbove = false,
+  dismissOnOutside = true,
+  busy = false,
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
   className?: string;
   anchor?: HTMLButtonElement;
+  returnFocus?: HTMLElement | null;
   preferAbove?: boolean;
+  dismissOnOutside?: boolean;
+  busy?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
@@ -58,11 +64,18 @@ export function ShellDialog({
   useLayoutEffect(() => {
     const dialog = ref.current!;
     if (!anchor) {
-      const trigger = document.activeElement as HTMLElement | null;
+      const trigger =
+        returnFocus ?? (document.activeElement as HTMLElement | null);
       dialog.showModal();
+      const rootOverflow = document.documentElement.style.overflow;
+      const bodyOverflow = document.body.style.overflow;
+      document.documentElement.style.overflow = "hidden";
+      document.body.style.overflow = "hidden";
       return () => {
         dialog.close();
-        trigger?.focus();
+        document.documentElement.style.overflow = rootOverflow;
+        document.body.style.overflow = bodyOverflow;
+        trigger?.focus({ preventScroll: true });
       };
     }
 
@@ -109,20 +122,28 @@ export function ShellDialog({
       document.removeEventListener("keydown", dismissOnEscape, true);
       dialog.hidePopover();
     };
-  }, [anchor, preferAbove]);
+  }, [anchor, preferAbove, returnFocus]);
 
   return (
     <dialog
       ref={ref}
       className={`shell-dialog ${className}`}
       aria-label={title}
+      aria-busy={busy}
       popover={anchor ? "manual" : undefined}
       onCancel={(event) => {
+        if (event.target !== event.currentTarget) return;
         event.preventDefault();
-        onClose();
+        if (!busy) onClose();
       }}
       onClick={(event) => {
-        if (!anchor && event.target === event.currentTarget) onClose();
+        if (
+          !busy &&
+          dismissOnOutside &&
+          !anchor &&
+          event.target === event.currentTarget
+        )
+          onClose();
       }}
     >
       <div className="shell-dialog__heading">
@@ -136,6 +157,7 @@ export function ShellDialog({
             onClose();
           }}
           aria-label={`Close ${title}`}
+          disabled={busy}
         >
           Close
         </button>

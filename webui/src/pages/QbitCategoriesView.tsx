@@ -13,14 +13,24 @@ import {
   useState,
   type JSX,
 } from "react";
-import { getQbitOverview, getStatus } from "../api/client";
-import type { QbitOverviewCategory, QbitTorrentOverview } from "../api/types";
+import { getQbitOverview, getQbitTorrentPage, getStatus } from "../api/client";
+import type {
+  QbitObservation,
+  QbitOverviewCategory,
+  QbitTorrentPage,
+} from "../api/types";
 import { QbitTorrentListRow } from "../components/QbitTorrentListRow";
-import { useToast } from "../context/ToastContext";
+import { EmptyState } from "../components/EmptyState";
+import { Pagination } from "../components/Pagination";
+import {
+  LoadingState,
+  RefreshButton,
+  ViewError,
+} from "../components/ViewFeedback";
+import { useDebounce } from "../hooks/useDebounce";
 import { useInterval } from "../hooks/useInterval";
-import { isSeedingState } from "../utils/qbitTorrentDisplay";
 import { TorrentAutomationIssues } from "../components/TorrentAutomationIssues";
-import { ArrCatalogBodyChrome } from "./arrCatalog/ArrCatalogBodyChrome";
+import type { NavigateTabDetail } from "../utils/navigateTab";
 
 function formatBytes(bytes: number): string {
   if (bytes === 0) return "0 B";
@@ -98,69 +108,116 @@ function seedingSummary(cat: QbitOverviewCategory): string {
   return `${ratio} · ${time} · ${getRemoveModeText(removeMode)}`;
 }
 
-function torrentMatchesQuery(torrent: QbitTorrentOverview, q: string): boolean {
-  if (torrent.name.toLowerCase().includes(q)) {
-    return true;
-  }
-  return torrent.tags.some((tag) => tag.toLowerCase().includes(q));
-}
+function CategoryTorrents({
+  category,
+  search,
+  revision,
+  active,
+}: {
+  category: QbitOverviewCategory;
+  search: string;
+  revision: number;
+  active: boolean;
+}) {
+  const { qbitInstance, category: name } = category;
+  const [request, setRequest] = useState({ page: 0 });
+  const [result, setResult] = useState<QbitTorrentPage>();
+  const [settled, setSettled] = useState<{
+    request: typeof request;
+    revision: number;
+  }>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    void getQbitTorrentPage(
+      qbitInstance,
+      name,
+      request.page,
+      search,
+      controller.signal,
+    )
+      .then((response) => {
+        if (controller.signal.aborted) return;
+        setResult(response);
+        setError("");
+      })
+      .catch((failure: unknown) => {
+        if (!controller.signal.aborted)
+          setError(
+            failure instanceof Error
+              ? failure.message
+              : "Unable to load torrents.",
+          );
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setSettled({ request, revision });
+      });
+    return () => controller.abort();
+  }, [active, qbitInstance, name, search, request, revision]);
 
-interface FilteredCategory extends QbitOverviewCategory {
-  /** Torrents after search filter (same as torrents when no search). */
-  visibleTorrents: QbitTorrentOverview[];
-}
-
-function filterCategories(
-  categories: QbitOverviewCategory[],
-  search: string,
-): FilteredCategory[] {
-  const q = search.trim().toLowerCase();
-  const sorted = [...categories].sort((a, b) => {
-    const inst = a.qbitInstance.localeCompare(b.qbitInstance);
-    if (inst !== 0) return inst;
-    return a.category.localeCompare(b.category);
-  });
-
-  if (!q) {
-    return sorted.map((cat) => ({ ...cat, visibleTorrents: cat.torrents }));
-  }
-
-  const filtered: FilteredCategory[] = [];
-  for (const cat of sorted) {
-    const categoryHit =
-      cat.category.toLowerCase().includes(q) ||
-      (cat.arrName?.toLowerCase().includes(q) ?? false) ||
-      cat.qbitInstance.toLowerCase().includes(q);
-    const matchingTorrents = cat.torrents.filter((t) =>
-      torrentMatchesQuery(t, q),
-    );
-    if (!categoryHit && matchingTorrents.length === 0) {
-      continue;
-    }
-    const visibleTorrents = categoryHit ? cat.torrents : matchingTorrents;
-    const seedingCount = visibleTorrents.filter((t) =>
-      isSeedingState(t.state),
-    ).length;
-    const totalSize = visibleTorrents.reduce((sum, t) => sum + t.size, 0);
-    filtered.push({
-      ...cat,
-      torrentCount: categoryHit ? cat.torrentCount : visibleTorrents.length,
-      seedingCount: categoryHit ? cat.seedingCount : seedingCount,
-      totalSize: categoryHit ? cat.totalSize : totalSize,
-      visibleTorrents,
-    });
-  }
-  return filtered;
+  const loading = settled?.request !== request || settled.revision !== revision;
+  const observation = result?.observation;
+  const message = error || observation?.error;
+  const observedAt = observation?.observedAt;
+  return (
+    <>
+      {message && (
+        <ViewError
+          message={message}
+          staleAt={
+            observedAt ? new Date(observedAt).toLocaleString() : undefined
+          }
+          onRetry={() => setRequest({ page: result?.page ?? request.page })}
+        />
+      )}
+      {!result && loading && <LoadingState>Loading torrents…</LoadingState>}
+      {result && result.total === 0 && !message && (
+        <EmptyState
+          title={
+            search ? "No matching torrents" : "No torrents in this category"
+          }
+        />
+      )}
+      {result && result.total > 0 && (
+        <>
+          <div className="qbit-torrent-list" aria-busy={loading}>
+            {result.torrents.map((torrent) => (
+              <QbitTorrentListRow
+                key={torrent.hash || torrent.name}
+                torrent={torrent}
+              />
+            ))}
+          </div>
+          <Pagination
+            simple
+            label={`Torrents in ${name} on ${qbitInstance}`}
+            itemsLabel="torrents"
+            currentPage={result.page}
+            totalPages={Math.ceil(result.total / result.pageSize)}
+            totalItems={result.total}
+            pageSize={result.pageSize}
+            loading={loading}
+            onPageChange={(page) => setRequest({ page })}
+          />
+        </>
+      )}
+    </>
+  );
 }
 
 interface QbitCategoriesViewProps extends InstanceSelectionProps {
   active: boolean;
+  protectionRequest?: {
+    group: NonNullable<NavigateTabDetail["qbitProtection"]>;
+  };
 }
 
 export function QbitCategoriesView({
   active,
   selectedInstance,
   onSelectInstance,
+  protectionRequest,
 }: QbitCategoriesViewProps): JSX.Element {
   const [instances, setInstances] = useState<string[]>([]);
   const [selection, setSelection] = useInstanceSelection({
@@ -171,25 +228,26 @@ export function QbitCategoriesView({
   const [categories, setCategories] = useState<QbitOverviewCategory[]>([]);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [search, setSearch] = useState("");
+  const query = useDebounce(search.trim(), 180);
+  const scope = JSON.stringify([selection, query]);
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const [loadedScope, setLoadedScope] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [matchingActivity, setMatchingActivity] = useState<
+    QbitActivitySummary[]
+  >([]);
+  const [overviewError, setOverviewError] = useState("");
+  const [instancesError, setInstancesError] = useState("");
   const [loading, setLoading] = useState(false);
   const [instancesLoaded, setInstancesLoaded] = useState(false);
-  const [overviewLoaded, setOverviewLoaded] = useState(false);
-  const { push } = useToast();
+  const [settledScope, setSettledScope] = useState("");
   const [scanInterval, setScanInterval] = useState(30);
   const [observations, setObservations] = useState<
-    Record<
-      string,
-      {
-        observedAt: string | null;
-        error: string | null;
-        scanIntervalSeconds: number;
-      }
-    >
+    Record<string, QbitObservation>
   >({});
   const isFetching = useRef<string | null>(null);
   const requestId = useRef(0);
-  const selectionRef = useRef(selection);
-  selectionRef.current = selection;
   const [loadedSelection, setLoadedSelection] = useState("");
 
   const isAggregate = selection === "aggregate";
@@ -201,35 +259,43 @@ export function QbitCategoriesView({
         a.localeCompare(b),
       );
       setInstances(names);
+      setInstancesError("");
       setSelection((prev) => reconcileQbitSelection(names, prev));
     } catch (error) {
-      push(
+      setInstancesError(
         error instanceof Error
           ? error.message
-          : "Failed to load qBit instances",
-        "error",
+          : "Unable to load torrent clients.",
       );
     } finally {
       setInstancesLoaded(true);
     }
-  }, [push, setSelection]);
+  }, [setSelection]);
 
   const loadOverview = useCallback(
     async (showLoading = true) => {
-      if (isFetching.current === selection || !selection) {
+      if (!selection) return;
+      if (isFetching.current === scope) {
+        if (showLoading) setLoading(true);
         return;
       }
-      isFetching.current = selection;
+      isFetching.current = scope;
       const id = ++requestId.current;
       if (showLoading) {
         setLoading(true);
       }
       try {
         const instanceArg = selection === "aggregate" ? undefined : selection;
-        const data = await getQbitOverview(instanceArg);
-        if (selectionRef.current !== selection || requestId.current !== id)
-          return;
+        const data = await getQbitOverview(instanceArg, {
+          summaryOnly: true,
+          search: query,
+        });
+        if (scopeRef.current !== scope || requestId.current !== id) return;
         setLoadedSelection(selection);
+        setLoadedScope(scope);
+        setOverviewError("");
+        setMatchingActivity(data.matchingSummaries ?? data.summaries ?? []);
+        setRevision((value) => value + 1);
         setCategories(data.categories);
         setActivity(data.summaries ?? []);
         setObservations(data.observations ?? {});
@@ -249,38 +315,25 @@ export function QbitCategoriesView({
           });
         }
       } catch (error) {
-        // Background Live polls must stay silent — avoid network-error toast spam.
-        if (
-          showLoading &&
-          selectionRef.current === selection &&
-          requestId.current === id
-        ) {
-          push(
+        if (scopeRef.current === scope && requestId.current === id) {
+          setOverviewError(
             error instanceof Error
               ? error.message
-              : "Failed to load qBit overview",
-            "error",
+              : "Unable to load torrent overview.",
           );
         }
       } finally {
         if (requestId.current === id) {
           isFetching.current = null;
-          if (selectionRef.current === selection) {
-            setOverviewLoaded(true);
+          if (scopeRef.current === scope) {
+            setSettledScope(scope);
             setLoading(false);
           }
         }
       }
     },
-    [push, selection],
+    [query, scope, selection],
   );
-
-  useEffect(() => {
-    const id = window.setTimeout(() => {
-      setOverviewLoaded(false);
-    }, 0);
-    return () => window.clearTimeout(id);
-  }, [selection]);
 
   useEffect(() => {
     if (!active) {
@@ -319,8 +372,15 @@ export function QbitCategoriesView({
   }, []);
 
   const filteredCategories = useMemo(
-    () => filterCategories(categories, search),
-    [categories, search],
+    () =>
+      loadedSelection === selection
+        ? [...categories].sort(
+            (a, b) =>
+              a.qbitInstance.localeCompare(b.qbitInstance) ||
+              a.category.localeCompare(b.category),
+          )
+        : [],
+    [categories, selection, loadedSelection],
   );
 
   // Honor Processes deep-link focus (expand that category only).
@@ -394,25 +454,18 @@ export function QbitCategoriesView({
   ]);
 
   const summary = useMemo(() => {
-    const matches = new Map(
-      filteredCategories.flatMap((cat) =>
-        cat.visibleTorrents.map(
-          (torrent) =>
-            [`${cat.qbitInstance}:${torrent.hash}`, torrent] as const,
-        ),
-      ),
+    const totalTorrents = matchingActivity.reduce(
+      (sum, item) => sum + item.torrentCount,
+      0,
     );
-    const rows = [...matches.values()];
-    const useFullTotals = !search.trim() && activity.length > 0;
-    const totalTorrents = useFullTotals
-      ? activity.reduce((sum, item) => sum + item.torrentCount, 0)
-      : rows.length;
-    const totalSeeding = useFullTotals
-      ? activity.reduce((sum, item) => sum + item.seeding, 0)
-      : rows.filter((t) => isSeedingState(t.state)).length;
-    const totalSize = useFullTotals
-      ? activity.reduce((sum, item) => sum + item.totalSize, 0)
-      : rows.reduce((sum, t) => sum + t.size, 0);
+    const totalSeeding = matchingActivity.reduce(
+      (sum, item) => sum + item.seeding,
+      0,
+    );
+    const totalSize = matchingActivity.reduce(
+      (sum, item) => sum + item.totalSize,
+      0,
+    );
     const qbitCount = filteredCategories.filter(
       (cat) => cat.managedBy === "qbit",
     ).length;
@@ -428,7 +481,7 @@ export function QbitCategoriesView({
       arrCount,
       categoryCount: filteredCategories.length,
     };
-  }, [filteredCategories, activity, search]);
+  }, [filteredCategories, matchingActivity]);
 
   const incomplete = Object.values(observations).some(
     (observation) => observation.observedAt == null,
@@ -441,11 +494,11 @@ export function QbitCategoriesView({
     <>
       <div>
         Monitored-category torrent overview
-        {search.trim() ? " · Search of loaded torrents" : ""}
+        {search.trim() ? " · Filtered by search" : ""}
         {selection && selection !== "aggregate"
           ? ` · ${selection}`
           : instances.length > 1
-            ? " · All Torrent Clients"
+            ? " · All instances"
             : ""}
       </div>
       <div className="qbit-summary-stats">
@@ -487,29 +540,34 @@ export function QbitCategoriesView({
 
   const showInitialLoading =
     !instancesLoaded ||
-    (Boolean(selection) && !overviewLoaded && categories.length === 0) ||
-    (loading && categories.length === 0);
+    (Boolean(selection) &&
+      settledScope !== scope &&
+      loadedSelection !== selection);
 
   let body: JSX.Element;
   if (showInitialLoading) {
+    body = <LoadingState>Loading torrent overview…</LoadingState>;
+  } else if (
+    loadedScope !== scope &&
+    overviewError &&
+    loadedSelection !== selection
+  ) {
     body = <></>;
   } else if (!instances.length) {
     body = (
-      <div className="hint">
-        No qBittorrent instances found. Configure a `[qBit]` section to use this
-        view.
-      </div>
-    );
-  } else if (categories.length === 0) {
-    body = (
-      <div className="hint">
-        No monitored categories found. Configure ManagedCategories in your qBit
-        config sections or add Arr instances.
-      </div>
+      <EmptyState
+        title="No torrent clients found"
+        message="Add a client in Settings / Torrent Clients."
+      />
     );
   } else if (filteredCategories.length === 0) {
-    body = (
-      <div className="hint">No categories or torrents match your search.</div>
+    body = search.trim() ? (
+      <EmptyState title="No categories or torrents match your search" />
+    ) : (
+      <EmptyState
+        title="No monitored categories found"
+        message="Configure managed categories for a torrent client or add an integration."
+      />
     );
   } else {
     body = (
@@ -521,15 +579,13 @@ export function QbitCategoriesView({
             <section key={key} className="qbit-category-section">
               <button
                 type="button"
-                className="qbit-category-section__header"
+                className="qbit-category-section__header result-disclosure"
                 aria-expanded={isOpen}
                 onClick={() => toggleSection(key)}
               >
                 <span
-                  className={`qbit-category-section__chevron${
-                    isOpen ? " is-open" : ""
-                  }`}
-                  aria-hidden
+                  className="result-disclosure__chevron"
+                  aria-hidden="true"
                 />
                 <span className="qbit-category-section__title">
                   <span className="qbit-category-section__name">
@@ -557,32 +613,18 @@ export function QbitCategoriesView({
                 </span>
               </button>
               {isOpen && (
-                <div className="qbit-category-section__body">
+                <div className="qbit-category-section__body section-stack">
                   <div className="hint">
                     Average ratio {cat.avgRatio.toFixed(2)} · Average seed time{" "}
                     {formatTime(cat.avgSeedingTime)}
                   </div>
-                  {cat.visibleTorrents.length === 0 ? (
-                    <div className="hint">
-                      No torrents in this category on {cat.qbitInstance}.
-                    </div>
-                  ) : (
-                    <div className="qbit-torrent-list">
-                      {cat.torrentsTruncated ? (
-                        <div className="hint">
-                          Showing first{" "}
-                          {cat.visibleTorrents.length.toLocaleString()} of{" "}
-                          {cat.torrentCount.toLocaleString()} torrents.
-                        </div>
-                      ) : null}
-                      {cat.visibleTorrents.map((torrent) => (
-                        <QbitTorrentListRow
-                          key={torrent.hash || torrent.name}
-                          torrent={torrent}
-                        />
-                      ))}
-                    </div>
-                  )}
+                  <CategoryTorrents
+                    key={scope}
+                    category={cat}
+                    search={query}
+                    revision={revision}
+                    active={active}
+                  />
                 </div>
               )}
             </section>
@@ -593,42 +635,70 @@ export function QbitCategoriesView({
   }
 
   const cardTitle =
-    selection && selection !== "aggregate" ? selection : "Torrent Clients";
+    selection && selection !== "aggregate" ? selection : "Torrent Overview";
   return (
     <section className="card" aria-label={cardTitle}>
       <div className="card-body">
         <div className="catalog-workspace">
-          <div className="pane">
-            <div
-              className="row"
-              style={{
-                alignItems: "flex-end",
-                gap: "12px",
-                flexWrap: "wrap",
-              }}
-            >
-              <div className="col field" style={{ flex: "1 1 200px" }}>
+          <div className="pane section-stack">
+            <div className="page-toolbar">
+              <div className="field toolbar-search">
                 <label htmlFor="qbit-search">Search</label>
                 <input
                   id="qbit-search"
+                  type="search"
                   placeholder="Filter categories or torrents…"
                   value={search}
                   onChange={(event) => setSearch(event.target.value)}
                   disabled={!instances.length}
                 />
               </div>
+              {search && (
+                <button
+                  className="btn ghost"
+                  type="button"
+                  onClick={() => setSearch("")}
+                >
+                  Clear filters
+                </button>
+              )}
+              <RefreshButton
+                loading={loading}
+                onRefresh={() => {
+                  handleRefresh();
+                  window.dispatchEvent(
+                    new Event("torrentarr:statistics-refresh"),
+                  );
+                }}
+              />
             </div>
-
-            {Object.entries(observations).map(([id, value]) =>
-              value.error ? (
-                <p key={id} role="status" className="observation-stale">
-                  {id}: {value.error}{" "}
-                  {value.observedAt
-                    ? `Last updated ${new Date(value.observedAt).toLocaleString()}`
-                    : "Awaiting first successful scan."}
-                </p>
-              ) : null,
+            {instancesError && (
+              <ViewError
+                message={instancesError}
+                onRetry={() => void loadInstances()}
+              />
             )}
+            {overviewError && (
+              <ViewError
+                message={overviewError}
+                onRetry={() => void loadOverview()}
+              />
+            )}
+            {loadedSelection === selection &&
+              Object.entries(observations).map(([id, value]) =>
+                value.error ? (
+                  <ViewError
+                    key={id}
+                    message={`${id}: ${value.error}${value.observedAt ? "" : " Awaiting first successful scan."}`}
+                    staleAt={
+                      value.observedAt
+                        ? new Date(value.observedAt).toLocaleString()
+                        : undefined
+                    }
+                    onRetry={() => void loadOverview()}
+                  />
+                ) : null,
+              )}
             <TransferHistory
               active={active}
               instance={
@@ -688,16 +758,12 @@ export function QbitCategoriesView({
                 </p>
               </div>
             )}
-            <TorrentAutomationIssues clientId={selection} />
-            <ArrCatalogBodyChrome
-              summaryLine={summaryLine}
-              onRefresh={handleRefresh}
-              loading={showInitialLoading}
-              loadingHint="Loading overview…"
-              hasRows={categories.length > 0}
-            >
-              {body}
-            </ArrCatalogBodyChrome>
+            <TorrentAutomationIssues
+              clientId={selection}
+              protectionRequest={active ? protectionRequest : undefined}
+            />
+            <div className="arr-catalog-summary">{summaryLine}</div>
+            {body}
           </div>
         </div>
       </div>

@@ -1,12 +1,29 @@
+import { AuthFormError } from "../../components/AuthCard";
+import { LiveSwitch } from "../../components/LiveSwitch";
+import { arrTypeFromSectionName } from "../../config/arrSections";
 import type { SimpleConfigSection } from "../../config/settingsSections";
 import { requestNavigateTab } from "../../utils/navigateTab";
-import { clientGroups, arrGeneralGroups, simpleGroups } from "./configGroups";
-import React, { useEffect, useMemo, useRef, useState, type JSX } from "react";
+import {
+  clientGroups,
+  arrGeneralGroups,
+  arrSearchGroups,
+  arrTorrentGroups,
+  simpleGroups,
+} from "./configGroups";
+import React, {
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type JSX,
+} from "react";
 import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
 import { get } from "lodash-es";
 import {
   testArrConnection,
+  sendIssueAlertTest,
   setPassword as apiSetPassword,
   type TestConnectionResponse,
 } from "../../api/client";
@@ -31,33 +48,44 @@ import {
   focusFirstValidationError,
   formatValidationErrors,
 } from "./configDocumentUtils";
-import { REDACTED_PLACEHOLDER } from "./configTypes";
+import { REDACTED_PLACEHOLDER, SERVARR_SECTION_REGEX } from "./configTypes";
 import type { FieldDefinition, ValidationError } from "./configTypes";
 
 export function ConfigModalPortal({
   children,
   inline = false,
+  onDismiss,
+  returnFocus,
 }: {
   children: React.ReactNode;
   inline?: boolean;
+  onDismiss?: () => void;
+  returnFocus?: HTMLElement | null;
 }): JSX.Element {
   const root = useRef<HTMLDivElement>(null);
-  useEffect(() => {
+  const instanceModal = Boolean(onDismiss);
+  useLayoutEffect(() => {
     if (inline) return;
-    const previous = document.activeElement as HTMLElement | null;
+    const previous =
+      returnFocus ?? (document.activeElement as HTMLElement | null);
     const overflow = document.body.style.overflow;
+    const app = instanceModal
+      ? document.querySelector<HTMLElement>("#root > .console-shell")
+      : null;
+    const wasInert = app?.inert ?? false;
     document.body.style.overflow = "hidden";
+    if (app) app.inert = true;
     const focusable = () =>
       Array.from(
         root.current?.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), a[href], [tabindex="0"]',
+          ':is(button:not(:disabled), input:not(:disabled):not([type=hidden]), select:not(:disabled), textarea:not(:disabled), a[href], summary, [tabindex="0"]):not([tabindex="-1"])',
         ) ?? [],
       ).filter(
         (el) =>
-          !el.closest("[hidden]") &&
+          !el.closest("[hidden], [inert]") &&
           !el.closest("details:not([open]) > :not(summary)"),
       );
-    focusable()[0]?.focus();
+    focusable()[0]?.focus({ preventScroll: true });
     const trap = (event: KeyboardEvent) => {
       if (event.key !== "Tab") return;
       const items = focusable();
@@ -75,11 +103,26 @@ export function ConfigModalPortal({
     return () => {
       document.removeEventListener("keydown", trap);
       document.body.style.overflow = overflow;
-      previous?.focus();
+      if (app) app.inert = wasInert;
+      previous?.focus({ preventScroll: true });
     };
-  }, [inline]);
+  }, [inline, instanceModal, returnFocus]);
   if (inline) return <div className="config-inline-editor">{children}</div>;
-  return createPortal(<div ref={root}>{children}</div>, document.body);
+  return createPortal(
+    <div
+      ref={root}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && onDismiss && !event.defaultPrevented) {
+          event.preventDefault();
+          event.stopPropagation();
+          onDismiss();
+        }
+      }}
+    >
+      {children}
+    </div>,
+    document.body,
+  );
 }
 
 function ConfigModalActions({
@@ -96,13 +139,20 @@ function ConfigModalActions({
   );
 }
 
-export interface ArrInstanceModalProps {
-  inline?: boolean;
+interface InstanceModalOptions {
+  editorRef?: React.Ref<HTMLDivElement>;
+  fieldSearch?: React.ReactNode;
+  onCancel?: () => void;
+  saveError?: string;
+  returnFocus?: HTMLElement | null;
+}
+
+export interface ArrInstanceModalProps extends InstanceModalOptions {
   keyName: string;
   diskKey?: string;
   state: ConfigDocument | ConfigDocument[keyof ConfigDocument] | null;
   onChange: (path: string[], def: FieldDefinition, value: unknown) => void;
-  onRename: (oldName: string, newName: string) => void;
+  onRename: (oldName: string, newName: string) => string | void;
   onClose: () => void;
   onSave: () => Promise<boolean>;
   onDelete?: () => void;
@@ -119,12 +169,16 @@ export function ArrInstanceModal({
   onChange,
   onRename,
   onClose,
+  onCancel = onClose,
+  saveError,
   onSave,
   onDelete,
   overlapWarnings,
   saveDisabled = false,
   saveBlockedReason,
-  inline = false,
+  editorRef,
+  fieldSearch,
+  returnFocus,
   validationErrors = [],
 }: ArrInstanceModalProps): JSX.Element {
   const {
@@ -136,132 +190,89 @@ export function ArrInstanceModal({
     torrentFields,
     seedingFields,
   } = getArrFieldSets(keyName);
-  const { push } = useToast();
-
-  // State for test connection
-  const [testState, setTestState] = useState<{
-    testing: boolean;
-    result: TestConnectionResponse | null;
-  }>({ testing: false, result: null });
-
-  const [qualityProfiles, setQualityProfiles] = useState<
-    Array<{ id: number; name: string }>
-  >([]);
+  const [nameError, setNameError] = useState("");
   const [savingModal, setSavingModal] = useState(false);
+  const uri = get(state, ["URI"]) as string | undefined;
+  const apiKey = get(state, ["APIKey"]) as string | undefined;
+  const skipTlsVerify = get(state, ["SkipTLSVerify"]) === true;
+  const arrType = arrTypeFromSectionName(
+    SERVARR_SECTION_REGEX.exec(keyName)?.[1],
+  );
+  const connection = useMemo(
+    () => ({ uri, apiKey, skipTlsVerify, arrType, diskKey }),
+    [uri, apiKey, skipTlsVerify, arrType, diskKey],
+  );
+  const currentConnection = useRef<typeof connection | null>(null);
+  useLayoutEffect(() => {
+    currentConnection.current = connection;
+    return () => {
+      currentConnection.current = null;
+    };
+  }, [connection]);
+  const [test, setTest] = useState<{
+    connection: typeof connection;
+    result: TestConnectionResponse | null;
+  }>();
+  const result = test?.connection === connection ? test.result : undefined;
+  const testing = result === null;
+  const tempProfilesEnabled =
+    get(state, ["EntrySearch", "UseTempForMissing"]) === true;
 
-  // Helper to get value from state
-  const getValue = (path: string[]): unknown => {
-    if (!state) return undefined;
-    // state is already the Arr instance object, not the full ConfigDocument
-    return get(state, path);
-  };
-  const uriValue = getValue(["URI"]) as string;
-  const apiKeyValue = getValue(["APIKey"]) as string;
-
-  // Clear test state when URI or APIKey changes
+  // Fetch quality profiles on open when connection details are available.
   useEffect(() => {
-    const id = window.setTimeout(() => {
-      setTestState({ testing: false, result: null });
-      setQualityProfiles([]);
-    }, 0);
-    return () => window.clearTimeout(id);
-  }, [uriValue, apiKeyValue]);
-
-  // Auto-test connection when modal opens if credentials exist
-  useEffect(() => {
-    const uri = uriValue;
-    const apiKey = apiKeyValue;
-
-    if (uri && apiKey && !testState.testing && !testState.result) {
-      // Auto-test silently (without toasts)
-      handleTestConnection(true);
-    }
+    if (uri && apiKey) void handleTestConnection(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []); // Only run on mount
+  }, []);
 
-  // Test connection handler
   async function handleTestConnection(silent = false): Promise<boolean> {
-    const uri = getValue(["URI"]) as string;
-    const apiKey = getValue(["APIKey"]) as string;
-    const isApiKeyRedacted = (apiKey ?? "").trim() === REDACTED_PLACEHOLDER;
-
-    // Determine Arr type from keyName
-    const keyLower = keyName.toLowerCase();
-    const arrType = keyLower.includes("radarr")
-      ? "radarr"
-      : keyLower.includes("sonarr")
-        ? "sonarr"
-        : keyLower.includes("readarr")
-          ? "readarr"
-          : "lidarr";
-
-    if (!isApiKeyRedacted && (!uri || !apiKey)) {
+    if (!uri?.trim() || !apiKey?.trim() || !arrType) {
       if (!silent) {
-        push("Please configure URI and API Key first", "error");
+        setTest({
+          connection,
+          result: {
+            success: false,
+            message: "Enter the URI and API key first.",
+          },
+        });
       }
       return false;
     }
 
-    setTestState({ testing: true, result: null });
-
+    setTest({ connection, result: null });
+    let outcome: TestConnectionResponse;
     try {
-      const result = await testArrConnection(
-        isApiKeyRedacted
-          ? {
-              arrType,
-              instanceKey: diskKey,
-              uri: uri ?? "",
-              skipTlsVerify: Boolean(getValue(["SkipTLSVerify"])),
-            }
-          : {
-              arrType,
-              uri: uri ?? "",
-              apiKey: apiKey ?? "",
-              skipTlsVerify: Boolean(getValue(["SkipTLSVerify"])),
-            },
-      );
-      setTestState({ testing: false, result });
-
-      if (result.success) {
-        // Cache quality profiles for dropdown use
-        if (result.qualityProfiles) {
-          setQualityProfiles(result.qualityProfiles);
-        }
-        if (!silent) {
-          push(`Connected to ${keyName} successfully!`, "success");
-        }
-        return true;
-      } else {
-        if (!silent) {
-          push(`Connection failed: ${result.message}`, "error");
-        }
-        return false;
-      }
+      outcome = await testArrConnection({
+        arrType,
+        uri,
+        skipTlsVerify,
+        ...(apiKey.trim() === REDACTED_PLACEHOLDER
+          ? { instanceKey: diskKey }
+          : { apiKey }),
+      });
     } catch {
-      setTestState({ testing: false, result: null });
-      if (!silent) {
-        push("Test connection failed", "error");
-      }
-      return false;
+      outcome = { success: false, message: "Connection test failed." };
     }
+    if (currentConnection.current !== connection) return false;
+    setTest({ connection, result: outcome });
+    return outcome.success;
   }
 
-  const handleSave = async () => {
-    if (savingModal) return;
-    if (validationErrors.length || saveDisabled) {
-      const message =
-        saveBlockedReason ||
+  const blockedReason =
+    nameError ||
+    (validationErrors.length || saveDisabled
+      ? saveBlockedReason ||
         formatValidationErrors(validationErrors) ||
-        "Fix validation errors to save";
-      push(message, "error");
+        "Fix validation errors to save."
+      : "");
+  const handleSave = async () => {
+    if (savingModal || testing) return;
+    if (blockedReason) {
       focusFirstValidationError(validationErrors);
       return;
     }
     setSavingModal(true);
     try {
-      const uri = getValue(["URI"]) as string;
-      const apiKey = getValue(["APIKey"]) as string;
-      const managed = Boolean(getValue(["Managed"]));
+      const managed = Boolean(get(state, ["Managed"]));
 
       if (managed && uri && apiKey) {
         const success = await handleTestConnection(false);
@@ -271,24 +282,26 @@ export function ArrInstanceModal({
       }
 
       const saved = await onSave();
-      if (saved) {
-        if (!inline) onClose();
-      }
+      if (saved) onClose();
     } finally {
       setSavingModal(false);
     }
   };
 
   return (
-    <ConfigModalPortal inline={inline}>
-      <div
-        className={inline ? "config-inline-backdrop" : "modal-backdrop"}
-        role="presentation"
-      >
+    <ConfigModalPortal
+      onDismiss={() => {
+        if (!savingModal) onCancel();
+      }}
+      returnFocus={returnFocus}
+    >
+      <div className="modal-backdrop" role="presentation">
         <div
           className="modal config-modal"
-          role={inline ? "region" : "dialog"}
-          aria-modal={inline ? undefined : true}
+          ref={editorRef}
+          tabIndex={-1}
+          role="dialog"
+          aria-modal="true"
           aria-labelledby="arr-instance-modal-title"
           onClick={(e) => e.stopPropagation()}
         >
@@ -299,13 +312,15 @@ export function ArrInstanceModal({
             <button
               className="btn ghost"
               type="button"
-              onClick={safeClick(onClose)}
+              onClick={safeClick(onCancel)}
+              disabled={savingModal}
+              aria-label="Close"
             >
-              <IconImage src={CloseIcon} />
               Close
             </button>
           </div>
           <div className="modal-body">
+            {fieldSearch}
             <ArrTorrentSummary state={state} />
             <CategoryOverlapAlert messages={overlapWarnings} />
             {arrGeneralGroups(generalFields).map((group) => (
@@ -319,72 +334,25 @@ export function ArrInstanceModal({
                   onChange([keyName, ...path], def, value)
                 }
                 onRenameSection={onRename}
+                onNameError={setNameError}
                 sectionKey={keyName}
                 validationErrors={validationErrors}
-              >
-                {group.title === "Connection" && (
-                  <div className="field--full-width">
-                    <button
-                      className="btn secondary"
-                      type="button"
-                      onClick={() => handleTestConnection(false)}
-                      disabled={testState.testing}
-                    >
-                      {testState.testing ? (
-                        <>
-                          <IconImage src={RefreshIcon} />
-                          Testing...
-                        </>
-                      ) : (
-                        "Test"
-                      )}
-                    </button>
-                    {testState.result && (
-                      <div
-                        className={`alert ${testState.result.success ? "success" : "error"}`}
-                        style={{ margin: "16px 0" }}
-                      >
-                        {testState.result.success ? (
-                          <>
-                            <strong>✓ {testState.result.message}</strong>
-                            {testState.result.systemInfo && (
-                              <div className="alert-details">
-                                Version: {testState.result.systemInfo.version}
-                                {testState.result.systemInfo.branch &&
-                                  ` (${testState.result.systemInfo.branch})`}
-                              </div>
-                            )}
-                            {testState.result.qualityProfiles && (
-                              <div className="alert-details">
-                                Found {testState.result.qualityProfiles.length}{" "}
-                                quality profile(s)
-                              </div>
-                            )}
-                          </>
-                        ) : (
-                          <>
-                            <strong>⚠️ Connection Failed</strong>
-                            <br />
-                            {testState.result.message}
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </FieldGroup>
+              />
             ))}
-            <FieldGroup
-              title="Entry Search"
-              fields={entryFields}
-              state={state}
-              basePath={[]}
-              onChange={(path, def, value) =>
-                onChange([keyName, ...path], def, value)
-              }
-              sectionKey={keyName}
-              validationErrors={validationErrors}
-            />
+            {arrSearchGroups(entryFields).map((group) => (
+              <FieldGroup
+                key={group.title}
+                title={group.title}
+                fields={group.fields}
+                state={state}
+                basePath={[]}
+                onChange={(path, def, value) =>
+                  onChange([keyName, ...path], def, value)
+                }
+                sectionKey={keyName}
+                validationErrors={validationErrors}
+              />
+            ))}
             <FieldGroup
               title="Quality profiles"
               fields={qualityFields}
@@ -396,18 +364,22 @@ export function ArrInstanceModal({
               sectionKey={keyName}
               validationErrors={validationErrors}
             />
-            <FieldGroup
-              title="Quality Profile Mappings"
-              fields={[]}
-              state={state}
-              basePath={[]}
-              onChange={(path, def, value) =>
-                onChange([keyName, ...path], def, value)
-              }
-              sectionKey={keyName}
-              qualityProfiles={qualityProfiles}
-              validationErrors={validationErrors}
-            />
+            {tempProfilesEnabled && (
+              <FieldGroup
+                title="Quality Profile Mappings"
+                fields={[]}
+                state={state}
+                basePath={[]}
+                onChange={(path, def, value) =>
+                  onChange([keyName, ...path], def, value)
+                }
+                sectionKey={keyName}
+                qualityProfiles={
+                  result?.success ? result.qualityProfiles : undefined
+                }
+                validationErrors={validationErrors}
+              />
+            )}
             {entryOmbiFields.length > 0 && (
               <FieldGroup
                 title="Ombi Integration"
@@ -423,7 +395,8 @@ export function ArrInstanceModal({
             )}
             {entryOverseerrFields.length > 0 && (
               <FieldGroup
-                title="Overseerr Integration"
+                title="Seerr Integration"
+                description="Supports the legacy Overseerr API and existing Overseerr configuration."
                 fields={entryOverseerrFields}
                 state={state}
                 basePath={[]}
@@ -434,17 +407,20 @@ export function ArrInstanceModal({
                 validationErrors={validationErrors}
               />
             )}
-            <FieldGroup
-              title="Torrent Handling"
-              fields={torrentFields}
-              state={state}
-              basePath={[]}
-              onChange={(path, def, value) =>
-                onChange([keyName, ...path], def, value)
-              }
-              sectionKey={keyName}
-              validationErrors={validationErrors}
-            />
+            {arrTorrentGroups(torrentFields).map((group) => (
+              <FieldGroup
+                key={group.title}
+                title={group.title}
+                fields={group.fields}
+                state={state}
+                basePath={[]}
+                onChange={(path, def, value) =>
+                  onChange([keyName, ...path], def, value)
+                }
+                sectionKey={keyName}
+                validationErrors={validationErrors}
+              />
+            ))}
             <FieldGroup
               title="Seeding"
               fields={seedingFields}
@@ -457,41 +433,75 @@ export function ArrInstanceModal({
               validationErrors={validationErrors}
             />
           </div>
-          <ConfigModalActions inline={inline}>
-            {(validationErrors.length || saveDisabled) && saveBlockedReason ? (
-              <div className="modal-footer-note" role="status">
-                {saveBlockedReason}
-              </div>
-            ) : null}
-            <div className="modal-footer">
-              {onDelete && (
-                <button
-                  className="btn danger"
-                  type="button"
-                  onClick={safeClick(() => {
-                    onDelete();
-                  })}
-                >
-                  <IconImage src={DeleteIcon} />
-                  Delete
-                </button>
+          {blockedReason ? (
+            <div className="modal-footer-note" role="status">
+              {blockedReason}
+            </div>
+          ) : null}
+          {result && (
+            <div
+              className={`config-connection-result alert ${result.success ? "success" : "error"}`}
+              role="status"
+            >
+              <strong>{result.message}</strong>
+              {result.success && result.qualityProfiles && (
+                <span> · {result.qualityProfiles.length} quality profiles</span>
               )}
+            </div>
+          )}
+          {saveError && (
+            <p className="settings-notice settings-notice--error" role="alert">
+              {saveError}
+            </p>
+          )}
+          <div className="modal-footer">
+            {onDelete && (
+              <button
+                className="btn danger"
+                type="button"
+                onClick={safeClick(onDelete)}
+                disabled={savingModal}
+              >
+                <IconImage src={DeleteIcon} />
+                Delete
+              </button>
+            )}
+            <div className="config-modal__footer-actions">
+              <button
+                className="btn secondary"
+                type="button"
+                onClick={() => void handleTestConnection()}
+                disabled={testing || savingModal}
+              >
+                {testing ? (
+                  <>
+                    <IconImage src={RefreshIcon} />
+                    Testing…
+                  </>
+                ) : (
+                  "Test Connection"
+                )}
+              </button>
+              <button
+                className="btn ghost"
+                type="button"
+                onClick={safeClick(onCancel)}
+                disabled={savingModal}
+              >
+                Cancel
+              </button>
               <button
                 className="btn primary"
                 type="button"
                 onClick={() => void handleSave()}
-                disabled={savingModal || testState.testing}
-                title={
-                  validationErrors.length || saveDisabled
-                    ? saveBlockedReason || "Fix validation errors to save"
-                    : undefined
-                }
+                disabled={savingModal || testing}
+                title={blockedReason || undefined}
               >
                 <IconImage src={SaveIcon} />
                 {savingModal ? "Saving..." : "Save"}
               </button>
             </div>
-          </ConfigModalActions>
+          </div>
         </div>
       </div>
     </ConfigModalPortal>
@@ -517,15 +527,14 @@ export function QbitTorrentSummary({
   );
 }
 
-export interface QbitInstanceModalProps {
-  inline?: boolean;
+export interface QbitInstanceModalProps extends InstanceModalOptions {
   manageClientId?: string;
   fieldPathPrefix?: string;
   keyName: string;
   fields?: FieldDefinition[];
   state: ConfigDocument | ConfigDocument[keyof ConfigDocument] | null;
   onChange: (path: string[], def: FieldDefinition, value: unknown) => void;
-  onRename: (oldName: string, newName: string) => void;
+  onRename: (oldName: string, newName: string) => string | void;
   onClose: () => void;
   onSave: (keepProtectionOff?: boolean) => Promise<boolean>;
   onDelete?: () => void;
@@ -544,15 +553,19 @@ export function QbitInstanceModal({
   onChange,
   onRename,
   onClose,
+  onCancel = onClose,
+  saveError,
   onSave,
   onDelete,
   overlapWarnings,
   saveDisabled = false,
   saveBlockedReason,
-  inline = false,
+  editorRef,
+  fieldSearch,
+  returnFocus,
   validationErrors = [],
 }: QbitInstanceModalProps): JSX.Element {
-  const { push } = useToast();
+  const [nameError, setNameError] = useState("");
   const [savingModal, setSavingModal] = useState(false);
   const monitors: unknown = get(state, "FreeSpace");
   const migrationNotices: unknown = get(state, "Migration.Notices");
@@ -567,38 +580,42 @@ export function QbitInstanceModal({
     ) &&
     !(Array.isArray(monitors) && monitors.some((monitor) => monitor?.Enabled));
 
+  const blockedReason =
+    nameError ||
+    (validationErrors.length || saveDisabled
+      ? saveBlockedReason ||
+        formatValidationErrors(validationErrors) ||
+        "Fix validation errors to save."
+      : "");
   const handleDone = async (keepProtectionOff = false) => {
     if (savingModal) return;
-    if (validationErrors.length || saveDisabled) {
-      const message =
-        saveBlockedReason ||
-        formatValidationErrors(validationErrors) ||
-        "Fix validation errors to save";
-      push(message, "error");
+    if (blockedReason) {
       focusFirstValidationError(validationErrors);
       return;
     }
     setSavingModal(true);
     try {
       const saved = await onSave(keepProtectionOff);
-      if (saved) {
-        if (!inline) onClose();
-      }
+      if (saved) onClose();
     } finally {
       setSavingModal(false);
     }
   };
 
   return (
-    <ConfigModalPortal inline={inline}>
-      <div
-        className={inline ? "config-inline-backdrop" : "modal-backdrop"}
-        role="presentation"
-      >
+    <ConfigModalPortal
+      onDismiss={() => {
+        if (!savingModal) onCancel();
+      }}
+      returnFocus={returnFocus}
+    >
+      <div className="modal-backdrop" role="presentation">
         <div
           className="modal config-modal config-modal--torrent-client"
-          role={inline ? "region" : "dialog"}
-          aria-modal={inline ? undefined : true}
+          ref={editorRef}
+          tabIndex={-1}
+          role="dialog"
+          aria-modal="true"
           aria-labelledby="qbit-instance-modal-title"
           onClick={(e) => e.stopPropagation()}
         >
@@ -609,9 +626,10 @@ export function QbitInstanceModal({
             <button
               className="btn ghost"
               type="button"
-              onClick={safeClick(onClose)}
+              onClick={safeClick(onCancel)}
+              disabled={savingModal}
+              aria-label="Close"
             >
-              <IconImage src={CloseIcon} />
               Close
             </button>
           </div>
@@ -624,6 +642,7 @@ export function QbitInstanceModal({
               <QbitTorrentSummary state={state} />
             </aside>
             <div className="config-modal__fields">
+              {fieldSearch}
               <CategoryOverlapAlert messages={overlapWarnings} />
               {clientGroups(fields)
                 .filter(
@@ -648,6 +667,7 @@ export function QbitInstanceModal({
                         onChange([keyName, ...path], def, value)
                       }
                       onRenameSection={onRename}
+                      onNameError={setNameError}
                       sectionKey={fieldPathPrefix ?? keyName}
                       validationErrors={validationErrors}
                     />
@@ -685,13 +705,14 @@ export function QbitInstanceModal({
                   type="button"
                   className="btn"
                   disabled={!manageClientId}
-                  onClick={() =>
+                  onClick={() => {
+                    onClose();
                     requestNavigateTab({
                       tab: "maintenance",
                       manageClientId,
                       preserveConfigDraft: true,
-                    })
-                  }
+                    });
+                  }}
                 >
                   Open Shared Settings
                 </button>
@@ -704,41 +725,47 @@ export function QbitInstanceModal({
               </div>
             </div>
           </div>
-          <ConfigModalActions inline={inline}>
-            {(validationErrors.length || saveDisabled) && saveBlockedReason ? (
-              <div className="modal-footer-note" role="status">
-                {saveBlockedReason}
-              </div>
-            ) : null}
-            <div className="modal-footer">
-              {onDelete && (
-                <button
-                  className="btn danger"
-                  type="button"
-                  onClick={safeClick(() => {
-                    onDelete();
-                  })}
-                >
-                  <IconImage src={DeleteIcon} />
-                  Delete
-                </button>
-              )}
-              <button
-                className="btn primary"
-                type="button"
-                onClick={() => void handleDone()}
-                disabled={savingModal}
-                title={
-                  validationErrors.length || saveDisabled
-                    ? saveBlockedReason || "Fix validation errors to save"
-                    : undefined
-                }
-              >
-                <IconImage src={SaveIcon} />
-                {savingModal ? "Saving..." : "Save"}
-              </button>
+          {blockedReason ? (
+            <div className="modal-footer-note" role="status">
+              {blockedReason}
             </div>
-          </ConfigModalActions>
+          ) : null}
+          {saveError && (
+            <p className="settings-notice settings-notice--error" role="alert">
+              {saveError}
+            </p>
+          )}
+          <div className="modal-footer">
+            {onDelete && (
+              <button
+                className="btn danger"
+                type="button"
+                onClick={safeClick(onDelete)}
+                disabled={savingModal}
+              >
+                <IconImage src={DeleteIcon} />
+                Delete
+              </button>
+            )}
+            <button
+              className="btn ghost"
+              type="button"
+              onClick={safeClick(onCancel)}
+              disabled={savingModal}
+            >
+              Cancel
+            </button>
+            <button
+              className="btn primary"
+              type="button"
+              onClick={() => void handleDone()}
+              disabled={savingModal}
+              title={blockedReason || undefined}
+            >
+              <IconImage src={SaveIcon} />
+              {savingModal ? "Saving..." : "Save"}
+            </button>
+          </div>
         </div>
       </div>
     </ConfigModalPortal>
@@ -781,15 +808,32 @@ export function SimpleConfigModal({
   const webUI = useWebUI();
   const { push } = useToast();
   const [savingModal, setSavingModal] = useState(false);
+  const [testingAlerts, setTestingAlerts] = useState(false);
 
+  async function testAlerts() {
+    setTestingAlerts(true);
+    try {
+      await sendIssueAlertTest();
+      push("Issue alert test delivered.", "success");
+    } catch (error) {
+      push(
+        error instanceof Error ? error.message : "Issue alert test failed.",
+        "error",
+      );
+    } finally {
+      setTestingAlerts(false);
+    }
+  }
+
+  const blockedReason =
+    validationErrors.length || saveDisabled
+      ? saveBlockedReason ||
+        formatValidationErrors(validationErrors) ||
+        "Fix validation errors to save."
+      : "";
   const handleSave = async () => {
     if (!onSave || savingModal) return;
-    if (validationErrors.length || saveDisabled) {
-      const message =
-        saveBlockedReason ||
-        formatValidationErrors(validationErrors) ||
-        "Fix validation errors to save";
-      push(message, "error");
+    if (blockedReason) {
       focusFirstValidationError(validationErrors);
       return;
     }
@@ -812,7 +856,7 @@ export function SimpleConfigModal({
         role="presentation"
       >
         <div
-          className="modal config-modal"
+          className={`modal config-modal${inline ? " section-stack" : ""}`}
           role={inline ? "region" : "dialog"}
           aria-modal={inline ? undefined : true}
           aria-label={title}
@@ -827,7 +871,7 @@ export function SimpleConfigModal({
               </button>
             </div>
           )}
-          <div className="modal-body">
+          <div className={`modal-body${inline ? " section-stack" : ""}`}>
             {simpleGroups(section, fields).map((group) => (
               <FieldGroup
                 key={group.title}
@@ -847,6 +891,19 @@ export function SimpleConfigModal({
                 onChange={onChange}
                 validationErrors={validationErrors}
               >
+                {group.title === "Issue alerts" && (
+                  <div className="field--full-width">
+                    <button
+                      className="btn ghost small"
+                      type="button"
+                      disabled={testingAlerts}
+                      onClick={() => void testAlerts()}
+                    >
+                      {testingAlerts ? "Sending test…" : "Send test"}
+                    </button>
+                    <p className="hint">Uses the saved webhook destination.</p>
+                  </div>
+                )}
                 {group.title === "Appearance and live display" && (
                   <div className="field--full-width">
                     {showLiveSettings && webUI && (
@@ -854,19 +911,14 @@ export function SimpleConfigModal({
                         <h3 className="field-group-title">Live Settings</h3>
                         <div className="field-group-content">
                           <div className="field">
-                            <label>
-                              <input
-                                type="checkbox"
-                                checked={webUI.liveArr}
-                                onChange={(e) =>
-                                  webUI.setLiveArr(e.target.checked)
-                                }
-                              />{" "}
-                              Live updates
-                            </label>
+                            <LiveSwitch
+                              label="Live Arr queries"
+                              checked={webUI.liveArr}
+                              onChange={webUI.setLiveArr}
+                            />
                             <p className="field-description">
-                              Enable live updates for Arr catalogs and the
-                              qBittorrent overview
+                              Query Arr services directly. Local statistics
+                              refresh independently.
                             </p>
                           </div>
                           <div className="field">
@@ -923,9 +975,9 @@ export function SimpleConfigModal({
             ))}
           </div>
           <ConfigModalActions inline={inline}>
-            {(validationErrors.length || saveDisabled) && saveBlockedReason ? (
+            {blockedReason ? (
               <div className="modal-footer-note" role="status">
-                {saveBlockedReason}
+                {blockedReason}
               </div>
             ) : null}
             <div className="modal-footer">
@@ -935,11 +987,7 @@ export function SimpleConfigModal({
                   type="button"
                   onClick={() => void handleSave()}
                   disabled={savingModal}
-                  title={
-                    validationErrors.length || saveDisabled
-                      ? saveBlockedReason || "Fix validation errors to save"
-                      : undefined
-                  }
+                  title={blockedReason || undefined}
                 >
                   <IconImage src={SaveIcon} />
                   {savingModal ? "Saving..." : "Save"}
@@ -1010,7 +1058,11 @@ export function SetPasswordModal({
   };
 
   return (
-    <ConfigModalPortal>
+    <ConfigModalPortal
+      onDismiss={() => {
+        if (!submitting) onClose();
+      }}
+    >
       <div className="modal-backdrop" role="presentation">
         <div
           className="modal"
@@ -1026,6 +1078,7 @@ export function SetPasswordModal({
               className="btn ghost"
               type="button"
               onClick={safeClick(onClose)}
+              disabled={submitting}
             >
               <IconImage src={CloseIcon} />
               Close
@@ -1090,19 +1143,17 @@ export function SetPasswordModal({
                     autoComplete="off"
                     value={setupToken}
                     onChange={(e) => setSetupToken(e.target.value)}
-                    placeholder="QBITRR_SETUP_TOKEN or WebUI.Token"
+                    placeholder="TORRENTARR_SETUP_TOKEN"
                   />
                   <p className="field-description">
-                    Signed-in users can change the password without this field.
-                    Otherwise provide <code>QBITRR_SETUP_TOKEN</code> or the{" "}
-                    <code>WebUI.Token</code> value from config.toml.
+                    Signed-in users can change the password without a token.
+                    When a setup token is needed, use{" "}
+                    <code>TORRENTARR_SETUP_TOKEN</code>. The{" "}
+                    <code>WebUI.Token</code> value can be used during first-run
+                    setup.
                   </p>
                 </div>
-                {error && (
-                  <div style={{ color: "var(--danger)", fontSize: "0.875rem" }}>
-                    {error}
-                  </div>
-                )}
+                {error && <AuthFormError>{error}</AuthFormError>}
                 <div
                   style={{
                     display: "flex",

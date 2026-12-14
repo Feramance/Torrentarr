@@ -7,6 +7,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Database.Models;
+using Torrentarr.Infrastructure.Logging;
 using Torrentarr.Infrastructure.Services;
 
 namespace Torrentarr.Infrastructure.Endpoints;
@@ -25,7 +26,7 @@ public static class OperationalIssueEndpoints
         => !issue.Resolved && (issue.FirstObserved ?? issue.ObservedAt) <= cutoff
             && issue.Report.Code is not ("thumbnail.fetch" or "config.migration");
 
-    private static IQueryable<OperationalIssue> VisibleActive(IQueryable<OperationalIssue> query,
+    private static IQueryable<OperationalIssue> VisibleOpen(IQueryable<OperationalIssue> query,
         DateTime cutoff, IReadOnlyList<PendingOperationalIssue> pending)
     {
         query = query.Where(i => i.ResolvedAt == null && i.FirstObserved <= cutoff
@@ -42,12 +43,48 @@ public static class OperationalIssueEndpoints
         return query;
     }
 
+    private static IQueryable<OperationalIssue> VisibleActive(IQueryable<OperationalIssue> query,
+        DateTime cutoff, IReadOnlyList<PendingOperationalIssue> pending)
+        => VisibleOpen(query, cutoff, pending).Where(i => i.DismissedAt == null || i.Severity != "warning");
+
+    private static IQueryable<OperationalIssue> Dismissed(IQueryable<OperationalIssue> query,
+        DateTime cutoff, IReadOnlyList<PendingOperationalIssue> pending)
+        => VisibleOpen(query, cutoff, pending).Where(i => i.DismissedAt != null && i.Severity == "warning");
+
+    private static async Task<List<PendingOperationalIssue>> HideDismissedAsync(TorrentarrDbContext db,
+        List<PendingOperationalIssue> pending, CancellationToken ct)
+    {
+        if (!pending.Any(p => p.Report.Severity == "warning")) return pending;
+        var dismissed = await db.OperationalIssues.AsNoTracking()
+            .Where(i => i.ResolvedAt == null && i.DismissedAt != null && i.Severity == "warning")
+            .Select(i => new { i.Code, i.ArrInstance, i.ClientInstance, i.SubjectType, i.SubjectId }).ToListAsync(ct);
+        var keys = dismissed.Select(i => (i.Code, i.ArrInstance.ToUpperInvariant(), i.ClientInstance.ToUpperInvariant(), i.SubjectType, i.SubjectId)).ToHashSet();
+        return pending.Where(p => p.Report.Severity != "warning" || !keys.Contains((p.Report.Code,
+            p.Report.ArrInstance.ToUpperInvariant(), p.Report.ClientInstance.ToUpperInvariant(), p.Report.SubjectType, p.Report.SubjectId))).ToList();
+    }
+
+    private sealed record IssueDismissalRequest(bool? Dismissed);
+
+    private static IQueryable<OperationalIssue> ApplyFilters(IQueryable<OperationalIssue> query,
+        string? category, string? severity, string? instance, string? q)
+    {
+        if (category != null) query = query.Where(i => i.Category == category);
+        if (severity != null) query = query.Where(i => i.Severity == severity);
+        if (!string.IsNullOrWhiteSpace(instance)) query = query.Where(i => i.ArrInstance == instance || i.ClientInstance == instance);
+        if (!string.IsNullOrWhiteSpace(q))
+            query = query.Where(i => i.Title.Contains(q) || i.Impact.Contains(q) || i.SubjectId.Contains(q)
+                || (i.EvidenceJson != null && i.EvidenceJson.Contains(q)));
+        return query;
+    }
+
     private static async Task DescribeSubjectsAsync(List<OperationalIssue> items, IServiceProvider services, CancellationToken ct)
     {
         var cache = services.GetService(typeof(ITorrentCacheService)) as ITorrentCacheService;
         var registry = services.GetService(typeof(ITorrentClientRegistry)) as ITorrentClientRegistry;
         var db = services.GetRequiredService<TorrentarrDbContext>();
         var config = services.GetRequiredService<TorrentarrConfig>();
+        foreach (var item in items.Where(i => i.ArrInstance.Length > 0))
+            item.RelatedLogStream = "worker-" + ServiceLogSink.SafeName(item.ArrInstance);
         var clients = new Dictionary<long, string>();
         foreach (var item in items.Where(i => i.SubjectType == "torrent"))
         {
@@ -97,6 +134,22 @@ public static class OperationalIssueEndpoints
 
     public static void MapOperationalIssueEndpoints(this WebApplication app, string prefix)
     {
+        app.MapPut(prefix + "/issues/{id:long}/dismissal", async (long id, IssueDismissalRequest request,
+            TorrentarrDbContext db, IOperationalIssueReporter reporter, IServiceProvider services, CancellationToken ct) =>
+        {
+            if (request.Dismissed is not { } dismiss) return Results.BadRequest();
+            var updates = Pending(reporter, services.GetService<WorkerProcessSupervisor>());
+            var cutoff = VisibilityCutoff(services);
+            var open = VisibleOpen(db.OperationalIssues, cutoff, updates);
+            var anchor = await open.AsNoTracking().SingleOrDefaultAsync(i => i.Id == id, ct);
+            if (anchor == null) return Results.NotFound();
+            DateTime? at = dismiss ? (services.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow().UtcDateTime : null;
+            await open.Where(i => i.Category == anchor.Category && i.Code == anchor.Code
+                && i.ArrInstance == anchor.ArrInstance && i.ClientInstance == anchor.ClientInstance
+                && i.Severity == "warning" && (dismiss ? i.DismissedAt == null : i.DismissedAt != null))
+                .ExecuteUpdateAsync(setters => setters.SetProperty(i => i.DismissedAt, at), ct);
+            return Results.NoContent();
+        });
         app.MapGet(prefix + "/issues/summary", async (TorrentarrDbContext db, IOperationalIssueReporter reporter, IServiceProvider services, CancellationToken ct) =>
         {
             var updates = Pending(reporter, services.GetService<WorkerProcessSupervisor>());
@@ -104,6 +157,7 @@ public static class OperationalIssueEndpoints
             var pending = updates.Where(p => IsVisible(p, cutoff)).ToList();
             try
             {
+                pending = await HideDismissedAsync(db, pending, ct);
                 var counts = await VisibleActive(db.OperationalIssues.AsNoTracking(), cutoff, updates)
                     .GroupBy(i => new { i.Category, i.ArrInstance, i.ClientInstance, i.Code })
                     .Select(g => new { g.Key.Category, severity = g.Any(i => i.Severity == "error") ? "error" : "warning", g.Key.ArrInstance, g.Key.ClientInstance, g.Key.Code, affected = g.Count() }).ToListAsync(ct);
@@ -116,21 +170,25 @@ public static class OperationalIssueEndpoints
         app.MapGet(prefix + "/issues", async (TorrentarrDbContext db, IOperationalIssueReporter reporter, IServiceProvider services,
             string? category, string? state, string? severity, string? instance, string? q, int? page, int? page_size, CancellationToken ct) =>
         {
-            if (category is not (null or "automation" or "system") || state is not (null or "active" or "resolved") || severity is not (null or "warning" or "error"))
+            if (category is not (null or "automation" or "system") || state is not (null or "active" or "resolved" or "dismissed") || severity is not (null or "warning" or "error"))
                 return Results.BadRequest(new { error = "Invalid issue filter." });
             var updates = Pending(reporter, services.GetService<WorkerProcessSupervisor>());
             var cutoff = VisibilityCutoff(services);
-            var pending = updates.Where(p => IsVisible(p, cutoff)).ToList();
+            var pending = state is null or "active" ? updates.Where(p => IsVisible(p, cutoff)).ToList() : [];
             var currentPage = Math.Max(0, page ?? 0);
             var pageSize = Math.Clamp(page_size ?? 50, 1, 100);
             try
             {
                 var issues = db.OperationalIssues.AsNoTracking();
-                var query = state == "resolved" ? issues.Where(i => i.ResolvedAt != null) : VisibleActive(issues, cutoff, updates);
-                if (category != null) query = query.Where(i => i.Category == category);
-                if (severity != null) query = query.Where(i => i.Severity == severity);
-                if (!string.IsNullOrWhiteSpace(instance)) query = query.Where(i => i.ArrInstance == instance || i.ClientInstance == instance);
-                if (!string.IsNullOrWhiteSpace(q)) query = query.Where(i => i.Title.Contains(q) || i.Impact.Contains(q) || i.SubjectId.Contains(q));
+                pending = await HideDismissedAsync(db, pending, ct);
+                var query = state switch
+                {
+                    "resolved" => issues.Where(i => i.ResolvedAt != null),
+                    "dismissed" => Dismissed(issues, cutoff, updates),
+                    _ => VisibleActive(issues, cutoff, updates)
+                };
+                query = ApplyFilters(query, category, severity, instance, q);
+                var resolved = ApplyFilters(issues.Where(i => i.ResolvedAt != null), category, severity, instance, q);
                 var grouped = query.GroupBy(i => new { i.Code, i.Category, i.ArrInstance, i.ClientInstance })
                     .Select(g => new
                     {
@@ -140,6 +198,7 @@ public static class OperationalIssueEndpoints
                         g.Key.ArrInstance,
                         g.Key.ClientInstance,
                         severity = g.Any(i => i.Severity == "error") ? "error" : "warning",
+                        hasWarnings = g.Any(i => i.Severity == "warning"),
                         title = g.Max(i => i.Title),
                         impact = g.Max(i => i.Impact),
                         remediation = g.Max(i => i.Remediation),
@@ -157,8 +216,8 @@ public static class OperationalIssueEndpoints
                 var subjects = new List<OperationalIssue>();
                 foreach (var group in groups)
                 {
-                    var examples = await query.Where(i => i.Code == group.Code && i.ArrInstance == group.ArrInstance && i.ClientInstance == group.ClientInstance)
-                        .OrderByDescending(i => i.LastObserved).Take(5).ToListAsync(ct);
+                    var examples = await query.Where(i => i.Category == group.Category && i.Code == group.Code && i.ArrInstance == group.ArrInstance && i.ClientInstance == group.ClientInstance)
+                        .OrderByDescending(i => i.LastObserved).ThenBy(i => i.Id).Take(5).ToListAsync(ct);
                     subjects.AddRange(examples);
                     items.Add(new
                     {
@@ -168,6 +227,7 @@ public static class OperationalIssueEndpoints
                         group.ArrInstance,
                         group.ClientInstance,
                         group.severity,
+                        group.hasWarnings,
                         group.title,
                         impact = group.affected == 1 ? group.impact : $"{group.affected} affected subjects. Expand each subject below for its own failure evidence.",
                         remediation = group.affected == 1 ? group.remediation : "Follow the specific remediation shown for each affected subject.",
@@ -177,6 +237,9 @@ public static class OperationalIssueEndpoints
                         group.resolvedAt,
                         group.affected,
                         group.occurrences,
+                        hasResolvedItems = state != "resolved" && await resolved.AnyAsync(i =>
+                            i.Category == group.Category && i.Code == group.Code && i.ArrInstance == group.ArrInstance
+                            && i.ClientInstance == group.ClientInstance, ct),
                         examples
                     });
                 }
@@ -185,19 +248,30 @@ public static class OperationalIssueEndpoints
             }
             catch (Exception) when (!ct.IsCancellationRequested) { return Results.Ok(new { available = false, items = Array.Empty<object>(), total = (int?)null, page = currentPage, pageSize, pending }); }
         });
-        app.MapGet(prefix + "/issues/{id:long}", async (long id, TorrentarrDbContext db, IOperationalIssueReporter reporter, IServiceProvider services, int? page, int? page_size, CancellationToken ct) =>
+        app.MapGet(prefix + "/issues/{id:long}", async (long id, TorrentarrDbContext db, IOperationalIssueReporter reporter, IServiceProvider services,
+            int? page, int? page_size, string? state, string? category, string? severity, string? instance, string? q, CancellationToken ct) =>
         {
+            if (state is not (null or "active" or "resolved" or "dismissed") || category is not (null or "automation" or "system")
+                || severity is not (null or "warning" or "error"))
+                return Results.BadRequest(new { error = "Invalid issue filter." });
             try
             {
                 var cutoff = VisibilityCutoff(services);
                 var updates = Pending(reporter, services.GetService<WorkerProcessSupervisor>());
                 var issues = db.OperationalIssues.AsNoTracking();
                 var visible = issues.Where(i => i.ResolvedAt != null).Union(VisibleActive(issues, cutoff, updates));
-                var issue = await visible.SingleOrDefaultAsync(i => i.Id == id, ct);
+                var issue = await visible.Union(Dismissed(issues, cutoff, updates)).SingleOrDefaultAsync(i => i.Id == id, ct);
                 if (issue == null) return Results.NotFound();
-                var query = visible.Where(i => i.Code == issue.Code && i.ArrInstance == issue.ArrInstance && i.ClientInstance == issue.ClientInstance);
+                var query = (state switch
+                {
+                    "active" => VisibleActive(issues, cutoff, updates),
+                    "resolved" => issues.Where(i => i.ResolvedAt != null),
+                    "dismissed" => Dismissed(issues, cutoff, updates),
+                    _ => visible
+                }).Where(i => i.Category == issue.Category && i.Code == issue.Code && i.ArrInstance == issue.ArrInstance && i.ClientInstance == issue.ClientInstance);
+                query = ApplyFilters(query, category, severity, instance, q);
                 var current = Math.Max(0, page ?? 0); var size = Math.Clamp(page_size ?? 50, 1, 100);
-                var items = await query.OrderBy(i => i.ResolvedAt != null).ThenByDescending(i => i.LastObserved).Skip((int)Math.Min((long)current * size, int.MaxValue)).Take(size).ToListAsync(ct);
+                var items = await query.OrderBy(i => i.ResolvedAt != null).ThenByDescending(i => i.LastObserved).ThenBy(i => i.Id).Skip((int)Math.Min((long)current * size, int.MaxValue)).Take(size).ToListAsync(ct);
                 await DescribeSubjectsAsync(items, services, ct);
                 return Results.Ok(new { available = true, total = await query.CountAsync(ct), items, page = current, pageSize = size });
             }

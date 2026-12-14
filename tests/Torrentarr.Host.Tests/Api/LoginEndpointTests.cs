@@ -59,42 +59,67 @@ public class LoginEndpointTests : IClassFixture<LocalAuthWebApplicationFactory>
         response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
     }
 
-    /// <summary>
-    /// After a successful cookie login, GET /web/token should return the token using the session cookie
-    /// (no Bearer header needed). Uses CreateClientWithoutApiToken so the Bearer is not set.
-    /// </summary>
     [Fact]
-    public async Task GetWebToken_AfterLogin_WithCookieOnly_Returns200AndToken()
+    public async Task CookieSession_CannotReadApiToken_AndLogoutRequiresAntiforgery()
     {
         _factory.SetConfigEnv();
-        // No Bearer token — auth must come from the session cookie set during login
-        var client = _factory.CreateClientWithoutApiToken();
-        var loginResponse = await client.PostAsJsonAsync("/web/login", new
+        using var client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        var login = await client.PostAsJsonAsync("/web/login", new
         {
             username = LocalAuthWebApplicationFactory.TestUsername,
             password = LocalAuthWebApplicationFactory.TestPassword
         });
-        loginResponse.EnsureSuccessStatusCode();
+        login.EnsureSuccessStatusCode();
 
-        // Cookie is automatically sent by HttpClient (credentials: include via CookieContainer)
-        var tokenResponse = await client.GetAsync("/web/token");
-        tokenResponse.StatusCode.Should().Be(HttpStatusCode.OK);
-        using var doc = JsonDocument.Parse(await tokenResponse.Content.ReadAsStringAsync());
-        doc.RootElement.GetProperty("token").GetString().Should().Be("test-api-token");
+        (await client.GetAsync("/web/token")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await client.GetAsync("/api/token")).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        (await client.GetAsync("/web/logout")).StatusCode.Should().Be(HttpStatusCode.MethodNotAllowed);
+        (await client.PostAsync("/web/logout", null)).StatusCode.Should().Be(HttpStatusCode.Forbidden);
+
+        var session = await client.GetFromJsonAsync<JsonElement>("/web/session");
+        session.GetProperty("authenticated").GetBoolean().Should().BeTrue();
+        using var logout = new HttpRequestMessage(HttpMethod.Post, "/web/logout");
+        logout.Headers.Add("X-CSRF-Token", session.GetProperty("csrfToken").GetString());
+        var response = await client.SendAsync(logout);
+        response.StatusCode.Should().Be(HttpStatusCode.Redirect);
+        response.Headers.Location!.ToString().Should().Be("/login");
+        session = await client.GetFromJsonAsync<JsonElement>("/web/session");
+        session.GetProperty("authenticated").GetBoolean().Should().BeFalse();
     }
 
-    /// <summary>GET /web/logout redirects to /login (and clears session when one was present).</summary>
     [Fact]
-    public async Task GetWebLogout_ReturnsRedirectToLogin()
+    public async Task LogoutClosesOnlyTheCurrentBrowserEventStream()
     {
         _factory.SetConfigEnv();
-        // Do not follow redirects so we can assert on 302 and Location header
-        var client = _factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
-        var response = await client.GetAsync("/web/logout");
-        response.StatusCode.Should().Be(HttpStatusCode.Redirect);
-        response.Headers.Location.Should().NotBeNull();
-        response.Headers.Location!.ToString().Should().Be("/login");
+        var options = new WebApplicationFactoryClientOptions { AllowAutoRedirect = false };
+        using var first = _factory.CreateClient(options);
+        using var second = _factory.CreateClient(options);
+        var credentials = new
+        {
+            username = LocalAuthWebApplicationFactory.TestUsername,
+            password = LocalAuthWebApplicationFactory.TestPassword
+        };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var firstLogin = await first.PostAsJsonAsync("/web/login", credentials, timeout.Token);
+        firstLogin.EnsureSuccessStatusCode();
+        using var secondLogin = await second.PostAsJsonAsync("/web/login", credentials, timeout.Token);
+        secondLogin.EnsureSuccessStatusCode();
+        var session = await first.GetFromJsonAsync<JsonElement>("/web/session", timeout.Token);
+
+        using var response = await first.GetAsync("/web/config/events", HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        response.EnsureSuccessStatusCode();
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(timeout.Token));
+        (await reader.ReadLineAsync(timeout.Token)).Should().StartWith("data: ");
+        using var logout = new HttpRequestMessage(HttpMethod.Post, "/web/logout");
+        logout.Headers.Add("X-CSRF-Token", session.GetProperty("csrfToken").GetString());
+        using var result = await first.SendAsync(logout, timeout.Token);
+        result.StatusCode.Should().Be(HttpStatusCode.Redirect);
+
+        (await reader.ReadToEndAsync(timeout.Token)).Trim().Should().BeEmpty();
+        var otherSession = await second.GetFromJsonAsync<JsonElement>("/web/session", timeout.Token);
+        otherSession.GetProperty("authenticated").GetBoolean().Should().BeTrue();
     }
+
 }
 
 /// <summary>

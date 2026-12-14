@@ -32,7 +32,33 @@ This guide helps you migrate from older versions of Torrentarr or similar tools 
 
 ---
 
+## Migrating qBitrr torrent tags
+
+After you sign in, Torrentarr checks configured qBittorrent clients for
+`qBitrr-` tags. Choose **Migrate tags** to rename them to `torrentarr-`.
+This includes custom tags and tags with no torrents. Torrentarr verifies the
+new tags and assignments on each client before deleting the legacy tags.
+Pause qBitrr and other tools that edit tags on those clients until the migration
+finishes. If a client fails, retry from the prompt to finish its migration.
+
+If legacy tags remain after an attempt, Torrentarr checks the client again and
+offers to migrate the remaining tags. Choose **Keep legacy tags** to dismiss
+automatic prompts for the listed clients in this browser. You can still select
+**Migrate legacy tags** on each affected client's settings card.
+
+Torrentarr recognizes both spellings and writes new tags using
+`torrentarr-`. If you switch back to qBitrr after migrating, restore the legacy
+tag names and assignments before running its automation.
+
 ## Version-Specific Migration
+
+### Queued changes in the WebUI
+
+Confirmed tag migrations and instance renames run in the background. The WebUI
+shows their progress, and ordinary settings saves can still finish while a
+migration runs or a rename is queued. After a restart, retry an interrupted tag
+migration from the current tags. Torrentarr recovers a rename that reached its
+journaled commit phase.
 
 ### Config versions and rollback
 

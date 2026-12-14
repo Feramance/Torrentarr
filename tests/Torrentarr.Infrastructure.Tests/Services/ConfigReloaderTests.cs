@@ -236,6 +236,28 @@ public sealed class ConfigReloaderTests : IDisposable
     }
 
     [Fact]
+    public void WorkerSnapshotReloadsArrAvailabilityStallSettings()
+    {
+        File.WriteAllText(_configPath, MinimalToml + "[Sonarr-TV.Torrent]\n");
+        using var host = CreateReloader(_configPath);
+        host.ReloadConfig().Should().BeTrue();
+        var config = new TorrentarrConfig();
+        using var worker = new ConfigReloader(NullLogger<ConfigReloader>.Instance, config, new ConfigurationLoader(_configPath), worker: true);
+        worker.ReloadConfig().Should().BeTrue();
+        config.ArrInstances["Sonarr-TV"].Torrent.StallCheckAvailability.Should().BeTrue();
+
+        var loader = new ConfigurationLoader(_configPath);
+        var updated = loader.Load();
+        updated.ArrInstances["Sonarr-TV"].Torrent.StallCheckAvailability = false;
+        updated.ArrInstances["Sonarr-TV"].Torrent.StallMinimumDownloadSpeed = 24.5;
+        loader.SaveConfig(updated);
+        host.Apply(updated).Should().BeTrue();
+        worker.ReloadConfig().Should().BeTrue();
+        config.ArrInstances["Sonarr-TV"].Torrent.StallCheckAvailability.Should().BeFalse();
+        config.ArrInstances["Sonarr-TV"].Torrent.StallMinimumDownloadSpeed.Should().Be(24.5);
+    }
+
+    [Fact]
     public void SnapshotPublicationFailure_PreservesActiveRevisionAndReportsTheSavedFileSeparately()
     {
         Environment.SetEnvironmentVariable("TORRENTARR_CONFIG", _configPath);

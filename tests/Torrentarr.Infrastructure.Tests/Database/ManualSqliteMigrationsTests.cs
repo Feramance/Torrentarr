@@ -9,20 +9,91 @@ namespace Torrentarr.Infrastructure.Tests.Database;
 public class ManualSqliteMigrationsTests
 {
     [Fact]
-    public void Apply_UpgradesExistingRetryRowsAsReadyWithoutLosingCandidates()
+    public void Apply_ClearsLegacyMovieZeroWithoutClearingConfirmedZero()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
         connection.Open();
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
         db.Database.EnsureCreated();
-        db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries DROP COLUMN BlocklistPending");
-        db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries DROP COLUMN ConsecutiveFailures");
+        db.Movies.AddRange(
+            new() { Title = "Legacy", ArrInstance = "Radarr", HasFile = true, CustomFormatScore = 0 },
+            new() { Title = "Confirmed", ArrInstance = "Radarr", HasFile = true, CustomFormatScore = 0, CustomFormatNames = [] },
+            new() { Title = "Negative", ArrInstance = "Radarr", HasFile = true, CustomFormatScore = -10 });
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        ManualSqliteMigrations.Apply(db);
+
+        var movies = db.Movies.ToDictionary(movie => movie.Title);
+        movies["Legacy"].CustomFormatScore.Should().BeNull();
+        movies["Legacy"].HasFile.Should().BeTrue();
+        movies["Confirmed"].CustomFormatScore.Should().Be(0);
+        movies["Negative"].CustomFormatScore.Should().Be(-10);
+        movies["Legacy"].CustomFormatScore = 0;
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        ManualSqliteMigrations.Apply(db);
+        db.Movies.Single(movie => movie.Title == "Legacy").CustomFormatScore.Should().Be(0);
+    }
+
+    [Fact]
+    public void Apply_AddsNullableCustomFormatNamesToExistingCatalog()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        db.Movies.Add(new() { ArrInstance = "Radarr", Title = "Movie", HasFile = true, MovieFileId = 4, CustomFormatScore = -4 });
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        db.Database.ExecuteSqlRaw("""
+            ALTER TABLE moviesfilesmodel DROP COLUMN customformatnames;
+            ALTER TABLE episodefilesmodel DROP COLUMN customformatnames;
+            ALTER TABLE albumfilesmodel DROP COLUMN customformatnames;
+            ALTER TABLE bookfilesmodel DROP COLUMN customformatnames;
+            """);
+
+        ManualSqliteMigrations.Apply(db);
+        var movie = db.Movies.Single();
+        movie.CustomFormatScore.Should().Be(-4);
+        movie.CustomFormatNames.Should().BeNull();
+        movie.CustomFormatNames = [];
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        db.Movies.Single().CustomFormatNames.Should().BeEmpty();
+
+        db.Episodes.Add(new() { ArrInstance = "Sonarr", CustomFormatNames = ["HDR"] });
+        db.Albums.Add(new() { ArrInstance = "Lidarr", CustomFormatNames = ["Lossless"] });
+        db.Books.Add(new() { ArrInstance = "Readarr", CustomFormatNames = ["EPUB"] });
+        db.SaveChanges();
+        db.ChangeTracker.Clear();
+        ManualSqliteMigrations.Apply(db);
+        db.Episodes.Single().CustomFormatNames.Should().Equal("HDR");
+        db.Albums.Single().CustomFormatNames.Should().Equal("Lossless");
+        db.Books.Single().CustomFormatNames.Should().Equal("EPUB");
+    }
+
+    [Fact]
+    public void Apply_PreservesExistingRetryCandidatesWithoutAssumingScope()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        db.Database.ExecuteSqlRaw("""
+            DROP TABLE torrentarr_sonarr_search_retries;
+            CREATE TABLE torrentarr_sonarr_search_retries (
+                ArrInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, CandidatesJson TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY (ArrInstance, DownloadId)
+            );
+            """);
         using var command = connection.CreateCommand();
         command.CommandText = "INSERT INTO torrentarr_sonarr_search_retries VALUES ('Sonarr-test', 'ABC', '[{\"ArrId\":42}]')";
         command.ExecuteNonQuery();
         ManualSqliteMigrations.Apply(db);
         var retry = db.SonarrSearchRetries.Single();
         retry.BlocklistPending.Should().BeFalse();
+        retry.Server.Should().BeNull();
+        retry.OwnerCategory.Should().BeNull();
         retry.CandidatesJson.Should().Contain("42");
         retry.ConsecutiveFailures.Should().Be(0);
         retry.ConsecutiveFailures = 2;
@@ -30,6 +101,83 @@ public class ManualSqliteMigrationsTests
         db.ChangeTracker.Clear();
         db.SonarrSearchRetries.Single().BlocklistPending.Should().BeTrue();
         db.SonarrSearchRetries.Single().ConsecutiveFailures.Should().Be(2);
+    }
+
+    [Fact]
+    public void Apply_PreservesCurrentRetryRowsAndAllowsIndependentActionsForTheSameDownload()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        db.Database.ExecuteSqlRaw("""
+            DROP TABLE torrentarr_sonarr_search_retries;
+            CREATE TABLE torrentarr_sonarr_search_retries (
+                ArrInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, CandidatesJson TEXT NOT NULL,
+                BlocklistPending INTEGER NOT NULL, ConsecutiveFailures INTEGER NOT NULL, PRIMARY KEY (ArrInstance, DownloadId)
+            );
+            """);
+        var legacyCandidates = """[{"ArrId":42}]""";
+        var searchCandidates = """[{"ArrId":43}]""";
+        db.Database.ExecuteSqlInterpolated($"""
+            INSERT INTO torrentarr_sonarr_search_retries VALUES ('Sonarr-test','ABC',{legacyCandidates},1,3);
+            INSERT INTO torrentarr_sonarr_search_retries VALUES ('Sonarr-test','DEF',{searchCandidates},0,2);
+            """);
+
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        var legacy = db.SonarrSearchRetries.AsNoTracking().Single(retry => retry.DownloadId == "ABC");
+        legacy.ActionId.Should().BeEmpty();
+        legacy.BlocklistPending.Should().BeTrue();
+        legacy.ConsecutiveFailures.Should().Be(3);
+        legacy.CandidatesJson.Should().Contain("42");
+        var searchOnly = db.SonarrSearchRetries.AsNoTracking().Single(retry => retry.DownloadId == "DEF");
+        searchOnly.BlocklistPending.Should().BeFalse();
+        searchOnly.ConsecutiveFailures.Should().Be(2);
+
+        db.SonarrSearchRetries.Add(new() { ArrInstance = legacy.ArrInstance, DownloadId = legacy.DownloadId, ActionId = "verified" });
+        db.SaveChanges();
+        db.SonarrSearchRetries.AsNoTracking().Count(retry => retry.DownloadId == "ABC").Should().Be(2);
+    }
+
+    [Fact]
+    public void Apply_RecoversOnlyUniqueVerifiedRetryScopesFromCompletedReceipts()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        db.Database.ExecuteSqlRaw("""
+            ALTER TABLE torrentarr_sonarr_search_retries DROP COLUMN Server;
+            ALTER TABLE torrentarr_sonarr_search_retries DROP COLUMN OwnerCategory;
+            INSERT INTO torrentarr_sonarr_search_retries
+                (ArrInstance, DownloadId, ActionId, CandidatesJson, BlocklistPending, ConsecutiveFailures) VALUES
+                ('Arr', 'ABC', 'parked', '[]', 0, 0), ('Arr', 'ABC', 'stalled', '[]', 0, 0),
+                ('Arr', 'XYZ', 'missing', '[]', 0, 0), ('Arr', 'ABC', 'ambiguous', '[]', 0, 0);
+            """);
+        var server = new string('A', 64);
+        var parking = $$$"""{"Stage":"done","Server":"{{{server}}}","OwnerCategory":"MEDIA","Source":"Media/4K","Replace":true,"ActionId":"parked","QueueEvidence":{"1":"Movie:1"}}""";
+        var stalled = $$$"""{"Stage":"done","Server":"{{{server}}}","Arr":"Arr","Hash":"ABC","Category":"Media","Replace":true,"ActionId":"stalled","QueueEvidence":{"2":"Movie:2"}}""";
+        var ambiguous = stalled.Replace("\"stalled\"", "\"ambiguous\"", StringComparison.Ordinal);
+        db.Database.ExecuteSqlInterpolated($"""
+            INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES
+                ('ONE|ABC|failed-parking', {parking}), ('ONE|ABC|stalled-queue', {stalled}),
+                ('TWO|ABC|stalled-queue', {ambiguous}), ('THREE|ABC|stalled-queue', {ambiguous});
+            """);
+
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        var rows = db.SonarrSearchRetries.ToDictionary(row => row.ActionId);
+        foreach (var verified in new[] { "parked", "stalled" })
+        {
+            rows[verified].Server.Should().Be(server);
+            rows[verified].OwnerCategory.Should().Be("Media");
+        }
+        foreach (var unverified in new[] { "missing", "ambiguous" })
+        {
+            rows[unverified].Server.Should().BeNull();
+            rows[unverified].OwnerCategory.Should().BeNull();
+        }
     }
 
     [Fact]

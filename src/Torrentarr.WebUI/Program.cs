@@ -10,8 +10,6 @@ using Torrentarr.Infrastructure.Endpoints;
 using Torrentarr.Infrastructure.Services;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
-using Microsoft.AspNetCore.Authentication.OpenIdConnect;
-using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.OpenApi;
@@ -151,12 +149,18 @@ builder.Services.AddSingleton<ConfigReloader>(sp => new ConfigReloader(
 builder.Services.AddSingleton<IConfigReloader>(sp => sp.GetRequiredService<ConfigReloader>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ConfigReloader>());
 builder.Services.AddHostedService<LiveConfigurationRuntime>();
+builder.Services.AddSingleton<BackgroundOperation<List<TagMigrationResult>>>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<List<TagMigrationResult>>>());
+builder.Services.AddSingleton<BackgroundOperation<ConfigurationRenameResult>>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperation<ConfigurationRenameResult>>());
 builder.Services.AddSingleton(configLoader);
 
 builder.Services.AddSingleton<IPasswordHasher, BCryptPasswordHasher>();
 builder.Services.AddSingleton<OperationalIssueReporter>();
 builder.Services.AddSingleton<IOperationalIssueReporter>(sp => sp.GetRequiredService<OperationalIssueReporter>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueReporter>());
+builder.Services.AddSingleton<SharedFileFilterService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<SharedFileFilterService>());
 builder.Services.AddHostedService<OperationalIssueMonitor>();
 builder.Services.AddSingleton<ITorrentClientFactory, QBittorrentTorrentClientFactory>();
 builder.Services.AddSingleton<QBittorrentConnectionManager>();
@@ -171,6 +175,13 @@ builder.Services.AddSingleton<ISafeDeletionService, SafeDeletionService>();
 builder.Services.AddSingleton<IMaintenanceCoordinator, MaintenanceCoordinator>();
 builder.Services.AddSingleton<TorrentAutomationService>();
 builder.Services.AddScoped<ISeedingService, SeedingService>();
+builder.Services.AddSingleton<DatabaseRestartCoordinator>();
+builder.Services.AddSingleton<SearchSubmissionTiming>();
+builder.Services.AddScoped<ArrSyncService>();
+builder.Services.AddScoped<QualityProfileSwitcherService>();
+builder.Services.AddScoped<ISearchExecutor, SearchExecutor>();
+builder.Services.AddScoped<IArrMediaService, ArrMediaService>();
+
 builder.Services.AddHttpClient();
 builder.Services.AddHttpClient("ArrOpen").ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddHttpClient("ArrOpenSkipTls").ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
@@ -187,77 +198,46 @@ builder.Services.AddScoped<IFreeSpaceService, FreeSpaceService>();
 builder.Services.AddScoped<CatalogRollupService>();
 builder.Services.AddScoped<ArrThumbnailService>();
 
-var dataProtectionKeyPath = Path.Combine(basePath, "data-protection-keys");
-Directory.CreateDirectory(dataProtectionKeyPath);
-builder.Services.AddDataProtection()
-    .PersistKeysToFileSystem(new DirectoryInfo(dataProtectionKeyPath))
-    .SetApplicationName("Torrentarr");
-
-var authBuilder = builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
-    .AddCookie(options =>
-    {
-        options.Cookie.Name = "torrentarr_session";
-        string AuthenticationStamp() => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
-            Newtonsoft.Json.JsonConvert.SerializeObject(new
-            {
-                configForDI.WebUI.Username,
-                configForDI.WebUI.PasswordHash,
-                configForDI.WebUI.LocalAuthEnabled,
-                configForDI.WebUI.OIDCEnabled,
-                configForDI.WebUI.OIDC
-            }))));
-        options.Events.OnSigningIn = context =>
-        {
-            if (context.Principal?.Identity is ClaimsIdentity identity)
-                identity.AddClaim(new Claim("torrentarr:auth", AuthenticationStamp()));
-            return Task.CompletedTask;
-        };
-        options.Events.OnValidatePrincipal = context =>
-        {
-            if (context.Principal?.FindFirst("torrentarr:auth")?.Value != AuthenticationStamp()) context.RejectPrincipal();
-            return Task.CompletedTask;
-        };
-        options.Cookie.HttpOnly = true;
-        options.Cookie.SameSite = SameSiteMode.Lax;
-        options.Cookie.SecurePolicy = Microsoft.AspNetCore.Http.CookieSecurePolicy.SameAsRequest;
-        var currentBase = UrlBaseHelper.NormalizeUrlBase(configForDI.WebUI.UrlBase);
-        if (!string.IsNullOrEmpty(currentBase))
-            options.Cookie.Path = currentBase + "/";
-        options.LoginPath = UrlBaseHelper.WithUrlBase(currentBase, "/login");
-        options.AccessDeniedPath = UrlBaseHelper.WithUrlBase(currentBase, "/login");
-    });
-authBuilder.AddOpenIdConnect(OpenIdConnectDefaults.AuthenticationScheme, options =>
-    {
-        var oidc = configForDI.WebUI.OIDC ?? new OIDCConfig();
-        options.Authority = string.IsNullOrWhiteSpace(oidc.Authority) ? "https://localhost" : oidc.Authority.TrimEnd('/');
-        options.ClientId = string.IsNullOrWhiteSpace(oidc.ClientId) ? "disabled" : oidc.ClientId;
-        options.ClientSecret = oidc.ClientSecret;
-        options.CallbackPath = oidc.CallbackPath;
-        options.RequireHttpsMetadata = oidc.RequireHttpsMetadata;
-        options.SignInScheme = CookieAuthenticationDefaults.AuthenticationScheme;
-        options.Scope.Clear();
-        foreach (var s in (oidc.Scopes ?? "openid profile").Split(' ', StringSplitOptions.RemoveEmptyEntries))
-            options.Scope.Add(s);
-    });
-
+builder.Services.AddWebUIAuthentication(configForDI, basePath);
 
 var liveWeb = new LiveWebConfiguration(builder.WebHost, configForDI.WebUI);
 var app = builder.Build();
+
+// Typed config binding would otherwise silently discard removed protection keys.
+app.Use(async (context, next) =>
+{
+    if (HttpMethods.IsPost(context.Request.Method) && context.Request.Path == "/web/config/save")
+    {
+        context.Request.EnableBuffering();
+        using var reader = new StreamReader(context.Request.Body, leaveOpen: true);
+        var json = await reader.ReadToEndAsync();
+        context.Request.Body.Position = 0;
+        try
+        {
+            if (UnifiedProtectionMigration.RemovedInputError(Newtonsoft.Json.Linq.JToken.Parse(json)) is { } error)
+            {
+                context.Response.StatusCode = 400;
+                await context.Response.WriteAsJsonAsync(new { error });
+                return;
+            }
+        }
+        catch (Newtonsoft.Json.JsonException)
+        {
+            context.Response.StatusCode = 400;
+            await context.Response.WriteAsJsonAsync(new { error = "Invalid configuration JSON." });
+            return;
+        }
+    }
+    await next(context);
+});
 app.MapGet("/web/config/status", (IConfigReloader reloader) => Results.Ok(reloader.GetStatus()));
 app.MapGet("/api/config/status", (IConfigReloader reloader) => Results.Ok(reloader.GetStatus()));
 
+app.Services.WatchWebUIAuthentication();
 liveWeb.Attach(app, configForDI);
 app.UseForwardedHeaders();
 app.UseMiddleware<Torrentarr.Infrastructure.Logging.RequestDiagnosticsMiddleware>();
 app.UseRouting();
-app.Services.GetRequiredService<IConfigReloader>().ConfigReloaded += (_, args) =>
-{
-    if (args.Success)
-    {
-        app.Services.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitorCache<OpenIdConnectOptions>>().Clear();
-        app.Services.GetRequiredService<Microsoft.Extensions.Options.IOptionsMonitorCache<CookieAuthenticationOptions>>().Clear();
-    }
-};
 app.UseConfigMutationGuard(ConfigurationLoader.GetDefaultConfigPath());
 
 // Ensure database is created and configure WAL mode
@@ -328,92 +308,17 @@ else
 app.UseAuthentication();
 app.UseArrCatalogDbSafe();
 
-// Auth middleware (same logic as Host): protect /web/* when auth required; API token always required for /api/*
-app.Use(async (context, next) =>
-{
-    var cfg = context.RequestServices.GetRequiredService<TorrentarrConfig>();
-    var path = context.Request.Path.Value ?? "";
+app.UseWebUIAccessControl();
 
-    // Always enforce API token for /api/* (token is generated at startup if empty)
-    if (path.StartsWith("/api", StringComparison.OrdinalIgnoreCase))
-    {
-        var configuredToken = cfg.WebUI.Token;
-        if (string.IsNullOrEmpty(configuredToken))
-        {
-            context.Response.StatusCode = 401;
-            await context.Response.WriteAsJsonAsync(new { error = "Unauthorized" });
-            return;
-        }
-        string? providedToken = null;
-        var authHeader = context.Request.Headers.Authorization.FirstOrDefault();
-        if (authHeader?.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) == true)
-            providedToken = authHeader["Bearer ".Length..];
-        else if (WebUIAuthHelpers.TryGetQueryToken(context.Request, cfg.WebUI) is { } queryToken)
-            providedToken = queryToken;
-        if (string.IsNullOrEmpty(providedToken) || !WebUIAuthHelpers.TokenEquals(providedToken, configuredToken))
-        {
-            context.Response.StatusCode = 401;
-            await context.Response.WriteAsJsonAsync(new { error = "Unauthorized" });
-            return;
-        }
-        var identity = new ClaimsIdentity("Bearer");
-        identity.AddClaim(new Claim(ClaimTypes.Name, "api"));
-        context.User = new ClaimsPrincipal(identity);
-        await next(context);
-        return;
-    }
-
-    if (!WebUIAuthRequired(cfg))
-    {
-        await next(context);
-        return;
-    }
-    if (WebUIAuthHelpers.IsPublicPath(path, context.Request.Method))
-    {
-        await next(context);
-        return;
-    }
-    var configuredTokenWeb = cfg.WebUI.Token;
-    if (!string.IsNullOrEmpty(configuredTokenWeb))
-    {
-        string? providedToken = null;
-        var authHeader = context.Request.Headers.Authorization.FirstOrDefault();
-        if (authHeader?.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) == true)
-            providedToken = authHeader["Bearer ".Length..];
-        else if (WebUIAuthHelpers.TryGetQueryToken(context.Request, cfg.WebUI) is { } queryToken)
-            providedToken = queryToken;
-        if (!string.IsNullOrEmpty(providedToken) && WebUIAuthHelpers.TokenEquals(providedToken, configuredTokenWeb))
-        {
-            var identity = new ClaimsIdentity("Bearer");
-            identity.AddClaim(new Claim(ClaimTypes.Name, "api"));
-            context.User = new ClaimsPrincipal(identity);
-            await next(context);
-            return;
-        }
-    }
-    var result = await context.AuthenticateAsync(CookieAuthenticationDefaults.AuthenticationScheme);
-    if (result.Succeeded && result.Principal?.Identity?.IsAuthenticated == true)
-    {
-        context.User = result.Principal;
-        await next(context);
-        return;
-    }
-    if (path.StartsWith("/api", StringComparison.OrdinalIgnoreCase) ||
-        context.Request.Headers.Accept.Any(a => a?.Contains("application/json", StringComparison.OrdinalIgnoreCase) == true))
-    {
-        context.Response.StatusCode = 401;
-        await context.Response.WriteAsJsonAsync(new { error = "Unauthorized" });
-        return;
-    }
-    var cfgRedirect = context.RequestServices.GetRequiredService<TorrentarrConfig>();
-    context.Response.Redirect(UrlBaseHelper.WithUrlBase(
-        UrlBaseHelper.NormalizeUrlBase(cfgRedirect.WebUI.UrlBase), "/login"));
-});
-
-static bool WebUIAuthRequired(TorrentarrConfig c) => !c.WebUI.AuthDisabled;
+app.UseConfigPublication(ConfigurationLoader.GetDefaultConfigPath());
 
 app.MapOperationalIssueEndpoints("/web");
+app.MapTorrentTagMigrationEndpoints("/web", standalone: true);
+app.MapConfigurationRenameEndpoints("/web");
 app.MapOperationalIssueEndpoints("/api");
+app.MapTorrentTagMigrationEndpoints("/api", standalone: true);
+app.MapConfigurationRenameEndpoints("/api");
+app.MapIssueAlertTest("/web");
 
 // Health check endpoint
 app.MapGet("/health", () => Results.Ok(new
@@ -423,13 +328,7 @@ app.MapGet("/health", () => Results.Ok(new
     timestamp = DateTime.UtcNow
 }));
 
-app.MapGet("/web/token", (TorrentarrConfig cfg, HttpContext ctx) =>
-{
-    var isAuthenticated = ctx.User?.Identity?.IsAuthenticated == true;
-    if (!isAuthenticated && WebUIAuthRequired(cfg))
-        return Results.Json(new { token = "" }, statusCode: 401);
-    return Results.Ok(new { token = cfg.WebUI.Token });
-});
+app.MapWebUIAuthentication();
 
 app.MapPost("/web/login", async (HttpContext ctx, TorrentarrConfig cfg, IPasswordHasher hasher) =>
 {
@@ -460,20 +359,6 @@ app.MapPost("/web/login", async (HttpContext ctx, TorrentarrConfig cfg, IPasswor
     return Results.Ok(new { success = true });
 });
 
-// Logout: sign out cookie and redirect to login (GET or POST for link/form compatibility).
-app.MapGet("/web/logout", async (HttpContext ctx, TorrentarrConfig cfg) =>
-{
-    await ctx.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
-    return Results.Redirect(UrlBaseHelper.WithUrlBase(
-        UrlBaseHelper.NormalizeUrlBase(cfg.WebUI.UrlBase), "/login"), false);
-});
-app.MapPost("/web/logout", async (HttpContext ctx, TorrentarrConfig cfg) =>
-{
-    await ctx.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
-    return Results.Redirect(UrlBaseHelper.WithUrlBase(
-        UrlBaseHelper.NormalizeUrlBase(cfg.WebUI.UrlBase), "/login"), false);
-});
-
 app.MapPost("/web/auth/set-password", async (HttpContext ctx, TorrentarrConfig cfg, ConfigurationLoader loader, IPasswordHasher hasher) =>
 {
     var ip = ctx.Connection.RemoteIpAddress?.ToString();
@@ -485,9 +370,7 @@ app.MapPost("/web/auth/set-password", async (HttpContext ctx, TorrentarrConfig c
         return Results.BadRequest(new { error = "Username and password required" });
     if (body.Password.Length < 8)
         return Results.BadRequest(new { error = "Password must be at least 8 characters" });
-    var suppliedToken = WebUIAuthHelpers.GetBearerToken(ctx.Request);
-    var isAuthenticated = ctx.User.Identity?.IsAuthenticated == true;
-    if (!WebUIAuthHelpers.IsSetPasswordAllowed(cfg, body.SetupToken, isAuthenticated, suppliedToken))
+    if (!await WebUIAuthentication.IsPasswordChangeAuthorizedAsync(ctx, cfg, body.SetupToken))
     {
         var firstTime = string.IsNullOrEmpty(cfg.WebUI.PasswordHash);
         return Results.Json(new
@@ -523,17 +406,8 @@ app.MapPost("/web/auth/set-password", async (HttpContext ctx, TorrentarrConfig c
         cfg.WebUI.LocalAuthEnabled = prevLocalAuthEnabled;
         return Results.Json(new { error = "Failed to save configuration" }, statusCode: 500);
     }
+    if (prevAuthDisabled) ctx.RequestServices.RefreshWebUIAuthentication();
     return Results.Ok(new { success = true });
-});
-
-app.MapGet("/web/auth/oidc/challenge", async (HttpContext ctx, TorrentarrConfig cfg) =>
-{
-    if (!cfg.WebUI.OIDCEnabled || cfg.WebUI.OIDC is not { } oidc
-        || string.IsNullOrWhiteSpace(oidc.Authority) || string.IsNullOrWhiteSpace(oidc.ClientId))
-        return Results.BadRequest(new { error = "OIDC not configured" });
-    await ctx.ChallengeAsync(OpenIdConnectDefaults.AuthenticationScheme);
-    // ChallengeAsync already wrote the 302 response; do not return a result that writes (would conflict).
-    return NoOpAfterChallengeResult.Instance;
 });
 
 app.MapPost("/web/loglevel", (LogLevelRequest req, LoggingLevelSwitch ls) =>
@@ -715,7 +589,8 @@ app.MapGet("/web/config", (TorrentarrConfig config) =>
 
 // §6.8: POST /web/config — partial config changes with reload-type detection
 // Accepts { "changes": { "Section.Key": value, ... } }, saves and returns reloadType
-app.MapPost("/web/config", async (HttpContext ctx, TorrentarrConfig config, ConfigurationLoader loader, IConfigReloader reloader, ITorrentClientRegistry registry, TorrentarrDbContext db) =>
+Delegate saveConfig = async (HttpContext ctx, TorrentarrConfig config, ConfigurationLoader loader, IConfigReloader reloader,
+    TorrentarrDbContext db, IServiceScopeFactory scopes, BackgroundOperation<ConfigurationRenameResult> jobs) =>
 {
     Newtonsoft.Json.Linq.JObject? body = null;
     try
@@ -733,8 +608,11 @@ app.MapPost("/web/config", async (HttpContext ctx, TorrentarrConfig config, Conf
     if (changesToken == null)
         return Results.BadRequest(new { error = "Missing 'changes' field" });
 
+    if (UnifiedProtectionMigration.RemovedInputError(changesToken) is { } removedError)
+        return Results.BadRequest(new { error = removedError });
+
     // Empty changes dict → nothing to do, report reloadType="none"
-    if (!changesToken.HasValues && body?["keepFreeSpaceProtectionOff"] == null)
+    if (!changesToken.HasValues && body?["keepFreeSpaceProtectionOff"] == null && body?["renames"] is not Newtonsoft.Json.Linq.JObject { HasValues: true })
         return Results.Ok(new { status = "ok", configReloaded = false, reloadType = "none", affectedInstances = Array.Empty<string>() });
 
     var changes = changesToken.Properties()
@@ -829,6 +707,7 @@ app.MapPost("/web/config", async (HttpContext ctx, TorrentarrConfig config, Conf
         var renames = body?["renames"] as Newtonsoft.Json.Linq.JObject;
         InstanceRenamePersistence.Validate(config, updatedConfig, renames);
         TrackerRules.RenameReferences(config, updatedConfig, renames);
+        FailedTorrentRouting.RenameReferences(config, updatedConfig, renames);
         var savePasswordHashError = WebUIAuthHelpers.ValidatePasswordHashForConfigApiSave(config, updatedConfig);
         if (savePasswordHashError != null)
             return Results.Json(new { error = savePasswordHashError }, statusCode: 403);
@@ -840,16 +719,15 @@ app.MapPost("/web/config", async (HttpContext ctx, TorrentarrConfig config, Conf
                 keepOff.Type == Newtonsoft.Json.Linq.JTokenType.String ? keepOff.ToString() : "",
                 changes.Where(p => p.Value is Newtonsoft.Json.Linq.JArray).Select(p => p.Key)) is { } migrationError)
             return Results.BadRequest(new { error = migrationError });
+        if (renames?.HasValues == true)
+            return ConfigurationRenameEndpoints.Queue(loader, config, updatedConfig, renames, scopes, jobs, ctx.Request.PathBase + (ctx.Request.Path.StartsWithSegments("/api") ? "/api" : "/web"), standalone: true);
         var applied = false;
-        await InstanceRenamePersistence.SaveAsync(config, updatedConfig, renames,
+        await InstanceRenamePersistence.SaveAsync(config, updatedConfig, null,
             loader, db, reloader.ConfigPath, publish: () =>
             {
-                applied = reloader.Apply(updatedConfig, renames?.Properties().ToDictionary(p => p.Name, p => p.Value.ToString()));
-                if (!applied && renames?.HasValues == true)
-                    throw new InvalidOperationException("Renamed configuration could not be published; recovery is required.");
+                applied = reloader.Apply(updatedConfig);
             });
         if (!applied) return Results.BadRequest(new { error = reloader.GetStatus().Error });
-        await registry.ReconcileAsync(config.GetAllTorrentClients(), connect: false);
     }
     catch (ArgumentException ex)
     {
@@ -873,7 +751,9 @@ app.MapPost("/web/config", async (HttpContext ctx, TorrentarrConfig config, Conf
         reloadType,
         affectedInstances
     });
-});
+};
+app.MapPost("/web/config", saveConfig);
+app.MapPost("/api/config", saveConfig);
 
 // Helper: apply a dot-path change to a JObject (e.g. "Settings.LoopSleepTimer" = 30)
 static void ApplyDotPathChange(Newtonsoft.Json.Linq.JObject root, string dotPath, Newtonsoft.Json.Linq.JToken value)
@@ -919,27 +799,19 @@ static void ApplyDotPathChange(Newtonsoft.Json.Linq.JObject root, string dotPath
 static Newtonsoft.Json.Linq.JObject BuildFlatConfig(TorrentarrConfig config, bool redactSensitive)
 {
     var flat = new Newtonsoft.Json.Linq.JObject();
-    flat["Settings"] = Newtonsoft.Json.Linq.JObject.FromObject(config.Settings);
+    var settings = Newtonsoft.Json.Linq.JObject.FromObject(config.Settings);
+    flat["Settings"] = settings;
 
     var webuiObj = Newtonsoft.Json.Linq.JObject.FromObject(config.WebUI);
-    if (redactSensitive)
-    {
-        RedactFlatField(webuiObj, "Token");
-        RedactFlatField(webuiObj, "PasswordHash");
-    }
     flat["WebUI"] = webuiObj;
 
     foreach (var (name, qbit) in config.QBitInstances)
     {
         var qbitObj = Newtonsoft.Json.Linq.JObject.FromObject(qbit);
-        if (redactSensitive) RedactSensitiveFields(qbitObj);
         flat[name] = qbitObj;
     }
 
     var canonical = Newtonsoft.Json.Linq.JObject.FromObject(config.TorrentClients);
-    if (redactSensitive)
-        foreach (var property in canonical.Properties().OfType<Newtonsoft.Json.Linq.JProperty>())
-            if (property.Value is Newtonsoft.Json.Linq.JObject clientObj) RedactSensitiveFields(clientObj);
     flat["TorrentClient"] = canonical;
     flat["Trackers"] = Newtonsoft.Json.Linq.JArray.FromObject(config.Trackers);
 
@@ -954,50 +826,10 @@ static Newtonsoft.Json.Linq.JObject BuildFlatConfig(TorrentarrConfig config, boo
             arrObj["EntrySearch"] = searchProp.Value;
             searchProp.Remove();
         }
-        if (redactSensitive) RedactFlatField(arrObj, "APIKey");
         flat[name] = arrObj;
     }
 
-    return flat;
-}
-
-static void RedactFlatField(Newtonsoft.Json.Linq.JObject obj, string key)
-{
-    var prop = obj.Properties()
-        .FirstOrDefault(p => p.Name.Equals(key, StringComparison.OrdinalIgnoreCase));
-    if (prop != null
-        && prop.Value.Type == Newtonsoft.Json.Linq.JTokenType.String
-        && !string.IsNullOrWhiteSpace(prop.Value.ToString())
-        && prop.Value.ToString().Trim() != "CHANGE_ME")
-    {
-        prop.Value = "[redacted]";
-    }
-}
-
-static void RedactSensitiveFields(Newtonsoft.Json.Linq.JToken token)
-{
-    if (token is Newtonsoft.Json.Linq.JObject obj)
-    {
-        foreach (var property in obj.Properties().ToList())
-        {
-            if (property.Value.Type == Newtonsoft.Json.Linq.JTokenType.String
-                && (property.Name.Equals("Password", StringComparison.OrdinalIgnoreCase)
-                    || property.Name.Equals("Token", StringComparison.OrdinalIgnoreCase)
-                    || property.Name.Equals("APIKey", StringComparison.OrdinalIgnoreCase)))
-            {
-                if (!string.IsNullOrWhiteSpace(property.Value.ToString()) && property.Value.ToString() != "CHANGE_ME")
-                    property.Value = "[redacted]";
-            }
-            else
-            {
-                RedactSensitiveFields(property.Value);
-            }
-        }
-    }
-    else if (token is Newtonsoft.Json.Linq.JArray array)
-    {
-        foreach (var item in array) RedactSensitiveFields(item);
-    }
+    return redactSensitive ? WebUIAuthHelpers.RedactConfigResponse(flat, redactEmptyValues: false) : flat;
 }
 
 // Helper: convert a flat config JObject back to TorrentarrConfig.
@@ -1011,6 +843,8 @@ static TorrentarrConfig FlatToConfig(Newtonsoft.Json.Linq.JObject flat, Torrenta
         ? settingsObj.ToObject<SettingsConfig>() ?? current.Settings
         : current.Settings;
     result.Settings.ConfigVersion = current.Settings.ConfigVersion;
+    if (result.Settings.IssueAlertsSecretUrl == "[redacted]")
+        result.Settings.IssueAlertsSecretUrl = current.Settings.IssueAlertsSecretUrl;
 
     // WebUI — restore redacted sensitive fields
     if (flat["WebUI"] is Newtonsoft.Json.Linq.JObject webuiObj)
@@ -1036,6 +870,7 @@ static TorrentarrConfig FlatToConfig(Newtonsoft.Json.Linq.JObject flat, Torrenta
                 if (current.TorrentClients.TryGetValue(clientProp.Name, out var existing))
                 {
                     if (client.Password == "[redacted]") client.Password = existing.Password;
+                    if (client.APIKey == "[redacted]") client.APIKey = existing.APIKey;
                 }
                 result.TorrentClients[clientProp.Name] = client;
             }
@@ -1052,6 +887,7 @@ static TorrentarrConfig FlatToConfig(Newtonsoft.Json.Linq.JObject flat, Torrenta
             if (current.QBitInstances.TryGetValue(prop.Name, out var existingQBit))
             {
                 if (qbit.Password == "[redacted]") qbit.Password = existingQBit.Password;
+                if (qbit.APIKey == "[redacted]") qbit.APIKey = existingQBit.APIKey;
             }
             result.QBitInstances[prop.Name] = qbit;
         }
@@ -1072,9 +908,10 @@ static TorrentarrConfig FlatToConfig(Newtonsoft.Json.Linq.JObject flat, Torrenta
 }
 
 // Processes endpoint - list all processes with status
-app.MapGet("/web/processes", (TorrentarrConfig config) =>
+app.MapGet("/web/processes", async (TorrentarrConfig config, TorrentarrDbContext db) =>
 {
     var processes = new List<object>();
+    var lastActions = await WorkerHistory.LastActionsAsync(db, config.ArrInstances.Keys);
 
     foreach (var arr in config.ArrInstances)
     {
@@ -1086,8 +923,8 @@ app.MapGet("/web/processes", (TorrentarrConfig config) =>
             kind = "worker",
             restartable = false,
             status = "Supervisor unavailable",
-            torrent = (WorkerLoopProgress?)null,
-            search = (WorkerLoopProgress?)null,
+            torrent = WorkerHistory.RestoreLast(null, false, arr.Key, "torrent", lastActions),
+            search = WorkerHistory.RestoreLast(null, false, arr.Key, "search", lastActions),
             alive = false,
             pid = (int?)null,
             uptime = (long?)null
@@ -1257,12 +1094,7 @@ foreach (var prefix in new[] { "/web", "/api" })
 app.MapTorrentMaintenanceEndpoints("/web", standalone: true);
 app.MapTorrentMaintenanceEndpoints("/api", standalone: true);
 
-app.MapGet("/web/qbit/overview", async (HttpRequest request, TorrentarrConfig cfg, ITorrentClientRegistry clientRegistry, TorrentStatisticsSnapshots snapshots, CancellationToken ct) =>
-{
-    var instance = request.Query["instance"].FirstOrDefault();
-    await clientRegistry.EnsureAllConnectedAsync(cfg.GetAllTorrentClients(), ct);
-    return Results.Ok(await QbitOverviewBuilder.BuildAsync(cfg, clientRegistry, instance, ct, snapshots));
-});
+app.MapQbitOverviewEndpoints();
 
 // Radarr movies for specific category
 app.MapGet("/web/radarr/{category}/movies", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, int? page, int? pageSize, int? page_size, string? q, bool? has_file, string? reason) =>
@@ -1302,6 +1134,7 @@ app.MapGet("/web/radarr/{category}/movies", async (string category, TorrentarrCo
             m.QualityMet,
             m.CustomFormatMet,
             m.CustomFormatScore,
+            m.CustomFormatNames,
             m.MinCustomFormatScore,
             m.IsRequest,
             m.Upgrade,
@@ -1565,12 +1398,14 @@ app.MapGet("/web/qbit/categories", async (TorrentarrConfig config, ITorrentClien
     return Results.Ok(new { categories, ready = true, observations = snapshots.Describe(config, registry) });
 });
 
-app.MapGet("/web/config/full", (TorrentarrConfig config, IConfigReloader reloader) =>
+app.MapGet("/web/config/full", (TorrentarrConfig config, IConfigReloader reloader,
+    Microsoft.Extensions.Options.IOptions<Microsoft.AspNetCore.Http.Json.JsonOptions> jsonOptions) =>
 {
-    return Results.Ok(new
+    var response = new
     {
         configPath = reloader.ConfigPath,
-        settings = config.Settings,
+        settings = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
+            Newtonsoft.Json.Linq.JObject.FromObject(config.Settings).ToString(Newtonsoft.Json.Formatting.None)),
         webui = config.WebUI,
         qbitInstances = config.GetAllTorrentClients().ToDictionary(
             kv => kv.Key,
@@ -1594,7 +1429,14 @@ app.MapGet("/web/config/full", (TorrentarrConfig config, IConfigReloader reloade
                 kv.Value.ProcessingOnly,
                 kv.Value.Search
             })
-    });
+    };
+    var json = System.Text.Json.JsonSerializer.Serialize(response, jsonOptions.Value.SerializerOptions);
+    using var reader = new Newtonsoft.Json.JsonTextReader(new StringReader(json))
+    {
+        DateParseHandling = Newtonsoft.Json.DateParseHandling.None
+    };
+    var redacted = WebUIAuthHelpers.RedactConfigResponse(Newtonsoft.Json.Linq.JObject.Load(reader), redactEmptyValues: false);
+    return Results.Content(redacted.ToString(Newtonsoft.Json.Formatting.None), "application/json");
 });
 
 app.MapPost("/web/config/reload", (IConfigReloader reloader) =>
@@ -1605,7 +1447,7 @@ app.MapPost("/web/config/reload", (IConfigReloader reloader) =>
         : Results.BadRequest(new { success = false, message = "Failed to reload configuration" });
 });
 
-app.MapPost("/web/config/save", async (TorrentarrConfig updatedConfig, TorrentarrConfig config, ConfigurationLoader loader, IConfigReloader reloader, ITorrentClientRegistry registry, TorrentarrDbContext db) =>
+app.MapPost("/web/config/save", async (TorrentarrConfig updatedConfig, TorrentarrConfig config, ConfigurationLoader loader, IConfigReloader reloader, TorrentarrDbContext db) =>
 {
     try
     {
@@ -1614,11 +1456,12 @@ app.MapPost("/web/config/save", async (TorrentarrConfig updatedConfig, Torrentar
             return Results.Json(new { error = passwordHashError }, statusCode: 403);
 
         TrackerRules.NormalizeNested(updatedConfig);
+        if (updatedConfig.Settings.IssueAlertsSecretUrl == "[redacted]")
+            updatedConfig.Settings.IssueAlertsSecretUrl = config.Settings.IssueAlertsSecretUrl;
         var liveValidation = reloader.Validate(updatedConfig);
         if (!liveValidation.Ok) return Results.BadRequest(new { error = liveValidation.Error });
         await InstanceRenamePersistence.SaveAsync(config, updatedConfig, null, loader, db, reloader.ConfigPath);
         if (!reloader.Apply(updatedConfig)) return Results.BadRequest(new { error = reloader.GetStatus().Error });
-        await registry.ReconcileAsync(config.GetAllTorrentClients(), connect: false);
         var reloadSuccess = reloader.GetStatus().State == "applied";
 
         return reloadSuccess
@@ -1640,6 +1483,10 @@ app.MapGet("/web/config/path", (IConfigReloader reloader) =>
 app.MapStatisticsEndpoints();
 app.MapTransferHistory();
 app.MapArrActivity();
+app.MapSearchDecisions("/web");
+app.MapWorkerHistory("/web");
+app.MapSharedFileFilters("/web");
+app.MapFailedTorrentDestinations("/web");
 app.MapArrCatalogEndpoints();
 
 // Meta info — matches frontend MetaResponse interface (includes auth flags)
@@ -1701,9 +1548,8 @@ Log.Information("Torrentarr WebUI starting on {Host}:{Port}",
 
 static bool IsSensitiveDottedKey(string dottedKey)
 {
-    const string pattern = @"(apikey|api_key|token|password|secret|passkey|credential)";
     var lastPart = dottedKey.Contains('.') ? dottedKey[(dottedKey.LastIndexOf('.') + 1)..] : dottedKey;
-    return System.Text.RegularExpressions.Regex.IsMatch(lastPart, pattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    return System.Text.RegularExpressions.Regex.IsMatch(lastPart, WebUIAuthHelpers.SensitiveKeyPattern, System.Text.RegularExpressions.RegexOptions.IgnoreCase);
 }
 
 app.Run();
@@ -1713,12 +1559,6 @@ public record ArrTestConnectionRequest(string ArrType, string? Uri, string? ApiK
 public record ArrRebuildRequest(string ArrInstanceName);
 public record LoginRequest(string? Username, string? Password);
 public record SetPasswordRequest(string? Username, string? Password, string? SetupToken = null);
-
-sealed class NoOpAfterChallengeResult : IResult
-{
-    public static readonly NoOpAfterChallengeResult Instance = new();
-    public Task ExecuteAsync(HttpContext ctx) => Task.CompletedTask;
-}
 
 // Expose the standalone entry point to endpoint integration tests.
 public partial class Program { }

@@ -21,17 +21,31 @@ public interface ITorrentInventoryService
 public interface IHardlinkInspector
 {
     Task<int?> GetLinkCountAsync(string path, CancellationToken ct = default);
+    Task<HardlinkRootInspection> InspectLibraryRootsAsync(IReadOnlyList<string> files, IReadOnlyList<string> roots,
+        IReadOnlyList<string> ignored, int budget, CancellationToken ct = default)
+        => Task.FromResult(new HardlinkRootInspection(files.Distinct().ToDictionary(path => path, _ => (bool?)null),
+            "Root-aware filesystem identity is unsupported by this inspector."));
 }
+
+public sealed record HardlinkRootInspection(IReadOnlyDictionary<string, bool?> LibraryLinks, string Evidence, int InspectedEntries = 0);
 
 public interface ISafeDeletionService
 {
     Task<bool> DeleteOwnedFileAsync(string clientInstanceId, string hash, string path, CancellationToken ct = default) => Task.FromResult(false);
     Task<SafeDeletionResult> RemoveTorrentAsync(string clientInstanceId, string hash, bool removeContent, CancellationToken ct = default);
+    Task<SafeDeletionResult> RemovePostImportTorrentAsync(TorrentInfo inspected, CancellationToken ct = default)
+        => Task.FromResult(new SafeDeletionResult(false, true, 0, "Inspected-payload removal is unsupported by this deletion service."));
     /// <summary>Keep the original removal trigger across final HnR and content-safety checks.</summary>
     Task<SafeDeletionResult> RemoveTorrentForIntentAsync(string clientInstanceId, string hash, bool removeContent,
         TorrentRemovalIntent intent, CancellationToken ct = default)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Intent-aware removal is unsupported by this deletion service."));
+    Task<SafeDeletionResult> RemoveObservedTorrentAsync(TorrentInfo expected, TorrentRemovalIntent intent, CancellationToken ct = default)
+        => Task.FromResult(new SafeDeletionResult(false, true, 0, "Observed removal is unsupported by this deletion service."));
+    Task<SafeDeletionResult> RemoveUnimportedTorrentAsync(TorrentInfo expected, TorrentRemovalIntent intent, CancellationToken ct = default)
+        => Task.FromResult(new SafeDeletionResult(false, true, 0, "Removal before import confirmation is unsupported by this deletion service."));
     Task<SafeDeletionResult> RemoveMaintenanceTorrentAsync(string clientInstanceId, string hash, bool removeContent, TorrentInventory inventory, CancellationToken ct = default);
+    Task<SafeDeletionResult> RemoveUnregisteredTorrentAsync(string clientInstanceId, string hash, TorrentInventory inventory, string trackerKey, CancellationToken ct = default)
+        => Task.FromResult(new SafeDeletionResult(false, true, 0, "Registration cleanup is unsupported by this deletion service."));
     Task<SafeDeletionResult> QuarantineFileAsync(string clientInstanceId, string localPath, CancellationToken ct = default);
     Task<SafeDeletionResult> DeleteOrphanFileAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default);
     Task<SafeDeletionResult> DeleteEmptyOrphanDirectoryAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default);

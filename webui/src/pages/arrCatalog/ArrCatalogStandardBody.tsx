@@ -2,10 +2,8 @@ import type { AppColumnDef } from "../../tableCore";
 import type { JSX, ReactNode, RefCallback } from "react";
 import type { Hashable } from "../../utils/dataSync";
 import type { RowsStore } from "../../utils/rowsStore";
-import {
-  ArrCatalogBodyChrome,
-  ArrCatalogPagination,
-} from "./ArrCatalogBodyChrome";
+import { ArrCatalogBodyChrome } from "./ArrCatalogBodyChrome";
+import { Pagination } from "../../components/Pagination";
 import {
   ArrCatalogEmptyBranch,
   ArrCatalogListOrGrid,
@@ -14,7 +12,6 @@ import {
 
 export interface ArrCatalogStandardBodyProps<TRow extends Hashable> {
   readonly summaryLine: ReactNode;
-  readonly onRefresh: () => void;
   readonly loading: boolean;
   readonly loadingHint: string;
   readonly emptyOrder: ArrCatalogEmptyBranchOrder;
@@ -47,7 +44,6 @@ export interface ArrCatalogStandardBodyProps<TRow extends Hashable> {
  */
 export function ArrCatalogStandardBody<TRow extends Hashable>({
   summaryLine,
-  onRefresh,
   loading,
   loadingHint,
   emptyOrder,
@@ -75,17 +71,17 @@ export function ArrCatalogStandardBody<TRow extends Hashable>({
   return (
     <ArrCatalogBodyChrome
       summaryLine={summaryLine}
-      onRefresh={onRefresh}
       loading={loading}
       loadingHint={loadingHint}
       hasRows={hasRows}
       footer={
         showPagination ? (
-          <ArrCatalogPagination
-            page={page}
+          <Pagination
+            simple
+            currentPage={page}
             totalPages={totalPages}
-            total={total}
-            itemNoun={itemNoun}
+            totalItems={total}
+            itemsLabel={itemNoun}
             pageSize={pageSize}
             loading={loading}
             onPageChange={onPageChange}

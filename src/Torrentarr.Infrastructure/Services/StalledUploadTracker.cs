@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using Torrentarr.Core.Models;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -11,6 +12,8 @@ namespace Torrentarr.Infrastructure.Services;
 public sealed class StalledUploadTracker
 {
     private readonly ConcurrentDictionary<string, DateTimeOffset> _since = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (long AddedOn, long Uploaded, DateTimeOffset Since, DateTimeOffset Last)> _disconnected
+        = new(StringComparer.OrdinalIgnoreCase);
     private readonly TimeProvider _time;
 
     public StalledUploadTracker()
@@ -57,7 +60,50 @@ public sealed class StalledUploadTracker
         return (_time.GetUtcNow() - since).TotalSeconds >= limitSeconds;
     }
 
-    public void Clear() => _since.Clear();
+    public void Clear()
+    {
+        _since.Clear();
+        _disconnected.Clear();
+    }
+
+    internal void ForgetDisconnected(string instanceName, string hash)
+    {
+        if (Key(instanceName, hash) is { } key) _disconnected.TryRemove(key, out _);
+    }
+
+    internal void ForgetDisconnected(string instanceName)
+    {
+        var prefix = instanceName + "\0";
+        foreach (var key in _disconnected.Keys.Where(key => key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+            _disconnected.TryRemove(key, out _);
+    }
+
+    internal static bool CanObserveDisconnected(TorrentInfo torrent, string state)
+        => torrent.Progress == 1 && torrent.AmountLeft == 0 && torrent.AddedOn > 0
+            && (SeedingService.IsStalledUploadState(state) || state.Equals("uploading", StringComparison.OrdinalIgnoreCase)
+                || state.Equals("seeding", StringComparison.OrdinalIgnoreCase))
+            && !torrent.SuperSeeding && !torrent.IsAutomationExcluded()
+            && torrent.ObservedConnectedSeeds == 0 && torrent.ObservedConnectedLeechers == 0
+            && torrent.UploadSpeed == 0 && torrent.ObservedUploaded is >= 0;
+
+    internal TimeSpan? ObserveDisconnected(TorrentInfo torrent, IReadOnlyList<TorrentTracker>? trackers, TimeSpan maximumGap,
+        string? stateOverride = null)
+    {
+        var key = Key(torrent.ClientInstanceId, torrent.Hash);
+        if (key == null) return null;
+        if (!CanObserveDisconnected(torrent, stateOverride ?? torrent.State) || trackers == null || MaintenanceRecovery.HealthyTracker(trackers))
+        {
+            _disconnected.TryRemove(key, out _);
+            return null;
+        }
+        var now = _time.GetUtcNow();
+        var uploaded = torrent.ObservedUploaded!.Value;
+        var observation = _disconnected.AddOrUpdate(key, _ => (torrent.AddedOn, uploaded, now, now), (_, previous) =>
+            previous.AddedOn == torrent.AddedOn && previous.Uploaded == uploaded && now >= previous.Last && now - previous.Last <= maximumGap
+                ? (torrent.AddedOn, uploaded, previous.Since, now)
+                : (torrent.AddedOn, uploaded, now, now));
+        return observation.Last - observation.Since;
+    }
 
     public void Evict(string? instanceName, params string?[] hashes)
     {
@@ -65,7 +111,10 @@ public sealed class StalledUploadTracker
         {
             var key = Key(instanceName, hash);
             if (key != null)
+            {
                 _since.TryRemove(key, out _);
+                _disconnected.TryRemove(key, out _);
+            }
         }
     }
 

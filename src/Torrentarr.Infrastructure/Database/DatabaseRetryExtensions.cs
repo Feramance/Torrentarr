@@ -44,7 +44,9 @@ public static class DatabaseRetryExtensions
 
         async Task<int> SaveAsync()
         {
+            var history = context is TorrentarrDbContext db ? WorkerHistory.CatalogChanges(db) : [];
             var count = await context.SaveChangesAsync(cancellationToken);
+            await WorkerHistory.RecordBatchAsync(history);
             foreach (var (entry, state) in changes)
             {
                 var identity = string.Join(", ", entry.Properties.Where(p => p.Metadata.Name is
@@ -69,36 +71,13 @@ public static class DatabaseRetryExtensions
                 restartCoordinator?.RecordDatabaseSuccess();
                 return result;
             }
-            catch (Exception ex) when (IsRetriable(ex) && attempt < maxAttempts - 1)
+            catch (Exception ex) when (IsBusy(ex) && attempt < maxAttempts - 1)
             {
-                restartCoordinator?.RecordDatabaseError();
-
                 var delay = TimeSpan.FromMilliseconds(500 * Math.Pow(2, attempt));
                 logger?.LogWarning(ex, "Database save retry {Attempt}/{Max}, waiting {Delay}ms",
                     attempt + 1, maxAttempts, delay.TotalMilliseconds);
                 await Task.Delay(delay, cancellationToken);
 
-                if (IsCorruption(ex) && context.Database.GetDbConnection() is SqliteConnection sqlite)
-                {
-                    try
-                    {
-                        await context.Database.CloseConnectionAsync();
-                        await using var conn = new SqliteConnection(sqlite.ConnectionString);
-                        await conn.OpenAsync(cancellationToken);
-                        await using var cmd = conn.CreateCommand();
-                        cmd.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
-                        await cmd.ExecuteNonQueryAsync(cancellationToken);
-                    }
-                    catch (Exception repairEx)
-                    {
-                        logger?.LogWarning(repairEx, "WAL checkpoint during DB retry failed");
-                    }
-                }
-            }
-            catch (Exception ex) when (IsRetriable(ex))
-            {
-                restartCoordinator?.RecordDatabaseError();
-                throw;
             }
         }
 
@@ -111,26 +90,14 @@ public static class DatabaseRetryExtensions
         while (current != null)
         {
             var msg = current.Message;
-            if (msg.Contains("disk image is malformed", StringComparison.OrdinalIgnoreCase)
-                || msg.Contains("database disk image is malformed", StringComparison.OrdinalIgnoreCase)
-                || msg.Contains("database corruption", StringComparison.OrdinalIgnoreCase)
-                || msg.Contains("malformed", StringComparison.OrdinalIgnoreCase))
+            if (current is SqliteException { SqliteErrorCode: 11 or 26 }
+                || msg.Contains("disk image is malformed", StringComparison.OrdinalIgnoreCase)
+                || msg.Contains("database corruption", StringComparison.OrdinalIgnoreCase))
                 return true;
             current = current.InnerException;
         }
         return false;
     }
 
-    private static bool IsRetriable(Exception error)
-    {
-        for (Exception? current = error; current != null; current = current.InnerException)
-            if (current is SqliteException sqlite && sqlite.SqliteErrorCode is 5 or 6
-                || current is DbUpdateException or SqliteException &&
-                (current.Message.Contains("database is locked", StringComparison.OrdinalIgnoreCase)
-                 || current.Message.Contains("disk I/O", StringComparison.OrdinalIgnoreCase)
-                 || current.Message.Contains("malformed", StringComparison.OrdinalIgnoreCase))) return true;
-        return false;
-    }
-
-    private static bool IsCorruption(Exception ex) => IsSqliteCorruption(ex);
+    private static bool IsBusy(Exception error) => SqliteWriteRetry.FindSqlite(error) is { SqliteErrorCode: 5 or 6 };
 }

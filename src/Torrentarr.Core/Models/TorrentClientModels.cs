@@ -15,7 +15,8 @@ public sealed record TorrentClientCapabilities(
     bool PerTorrentLimits,
     bool SuperSeeding,
     bool ResumeDataExport,
-    bool ContentDeletion)
+    bool ContentDeletion,
+    bool Reannounce = false)
 {
     public static TorrentClientCapabilities None { get; } = new(
         false, false, false, false, false, false, false, false, false, false, false);
@@ -31,11 +32,17 @@ public sealed record TorrentClientCapabilities(
         PerTorrentLimits: true,
         SuperSeeding: true,
         ResumeDataExport: false,
-        ContentDeletion: true);
+        ContentDeletion: true,
+        Reannounce: true);
 }
+
+public sealed record NativeShareLimits(double? Ratio, double? SeedingMinutes, double? InactiveMinutes, string? Mode, string? Action);
 
 public class TorrentClientCategory
 {
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public NativeShareLimits? ShareLimits { get; set; }
+
     [JsonProperty("name")]
     public string Name { get; set; } = "";
 

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using FluentAssertions;
 using Moq;
 using Torrentarr.Core.Configuration;
@@ -73,6 +74,51 @@ public class TorrentStatisticsSnapshotsTests
         var child = categories.Single(c => c.GetProperty("category").GetString() == "movies/4k");
         child.GetProperty("torrentCount").GetInt32().Should().Be(600);
         child.GetProperty("torrents").GetArrayLength().Should().Be(QbitOverviewBuilder.MaxTorrentsPerCategory);
+    }
+
+    [Fact]
+    public async Task TorrentOverview_SearchesAndPagesTheFullCategory_AndRetainsStaleRows()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Host = "fixture", ManagedCategories = ["movies", "movies/4k"], MatchSubcategories = true };
+        config.TorrentClients["two"] = new() { Host = "fixture", ManagedCategories = ["other"] };
+        var client = new Mock<ITorrentClient>();
+        var torrents = Enumerable.Range(0, 601)
+            .Reverse()
+            .Select(i => new TorrentInfo { Hash = $"{i:D4}", Name = "Movie", Category = "movies/4k", Tags = i == 0 ? "fixture-tag" : "" })
+            .ToList();
+        client.SetupSequence(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(torrents).ThrowsAsync(new IOException("Offline"));
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        var snapshots = new TorrentStatisticsSnapshots();
+
+        var summary = JsonSerializer.SerializeToElement(await QbitOverviewBuilder.BuildAsync(config, registry.Object,
+            "one", snapshots: snapshots, summaryOnly: true, search: "fixture-tag"));
+        var category = summary.GetProperty("categories").EnumerateArray().Should().ContainSingle().Which;
+        category.GetProperty("category").GetString().Should().Be("movies/4k");
+        category.GetProperty("torrentCount").GetInt32().Should().Be(1);
+        category.GetProperty("torrents").GetArrayLength().Should().Be(0);
+        summary.GetProperty("summaries")[0].GetProperty("torrentCount").GetInt32().Should().Be(601);
+        summary.GetProperty("matchingSummaries")[0].GetProperty("torrentCount").GetInt32().Should().Be(1);
+
+        var page = JsonSerializer.SerializeToElement(await QbitOverviewBuilder.BuildTorrentPageAsync(config, registry.Object, snapshots,
+            "one", "movies/4k", 11, 50, null, default));
+        page.GetProperty("torrents")[0].GetProperty("hash").GetString().Should().Be("0550");
+        page.GetProperty("total").GetInt32().Should().Be(601);
+        var search = JsonSerializer.SerializeToElement(await QbitOverviewBuilder.BuildTorrentPageAsync(config, registry.Object, snapshots,
+            "one", "movies/4k", 20, 50, "fixture-tag", default));
+        search.GetProperty("page").GetInt32().Should().Be(0);
+        search.GetProperty("torrents")[0].GetProperty("hash").GetString().Should().Be("0000");
+        var wrongClient = await QbitOverviewBuilder.BuildTorrentPageAsync(config, registry.Object, snapshots,
+            "two", "movies/4k", 0, 50, null, default);
+        wrongClient.Should().BeNull();
+
+        config.TorrentClients["one"].TorrentScanIntervalSeconds = 5;
+        var stale = JsonSerializer.SerializeToElement(await QbitOverviewBuilder.BuildTorrentPageAsync(config, registry.Object, snapshots,
+            "one", "movies/4k", 11, 50, null, default));
+        stale.GetProperty("torrents").GetArrayLength().Should().Be(50);
+        stale.GetProperty("observation").GetProperty("Error").GetString().Should().NotBeNullOrEmpty();
     }
 
 }

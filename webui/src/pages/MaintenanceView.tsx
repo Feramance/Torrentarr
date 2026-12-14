@@ -1,5 +1,9 @@
+import { EmptyState } from "../components/EmptyState";
+import { LoadingState, ViewError } from "../components/ViewFeedback";
 import type { MaintenanceSection } from "../config/settingsSections";
 import { BreakdownBar } from "../components/Statistics";
+import { CopyButton } from "../components/CopyButton";
+import { requestNavigateTab } from "../utils/navigateTab";
 import { useCallback, useEffect, useRef, useState, type JSX } from "react";
 import equal from "fast-deep-equal";
 import { get, set } from "lodash-es";
@@ -32,6 +36,7 @@ import {
 } from "../config/maintenanceOperations";
 import { useInterval } from "../hooks/useInterval";
 import { FieldGroup } from "./config/configFieldComponents";
+import { SettingsCardStatus } from "./config/ConfigOverviewCard";
 import { configureConfigFields, getClientFields } from "./config/configFields";
 import {
   buildSectionChanges,
@@ -45,6 +50,12 @@ import { validateFieldGroup } from "./config/configValidation";
 import { formatConfigSaveMessage } from "./config/configSaveResult";
 import type { FieldDefinition, ValidationError } from "./config/configTypes";
 
+const runOutcomeTone: Record<string, string> = {
+  success: "completed",
+  partial: "blocked",
+  failed: "failed",
+};
+
 const bytes = (value: number) =>
   value >= 1024 ** 3
     ? `${(value / 1024 ** 3).toFixed(1)} GiB`
@@ -52,9 +63,7 @@ const bytes = (value: number) =>
       ? `${(value / 1024 ** 2).toFixed(1)} MiB`
       : `${value.toLocaleString()} bytes`;
 const time = (value?: string | null) =>
-  value
-    ? new Date(value).toLocaleString(undefined, { timeZoneName: "short" })
-    : "—";
+  value ? new Date(value).toLocaleString() : "—";
 
 export function MaintenanceView({
   active = true,
@@ -83,6 +92,8 @@ export function MaintenanceView({
   const validationFocus = useRef<ValidationError | undefined>(undefined);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [reload, setReload] = useState(0);
   const [application, setApplication] =
     useState<ConfigurationApplicationStatus>();
   const [notice, setNotice] = useState("");
@@ -156,6 +167,7 @@ export function MaintenanceView({
     void Promise.all([getConfig(), getConfigSchema()])
       .then(([document, schema]) => {
         if (cancelled || dirtyRef.current) return;
+        setLoadError("");
         configureConfigFields(schema);
         setFields(
           getClientFields().filter(
@@ -181,14 +193,16 @@ export function MaintenanceView({
         setClientId(selected);
         setDraft(structuredClone(get(document, path, {}) as ConfigDocument));
       })
-      .catch((e) => setError(String(e)));
+      .catch((e) => {
+        if (!cancelled) setLoadError(String(e));
+      });
     void refresh().catch((e) => setError(String(e)));
     return () => {
       cancelled = true;
     };
     // Reload saved settings when returning, while preserving a pending draft.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, refresh]);
+  }, [active, refresh, reload]);
   useEffect(() => {
     pendingClient.current = requestedClient?.id;
     if (
@@ -363,7 +377,7 @@ export function MaintenanceView({
   return (
     <section aria-label="Maintenance" className="maintenance-workspace">
       <div className="maintenance-workspace__body">
-        <div className="actions manage-toolbar">
+        <div className="page-toolbar manage-toolbar">
           <div className="field">
             <label htmlFor="manage-client">Torrent client</label>
             <select
@@ -380,37 +394,54 @@ export function MaintenanceView({
               ))}
             </select>
           </div>
-          <button
-            className="btn primary"
-            disabled={!loaded || !clientId || !dirty || busy || running}
-            onClick={() => void save()}
-          >
-            Save settings
-          </button>
-          <button
-            className="btn"
-            disabled={!dirty || busy}
-            onClick={() => {
-              setDraft(
-                structuredClone(
-                  get(config, clientPath(clientId), {}) as ConfigDocument,
-                ),
-              );
-              setErrors([]);
-              setNotice("");
-            }}
-          >
-            Discard changes
-          </button>
+          {section !== "Recent Runs" && (
+            <>
+              <button
+                className="btn primary"
+                disabled={!loaded || !clientId || !dirty || busy || running}
+                onClick={() => void save()}
+              >
+                Save
+              </button>
+              <button
+                className="btn"
+                disabled={!dirty || busy}
+                onClick={() => {
+                  setDraft(
+                    structuredClone(
+                      get(config, clientPath(clientId), {}) as ConfigDocument,
+                    ),
+                  );
+                  setErrors([]);
+                  setNotice("");
+                }}
+              >
+                Discard changes
+              </button>
+            </>
+          )}
         </div>
-        {dirty && (
+        {dirty && section !== "Recent Runs" && (
           <p role="status">
             Unsaved settings. Save before checking or running tools.
           </p>
         )}
-        {!loaded && !error && <p>Loading settings…</p>}
-        {loaded && !clientId && <p>No torrent clients configured.</p>}
-        {error && <p role="alert">{error}</p>}
+        {!loaded && !loadError && (
+          <LoadingState>Loading settings…</LoadingState>
+        )}
+        {loadError && (
+          <ViewError
+            message={loadError}
+            onRetry={() => {
+              setLoadError("");
+              setReload((value) => value + 1);
+            }}
+          />
+        )}
+        {loaded && !clientId && (
+          <EmptyState title="No torrent clients configured." />
+        )}
+        {error && <ViewError message={error} />}
         {notice && <p role="status">{notice}</p>}
         {application && application.state !== "applied" && (
           <p role="status">
@@ -533,36 +564,80 @@ export function MaintenanceView({
                           item.clientInstanceId === clientId &&
                           item.operation === tool.operation,
                       );
-                      const latest = selectedHistory.find((run) =>
+                      const includesTool = (run: MaintenanceRunSummary) =>
                         run.operationResults?.some(
-                          (result) => result.operation === tool.operation,
-                        ),
-                      );
+                          (result) =>
+                            result.clientInstanceId === clientId &&
+                            result.operation === tool.operation,
+                        );
+                      const latest = selectedHistory.find(includesTool);
+                      const toolRunning =
+                        running &&
+                        status?.currentRun &&
+                        includesTool(status.currentRun);
                       return (
                         <section
                           className="config-section manage-tool"
                           key={tool.operation}
+                          aria-label={tool.title}
                         >
                           <header className="manage-tool-heading">
-                            <h2 className="config-section__heading">
-                              {tool.title}
-                            </h2>
-                            <span className="manage-tool-status hint">
-                              {operationStatus?.enabled
-                                ? "Enabled"
-                                : "Disabled"}{" "}
-                              ·{" "}
-                              {operationStatus?.executionMode === "automatic"
-                                ? "Automatic"
-                                : "Manual"}{" "}
-                              · {latest?.result ?? "Not run"}
-                              {dirty ? " · unsaved settings" : ""}
-                            </span>
-                            <span className="manage-tool-purpose hint">
+                            <div>
+                              <h2 className="config-section__heading">
+                                {tool.title}
+                              </h2>
+                              <div className="manage-tool-meta">
+                                <SettingsCardStatus
+                                  label={
+                                    operationStatus
+                                      ? operationStatus.enabled
+                                        ? "Enabled"
+                                        : "Disabled"
+                                      : "Status unavailable"
+                                  }
+                                  tone={
+                                    operationStatus?.enabled ? "ok" : "neutral"
+                                  }
+                                />
+                                {toolRunning && (
+                                  <SettingsCardStatus
+                                    label="Running"
+                                    tone="ok"
+                                  />
+                                )}
+                                {dirty && (
+                                  <span className="config-overview-dirty">
+                                    Unsaved settings
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <dl className="settings-card-facts">
+                              <div>
+                                <dt>Execution mode</dt>
+                                <dd>
+                                  {operationStatus
+                                    ? operationStatus.executionMode ===
+                                      "automatic"
+                                      ? "Automatic"
+                                      : "Manual"
+                                    : "—"}
+                                </dd>
+                              </div>
+                              <div>
+                                <dt>Last result</dt>
+                                <dd>{latest?.result ?? "Not run"}</dd>
+                              </div>
+                              <div>
+                                <dt>Next run</dt>
+                                <dd>{time(operationStatus?.nextRun)}</dd>
+                              </div>
+                            </dl>
+                            <p className="manage-tool-purpose hint">
                               {tool.description}
-                            </span>
+                            </p>
                           </header>
-                          <div className="config-section__body">
+                          <div className="config-section__body section-stack">
                             {renderFields(essential, null)}
                             {mode === "automatic" && (
                               <p className="hint">
@@ -571,17 +646,16 @@ export function MaintenanceView({
                               </p>
                             )}
                             {renderFields(advanced, "Advanced")}
-                            <button
-                              type="button"
-                              className="btn ghost"
-                              onClick={() =>
-                                onSectionChange?.("Shared Settings")
-                              }
-                            >
-                              Shared settings
-                            </button>
-                            <p>Next run: {time(operationStatus?.nextRun)}</p>
                             <div className="actions">
+                              <button
+                                type="button"
+                                className="btn ghost"
+                                onClick={() =>
+                                  onSectionChange?.("Shared Settings")
+                                }
+                              >
+                                Shared settings
+                              </button>
                               <button
                                 className="btn"
                                 disabled={
@@ -820,22 +894,17 @@ export function MaintenanceView({
               />
             )}
             {!selectedHistory.length ? (
-              <p>No runs yet.</p>
+              <EmptyState title="No runs yet." />
             ) : (
-              <div className="table-wrap">
-                <table
-                  style={{
-                    width: "100%",
-                    minWidth: "780px",
-                    tableLayout: "fixed",
-                  }}
-                >
+              <div className="history-table-wrap">
+                <table className="history-table maintenance-runs-table">
                   <colgroup>
                     <col style={{ width: "16%" }} />
                     <col style={{ width: "10%" }} />
                     <col style={{ width: "12%" }} />
                     <col style={{ width: "12%" }} />
-                    <col style={{ width: "50%" }} />
+                    <col />
+                    <col className="maintenance-runs-controls" />
                   </colgroup>
                   <thead>
                     <tr>
@@ -844,6 +913,9 @@ export function MaintenanceView({
                       <th>Recycled</th>
                       <th>Reclaimed</th>
                       <th>Details</th>
+                      <th className="history-row-actions" scope="col">
+                        Actions
+                      </th>
                     </tr>
                   </thead>
                   <tbody>
@@ -853,7 +925,11 @@ export function MaintenanceView({
                           {time(run.startedAt)}
                         </td>
                         <td style={{ overflowWrap: "anywhere" }}>
-                          {run.result}
+                          <span
+                            className={`history-outcome history-outcome--${runOutcomeTone[run.result] ?? "unknown"}`}
+                          >
+                            {run.result}
+                          </span>
                         </td>
                         <td>{bytes(run.bytesMoved)}</td>
                         <td>{bytes(run.bytesReclaimed ?? 0)}</td>
@@ -886,6 +962,32 @@ export function MaintenanceView({
                           ) : (
                             `${run.applied} applied, ${run.skipped} skipped, ${run.failed} failed`
                           )}
+                        </td>
+                        <td className="history-row-actions">
+                          <div className="maintenance-run-actions">
+                            {/^[0-9a-f]{32}$/.test(run.runId) && (
+                              <button
+                                type="button"
+                                className="btn ghost small"
+                                onClick={() =>
+                                  requestNavigateTab({
+                                    tab: "logs",
+                                    relatedLogs: {
+                                      stream: "all",
+                                      runId: run.runId,
+                                      startedAt: run.startedAt,
+                                    },
+                                  })
+                                }
+                              >
+                                View related logs
+                              </button>
+                            )}
+                            <CopyButton
+                              label="Copy details"
+                              text={`Maintenance run ${run.runId}\n${run.startedAt}\n${run.result}: ${run.applied} applied, ${run.skipped} skipped, ${run.failed} failed`}
+                            />
+                          </div>
                         </td>
                       </tr>
                     ))}

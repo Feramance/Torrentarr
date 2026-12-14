@@ -672,6 +672,22 @@ EOF
 Use `torrentarr --backup-database` to create a consistent SQLite backup. Store
 backup copies separately from the live database.
 
+For the repository's Compose deployment, the user systemd units under
+`scripts/torrentarr-db-backup.*` call the online backup CLI daily at 03:17
+Europe/Berlin and keep the latest 14 successful daily snapshots in
+`.config/backups`. Install the units into `~/.config/systemd/user`, update
+`ExecStart` if the checkout is elsewhere, and enable the timer with
+`systemctl --user enable --now torrentarr-db-backup.timer`. Check the first
+run with `systemctl --user start torrentarr-db-backup.service` and inspect
+its output with `journalctl --user -u torrentarr-db-backup.service`.
+
+The host runs a passive checkpoint every five minutes and an hourly SQLite
+quick check. The WAL backlog issue tracks sustained uncheckpointed frames.
+During contention, use the operation, instance, process ID, SQLite code and
+timing in Logs to distinguish write retries from a failed integrity check.
+Reserve forced checkpoints, vacuuming and repairs for a window with all
+processes using the database stopped.
+
 ### Manual Backups
 
 === "Simple Copy"

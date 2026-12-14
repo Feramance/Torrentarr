@@ -79,9 +79,11 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AutoDeleteOn_ZeroValidMedia_RequiresProtectedRemoval(bool allowed)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task AutoDeleteOn_ZeroValidMedia_RequiresProtectedRemoval(bool allowed, bool inspectionUnavailable)
     {
         var dir = Path.Combine(Path.GetTempPath(), "torrentarr-ad-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -92,14 +94,12 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
                 dir,
                 It.IsAny<CancellationToken>(),
                 It.IsAny<IReadOnlyCollection<string>?>()))
-            .ReturnsAsync(new DirectoryValidationResult { DirectoryPath = dir, ValidFiles = 0 });
+            .ReturnsAsync(new DirectoryValidationResult { DirectoryPath = dir, ValidFiles = 0, Failure = inspectionUnavailable ? FailureDiagnostics.Create("ffprobe", "validate media", "probe-execution") : null });
 
         var import = new Mock<IArrImportService>();
-        import.Setup(i => i.BlocklistAndReSearchAsync("abc", "movies", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(true);
 
         var deletion = new Mock<ISafeDeletionService>();
-        deletion.Setup(d => d.RemoveTorrentAsync(It.IsAny<string>(), "abc", true, It.IsAny<CancellationToken>()))
+        deletion.Setup(d => d.RemovePostImportTorrentAsync(It.Is<TorrentInfo>(torrent => torrent.Hash == "abc"), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new SafeDeletionResult(allowed, true, 0));
         var processor = CreateProcessor(import.Object, media.Object, deletion.Object);
 
@@ -109,7 +109,7 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
             dir,
             CancellationToken.None);
 
-        import.Verify(i => i.BlocklistAndReSearchAsync("abc", "movies", It.IsAny<CancellationToken>()), allowed ? Times.Once() : Times.Never());
+        import.Verify(i => i.ProcessStalledBlocklistAsync(It.Is<TorrentInfo>(torrent => torrent.Hash == "abc"), "movies", true, It.IsAny<CancellationToken>()), allowed ? Times.Once() : Times.Never());
         Directory.Exists(dir).Should().BeTrue("the protected deletion service owns content removal");
         Directory.Delete(dir, true);
     }

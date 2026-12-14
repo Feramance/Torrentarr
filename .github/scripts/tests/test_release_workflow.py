@@ -125,8 +125,11 @@ esac
                         "src/Torrentarr.Core/Configuration/ConfigurationLoader.cs", "config.example.toml"]
         loader = (ROOT / schema_files[1]).read_text()
         self.assertIn(f'ReleaseConfigVersion = "{major}.{minor}.{patch}";', loader)
-        schema_floor = re.search(r'TrackerProtectionSchemaVersion = new\((\d+), (\d+), (\d+)\);', loader)
-        schema = ".".join(map(str, max((major, minor, patch), tuple(map(int, schema_floor.groups())))))
+        # The expected config schema version comes only from the release version bumped here.
+        # Migrations must not pin their own schema version.
+        self.assertIn("Version.Parse(ReleaseConfigVersion)", loader)
+        self.assertNotIn("Migration.SchemaVersion", loader)
+        schema = f"{major}.{minor}.{patch}"
         self.assertIn("ConfigVersion { get; set; } = ConfigurationLoader.ExpectedConfigVersion;",
                       (ROOT / schema_files[0]).read_text())
         self.assertIn(f'ConfigVersion = "{schema}"', (ROOT / schema_files[2]).read_text())
@@ -157,7 +160,7 @@ esac
                     text = (destination / filename).read_text()
                     if filename == schema_files[1]:
                         self.assertIn(f'ReleaseConfigVersion = "{version.split("-")[0]}";', text)
-                        self.assertIn(schema_floor.group(), text)
+                        self.assertNotIn("Migration.SchemaVersion", text)
                     else:
                         self.assertIn(version, text)
                 # The schema generator synchronizes the example after the release version bump.

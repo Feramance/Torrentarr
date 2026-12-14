@@ -1,3 +1,4 @@
+import { LoadingState, ViewError } from "../components/ViewFeedback";
 import type { InstanceSelectionProps } from "../hooks/useInstanceSelection";
 import { useEffect, useState, type JSX } from "react";
 import { ArrCatalogShell } from "./arrCatalog/ArrCatalogShell";
@@ -51,6 +52,7 @@ export function ArrCatalogView({
   } | null>(null);
 
   const [error, setError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let cancelled = false;
     setError(false);
@@ -66,18 +68,29 @@ export function ArrCatalogView({
     return () => {
       cancelled = true;
     };
-  }, [kind]);
+  }, [kind, attempt]);
 
-  if (error)
+  if (error) {
     return (
-      <div role="alert">
-        Unable to load catalog.{" "}
-        <button onClick={() => window.location.reload()}>Reload</button>
-      </div>
+      <>
+        <ViewError
+          message="Unable to load catalog."
+          onRetry={() => setAttempt((value) => value + 1)}
+        />
+        {attempt > 0 && (
+          <button
+            className="btn ghost"
+            type="button"
+            onClick={() => window.location.reload()}
+          >
+            Reload page
+          </button>
+        )}
+      </>
     );
-  if (!loaded || loaded.kind !== kind) {
-    return <div className="hint">Loading catalog…</div>;
   }
+  if (!loaded || loaded.kind !== kind)
+    return <LoadingState>Loading catalog…</LoadingState>;
 
   return (
     <ArrCatalogShell

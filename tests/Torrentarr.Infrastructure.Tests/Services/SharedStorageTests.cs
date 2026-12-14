@@ -34,10 +34,20 @@ public sealed class SharedStorageTests : IDisposable
         _disks[root] = new(disk, 1000, 100);
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        var torrent = new TorrentInfo
+        {
+            Hash = id,
+            SavePath = root,
+            Category = category,
+            State = state,
+            AmountLeft = remaining,
+            Tags = state == "pausedDL" ? "qBitrr-free_space_paused" : "",
+            AddedOn = _clients.Count
+        };
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new() { Hash = id, SavePath = root, Category = category, State = state, AmountLeft = remaining,
-                Tags = state == "pausedDL" ? "qBitrr-free_space_paused" : "", AddedOn = _clients.Count }]);
-        client.Setup(c => c.GetTagsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(["qBitrr-free_space_paused"]);
+            .ReturnsAsync([torrent]);
+        client.Setup(c => c.GetTorrentAsync(id, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        client.Setup(c => c.GetTagsAsync(It.IsAny<CancellationToken>())).ReturnsAsync([TorrentTags.FreeSpacePaused]);
         client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         client.Setup(c => c.PauseTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
@@ -114,6 +124,8 @@ public sealed class SharedStorageTests : IDisposable
         _disks[Root("one")] = new("shared", 1000, 149);
         (await Process()).Resumed.Should().Be(0);
         _disks[Root("one")] = new("shared", 1000, 150);
+        (await Process()).Resumed.Should().Be(0);
+        _disks[Root("one")] = new("shared", 1000, 151);
         (await Process()).Resumed.Should().Be(1);
         client.Verify(c => c.PauseTorrentAsync("one", It.IsAny<CancellationToken>()), Times.Once);
         client.Verify(c => c.ResumeTorrentAsync("one", It.IsAny<CancellationToken>()), Times.Once);
@@ -177,8 +189,9 @@ public sealed class SharedStorageTests : IDisposable
         _config.TorrentClients["one"].Maintenance.PathMappings = [new() { ClientPath = "/remote", LocalPath = Root("one") }];
         var nested = Path.Combine(Root("one"), "nested");
         _config.TorrentClients["one"].FreeSpace.Add(new() { Path = nested, Enabled = true, Limit = "10" });
-        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new() { Hash = "nested", SavePath = "/remote/nested", Category = "movies", State = "downloading", AmountLeft = 1 }]);
+        var torrent = new TorrentInfo { Hash = "nested", SavePath = "/remote/nested", Category = "movies", State = "downloading", AmountLeft = 1 };
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         (await Process()).Paused.Should().Be(1); // The nested monitor is unavailable, despite its healthy parent.
     }
 

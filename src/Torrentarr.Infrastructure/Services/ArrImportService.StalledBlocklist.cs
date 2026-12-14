@@ -1,0 +1,316 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Newtonsoft.Json;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.Database;
+
+namespace Torrentarr.Infrastructure.Services;
+
+public partial class ArrImportService
+{
+    private sealed record StalledQueueAction(string Arr, string Server, string Category, long AddedOn,
+        string ClientEndpoint, string Client, string Hash, string TorrentCategory, int[] Rows, SearchCandidate[] Candidates, bool Replace, string Stage,
+        string? ContentPath = null, bool RequireStall = true, int? InFlightRow = null, int[]? ConfirmedRows = null, Dictionary<int, string>? QueueEvidence = null, string? ActionId = null);
+
+    private static string StalledQueueKey(TorrentInfo torrent) =>
+        MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "stalled-queue");
+
+    public Task PrepareStalledBlocklistAsync(TorrentInfo torrent, string category, CancellationToken ct = default) =>
+        PrepareQueueBlocklistAsync(torrent, category, requireStall: true, ct);
+
+    public Task PreparePostImportBlocklistAsync(TorrentInfo torrent, string category, CancellationToken ct = default) =>
+        PrepareQueueBlocklistAsync(torrent, category, requireStall: false, ct);
+
+    private async Task PrepareQueueBlocklistAsync(TorrentInfo torrent, string category, bool requireStall, CancellationToken ct)
+    {
+        if (!_dbContext.Database.IsSqlite() || torrent.AddedOn <= 0) return;
+        using var configuration = _config.BeginOperation();
+        if (_config.Revision != _config.LatestRevision) return;
+        var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
+        if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr) || requireStall && FailedTorrentRouting.Enabled(arr))
+            return;
+
+        try
+        {
+            var key = StalledQueueKey(torrent);
+            var prior = await ReadParkingReceiptAsync(key, ct);
+            var old = prior == null ? null : JsonConvert.DeserializeObject<StalledQueueAction>(prior);
+            if (old?.AddedOn == torrent.AddedOn
+                && (old.Stage != "prepared" || old.InFlightRow.HasValue || old.ConfirmedRows is { Length: > 0 })) return;
+
+            using var queue = OpenParkingQueue(arr, allowSeriesFallback: true);
+            var (rows, current, otherRows) = await ReadOwnedQueueAsync(queue, torrent, removed: false, ct);
+            VerifyQueueBlocklistState(torrent, arr, current!, requireStall);
+            var endpoint = ParkingClientIdentity(_config.GetTorrentClient(torrent.ClientInstanceId)!);
+            if (rows.Length == 0)
+            {
+                if (otherRows) throw new IOException("The Arr output path does not match the torrent's payload.");
+                return;
+            }
+            var candidates = rows.SelectMany(row => row.Candidates).DistinctBy(candidate => (candidate.ArrId, candidate.SeriesId)).ToArray();
+            if (rows.Any(row => row.Id <= 0 || arr.ReSearch && row.Candidates.Length == 0)
+                || rows.Select(row => row.Id).Distinct().Count() != rows.Length
+                || arr.ReSearch && candidates.Count(candidate => candidate.ArrId == 0) > 1)
+                throw new IOException("The Arr queue does not provide complete row or replacement identity.");
+            var action = new StalledQueueAction(instance, ArrActivityTracking.ServerKey(arr),
+                category, torrent.AddedOn, endpoint, torrent.ClientInstanceId, torrent.Hash, torrent.Category, rows.Select(row => row.Id).Distinct().ToArray(),
+                candidates, arr.ReSearch, "prepared", QueuePayloadPath(torrent.ContentPath), requireStall,
+                QueueEvidence: rows.ToDictionary(row => row.Id, QueueRowEvidence),
+                ActionId: (old?.AddedOn == torrent.AddedOn ? old.ActionId : null) ?? Guid.NewGuid().ToString("N"));
+            await WriteStalledQueueActionAsync(key, action, prior, ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await ReportStalledQueueHoldAsync(torrent, category, ex, ct);
+        }
+    }
+
+    public async Task ProcessStalledBlocklistAsync(TorrentInfo torrent, string category, bool removed, CancellationToken ct = default)
+    {
+        if (!_dbContext.Database.IsSqlite()) return;
+        if (!removed && HasExplicitOrAvailableStall(torrent, category))
+            await PrepareStalledBlocklistAsync(torrent, category, ct);
+        var key = StalledQueueKey(torrent);
+        try
+        {
+            using var configuration = _config.BeginOperation();
+            using var processing = ConfigMutationGuard.EnterProcessing();
+            if (_config.Revision != _config.LatestRevision) return;
+            if (!FreeSpacePauseGuard.TryEnter(_dbContext, torrent, out var pauseLease)) return;
+            using var locked = pauseLease;
+            var raw = await ReadParkingReceiptAsync(key, ct);
+            var action = raw == null ? null : JsonConvert.DeserializeObject<StalledQueueAction>(raw);
+            if (action == null || action.AddedOn != torrent.AddedOn || action.Stage == "done") return;
+            if (action.ContentPath == null || action.QueueEvidence == null || action.Stage is "attempted" or "removed-attempted")
+                throw new IOException("The saved queue action predates verified payload paths or has an uncertain blocklist result.");
+            if (!_config.ArrInstances.TryGetValue(action.Arr, out var arr) || action.Server != ArrActivityTracking.ServerKey(arr)
+                || !CategoryPathHelper.CategoryEquals(action.Category, category) || !CategoryPathHelper.CategoryEquals(arr.Category, category))
+                throw new IOException("The Arr instance or category changed after queue verification.");
+            var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
+            if (settings == null || action.ClientEndpoint != ParkingClientIdentity(settings)
+                || action.ContentPath != QueuePayloadPath(torrent.ContentPath))
+                throw new IOException("The owning torrent client or payload changed after queue verification.");
+            if (action.RequireStall && FailedTorrentRouting.Enabled(arr)) return;
+
+            if (removed && action.Stage != "removed")
+            {
+                action = action with { Stage = "removed" };
+                if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;
+                raw = JsonConvert.SerializeObject(action);
+            }
+            removed |= action.Stage is "removing" or "removed";
+            if (!removed && (!action.RequireStall || !arr.Torrent.ReSearchStalled)) return;
+            using var queue = OpenParkingQueue(arr, allowSeriesFallback: true);
+            while (true)
+            {
+                var (rows, current, _) = await ReadOwnedQueueAsync(queue, torrent, removed, ct);
+                if (!removed) VerifyQueueBlocklistState(torrent, arr, current!, action.RequireStall);
+                if (action.InFlightRow.HasValue)
+                    throw new IOException("An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.");
+                var confirmed = action.ConfirmedRows ?? [];
+                if (rows.Any(row => !action.QueueEvidence.TryGetValue(row.Id, out var savedRow)
+                        || savedRow != QueueRowEvidence(row) || confirmed.Contains(row.Id))
+                    || action.Rows.Except(confirmed).Except(rows.Select(row => row.Id)).Any())
+                    throw new IOException("The verified Arr queue rows changed before blocklisting could be confirmed.");
+                if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
+
+                if (removed && action.Stage != "removed")
+                {
+                    action = action with { Stage = "removed" };
+                    if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;
+                    raw = JsonConvert.SerializeObject(action);
+                }
+                if (rows.Length == 0) break;
+
+                var row = rows[0];
+                action = action with { InFlightRow = row.Id };
+                if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;
+                raw = JsonConvert.SerializeObject(action);
+                try
+                {
+                    if (!await queue.Remove(row.Id, true, ct))
+                        throw new IOException("Arr did not confirm the queue-only blocklist.");
+                }
+                catch (ApiClients.Arr.ArrApiException ex) when (ex.StatusCode is
+                    System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                {
+                    await WriteStalledQueueActionAsync(key, action with { InFlightRow = null }, raw, ct);
+                    throw;
+                }
+                action = action with { InFlightRow = null, ConfirmedRows = [.. confirmed, row.Id] };
+                if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;
+                raw = JsonConvert.SerializeObject(action);
+            }
+
+            await using var transaction = await _dbContext.Database.BeginTransactionAsync(ct);
+            action = action with { Stage = "done", ActionId = action.ActionId ?? Guid.NewGuid().ToString("N") };
+            if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;
+            if (action.Replace && arr.ReSearch)
+                await SonarrRetryQueue.EnqueueVerifiedAsync(_dbContext, action.Arr, torrent.Hash, action.ActionId,
+                    action.Server, action.Category, action.Candidates, ct);
+            await transaction.CommitAsync(ct);
+            if (_issues != null) await _issues.ResolveAsync(StalledQueueIssue(torrent, category), ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await ReportStalledQueueHoldAsync(torrent, category, ex, ct);
+        }
+    }
+
+    private async Task ReconcileRemovedStalledBlocklistsAsync(string category, CancellationToken ct)
+    {
+        if (!_dbContext.Database.IsSqlite()) return;
+        var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
+        if (instance == null) return;
+        var cursorKey = MaintenancePersistence.Key("", "", $"cursor:stalled-queue:{instance.ToUpperInvariant()}");
+        var cursor = MaintenancePersistence.Read<ScanCursor>(_dbContext, cursorKey);
+        var rows = await _dbContext.MaintenanceState.FromSqlInterpolated($"""
+            SELECT Key, Data FROM torrentarr_maintenance_state
+            WHERE Key LIKE '%|stalled-queue'
+              AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Arr') END = {instance}
+              AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END IN ('removing', 'removed', 'removed-attempted')
+            ORDER BY CASE WHEN Key > {cursor.Position} THEN 0 ELSE 1 END, Key LIMIT 25
+            """).AsNoTracking().ToListAsync(ct);
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(TimeSpan.FromSeconds(15));
+        try
+        {
+            foreach (var row in rows)
+            {
+                if (_config.Revision != _config.LatestRevision) return;
+                cursor.Position = row.Key;
+                var action = JsonConvert.DeserializeObject<StalledQueueAction>(row.Data)!;
+                await ProcessStalledBlocklistAsync(new TorrentInfo
+                {
+                    Hash = action.Hash,
+                    ClientInstanceId = action.Client,
+                    AddedOn = action.AddedOn,
+                    Category = action.TorrentCategory,
+                    ContentPath = action.ContentPath ?? ""
+                }, category, removed: false, budget.Token);
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+        if (rows.Count > 0 && _config.Revision == _config.LatestRevision)
+            MaintenancePersistence.Write(_dbContext, cursorKey, cursor);
+    }
+
+    private bool HasExplicitOrAvailableStall(TorrentInfo torrent, string category)
+    {
+        var owner = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
+        return owner != null && _config.ArrInstances.TryGetValue(owner, out var arr)
+            && (TorrentProcessor.HasExplicitStalledState(torrent) || TorrentProcessor.AvailabilityIndicatesStall(torrent, arr));
+    }
+
+    private static string QueueRowEvidence(ParkingQueueRow row) =>
+        string.Join("|", row.Candidates.Select(candidate => $"{candidate.Type}:{candidate.ArrId}:{candidate.SeriesId}:{candidate.AuthorId}")
+            .Distinct().Order(StringComparer.Ordinal));
+
+    private static string? QueuePayloadPath(string? path)
+    {
+        if (string.IsNullOrEmpty(path)) return null;
+        var key = path.StartsWith('/') && !path.StartsWith("//", StringComparison.Ordinal)
+            ? path.TrimEnd('/') : ClientPathKey(path);
+        if (key.Length == 0 || !key.StartsWith('/') && !(key.Length > 2 && char.IsAsciiLetter(key[0]) && key[1..3] == ":/")
+            || key.Split('/').Any(part => part is "." or "..")) return null;
+        return key;
+    }
+
+    private async Task<ParkingQueueRow[]> ReadOwnedQueueRowsAsync(ParkingQueue queue, TorrentInfo expected,
+        bool removed, CancellationToken ct) => (await ReadOwnedQueueAsync(queue, expected, removed, ct)).Rows;
+
+    private async Task<(ParkingQueueRow[] Rows, TorrentInfo? Current, bool OtherRows)> ReadOwnedQueueAsync(
+        ParkingQueue queue, TorrentInfo expected, bool removed, CancellationToken ct)
+    {
+        var path = QueuePayloadPath(expected.ContentPath) ?? throw new IOException("The torrent has no verifiable full content path.");
+        var queueRows = (await queue.Read(ct)).Where(row => HashMatches(row.Hash, expected.Hash)).ToArray();
+        if (queueRows.Any(row => QueuePayloadPath(row.OutputPath) == null))
+            throw new IOException("An Arr queue row for this hash has no verifiable full output path.");
+
+        TorrentInfo? current = null;
+        var foundOwner = false;
+        foreach (var (id, settings) in _config.GetAllTorrentClients())
+        {
+            var owner = id.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase);
+            if (!owner && (string.IsNullOrWhiteSpace(settings.Host) || settings.Host == "CHANGE_ME")) continue;
+            var client = settings.Disabled ? null : _qbitManager.GetClient(id);
+            if (client == null) throw new IOException("A relevant torrent client inventory is unavailable.");
+            var copy = await client.GetTorrentAsync(expected.Hash, ct);
+            if (!owner)
+            {
+                if (copy != null && (QueuePayloadPath(copy.ContentPath) is not { } otherPath || otherPath == path))
+                    throw new IOException("More than one torrent client can own the Arr queue row.");
+                continue;
+            }
+
+            foundOwner = true;
+            current = copy;
+            if (removed ? copy != null : copy == null || copy.AddedOn != expected.AddedOn
+                || QueuePayloadPath(copy.ContentPath) != path || !CategoryPathHelper.CategoryEquals(copy.Category, expected.Category)
+                || copy.IsAutomationExcluded())
+                throw new IOException("The original torrent incarnation could not be verified.");
+            if (current != null) current.ClientInstanceId = id;
+        }
+        if (!foundOwner) throw new IOException("No configured client owns the torrent.");
+        var owned = queueRows.Where(row => QueuePayloadPath(row.OutputPath) == path).ToArray();
+        return (owned, current, owned.Length != queueRows.Length);
+    }
+
+    private void VerifyQueueBlocklistState(TorrentInfo expected, ArrInstanceConfig arr, TorrentInfo current, bool requireStall)
+    {
+        if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current))
+            throw new IOException("The torrent moved outside the verified Arr category.");
+        var pause = FreeSpacePauseGuard.Read(_dbContext, current);
+        var scanInterval = _config.GetTorrentClient(expected.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30;
+        var (stalledDelay, _) = TorrentProcessor.ResolveStalledSettings(_config, current, arr);
+        if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current, pause)
+            || requireStall && (!FreeSpacePauseGuard.StallObservationIsCurrent(expected, pause, scanInterval, stalledDelay)
+                || !TorrentProcessor.HasExplicitStalledState(current) && !TorrentProcessor.AvailabilityIndicatesStall(current, arr)))
+            throw new IOException("The torrent recovered or was paused for free space.");
+    }
+
+    internal static async Task RecordStalledDeletionAsync(TorrentarrDbContext db, TorrentInfo torrent,
+        TorrentClientInstanceConfig settings, bool requireStall, bool rejected, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlite() || QueuePayloadPath(torrent.ContentPath) is not { } path) return;
+        var key = StalledQueueKey(torrent);
+        var from = rejected ? "removing" : "prepared";
+        var to = rejected ? "prepared" : "removing";
+        var endpoint = ParkingClientIdentity(settings);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE torrentarr_maintenance_state SET Data=json_set(Data, '$.Stage', {to})
+            WHERE Key={key} AND json_valid(Data) AND json_extract(Data, '$.Stage')={from}
+                AND json_extract(Data, '$.AddedOn')={torrent.AddedOn}
+                AND json_extract(Data, '$.ClientEndpoint')={endpoint} AND json_extract(Data, '$.ContentPath')={path}
+                AND json_extract(Data, '$.TorrentCategory')={torrent.Category}
+                AND json_extract(Data, '$.RequireStall')={(requireStall ? 1 : 0)}
+            """, ct);
+    }
+
+    private async Task<bool> WriteStalledQueueActionAsync(string key, StalledQueueAction action, string? prior, CancellationToken ct)
+    {
+        var data = JsonConvert.SerializeObject(action);
+        return (prior == null
+            ? await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {data}) ON CONFLICT(Key) DO NOTHING
+                """, ct)
+            : await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={key} AND Data={prior}
+                """, ct)) == 1;
+    }
+
+    private OperationalIssueReport StalledQueueIssue(TorrentInfo torrent, string category) => new(
+        "import.stalled-blocklist", "automation", "Stalled torrent blocklisting is held",
+        "Torrentarr could not verify the Arr queue action.", "Check Arr queue ownership and torrent-client connectivity.",
+        ArrInstance: CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "",
+        ClientInstance: torrent.ClientInstanceId, SubjectType: "torrent", SubjectId: torrent.Hash);
+
+    private async Task ReportStalledQueueHoldAsync(TorrentInfo torrent, string category, Exception error, CancellationToken ct)
+    {
+        var reason = DiagnosticText.Error(error);
+        _logger.LogWarning("Stalled blocklist held for {Client}/{Hash}: {Reason}", torrent.ClientInstanceId, torrent.Hash, reason);
+        if (_issues != null) await _issues.ReportAsync(StalledQueueIssue(torrent, category).WithEvidence(reason), ct);
+    }
+}

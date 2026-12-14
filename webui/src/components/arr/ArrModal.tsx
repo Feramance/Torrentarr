@@ -1,22 +1,18 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import type { JSX } from "react";
 import { createPortal } from "react-dom";
-import { IconImage } from "../IconImage";
-import CloseIcon from "../../icons/close.svg";
 import { safeClick, useSafeBackdropClose } from "../../utils/safeClick";
 
 interface ArrModalProps {
   title: string;
   children: ReactNode;
   onClose: () => void;
-  maxWidth?: number;
 }
 
 export function ArrModal({
   title,
   children,
   onClose,
-  maxWidth = 560,
 }: ArrModalProps): JSX.Element {
   const backdropHandlers = useSafeBackdropClose(onClose);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -34,15 +30,22 @@ export function ArrModal({
       onPointerUp={backdropHandlers.onPointerUp}
     >
       <div
-        className="modal"
+        className="modal arr-detail-modal"
         ref={dialogRef}
         onKeyDown={(event) => {
           if (event.key === "Escape") {
             event.preventDefault();
             onClose();
           } else if (event.key === "Tab") {
-            const controls = event.currentTarget.querySelectorAll<HTMLElement>(
-              'button:not([disabled]), a[href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]',
+            const controls = Array.from(
+              event.currentTarget.querySelectorAll<HTMLElement>(
+                'button:not([disabled]), a[href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), details > summary:first-of-type, [tabindex="0"]',
+              ),
+            ).filter(
+              (control) =>
+                !control.closest(
+                  "details:not([open]) > :not(summary:first-of-type), [hidden], [inert]",
+                ),
             );
             const first = controls[0];
             const last = controls[controls.length - 1];
@@ -55,7 +58,6 @@ export function ArrModal({
             }
           }
         }}
-        style={{ maxWidth }}
         role="dialog"
         aria-modal="true"
         aria-labelledby="arr-modal-title"
@@ -69,7 +71,7 @@ export function ArrModal({
             onClick={safeClick(onClose)}
             aria-label="Close"
           >
-            <IconImage src={CloseIcon} />
+            Close
           </button>
         </div>
         <div className="modal-body">{children}</div>

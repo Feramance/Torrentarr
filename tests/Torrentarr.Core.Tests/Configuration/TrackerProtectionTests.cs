@@ -37,7 +37,7 @@ public class TrackerProtectionTests
         => TrackerProtectionEvaluator.Evaluate(Torrent(), new() { Policy = "onlyencodes", AllowClientRatioClearance = true }, Observation(hours), Now, true).State.Should().Be(expected);
 
     [Theory]
-    [InlineData(0.1, "eligible")]
+    [InlineData(0.1, "protected")]
     [InlineData(0.1001, "protected")]
     [InlineData(0.55, "protected")]
     public void OnlyEncodes_PartialsCannotClearOnRatioOrTime(double progress, string expected)
@@ -77,6 +77,7 @@ public class TrackerProtectionTests
         var torrent = Torrent(.55); torrent.AddedOn = Now.AddDays(-10).ToUnixTimeSeconds();
         var decision = TrackerProtectionEvaluator.Evaluate(torrent, new() { Policy = "onlyencodes" }, Observation(0), Now, true);
         decision.State.Should().Be("protected"); decision.DeadlineRisk.Should().Be("unachievable");
+        decision.DeadlineMissed.Should().BeTrue();
     }
 
     [Fact]
@@ -85,8 +86,12 @@ public class TrackerProtectionTests
         var torrent = Torrent(); torrent.AddedOn = Now.AddHours(-100).ToUnixTimeSeconds();
         var decision = TrackerProtectionEvaluator.Evaluate(torrent, new() { Policy = "onlyencodes" }, Observation(12, torrent), Now, true);
         decision.LatestRecoveryStart.Should().Be(Now.AddHours(19));
+        decision.EstimatedLocalClearance.Should().Be(Now.AddHours(43));
         TrackerProtectionEvaluator.Evaluate(torrent, new() { Policy = "onlyencodes" }, Observation(12, torrent), Now.AddHours(1), true).DeadlineRisk.Should().Be("warning");
         TrackerProtectionEvaluator.Evaluate(torrent, new() { Policy = "onlyencodes" }, Observation(12, torrent), Now.AddHours(19), true).DeadlineRisk.Should().Be("critical");
+        torrent.State = "pausedUP";
+        TrackerProtectionEvaluator.Evaluate(torrent, new() { Policy = "onlyencodes" }, Observation(12, torrent), Now, true)
+            .EstimatedLocalClearance.Should().BeNull();
     }
 
     [Fact]
@@ -119,6 +124,48 @@ public class TrackerProtectionTests
         torrent.SeedingTime += 60;
         TrackerProtectionEvaluator.Observe(state, torrent, true, Now.AddSeconds(121), gap);
         state.SeedSeconds.Should().Be(60);
+    }
+
+    [Fact]
+    public void BatchedCounterCreditsTheHealthyWindowOnceEvenAfterReloadingTheCheckpoint()
+    {
+        var torrent = Torrent();
+        var state = new ProtectionObservation();
+        var gap = TimeSpan.FromMinutes(3);
+        for (var minute = 0; minute < 60; minute++)
+            TrackerProtectionEvaluator.Observe(state, torrent, true, Now.AddMinutes(minute), gap, batchedSeedCounter: true);
+        state.SeedSeconds.Should().Be(0);
+        state = System.Text.Json.JsonSerializer.Deserialize<ProtectionObservation>(System.Text.Json.JsonSerializer.Serialize(state))!;
+        torrent.SeedingTime += 7200;
+        var later = Now.AddHours(1);
+        TrackerProtectionEvaluator.Observe(state, torrent, true, later, gap, batchedSeedCounter: true);
+        TrackerProtectionEvaluator.Observe(state, torrent, true, later.AddMinutes(1), gap, batchedSeedCounter: true);
+        state.SeedSeconds.Should().Be(3600);
+    }
+
+    [Theory]
+    [InlineData("gap")]
+    [InlineData("tracker")]
+    [InlineData("pause")]
+    [InlineData("reset")]
+    [InlineData("expiration")]
+    public void BatchedCounterDiscardsUncreditedTimeAcrossAnInterruption(string interruption)
+    {
+        var torrent = Torrent();
+        var state = Observation(1, torrent);
+        var gap = TimeSpan.FromMinutes(3);
+        TrackerProtectionEvaluator.Observe(state, torrent, true, Now, gap, batchedSeedCounter: true);
+        var interrupted = interruption == "expiration" ? 121 : interruption == "gap" ? 5 : 2;
+        for (var minute = 1; minute < interrupted && interruption != "gap"; minute++)
+            TrackerProtectionEvaluator.Observe(state, torrent, true, Now.AddMinutes(minute), gap, batchedSeedCounter: true);
+
+        if (interruption == "pause") torrent.State = "stoppedUP";
+        if (interruption == "reset") torrent.SeedingTime = 0;
+        TrackerProtectionEvaluator.Observe(state, torrent, interruption != "tracker", Now.AddMinutes(interrupted), gap, batchedSeedCounter: true);
+        torrent.State = "uploading";
+        torrent.SeedingTime += 7200;
+        TrackerProtectionEvaluator.Observe(state, torrent, true, Now.AddMinutes(interrupted + 1), gap, batchedSeedCounter: true);
+        state.SeedSeconds.Should().Be(3600 + (interruption is "tracker" or "pause" ? 0 : 60));
     }
 
     [Fact]
@@ -160,7 +207,7 @@ public class TrackerProtectionTests
     public void NonFiniteRatiosNeverClearAnObligation()
     {
         var torrent = Torrent(.5); torrent.Ratio = double.PositiveInfinity;
-        TrackerProtectionEvaluator.Evaluate(torrent, new() { Policy = "torrentleech-power", AllowClientRatioClearance = true }, Observation(0), Now, true).State.Should().Be("protected");
+        TrackerProtectionEvaluator.Evaluate(torrent, new() { Policy = "torrentleech-power", AllowClientRatioClearance = true }, Observation(0), Now, true).State.Should().Be("unknown");
     }
     [Fact]
     public void ReaddedTorrentCannotInheritObservedSeedCredit()

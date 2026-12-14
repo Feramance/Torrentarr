@@ -26,3 +26,30 @@ it("keeps keyboard focus in the modal, closes with Escape, and restores focus", 
   expect(document.activeElement).toBe(opener);
   opener.remove();
 });
+
+it("wraps keyboard focus through a disclosure and skips its collapsed controls", async () => {
+  const user = userEvent.setup();
+  const { getByRole, getByText } = render(
+    <ArrModal title="Artist" onClose={vi.fn()}>
+      <details>
+        <summary>Album</summary>
+        <a href="/detail">Track details</a>
+      </details>
+    </ArrModal>,
+  );
+  const close = getByRole("button", { name: "Close" });
+  const summary = getByText("Album");
+
+  await user.tab({ shift: true });
+  expect(summary).toHaveFocus();
+  await user.tab();
+  expect(close).toHaveFocus();
+
+  summary.focus();
+  fireEvent.click(summary);
+  expect(summary.closest("details")).toHaveProperty("open", true);
+  await user.tab();
+  expect(getByRole("link", { name: "Track details" })).toHaveFocus();
+  await user.tab();
+  expect(close).toHaveFocus();
+});

@@ -61,6 +61,9 @@ public class EpisodeFilesModel
     [Column("customformatscore")]
     public int? CustomFormatScore { get; set; }
 
+    [Column("customformatnames")]
+    public List<string>? CustomFormatNames { get; set; }
+
     [Column("mincustomformatscore")]
     public int? MinCustomFormatScore { get; set; }
 

@@ -1,4 +1,14 @@
+import { EmptyState } from "../components/EmptyState";
+import {
+  LoadingState,
+  RefreshButton,
+  ViewError,
+} from "../components/ViewFeedback";
 import { ArrActivityCharts } from "../components/ArrActivityCharts";
+import { IconImage } from "../components/IconImage";
+import HistoryIcon from "../icons/history.svg";
+import RestartIcon from "../icons/refresh-arrow.svg";
+import IssuesIcon from "../icons/alert.svg";
 import { useStatisticsUpdates } from "../hooks/useStatisticsUpdates";
 import {
   useCallback,
@@ -217,7 +227,35 @@ function ActivityRow({
         )}
       </div>
       <div className="process-activity__detail">
-        {showSummary ? (
+        {loop?.currentAction &&
+        item.alive &&
+        !/stopped|stale|timed out/i.test(state) ? (
+          <span
+            title={
+              loop.currentActionAt
+                ? new Date(loop.currentActionAt).toLocaleString()
+                : undefined
+            }
+          >
+            Current: {loop.currentAction}
+            {loop.currentActionAt
+              ? ` · ${formatRelativeTime(loop.currentActionAt)}`
+              : ""}
+          </span>
+        ) : loop?.lastAction ? (
+          <span
+            title={
+              loop.lastActionAt
+                ? new Date(loop.lastActionAt).toLocaleString()
+                : undefined
+            }
+          >
+            Last: {loop.lastAction}
+            {loop.lastActionAt
+              ? ` · ${formatRelativeTime(loop.lastActionAt)}`
+              : ""}
+          </span>
+        ) : showSummary ? (
           <span>{summary}</span>
         ) : kind === "search" && item.searchesTriggered == null ? (
           <span>No active search</span>
@@ -336,8 +374,9 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
   const [storage, setStorage] = useState<FreeSpaceStatistics[]>([]);
   const [processes, setProcesses] = useState<ProcessInfo[]>([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
   const [hasLoaded, setHasLoaded] = useState(false);
-  const [hasSnapshot, setHasSnapshot] = useState(false);
+  const [snapshotAt, setSnapshotAt] = useState<string>();
   const [restartingAll, setRestartingAll] = useState(false);
   const [rebuildingArrs, setRebuildingArrs] = useState(false);
   const [statusData, setStatusData] = useState<StatusResponse | null>(null);
@@ -351,63 +390,53 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
   const { push } = useToast();
   const isFetching = useRef(false);
 
-  const load = useCallback(
-    async (showLoading = true) => {
-      if (isFetching.current) {
-        return;
+  const load = useCallback(async (showLoading = true) => {
+    if (isFetching.current) {
+      return;
+    }
+    isFetching.current = true;
+    if (showLoading) {
+      setLoading(true);
+    }
+    try {
+      const [processData, status, categoriesData, storageData] =
+        await Promise.all([
+          getProcesses(),
+          getStatus(),
+          getQbitCategories().catch(() => null),
+          getFreeSpaceStatistics().catch(() => null),
+        ]);
+      const next = (processData.processes ?? []).map((process) => {
+        if (typeof process.searchSummary === "string") {
+          const sanitized = sanitizeSearchSummary(process.searchSummary);
+          return {
+            ...process,
+            searchSummary: sanitized,
+          };
+        }
+        return process;
+      });
+      setProcesses((prev) => (areProcessListsEqual(prev, next) ? prev : next));
+      setSnapshotAt(new Date().toLocaleString());
+      setLoadError("");
+      setStatusData(status);
+      if (storageData) setStorage(storageData);
+      if (categoriesData?.categories) {
+        setQbitCategories(categoriesData.categories);
+        setClientObservations(categoriesData.observations ?? {});
       }
-      isFetching.current = true;
+    } catch (error) {
+      setLoadError(
+        error instanceof Error ? error.message : "Unable to load processes.",
+      );
+    } finally {
+      isFetching.current = false;
+      setHasLoaded(true);
       if (showLoading) {
-        setLoading(true);
+        setLoading(false);
       }
-      try {
-        const [processData, status, categoriesData, storageData] =
-          await Promise.all([
-            getProcesses(),
-            getStatus(),
-            getQbitCategories().catch(() => null),
-            getFreeSpaceStatistics().catch(() => null),
-          ]);
-        const next = (processData.processes ?? []).map((process) => {
-          if (typeof process.searchSummary === "string") {
-            const sanitized = sanitizeSearchSummary(process.searchSummary);
-            return {
-              ...process,
-              searchSummary: sanitized,
-            };
-          }
-          return process;
-        });
-        setProcesses((prev) =>
-          areProcessListsEqual(prev, next) ? prev : next,
-        );
-        setHasSnapshot(true);
-        setStatusData(status);
-        if (storageData) setStorage(storageData);
-        if (categoriesData?.categories) {
-          setQbitCategories(categoriesData.categories);
-          setClientObservations(categoriesData.observations ?? {});
-        }
-      } catch (error) {
-        // Background polls must stay silent — transient network blips spam toasts otherwise.
-        if (showLoading) {
-          push(
-            error instanceof Error
-              ? error.message
-              : "Failed to load processes list",
-            "error",
-          );
-        }
-      } finally {
-        isFetching.current = false;
-        setHasLoaded(true);
-        if (showLoading) {
-          setLoading(false);
-        }
-      }
-    },
-    [push],
-  );
+    }
+  }, []);
 
   useEffect(() => {
     const id = window.setTimeout(() => {
@@ -434,24 +463,6 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
   useInterval(() => {
     void load(false);
   }, refreshDelay);
-
-  const handleRestart = useCallback(
-    async (category: string, kind: string) => {
-      try {
-        await restartProcess(category, kind);
-        push(`Restarted ${category}:${kind}`, "success");
-        void load();
-      } catch (error) {
-        push(
-          error instanceof Error
-            ? error.message
-            : `Failed to restart ${category}:${kind}`,
-          "error",
-        );
-      }
-    },
-    [load, push],
-  );
 
   const handleRestartAll = useCallback(() => {
     setConfirmAction({
@@ -507,18 +518,19 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
     (items: ProcessInfo[]) => {
       const label = items[0]?.name ?? "group";
       setConfirmAction({
-        title: "Restart All Processes",
-        message: `Restart all processes for ${label}?`,
+        title: "Restart Worker",
+        message: `Restart ${label}? This will temporarily interrupt its operations.`,
         danger: true,
         onConfirm: async () => {
           setConfirmAction(null);
           try {
-            await Promise.all(
+            const workers = new Map(
               items
                 .filter((item) => item.restartable ?? item.kind === "worker")
-                .map((item) =>
-                  restartProcess(item.restartKey ?? item.category, item.kind),
-                ),
+                .map((item) => [item.restartKey ?? item.name, item]),
+            );
+            await Promise.all(
+              [...workers].map(([key, item]) => restartProcess(key, item.kind)),
             );
             push(`Restarted ${label}`, "success");
             void load();
@@ -694,7 +706,16 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
         <div className="process-card" key={name}>
           <div className="process-card__header">
             <div className="process-card__title">
-              <div className="process-card__name">{displayName}</div>
+              <div className="process-card__identity">
+                <span
+                  className={statusToneClass(tone)}
+                  title={statusLabel}
+                  aria-label={statusLabel}
+                >
+                  <span className="process-status__dot" aria-hidden="true" />
+                </span>
+                <div className="process-card__name">{displayName}</div>
+              </div>
               {app !== "Torrent Clients" && filteredKinds.length ? (
                 <div className="process-card__badges">
                   {filteredKinds.map((kind) => (
@@ -707,68 +728,6 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
                   ))}
                 </div>
               ) : null}
-            </div>
-            <div className="process-card__header-actions">
-              <button
-                type="button"
-                className="btn small ghost"
-                aria-label={`View issues for ${displayName}`}
-                onClick={() =>
-                  requestNavigateTab({
-                    tab: "issues",
-                    issueInstance: app === "Other" ? undefined : name,
-                    issueCategory: "system",
-                  })
-                }
-              >
-                Issues
-              </button>
-              <div
-                className={statusToneClass(tone)}
-                title={statusLabel}
-                aria-label={statusLabel}
-              >
-                <span className="process-status__dot" aria-hidden="true" />
-              </div>
-              {items.some(
-                (item) => item.restartable ?? item.kind === "worker",
-              ) && (
-                <details className="process-actions">
-                  <summary className="btn small ghost">Actions</summary>
-                  <div className="process-actions__menu">
-                    {" "}
-                    {items.length === 1 &&
-                    items[0] != null &&
-                    (items[0].restartable ?? items[0].kind === "worker") ? (
-                      <button
-                        className="btn small ghost process-action-btn"
-                        type="button"
-                        onClick={() =>
-                          void handleRestart(
-                            items[0]!.restartKey ?? items[0]!.name,
-                            items[0]!.kind,
-                          )
-                        }
-                      >
-                        Restart {formatKind(items[0]!.kind).toLowerCase()}
-                      </button>
-                    ) : null}
-                    {items.filter(
-                      (item) => item.restartable ?? item.kind === "worker",
-                    ).length > 1 ? (
-                      <button
-                        className="btn small ghost process-action-btn"
-                        type="button"
-                        onClick={() => {
-                          handleRestartGroup(items);
-                        }}
-                      >
-                        Restart All
-                      </button>
-                    ) : null}
-                  </div>
-                </details>
-              )}
             </div>
           </div>
           <div
@@ -872,6 +831,55 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
                 </span>
               </div>
             ))}
+          <div
+            className="process-card__controls"
+            aria-label={`${displayName} controls`}
+          >
+            {arr && (
+              <button
+                type="button"
+                className="btn ghost process-icon"
+                title="View history"
+                aria-label={`View history for ${displayName}`}
+                onClick={() =>
+                  requestNavigateTab({ tab: "history", historyWorker: name })
+                }
+              >
+                <IconImage src={HistoryIcon} />
+                <span>History</span>
+              </button>
+            )}
+            {items.some(
+              (item) => item.restartable ?? item.kind === "worker",
+            ) && (
+              <button
+                type="button"
+                className="btn ghost process-icon"
+                title="Restart worker"
+                aria-label={`Restart ${displayName}`}
+                onClick={() => handleRestartGroup(items)}
+              >
+                <IconImage src={RestartIcon} />
+                <span>Restart</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn ghost process-icon"
+              title="View issues"
+              aria-label={`View issues for ${displayName}`}
+              onClick={() =>
+                requestNavigateTab({
+                  tab: "issues",
+                  issueInstance: app === "Other" ? undefined : name,
+                  issueCategory: "system",
+                })
+              }
+            >
+              <IconImage src={IssuesIcon} />
+              <span>Issues</span>
+            </button>
+          </div>
           <div className="process-card__list">
             {instanceCategories.map((cat) => (
               <QbitCategoryChip
@@ -916,18 +924,54 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
     <>
       <section className="card" aria-label="Processes">
         <div className="card-body stack">
+          <div className="page-toolbar">
+            <button
+              className="btn ghost"
+              type="button"
+              onClick={() => void handleRestartAll()}
+              disabled={restartingAll}
+            >
+              {restartingAll && <span className="spinner" />}
+              {restartingAll ? "Restarting..." : "Restart All"}
+            </button>
+            <button
+              className="btn ghost"
+              type="button"
+              onClick={() => void handleRebuildArrs()}
+              disabled={rebuildingArrs}
+            >
+              {rebuildingArrs && <span className="spinner" />}
+              {rebuildingArrs ? "Rebuilding..." : "Rebuild Arrs"}
+            </button>
+            <RefreshButton
+              loading={loading}
+              onRefresh={() => {
+                void load();
+                window.dispatchEvent(
+                  new Event("torrentarr:statistics-refresh"),
+                );
+              }}
+            />
+          </div>
+          {loadError && (
+            <ViewError
+              message={loadError}
+              staleAt={snapshotAt}
+              onRetry={() => void load()}
+            />
+          )}
           <MetricStrip
             label="Process statistics"
             items={[
               {
                 label: "Workers online",
-                value: hasSnapshot
+                value: snapshotAt
                   ? `${[...workerStates.values()].filter(Boolean).length} / ${workerStates.size}`
                   : "—",
               },
               {
                 label: "Queued items",
-                value: hasSnapshot
+                value: snapshotAt
                   ? totals
                       .reduce((sum, item) => sum + item.queue, 0)
                       .toLocaleString()
@@ -935,7 +979,7 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
               },
               {
                 label: "Paused for space",
-                value: hasSnapshot
+                value: snapshotAt
                   ? totals
                       .reduce((sum, item) => sum + item.paused, 0)
                       .toLocaleString()
@@ -943,47 +987,9 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
               },
             ]}
           />
-          <div className="row">
-            <div className="col inline">
-              <button
-                className="btn ghost"
-                type="button"
-                onClick={() => {
-                  void load();
-                  window.dispatchEvent(
-                    new Event("torrentarr:statistics-refresh"),
-                  );
-                }}
-                disabled={loading}
-              >
-                {loading && <span className="spinner" />}
-                {loading ? "Refreshing..." : "Refresh"}
-              </button>
-              <button
-                className="btn ghost"
-                type="button"
-                onClick={() => void handleRestartAll()}
-                disabled={restartingAll}
-              >
-                {restartingAll && <span className="spinner" />}
-                {restartingAll ? "Restarting..." : "Restart All"}
-              </button>
-              <button
-                className="btn ghost"
-                type="button"
-                onClick={() => void handleRebuildArrs()}
-                disabled={rebuildingArrs}
-              >
-                {rebuildingArrs && <span className="spinner" />}
-                {rebuildingArrs ? "Rebuilding..." : "Rebuild Arrs"}
-              </button>
-            </div>
-          </div>
           <ArrActivityCharts active={active} />
           {!hasLoaded && loading ? (
-            <div className="loading">
-              <span className="spinner" /> Loading processes…
-            </div>
+            <LoadingState>Loading processes…</LoadingState>
           ) : cardsByApp.length ? (
             cardsByApp.map(({ app, cards, instanceCount, processCount }) => (
               <div className="process-section" key={app}>
@@ -999,8 +1005,8 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
                 <div className="process-grid">{cards}</div>
               </div>
             ))
-          ) : (
-            <div className="empty-state">No processes available.</div>
+          ) : loadError ? null : (
+            <EmptyState title="No processes available." />
           )}
         </div>
       </section>

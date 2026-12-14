@@ -24,9 +24,12 @@ vi.mock("../../pages/config/configFieldComponents", async (original) => ({
   FieldGroup: () => null,
 }));
 
-it.each(["[redacted]", "new-secret"])(
-  "tests edited TLS and URI with credential %s before saving",
-  async (apiKey) => {
+it.each([
+  { apiKey: "[redacted]", name: "Radarr-new" },
+  { apiKey: "new-secret", name: "Radarr.legacy" },
+])(
+  "tests edited TLS and URI for $name before saving",
+  async ({ apiKey, name }) => {
     vi.mocked(api.testArrConnection).mockResolvedValue({
       success: true,
       message: "ok",
@@ -36,7 +39,7 @@ it.each(["[redacted]", "new-secret"])(
       <ToastProvider>
         <WebUIProvider>
           <ArrInstanceModal
-            keyName="Radarr-new"
+            keyName={name}
             diskKey="Radarr-old"
             state={{
               Managed: true,
