@@ -1,26 +1,47 @@
+using System.Security.Cryptography;
+using System.Text;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
 namespace Torrentarr.Core.Configuration;
 
-// Scope only fields whose consumers are known to be independent. All other fields
-// (including ownership, tracker rules, storage, endpoints, and protection policies)
-// remain dependencies. This deliberately fails conservative for new schema fields.
-internal static class ConfigurationDependencies
+public sealed record ConfigurationComponentRevision(long Revision, string Fingerprint);
+
+// All unknown/shared settings remain dependencies. Only explicitly independent
+// presentation and per-Arr pacing fields are removed from the common fingerprint.
+public static class ConfigurationDependencies
 {
-    internal static JObject ForArr(TorrentarrConfig config, string instance)
+    public static Dictionary<string, ConfigurationComponentRevision> Calculate(string json, long revision,
+        IReadOnlyDictionary<string, ConfigurationComponentRevision>? previous = null)
     {
-        var result = JObject.FromObject(config);
-        result.Remove("WebUI");
-        result.Remove("Arrs"); // Derived duplicate of ArrInstances, not an independent dependency.
-        if (result["Settings"] is JObject settings) settings.Remove("ConsoleLevel");
-        if (result["ArrInstances"] is JObject instances)
-            foreach (var other in instances.Properties())
-                if (!string.Equals(other.Name, instance, StringComparison.OrdinalIgnoreCase)
-                    && other.Value["EntrySearch"] is JObject search)
-                {
-                    search.Remove("SearchLimit");
-                    search.Remove("SearchRequestsEvery");
-                }
+        var config = JObject.Parse(json);
+        config.Remove("WebUI");
+        config.Remove("Arrs");
+        if (config["Settings"] is JObject settings) settings.Remove("ConsoleLevel");
+
+        var pacing = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (config["ArrInstances"] is JObject instances)
+            foreach (var instance in instances.Properties())
+            {
+                var search = instance.Value["EntrySearch"] as JObject;
+                pacing[instance.Name] = Hash(new JArray(search?["SearchLimit"], search?["SearchRequestsEvery"]).ToString(Formatting.None));
+                search?.Remove("SearchLimit");
+                search?.Remove("SearchRequestsEvery");
+            }
+
+        var shared = Hash(config.ToString(Formatting.None));
+        var result = new Dictionary<string, ConfigurationComponentRevision>(StringComparer.OrdinalIgnoreCase);
+        Add(string.Empty, shared);
+        foreach (var (name, value) in pacing) Add(name, Hash(shared + value));
         return result;
+
+        void Add(string name, string fingerprint)
+        {
+            result[name] = previous != null && previous.TryGetValue(name, out var old) && old.Fingerprint == fingerprint
+                ? old : new(revision, fingerprint);
+        }
     }
+
+    private static string Hash(string value) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
 }

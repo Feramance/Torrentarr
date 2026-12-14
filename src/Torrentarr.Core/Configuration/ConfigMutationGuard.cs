@@ -27,8 +27,8 @@ public static class ConfigMutationGuard
     }
     private static readonly AsyncLocal<ProcessingScope?> Processing = new();
     private static readonly TimeSpan RetryInterval = TimeSpan.FromMilliseconds(100);
-    private sealed record ActionScope(string Path, long Revision, string? ArrInstance,
-        Newtonsoft.Json.Linq.JObject? Dependencies, CancellationToken Invalidated);
+    private sealed record ActionScope(string Path, long Revision, string? Component,
+        long ComponentRevision, CancellationToken Invalidated);
     private static readonly AsyncLocal<ActionScope?> CurrentAction = new();
     private sealed record DispatchCancellation(CancellationToken Cycle, CancellationToken Lifetime);
     private static readonly AsyncLocal<DispatchCancellation?> DispatchTokens = new();
@@ -49,11 +49,11 @@ public static class ConfigMutationGuard
     public static CancellationToken DispatchedActionToken(CancellationToken ct) =>
         DispatchTokens.Value is { } tokens && tokens.Cycle == ct ? tokens.Lifetime : ct;
 
-    internal static IDisposable BeginActionScope(string path, long revision, string? arrInstance,
-        Newtonsoft.Json.Linq.JObject? dependencies, CancellationToken invalidated)
+    internal static IDisposable BeginActionScope(string path, long revision, string? component,
+        long componentRevision, CancellationToken invalidated)
     {
         var previous = CurrentAction.Value;
-        CurrentAction.Value = new(path, revision, arrInstance, dependencies, invalidated);
+        CurrentAction.Value = new(path, revision, component, componentRevision, invalidated);
         return new ScopeLease(() => CurrentAction.Value = previous);
     }
 
@@ -70,21 +70,9 @@ public static class ConfigMutationGuard
             ct.ThrowIfCancellationRequested();
             var snapshotPath = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(scope.Path), "active-config.json");
             using var stream = File.OpenRead(snapshotPath);
-            using var snapshot = System.Text.Json.JsonDocument.Parse(stream);
-            if (scope.Invalidated.IsCancellationRequested
-                || !snapshot.RootElement.TryGetProperty("Revision", out var revision)
-                || !revision.TryGetInt64(out var published) || published < scope.Revision)
+            using var reader = new Newtonsoft.Json.JsonTextReader(new StreamReader(stream));
+            if (scope.Invalidated.IsCancellationRequested || !MatchesPublishedRevision(reader, scope))
                 throw new ConfigurationBusyException("Configuration changed before action admission.");
-            if (published != scope.Revision)
-            {
-                // A worker can lag delivery of an unrelated change; admit only when its
-                // explicitly classified dependencies are still identical to the published snapshot.
-                var candidate = scope.ArrInstance == null ? null
-                    : Newtonsoft.Json.JsonConvert.DeserializeObject<ConfigurationSnapshot>(snapshot.RootElement.GetRawText());
-                if (candidate == null || !Newtonsoft.Json.Linq.JToken.DeepEquals(scope.Dependencies,
-                    ConfigurationDependencies.ForArr(candidate.Config, scope.ArrInstance!)))
-                    throw new ConfigurationBusyException("Configuration changed before action admission.");
-            }
             return lease;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or Newtonsoft.Json.JsonException)
@@ -97,6 +85,22 @@ public static class ConfigMutationGuard
             lease.Dispose();
             throw;
         }
+    }
+
+    private static bool MatchesPublishedRevision(Newtonsoft.Json.JsonTextReader reader, ActionScope scope)
+    {
+        // The small header precedes Config in the atomic snapshot. Never parse the full
+        // credential-bearing configuration during mutation admission.
+        if (!reader.Read() || reader.TokenType != Newtonsoft.Json.JsonToken.StartObject) return false;
+        if (!reader.Read() || !Equals(reader.Value, "Revision") || !reader.Read()
+            || reader.TokenType != Newtonsoft.Json.JsonToken.Integer) return false;
+        var published = Convert.ToInt64(reader.Value);
+        if (published == scope.Revision) return true;
+        if (published < scope.Revision || scope.Component == null) return false;
+        if (!reader.Read() || !Equals(reader.Value, "Components") || !reader.Read()
+            || reader.TokenType != Newtonsoft.Json.JsonToken.StartObject) return false;
+        var components = Newtonsoft.Json.Linq.JObject.Load(reader);
+        return (long?)components.GetValue(scope.Component, StringComparison.OrdinalIgnoreCase)?["Revision"] == scope.ComponentRevision;
     }
 
     public static T AdmitAction<T>(Func<T> dispatch, CancellationToken ct = default)

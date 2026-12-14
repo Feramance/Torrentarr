@@ -143,7 +143,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 using var scope = _scopes?.CreateScope();
                 var seeding = scope?.ServiceProvider.GetService<ISeedingService>();
                 var db = scope?.ServiceProvider.GetService<TorrentarrDbContext>();
-                if (db == null || seeding?.HnrAllowsDelete(current, trackers) != true || !_config.IsOperationCurrent
+                if (db == null || seeding?.HnrAllowsDelete(current, trackers) != true || !_config.IsOperationCurrent()
                     || !MaintenanceCoordinator.IsCategoryAndTagInScope(current, cfg, _config, MaintenanceOperation.UnregisteredCleanup)
                     || !MaintenanceCoordinator.IsOperationScope(current, cfg.Maintenance, MaintenanceOperation.UnregisteredCleanup)
                     || MaintenanceRecovery.BlocksAutomaticRemoval(db, current, cfg.Maintenance.ErrorRecovery))
@@ -169,7 +169,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (deleteFiles && !client.Capabilities.ContentDeletion)
                 return new(false, true, 0, $"Client '{clientInstanceId}' does not support native content deletion. Recycling is disabled; no local files were touched.");
             if (!await InspectedPayloadStillPresentAsync(ct)) return new(false, true, 0, payloadChanged);
-            if (allowUnconfirmedImport && !_config.IsOperationCurrent)
+            if (allowUnconfirmedImport && !_config.IsOperationCurrent())
                 return new(false, true, 0, "Configuration changed before removal.", Deferred: true);
             await RecordQueueDeletionAsync(rejected: false, ct);
             return await SendQueueTrackedDeletionAsync(deleteFiles)
@@ -310,7 +310,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (skippedFiles.Any(file => GetRecycleSource(file, cfg) != null))
                 throw new IOException("A previously missing file appeared during recycling. Refresh inventory before retrying.");
             if (!await InspectedPayloadStillPresentAsync(ct)) throw new IOException(payloadChanged);
-            if (allowUnconfirmedImport && !_config.IsOperationCurrent)
+            if (allowUnconfirmedImport && !_config.IsOperationCurrent())
                 throw new IOException("Configuration changed before removal.");
             await RecordQueueDeletionAsync(rejected: false, ct);
             removalAttempted = true;
@@ -329,7 +329,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 {
                     if (File.Exists(source) || Directory.Exists(source)) throw new IOException("Source path was recreated; refusing to overwrite it.");
                     Directory.CreateDirectory(Path.GetDirectoryName(source)!);
-                    await MoveToRecycleAsync(destination, source, CancellationToken.None, restoring: true);
+                    await RestoreRecycleMoveAsync(destination, source);
                 }
                 catch (Exception rollbackEx)
                 {
@@ -415,7 +415,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
     {
         RemovalDecision Block(string code, string reason, string next) => new([new(code, DiagnosticText.Safe(reason), next)]);
         if (_scopes == null) return Block("removal.services-unavailable", "No service scope factory is registered for final protection checks", "Restore seeding/protection service registration.");
-        if (!_config.IsOperationCurrent) return Block("config.pending", $"Applied revision={_config.Revision}; accepted={_config.LatestRevision}", "Wait for configuration activation.");
+        if (!_config.IsOperationCurrent()) return Block("config.pending", $"Applied revision={_config.Revision}; accepted={_config.LatestRevision}", "Wait for configuration activation.");
         if (_config.GetTorrentClient(instanceId)?.Disabled != false) return Block("client.disabled", $"Client '{instanceId}' is disabled or unconfigured", "Enable/configure this client.");
         try
         {
@@ -485,7 +485,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             }
             var decision = await seeding.EvaluateRemovalAsync(current, intent, ct);
             if (allowUnconfirmedImport && decision?.Allowed == true
-                && (!_config.IsOperationCurrent
+                && (!_config.IsOperationCurrent()
                     || await HasUnconfirmedRemovalHoldAsync(rescueDb!, current, intent, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct)))
                 return Block("import.changed", "Import or retention evidence changed during removal authorization.", "Wait for a fresh scan.");
             if (allowUnconfirmedImport && decision == null)
@@ -824,7 +824,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
     private sealed class RecyclePublishedException(string destination)
         : IOException($"Source removal failed; copied content preserved at {destination}.");
 
-    private async Task<long> MoveToRecycleAsync(string source, string destination, CancellationToken ct, bool restoring = false)
+    private Task<long> MoveToRecycleAsync(string source, string destination, CancellationToken ct) =>
+        MoveRecycleFileAsync(source, destination, ct, restoring: false);
+
+    private Task<long> RestoreRecycleMoveAsync(string source, string destination) =>
+        MoveRecycleFileAsync(source, destination, CancellationToken.None, restoring: true);
+
+    private async Task<long> MoveRecycleFileAsync(string source, string destination, CancellationToken ct, bool restoring)
     {
         ct.ThrowIfCancellationRequested();
         // Only rollback of a previously journalled move can bypass revision admission.

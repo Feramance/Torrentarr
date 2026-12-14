@@ -220,7 +220,7 @@ try
     {
         if (args.Success)
         {
-            levelSwitch.MinimumLevel = LiveConfigurationRuntime.ParseLevel(config.LatestConsoleLevel);
+            levelSwitch.MinimumLevel = LiveConfigurationRuntime.ParseLevel(config.GetLatestConsoleLevel());
             Interlocked.Exchange(ref runtimeMetrics.LoadedConfigRevision, args.Revision);
             try { heartbeatChanged.Release(); } catch (SemaphoreFullException) { }
         }
@@ -479,7 +479,7 @@ class ArrWorkerService : BackgroundService
             var outcome = "cancelled";
             var connectionRevision = _qbitManager.ConnectionRevision;
             _logger.LogInformation("Torrent cycle started for {Instance}; configurationRevision={Revision}", _context.InstanceName, _config.Revision);
-            var configChanged = _config.ConfigurationChangedToken;
+            var configChanged = _config.GetConfigurationChangedToken();
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(WorkerLoopProgress.CycleTimeout);
             using var cycle = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, configChanged);
@@ -499,7 +499,7 @@ class ArrWorkerService : BackgroundService
                 Interlocked.Exchange(ref _runtimeMetrics.TorrentRevision, _config.Revision);
                 await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), cycle.Token);
                 connectionRevision = _qbitManager.ConnectionRevision;
-                if (!_initialized || _initializedRevision != _config.Revision)
+                if (!_initialized || _initializedRevision != _config.GetComponentRevision(_context.InstanceName))
                 {
                     _qbitSetupComplete = false;
                     _serviceProvider.GetRequiredService<ITorrentCacheService>().Clear();
@@ -508,7 +508,7 @@ class ArrWorkerService : BackgroundService
                     if (!_initialized) await InitializeAsync(cycle.Token);
                     else _qbitSetupComplete = await EnsureQBitSetupAsync(cycle.Token);
                     _initialized = true;
-                    _initializedRevision = _config.Revision;
+                    _initializedRevision = _config.GetComponentRevision(_context.InstanceName);
                 }
                 else if (!_qbitSetupComplete)
                 {
@@ -524,7 +524,7 @@ class ArrWorkerService : BackgroundService
                 }
                 if (connectionRevision != scannedConnectionRevision) scans.Reset();
                 scannedConnectionRevision = connectionRevision;
-                due = scans.TakeDue(intervals, _config.Revision);
+                due = scans.TakeDue(intervals, _config.GetComponentRevision(_context.InstanceName));
                 if (due.Count > 0) await ProcessTorrentsAsync(cycle.Token, due);
                 else await RunPeriodicCommandsAsync(cycle.Token);
                 _consecutiveErrors = 0;
@@ -598,7 +598,7 @@ class ArrWorkerService : BackgroundService
             var cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var outcome = "cancelled";
             _logger.LogInformation("Search cycle started for {Instance}; configurationRevision={Revision}", _context.InstanceName, _config.Revision);
-            var configChanged = _config.ConfigurationChangedToken;
+            var configChanged = _config.GetConfigurationChangedToken();
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(WorkerLoopProgress.CycleTimeout);
             using var cycle = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, configChanged);
@@ -677,7 +677,7 @@ class ArrWorkerService : BackgroundService
     private void RequireCurrentConfiguration()
     {
         // A rename may have completed while this cycle was awaiting connectivity.
-        if (_reloader != null && (!_reloader.ReloadConfig() || !_config.IsOperationCurrent))
+        if (_reloader != null && (!_reloader.ReloadConfig() || !_config.IsOperationCurrent()))
             throw new ConfigurationBusyException("Configuration changed before processing started.");
     }
 
@@ -879,7 +879,7 @@ class ArrWorkerService : BackgroundService
         {
             await syncService.SyncAsync(_context.InstanceName, cancellationToken);
             _lastCatalogSync = Clock.GetUtcNow();
-            _catalogRevision = _config.Revision;
+            _catalogRevision = _config.GetComponentRevision(_context.InstanceName);
         }
         if (_instanceConfig.Search.SearchMissing && !_instanceConfig.ProcessingOnly && SearchDispatchDue)
             await syncService.MarkRequestsAsync(_context.InstanceName, cancellationToken);
@@ -1109,7 +1109,7 @@ class ArrWorkerService : BackgroundService
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
     private DateTimeOffset? _lastCatalogSync;
     private long _catalogRevision;
-    internal bool CatalogSyncDue => !_lastCatalogSync.HasValue || _catalogRevision != _config.Revision
+    internal bool CatalogSyncDue => !_lastCatalogSync.HasValue || _catalogRevision != _config.GetComponentRevision(_context.InstanceName)
         || Clock.GetUtcNow() - _lastCatalogSync.Value >= TimeSpan.FromSeconds(Math.Max(0, _config.Settings.LoopSleepTimer));
     internal int SearchTickSeconds => Math.Max(5, _instanceConfig.Search.SearchRequestsEvery);
     internal TimeSpan SearchLoopDelay

@@ -259,10 +259,11 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         {
             var state = reloader.GetStatus();
             if (state.State is "error" or "applied") await Observe(new("config.apply", "system", "Configuration could not be applied", $"File={DiagnosticText.Safe(reloader.ConfigPath)}; accepted revision={state.AcceptedRevision}; state={state.State}; error={DiagnosticText.Safe(state.Error)}; components: {string.Join("; ", state.Components.Select(c => $"{c.Key}: applied={c.Value.AppliedRevision}, error={DiagnosticText.Safe(c.Value.Error)}"))}.", "Open Config and correct the indicated settings in the saved configuration file. Save and verify that all components acknowledge the accepted revision.", Target: "config"), state.State == "error", ct);
-            var runtimeError = state.Components.GetValueOrDefault("runtime")?.Error;
-            await Observe(new("config.runtime", "system", "Runtime reconciliation needs attention",
-                DiagnosticText.Safe(runtimeError ?? "Runtime reconciliation has recovered."),
-                "Review client connectivity and worker status. The saved configuration remains authoritative.", Target: "processes"), runtimeError != null, ct);
+            if (state.Components.TryGetValue("runtime", out var runtime)
+                && (runtime.Error != null || runtime.AppliedRevision >= state.AcceptedRevision))
+                await Observe(new("config.runtime", "system", "Runtime reconciliation needs attention",
+                    DiagnosticText.Safe(runtime.Error ?? "Runtime reconciliation has recovered."),
+                    "Review client connectivity and worker status. The saved configuration remains authoritative.", Target: "processes"), runtime.Error != null, ct);
         }
         var disks = services.GetService<IFreeSpaceService>() is { } storage
             ? await storage.GetFreeSpaceStatsAsync(ct)

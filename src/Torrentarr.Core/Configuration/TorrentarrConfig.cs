@@ -1,6 +1,5 @@
 using System.Collections.Generic;
 using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using Tomlyn.Serialization;
 using System.Text.Json.Serialization;
 
@@ -20,12 +19,13 @@ public class TorrentarrConfig
         public HashSet<string>? Categories;
         public object CacheLock { get; } = new();
         public CancellationTokenSource Superseded { get; } = new();
+        public Dictionary<string, ComponentState> Components { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     }
     private State _state = new(new(), new(), new(), new(), new(), new(), 0);
-    private sealed record OperationState(State Snapshot, string? ArrInstance, JObject? Dependencies, CancellationTokenSource Invalidated);
+    private sealed record ComponentState(long Revision, CancellationTokenSource Invalidated);
+    private sealed record OperationState(State Snapshot, string? Component, ComponentState Version);
     private readonly AsyncLocal<OperationState?> _operation = new();
     private readonly object _operationGate = new();
-    private readonly HashSet<OperationState> _scopedOperations = new(ReferenceEqualityComparer.Instance);
     private string? _publicationPath;
 
     // Only the real publisher/worker transport binds a configuration to a shared snapshot.
@@ -42,16 +42,25 @@ public class TorrentarrConfig
     public long Revision => Current.Revision;
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
     public long LatestRevision => Volatile.Read(ref _state).Revision;
-    // Operations retain a coherent snapshot, but can stop scheduling work as soon as it is superseded.
-    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
-    public CancellationToken ConfigurationChangedToken => _operation.Value?.Invalidated.Token ?? Current.Superseded.Token;
-    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
-    public bool IsOperationCurrent => _operation.Value is { ArrInstance: not null } operation
-        ? !operation.Invalidated.IsCancellationRequested : Revision == LatestRevision;
+    public CancellationToken GetConfigurationChangedToken() => _operation.Value?.Version.Invalidated.Token ?? Current.Superseded.Token;
+
+    public bool IsOperationCurrent()
+    {
+        var operation = _operation.Value;
+        return operation == null || (!operation.Version.Invalidated.IsCancellationRequested
+            && operation.Version.Revision == VersionFor(Volatile.Read(ref _state), operation.Component).Revision);
+    }
+
+    public long GetComponentRevision(string component) => VersionFor(Current, component).Revision;
+
+    private static ComponentState VersionFor(State state, string? component) =>
+        component != null && state.Components.TryGetValue(component, out var version)
+            ? version : new(state.Revision, state.Superseded);
+
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
     public WebUIConfig LatestWebUI => Volatile.Read(ref _state).WebUI;
-    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
-    public string LatestConsoleLevel => Volatile.Read(ref _state).Settings.ConsoleLevel;
+
+    public string GetLatestConsoleLevel() => Volatile.Read(ref _state).Settings.ConsoleLevel;
 
     public TorrentClientInstanceConfig? GetLatestTorrentClient(string name)
     {
@@ -66,57 +75,44 @@ public class TorrentarrConfig
     // Shared automation does not depend on per-Arr search pacing or presentation settings.
     public IDisposable BeginAutomationOperation() => BeginOperation(string.Empty);
 
-    public void Apply(TorrentarrConfig source, long revision)
+    public void Apply(TorrentarrConfig source, long revision,
+        IReadOnlyDictionary<string, ConfigurationComponentRevision>? components = null)
     {
-        var next = new State(source.Settings, source.QBitInstances, source.TorrentClients,
-            source.WebUI, source.ArrInstances, source.Trackers, revision);
         lock (_operationGate)
         {
-            // Only independent, explicitly classified dependencies may survive a publication.
-            // Unknown/shared changes remain conservative and invalidate the affected operation.
-            var view = new TorrentarrConfig { _state = next };
-            var fingerprints = new Dictionary<string, JObject>(StringComparer.OrdinalIgnoreCase);
-            foreach (var operation in _scopedOperations)
-            {
-                if (operation.ArrInstance is not { } name || operation.Invalidated.IsCancellationRequested) continue;
-                if (!fingerprints.TryGetValue(name, out var fingerprint))
-                    fingerprints[name] = fingerprint = ConfigurationDependencies.ForArr(view, name);
-                if (!JToken.DeepEquals(operation.Dependencies, fingerprint))
-                    _ = operation.Invalidated.CancelAsync();
-            }
-            var previous = Interlocked.Exchange(ref _state, next);
-            // CancelAsync marks cancellation synchronously without running arbitrary callbacks
-            // under the publisher's lock. Outstanding scopes retain their own tokens.
+            var previous = Volatile.Read(ref _state);
+            var next = new State(source.Settings, source.QBitInstances, source.TorrentClients,
+                source.WebUI, source.ArrInstances, source.Trackers, revision);
+            if (components != null)
+                foreach (var (name, version) in components)
+                    next.Components[name] = previous.Components.TryGetValue(name, out var old) && old.Revision == version.Revision
+                        ? old : new(version.Revision, new CancellationTokenSource());
+
+            Interlocked.Exchange(ref _state, next);
             _ = previous.Superseded.CancelAsync();
+            foreach (var (name, old) in previous.Components)
+                if (!next.Components.TryGetValue(name, out var current) || !ReferenceEquals(old, current))
+                    _ = old.Invalidated.CancelAsync();
         }
     }
 
     public IDisposable BeginOperation() => BeginOperation(null);
 
-    public IDisposable BeginOperation(string? arrInstance)
+    public IDisposable BeginOperation(string? component)
     {
-        // Nested operations must not silently switch snapshots or broaden authorization.
+        // Nested operations keep the caller's snapshot and admission scope.
         if (_operation.Value != null) return new Operation(() => { });
-        OperationState operation;
-        lock (_operationGate)
-        {
-            var snapshot = Volatile.Read(ref _state);
-            var view = new TorrentarrConfig { _state = snapshot };
-            var dependencies = arrInstance == null ? null : ConfigurationDependencies.ForArr(view, arrInstance);
-            operation = new(snapshot, arrInstance, dependencies,
-                arrInstance == null ? snapshot.Superseded : new CancellationTokenSource());
-            if (arrInstance != null) _scopedOperations.Add(operation);
-            _operation.Value = operation;
-        }
+        var snapshot = Volatile.Read(ref _state);
+        var version = VersionFor(snapshot, component);
+        if (component != null && !snapshot.Components.ContainsKey(component)) component = null;
+        _operation.Value = new(snapshot, component, version);
         var path = Volatile.Read(ref _publicationPath);
-        var admission = path == null ? null : ConfigMutationGuard.BeginActionScope(path, operation.Snapshot.Revision,
-            operation.ArrInstance, operation.Dependencies, operation.Invalidated.Token);
+        var admission = path == null ? null : ConfigMutationGuard.BeginActionScope(path, snapshot.Revision,
+            component, version.Revision, version.Invalidated.Token);
         return new Operation(() =>
         {
             admission?.Dispose();
             _operation.Value = null;
-            if (operation.ArrInstance != null)
-                lock (_operationGate) _scopedOperations.Remove(operation);
         });
     }
     private sealed class Operation(Action release) : IDisposable

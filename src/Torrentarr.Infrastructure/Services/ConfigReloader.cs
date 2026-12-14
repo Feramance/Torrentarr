@@ -35,6 +35,7 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
     private DateTime _lastChange;
     private bool _watching;
     private long _revision;
+    private Dictionary<string, ConfigurationComponentRevision>? _componentRevisions;
     public event EventHandler<ConfigReloadedEventArgs>? ConfigReloaded;
     public event Func<TorrentarrConfig, string?>? ValidateCandidate;
     public string ConfigPath => _loader.ConfigPath;
@@ -141,7 +142,8 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
                     var history = new List<ConfigurationRename>(_renameHistory);
                     if (renames != null)
                         history.AddRange(renames.Select(r => new ConfigurationRename(revision, r.Key, r.Value)));
-                    var snapshot = new ConfigurationSnapshot(revision, candidate, names, history);
+                    var components = ConfigurationDependencies.Calculate(json, revision, _componentRevisions);
+                    var snapshot = new ConfigurationSnapshot(revision, candidate, names, history, components);
                     if (!_worker)
                     {
                         // This transport contains credentials, just like config.toml.
@@ -163,7 +165,8 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
         Volatile.Write(ref _renameHistory, snapshot.RenameHistory ?? []);
         Volatile.Write(ref _renames, snapshot.Renames ?? new(StringComparer.OrdinalIgnoreCase));
         _config.BindPublicationPath(ConfigPath);
-        _config.Apply(snapshot.Config, snapshot.Revision);
+        _componentRevisions = snapshot.Components;
+        _config.Apply(snapshot.Config, snapshot.Revision, snapshot.Components);
         Interlocked.Exchange(ref _revision, snapshot.Revision);
         _effectiveDigest = json;
         if (!_worker)
