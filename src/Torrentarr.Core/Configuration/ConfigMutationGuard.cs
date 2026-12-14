@@ -2,7 +2,7 @@ using System.Collections.Concurrent;
 
 namespace Torrentarr.Core.Configuration;
 
-public sealed class ConfigurationBusyException(string message, bool transient = false) : InvalidOperationException(message)
+public class ConfigurationBusyException(string message, bool transient = false) : InvalidOperationException(message)
 {
     internal bool IsTransient { get; } = transient;
 }

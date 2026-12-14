@@ -6,6 +6,7 @@ using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -59,8 +60,7 @@ public partial class ArrImportService
         var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr) || !FailedTorrentRouting.Enabled(arr)) return;
         var issue = ParkingIssue(instance, expected.ClientInstanceId, expected.Hash);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        using var timeout = _config.BeginCycle(ct, TimeSpan.FromSeconds(20));
         var token = timeout.Token;
         try
         {
@@ -169,8 +169,7 @@ public partial class ArrImportService
             ORDER BY CASE WHEN Key > {cursor.Position} THEN 0 ELSE 1 END, Key
             LIMIT 50
             """).AsNoTracking().ToListAsync(ct);
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        budget.CancelAfter(TimeSpan.FromSeconds(30));
+        using var budget = _config.BeginCycle(ct, TimeSpan.FromSeconds(30));
         foreach (var row in rows)
         {
             if (budget.IsCancellationRequested || !_config.IsOperationCurrent()) break;
@@ -268,18 +267,24 @@ public partial class ArrImportService
                 if (!await queue.Remove(rowId, receipt.Blocklist, ct))
                     throw new IOException("Arr did not confirm the queue-only removal.");
             }
-            catch (ArrApiException ex) when (receipt.Blocklist && ex.StatusCode is
-                System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            catch (Exception ex) when (receipt.Blocklist && (ex is MutationNotDispatchedException
+                || ex is ArrApiException
+                {
+                    StatusCode: System.Net.HttpStatusCode.BadRequest
+                    or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden
+                }))
             {
-                await StoreParkingAsync(key, receipt with
-                { AttemptedQueueIds = receipt.AttemptedQueueIds!.Where(id => id != rowId).ToArray() }, raw, ct);
+                var released = receipt with { AttemptedQueueIds = receipt.AttemptedQueueIds!.Where(id => id != rowId).ToArray() };
+                await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw, JsonConvert.SerializeObject(released));
+                if (ex is MutationNotDispatchedException) return;
                 throw;
             }
             if (receipt.Blocklist)
             {
                 receipt = receipt with { ConfirmedQueueIds = [.. receipt.ConfirmedQueueIds ?? [], rowId] };
-                if (!await StoreParkingAsync(key, receipt, raw, ct)) return;
-                raw = JsonConvert.SerializeObject(receipt);
+                var confirmed = JsonConvert.SerializeObject(receipt);
+                if (!await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw, confirmed)) return;
+                raw = confirmed;
             }
             if ((await queue.Read(ct)).Any(row => HashMatches(row.Hash, hash) && row.Id == rowId))
                 throw new IOException("Arr still reports the queue row after removal.");

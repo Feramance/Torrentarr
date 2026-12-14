@@ -352,14 +352,19 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         if (imported) _history = [new JObject { ["id"] = 99, ["movieId"] = 10, ["downloadId"] = _torrent.Hash,
             ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O") }];
         if (activeCommand) _commandInventory[0]!["status"] = "started";
-        _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => readded ? [new TorrentInfo { Hash = _torrent.Hash, AddedOn = 2 }] : []);
         _config.ArrInstances["Radarr-Movies"].Torrent.RescueBlockedImports = false;
 
         AddArrSharingServer();
         await service.ReconcileImportRescuesAsync("other");
         HasPendingReceipt(_db).Should().BeTrue();
+        var components = ConfigurationDependencies.Calculate(Newtonsoft.Json.JsonConvert.SerializeObject(_config), 1);
+        _config.Apply(_config, 1, components);
+        using var operation = _config.BeginOperation("Radarr-Movies");
+        _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Callback(() => _config.Apply(_config, 2, components))
+            .ReturnsAsync(() => readded ? [new TorrentInfo { Hash = _torrent.Hash, AddedOn = 2 }] : []);
         await service.ReconcileImportRescuesAsync("movies");
+        _config.LatestRevision.Should().Be(2);
 
         _db.ChangeTracker.Clear();
         var confirmed = imported && !activeCommand && !readded;

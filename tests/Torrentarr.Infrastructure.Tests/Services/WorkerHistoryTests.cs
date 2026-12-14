@@ -164,6 +164,20 @@ public sealed class WorkerHistoryTests : IDisposable
     }
 
     [Fact]
+    public async Task RevisionCancelledReadDoesNotRecordDependencyFailure()
+    {
+        using var observation = FailureObservation.Begin();
+        using var cycle = new CancellationTokenSource();
+        using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(cycle.Token, default);
+        await WorkerHistory.ExecuteAsync(new RestRequest("/api/v3/queue", Method.Get), () =>
+        {
+            cycle.Cancel();
+            return Task.FromResult(new RestResponse { ResponseStatus = ResponseStatus.Aborted });
+        }, ct: cycle.Token);
+        observation.Failure.Should().BeNull();
+    }
+
+    [Fact]
     public void ReconciliationRequiresCompletionEvidenceAndKeepsImportSubmissionPending()
     {
         var now = DateTimeOffset.UtcNow;

@@ -1,5 +1,6 @@
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Core.Models;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
@@ -28,7 +29,7 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
         {
             if (_retired) throw new ObjectDisposedException(nameof(RegisteredTorrentClient));
             if (isCurrent != null && !isCurrent())
-                throw new ConfigurationBusyException("The torrent client connection configuration has changed.");
+                throw new MutationNotDispatchedException("The torrent client connection configuration has changed.");
             _active++;
         }
         try { return await request(); }

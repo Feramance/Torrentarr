@@ -228,14 +228,14 @@ public class SearchExecutor : ISearchExecutor
                     drained = false; submissionStopped = true; break;
                 }
 
-                delay = _timing.RemainingDelay(instanceName, Clock.GetUtcNow(), TimeSpan.FromSeconds(searchLoopDelay));
-                if (OutOfBudget(delay))
-                { Yield(); drained = false; submissionStopped = true; break; }
-                if (delay > TimeSpan.Zero)
+                while ((delay = _timing.RemainingDelay(instanceName, Clock.GetUtcNow(), TimeSpan.FromSeconds(searchLoopDelay))) > TimeSpan.Zero
+                    && !OutOfBudget(delay))
                 {
                     _logger.LogInformation("Search deferred for {Title} [id={ArrId}]: waiting {Seconds:F1}s between submissions", candidate.Title, candidate.ArrId, delay.TotalSeconds);
                     await WaitAsync(delay);
                 }
+                if (OutOfBudget(delay))
+                { Yield(); drained = false; submissionStopped = true; break; }
 
                 var commandAccepted = false;
                 try

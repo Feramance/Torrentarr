@@ -11,6 +11,7 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
 using Xunit.Abstractions;
@@ -1380,6 +1381,41 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Recycling_RecordsOwnedPauseWhenNewConfigurationDefersRollbackResume(bool admissionChanged)
+    {
+        var torrent = AddTorrent();
+        torrent.State = "uploading";
+        _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                torrent.State = "pausedUP";
+                if (!admissionChanged) _config.Apply(_config, 2);
+                return true;
+            });
+
+        if (admissionChanged)
+            _client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()))
+                .Returns(() =>
+                {
+                    _config.Apply(_config, 2);
+                    throw new MutationNotDispatchedException("Configuration changed before delete admission.");
+                });
+
+        var result = await _deletion.RemoveTorrentAsync("one", torrent.Hash, true);
+
+        result.Success.Should().BeFalse();
+        File.ReadAllText(Path.Combine(_root, "movie.mkv")).Should().Be("data");
+        var key = MaintenancePersistence.Key("one", torrent.Hash, "routine-pause");
+        var ownership = MaintenancePersistence.Read<PauseOwnership>(_db, key);
+        ownership.Owned.Should().BeTrue();
+        ownership.AddedOn.Should().Be(torrent.AddedOn);
+        _client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), admissionChanged ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task RecheckResult_DistinguishesDeferralFromUnconfirmedResponse(bool busy)
@@ -1395,6 +1431,23 @@ public sealed class MaintenanceSafetyTests : IDisposable
         if (!busy) MaintenanceRecovery.Read(_db, torrent, "ErrorRecovery").Stage.Should().Be("rejected", "the workflow state is unchanged");
         MaintenanceRecovery.Read(_db, torrent, "ErrorRecovery").Attempts.Should().Be(0);
         _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), busy ? Times.Never() : Times.Once());
+    }
+
+    [Fact]
+    public async Task Recheck_PreDispatchRejectionRefundsClaimButUnknownOutcomeDoesNot()
+    {
+        var torrent = AddTorrent();
+        _client.SetupSequence(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new MutationNotDispatchedException("Settings changed before dispatch."))
+            .ThrowsAsync(new HttpRequestException("Response was lost."));
+
+        var cfg = new ErrorRecoveryConfig();
+        var result = await MaintenanceRecovery.RequestWithResultAsync(_db, _client.Object, torrent, "ErrorRecovery", cfg, default);
+        result.Deferred.Should().BeTrue();
+        MaintenanceRecovery.Read(_db, torrent, "ErrorRecovery").Attempts.Should().Be(0);
+        await FluentActions.Awaiting(() => MaintenanceRecovery.RequestWithResultAsync(
+            _db, _client.Object, torrent, "ErrorRecovery", cfg, default)).Should().ThrowAsync<HttpRequestException>();
+        MaintenanceRecovery.Read(_db, torrent, "ErrorRecovery").Stage.Should().Be("requested");
     }
 
     [Fact]

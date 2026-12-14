@@ -134,9 +134,9 @@ public class TorrentarrConfig
         internal ConfigurationCycle(CancellationToken stoppingToken, CancellationToken configurationChanged, TimeSpan? timeout)
         {
             ConfigurationChanged = configurationChanged;
-            Lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            Lifetime = CancellationTokenSource.CreateLinkedTokenSource(ConfigMutationGuard.DispatchedActionToken(stoppingToken));
             if (timeout.HasValue) Lifetime.CancelAfter(timeout.Value);
-            _processing = CancellationTokenSource.CreateLinkedTokenSource(Lifetime.Token, configurationChanged);
+            _processing = CancellationTokenSource.CreateLinkedTokenSource(Lifetime.Token, configurationChanged, stoppingToken);
             _dispatch = ConfigMutationGuard.PreserveDispatchedActions(_processing.Token, Lifetime.Token);
         }
 

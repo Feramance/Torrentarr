@@ -25,8 +25,7 @@ internal static class ArrClientResponse
             RemoteCertificateValidationCallback = client.Options.RemoteCertificateValidationCallback
         });
         return await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
-            () => ConfigMutationGuard.AdmitAction<Task<RestResponse>>(() => submission.ExecuteAsync(request,
-                ConfigMutationGuard.DispatchedActionToken(ct)), ct), ct: ct);
+            () => HttpRetryHelper.StartMutation(submission, request, ct), ct: ct);
     }
 
     internal static void EnsureSuccess(RestResponse response, string operation)

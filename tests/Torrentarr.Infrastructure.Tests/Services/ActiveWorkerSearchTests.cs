@@ -373,7 +373,9 @@ public class ActiveWorkerSearchTests
         using var harness = new Harness(instance, skipSync: false);
         var config = harness.Provider.GetRequiredService<TorrentarrConfig>();
         config.Settings.LoopSleepTimer = 0;
-        config.Apply(config, 42);
+        // An unchanged component can finish its pinned cycle after a new global publication.
+        var components = ConfigurationDependencies.Calculate(Newtonsoft.Json.JsonConvert.SerializeObject(config), 42);
+        config.Apply(config, 42, components);
         var connectivity = new Mock<IConnectivityService>();
         using var worker = new ArrWorkerService(NullLogger<ArrWorkerService>.Instance, config, instance,
             new WorkerContext { InstanceName = "Radarr" }, harness.Provider,
@@ -385,7 +387,7 @@ public class ActiveWorkerSearchTests
         typeof(ArrWorkerService).GetField("_qbitSetupComplete", flags)!.SetValue(worker, true);
         foreach (var loop in new[] { "Torrent", "Search" })
         {
-            config.Apply(config, 42);
+            config.Apply(config, 42, components);
             using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             var calls = 0;
             connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).Returns(() =>
@@ -395,7 +397,7 @@ public class ActiveWorkerSearchTests
                     stop.Cancel();
                     throw new OperationCanceledException(stop.Token);
                 }
-                config.Apply(config, 43);
+                config.Apply(config, 43, components);
                 return Task.FromResult(true);
             });
             await (Task)typeof(ArrWorkerService).GetMethod($"Run{loop}LoopAsync", flags)!.Invoke(worker, [stop.Token])!;

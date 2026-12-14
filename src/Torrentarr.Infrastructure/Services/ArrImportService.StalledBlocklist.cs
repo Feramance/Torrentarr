@@ -5,6 +5,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -133,15 +134,22 @@ public partial class ArrImportService
                     if (!await queue.Remove(row.Id, true, ct))
                         throw new IOException("Arr did not confirm the queue-only blocklist.");
                 }
-                catch (ApiClients.Arr.ArrApiException ex) when (ex.StatusCode is
-                    System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                catch (Exception ex) when (ex is MutationNotDispatchedException
+                    || ex is ApiClients.Arr.ArrApiException
+                    {
+                        StatusCode: System.Net.HttpStatusCode.BadRequest
+                        or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden
+                    })
                 {
-                    await WriteStalledQueueActionAsync(key, action with { InFlightRow = null }, raw, ct);
+                    await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw,
+                        JsonConvert.SerializeObject(action with { InFlightRow = null }));
+                    if (ex is MutationNotDispatchedException) return;
                     throw;
                 }
                 action = action with { InFlightRow = null, ConfirmedRows = [.. confirmed, row.Id] };
-                if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;
-                raw = JsonConvert.SerializeObject(action);
+                var result = JsonConvert.SerializeObject(action);
+                if (!await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw, result)) return;
+                raw = result;
             }
 
             await using var transaction = await _dbContext.Database.BeginTransactionAsync(ct);
@@ -173,8 +181,7 @@ public partial class ArrImportService
               AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END IN ('removing', 'removed', 'removed-attempted')
             ORDER BY CASE WHEN Key > {cursor.Position} THEN 0 ELSE 1 END, Key LIMIT 25
             """).AsNoTracking().ToListAsync(ct);
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        budget.CancelAfter(TimeSpan.FromSeconds(15));
+        using var budget = _config.BeginCycle(ct, TimeSpan.FromSeconds(15));
         try
         {
             foreach (var row in rows)

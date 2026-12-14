@@ -7,6 +7,7 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -100,7 +101,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
         async Task<bool> SendQueueTrackedDeletionAsync(bool deleteFiles)
         {
-            var removed = await client.DeleteTorrentsAsync([hash], deleteFiles, ct);
+            bool removed;
+            try { removed = await client.DeleteTorrentsAsync([hash], deleteFiles, ct); }
+            catch (MutationNotDispatchedException)
+            {
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await RecordQueueDeletionAsync(rejected: true, deadline.Token);
+                throw;
+            }
             if (!removed) await RecordQueueDeletionAsync(rejected: true, CancellationToken.None);
             return removed;
         }
@@ -322,6 +330,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         }
         catch (Exception ex)
         {
+            if (ex is MutationNotDispatchedException) removalRejected = true;
             var errors = new List<string>();
             foreach (var (source, destination) in movedPaths.AsEnumerable().Reverse())
             {
@@ -342,13 +351,37 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 TryWriteRecycleState(entry with { State = restored && (!removalAttempted || removalRejected) ? "restored" : "needs-recovery" });
             if (pausedForRecycle && restored && (!removalAttempted || removalRejected))
             {
+                var resumed = false;
                 try
                 {
-                    if (await InspectedPayloadStillPresentAsync(CancellationToken.None)
-                        && !await client.ResumeTorrentsAsync([hash], CancellationToken.None))
-                        errors.Add("Content restored, but torrent client rejected resume.");
+                    resumed = _config.IsOperationCurrent()
+                        && await InspectedPayloadStillPresentAsync(CancellationToken.None)
+                        && await client.ResumeTorrentsAsync([hash], CancellationToken.None);
+                    if (!resumed) errors.Add("Content restored; resume was deferred or rejected.");
                 }
                 catch (Exception resumeEx) { errors.Add($"Content restored, but resume failed: {resumeEx.Message}"); }
+                if (!resumed) await RetainRecyclePauseAsync();
+
+                async Task RetainRecyclePauseAsync()
+                {
+                    if (_scopes == null || !ReferenceEquals(_registry.GetClient(clientInstanceId), client)) return;
+                    try
+                    {
+                        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                        var stopped = (await client.GetTorrentsAsync(cancellationToken: deadline.Token))
+                            .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+                        if (!SameInspectedPayload(stopped) || (!stopped!.IsStopped
+                            && !stopped.State.Contains("paused", StringComparison.OrdinalIgnoreCase))) return;
+                        using var scope = _scopes.CreateScope();
+                        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+                        MaintenancePersistence.Write(db, MaintenancePersistence.Key(clientInstanceId, hash, "routine-pause"),
+                            new PauseOwnership { Owned = true, AddedOn = stopped.AddedOn });
+                    }
+                    catch (Exception ownershipEx)
+                    {
+                        errors.Add($"Unable to save the restored torrent's pause: {ownershipEx.Message}");
+                    }
+                }
             }
             var uncertain = removalAttempted && !removalRejected ? " Remote removal outcome is uncertain." : "";
             return new(false, restored, restored ? 0 : moved,

@@ -6,6 +6,7 @@ using Serilog;
 using Serilog.Context;
 using Serilog.Core;
 using Serilog.Events;
+using Torrentarr.Core.Configuration;
 using Torrentarr.Infrastructure.Http;
 using Xunit;
 
@@ -85,6 +86,46 @@ public sealed class HttpDiagnosticLoggingTests
             }
         }
         finally { Log.Logger = previous; }
+    }
+
+    [Fact]
+    public async Task ReloadKeepsAdmittedChildRequestButDisallowsAnotherMutation()
+    {
+        var config = new TorrentarrConfig();
+        using var operation = config.BeginOperation();
+        using var outer = config.BeginCycle(default);
+        using var child = config.BeginCycle(outer.Token, TimeSpan.FromSeconds(10));
+        var admitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = child.Token.Register(() => cancelled.TrySetResult());
+        using var handler = new AwaitingHandler(admitted, release);
+        using var client = new RestClient(new RestClientOptions("http://example.test") { ConfigureMessageHandler = _ => handler });
+        var pending = HttpRetryHelper.ExecuteQBitOnceAsync(client, new RestRequest("/write", Method.Post), child.Token);
+        await admitted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        config.Apply(new TorrentarrConfig(), 1);
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        release.TrySetResult();
+
+        (await pending).IsSuccessful.Should().BeTrue();
+        await FluentActions.Awaiting(() =>
+            HttpRetryHelper.ExecuteQBitOnceAsync(client, new RestRequest("/write", Method.Post), child.Token))
+            .Should().ThrowAsync<MutationNotDispatchedException>();
+        handler.Calls.Should().Be(1);
+    }
+
+    private sealed class AwaitingHandler(TaskCompletionSource admitted, TaskCompletionSource release) : HttpMessageHandler
+    {
+        public int Calls { get; private set; }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Calls++;
+            admitted.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("Ok.") };
+        }
     }
 
     [Fact]

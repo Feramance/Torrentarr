@@ -437,6 +437,41 @@ public class SearchExecutorTests
         reloader.Verify(r => r.WaitForChangeAsync(0, It.Is<TimeSpan>(d => d.TotalSeconds > 299 && d.TotalSeconds <= 300), It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [Fact]
+    public async Task UnrelatedPublication_DoesNotShortenSearchSpacing()
+    {
+        var config = CreateConfigWithRadarr(searchLoopDelay: 30);
+        var components = ConfigurationDependencies.Calculate(Newtonsoft.Json.JsonConvert.SerializeObject(config), 1);
+        config.Apply(config, 1, components);
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var reloader = new Mock<IConfigReloader>();
+        var clock = new ManualClock();
+        var waits = new List<TimeSpan>();
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Callback((long _, TimeSpan delay, CancellationToken _) =>
+            {
+                waits.Add(delay);
+                if (waits.Count == 1)
+                {
+                    clock.Now += TimeSpan.FromSeconds(3);
+                    config.Apply(config, 2, components);
+                }
+                else clock.Now += delay;
+            }).Returns(Task.CompletedTask);
+        var restart = new DatabaseRestartCoordinator();
+        var service = new TestSearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart), restart,
+            configReloader: reloader.Object)
+        { Clock = clock };
+        using var snapshot = config.BeginOperation("Radarr-test");
+
+        await service.ExecuteSearchesAsync("Radarr-test", [new() { ArrId = 1 }, new() { ArrId = 2 }]);
+
+        waits.Should().Equal(TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(27));
+        service.TriggeredCandidates.Should().HaveCount(2);
+    }
+
     private sealed class RejectingProgressDb(DbContextOptions<TorrentarrDbContext> options) : TorrentarrDbContext(options)
     {
         public bool RejectWrites { get; set; }

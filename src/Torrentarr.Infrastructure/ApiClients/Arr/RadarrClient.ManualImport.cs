@@ -1,5 +1,6 @@
 using Newtonsoft.Json.Linq;
 using RestSharp;
+using Torrentarr.Core.Configuration;
 using Torrentarr.Infrastructure.Services;
 
 namespace Torrentarr.Infrastructure.ApiClients.Arr;
@@ -25,7 +26,7 @@ public partial class RadarrClient
         request.AddStringBody(command.ToString(Newtonsoft.Json.Formatting.None), DataFormat.Json);
         // The caller persists its claim first. Retrying an uncertain POST could import twice.
         var response = await ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
-        await ArrActivityTracking.RecordAcceptedAsync(request, response, ct);
+        await ArrActivityTracking.RecordAcceptedAsync(request, response, ConfigMutationGuard.DispatchedActionToken(ct));
         ArrClientResponse.EnsureSuccess(response, "POST ManualImport");
         return string.IsNullOrWhiteSpace(response.Content) ? null
             : Newtonsoft.Json.JsonConvert.DeserializeObject<CommandResponse>(response.Content);

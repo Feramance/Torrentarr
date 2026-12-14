@@ -1,4 +1,5 @@
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Newtonsoft.Json;
 using RestSharp;
@@ -67,7 +68,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         using var scope = Serilog.Context.LogContext.PushProperty("ClientInstance", Identity.InstanceId);
         return recordHistory
             ? await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
-                () => HttpRetryHelper.ExecuteQBitAsync(_client, request, ct), Identity.InstanceId)
+                () => HttpRetryHelper.ExecuteQBitAsync(_client, request, ct), Identity.InstanceId, ct)
             : await HttpRetryHelper.ExecuteQBitAsync(_client, request, ct);
     }
 
@@ -115,14 +116,12 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     private async Task<bool> ExecuteMutationAsync(RestRequest request, string? hash, CancellationToken ct)
     {
         var response = await ExecuteAuthenticatedAsync(request, ct);
-        ct.ThrowIfCancellationRequested();
-        if (!response.IsSuccessful)
-        {
-            var diagnosis = ResponseFailure.Diagnose(response, "qBittorrent", request.Resource)!;
-            Serilog.Log.Warning("qBittorrent [{Instance}] {Operation} unsuccessful for {Hash}: {Summary}; cause={Cause}; HTTP {Status}, {ResponseStatus}",
-                Identity.InstanceId, request.Resource, hash, diagnosis.Summary, diagnosis.Cause, (int)response.StatusCode, response.ResponseStatus);
-        }
-        return response.IsSuccessful;
+        if (response.IsSuccessful) return true;
+        ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
+        var diagnosis = ResponseFailure.Diagnose(response, "qBittorrent", request.Resource)!;
+        Serilog.Log.Warning("qBittorrent [{Instance}] {Operation} unsuccessful for {Hash}: {Summary}; cause={Cause}; HTTP {Status}, {ResponseStatus}",
+            Identity.InstanceId, request.Resource, hash, diagnosis.Summary, diagnosis.Cause, (int)response.StatusCode, response.ResponseStatus);
+        return false;
     }
 
     private static List<T> ReadInventoryList<T>(RestResponse response)
@@ -332,16 +331,21 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", string.Join("|", hashes));
         request.AddParameter("deleteFiles", deleteFiles.ToString().ToLower());
 
-        // A retry could hide whether an earlier delete reached the server.
+        return await ExecuteConfirmedMutationOnceAsync(request, "removal", ct);
+    }
+
+    private async Task<bool> ExecuteConfirmedMutationOnceAsync(RestRequest request, string operation, CancellationToken ct)
+    {
+        // A retry could hide whether an earlier mutation reached the server.
         using var scope = Serilog.Context.LogContext.PushProperty("ClientInstance", Identity.InstanceId);
         var response = await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
             () => HttpRetryHelper.ExecuteQBitOnceAsync(_client, request, ct), Identity.InstanceId, ct);
         if (response.IsSuccessful) return true;
-        ct.ThrowIfCancellationRequested();
+        ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
         if ((int)response.StatusCode is >= 400 and < 500
-            && response.StatusCode is not System.Net.HttpStatusCode.RequestTimeout and not System.Net.HttpStatusCode.TooManyRequests)
+            && response.StatusCode is not HttpStatusCode.RequestTimeout and not HttpStatusCode.TooManyRequests)
             return false;
-        throw new HttpRequestException($"Remote removal outcome is uncertain (HTTP {(int)response.StatusCode}).",
+        throw new HttpRequestException($"Remote {operation} outcome is uncertain (HTTP {(int)response.StatusCode}).",
             response.ErrorException, response.StatusCode);
     }
 
@@ -535,8 +539,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
         request.AddParameter("hashes", string.Join("|", hashes));
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteConfirmedMutationOnceAsync(request, "recheck", ct);
     }
 
     /// <summary>

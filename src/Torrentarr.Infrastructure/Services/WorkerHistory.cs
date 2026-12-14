@@ -249,7 +249,7 @@ public static class WorkerHistory
         try
         {
             var response = await execute();
-            var completedToken = ConfigMutationGuard.DispatchedActionToken(ct);
+            var completedToken = HttpRetryHelper.IsRead(request) ? ct : ConfigMutationGuard.DispatchedActionToken(ct);
             if (!completedToken.IsCancellationRequested && ResponseFailure.Diagnose(response, client == null ? "Arr" : "qBittorrent", SafeOperation(request)) is { } failure)
             {
                 FailureObservation.Record(failure);
@@ -264,7 +264,7 @@ public static class WorkerHistory
         }
         catch (Exception ex)
         {
-            var failure = ex is OperationCanceledException && ct.IsCancellationRequested ? null
+            var failure = ex is MutationNotDispatchedException || ex is OperationCanceledException && ct.IsCancellationRequested ? null
                 : FailureDiagnostics.FromException(ex, client == null ? "Arr" : "qBittorrent", SafeOperation(request));
             if (failure != null) FailureObservation.Record(failure);
             var details = info == null ? null : JObject.Parse(info.Details);
@@ -277,7 +277,7 @@ public static class WorkerHistory
                 RunId = CurrentSubject.Value?.RunId ?? "",
                 Summary = info.Summary,
                 Details = details!.ToString(Newtonsoft.Json.Formatting.None),
-                Outcome = "unknown",
+                Outcome = ex is MutationNotDispatchedException ? "skipped" : "unknown",
                 ClientInstance = client ?? ArrActivityTracking.ClientInstance
             });
             throw;

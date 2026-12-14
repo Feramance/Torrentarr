@@ -10,6 +10,7 @@ using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Database.Models;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -121,8 +122,7 @@ public partial class ArrImportService
                 || torrent.Progress < 1 || torrent.AmountLeft != 0 || torrent.CompletionOn <= 0
                 || now - torrent.CompletionOn < 60 || !TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State))
                 return Held("Import requires an owned, completed and stable torrent.");
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(TimeSpan.FromSeconds(60));
+            using var timeout = _config.BeginCycle(cancellationToken, TimeSpan.FromSeconds(60));
             var ct = timeout.Token;
             using var client = ArrImportClient.Create(arr);
             var queue = await ReadImportQueueAsync(client, torrent.Hash, ct);
@@ -195,8 +195,8 @@ public partial class ArrImportService
             }
             var importMode = ready.Length > 0 ? await ResolveProtectedImportModeAsync(torrent, arr, ct) : "Copy";
             SetPlanState(next);
-            if (!await StoreImportPlanAsync(key, next, previous, ct)) return Held("Another observer owns this import decision.");
             await ObserveAsync("preflight", category, torrent.Hash, true, ct);
+            if (!await StoreImportPlanAsync(key, next, previous, ct)) return Held("Another observer owns this import decision.");
             if (receipt == null || receipt.State != next.State || JsonConvert.SerializeObject(receipt.Files) != JsonConvert.SerializeObject(next.Files))
                 await RecordImportPlanAsync(torrent, next, next.State);
             if (ready.Length == 0) return Held("No new eligible files: " + string.Join("; ", next.Files.Select(file => file.Reason).Where(reason => reason.Length > 0).Distinct()));
@@ -206,6 +206,11 @@ public partial class ArrImportService
             try
             {
                 commandId = await client.SubmitImportAsync(new JArray(ready.Select(item => item.Payload!)), importMode, ct);
+            }
+            catch (MutationNotDispatchedException)
+            {
+                await MaintenancePersistence.FinishClaimAsync(_dbContext, key, claimed, previous);
+                return Held("Configuration changed or the import was cancelled before dispatch.");
             }
             catch (ImportSubmissionRejectedException ex)
             {
@@ -219,16 +224,13 @@ public partial class ArrImportService
                 SetPlanState(next);
                 var rejected = JsonConvert.SerializeObject(next);
                 // Record the known outcome even if the request was cancelled or a new config was accepted during the POST.
-                using var persistTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                if (await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
-                    UPDATE torrentarr_maintenance_state SET Data={rejected} WHERE Key={key} AND Data={claimed}
-                    """, persistTimeout.Token) == 1)
+                if (await MaintenancePersistence.FinishClaimAsync(_dbContext, key, claimed, rejected))
                     await RecordImportPlanAsync(torrent, next, "failed");
                 await ObserveAsync("preflight", category, torrent.Hash, false, cancellationToken, ex.Message, error: ex);
                 return Held(ex.Message);
             }
             foreach (var item in ready) item.Decision.CommandId = commandId;
-            await StoreImportPlanAsync(key, next, claimed, ct);
+            await MaintenancePersistence.FinishClaimAsync(_dbContext, key, claimed, JsonConvert.SerializeObject(next));
             return new() { Success = true, CommandId = commandId, Message = $"ManualImport {commandId} submitted for {ready.Length} files; awaiting confirmation" };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
@@ -600,8 +602,7 @@ public partial class ArrImportService
             if (!same) return receipt.Files.Any(file => file.State == "pending") ? ImportRescueOutcome.Pending : null;
             if (receipt.State is "blocked" or "partial") return ImportRescueOutcome.NotApplicable;
             using var client = ArrImportClient.Create(arr);
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            using var timeout = _config.BeginCycle(ct, TimeSpan.FromSeconds(30));
             var token = timeout.Token;
             var now = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
             if (receipt.State == "pending" && now - receipt.CheckedAt < 60) return ImportRescueOutcome.Pending;
@@ -719,8 +720,7 @@ public partial class ArrImportService
                 AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Server') END = {server}
             ORDER BY CASE WHEN Key > {cursor.Position} THEN 0 ELSE 1 END, Key LIMIT 100
             """).AsNoTracking().ToListAsync(ct);
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        budget.CancelAfter(TimeSpan.FromSeconds(30));
+        using var budget = _config.BeginCycle(ct, TimeSpan.FromSeconds(30));
         foreach (var row in rows)
         {
             if (budget.IsCancellationRequested || !_config.IsOperationCurrent()) break;

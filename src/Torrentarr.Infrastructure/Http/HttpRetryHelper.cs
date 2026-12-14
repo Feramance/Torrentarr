@@ -9,6 +9,9 @@ using Torrentarr.Core.Configuration;
 
 namespace Torrentarr.Infrastructure.Http;
 
+// Only definitive pre-send failures may release a durable action claim.
+internal sealed class MutationNotDispatchedException(string message) : ConfigurationBusyException(message);
+
 /// <summary>
 /// qBitrr <c>with_retry</c> parity for HTTP API calls.
 /// </summary>
@@ -33,6 +36,23 @@ public static class HttpRetryHelper
     public static Task<RestResponse> ExecuteQBitOnceAsync(RestClient client, RestRequest request, CancellationToken ct)
         => ExecuteAsync(client, request, null, "qBittorrent", ct);
 
+    internal static bool IsRead(RestRequest request)
+        => request.Method is Method.Get or Method.Head or Method.Options;
+
+    internal static Task<RestResponse> StartMutation(RestClient client, RestRequest request,
+        CancellationToken ct, bool firstAttempt = true)
+    {
+        IDisposable? admission;
+        try { admission = ConfigMutationGuard.EnterActionAdmission(ct); }
+        catch (Exception ex) when (firstAttempt && ex is (ConfigurationBusyException or OperationCanceledException))
+        {
+            throw new MutationNotDispatchedException(ex is OperationCanceledException
+                ? "Mutation was cancelled before dispatch." : ex.Message);
+        }
+        using (admission)
+            return client.ExecuteAsync(request, ConfigMutationGuard.DispatchedActionToken(ct));
+    }
+
     private static async Task<RestResponse> ExecuteAsync(RestClient client, RestRequest request,
         ResiliencePipeline<RestResponse>? pipeline, string service, CancellationToken ct)
     {
@@ -51,10 +71,9 @@ public static class HttpRetryHelper
             try
             {
                 // Fence each mutation attempt, including retries, against the shared published revision.
-                var pending = request.Method is Method.Get or Method.Head or Method.Options
+                var pending = IsRead(request)
                     ? client.ExecuteAsync(request, current.CancellationToken)
-                    : ConfigMutationGuard.AdmitAction<Task<RestResponse>>(() => client.ExecuteAsync(request,
-                        ConfigMutationGuard.DispatchedActionToken(current.CancellationToken)), current.CancellationToken);
+                    : StartMutation(client, request, current.CancellationToken, firstAttempt: attempt == 1);
                 var response = await pending;
                 Log.Debug("HTTP attempt {Attempt} completed: {HttpOperation}; status={Status}; transport={Transport}; elapsed={ElapsedMs:F1}ms; error={Error}",
                     attempt, description, (int)response.StatusCode, response.ResponseStatus, Stopwatch.GetElapsedTime(at).TotalMilliseconds,
@@ -74,6 +93,10 @@ public static class HttpRetryHelper
             Log.Debug("HTTP operation finished: {HttpOperation}; attempts={Attempts}; status={Status}; successful={Successful}; elapsed={ElapsedMs:F1}ms",
                 description, attempts, (int)response.StatusCode, response.IsSuccessful, Stopwatch.GetElapsedTime(started).TotalMilliseconds);
             return response;
+        }
+        catch (OperationCanceledException) when (attempts == 0 && !IsRead(request))
+        {
+            throw new MutationNotDispatchedException("Mutation was cancelled before dispatch.");
         }
         catch (Exception ex)
         {

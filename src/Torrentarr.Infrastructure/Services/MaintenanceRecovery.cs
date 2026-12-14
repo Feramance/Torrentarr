@@ -7,6 +7,8 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
+using Newtonsoft.Json;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -97,10 +99,11 @@ public static class MaintenanceRecovery
         && !torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase);
     public static bool HealthyTracker(IEnumerable<TorrentTracker> trackers) => trackers.Any(t => t.Tier >= 0 && t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg));
     public static RecoveryIncident Read(TorrentarrDbContext db, TorrentInfo torrent, string kind)
-    {
-        var state = MaintenancePersistence.Read<RecoveryIncident>(db, MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:" + kind));
-        return state.AddedOn != 0 && state.AddedOn != torrent.AddedOn ? new() : state;
-    }
+        => ReadIncident(MaintenancePersistence.Read<RecoveryIncident>(db,
+            MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:" + kind)), torrent);
+
+    private static RecoveryIncident ReadIncident(RecoveryIncident state, TorrentInfo torrent)
+        => state.AddedOn != 0 && state.AddedOn != torrent.AddedOn ? new() : state;
 
     internal static Task<bool> ObserveAsync(TorrentarrDbContext db, TorrentInfo torrent, string kind, bool error,
         ErrorRecoveryConfig cfg, DateTimeOffset now, CancellationToken ct, ILogger? logger = null, IOperationalIssueReporter? issues = null,
@@ -162,9 +165,14 @@ public static class MaintenanceRecovery
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:" + kind);
         if ((await client.GetTorrentsAsync(cancellationToken: ct)).Any(t => t.State.Contains("checking", StringComparison.OrdinalIgnoreCase)))
             return new(false, true, 0, "Another recheck is active on this client; retry after it completes.", Deferred: true);
+        string? previousClaim;
+        string claimed;
         using (var transaction = db.Database.BeginTransaction())
         {
-            var state = Read(db, torrent, kind);
+            previousClaim = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
+                .Select(row => row.Data).SingleOrDefaultAsync(ct);
+            var state = previousClaim == null ? new RecoveryIncident() : ReadIncident(JsonConvert.DeserializeObject<RecoveryIncident>(previousClaim)
+                ?? throw new InvalidDataException("Invalid maintenance state; refusing to discard protection evidence."), torrent);
             var prefix = torrent.ClientInstanceId.ToUpperInvariant() + "|";
             var active = db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix) && s.Key.Contains("|recovery:") && s.Key != key).ToList()
                 .Select(s => Newtonsoft.Json.JsonConvert.DeserializeObject<RecoveryIncident>(s.Data))
@@ -182,15 +190,22 @@ public static class MaintenanceRecovery
             state.AddedOn = torrent.AddedOn;
             state.CheckingAt = null; state.CompletedAt = null; state.FailureSince = null; state.HealthySince = null;
             state.Attempts++; state.RequestedAt = DateTimeOffset.UtcNow; state.RequestExpiresAt = DateTimeOffset.UtcNow.AddMinutes(cfg.RecheckTimeoutMinutes); state.TorrentName = torrent.Name; state.Stage = "requested";
+            claimed = JsonConvert.SerializeObject(state);
             MaintenancePersistence.Write(db, key, state); transaction.Commit();
         }
         using var failureObservation = FailureObservation.Begin();
-        var accepted = await client.RecheckTorrentsAsync([torrent.Hash], ct);
+        bool accepted;
+        try { accepted = await client.RecheckTorrentsAsync([torrent.Hash], ct); }
+        catch (MutationNotDispatchedException ex)
+        {
+            await MaintenancePersistence.FinishClaimAsync(db, key, claimed, previousClaim);
+            return new(false, true, 0, ex.Message, Deferred: true);
+        }
         if (!accepted)
         {
-            using var transaction = db.Database.BeginTransaction();
-            var state = Read(db, torrent, kind); state.Attempts--; state.Stage = "rejected";
-            MaintenancePersistence.Write(db, key, state); transaction.Commit();
+            var state = JsonConvert.DeserializeObject<RecoveryIncident>(claimed)!;
+            state.Attempts--; state.Stage = "rejected";
+            await MaintenancePersistence.FinishClaimAsync(db, key, claimed, JsonConvert.SerializeObject(state));
         }
         return new(accepted, true, 0, accepted ? null : "Torrent client did not confirm the recheck. " + failureObservation.Failure?.Summary);
     }
