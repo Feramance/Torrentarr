@@ -1,5 +1,8 @@
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
@@ -46,9 +49,16 @@ internal static class MaintenancePersistence
         => UpdateTrackerIssuesAsync(db, [new(key, issue, observedAt)], ct);
 
     internal static async Task UpdateTrackerIssuesAsync(TorrentarrDbContext db,
-        IReadOnlyList<TrackerIssueObservation> observations, CancellationToken ct)
+        IReadOnlyList<TrackerIssueObservation> observations, CancellationToken ct, ILogger? logger = null,
+        IOperationalIssueReporter? issues = null, string instance = "", string client = "")
     {
         if (observations.Count == 0) return;
+        if (observations.Count > TrackerObservationBatchSize)
+        {
+            foreach (var batch in observations.Chunk(TrackerObservationBatchSize))
+                await UpdateTrackerIssuesAsync(db, batch, ct, logger, issues, instance, client);
+            return;
+        }
         if (!db.Database.IsSqlite())
         {
             await ApplyTrackerIssuesAsync(db, observations, ct);
@@ -56,41 +66,30 @@ internal static class MaintenancePersistence
         }
 
         var connection = (SqliteConnection)db.Database.GetDbConnection();
-        var previousTimeout = connection.DefaultTimeout;
         var keys = observations.Select(o => o.Key).Distinct().ToArray();
-        connection.DefaultTimeout = 2;
-        try
+        await SqliteWriteRetry.RunAsync(db, "save tracker observation", async token =>
         {
-            await db.Database.OpenConnectionAsync(ct);
+            // A healthy scan without an incident doesn't need to acquire the writer.
+            if (observations.All(o => o.Issue == null)
+                && !await db.MaintenanceState.AsNoTracking().AnyAsync(s => keys.Contains(s.Key), token))
+                return false;
+
+            var elapsed = Stopwatch.StartNew();
+            await db.Database.OpenConnectionAsync(token);
             try
             {
-                for (var attempt = 0; ; attempt++)
-                {
-                    ct.ThrowIfCancellationRequested();
-                    try
-                    {
-                        // Skip empty clears without taking the writer lock. Re-read under the lock before writing.
-                        if (observations.All(o => o.Issue == null)
-                            && !await db.MaintenanceState.AsNoTracking().AnyAsync(s => keys.Contains(s.Key), ct))
-                            return;
-
-                        // A deferred read snapshot cannot be upgraded after any other WAL writer commits.
-                        await using var transaction = connection.BeginTransaction(deferred: false);
-                        await using var enlisted = await db.Database.UseTransactionAsync(transaction, ct);
-                        await ApplyTrackerIssuesAsync(db, observations, ct);
-                        await transaction.CommitAsync(ct);
-                        return;
-                    }
-                    catch (SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
-                    {
-                        if (attempt == 2) throw new TrackerIssueStorageBusyException(ex);
-                        await Task.Delay(TimeSpan.FromMilliseconds(125 * (attempt + 1)), ct);
-                    }
-                }
+                // Acquire the writer before re-reading so a concurrent commit can't invalidate the snapshot.
+                await using var transaction = connection.BeginTransaction(deferred: false);
+                var acquired = elapsed.Elapsed;
+                await using var enlisted = await db.Database.UseTransactionAsync(transaction, token);
+                await ApplyTrackerIssuesAsync(db, observations, token);
+                await transaction.CommitAsync(token);
+                logger?.LogDebug("SQLite tracker transaction: instance={Instance}, client={Client}, pid={ProcessId}, keys={Keys}, waitMs={WaitMs:F0}, heldMs={HeldMs:F0}",
+                    instance, client, Environment.ProcessId, keys.Length, acquired.TotalMilliseconds, (elapsed.Elapsed - acquired).TotalMilliseconds);
+                return true;
             }
             finally { await db.Database.CloseConnectionAsync(); }
-        }
-        finally { connection.DefaultTimeout = previousTimeout; }
+        }, ct, logger, issues, instance, client, completedWrite: changed => changed);
     }
 
     private static async Task ApplyTrackerIssuesAsync(TorrentarrDbContext db, IReadOnlyList<TrackerIssueObservation> observations,
@@ -100,7 +99,8 @@ internal static class MaintenancePersistence
         var previous = await db.MaintenanceState.AsNoTracking().Where(s => keys.Contains(s.Key))
             .ToDictionaryAsync(s => s.Key, s => JsonConvert.DeserializeObject<TorrentAutomationIssue>(s.Data)
                 ?? throw new InvalidDataException("Invalid tracker issue evidence."), ct);
-        foreach (var observation in observations)
+        var updates = new Dictionary<string, TorrentAutomationIssue>();
+        foreach (var observation in observations.OrderBy(o => o.ObservedAt))
         {
             var current = previous.GetValueOrDefault(observation.Key);
             if (current?.ObservedAt > observation.ObservedAt
@@ -109,22 +109,21 @@ internal static class MaintenancePersistence
 
             // Retain a clear watermark for known incidents so a delayed rejection cannot reopen them.
             var updated = (observation.Issue ?? (current! with { Cleared = true })) with { ObservedAt = observation.ObservedAt };
-            if (db.Database.IsSqlite())
-                await db.Database.ExecuteSqlInterpolatedAsync($"""
-                    INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({observation.Key}, {JsonConvert.SerializeObject(updated)})
-                    ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data
-                    """, ct);
-            else
-                Write(db, observation.Key, updated);
+            updates[observation.Key] = updated;
             previous[observation.Key] = updated;
         }
-    }
-
-    private sealed class TrackerIssueStorageBusyException(SqliteException cause)
-        : IOException("SQLite remained busy while saving the tracker observation.", cause), IFailureDiagnostic
-    {
-        public FailureDiagnosis Diagnosis { get; } = FailureDiagnostics.Create("SQLite", "save tracker observation",
-            "database-busy", transport: cause.SqliteErrorCode.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (updates.Count == 0) return;
+        if (!db.Database.IsSqlite())
+        {
+            foreach (var (key, issue) in updates) Write(db, key, issue);
+            return;
+        }
+        var values = string.Join(", ", Enumerable.Range(0, updates.Count).Select(i => $"({{{2 * i}}}, {{{2 * i + 1}}})"));
+        var parameters = updates.SelectMany(row => new object[] { row.Key, JsonConvert.SerializeObject(row.Value) }).ToArray();
+        await db.Database.ExecuteSqlInterpolatedAsync(FormattableStringFactory.Create($"""
+            INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES {values}
+            ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data
+            """, parameters), ct);
     }
 }
 

@@ -235,5 +235,11 @@ public sealed class WorkerHistoryTests : IDisposable
         await db.SaveChangesAsync();
         (await ArrActivityCollector.PruneHistoryAsync(db, 30, now)).Should().Be(1);
         (await db.WorkerHistory.CountAsync()).Should().Be(2);
+        db.WorkerHistory.AddRange(Enumerable.Range(0, 501)
+            .Select(_ => new WorkerHistoryEvent { Timestamp = now.AddDays(-31) }));
+        await db.SaveChangesAsync();
+        (await ArrActivityCollector.PruneHistoryAsync(db, 30, now)).Should().Be(500);
+        (await ArrActivityCollector.PruneHistoryAsync(db, 30, now)).Should().Be(1);
+        (await db.WorkerHistory.CountAsync()).Should().Be(2);
     }
 }

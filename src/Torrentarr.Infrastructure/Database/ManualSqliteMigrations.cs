@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Newtonsoft.Json.Linq;
+using Torrentarr.Core.Configuration;
 using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Database;
@@ -375,7 +377,65 @@ public static class ManualSqliteMigrations
                 db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_sonarr_search_retries_legacy");
             }
         }
+        var addScope = !columns.Contains("Server") || !columns.Contains("OwnerCategory");
+        if (!columns.Contains("Server"))
+            db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries ADD COLUMN Server TEXT");
+        if (!columns.Contains("OwnerCategory"))
+            db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries ADD COLUMN OwnerCategory TEXT");
+        if (addScope) RecoverReplacementRetryScope(db);
         transaction.Commit();
+    }
+
+    private static void RecoverReplacementRetryScope(TorrentarrDbContext db)
+    {
+        var retries = db.SonarrSearchRetries.AsNoTracking()
+            .Where(row => row.ActionId != "" && !row.BlocklistPending && row.Server == null && row.OwnerCategory == null)
+            .ToList();
+        if (retries.Count == 0) return;
+
+        var receipts = db.MaintenanceState.FromSqlRaw("""
+            SELECT Key, Data FROM torrentarr_maintenance_state
+            WHERE (substr(Key, -15) = '|failed-parking' OR substr(Key, -14) = '|stalled-queue')
+            AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END = 'done'
+            AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Replace') END = 1
+            AND CASE WHEN json_valid(Data) THEN json_type(Data, '$.QueueEvidence') END = 'object'
+            """).AsNoTracking().ToList()
+            .Select(row => (Parts: row.Key.Split('|'), Receipt: JObject.Parse(row.Data)))
+            .Where(row => row.Parts.Length == 3 && row.Receipt["ActionId"]?.Type == JTokenType.String)
+            .ToLookup(row => (row.Parts[1].ToUpperInvariant(), row.Receipt["ActionId"]!.Value<string>()!));
+
+        foreach (var retry in retries)
+        {
+            var matches = receipts[(retry.DownloadId.ToUpperInvariant(), retry.ActionId)].ToArray();
+            if (matches.Length != 1) continue;
+            var (parts, receipt) = matches[0];
+            var server = ReadString(receipt, "Server");
+            if (server is not { Length: 64 } || !server.All(Uri.IsHexDigit)) continue;
+            string category;
+            if (parts[2] == "stalled-queue")
+            {
+                if (!string.Equals(ReadString(receipt, "Arr"), retry.ArrInstance, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(ReadString(receipt, "Hash"), retry.DownloadId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                category = CategoryPathHelper.NormalizeCategory(ReadString(receipt, "Category"));
+            }
+            else
+            {
+                // Parking receipts saved an uppercase owner category and the original source path.
+                var source = CategoryPathHelper.NormalizeCategory(ReadString(receipt, "Source"));
+                var owner = ReadString(receipt, "OwnerCategory");
+                category = CategoryPathHelper.CategoryParents(source).Append(source)
+                    .FirstOrDefault(candidate => candidate.ToUpperInvariant() == owner) ?? "";
+            }
+            if (category.Length == 0) continue;
+            db.Database.ExecuteSqlInterpolated($"""
+                UPDATE torrentarr_sonarr_search_retries SET Server={server}, OwnerCategory={category}
+                WHERE ArrInstance={retry.ArrInstance} AND DownloadId={retry.DownloadId} AND ActionId={retry.ActionId}
+                """);
+        }
+
+        static string? ReadString(JObject receipt, string field) =>
+            receipt[field]?.Type == JTokenType.String ? receipt[field]!.Value<string>() : null;
     }
 
     internal static void CreateTableIfMissing(TorrentarrDbContext db, string tableName, string createSql)

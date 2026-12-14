@@ -13,7 +13,8 @@ using Torrentarr.Infrastructure.Database.Models;
 namespace Torrentarr.Infrastructure.Services;
 
 public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentClientRegistry registry,
-    IServiceScopeFactory scopes, ILogger<TorrentAutomationService> logger, IConfigReloader? reloader = null) : BackgroundService
+    IServiceScopeFactory scopes, ILogger<TorrentAutomationService> logger, IConfigReloader? reloader = null,
+    IOperationalIssueReporter? issues = null) : BackgroundService
 {
     private readonly TorrentarrConfig _config = config;
     private readonly ITorrentClientRegistry _registry = registry;
@@ -302,7 +303,8 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                         {
                             var failed = operation == MaintenanceOperation.ErrorRecovery && MaintenanceRecovery.IsError(torrent, cfg.Maintenance);
                             if (failed || MaintenanceRecovery.Read(db, torrent, operation.ToString()).Stage != "new")
-                                MaintenanceRecovery.Observe(db, torrent, operation.ToString(), failed, cfg.Maintenance.ErrorRecovery, Clock.GetUtcNow());
+                                await MaintenanceRecovery.ObserveAsync(db, torrent, operation.ToString(), failed,
+                                    cfg.Maintenance.ErrorRecovery, Clock.GetUtcNow(), inspectionCt, _logger, issues);
                         }
                         if (freshTrackers && MaintenanceRequirements.Enabled(MaintenanceOperation.UnregisteredCleanup, cfg.Maintenance))
                         {
@@ -315,7 +317,11 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                         {
                             if (_config.Revision != _config.LatestRevision) throw new OperationCanceledException("Configuration changed during inspection.");
 
-                            if (freshTrackers) await seeding.ObserveTrackerIssueAsync(torrent, trackers, inspectionCt, fetchedAt);
+                            if (freshTrackers)
+                            {
+                                try { await seeding.ObserveTrackerIssueAsync(torrent, trackers, inspectionCt, fetchedAt); }
+                                catch (SqliteWriteBusyException) { }
+                            }
                             var decisions = seeding.GetProtectionDecisions(torrent, trackers, observe: true);
                             await seeding.ReconcileProtectionLimitsFromDecisionsAsync(torrent, decisions, inspectionCt);
                             if (torrent.RatioLimit == -1 && torrent.SeedingTimeLimit == -1

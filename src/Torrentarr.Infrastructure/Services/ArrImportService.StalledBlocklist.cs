@@ -146,7 +146,8 @@ public partial class ArrImportService
             action = action with { Stage = "done", ActionId = action.ActionId ?? Guid.NewGuid().ToString("N") };
             if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;
             if (action.Replace && arr.ReSearch)
-                await SonarrRetryQueue.EnqueueVerifiedAsync(_dbContext, action.Arr, torrent.Hash, action.ActionId, action.Candidates, ct);
+                await SonarrRetryQueue.EnqueueVerifiedAsync(_dbContext, action.Arr, torrent.Hash, action.ActionId,
+                    action.Server, action.Category, action.Candidates, ct);
             await transaction.CommitAsync(ct);
             if (_issues != null) await _issues.ResolveAsync(StalledQueueIssue(torrent, category), ct);
         }

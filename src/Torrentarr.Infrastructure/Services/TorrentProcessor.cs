@@ -247,21 +247,30 @@ public partial class TorrentProcessor : ITorrentProcessor
             };
 
             using var customFormatScan = (_importService as ArrImportService)?.BeginCustomFormatScan(category, cancellationToken);
-            foreach (var torrent in torrents)
+            async Task ProcessObservationsAsync()
             {
-                if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
-                    throw new ConfigurationBusyException("Torrent processing deferred for a configuration change.");
-                using var historySubject = WorkerHistory.ForSubject("torrent", torrent.Hash, torrent.Name);
-                try
+                foreach (var torrent in torrents)
                 {
-                    await ProcessObservedTorrentAsync(torrent, category, stats, cancellationToken);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    failures.Add(ex);
-                    _logger.LogError(ex, "Error processing torrent {Hash} ({Name})", torrent.Hash, torrent.Name);
+                    if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
+                        throw new ConfigurationBusyException("Torrent processing deferred for a configuration change.");
+                    using var historySubject = WorkerHistory.ForSubject("torrent", torrent.Hash, torrent.Name);
+                    try
+                    {
+                        await ProcessObservedTorrentAsync(torrent, category, stats, cancellationToken);
+                    }
+                    catch (SqliteWriteBusyException) { }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        failures.Add(ex);
+                        _logger.LogError(ex, "Error processing torrent {Hash} ({Name})", torrent.Hash, torrent.Name);
+                    }
                 }
             }
+            if (_seedingService is SeedingService trackedSeeding)
+                await trackedSeeding.CollectTrackerObservationsAsync(CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "",
+                    "", ProcessObservationsAsync, cancellationToken);
+            else
+                await ProcessObservationsAsync();
 
             try { await ReconcileRemovedTorrentsAsync(category, torrents, observedClients, failures, cancellationToken); }
             catch (Exception ex) when (ex is not OperationCanceledException) { failures.Add(ex); }
@@ -822,8 +831,9 @@ public partial class TorrentProcessor : ITorrentProcessor
 
         var recovery = _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig();
         if (MaintenanceRecovery.IsErrorState(torrent, recovery) || MaintenanceRecovery.Read(_dbContext, torrent, "ErrorRecovery").Stage != "new")
-            MaintenanceRecovery.Observe(_dbContext, torrent, MaintenanceOperation.ErrorRecovery.ToString(),
-            MaintenanceRecovery.IsErrorState(torrent, recovery), recovery, DateTimeOffset.UtcNow);
+            await MaintenanceRecovery.ObserveAsync(_dbContext, torrent, MaintenanceOperation.ErrorRecovery.ToString(),
+                MaintenanceRecovery.IsErrorState(torrent, recovery), recovery, DateTimeOffset.UtcNow, ct, _logger, _issues,
+                CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "");
         var recoveryBlocksRemoval = MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent, recovery);
         if (MaintenanceRecovery.IsErrorState(torrent, recovery))
         {

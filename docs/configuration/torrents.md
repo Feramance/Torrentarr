@@ -1013,6 +1013,8 @@ Adjust patterns if too many valid files are excluded.
 
 The effective seeding limits, Hit & Run obligations, and other removal safeguards still apply. An active or uncertain import holds removal, including when Torrentarr cannot verify Arr's queue. Inactive partial imports are eligible for cleanup while the box is unchecked.
 
+Pre-confirmation cleanup also checks Arr's command list for queued or running imports. It requires verified file ownership across configured torrent clients. Set each client's `Maintenance.PathMappings` so Torrentarr can compare files across mounts. Unverified ownership defers cleanup. When another torrent shares the payload, cleanup removes the torrent record and keeps the files.
+
 An import allowlist warning means that the configured rules excluded content needed for import. Executables remain excluded. Rejected `.rar` and split `.r00`/`.r01` archive files are identified in the diagnostic; Torrentarr does not extract archives through this workflow. Use an appropriate unpacking workflow outside Torrentarr or select a release containing allowed media files. Adding archive extensions to the allowlist does not extract them.
 
 Import rejection and cleanup are separate outcomes. H&R can preserve a rejected release until its configured obligations are met. A healthy protection wait is informational; missing mappings, unknown tracker evidence, and tracker deadline or native-stop risks remain actionable warnings. Legacy diagnostics use client-reported seed time, including the configured tracker update buffer; remaining time describes only the time requirement and does not clear unmet ratio obligations.
@@ -1060,9 +1062,11 @@ without redirects or automatic retries. After a restart, pending claims still
 require matching Arr import history. Command acceptance, command completion and
 queue disappearance alone do not prove an import. Uncertain submissions with no
 command receipt remain protected and raise an Issue after fifteen minutes.
-Known terminal commands without positive import evidence become failed after
-that window; identical decisions are not replayed. Blocked eligibility is
-rechecked at most every fifteen minutes using fresh library evidence.
+An explicit HTTP 400, 401, or 403 from the submission releases that claim and
+allows a fresh preflight after fifteen minutes. Known terminal commands without
+positive import evidence become failed after that window and require changed
+evidence before resubmission. Blocked eligibility is rechecked at most every
+fifteen minutes using fresh library evidence.
 
 History records selected paths, media IDs, incoming/existing scores and reasons
 for blocked, submitted, failed, partial or confirmed results. Pending imports
@@ -1102,7 +1106,11 @@ unchanged paths are confirmed, it clears the saved Arr queue entries using
 queue-only removal. Torrentarr identifies those entries automatically from the
 hash and full payload path. When blocklisting and replacement are enabled, a
 replacement is queued after Arr confirms each blocklist request and a fresh
-queue read confirms clearance.
+queue read confirms clearance. Stalled and parked torrent replacements stay
+bound to the original Arr endpoint and owner category. An upgrade recovers this
+information from a uniquely matching completed receipt when available. If the
+original scope cannot be verified, review the held retry in Issues and search
+manually, or restore the original endpoint and category to resume a scoped retry.
 Pending and confirmed import rescue take precedence over the move.
 
 SQLite records the original client, download epoch, Arr server and owner category,

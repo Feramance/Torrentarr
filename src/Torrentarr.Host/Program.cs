@@ -24,6 +24,21 @@ using System.Security.Cryptography;
 var cmdArgs = Environment.GetCommandLineArgs().Skip(1).ToList();
 var firstArg = cmdArgs.Count > 0 ? cmdArgs[0].Trim().ToLowerInvariant() : "";
 
+// Online backup reads the database without taking ownership of the running Host's configuration.
+if (firstArg == "--backup-database")
+{
+    if (cmdArgs.Count > 2)
+    {
+        Console.Error.WriteLine("Usage: Torrentarr.Host --backup-database [destination]");
+        return 2;
+    }
+    var data = ConfigurationLoader.GetDataDirectoryPath();
+    var destination = cmdArgs.Count == 2 ? cmdArgs[1] : Path.Combine(data, "backups", $"torrentarr.db.{DateTime.UtcNow:yyyyMMdd}");
+    using var logging = LoggerFactory.Create(builder => builder.AddSimpleConsole());
+    return await DatabaseHealthService.BackupFileAsync(Path.Combine(data, "torrentarr.db"), destination,
+        logging.CreateLogger("Torrentarr.Backup")) ? 0 : 1;
+}
+
 if (firstArg == "--healthcheck" && cmdArgs.Count == 1)
 {
     try
@@ -386,21 +401,6 @@ try
         Console.WriteLine($"Integrity check: {result}");
         return result.Equals("ok", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
     }
-    // --backup-database [dest]: online SQLite backup (qBitrr scripts/backup_database.py).
-    if (cmdArgs.Count >= 1 && firstArg == "--backup-database")
-    {
-        if (!File.Exists(dbPath))
-        {
-            Console.Error.WriteLine($"Database not found: {dbPath}");
-            return 1;
-        }
-        var dest = cmdArgs.Count >= 2
-            ? cmdArgs[1]
-            : Path.Combine(Path.GetDirectoryName(dbPath) ?? ".", "backups", $"torrentarr.db.{DateTime.UtcNow:yyyyMMdd}");
-        var logger = app.Services.GetRequiredService<ILogger<Program>>();
-        return await DatabaseHealthService.BackupFileAsync(dbPath, dest, logger) ? 0 : 1;
-    }
-
     using (var scope = app.Services.CreateScope())
     {
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
@@ -2415,13 +2415,21 @@ class ProcessOrchestratorService : BackgroundService
                     continue;
                 }
 
-                foreach (var t in torrents)
+                async Task ScanTrackersAsync()
                 {
-                    if (t.IsAutomationExcluded())
-                        continue;
-                    t.QBitInstanceName = instanceName;
-                    await seeding.ApplyTrackerActionsForTorrentAsync(t, cancellationToken);
+                    foreach (var t in torrents)
+                    {
+                        if (t.IsAutomationExcluded()) continue;
+                        t.QBitInstanceName = instanceName;
+                        await seeding.ApplyTrackerActionsForTorrentAsync(t, cancellationToken);
+                    }
                 }
+                if (seeding is SeedingService trackedSeeding)
+                    await trackedSeeding.CollectTrackerObservationsAsync(
+                        CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "", instanceName,
+                        ScanTrackersAsync, cancellationToken);
+                else
+                    await ScanTrackersAsync();
             }
         }
     }

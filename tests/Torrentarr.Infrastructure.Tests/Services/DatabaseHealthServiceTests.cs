@@ -1,7 +1,10 @@
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
@@ -77,6 +80,65 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             directory.GetFiles().Should().HaveCount(2);
         }
         finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task PassiveCheckpointReportsPinnedFramesAndRecoversAfterReaderLeaves()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-wal-");
+        try
+        {
+            var settings = $"Data Source={Path.Combine(directory.FullName, "state.db")};Pooling=False";
+            await using var writer = new SqliteConnection(settings);
+            await writer.OpenAsync();
+            await using var write = writer.CreateCommand();
+            write.CommandText = "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE example (value TEXT); INSERT INTO example VALUES ('prior');";
+            await write.ExecuteNonQueryAsync();
+            await using var reader = new SqliteConnection(settings);
+            await reader.OpenAsync();
+            using var snapshot = reader.BeginTransaction(deferred: true);
+            await using var query = reader.CreateCommand();
+            query.Transaction = snapshot;
+            query.CommandText = "SELECT count(*) FROM example";
+            (await query.ExecuteScalarAsync()).Should().Be(1L);
+            write.CommandText = "INSERT INTO example VALUES ('new');";
+            await write.ExecuteNonQueryAsync();
+
+            await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(settings).Options);
+            var service = new DatabaseHealthService(NullLogger<DatabaseHealthService>.Instance, db);
+            var blocked = await service.SampleWalAsync();
+            blocked!.RemainingFrames.Should().BeGreaterThan(0);
+            (await service.CheckHealthAsync()).IsHealthy.Should().BeTrue();
+            snapshot.Commit();
+            (await service.SampleWalAsync())!.RemainingFrames.Should().Be(0);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task PeriodicMaintenanceAlertsAfterThreeGrowingBacklogsAndChecksIntegrityHourly()
+    {
+        var db = new Mock<IDatabaseHealthService>();
+        db.SetupSequence(service => service.SampleWalAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new DatabaseWalSample(0, 100, 25, PeriodicWalCheckpointService.WalWarningBytes + 1))
+            .ReturnsAsync(new DatabaseWalSample(0, 110, 25, PeriodicWalCheckpointService.WalWarningBytes + 1))
+            .ReturnsAsync(new DatabaseWalSample(0, 115, 25, PeriodicWalCheckpointService.WalWarningBytes + 1))
+            .ReturnsAsync(new DatabaseWalSample(0, 115, 115, PeriodicWalCheckpointService.WalWarningBytes + 1));
+        db.Setup(service => service.CheckHealthAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new DatabaseHealthResult { IsHealthy = true });
+        await using var provider = new ServiceCollection().AddSingleton(db.Object).BuildServiceProvider();
+        var issues = new Mock<IOperationalIssueReporter>();
+        using var maintenance = new PeriodicWalCheckpointService(NullLogger<PeriodicWalCheckpointService>.Instance,
+            provider.GetRequiredService<IServiceScopeFactory>(), issues.Object);
+        var now = DateTimeOffset.UtcNow;
+        await maintenance.SampleAsync(now, default);
+        await maintenance.SampleAsync(now.AddMinutes(5), default);
+        issues.Verify(r => r.ReportAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()), Times.Never);
+        await maintenance.SampleAsync(now.AddMinutes(10), default);
+        issues.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "database.wal-backlog"), It.IsAny<CancellationToken>()), Times.Once);
+        await maintenance.SampleAsync(now.AddHours(1), default);
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "database.wal-backlog"), It.IsAny<CancellationToken>()), Times.Once);
+        db.Verify(service => service.CheckHealthAsync(It.IsAny<CancellationToken>()), Times.Exactly(2));
     }
 
     [Fact]

@@ -48,13 +48,24 @@ public class SeedingService : ISeedingService
     private readonly StalledUploadTracker _stalledUploads;
     private readonly TimeProvider _clock;
     private readonly ISafeDeletionService? _safeDeletion;
+    private readonly IOperationalIssueReporter? _issues;
+    private readonly AsyncLocal<TrackerScan?> _trackerScan = new();
+
+    private sealed class TrackerScan(string instance, string client)
+    {
+        internal readonly List<TrackerIssueObservation> Observations = new(MaintenancePersistence.TrackerObservationBatchSize);
+        internal string Instance { get; } = instance;
+        internal string Client { get; } = client;
+        internal bool Deferred { get; set; }
+    }
 
     public SeedingService(
         ILogger<SeedingService> logger,
         TorrentarrDbContext dbContext,
         TorrentarrConfig config,
         ITorrentClientRegistry qbitManager,
-        StalledUploadTracker? stalledUploads = null, TimeProvider? clock = null, ISafeDeletionService? safeDeletion = null)
+        StalledUploadTracker? stalledUploads = null, TimeProvider? clock = null, ISafeDeletionService? safeDeletion = null,
+        IOperationalIssueReporter? issues = null)
     {
         _logger = logger;
         _dbContext = dbContext;
@@ -63,6 +74,42 @@ public class SeedingService : ISeedingService
         _stalledUploads = stalledUploads ?? new StalledUploadTracker();
         _clock = clock ?? TimeProvider.System;
         _safeDeletion = safeDeletion;
+        _issues = issues;
+    }
+
+    public async Task CollectTrackerObservationsAsync(string instance, string client, Func<Task> scan, CancellationToken ct)
+    {
+        var previous = _trackerScan.Value;
+        var current = new TrackerScan(instance, client);
+        _trackerScan.Value = current;
+        try
+        {
+            await scan();
+            await FlushTrackerObservationsAsync(current, ct);
+        }
+        finally { _trackerScan.Value = previous; }
+    }
+
+    private async Task FlushTrackerObservationsAsync(TrackerScan scan, CancellationToken ct)
+    {
+        if (scan.Observations.Count == 0) return;
+        if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
+        {
+            scan.Observations.Clear();
+            scan.Deferred = true;
+            return;
+        }
+        try
+        {
+            await MaintenancePersistence.UpdateTrackerIssuesAsync(_dbContext, scan.Observations, ct, _logger, _issues,
+                scan.Instance, scan.Client);
+        }
+        catch (SqliteWriteBusyException)
+        {
+            // The next scan supplies fresh evidence. Avoid repeating a full busy budget for every torrent in this scan.
+            scan.Deferred = true;
+        }
+        finally { scan.Observations.Clear(); }
     }
 
     /// <summary>Returns the seeding config for the owning qBit instance with category overrides applied.</summary>
@@ -1089,48 +1136,33 @@ public class SeedingService : ISeedingService
                     }
                 }
 
-                var trackerObservations = new List<TrackerIssueObservation>(MaintenancePersistence.TrackerObservationBatchSize);
-                async Task FlushTrackerObservationsAsync()
-                {
-                    if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
-                    try
-                    {
-                        await MaintenancePersistence.UpdateTrackerIssuesAsync(_dbContext, trackerObservations, cancellationToken);
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        failures.Add(ex);
-                        _logger.LogError(ex, "Error persisting tracker observations for {Instance}", instanceName);
-                    }
-                    finally { trackerObservations.Clear(); }
-                }
-
                 // §3.1 / §3.2: Tracker actions and message scanning for managed torrents.
-                foreach (var torrent in torrents.Where(t => !t.IsAutomationExcluded()))
+                await CollectTrackerObservationsAsync(CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "",
+                    instanceName, async () =>
                 {
-                    if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
-                    if (skip.Contains(torrent.Hash)) continue;
-                    try
+                    foreach (var torrent in torrents.Where(t => !t.IsAutomationExcluded()))
                     {
-                        await ApplyTrackerActionsAsync(client, torrent, cancellationToken);
+                        if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
+                        if (skip.Contains(torrent.Hash)) continue;
+                        try
+                        {
+                            await ApplyTrackerActionsAsync(client, torrent, cancellationToken);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            await RecordFailureAsync(torrent, "tracker actions", ex);
+                        }
+                        if (skip.Contains(torrent.Hash)) continue;
+                        try
+                        {
+                            await ProcessTrackerMessagesAsync(client, torrent, cancellationToken);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            await RecordFailureAsync(torrent, "tracker message processing", ex);
+                        }
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        await RecordFailureAsync(torrent, "tracker actions", ex);
-                    }
-                    if (skip.Contains(torrent.Hash)) continue;
-                    try
-                    {
-                        await ProcessTrackerMessagesAsync(client, torrent, cancellationToken, trackerObservations);
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        await RecordFailureAsync(torrent, "tracker message processing", ex);
-                    }
-                    if (trackerObservations.Count == MaintenancePersistence.TrackerObservationBatchSize)
-                        await FlushTrackerObservationsAsync();
-                }
-                await FlushTrackerObservationsAsync();
+                }, cancellationToken);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -1403,6 +1435,7 @@ public class SeedingService : ISeedingService
         {
             await ProcessTrackerMessagesAsync(client, torrent, cancellationToken);
         }
+        catch (SqliteWriteBusyException) { }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex, "Error processing tracker messages for {Hash}", torrent.Hash);
@@ -1520,11 +1553,25 @@ public class SeedingService : ISeedingService
         if (torrent.IsAutomationExcluded()) return;
         var observedAt = observationStarted ?? _clock.GetUtcNow();
         var issueKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-issue");
-        Task RecordAsync(TorrentAutomationIssue? issue)
+        async Task RecordAsync(TorrentAutomationIssue? issue)
         {
-            if (batch == null) return MaintenancePersistence.UpdateTrackerIssueAsync(_dbContext, issueKey, issue, observedAt, ct);
-            batch.Add(new(issueKey, issue, observedAt));
-            return Task.CompletedTask;
+            var observation = new TrackerIssueObservation(issueKey, issue, observedAt);
+            if (batch != null)
+            {
+                batch.Add(observation);
+                return;
+            }
+            if (_trackerScan.Value is { } scan)
+            {
+                if (scan.Deferred) return;
+                scan.Observations.Add(observation);
+                if (scan.Observations.Count == MaintenancePersistence.TrackerObservationBatchSize)
+                    await FlushTrackerObservationsAsync(scan, ct);
+                return;
+            }
+            var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, torrent.Category) ?? "";
+            await MaintenancePersistence.UpdateTrackerIssuesAsync(_dbContext, [observation], ct, _logger, _issues,
+                instance, torrent.ClientInstanceId);
         }
 
         var client = _config.GetTorrentClient(torrent.ClientInstanceId);
@@ -1655,6 +1702,11 @@ public class SeedingService : ISeedingService
             {
                 _logger.LogWarning("Tracker failure for {Hash}: preserving torrent; tracker rejection never authorizes automatic removal", torrent.Hash);
                 continue;
+            }
+            if (_trackerScan.Value is { } scan)
+            {
+                await FlushTrackerObservationsAsync(scan, ct);
+                if (scan.Deferred) return;
             }
             await RemoveAnnounceUrlsAsync(client, torrent, [tracker.Url], ct);
         }

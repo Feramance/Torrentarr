@@ -189,11 +189,7 @@ public partial class ArrImportService
                     await torrentClient.GetTorrentFilesAsync(torrent.Hash, ct), freshPreview, ct);
                 if (ready.Any(item => !refreshed.Any(fresh => fresh.Decision.State == "ready"
                     && fresh.Decision.Fingerprint == item.Decision.Fingerprint))) return Held("Import eligibility changed during preflight.");
-                var commands = await client.ReadImportAsync("command", ct) as JArray ?? throw new IOException("Invalid command inventory.");
-                if (commands.OfType<JObject>().Any(command => SearchExecutor.IsActiveCommandStatus(command["status"]?.Value<string>() ?? "")
-                    && (string.Equals(command["body"]?["downloadClientId"]?.Value<string>(), torrent.Hash, StringComparison.OrdinalIgnoreCase)
-                        || command["body"]?["files"] is JArray activeFiles && activeFiles.Any(file =>
-                            string.Equals(file["downloadId"]?.Value<string>(), torrent.Hash, StringComparison.OrdinalIgnoreCase)))))
+                if (await HasUnfinishedImportCommandAsync(client, torrent.Hash, ct))
                     return Held("An import command is already active for this download.");
                 foreach (var item in ready) { item.Decision.State = "pending"; item.Decision.SubmittedAt = now; }
             }
@@ -204,10 +200,33 @@ public partial class ArrImportService
             if (receipt == null || receipt.State != next.State || JsonConvert.SerializeObject(receipt.Files) != JsonConvert.SerializeObject(next.Files))
                 await RecordImportPlanAsync(torrent, next, next.State);
             if (ready.Length == 0) return Held("No new eligible files: " + string.Join("; ", next.Files.Select(file => file.Reason).Where(reason => reason.Length > 0).Distinct()));
-            // Claim first, then POST once. Any exception leaves a durable pending claim.
-            var commandId = await client.SubmitImportAsync(new JArray(ready.Select(item => item.Payload!)),
-                importMode, ct);
+            // Claim first, then POST once. A definitive rejection releases only this submission's claim.
             var claimed = JsonConvert.SerializeObject(next);
+            int commandId;
+            try
+            {
+                commandId = await client.SubmitImportAsync(new JArray(ready.Select(item => item.Payload!)), importMode, ct);
+            }
+            catch (ImportSubmissionRejectedException ex)
+            {
+                foreach (var item in ready)
+                {
+                    item.Decision.State = "blocked";
+                    item.Decision.Reason = ex.Message;
+                    item.Decision.SubmittedAt = 0;
+                }
+                next.CheckedAt = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
+                SetPlanState(next);
+                var rejected = JsonConvert.SerializeObject(next);
+                // Record the known outcome even if the request was cancelled or a new config was accepted during the POST.
+                using var persistTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                if (await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                    UPDATE torrentarr_maintenance_state SET Data={rejected} WHERE Key={key} AND Data={claimed}
+                    """, persistTimeout.Token) == 1)
+                    await RecordImportPlanAsync(torrent, next, "failed");
+                await ObserveAsync("preflight", category, torrent.Hash, false, cancellationToken, ex.Message, error: ex);
+                return Held(ex.Message);
+            }
             foreach (var item in ready) item.Decision.CommandId = commandId;
             await StoreImportPlanAsync(key, next, claimed, ct);
             return new() { Success = true, CommandId = commandId, Message = $"ManualImport {commandId} submitted for {ready.Length} files; awaiting confirmation" };
@@ -276,7 +295,40 @@ public partial class ArrImportService
         using var client = ArrImportClient.Create(arr);
         var queue = await ReadImportQueueAsync(client, hash, timeout.Token);
         return queue.All(item => item["trackedDownloadState"]?.Value<string>() is { Length: > 0 } state
-            && !state.Equals("importing", StringComparison.OrdinalIgnoreCase));
+            && !state.Equals("importing", StringComparison.OrdinalIgnoreCase))
+            && !await HasUnfinishedImportCommandAsync(client, hash, timeout.Token);
+    }
+
+    private static async Task<bool> HasUnfinishedImportCommandAsync(IArrImportClient client, string hash, CancellationToken ct)
+    {
+        if (await client.ReadImportAsync("command", ct) is not JArray commands || commands.Any(item => item is not JObject))
+            throw new IOException("Invalid Arr command inventory.");
+
+        foreach (var command in commands.Cast<JObject>())
+        {
+            var status = command["status"]?.Value<string>()?.ToLowerInvariant();
+            if (string.IsNullOrWhiteSpace(status)) throw new IOException("An Arr command has no status.");
+            if (status is "completed" or "failed" or "aborted" or "cancelled" or "canceled") continue;
+            var body = command["body"] as JObject;
+            var name = (body?["name"]?.Value<string>() ?? command["name"]?.Value<string>())?.ToLowerInvariant();
+            var import = name is "manualimport" or "downloadedmoviesscan" or "downloadedepisodesscan"
+                or "downloadedalbumsscan" or "downloadedbooksscan";
+            var ids = DownloadIds(command).Concat(DownloadIds(body));
+            if (body?["files"] is JArray files)
+            {
+                if (files.Any(file => file is not JObject)) throw new IOException("Invalid Arr command file evidence.");
+                ids = ids.Concat(files.Cast<JObject>().SelectMany(DownloadIds));
+            }
+            var downloadIds = ids.ToArray();
+            if (downloadIds.Any(id => id.Equals(hash, StringComparison.OrdinalIgnoreCase))
+                || import && downloadIds.Length == 0)
+                return true;
+        }
+        return false;
+
+        static IEnumerable<string> DownloadIds(JObject? item) =>
+            new[] { item?["downloadClientId"]?.Value<string>(), item?["downloadId"]?.Value<string>() }
+                .OfType<string>().Where(id => !string.IsNullOrWhiteSpace(id));
     }
 
     private static async Task<JArray> ReadImportQueueAsync(IArrImportClient client, string hash, CancellationToken ct)

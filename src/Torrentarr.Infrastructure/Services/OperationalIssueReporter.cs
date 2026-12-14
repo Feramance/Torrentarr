@@ -32,7 +32,16 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
     public Task DeferRoutineTrackerRecoveryAsync(OperationalIssueReport report, CancellationToken ct = default) => SubmitAsync(new(report, true,
         _clock.GetUtcNow().UtcDateTime, config.Revision, Resolution: "Consolidated: routine tracker recovery continues in torrent automation"), ct);
 
+    internal void QueueDatabaseIssue(OperationalIssueReport report, bool resolved)
+        => Enqueue(new(report, resolved, _clock.GetUtcNow().UtcDateTime, config.Revision));
+
     private async Task SubmitAsync(PendingOperationalIssue update, CancellationToken ct)
+    {
+        Enqueue(update);
+        await FlushAsync(ct);
+    }
+
+    private void Enqueue(PendingOperationalIssue update)
     {
         var evidence = update.Report.Evidence;
         update = update with
@@ -84,7 +93,6 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
             if (_pending.Count < 100 || _pending.ContainsKey(key)) _pending[key] = update;
             else logger.LogWarning("Issue reporting backlog is full; additional issue updates remain in application logs");
         }
-        await FlushAsync(ct);
     }
 
     private static string? SafeOptional(string? value) => value == null ? null : DiagnosticText.Safe(value);

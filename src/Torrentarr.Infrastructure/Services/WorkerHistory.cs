@@ -134,18 +134,25 @@ public static class WorkerHistory
         {
             using var scope = context.Scopes.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
-            db.Database.SetCommandTimeout(1);
-            foreach (var batch in entries.Chunk(500))
+            var issues = scope.ServiceProvider.GetService<IOperationalIssueReporter>();
+            foreach (var batch in entries.Chunk(100))
             {
-                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-                db.WorkerHistory.AddRange(batch);
-                await db.SaveChangesAsync(timeout.Token);
-                db.ChangeTracker.Clear();
+                await SqliteWriteRetry.RunAsync(db, "save worker history", async token =>
+                {
+                    try
+                    {
+                        foreach (var entry in batch) entry.Id = 0;
+                        db.WorkerHistory.AddRange(batch);
+                        return await db.SaveChangesAsync(token);
+                    }
+                    finally { db.ChangeTracker.Clear(); }
+                }, CancellationToken.None, context.Logger, issues, context.Instance);
             }
             var activity = new Activity(entries[^1].Summary, now);
             ProgressByLoop.AddOrUpdate((context.Instance, context.Loop), new Progress(null, activity),
                 (_, value) => value with { Last = activity });
         }
+        catch (SqliteWriteBusyException) { }
         catch (Exception ex)
         {
             // An audit failure must never turn an accepted mutation into a retry.

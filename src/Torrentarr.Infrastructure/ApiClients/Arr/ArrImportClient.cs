@@ -1,3 +1,4 @@
+using System.Net;
 using Newtonsoft.Json.Linq;
 using RestSharp;
 using Torrentarr.Core.Configuration;
@@ -10,6 +11,9 @@ internal interface IArrImportClient : IDisposable
     Task<JToken> ReadImportAsync(string resource, CancellationToken ct);
     Task<int> SubmitImportAsync(JArray files, string mode, CancellationToken ct);
 }
+
+internal sealed class ImportSubmissionRejectedException(HttpStatusCode status)
+    : IOException($"Arr rejected ManualImport (HTTP {(int)status}).");
 
 internal static class ArrImportClient
 {
@@ -36,6 +40,9 @@ internal static class ArrImportClient
             .ToString(Newtonsoft.Json.Formatting.None), DataFormat.Json);
         // A durable claim exists before this call. Never retry an uncertain import POST.
         var response = await ArrClientResponse.ExecuteOnceAsync(client, request, ct);
+        if (response.ResponseStatus is ResponseStatus.Completed or ResponseStatus.Error && response.StatusCode is
+            HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            throw new ImportSubmissionRejectedException(response.StatusCode);
         await ArrActivityTracking.RecordAcceptedAsync(request, response, ct);
         ArrClientResponse.EnsureSuccess(response, "POST ManualImport");
         return JObject.Parse(response.Content ?? "{}")["id"]?.Value<int>() is > 0 and var id

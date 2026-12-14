@@ -196,6 +196,7 @@ public class ActiveWorkerSearchTests
         var config = new ArrInstanceConfig
         {
             Type = type,
+            Category = "media",
             ReSearch = true,
             ProcessingOnly = processingOnly,
             Search = new SearchConfig { SearchMissing = false }
@@ -205,6 +206,8 @@ public class ActiveWorkerSearchTests
         {
             ArrInstance = "Radarr",
             DownloadId = "ABC",
+            Server = ArrActivityTracking.ServerKey(config),
+            OwnerCategory = config.Category,
             CandidatesJson = """[{"ArrId":1,"SeriesId":7,"Reason":"Retry","Type":"Episode"}]"""
         });
         await harness.Db.SaveChangesAsync();

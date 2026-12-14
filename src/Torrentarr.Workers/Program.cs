@@ -838,10 +838,14 @@ class ArrWorkerService : BackgroundService
             }
         }
 
-        if (_instanceConfig.ReSearch && await SonarrRetryQueue.ExecuteAsync(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
-                scope.ServiceProvider.GetRequiredService<ISearchExecutor>(), _context.InstanceName, _logger, cancellationToken,
-                _instanceConfig, scope.ServiceProvider.GetService<IOperationalIssueReporter>(), deadline))
-            return new SearchResult { CapacityUnavailable = true };
+        using (var configuration = _config.BeginOperation())
+        {
+            var retryConfig = _instanceConfig;
+            if (retryConfig.ReSearch && await SonarrRetryQueue.ExecuteAsync(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
+                    scope.ServiceProvider.GetRequiredService<ISearchExecutor>(), _context.InstanceName, _logger, cancellationToken,
+                    retryConfig, scope.ServiceProvider.GetService<IOperationalIssueReporter>(), deadline))
+                return new SearchResult { CapacityUnavailable = true };
+        }
         if (CatalogSyncDue)
         {
             await syncService.SyncAsync(_context.InstanceName, cancellationToken);

@@ -431,12 +431,15 @@ public class ArrWorkerManager : BackgroundService
                         s.SearchSummary = "Updating database";
                     });
                     var capacityUnavailable = false;
-                    if (arrCfg.ReSearch)
+                    using (var configuration = _config.BeginOperation())
                     {
-                        using var retryScope = _scopeFactory.CreateScope();
-                        capacityUnavailable = await SonarrRetryQueue.ExecuteAsync(retryScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
-                            retryScope.ServiceProvider.GetRequiredService<ISearchExecutor>(), instanceName, _logger, ct,
-                            arrCfg, retryScope.ServiceProvider.GetService<IOperationalIssueReporter>());
+                        if (_config.ArrInstances.TryGetValue(instanceName, out var retryConfig) && retryConfig.ReSearch)
+                        {
+                            using var retryScope = _scopeFactory.CreateScope();
+                            capacityUnavailable = await SonarrRetryQueue.ExecuteAsync(retryScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
+                                retryScope.ServiceProvider.GetRequiredService<ISearchExecutor>(), instanceName, _logger, ct,
+                                retryConfig, retryScope.ServiceProvider.GetService<IOperationalIssueReporter>());
+                        }
                     }
                     if (!lastCatalogSync.HasValue || catalogRevision != _config.Revision
                         || Clock.GetUtcNow() - lastCatalogSync.Value >= TimeSpan.FromSeconds(Math.Max(0, _config.Settings.LoopSleepTimer)))

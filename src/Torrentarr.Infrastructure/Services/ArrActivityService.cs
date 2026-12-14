@@ -8,6 +8,7 @@ using Microsoft.Extensions.Logging;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Database.Models;
@@ -18,6 +19,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     TorrentarrConfig config, ILogger<ArrActivityCollector> logger) : BackgroundService
 {
     private long _lastPrune;
+    private bool _historyPruneBacklog;
+    private const int HistoryBatchLimit = 500;
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
         using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
@@ -52,6 +55,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var issues = scope.ServiceProvider.GetService<IOperationalIssueReporter>();
         var minute = now.ToUnixTimeSeconds() / 60;
         foreach (var (name, settings) in config.ArrInstances.ToArray())
         {
@@ -122,11 +126,24 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             });
             await db.SaveChangesAsync(ct);
         }
-        if (minute - _lastPrune >= 60)
+        var retentionDue = minute - _lastPrune >= 60;
+        if (retentionDue || _historyPruneBacklog)
         {
-            var staleHistory = now.AddDays(-7);
-            await db.WorkerHistory.Where(e => e.Outcome == "submitted" && e.Timestamp < staleHistory)
-                .ExecuteUpdateAsync(update => update.SetProperty(e => e.Outcome, "unknown"), ct);
+            try
+            {
+                var staleHistory = now.AddDays(-7);
+                var updated = await SqliteWriteRetry.RunAsync(db, "expire worker history submissions",
+                    token => db.WorkerHistory.Where(e => e.Outcome == "submitted" && e.Timestamp < staleHistory)
+                        .OrderBy(e => e.Timestamp).ThenBy(e => e.Id).Take(HistoryBatchLimit)
+                        .ExecuteUpdateAsync(update => update.SetProperty(e => e.Outcome, "unknown"), token), ct, logger, issues);
+                var deleted = await SqliteWriteRetry.RunAsync(db, "prune worker history",
+                    token => PruneHistoryAsync(db, config.Settings.HistoryRetentionDays, now, token), ct, logger, issues);
+                _historyPruneBacklog = updated == HistoryBatchLimit || deleted == HistoryBatchLimit;
+            }
+            catch (SqliteWriteBusyException) { _historyPruneBacklog = true; }
+        }
+        if (retentionDue)
+        {
             var oldestMinute = minute / ArrActivityApi.HourBucketMinutes * ArrActivityApi.HourBucketMinutes - ArrActivityApi.WeekMinutes;
             await db.ArrActivitySamples.Where(s => s.Minute < oldestMinute).ExecuteDeleteAsync(ct);
             var expiredSubmission = now.ToUnixTimeSeconds() - ArrActivityApi.WeekMinutes * 60;
@@ -134,7 +151,6 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 ? o.ConfirmedAt < oldestMinute * 60
                 : o.SubmittedAt < expiredSubmission).ExecuteDeleteAsync(ct);
             await db.SearchDecisions.Where(d => d.ObservedAt < expiredSubmission).ExecuteDeleteAsync(ct);
-            await PruneHistoryAsync(db, config.Settings.HistoryRetentionDays, now, ct);
             await db.RetirementUploads.Where(o => o.Seen < expiredSubmission).ExecuteDeleteAsync(ct);
             await db.Database.ExecuteSqlInterpolatedAsync($"""
                 DELETE FROM torrentarr_maintenance_state
@@ -211,7 +227,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     internal static Task<int> PruneHistoryAsync(TorrentarrDbContext db, int days, DateTimeOffset now, CancellationToken ct = default)
     {
         var cutoff = days >= (now - DateTimeOffset.MinValue).TotalDays ? DateTimeOffset.MinValue : now.AddDays(-Math.Max(1, days));
-        return db.WorkerHistory.Where(e => e.Timestamp < cutoff).ExecuteDeleteAsync(ct);
+        return db.WorkerHistory.Where(e => e.Timestamp < cutoff).OrderBy(e => e.Timestamp).ThenBy(e => e.Id)
+            .Take(HistoryBatchLimit).ExecuteDeleteAsync(ct);
     }
 
     internal static void ReconcileHistory(List<WorkerHistoryEvent> events, List<ArrActivityOperation> operations,

@@ -11,9 +11,10 @@ public interface IDatabaseHealthService
     Task<DatabaseHealthResult> CheckHealthAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// Force WAL checkpoint to flush changes to main database
+    /// Attempt a passive WAL checkpoint.
     /// </summary>
     Task<bool> CheckpointWalAsync(CancellationToken cancellationToken = default);
+    Task<DatabaseWalSample?> SampleWalAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Run VACUUM to reclaim space and optimize
@@ -36,9 +37,15 @@ public interface IDatabaseHealthService
     Task<DatabaseStats> GetStatsAsync(CancellationToken cancellationToken = default);
 }
 
+public sealed record DatabaseWalSample(int Busy, long LogFrames, long CheckpointedFrames, long WalSizeBytes)
+{
+    public long RemainingFrames => Math.Max(0, LogFrames - CheckpointedFrames);
+}
+
 public class DatabaseHealthResult
 {
     public bool IsHealthy { get; set; }
+    public bool Deferred { get; set; }
     public string Message { get; set; } = "";
     public long SizeBytes { get; set; }
     public long WalSizeBytes { get; set; }

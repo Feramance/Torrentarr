@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 using System.Security.Cryptography;
 using System.Text;
 using Torrentarr.Core.Configuration;
@@ -101,10 +102,21 @@ public static class MaintenanceRecovery
         return state.AddedOn != 0 && state.AddedOn != torrent.AddedOn ? new() : state;
     }
 
+    internal static Task<bool> ObserveAsync(TorrentarrDbContext db, TorrentInfo torrent, string kind, bool error,
+        ErrorRecoveryConfig cfg, DateTimeOffset now, CancellationToken ct, ILogger? logger = null, IOperationalIssueReporter? issues = null,
+        string instance = "")
+        => SqliteWriteRetry.RunAsync(db, "save recovery observation", token =>
+        {
+            token.ThrowIfCancellationRequested();
+            Observe(db, torrent, kind, error, cfg, now);
+            return Task.FromResult(true);
+        }, ct, logger, issues, instance, torrent.ClientInstanceId);
+
     public static void Observe(TorrentarrDbContext db, TorrentInfo torrent, string kind, bool error, ErrorRecoveryConfig cfg, DateTimeOffset now)
     {
         using var transaction = db.Database.BeginTransaction();
         var state = Read(db, torrent, kind);
+        if (state.LastObserved > now) return;
         if (state.AddedOn != 0 && state.AddedOn != torrent.AddedOn) state = new();
         state.AddedOn = torrent.AddedOn;
         state.TorrentName = torrent.Name;
@@ -198,7 +210,7 @@ public static class MaintenanceRecovery
     {
         var error = IsErrorState(torrent, config);
         if (!error && Read(db, torrent, "ErrorRecovery").Stage == "new") return false;
-        Observe(db, torrent, "ErrorRecovery", error, config, DateTimeOffset.UtcNow);
+        await ObserveAsync(db, torrent, "ErrorRecovery", error, config, DateTimeOffset.UtcNow, ct);
         var state = Read(db, torrent, "ErrorRecovery");
         if (!error) return false;
         var eligible = config.Enabled && config.States.Contains(torrent.State, StringComparer.OrdinalIgnoreCase)

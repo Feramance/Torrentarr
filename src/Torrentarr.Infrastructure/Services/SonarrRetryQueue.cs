@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -19,13 +20,13 @@ public static class SonarrRetryQueue
         ArrInstance: instance, SubjectType: "torrent", SubjectId: hash);
 
     internal static Task EnqueueVerifiedAsync(TorrentarrDbContext db, string instance, string hash, string actionId,
-        IReadOnlyList<SearchCandidate> candidates, CancellationToken ct)
+        string server, string ownerCategory, IReadOnlyList<SearchCandidate> candidates, CancellationToken ct)
     {
         var serialized = JsonSerializer.Serialize(candidates);
         return db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO torrentarr_sonarr_search_retries
-                (ArrInstance, DownloadId, ActionId, CandidatesJson, BlocklistPending, ConsecutiveFailures)
-            VALUES ({instance}, {hash.ToUpperInvariant()}, {actionId}, {serialized}, 0, 0)
+                (ArrInstance, DownloadId, ActionId, Server, OwnerCategory, CandidatesJson, BlocklistPending, ConsecutiveFailures)
+            VALUES ({instance}, {hash.ToUpperInvariant()}, {actionId}, {server}, {CategoryPathHelper.NormalizeCategory(ownerCategory)}, {serialized}, 0, 0)
             ON CONFLICT(ArrInstance, DownloadId, ActionId) DO NOTHING
             """, ct);
     }
@@ -66,6 +67,13 @@ public static class SonarrRetryQueue
                             SubjectType: "torrent", SubjectId: retry.DownloadId), ct);
                     continue;
                 }
+                if (config == null || string.IsNullOrWhiteSpace(retry.Server) || string.IsNullOrWhiteSpace(retry.OwnerCategory)
+                    || retry.Server != ArrActivityTracking.ServerKey(config)
+                    || !CategoryPathHelper.CategoryEquals(retry.OwnerCategory, config.Category))
+                {
+                    if (issues != null) await issues.ReportAsync(ScopeIssue(retry), ct);
+                    continue;
+                }
                 try
                 {
                     var candidates = JsonSerializer.Deserialize<List<SearchCandidate>>(retry.CandidatesJson)!;
@@ -94,7 +102,11 @@ public static class SonarrRetryQueue
                 }
                 if (completed)
                 {
-                    if (issues != null) await issues.ResolveAsync(Issue(instanceName, retry.DownloadId), ct);
+                    if (issues != null)
+                    {
+                        await issues.ResolveAsync(Issue(instanceName, retry.DownloadId), ct);
+                        await issues.ResolveAsync(ScopeIssue(retry), ct);
+                    }
                 }
                 else
                 {
@@ -117,4 +129,10 @@ public static class SonarrRetryQueue
         finally { gate.Release(); }
     }
 
+    private static OperationalIssueReport ScopeIssue(SonarrSearchRetry retry) => new("import.replacement-scope", "automation",
+        "Replacement search needs Arr ownership verification",
+        "The saved replacement is held because its original Arr endpoint or category could not be verified.",
+        "Restore the original endpoint and category. For a retry without verified scope, review the release and search manually.",
+        ArrInstance: retry.ArrInstance, SubjectType: "torrent",
+        SubjectId: string.IsNullOrEmpty(retry.ActionId) ? retry.DownloadId : $"{retry.DownloadId}/{retry.ActionId}");
 }

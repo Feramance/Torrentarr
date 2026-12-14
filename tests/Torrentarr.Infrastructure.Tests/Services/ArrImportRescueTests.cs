@@ -636,7 +636,12 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         _queueDeletes.Should().Equal(("false", blocklist ? "true" : "false", "true"),
             ("false", blocklist ? "true" : "false", "true"));
         if (blocklist)
-            (await restartedDb.SonarrSearchRetries.SingleAsync()).BlocklistPending.Should().BeFalse();
+        {
+            var retry = await restartedDb.SonarrSearchRetries.SingleAsync();
+            retry.BlocklistPending.Should().BeFalse();
+            retry.Server.Should().Be(ArrActivityTracking.ServerKey(_config.ArrInstances["Radarr-Movies"]));
+            retry.OwnerCategory.Should().Be("movies");
+        }
         else
             (await restartedDb.SonarrSearchRetries.CountAsync()).Should().Be(0);
         FailedTorrentReceipt.BlocksRemoval(restartedDb, _torrent).Should().BeTrue();

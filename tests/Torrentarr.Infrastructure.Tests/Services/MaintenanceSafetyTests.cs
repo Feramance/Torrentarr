@@ -334,10 +334,18 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("pending", false)]
     [InlineData("unknown", false)]
     [InlineData("importing", false)]
+    [InlineData("command-queued", false)]
+    [InlineData("command-running", false)]
+    [InlineData("command-completed", true)]
+    [InlineData("command-unrelated", true)]
+    [InlineData("command-unavailable", false)]
+    [InlineData("shared", true)]
+    [InlineData("ownership-unknown", false)]
     [InlineData("unavailable", false)]
     [InlineData("limit", false)]
     [InlineData("hnr", false)]
     [InlineData("readded", false)]
+    [InlineData("changed-at-removal", false)]
     [InlineData("late-import", false)]
     public async Task CompletionCleanup_RespectsIntegrationPolicyAndFreshImportEvidence(string scenario, bool removed)
     {
@@ -348,6 +356,23 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var payloadPath = Path.Combine(_root, "movie.mkv");
         ClientConfig.Maintenance.RecycleBin.Enabled = lateImport;
         ClientConfig.CategorySeeding.Protection = new() { Enabled = false };
+        if (scenario == "shared")
+        {
+            _config.TorrentClients["two"] = new()
+            {
+                Host = "second-fixture",
+                Maintenance = new() { PathMappings = [new() { ClientPath = "/mirror", LocalPath = _root }] }
+            };
+            var otherClient = new Mock<ITorrentClient>();
+            otherClient.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("two", "fake"));
+            otherClient.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+            otherClient.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync([new() { Hash = "shared", Category = "outside", SavePath = "/mirror", ContentPath = "/mirror/movie.mkv", Size = 4, Progress = 1 }]);
+            otherClient.Setup(c => c.GetTorrentFilesAsync("shared", It.IsAny<CancellationToken>()))
+                .ReturnsAsync([new() { Name = "movie.mkv", Size = 4 }]);
+            _registry.Setup(r => r.GetClient("two")).Returns(otherClient.Object);
+        }
+        if (scenario == "ownership-unknown") ClientConfig.Maintenance.PathMappings.Clear();
         if (scenario == "limit") torrent.Ratio = .5;
         if (scenario == "hnr")
         {
@@ -380,6 +405,12 @@ public sealed class MaintenanceSafetyTests : IDisposable
             .ReturnsAsync((string? category, string? _, CancellationToken _) =>
                 JsonConvert.DeserializeObject<List<TorrentInfo>>(JsonConvert.SerializeObject(
                     _torrents.Where(item => category == null || item.Category == category)))!);
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            var current = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!;
+            if (scenario == "changed-at-removal") current.AddedOn++;
+            return current;
+        });
 
         if (scenario is "rejected" or "partial" or "pending")
         {
@@ -421,7 +452,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             (await seeding.RemoveCompletedTorrentsAsync("movies")).TorrentsRemoved.Should().Be(removed ? 1 : 0);
             (await seeding.RemoveCompletedTorrentsAsync("tv")).TorrentsRemoved.Should().Be(0);
             _client.Verify(c => c.DeleteTorrentsAsync(It.Is<List<string>>(h => h.SequenceEqual(new[] { torrent.Hash })),
-                true, It.IsAny<CancellationToken>()), removed ? Times.Once() : Times.Never());
+                scenario != "shared", It.IsAny<CancellationToken>()), removed ? Times.Once() : Times.Never());
             _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
                 removed ? Times.Once() : Times.Never());
             if (lateImport)
@@ -444,20 +475,34 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 try { context = await listener.GetContextAsync().WaitAsync(stop.Token); }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested) { break; }
                 if (scenario == "readded") torrent.AddedOn++;
-                var importing = scenario == "importing" || lateImport && !File.Exists(payloadPath);
-                if (lateImport && importing) lateImportObserved = true;
-                var body = scenario == "unavailable" ? "{}" : JsonConvert.SerializeObject(new
+                var commandRequest = context.Request.Url!.AbsolutePath.EndsWith("/command", StringComparison.Ordinal);
+                var emptyQueue = scenario == "unsubmitted" || scenario.StartsWith("command-", StringComparison.Ordinal) || lateImport;
+                var lateCommand = lateImport && !File.Exists(payloadPath);
+                if (lateCommand && commandRequest) lateImportObserved = true;
+                var body = commandRequest ? scenario switch
+                {
+                    "command-unavailable" => "{}",
+                    "command-queued" or "command-running" or "command-completed" or "command-unrelated" => Command(
+                        scenario == "command-unrelated" ? "queued" : scenario["command-".Length..],
+                        scenario == "command-unrelated" ? "another-download" : torrent.Hash.ToUpperInvariant()),
+                    _ => lateCommand ? Command("started", torrent.Hash) : "[]"
+                } : scenario == "unavailable" ? "{}" : JsonConvert.SerializeObject(new
                 {
                     page = 1,
                     pageSize = 100,
-                    totalRecords = scenario == "unsubmitted" ? 0 : 1,
-                    records = scenario == "unsubmitted" ? [] : new[] { new { id = 1, downloadId = torrent.Hash, trackedDownloadState = importing ? "importing" : "importBlocked" } }
+                    totalRecords = emptyQueue ? 0 : 1,
+                    records = emptyQueue ? [] : new[] { new { id = 1, downloadId = torrent.Hash, trackedDownloadState = scenario == "importing" ? "importing" : "importBlocked" } }
                 });
                 context.Response.ContentType = "application/json";
                 await context.Response.OutputStream.WriteAsync(System.Text.Encoding.UTF8.GetBytes(body));
                 context.Response.Close();
             }
         }
+
+        static string Command(string status, string hash) => JsonConvert.SerializeObject(new[]
+        {
+            new { name = "ManualImport", status, body = new { files = new[] { new { downloadId = hash } } } }
+        });
     }
 
     [Fact]
@@ -2750,6 +2795,21 @@ public sealed class MaintenanceSafetyTests : IDisposable
         persisted[firstKey].Reason.Should().Be("newer rejection");
         persisted[firstKey].Cleared.Should().BeFalse();
         persisted[secondKey].Reason.Should().Be("second rejection");
+    }
+
+    [Fact]
+    public async Task TrackerIssueBatchKeepsClearWatermarkWhenRejectionAndRecoveryAreCoalesced()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var key = MaintenancePersistence.Key("one", "bad", "tracker-issue");
+        var failure = new TorrentAutomationIssue("one", "bad", "Torrent", "rejected", 1);
+        await MaintenancePersistence.UpdateTrackerIssuesAsync(_db,
+            [new(key, null, now.AddSeconds(3)), new(key, failure, now)], default);
+        await MaintenancePersistence.UpdateTrackerIssueAsync(_db, key, failure, now.AddSeconds(2), default);
+        var stored = JsonConvert.DeserializeObject<TorrentAutomationIssue>(
+            await _db.MaintenanceState.Where(row => row.Key == key).Select(row => row.Data).SingleAsync())!;
+        stored.Cleared.Should().BeTrue();
+        stored.ObservedAt.Should().Be(now.AddSeconds(3));
     }
 
     [Fact]

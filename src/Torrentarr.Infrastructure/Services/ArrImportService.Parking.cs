@@ -284,7 +284,8 @@ public partial class ArrImportService
         receipt = receipt with { Stage = "done", ActionId = receipt.ActionId ?? Guid.NewGuid().ToString("N") };
         if (!await StoreParkingAsync(key, receipt, raw, ct)) return;
         if (receipt.Replace && arr.ReSearch)
-            await SonarrRetryQueue.EnqueueVerifiedAsync(_dbContext, instance, hash, receipt.ActionId, receipt.Candidates, ct);
+            await SonarrRetryQueue.EnqueueVerifiedAsync(_dbContext, instance, hash, receipt.ActionId,
+                receipt.Server, arr.Category, receipt.Candidates, ct);
         await transaction.CommitAsync(ct);
         if (_issues != null) await _issues.ResolveAsync(ParkingIssue(instance, clientId, hash), ct);
         _logger.LogInformation("Retained failed torrent {Client}/{Hash} in {Category} after confirming the Arr queue outcome",

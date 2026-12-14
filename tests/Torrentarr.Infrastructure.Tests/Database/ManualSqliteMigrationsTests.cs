@@ -73,7 +73,7 @@ public class ManualSqliteMigrationsTests
     }
 
     [Fact]
-    public void Apply_UpgradesExistingRetryRowsAsReadyWithoutLosingCandidates()
+    public void Apply_PreservesExistingRetryCandidatesWithoutAssumingScope()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
         connection.Open();
@@ -92,6 +92,8 @@ public class ManualSqliteMigrationsTests
         ManualSqliteMigrations.Apply(db);
         var retry = db.SonarrSearchRetries.Single();
         retry.BlocklistPending.Should().BeFalse();
+        retry.Server.Should().BeNull();
+        retry.OwnerCategory.Should().BeNull();
         retry.CandidatesJson.Should().Contain("42");
         retry.ConsecutiveFailures.Should().Be(0);
         retry.ConsecutiveFailures = 2;
@@ -136,6 +138,46 @@ public class ManualSqliteMigrationsTests
         db.SonarrSearchRetries.Add(new() { ArrInstance = legacy.ArrInstance, DownloadId = legacy.DownloadId, ActionId = "verified" });
         db.SaveChanges();
         db.SonarrSearchRetries.AsNoTracking().Count(retry => retry.DownloadId == "ABC").Should().Be(2);
+    }
+
+    [Fact]
+    public void Apply_RecoversOnlyUniqueVerifiedRetryScopesFromCompletedReceipts()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        db.Database.ExecuteSqlRaw("""
+            ALTER TABLE torrentarr_sonarr_search_retries DROP COLUMN Server;
+            ALTER TABLE torrentarr_sonarr_search_retries DROP COLUMN OwnerCategory;
+            INSERT INTO torrentarr_sonarr_search_retries
+                (ArrInstance, DownloadId, ActionId, CandidatesJson, BlocklistPending, ConsecutiveFailures) VALUES
+                ('Arr', 'ABC', 'parked', '[]', 0, 0), ('Arr', 'ABC', 'stalled', '[]', 0, 0),
+                ('Arr', 'XYZ', 'missing', '[]', 0, 0), ('Arr', 'ABC', 'ambiguous', '[]', 0, 0);
+            """);
+        var server = new string('A', 64);
+        var parking = $$$"""{"Stage":"done","Server":"{{{server}}}","OwnerCategory":"MEDIA","Source":"Media/4K","Replace":true,"ActionId":"parked","QueueEvidence":{"1":"Movie:1"}}""";
+        var stalled = $$$"""{"Stage":"done","Server":"{{{server}}}","Arr":"Arr","Hash":"ABC","Category":"Media","Replace":true,"ActionId":"stalled","QueueEvidence":{"2":"Movie:2"}}""";
+        var ambiguous = stalled.Replace("\"stalled\"", "\"ambiguous\"", StringComparison.Ordinal);
+        db.Database.ExecuteSqlInterpolated($"""
+            INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES
+                ('ONE|ABC|failed-parking', {parking}), ('ONE|ABC|stalled-queue', {stalled}),
+                ('TWO|ABC|stalled-queue', {ambiguous}), ('THREE|ABC|stalled-queue', {ambiguous});
+            """);
+
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        var rows = db.SonarrSearchRetries.ToDictionary(row => row.ActionId);
+        foreach (var verified in new[] { "parked", "stalled" })
+        {
+            rows[verified].Server.Should().Be(server);
+            rows[verified].OwnerCategory.Should().Be("Media");
+        }
+        foreach (var unverified in new[] { "missing", "ambiguous" })
+        {
+            rows[unverified].Server.Should().BeNull();
+            rows[unverified].OwnerCategory.Should().BeNull();
+        }
     }
 
     [Fact]

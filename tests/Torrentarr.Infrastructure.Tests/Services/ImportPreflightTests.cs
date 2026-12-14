@@ -282,11 +282,14 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         _posts.Should().BeEmpty();
     }
 
-    [Fact]
-    public async Task RestartAndAmbiguousPostNeverResubmit()
+    [Theory]
+    [InlineData(408)]
+    [InlineData(429)]
+    [InlineData(500)]
+    public async Task RestartAndAmbiguousPostNeverResubmit(int status)
     {
         AddEpisode("episode.mkv", [1], 1000);
-        _postStatus = 500;
+        _postStatus = status;
         (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeFalse();
         _posts.Should().ContainSingle();
         Advance();
@@ -296,6 +299,28 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         await Service(restarted).TriggerImportAsync(_torrent, "media");
         _posts.Should().ContainSingle();
         ImportRescueReceipt.BlocksRemoval(restarted, _torrent, TorrentRemovalIntent.RejectedByAllowlist).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(400)]
+    [InlineData(401)]
+    [InlineData(403)]
+    public async Task DefinitivePostRejectionPermitsIdenticalPreflightAfterCooldown(int status)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        _postStatus = status;
+        (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeFalse();
+        Receipt().Files.Should().ContainSingle().Which.State.Should().Be("blocked");
+        Receipt().Files.Single().Reason.Should().Contain(status.ToString());
+        _posts.Should().ContainSingle();
+
+        _postStatus = 201;
+        using var restarted = OpenDb();
+        (await Service(restarted).TriggerImportAsync(_torrent, "media")).Success.Should().BeFalse();
+        _posts.Should().ContainSingle();
+        Advance();
+        (await Service(restarted).TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        _posts.Should().HaveCount(2);
     }
 
     [Fact]

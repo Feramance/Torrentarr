@@ -208,7 +208,7 @@ public sealed class ReauditRegressionTests
         var executor = new Mock<ISearchExecutor>();
         executor.Setup(e => e.ExecuteSearchesAsync("Arr", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new SearchResult { LoopCompleted = true });
-        await SonarrRetryQueue.ExecuteAsync(restarted, executor.Object, "Arr", NullLogger.Instance, default);
+        await SonarrRetryQueue.ExecuteAsync(restarted, executor.Object, "Arr", NullLogger.Instance, default, cfg.ArrInstances["Arr"]);
         executor.Verify(e => e.ExecuteSearchesAsync("Arr", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
         (await restarted.SonarrSearchRetries.SingleAsync()).BlocklistPending.Should().BeTrue();
     }
@@ -321,6 +321,7 @@ public sealed class ReauditRegressionTests
     public async Task LegacyBlocklistIsHeldWhileConfirmedReplacementContinues(string type)
     {
         using var stub = new ArrStub();
+        var arr = Config(type, stub.Url);
         await using var db = new TorrentarrDbContext(Options());
         var executor = new Mock<ISearchExecutor>();
         executor.Setup(e => e.ExecuteSearchesAsync("Arr", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
@@ -329,11 +330,18 @@ public sealed class ReauditRegressionTests
         var candidates = System.Text.Json.JsonSerializer.Serialize(Candidates);
         db.SonarrSearchRetries.AddRange(
             new SonarrSearchRetry { ArrInstance = "Arr", DownloadId = "ABC", CandidatesJson = candidates, BlocklistPending = true },
-            new SonarrSearchRetry { ArrInstance = "Arr", DownloadId = "DEF", CandidatesJson = candidates });
+            new SonarrSearchRetry
+            {
+                ArrInstance = "Arr",
+                DownloadId = "DEF",
+                CandidatesJson = candidates,
+                Server = ArrActivityTracking.ServerKey(arr),
+                OwnerCategory = arr.Category
+            });
         await db.SaveChangesAsync();
 
         await SonarrRetryQueue.ExecuteAsync(db, executor.Object, "Arr", NullLogger.Instance, default,
-            Config(type, stub.Url), Reporter(reports, []).Object);
+            arr, Reporter(reports, []).Object);
 
         stub.Deletes.Should().Be(0);
         reports.Should().ContainSingle().Which.Should().Be("import.legacy-blocklist");
@@ -351,7 +359,14 @@ public sealed class ReauditRegressionTests
         var cfg = new TorrentarrConfig(); cfg.ArrInstances["Arr"] = Config(type, stub.Url);
         var reports = new List<string>(); var resolved = new List<string>(); var reporter = Reporter(reports, resolved);
         await using var db = new TorrentarrDbContext(Options());
-        db.SonarrSearchRetries.Add(new() { ArrInstance = "Arr", DownloadId = "ABC", CandidatesJson = System.Text.Json.JsonSerializer.Serialize(Candidates) });
+        db.SonarrSearchRetries.Add(new()
+        {
+            ArrInstance = "Arr",
+            DownloadId = "ABC",
+            Server = ArrActivityTracking.ServerKey(cfg.ArrInstances["Arr"]),
+            OwnerCategory = cfg.ArrInstances["Arr"].Category,
+            CandidatesJson = System.Text.Json.JsonSerializer.Serialize(Candidates)
+        });
         await db.SaveChangesAsync();
         var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, cfg, db,
             new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new()), new());
@@ -401,13 +416,21 @@ public sealed class ReauditRegressionTests
     public async Task CapacityExhaustionRetainsReplacementWithoutIssue()
     {
         using var stub = new ArrStub();
+        var arr = Config("radarr", stub.Url);
         await using var db = new TorrentarrDbContext(Options());
         var executor = new Mock<ISearchExecutor>();
         executor.Setup(e => e.ExecuteSearchesAsync(It.IsAny<string>(), It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>())).ReturnsAsync(new SearchResult());
         var reports = new List<string>(); var resolved = new List<string>(); var reporter = Reporter(reports, resolved);
-        db.SonarrSearchRetries.Add(new() { ArrInstance = "Arr", DownloadId = "ABC", CandidatesJson = System.Text.Json.JsonSerializer.Serialize(Candidates) });
+        db.SonarrSearchRetries.Add(new()
+        {
+            ArrInstance = "Arr",
+            DownloadId = "ABC",
+            Server = ArrActivityTracking.ServerKey(arr),
+            OwnerCategory = arr.Category,
+            CandidatesJson = System.Text.Json.JsonSerializer.Serialize(Candidates)
+        });
         await db.SaveChangesAsync();
-        await SonarrRetryQueue.ExecuteAsync(db, executor.Object, "Arr", NullLogger.Instance, default, Config("radarr", stub.Url), reporter.Object);
+        await SonarrRetryQueue.ExecuteAsync(db, executor.Object, "Arr", NullLogger.Instance, default, arr, reporter.Object);
         reports.Should().BeEmpty(); resolved.Should().BeEmpty();
         (await db.SonarrSearchRetries.CountAsync()).Should().Be(1);
     }
@@ -415,13 +438,21 @@ public sealed class ReauditRegressionTests
     [Fact]
     public async Task ReplacementFailureCount_SurvivesRestart_ResetsOnDeferral_AndIgnoresCancellation()
     {
+        var arr = Config("radarr", "https://example.test");
         using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
         var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
         await using (var initial = new TorrentarrDbContext(options))
         {
             await initial.Database.EnsureCreatedAsync();
-            initial.SonarrSearchRetries.Add(new() { ArrInstance = "Arr", DownloadId = "ABC", ConsecutiveFailures = 2 });
+            initial.SonarrSearchRetries.Add(new()
+            {
+                ArrInstance = "Arr",
+                DownloadId = "ABC",
+                Server = ArrActivityTracking.ServerKey(arr),
+                OwnerCategory = arr.Category,
+                ConsecutiveFailures = 2
+            });
             await initial.SaveChangesAsync();
         }
         await using var db = new TorrentarrDbContext(options);
@@ -429,20 +460,74 @@ public sealed class ReauditRegressionTests
         executor.Setup(e => e.ExecuteSearchesAsync("Arr", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new SearchResult { Errors = ["search rejected"] });
         var reports = new List<string>(); var resolved = new List<string>(); var reporter = Reporter(reports, resolved);
-        await SonarrRetryQueue.ExecuteAsync(db, executor.Object, "Arr", NullLogger.Instance, default, issues: reporter.Object);
+        await SonarrRetryQueue.ExecuteAsync(db, executor.Object, "Arr", NullLogger.Instance, default, arr, issues: reporter.Object);
         reports.Should().ContainSingle();
         (await db.SonarrSearchRetries.SingleAsync()).ConsecutiveFailures.Should().Be(3);
         executor.Setup(e => e.ExecuteSearchesAsync("Arr", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new SearchResult());
-        await SonarrRetryQueue.ExecuteAsync(db, executor.Object, "Arr", NullLogger.Instance, default, issues: reporter.Object);
+        await SonarrRetryQueue.ExecuteAsync(db, executor.Object, "Arr", NullLogger.Instance, default, arr, issues: reporter.Object);
         (await db.SonarrSearchRetries.SingleAsync()).ConsecutiveFailures.Should().Be(0);
         resolved.Should().BeEmpty("capacity is not verified completion");
         using var cancel = new CancellationTokenSource();
         executor.Setup(e => e.ExecuteSearchesAsync("Arr", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
             .Callback(() => cancel.Cancel()).ThrowsAsync(new OperationCanceledException(cancel.Token));
-        await FluentActions.Awaiting(() => SonarrRetryQueue.ExecuteAsync(db, executor.Object, "Arr", NullLogger.Instance, cancel.Token))
+        await FluentActions.Awaiting(() => SonarrRetryQueue.ExecuteAsync(db, executor.Object, "Arr", NullLogger.Instance, cancel.Token, arr))
             .Should().ThrowAsync<OperationCanceledException>();
         (await db.SonarrSearchRetries.SingleAsync()).ConsecutiveFailures.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("server")]
+    [InlineData("category")]
+    [InlineData("unscoped")]
+    public async Task ReplacementRetryWaitsForVerifiedScopeWhileOtherRowsContinue(string changed)
+    {
+        var arr = Config("radarr", "https://arr.example");
+        var server = ArrActivityTracking.ServerKey(arr);
+        await using var db = new TorrentarrDbContext(Options());
+        var candidates = System.Text.Json.JsonSerializer.Serialize(Candidates);
+        db.SonarrSearchRetries.AddRange(
+            new SonarrSearchRetry
+            {
+                ArrInstance = "Renamed",
+                DownloadId = "ABC",
+                ActionId = "first",
+                CandidatesJson = candidates,
+                Server = changed == "unscoped" ? null : server,
+                OwnerCategory = arr.Category
+            },
+            new SonarrSearchRetry
+            {
+                ArrInstance = "Renamed",
+                DownloadId = "ABC",
+                ActionId = "second",
+                CandidatesJson = candidates,
+                Server = server,
+                OwnerCategory = arr.Category
+            });
+        await db.SaveChangesAsync();
+        var configAtDispatch = Config("radarr", changed == "server" ? "https://different.example" : arr.URI);
+        if (changed == "category") configAtDispatch.Category = "other";
+        var independent = await db.SonarrSearchRetries.FindAsync("Renamed", "ABC", "second");
+        independent!.Server = ArrActivityTracking.ServerKey(configAtDispatch);
+        independent.OwnerCategory = configAtDispatch.Category;
+        await db.SaveChangesAsync();
+
+        var executor = new Mock<ISearchExecutor>();
+        executor.Setup(e => e.ExecuteSearchesAsync("Renamed", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SearchResult { LoopCompleted = true });
+        var reports = new List<string>();
+        var reporter = Reporter(reports, []);
+        await SonarrRetryQueue.ExecuteAsync(db, executor.Object, "Renamed", NullLogger.Instance, default, configAtDispatch, reporter.Object);
+        reports.Should().ContainSingle().Which.Should().Be("import.replacement-scope");
+        (await db.SonarrSearchRetries.SingleAsync()).ActionId.Should().Be("first");
+        executor.Verify(e => e.ExecuteSearchesAsync("Renamed", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()), Times.Once);
+
+        if (changed != "unscoped")
+        {
+            await SonarrRetryQueue.ExecuteAsync(db, executor.Object, "Renamed", NullLogger.Instance, default, arr, reporter.Object);
+            (await db.SonarrSearchRetries.CountAsync()).Should().Be(0);
+        }
     }
 
     [Theory]

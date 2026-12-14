@@ -147,6 +147,8 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         {
             ArrInstance = "Sonarr-test",
             DownloadId = "ABC",
+            Server = ArrActivityTracking.ServerKey(_arr),
+            OwnerCategory = _arr.Category,
             CandidatesJson = """[{"ArrId":1,"Reason":"Retry"},{"ArrId":2,"Reason":"Retry"}]"""
         });
         await _db.SaveChangesAsync();
@@ -154,7 +156,7 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         executor.Setup(e => e.ExecuteSearchesAsync("Sonarr-test", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new SearchResult { SearchesTriggered = 1, SearchedIds = [1], LoopCompleted = false });
 
-        await SonarrRetryQueue.ExecuteAsync(_db, executor.Object, "Sonarr-test", NullLogger.Instance, default);
+        await SonarrRetryQueue.ExecuteAsync(_db, executor.Object, "Sonarr-test", NullLogger.Instance, default, _arr);
 
         var remaining = System.Text.Json.JsonSerializer.Deserialize<List<SearchCandidate>>((await _db.SonarrSearchRetries.SingleAsync()).CandidatesJson)!;
         remaining.Should().ContainSingle(c => c.ArrId == 2);
@@ -167,6 +169,8 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         {
             ArrInstance = "Sonarr-test",
             DownloadId = "ABC",
+            Server = ArrActivityTracking.ServerKey(_arr),
+            OwnerCategory = _arr.Category,
             CandidatesJson = """[{"ArrId":1,"Reason":"Retry"},{"ArrId":2,"Reason":"Retry"}]"""
         });
         await _db.SaveChangesAsync();
@@ -199,6 +203,8 @@ public sealed class SonarrSearchExecutionTests : IDisposable
             {
                 ArrInstance = "Sonarr-test",
                 DownloadId = "ABC",
+                Server = ArrActivityTracking.ServerKey(_arr),
+                OwnerCategory = _arr.Category,
                 CandidatesJson = System.Text.Json.JsonSerializer.Serialize(candidates)
             });
             first.SonarrSearchRetries.Add(new() { ArrInstance = "Sonarr-other", DownloadId = "ABC" });
@@ -212,16 +218,16 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         var executor = new RecordingExecutor(_config, restarted,
             new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restarted, coordinator), coordinator);
         executor.ActiveCommands = 1;
-        await SonarrRetryQueue.ExecuteAsync(restarted, executor, "Sonarr-test", NullLogger.Instance, default);
+        await SonarrRetryQueue.ExecuteAsync(restarted, executor, "Sonarr-test", NullLogger.Instance, default, _arr);
         executor.Plans.Should().BeEmpty();
         restarted.SonarrSearchRetries.Should().HaveCount(2);
 
         executor.ActiveCommands = 0;
         executor.Succeed = false;
-        await SonarrRetryQueue.ExecuteAsync(restarted, executor, "Sonarr-test", NullLogger.Instance, default);
+        await SonarrRetryQueue.ExecuteAsync(restarted, executor, "Sonarr-test", NullLogger.Instance, default, _arr);
         restarted.SonarrSearchRetries.Should().HaveCount(2);
         executor.Succeed = true;
-        await SonarrRetryQueue.ExecuteAsync(restarted, executor, "Sonarr-test", NullLogger.Instance, default);
+        await SonarrRetryQueue.ExecuteAsync(restarted, executor, "Sonarr-test", NullLogger.Instance, default, _arr);
         restarted.SonarrSearchRetries.Should().ContainSingle(r => r.ArrInstance == "Sonarr-other");
         executor.Plans.Last().Covered.Select(c => c.ArrId).Should().Equal(1, 2);
     }
