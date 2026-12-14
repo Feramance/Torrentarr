@@ -82,6 +82,43 @@ public sealed class DatabaseHealthServiceTests : IDisposable
         finally { directory.Delete(recursive: true); }
     }
 
+    [Theory]
+    [InlineData("-wal")]
+    [InlineData("-shm")]
+    [InlineData("-journal")]
+    public async Task BackupDoesNotReplaceOrCreateSourceJournalFiles(string suffix)
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-backup-companions-");
+        try
+        {
+            var source = Path.Combine(directory.FullName, "source.db");
+            var companion = source + suffix;
+            await using var writer = new SqliteConnection($"Data Source={source};Pooling=False");
+            await writer.OpenAsync();
+            await using var command = writer.CreateCommand();
+            command.CommandText = "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE test (value INTEGER); INSERT INTO test VALUES (42);";
+            await command.ExecuteNonQueryAsync();
+            var prior = File.Exists(companion) ? await ReadCompanionAsync(companion) : null;
+            (prior != null).Should().Be(suffix != "-journal");
+
+            (await DatabaseHealthService.BackupFileAsync(source, companion, NullLogger.Instance)).Should().BeFalse();
+
+            if (prior == null) File.Exists(companion).Should().BeFalse();
+            else (await ReadCompanionAsync(companion)).Should().Equal(prior);
+            command.CommandText = "SELECT value FROM test";
+            (await command.ExecuteScalarAsync()).Should().Be(42L);
+        }
+        finally { directory.Delete(recursive: true); }
+
+        static async Task<byte[]> ReadCompanionAsync(string path)
+        {
+            await using var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var bytes = new MemoryStream();
+            await file.CopyToAsync(bytes);
+            return bytes.ToArray();
+        }
+    }
+
     [Fact]
     public async Task PassiveCheckpointReportsPinnedFramesAndRecoversAfterReaderLeaves()
     {
