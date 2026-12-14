@@ -27,9 +27,9 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
     {
         lock (_gate)
         {
-            if (_retired) throw new ObjectDisposedException(nameof(RegisteredTorrentClient));
             if (isCurrent != null && !isCurrent())
                 throw new MutationNotDispatchedException("The torrent client connection configuration has changed.");
+            if (_retired) throw new ObjectDisposedException(nameof(RegisteredTorrentClient));
             _active++;
         }
         try { return await request(); }

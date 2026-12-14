@@ -38,6 +38,11 @@ public class QBittorrentConnectionManagerTests
         manager.GetClient("one").Should().BeNull();
         manager.IsConnected("one").Should().BeFalse();
         await FluentActions.Awaiting(() => old.GetVersionAsync()).Should().ThrowAsync<ConfigurationBusyException>();
+
+        await manager.ReconcileAsync(candidate.TorrentClients, connect: false);
+        await FluentActions.Awaiting(() => old.RecheckTorrentsAsync(["abc"]))
+            .Should().ThrowAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>();
+        client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
