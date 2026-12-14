@@ -22,7 +22,7 @@ public static class InstanceRenamePersistence
         "moviequeuemodel", "episodequeuemodel", "albumqueuemodel", "bookqueuemodel", "filesqueued" }
             .Select(table => (table, "arrinstance")), ("searchactivity", "category"),
             ("torrentarr_sonarr_search_retries", "ArrInstance"), ("torrentarr_operational_issues", "ArrInstance"),
-            ("torrentarr_search_decisions", "Instance")];
+            ("torrentarr_search_decisions", "Instance"), ("torrentarr_arr_operations", "Instance")];
     private static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
     public static void Validate(TorrentarrConfig current, TorrentarrConfig updated, JObject? renames)

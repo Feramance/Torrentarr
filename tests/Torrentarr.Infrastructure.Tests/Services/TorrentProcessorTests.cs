@@ -125,6 +125,28 @@ public sealed class TorrentProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task FinishedUploadReadsGlobalShareLimitsThroughRegisteredClient()
+    {
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetGlobalShareLimitsAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new NativeShareLimits(-1, 20, -1, "MatchAny", "Stop"));
+        using var registered = new RegisteredTorrentClient(client.Object);
+        var torrent = new TorrentInfo
+        {
+            RatioLimit = -2,
+            SeedingTimeLimit = -2,
+            InactiveSeedingTimeLimit = -1,
+            Ratio = 1,
+            SeedingTime = 500,
+            ShareLimitsMode = "Default",
+            ShareLimitAction = "Default"
+        };
+
+        (await registered.GetGlobalShareLimitsAsync(default)).Should().Be(new NativeShareLimits(-1, 20, -1, "MatchAny", "Stop"));
+        (await TorrentProcessor.NativeLimitsBlockResumeAsync(registered, torrent, 2000, default)).Should().BeFalse();
+    }
+
+    [Fact]
     public async Task FinishedUploadUsesOwningClientFilesAndTrackerLimitBeforeRetry()
     {
         const string tracker = "https://tracker.example/announce";

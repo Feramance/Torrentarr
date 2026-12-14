@@ -163,6 +163,23 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
     }
 
     [Fact]
+    public async Task ArrRename_MigratesPendingCommandReceipts()
+    {
+        _before.ArrInstances["Radarr-before"] = new();
+        _after.ArrInstances["Radarr-after"] = new();
+        var renames = new JObject { ["Radarr-before"] = "Radarr-after" };
+        _db.ArrActivityOperations.AddRange(
+            new() { Instance = "Radarr-before", CommandId = 7, Type = "radarr", Kind = "search", Server = "server", ClientInstance = "qBit-before", DownloadId = "abc", SubmittedAt = 1 },
+            new() { Instance = "other", CommandId = 8, Type = "radarr", Kind = "search", Server = "server", ClientInstance = "qBit-before", DownloadId = "def", SubmittedAt = 2 });
+        await _db.SaveChangesAsync();
+
+        await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+
+        (await _db.ArrActivityOperations.AsNoTracking().OrderBy(operation => operation.CommandId).Select(operation => operation.Instance).ToListAsync())
+            .Should().Equal("Radarr-after", "other");
+    }
+
+    [Fact]
     public async Task ArrRename_ReachesEveryMappedTable()
     {
         _before.ArrInstances["Radarr-before"] = new();
