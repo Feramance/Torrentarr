@@ -458,7 +458,7 @@ app.MapGet("/web/movies", async (TorrentarrDbContext db, int? page, int? pageSiz
 {
     var currentPage = page ?? 1;
     var currentPageSize = pageSize ?? 50;
-    var skip = (currentPage - 1) * currentPageSize;
+    var skip = Pagination.Offset(currentPage, currentPageSize, oneBased: true);
 
     var totalMovies = await db.Movies.CountAsync();
     var movies = await db.Movies
@@ -490,7 +490,7 @@ app.MapGet("/web/episodes", async (TorrentarrDbContext db, int? page, int? pageS
 {
     var currentPage = page ?? 1;
     var currentPageSize = pageSize ?? 50;
-    var skip = (currentPage - 1) * currentPageSize;
+    var skip = Pagination.Offset(currentPage, currentPageSize, oneBased: true);
 
     var totalEpisodes = await db.Episodes.CountAsync();
     var episodes = await db.Episodes
@@ -523,7 +523,7 @@ app.MapGet("/web/torrents", async (TorrentarrDbContext db, int? page, int? pageS
 {
     var currentPage = page ?? 1;
     var currentPageSize = pageSize ?? 50;
-    var skip = (currentPage - 1) * currentPageSize;
+    var skip = Pagination.Offset(currentPage, currentPageSize, oneBased: true);
 
     var totalTorrents = await db.TorrentLibrary.CountAsync();
     var torrents = await db.TorrentLibrary
@@ -1102,7 +1102,7 @@ app.MapGet("/web/radarr/{category}/movies", async (string category, TorrentarrCo
     var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
     var currentPage = page ?? 0;
     var currentPageSize = page_size ?? pageSize ?? 50;
-    var skip = currentPage * currentPageSize;
+    var skip = Pagination.Offset(currentPage, currentPageSize);
 
     var baseQuery = db.Movies.Where(m => keys.Contains(m.ArrInstance));
     var allMovies = baseQuery;
@@ -1165,7 +1165,7 @@ app.MapGet("/web/lidarr/{category}/albums", async (string category, TorrentarrCo
     var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
     var currentPage = page ?? 1;
     var currentPageSize = pageSize ?? 50;
-    var skip = (currentPage - 1) * currentPageSize;
+    var skip = Pagination.Offset(currentPage, currentPageSize, oneBased: true);
 
     var allAlbums = db.Albums.Where(a => keys.Contains(a.ArrInstance));
     // §6.3: text search filter (matches artist or album title)

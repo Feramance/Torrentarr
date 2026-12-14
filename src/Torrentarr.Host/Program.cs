@@ -790,7 +790,7 @@ try
         var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
         var currentPage = page ?? 0;
         var currentPageSize = page_size ?? 50;
-        var skip = currentPage * currentPageSize;
+        var skip = Pagination.Offset(currentPage, currentPageSize);
 
         var baseQuery = db.Albums.Where(a => keys.Contains(a.ArrInstance));
         var query = baseQuery;
@@ -938,7 +938,7 @@ try
         var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
         var currentPage = page ?? 0;
         var currentPageSize = page_size ?? 50;
-        var skip = currentPage * currentPageSize;
+        var skip = Pagination.Offset(currentPage, currentPageSize);
 
         var baseQuery = db.Tracks.Where(t => keys.Contains(t.ArrInstance));
         var query = baseQuery;
@@ -1429,7 +1429,7 @@ try
         var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
         var currentPage = page ?? 0;
         var currentPageSize = page_size ?? 50;
-        var skip = currentPage * currentPageSize;
+        var skip = Pagination.Offset(currentPage, currentPageSize);
 
         var baseQuery = db.Albums.Where(a => keys.Contains(a.ArrInstance));
         var query = baseQuery;
@@ -1576,7 +1576,7 @@ try
         var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
         var currentPage = page ?? 0;
         var currentPageSize = page_size ?? 50;
-        var skip = currentPage * currentPageSize;
+        var skip = Pagination.Offset(currentPage, currentPageSize);
 
         var baseQuery = db.Tracks.Where(t => keys.Contains(t.ArrInstance));
         var query = baseQuery;

@@ -60,7 +60,7 @@ public static class ArrCatalogEndpoints
             var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
             var currentPage = page ?? 0;
             var currentPageSize = page_size ?? 50;
-            var skip = currentPage * currentPageSize;
+            var skip = Pagination.Offset(currentPage, currentPageSize);
 
             var query = db.Series.Where(s => keys.Contains(s.ArrInstance));
 
@@ -195,7 +195,7 @@ public static class ArrCatalogEndpoints
             var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
             var currentPage = page ?? 0;
             var currentPageSize = page_size ?? 50;
-            var skip = currentPage * currentPageSize;
+            var skip = Pagination.Offset(currentPage, currentPageSize);
 
             var query = db.Movies.Where(m => keys.Contains(m.ArrInstance));
             if (!string.IsNullOrEmpty(q))
@@ -310,7 +310,7 @@ public static class ArrCatalogEndpoints
             var total = await query.CountAsync();
             var artists = await query
                 .OrderBy(a => a.Title)
-                .Skip(currentPage * pageSize)
+                .Skip(Pagination.Offset(currentPage, pageSize))
                 .Take(pageSize)
                 .ToListAsync();
 
@@ -345,7 +345,7 @@ public static class ArrCatalogEndpoints
                 total = grouped.Count;
                 artists = grouped
                     .OrderBy(g => g.Title)
-                    .Skip(currentPage * pageSize)
+                    .Skip(Pagination.Offset(currentPage, pageSize))
                     .Take(pageSize)
                     .Select(g => new ArtistFilesModel
                     {
@@ -582,7 +582,7 @@ public static class ArrCatalogEndpoints
             var total = await query.CountAsync();
             var authors = await query
                 .OrderBy(a => a.Title)
-                .Skip(currentPage * pageSize)
+                .Skip(Pagination.Offset(currentPage, pageSize))
                 .Take(pageSize)
                 .ToListAsync();
 

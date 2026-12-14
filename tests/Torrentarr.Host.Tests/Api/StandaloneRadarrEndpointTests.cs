@@ -248,6 +248,9 @@ public class StandaloneRadarrEndpointTests
         filtered.GetProperty("counts").GetProperty("missing").GetInt32().Should().Be(5);
         (await Get("page=0&page_size=50&q=absent")).GetProperty("total").GetInt32().Should().Be(0);
         (await Get("page=0&pageSize=2")).GetProperty("movies").GetArrayLength().Should().Be(2);
+        var beyondEnd = await Get("page=2147483647&page_size=2");
+        beyondEnd.GetProperty("movies").GetArrayLength().Should().Be(0);
+        beyondEnd.GetProperty("total").GetInt32().Should().Be(55);
     }
 
     [Fact]
