@@ -1,7 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
+using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
-using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -16,10 +16,9 @@ internal static class TorrentStateCommands
     internal const string Resume = "storage-resume";
     internal const string Remove = "stall-removal";
     internal const string Park = "failed-category-move";
-    internal const string Blocklist = "live-queue-blocklist";
 
     internal sealed record Receipt(string ActionId, string Kind, long AddedOn, string Stage, string? TargetCategory,
-        long RecordedAt);
+        long RecordedAt, string Category, string SavePath, string ContentPath);
     internal sealed record Dispatch(string Key, Receipt Receipt, bool Persisted);
 
     private static string Key(TorrentInfo torrent) =>
@@ -46,11 +45,17 @@ internal static class TorrentStateCommands
     /// Atomically record a command only if an incompatible command has not already been
     /// dispatched and, for destructive stall actions, storage protection still permits it.
     /// </summary>
-    internal static Dispatch? TryDispatch(TorrentarrDbContext db, TorrentInfo torrent, string kind, string? targetCategory = null)
+    internal static bool CanRetry(Receipt receipt, string kind, long observationStartedAt, int intervalSeconds) =>
+        receipt.Kind == kind && (kind is Pause or Resume)
+        && observationStartedAt > receipt.RecordedAt
+        && DateTime.UtcNow.Ticks - receipt.RecordedAt >= TimeSpan.FromSeconds(Math.Max(30, intervalSeconds)).Ticks;
+
+    internal static Dispatch? TryDispatch(TorrentarrDbContext db, TorrentInfo torrent, string kind, string? targetCategory = null,
+        long observationStartedAt = 0, int retryIntervalSeconds = 30)
     {
         var key = Key(torrent);
         var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, torrent.AddedOn, "dispatching", targetCategory,
-            DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            DateTime.UtcNow.Ticks, torrent.Category, torrent.SavePath, torrent.ContentPath);
         if (!db.Database.IsSqlite()) return new(key, receipt, false);
 
         using var transaction = db.Database.BeginTransaction();
@@ -59,9 +64,9 @@ internal static class TorrentStateCommands
         {
             // A fresh incarnation cannot be authorized by a previous command receipt.
             // Retain ambiguous commands against the same incarnation for reconciliation.
-            if (previous.AddedOn == torrent.AddedOn) return null;
+            if (previous.AddedOn == torrent.AddedOn && !CanRetry(previous, kind, observationStartedAt, retryIntervalSeconds)) return null;
         }
-        if (kind is Remove or Park or Blocklist && FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent))
+        if ((kind is Remove or Park) && FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent))
             return null;
         var data = JsonConvert.SerializeObject(receipt);
         var changed = raw == null
@@ -89,20 +94,43 @@ internal static class TorrentStateCommands
 
     // Only observed target states settle an ambiguous pause/resume/move. An uncertain
     // deletion against an unchanged live torrent must not be blindly repeated.
-    internal static void Reconcile(TorrentarrDbContext db, TorrentInfo torrent)
+    internal static void Reconcile(TorrentarrDbContext db, TorrentInfo torrent, long observationStartedAt, string? onlyKind = null)
     {
         if (!db.Database.IsSqlite()) return;
         var key = Key(torrent);
         var raw = ReadRaw(db, key);
         if (raw == null) return;
         var receipt = Parse(raw);
-        if (!Pending(receipt)) return;
+        if (!Pending(receipt) || observationStartedAt <= receipt.RecordedAt
+            || onlyKind != null && receipt.Kind != onlyKind) return;
         var stage = receipt.AddedOn != torrent.AddedOn ? "superseded"
             : receipt.Kind == Pause && TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(torrent.State)
                 || receipt.Kind == Resume && TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(torrent.State)
                 || receipt.Kind == Park && torrent.Category == receipt.TargetCategory
             ? "confirmed" : null;
         if (stage == null) return;
+        SetObservedOutcome(db, key, raw, receipt, stage);
+    }
+
+    internal static void ReconcileAbsent(TorrentarrDbContext db, FreeSpaceInventory inventory)
+    {
+        if (!db.Database.IsSqlite()) return;
+        var present = inventory.Torrents.Select(item => Key(item.Torrent)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var commands = db.MaintenanceState.AsNoTracking()
+            .Where(row => row.Key.EndsWith("|state-command")).Select(row => new { row.Key, row.Data }).ToList();
+        foreach (var row in commands)
+        {
+            if (present.Contains(row.Key)) continue;
+            var separator = row.Key.IndexOf('|');
+            if (separator <= 0 || !inventory.ObservedClients.TryGetValue(row.Key[..separator], out var observedAt)) continue;
+            var receipt = Parse(row.Data);
+            if (!Pending(receipt) || observedAt <= receipt.RecordedAt) continue;
+            SetObservedOutcome(db, row.Key, row.Data, receipt, receipt.Kind == Remove ? "confirmed" : "superseded");
+        }
+    }
+
+    private static void SetObservedOutcome(TorrentarrDbContext db, string key, string raw, Receipt receipt, string stage)
+    {
         var data = JsonConvert.SerializeObject(receipt with { Stage = stage });
         db.Database.ExecuteSqlInterpolated($"""
             UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={key} AND Data={raw}

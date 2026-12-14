@@ -194,10 +194,11 @@ public partial class ArrImportService
             try
             {
                 var receipt = FailedTorrentReceipt.Parse(row.Data);
+                var observedAt = DateTime.UtcNow.Ticks;
                 var current = await ReadParkingTorrentAsync(clientId, hash, budget.Token);
                 if (current?.IsAutomationExcluded() == true || receipt.Stage == "moving" && current?.Category == receipt.Source) continue;
                 if (current == null) continue;
-                TorrentStateCommands.Reconcile(_dbContext, current);
+                TorrentStateCommands.Reconcile(_dbContext, current, observedAt, TorrentStateCommands.Park);
                 using var queue = OpenParkingQueue(arr);
                 await FinishParkingAsync(instance, arr, clientId, hash, receipt, queue, budget.Token);
             }
@@ -224,9 +225,10 @@ public partial class ArrImportService
             SavePath = receipt.SavePath,
             ContentPath = receipt.ContentPath
         };
+        var observedAt = DateTime.UtcNow.Ticks;
         var current = await ReadParkingTorrentAsync(clientId, hash, ct);
         if (current != null && (current.IsAutomationExcluded() || FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current))) return;
-        if (current != null) TorrentStateCommands.Reconcile(_dbContext, current);
+        if (current != null) TorrentStateCommands.Reconcile(_dbContext, current, observedAt, TorrentStateCommands.Park);
         var settings = _config.GetTorrentClient(clientId);
         if (!SameParkingPayload(expected, current) || current!.Category != receipt.Destination
             || settings == null || ParkingClientIdentity(settings) != receipt.ClientHost
