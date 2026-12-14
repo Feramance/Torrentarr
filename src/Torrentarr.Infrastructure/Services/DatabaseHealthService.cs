@@ -228,10 +228,12 @@ public class DatabaseHealthService : IDatabaseHealthService
 
         static string ResolvePath(FileSystemInfo item)
         {
-            if (item.Exists && item.ResolveLinkTarget(returnFinalTarget: true) is { } target)
-                return ResolvePath(target);
             var parent = item is DirectoryInfo directory ? directory.Parent : ((FileInfo)item).Directory;
-            return parent == null ? item.FullName : Path.Combine(ResolvePath(parent), item.Name);
+            if (parent == null) return item.FullName;
+            if (item.Exists && (item.Attributes & FileAttributes.ReparsePoint) != 0
+                && item.ResolveLinkTarget(returnFinalTarget: true) is { } target)
+                return ResolvePath(target);
+            return Path.Combine(ResolvePath(parent), item.Name);
         }
     }
 

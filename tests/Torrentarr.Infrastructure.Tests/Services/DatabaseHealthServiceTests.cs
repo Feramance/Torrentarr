@@ -2,6 +2,7 @@ using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Torrentarr.Core.Services;
@@ -63,7 +64,7 @@ public sealed class DatabaseHealthServiceTests : IDisposable
         {
             var source = Path.Combine(directory.FullName, "source.db");
             var destination = Path.Combine(directory.FullName, "backup.db");
-            var logger = NullLogger<DatabaseHealthService>.Instance;
+            var logger = new Mock<ILogger>();
             await using (var connection = new SqliteConnection($"Data Source={source};Pooling=False"))
             {
                 await connection.OpenAsync();
@@ -71,11 +72,14 @@ public sealed class DatabaseHealthServiceTests : IDisposable
                 command.CommandText = "CREATE TABLE test (value INTEGER); INSERT INTO test VALUES (42);";
                 await command.ExecuteNonQueryAsync();
             }
-            (await DatabaseHealthService.BackupFileAsync(source, Path.GetRelativePath(Directory.GetCurrentDirectory(), destination), logger)).Should().BeTrue();
-            (await DatabaseHealthService.BackupFileAsync(source, source, logger)).Should().BeFalse();
+            var backedUp = await DatabaseHealthService.BackupFileAsync(source,
+                Path.GetRelativePath(Directory.GetCurrentDirectory(), destination), logger.Object);
+            var loggedErrors = logger.Invocations.SelectMany(call => call.Arguments.OfType<Exception>());
+            backedUp.Should().BeTrue("an ordinary destination must work; logged errors: {0}", string.Join(", ", loggedErrors));
+            (await DatabaseHealthService.BackupFileAsync(source, source, logger.Object)).Should().BeFalse();
             var previous = await File.ReadAllBytesAsync(destination);
             await File.WriteAllTextAsync(source, "invalid sqlite");
-            (await DatabaseHealthService.BackupFileAsync(source, destination, logger)).Should().BeFalse();
+            (await DatabaseHealthService.BackupFileAsync(source, destination, logger.Object)).Should().BeFalse();
             (await File.ReadAllBytesAsync(destination)).Should().Equal(previous);
             directory.GetFiles().Should().HaveCount(2);
         }
@@ -102,6 +106,14 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             (prior != null).Should().Be(suffix != "-journal");
 
             (await DatabaseHealthService.BackupFileAsync(source, companion, NullLogger.Instance)).Should().BeFalse();
+
+            if (!OperatingSystem.IsWindows())
+            {
+                var alias = Path.Combine(directory.FullName, "parent-alias");
+                Directory.CreateSymbolicLink(alias, directory.FullName);
+                var fromAlias = Path.Combine(alias, Path.GetFileName(companion));
+                (await DatabaseHealthService.BackupFileAsync(source, fromAlias, NullLogger.Instance)).Should().BeFalse();
+            }
 
             if (prior == null) File.Exists(companion).Should().BeFalse();
             else (await ReadCompanionAsync(companion)).Should().Equal(prior);
