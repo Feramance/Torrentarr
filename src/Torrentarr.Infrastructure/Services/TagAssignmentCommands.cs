@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -41,11 +42,11 @@ internal static class TagAssignmentCommands
         {
             var previous = JsonConvert.DeserializeObject<Receipt>(previousRaw)
                 ?? throw new InvalidDataException("Invalid tag command evidence.");
-            if (previous.Stage != "confirmed")
+            if (previous.Stage is not ("confirmed" or "rejected" or "not-dispatched"))
             {
-                // A fresh observation may settle an uncertain outcome. Same-direction
-                // idempotent commands can be retried after the request timeout window.
-                if (DateTime.UtcNow.Ticks - previous.RecordedAt < TimeSpan.FromSeconds(60).Ticks) return null;
+                // The original transport may retry even when the target is already visible.
+                if (previous.Stage != "uncertain"
+                    || DateTime.UtcNow.Ticks - previous.RecordedAt < TimeSpan.FromSeconds(60).Ticks) return null;
                 var current = await client.GetTorrentAsync(hash, ct);
                 if (current != null && !Observed(previous, current)
                     && (previous.Kind != kind || previous.Tag != tag || previous.Legacy != legacy)) return null;
@@ -64,14 +65,14 @@ internal static class TagAssignmentCommands
         return changed == 1 ? new(key, receipt, true) : null;
     }
 
-    internal static async Task ConfirmAsync(TorrentarrDbContext db, Dispatch dispatch, CancellationToken ct)
+    internal static async Task RecordOutcomeAsync(TorrentarrDbContext db, Dispatch dispatch, string stage)
     {
         if (!dispatch.Persisted) return;
         var old = JsonConvert.SerializeObject(dispatch.Receipt);
-        var data = JsonConvert.SerializeObject(dispatch.Receipt with { Stage = "confirmed" });
+        var data = JsonConvert.SerializeObject(dispatch.Receipt with { Stage = stage, RecordedAt = DateTime.UtcNow.Ticks });
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={dispatch.Key} AND Data={old}
-            """, ct);
+            """, CancellationToken.None);
     }
 
     internal static async Task<bool> ApplyAsync(TorrentarrDbContext db, string scope, ITorrentClient client,
@@ -91,17 +92,30 @@ internal static class TagAssignmentCommands
                 : (await client.GetTagsAsync(ct)).Where(tag => TorrentTags.Equivalent(tag, group.Key))
                     .Concat(group).Append(group.Key).Distinct(StringComparer.Ordinal).ToList();
             var dispatches = new List<(string Hash, Dispatch Command)>();
-            foreach (var hash in hashes.Distinct(StringComparer.OrdinalIgnoreCase))
+            var outcome = "not-dispatched";
+            try
             {
-                var command = await TryDispatchAsync(db, scope, client, hash, group.Key, adding ? "add" : "remove", ct);
-                if (command == null) success = false;
-                else dispatches.Add((hash, command));
+                foreach (var hash in hashes.Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    var command = await TryDispatchAsync(db, scope, client, hash, group.Key, adding ? "add" : "remove", ct);
+                    if (command == null) success = false;
+                    else dispatches.Add((hash, command));
+                }
+                if (dispatches.Count == 0) continue;
+                ct.ThrowIfCancellationRequested();
+                var admitted = dispatches.Select(item => item.Hash).ToList();
+                outcome = "uncertain";
+                using var failure = FailureObservation.Begin();
+                var accepted = adding ? await client.AddTagsAsync(admitted, names, ct) : await client.RemoveTagsAsync(admitted, names, ct);
+                if (accepted) outcome = "confirmed";
+                else if (TorrentStateCommands.IsDefinitiveRejection(failure.Failure)) outcome = "rejected";
+                success &= accepted;
             }
-            if (dispatches.Count == 0) continue;
-            var admitted = dispatches.Select(item => item.Hash).ToList();
-            var accepted = adding ? await client.AddTagsAsync(admitted, names, ct) : await client.RemoveTagsAsync(admitted, names, ct);
-            if (!accepted) { success = false; continue; }
-            foreach (var item in dispatches) await ConfirmAsync(db, item.Command, ct);
+            finally
+            {
+                foreach (var item in dispatches)
+                    await RecordOutcomeAsync(db, item.Command, outcome);
+            }
         }
         return success;
     }

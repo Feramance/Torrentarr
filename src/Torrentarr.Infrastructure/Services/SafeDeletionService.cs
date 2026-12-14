@@ -98,15 +98,19 @@ public sealed class SafeDeletionService : ISafeDeletionService
             await ArrImportService.RecordStalledDeletionAsync(db, expected, cfg, intent == TorrentRemovalIntent.StalledDownload, rejected, token);
         }
 
-        var remoteRemovalAttempted = false;
+        var removalOutcome = "not-dispatched";
         async Task<bool> SendQueueTrackedDeletionAsync(bool deleteFiles)
         {
             if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()
                 || !ReferenceEquals(client, _registry.GetClient(clientInstanceId)))
                 throw new IOException("Configuration or torrent client changed before removal.");
-            remoteRemovalAttempted = true;
+            removalOutcome = "uncertain";
             var removed = await client.DeleteTorrentsAsync([hash], deleteFiles, ct);
-            if (!removed) await RecordQueueDeletionAsync(rejected: true, CancellationToken.None);
+            if (!removed)
+            {
+                removalOutcome = "rejected";
+                await RecordQueueDeletionAsync(rejected: true, CancellationToken.None);
+            }
             return removed;
         }
 
@@ -136,12 +140,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
         {
             var result = await ExecuteRemovalAsync();
             if (command != null) TorrentStateCommands.RecordOutcome(commandDb!, command,
-                result.Success ? "confirmed" : remoteRemovalAttempted ? "uncertain" : "not-dispatched");
+                result.Success ? "confirmed" : removalOutcome);
             return result;
         }
         catch
         {
-            if (command != null) TorrentStateCommands.RecordOutcome(commandDb!, command, remoteRemovalAttempted ? "uncertain" : "not-dispatched");
+            if (command != null) TorrentStateCommands.RecordOutcome(commandDb!, command, removalOutcome);
             throw;
         }
 

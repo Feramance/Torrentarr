@@ -319,6 +319,11 @@ public sealed class ReauditRegressionTests
                 .Should().ThrowAsync<HttpRequestException>();
         else
             (await deletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.StalledDownload)).Success.Should().BeFalse();
+        var pendingRemoval = TorrentStateCommands.PendingCommand(db, torrent);
+        if (responseLost)
+            pendingRemoval?.Stage.Should().Be("uncertain");
+        else
+            pendingRemoval.Should().BeNull("a definitive rejection permits a fresh attempt");
         await imports.ReconcileImportRescuesAsync("media");
 
         stub.Deletes.Should().Be(responseLost ? 1 : 0);

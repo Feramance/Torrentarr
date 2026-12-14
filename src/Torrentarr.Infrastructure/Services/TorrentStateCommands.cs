@@ -47,15 +47,18 @@ internal static class TorrentStateCommands
         return receipt.AddedOn == torrent.AddedOn && Pending(receipt) ? receipt : null;
     }
 
+    internal static bool CanObserveOutcome(Receipt receipt, long observationStartedAt) =>
+        receipt.Stage is "uncertain" or "awaiting-observation" && observationStartedAt > receipt.RecordedAt;
+
+    internal static bool CanRetry(Receipt receipt, string kind, long observationStartedAt, int intervalSeconds) =>
+        CanObserveOutcome(receipt, observationStartedAt)
+        && receipt.Kind == kind && (kind is Pause or Resume or RoutinePause or RoutineResume)
+        && DateTime.UtcNow.Ticks - receipt.RecordedAt >= TimeSpan.FromSeconds(Math.Max(30, intervalSeconds)).Ticks;
+
     /// <summary>
     /// Atomically record a command only if an incompatible command has not already been
     /// dispatched and, for destructive stall actions, storage protection still permits it.
     /// </summary>
-    internal static bool CanRetry(Receipt receipt, string kind, long observationStartedAt, int intervalSeconds) =>
-        receipt.Kind == kind && (kind is Pause or Resume or RoutinePause or RoutineResume)
-        && observationStartedAt > receipt.RecordedAt
-        && DateTime.UtcNow.Ticks - receipt.RecordedAt >= TimeSpan.FromSeconds(Math.Max(30, intervalSeconds)).Ticks;
-
     internal static Dispatch? TryDispatch(TorrentarrDbContext db, TorrentInfo torrent, string kind, string? targetCategory = null,
         long observationStartedAt = 0, int retryIntervalSeconds = 30)
     {
@@ -66,11 +69,12 @@ internal static class TorrentStateCommands
 
         using var transaction = db.Database.BeginTransaction();
         var raw = ReadRaw(db, key);
-        if (raw != null && Parse(raw) is { } previous && Pending(previous))
+        if (raw != null)
         {
-            // A fresh incarnation cannot be authorized by a previous command receipt.
-            // Retain ambiguous commands against the same incarnation for reconciliation.
-            if (previous.AddedOn == torrent.AddedOn && !CanRetry(previous, kind, observationStartedAt, retryIntervalSeconds)) return null;
+            var previous = Parse(raw);
+            if (previous.AddedOn > torrent.AddedOn
+                || previous.AddedOn == torrent.AddedOn && Pending(previous)
+                    && !CanRetry(previous, kind, observationStartedAt, retryIntervalSeconds)) return null;
         }
         if (MaintenanceRecovery.HasPendingRecheck(db, torrent)
             || (kind is Remove or Park or RoutineResume or AutomaticManagement) && FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent)) return null;
@@ -185,7 +189,8 @@ internal static class TorrentStateCommands
     {
         if (!command.Persisted) return;
         var old = JsonConvert.SerializeObject(command.Receipt);
-        var data = JsonConvert.SerializeObject(command.Receipt with { Stage = stage });
+        // An observation collected while the original request was underway cannot settle its outcome.
+        var data = JsonConvert.SerializeObject(command.Receipt with { Stage = stage, RecordedAt = DateTime.UtcNow.Ticks });
         db.Database.ExecuteSqlInterpolated($"""
             UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={command.Key} AND Data={old}
             """);
@@ -201,9 +206,11 @@ internal static class TorrentStateCommands
         var raw = ReadRaw(db, key);
         if (raw == null) return;
         var receipt = Parse(raw);
-        if (!Pending(receipt) || observationStartedAt <= receipt.RecordedAt
+        if (!Pending(receipt) || receipt.AddedOn > torrent.AddedOn || observationStartedAt <= receipt.RecordedAt
             || onlyKind != null && receipt.Kind != onlyKind
             || nonStorageOnly && receipt.Kind is Pause or Resume) return;
+        // A live request can still retry after its target first becomes visible.
+        if (receipt.AddedOn == torrent.AddedOn && !CanObserveOutcome(receipt, observationStartedAt)) return;
         var stage = receipt.AddedOn != torrent.AddedOn ? "superseded"
             : receipt.Kind == Pause && TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(torrent.State)
                 || receipt.Kind == Resume && TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(torrent.State)

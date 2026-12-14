@@ -13,7 +13,7 @@ Stop the old Host and **all** old Workers before starting the new version. Do no
 
 Old free-space lock files and .torrent-tags-*.lock / .intent files are inert under the new implementation. They can be removed after all old binaries have stopped. Never remove lock files while an older process may be using them.
 
-Terminal command receipts are pruned after seven days. A pending receipt with an uncertain destructive result is intentionally retained until fresh evidence settles it. Inspect the corresponding client state and logs before manual intervention. Do not delete the database to clear an uncertain command.
+Terminal command receipts are pruned after seven days. Elapsed time or a matching target alone does not clear a dispatch that may still be retrying. Once the request has returned or failed, fresh evidence can reconcile its target. A new incarnation or a verified absence can settle an interrupted state command. If a dispatch was interrupted and the same incarnation remains, stop all Torrentarr processes and check the client and the exact receipt before operator intervention. Ambiguous removals remain held until absence or a different incarnation is observed. Do not delete the database to clear an uncertain command.
 
 ## Validation
 

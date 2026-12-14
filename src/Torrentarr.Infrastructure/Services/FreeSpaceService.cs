@@ -191,7 +191,7 @@ public class FreeSpaceService(
         {
             var pendingCommand = TorrentStateCommands.PendingCommand(db, item.Torrent);
             if (pendingCommand is { Kind: TorrentStateCommands.Resume }
-                && item.ObservationStartedAt > pendingCommand.RecordedAt
+                && TorrentStateCommands.CanObserveOutcome(pendingCommand, item.ObservationStartedAt)
                 && TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(item.Torrent.State))
             {
                 try

@@ -209,6 +209,81 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
     private FreeSpaceService Service() => new(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db);
 
+    [Theory]
+    [InlineData("dispatching", false)]
+    [InlineData("uncertain", true)]
+    [InlineData("awaiting-observation", true)]
+    public void RetryWaitsForLocalDispatchToFinish(string stage, bool canRetry)
+    {
+        var torrent = new TorrentInfo { ClientInstanceId = "one", Hash = "retry", AddedOn = 1, State = "downloading" };
+        var first = TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Pause)!;
+        MaintenancePersistence.Write(_db, first.Key, first.Receipt with
+        {
+            Stage = stage,
+            RecordedAt = DateTime.UtcNow.AddMinutes(-2).Ticks
+        });
+
+        var retry = TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Pause,
+            observationStartedAt: DateTime.UtcNow.Ticks);
+        (retry != null).Should().Be(canRetry);
+    }
+
+    [Fact]
+    public void SameIncarnationNeedsAnObservationAfterTransportEnded()
+    {
+        var torrent = new TorrentInfo { ClientInstanceId = "one", Hash = "early", AddedOn = 1, State = "downloading" };
+        var first = TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Pause)!;
+        var started = first.Receipt with { RecordedAt = DateTime.UtcNow.AddSeconds(-10).Ticks };
+        MaintenancePersistence.Write(_db, first.Key, started);
+
+        torrent.State = "stoppedDL";
+        var early = started.RecordedAt + TimeSpan.TicksPerSecond;
+        TorrentStateCommands.Reconcile(_db, torrent, early);
+        TorrentStateCommands.PendingCommand(_db, torrent)?.Stage.Should().Be("dispatching");
+
+        TorrentStateCommands.RecordOutcome(_db, first with { Receipt = started }, "awaiting-observation");
+        TorrentStateCommands.Reconcile(_db, torrent, early);
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().NotBeNull();
+        TorrentStateCommands.Reconcile(_db, torrent, DateTime.UtcNow.Ticks);
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void InterruptedCommandCanSettleWhenOriginalIncarnationDisappears(bool absent)
+    {
+        var torrent = new TorrentInfo { ClientInstanceId = "one", Hash = "old", AddedOn = 1 };
+        var first = TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Delete)!;
+        var observedAt = first.Receipt.RecordedAt + 1;
+        if (absent)
+        {
+            var inventory = new FreeSpaceInventory();
+            inventory.ObservedClients["one"] = observedAt;
+            TorrentStateCommands.ReconcileAbsent(_db, inventory);
+        }
+        else
+        {
+            var replacement = new TorrentInfo { ClientInstanceId = "one", Hash = "old", AddedOn = 2 };
+            TorrentStateCommands.Reconcile(_db, replacement, observedAt);
+        }
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
+    }
+
+    [Fact]
+    public void StaleIncarnationCannotReplaceOrSettleNewerDispatch()
+    {
+        var current = new TorrentInfo { ClientInstanceId = "one", Hash = "shared", AddedOn = 2 };
+        var stale = new TorrentInfo { ClientInstanceId = "one", Hash = "shared", AddedOn = 1 };
+        var command = TorrentStateCommands.TryDispatch(_db, current, TorrentStateCommands.Delete)!;
+        var observedAt = command.Receipt.RecordedAt + 1;
+
+        TorrentStateCommands.Reconcile(_db, stale, observedAt);
+        TorrentStateCommands.PendingCommand(_db, current).Should().NotBeNull();
+        TorrentStateCommands.TryDispatch(_db, stale, TorrentStateCommands.Delete,
+            observationStartedAt: observedAt).Should().BeNull();
+    }
+
     [Fact]
     public void ConflictingDispatchIsRecordedWithoutProcessOwnedTorrentLocks()
     {

@@ -232,7 +232,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 SELECT Key FROM torrentarr_maintenance_state
                 WHERE (Key LIKE '%|state-command' AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END
                     IN ('confirmed', 'superseded', 'rejected', 'not-dispatched')
-                    OR Key LIKE '%|tag-command:%' AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END = 'confirmed')
+                    OR Key LIKE '%|tag-command:%' AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END
+                    IN ('confirmed', 'rejected', 'not-dispatched'))
                     AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.RecordedAt') END < {now.AddDays(-7).UtcTicks}
                 ORDER BY Key LIMIT {HistoryBatchLimit}
             )
