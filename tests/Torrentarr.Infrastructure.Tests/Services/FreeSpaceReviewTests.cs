@@ -658,7 +658,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
             .ReturnsAsync((string hash, CancellationToken _) => hash == urgent.Hash
                 ? [new() { Url = "https://tracker.example/announce", Status = 2, MinAnnounce = minAnnounce }] : []);
         _config.TorrentClients["one"].TrackerRecoveryEnabled = true;
-        _config.TorrentClients["one"].Trackers = [new() { Uri = "https://tracker.example", Protection = new() { Policy = "onlyencodes" } }];
+        _config.TorrentClients["one"].Trackers = [new() { Uri = "https://tracker.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 } }];
         SetLimit("10");
         var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, _config, _registry.Object);
         using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<Torrentarr.Core.Services.ISeedingService>(seeding)

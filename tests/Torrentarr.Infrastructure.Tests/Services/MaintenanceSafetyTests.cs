@@ -115,7 +115,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         ClientConfig.Trackers = hosts.Select(host => new TrackerConfig
         {
             Uri = host,
-            Protection = new() { Enabled = true, Policy = "onlyencodes" }
+            Protection = new() { Enabled = true, CompletionMode = "time", FulfillmentHours = 168 }
         }).ToList();
         var trackers = hosts.Select(host => new TorrentTracker
         {
@@ -944,7 +944,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     {
         var torrent = AddTorrent(); torrent.IsPrivate = true;
         ClientConfig.Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true, MinimumRatio = 1 }, Uri = "https://first.example",   Priority = 100 },
-            new() { Uri = "https://second.example", Protection = new() { Policy = "onlyencodes" }, Priority = 1 }];
+            new() { Uri = "https://second.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 }, Priority = 1 }];
         List<TorrentTracker> trackers = [new() { Url = "https://first.example/announce", Status = 2 }, new() { Url = "https://second.example/announce", Status = 2 }];
         ObserveHnrThroughGrace(torrent, trackers);
         _seeding.GetProtectionDecisions(torrent, trackers)
@@ -2964,21 +2964,30 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData("tracker.tleechreload.org", true)]
-    [InlineData("tracker.tleechreload.org.attacker.example", false)]
-    [InlineData("different.example", false)]
-    public void TorrentLeechAlternateDomain_UsesTheConfiguredObligationsOnlyForTheKnownAlias(string alternate, bool alias)
+    [InlineData("tracker.tleechreload.org", false, true)]
+    [InlineData("tracker.tleechreload.org", false, null)]
+    [InlineData("tracker.tleechreload.org.attacker.example", false, true)]
+    [InlineData("mirror.example", true, true)]
+    public void AlternateTrackerHostsNeedTheirOwnExplicitProtectionRules(string alternate, bool configured, bool? isPrivate)
     {
-        var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.Ratio = 0;
-        ClientConfig.Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true, MinimumRatio = 1 }, Uri = "torrentleech.org", }];
-        var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.torrentleech.org/announce", Status = 2 }, new() { Url = "https://" + alternate + "/announce", Status = 1 } };
+        var torrent = AddTorrent(); torrent.IsPrivate = isPrivate; torrent.Ratio = 0;
+        var rules = ClientConfig.Trackers;
+        var protection = new ProtectionOverrideConfig { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true, MinimumRatio = 1 };
+        rules.Add(new() { Uri = "torrentleech.org", Protection = protection });
+        if (configured) rules.Add(new() { Uri = alternate, Protection = protection });
+        var trackers = new List<TorrentTracker>
+        {
+            new() { Url = "https://tracker.torrentleech.org/announce", Status = 2 },
+            new() { Url = "https://" + alternate + "/announce", Status = 2 }
+        };
         var decisions = _seeding.GetProtectionDecisions(torrent, trackers);
-        decisions.Count.Should().Be(alias ? 1 : 2);
-        decisions.Should().Contain(d => d.State == "protected");
+        decisions.Should().HaveCount(2).And.Contain(d => d.State == "protected");
+        if (!configured) decisions.Should().Contain(d =>
+            d.State == "unknown" && d.UnknownReason == "no-matching-tracker-rule");
         _seeding.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
         torrent.Ratio = 2;
-        if (alias) ObserveHnrThroughGrace(torrent, trackers);
-        _seeding.HnrAllowsDelete(torrent, trackers).Should().Be(alias);
+        ObserveHnrThroughGrace(torrent, trackers);
+        _seeding.HnrAllowsDelete(torrent, trackers).Should().Be(configured);
     }
 
     [Theory]
@@ -3006,7 +3015,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [Fact]
     public async Task ProtectionInspection_PersistsCompletedSnapshotsBeforeSlowFetchEnds()
     {
-        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { Policy = "onlyencodes" } }];
+        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 } }];
         var fast = AddTorrent("fast"); fast.IsPrivate = true; fast.State = "uploading";
         var slow = AddTorrent("slow", "other.mkv"); slow.IsPrivate = true; slow.State = "uploading";
         _client.Setup(c => c.GetTorrentTrackersAsync(fast.Hash, It.IsAny<CancellationToken>()))
@@ -3037,7 +3046,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var first = AddTorrent("first");
         var pending = AddTorrent("pending", "pending.mkv");
         pending.IsPrivate = true;
-        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { Policy = "onlyencodes" } }];
+        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 } }];
         _client.Setup(c => c.GetTorrentTrackersAsync(first.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
         _client.Setup(c => c.GetTorrentTrackersAsync(pending.Hash, It.IsAny<CancellationToken>()))
             .Returns(async (string _, CancellationToken ct) => { await Task.Delay(Timeout.Infinite, ct); return new List<TorrentTracker>(); });
@@ -3113,7 +3122,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public async Task ProtectionInspection_RetainsAllPoliciesForTheSameTracker()
     {
         var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.State = "uploading";
-        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { Policy = "onlyencodes" } }];
+        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 } }];
         _config.ArrInstances["Radarr-Movies"] = new()
         {
             Category = "movies",
@@ -3184,8 +3193,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public async Task FinalRemovalBoundary_RejectsPersistedClearanceFromBeforeAReset(string change)
     {
         var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.SeedingTime = 200000; torrent.CompletionOn = 1;
-        var policy = new TrackerProtectionConfig { Policy = "onlyencodes" };
-        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { Policy = policy.Policy } }];
+        var protection = new ProtectionOverrideConfig { CompletionMode = "time", FulfillmentHours = 168 };
+        var policy = protection.Resolve();
+        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = protection }];
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
         var fingerprint = "protection-v2:" + JsonConvert.SerializeObject(policy);
@@ -3241,7 +3251,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public async Task ProtectionInspectionRunsWithCleanupAndRecoveryDisabled()
     {
         ClientConfig.Maintenance.Enabled = false; ClientConfig.Maintenance.ErrorRecovery.Enabled = false;
-        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { Policy = "onlyencodes" } }];
+        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 } }];
         var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.State = "uploading";
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2, Msg = "" }]);
@@ -3286,7 +3296,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public void ArrProtectionFollowsSubcategoryOwnership()
     {
         ClientConfig.MatchSubcategories = true;
-        _config.ArrInstances["Radarr-Movies"] = new() { Category = "movies", Torrent = new() { Trackers = [new() { Uri = "https://tracker.example", Protection = new() { Policy = "onlyencodes" } }] } };
+        _config.ArrInstances["Radarr-Movies"] = new() { Category = "movies", Torrent = new() { Trackers = [new() { Uri = "https://tracker.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 } }] } };
         var torrent = AddTorrent(); torrent.Category = "movies/4k"; torrent.IsPrivate = true;
         _seeding.GetProtectionDecisions(torrent, [new() { Url = "https://tracker.example/announce", Status = 2, Msg = "" }])
             .Should().Contain(d => d.State == "protected");

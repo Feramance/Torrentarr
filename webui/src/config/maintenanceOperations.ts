@@ -126,8 +126,12 @@ export const maintenanceOperations: {
     group: "Storage",
     description:
       "Permanently delete reviewed recycled files after their retention period.",
-    paths: [],
-    essential: [],
+    paths: [
+      "RecycleBin.RetentionEnabled",
+      "RecycleBin.RetentionDays",
+      "RecycleBin.MaxFilesDeletedPerRun",
+    ],
+    essential: ["RecycleBin.RetentionEnabled", "RecycleBin.RetentionDays"],
   },
 ];
 

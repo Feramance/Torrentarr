@@ -53,7 +53,7 @@ public sealed class MaintenanceCompatibilityTests : IDisposable
             Tags = ['private', 'keep']
             [[{{section}}.Trackers]]
             URI = 'https://tracker.example'
-            Protection = { Policy = 'onlyencodes', AdditionalSeedHours = 7.0, AccountingGraceMinutes = 90 }
+            Protection = { CompletionMode = 'time', AdditionalSeedHours = 7.0, AccountingGraceMinutes = 90 }
             """);
         var loader = new ConfigurationLoader(ConfigPath);
         var config = loader.Load();

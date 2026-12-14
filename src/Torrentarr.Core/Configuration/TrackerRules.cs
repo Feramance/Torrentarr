@@ -22,9 +22,7 @@ public static class TrackerRules
         if (string.IsNullOrEmpty(address)) return "";
         if (!address.Contains("://", StringComparison.Ordinal)) address = "https://" + address;
         if (!Uri.TryCreate(address, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https" or "udp")) return "";
-        var host = uri.IdnHost.TrimEnd('.').ToLowerInvariant();
-        return host == "tleechreload.org" || host.EndsWith(".tleechreload.org", StringComparison.Ordinal)
-            ? host[..^"tleechreload.org".Length] + "torrentleech.org" : host;
+        return uri.IdnHost.TrimEnd('.').ToLowerInvariant();
     }
 
     public static bool HostMatches(string host, string configuredHost) =>

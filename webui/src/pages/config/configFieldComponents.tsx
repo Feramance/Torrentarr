@@ -653,7 +653,7 @@ export function FieldGroup({
               )
             }
           >
-            <option value="inherit">Use existing operation settings</option>
+            <option value="inherit">Inherit saved settings</option>
             <option value="enabled">Enabled</option>
             <option value="disabled">Disabled</option>
           </select>

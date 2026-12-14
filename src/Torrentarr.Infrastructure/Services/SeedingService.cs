@@ -323,7 +323,7 @@ public class SeedingService : ISeedingService
     /// <summary>
     /// Get the highest-priority matching tracker config for a torrent.
     /// Matches qBitrr's _get_tracker_config() exactly.
-    /// Supports subdomain/apex matching (e.g., tracker.torrentleech.org matches torrentleech.org config).
+    /// Supports subdomain/apex matching (e.g., announce.tracker.example matches tracker.example config).
     /// </summary>
     public async Task<TrackerConfig?> GetTrackerConfigAsync(TorrentInfo torrent, CancellationToken cancellationToken = default)
     {
@@ -441,14 +441,12 @@ public class SeedingService : ISeedingService
             {
                 if (observation.LastObserved is not { } last || now < last || now - last > maximumGap || torrent.Ratio < observation.ClientRatio)
                     observation.EligibleSince = null;
-                TrackerProtectionEvaluator.Observe(observation, torrent, healthy, now, maximumGap,
-                    batchedSeedCounter: policy.Policy == "onlyencodes");
+                TrackerProtectionEvaluator.Observe(observation, torrent, healthy, now, maximumGap);
                 observation.MaximumDownloadPercent = Math.Max(observation.MaximumDownloadPercent, peak.MaximumDownloadPercent);
                 observation.ClientRatio = torrent.Ratio;
                 observation.PolicyFingerprint = policyFingerprint;
                 var checking = TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, now, healthy, checkingRequirements: true, maximumDownloadPercent: peak.MaximumDownloadPercent);
-                observation.EligibleSince = checking.State == "eligible" && healthy
-                    && (policy.Policy != "onlyencodes" || observation.HealthySeeding) ? observation.EligibleSince ?? now : null;
+                observation.EligibleSince = checking.State == "eligible" && healthy ? observation.EligibleSince ?? now : null;
                 MaintenancePersistence.Write(_dbContext, key, observation);
                 transaction!.Commit();
             }

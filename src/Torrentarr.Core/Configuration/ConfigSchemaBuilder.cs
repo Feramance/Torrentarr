@@ -194,11 +194,11 @@ public static class ConfigSchemaBuilder
         Field("Maintenance.ExplicitCategories", "tags", "Explicit categories", Array.Empty<string>()),
         Field("Maintenance.ExcludedCategories", "tags", "Excluded categories", Array.Empty<string>()),
         Field("Maintenance.ExcludedTags", "tags", "Excluded tags", Array.Empty<string>()),
-        Field("Maintenance.Orphans.Enabled", "checkbox", "Enable orphan scan", false) with { description = "Recycles unreferenced files when recycling is enabled; otherwise permanently deletes them. Requires complete ownership inspection and local path mappings." },
+        Field("Maintenance.Orphans.Enabled", "checkbox", "Enable orphan scan", false) with { uiExpose = false, description = "Recycles unreferenced files when recycling is enabled; otherwise permanently deletes them. Requires complete ownership inspection and local path mappings." },
         Field("Maintenance.Orphans.MinimumAgeMinutes", "number", "Minimum orphan file age (minutes)", 1440, minimum: 0),
         Field("Maintenance.Orphans.MaxFilesPerRun", "number", "Maximum orphan files per run", 10, minimum: 0),
         Field("Maintenance.Orphans.ExcludePatterns", "tags", "Orphan exclusion patterns", Array.Empty<string>()),
-        Field("Maintenance.Hardlinks.Enabled", "checkbox", "Enable hardlink audit", false),
+        Field("Maintenance.Hardlinks.Enabled", "checkbox", "Enable hardlink audit", false) with { uiExpose = false },
         Field("Maintenance.Hardlinks.Tag", "text", "Missing hardlink tag", "noHL"),
         Field("Maintenance.Hardlinks.CountLinksInsideRoot", "checkbox", "Find links inside library roots", false) with { description = "Audit mapped library roots using filesystem identity. Requires Linux local filesystems; incomplete coverage preserves tags." },
         Field("Maintenance.Hardlinks.LibraryRoots", "tags", "Library roots", Array.Empty<string>()) with { description = "Local library roots, each matching an explicit path mapping." },
@@ -206,13 +206,13 @@ public static class ConfigSchemaBuilder
         Field("Maintenance.Hardlinks.MaxInspectedEntriesPerRun", "number", "Maximum library entries per audit", 10000, minimum: 1, maximum: 1000000),
         Field("Maintenance.Hardlinks.Categories", "tags", "Hardlink audit categories", Array.Empty<string>()),
         Field("Maintenance.Hardlinks.ExcludedTags", "tags", "Hardlink audit excluded tags", Array.Empty<string>()),
-        Field("Maintenance.AutomaticManagement.Enabled", "checkbox", "Enable automatic management", false) with { description = "Enables client automatic management, which may relocate content according to category paths." },
+        Field("Maintenance.AutomaticManagement.Enabled", "checkbox", "Enable automatic management", false) with { uiExpose = false, description = "Enables client automatic management, which may relocate content according to category paths." },
         Field("Maintenance.AutomaticManagement.IgnoredTags", "tags", "Automatic management ignored tags", Array.Empty<string>()),
         Field("Maintenance.AutomaticManagement.PrivateTag", "text", "Private torrent tag", "") with { description = "Blank disables private tagging. Existing tags are not automatically removed." },
         Field("Maintenance.AutomaticManagement.TrackerErrorTag", "text", "Tracker error tag", "issue") with { description = "Blank disables tracker-error tagging. Existing tags are not automatically removed." },
-        Field("Maintenance.Repair.Enabled", "checkbox", "Enable paused torrent repair", false) with { description = "Complete paused torrents are resumed, including intentionally paused torrents. Incomplete torrents are rechecked." },
+        Field("Maintenance.Repair.Enabled", "checkbox", "Enable paused torrent repair", false) with { uiExpose = false, description = "Complete paused torrents are resumed, including intentionally paused torrents. Incomplete torrents are rechecked." },
         Field("Maintenance.Repair.MaxPerRun", "number", "Maximum repairs per run", 10, minimum: 0),
-        Field("Maintenance.Unregistered.Enabled", "checkbox", "Enable unregistered cleanup", false),
+        Field("Maintenance.Unregistered.Enabled", "checkbox", "Enable unregistered cleanup", false) with { uiExpose = false },
         Field("Maintenance.Unregistered.GraceMinutes", "number", "Unregistered grace period (minutes)", 10, minimum: 0),
         Field("Maintenance.Unregistered.MaxPerTrackerPerRun", "number", "Maximum removals per tracker per run", 10, minimum: 0),
         Field("Maintenance.Unregistered.CompletedOnly", "checkbox", "Only clean up completed torrents", false),
@@ -221,7 +221,7 @@ public static class ConfigSchemaBuilder
             description = "Keep stopped incomplete torrents and their files. Pause active incomplete torrents only after a confirmed tracker rejection and protection clearance."
         },
         Field("Maintenance.Unregistered.Messages", "tags", "Unregistered tracker messages", new UnregisteredMaintenanceConfig().Messages.ToArray()),
-        Field("Maintenance.RecycleBin.Enabled", "checkbox", "Enable recycle bin and retention", false),
+        Field("Maintenance.RecycleBin.Enabled", "checkbox", "Use recycle bin for eligible files", false),
         Field("Maintenance.RecycleBin.Path", "text", "Recycle bin path", "") with { description = "Absolute path visible to Torrentarr. Blank uses .torrentarr-recycle inside the first mapped local root." },
         Field("Maintenance.RecycleBin.RetentionDays", "number", "Recycle retention (days)", 30, minimum: 0) with { description = "Expired recycle files are permanently deleted after this many days." },
         Field("Maintenance.RecycleBin.MaxTorrentMovesPerRun", "number", "Maximum torrent moves per run", 10, minimum: 0),
@@ -230,7 +230,7 @@ public static class ConfigSchemaBuilder
         Field("Maintenance.RecycleBin.ResumeDataPath", "text", "Resume data backup path", "") with { description = "Optional resume-data backup directory, used when the client supports export." },
         .. OperationPolicyFields(),
         .. RecoveryFields(),
-        Field("Maintenance.RecycleBin.RetentionEnabled", "checkbox", "Enable expired-file deletion", true) with { description = "Independent of recycle storage. Off preserves recycled files indefinitely." },
+        Field("Maintenance.RecycleBin.RetentionEnabled", "checkbox", "Allow deletion of expired recycle files", true) with { description = "Independent of recycle storage. Off preserves recycled files indefinitely." },
         Field("Maintenance.RecycleBin.MaxFilesDeletedPerRun", "number", "Maximum recycle files deleted per run", 100, minimum: 0),
         Field("Maintenance.Orphans.ScanRoots", "tags", "Orphan scan roots", Array.Empty<string>()) with { description = "Explicit local roots to scan. Each must match a path mapping. Blank disables filesystem scanning." },
         Field("Maintenance.Orphans.MaxInspectedFilesPerRun", "number", "Maximum files inspected per scan", 10000, minimum: 1),
@@ -264,7 +264,7 @@ public static class ConfigSchemaBuilder
         foreach (var operation in Enum.GetValues<Torrentarr.Core.Models.MaintenanceOperation>())
         {
             var prefix = "Maintenance.Operations." + operation + ".";
-            yield return Field(prefix + "Enabled", "checkbox", "Enable operation", false) with { description = "Explicit operation override. Existing configs without an override retain their legacy enablement." };
+            yield return Field(prefix + "Enabled", "checkbox", "Operation enablement", false) with { description = "Sets this tool’s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on." };
             yield return Field(prefix + "Scope", "select", "Operation scope", "inherit", options: ["inherit", "all", "managed", "explicit"]);
             yield return Field(prefix + "ExecutionMode", "select", "Execution mode", "manual", options: ["manual", "automatic"]) with { description = "Manual applies a reviewed preview once. Automatic runs on the saved schedule and remains enabled after restart." };
             yield return Field(prefix + "Schedule", "text", "Operation schedule (UTC)", MaintenancePolicies.SuggestedSchedule(operation)) with { description = "Five-field cron expression in UTC. Blank inherits the client schedule." };
@@ -276,7 +276,7 @@ public static class ConfigSchemaBuilder
     }
 
     private static IEnumerable<ConfigSchemaField> RecoveryFields() => [
-        Field("Maintenance.ErrorRecovery.Enabled", "checkbox", "Enable error recovery (legacy fallback)", false),
+        Field("Maintenance.ErrorRecovery.Enabled", "checkbox", "Enable error recovery (legacy fallback)", false) with { uiExpose = false },
         Field("Maintenance.ErrorRecovery.Outcome", "select", "Outcome after failed repair", "keep", options: ["keep", "recycle"]),
         Field("Maintenance.ErrorRecovery.States", "tags", "Client error states", new[] { "error", "missingFiles" }),
         Field("Maintenance.ErrorRecovery.MaxRepairAttempts", "number", "Repair attempts per incident", 1, minimum: 1),
@@ -290,12 +290,12 @@ public static class ConfigSchemaBuilder
     private static IEnumerable<ConfigSchemaField> ProtectionFields() => [
         Field("Enabled", "checkbox", "Enable Hit & Run protection", true),
         Field("CompletionMode", "select", "Completed torrent clearance", "or", options: ["time", "ratio", "and", "or"]),
-        Field("Policy", "select", "Tracker protection policy", "custom", options: ["custom", "torrentleech-power", "onlyencodes"]),
+        Field("Policy", "text", "Legacy policy marker", null) with { uiExpose = false, description = "Compatibility marker only. Omit it or use custom; named presets are not supported." },
         Field("MinimumSeedHours", "number", "Minimum completed seed time (hours)", 48, minimum: 0, maximum: 876000),
         Field("MinimumRatio", "number", "Minimum ratio", 1.0, minimum: 0),
-        Field("AllowClientRatioClearance", "checkbox", "Allow client-estimated ratio clearance", false) with { description = "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio." },
+        Field("AllowClientRatioClearance", "checkbox", "Allow client-estimated ratio clearance", false) with { description = "Off by default: a client ratio does not prove tracker credit." },
         Field("DownloadThresholdPercent", "number", "Download obligation threshold (%)", 10, minimum: 0, maximum: 100),
-        Field("FulfillmentHours", "number", "Fulfillment window (hours)", null, minimum: 1, maximum: 876000) with { description = "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection." },
+        Field("FulfillmentHours", "number", "Fulfillment window (hours)", null, minimum: 1, maximum: 876000) with { description = "Blank means no deadline. A missed deadline never clears protection." },
         Field("DeadlineStart", "select", "Deadline starts at", "added", options: ["added", "completed"]),
         Field("AdditionalSeedHours", "number", "Extra seed-time margin (hours)", 6, minimum: 0, maximum: 876000),
         Field("AccountingGraceMinutes", "number", "Accounting grace (minutes)", 60, minimum: 0, maximum: 52560000),

@@ -4,7 +4,14 @@ import type { MaintenanceSection } from "../config/settingsSections";
 import { BreakdownBar } from "../components/Statistics";
 import { CopyButton } from "../components/CopyButton";
 import { requestNavigateTab } from "../utils/navigateTab";
-import { useCallback, useEffect, useRef, useState, type JSX } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type JSX,
+} from "react";
 import equal from "fast-deep-equal";
 import { get, set } from "lodash-es";
 import {
@@ -38,6 +45,7 @@ import { useInterval } from "../hooks/useInterval";
 import { FieldGroup } from "./config/configFieldComponents";
 import { SettingsCardStatus } from "./config/ConfigOverviewCard";
 import { configureConfigFields, getClientFields } from "./config/configFields";
+import { maintenanceSharedGroups } from "./config/configGroups";
 import {
   buildSectionChanges,
   focusFirstValidationError,
@@ -484,30 +492,11 @@ export function MaintenanceView({
                   saved schedule, including after restart. Saving enables future
                   scheduled runs and never executes a tool immediately.
                 </p>
-                {renderFields(
-                  shared.filter((field) =>
-                    ["Enabled", "Scope", "PathMappings"].includes(
-                      field.path?.[1] ?? "",
-                    ),
-                  ),
-                  "Shared configuration",
-                )}
-                {renderFields(
-                  shared.filter((field) => field.path?.[1] === "RecycleBin"),
-                  "Recycle bin",
-                )}
-                {renderFields(
-                  shared.filter(
-                    (field) =>
-                      ![
-                        "Enabled",
-                        "Scope",
-                        "PathMappings",
-                        "RecycleBin",
-                      ].includes(field.path?.[1] ?? ""),
-                  ),
-                  "Advanced",
-                )}
+                {maintenanceSharedGroups(shared).map((group) => (
+                  <Fragment key={group.title}>
+                    {renderFields(group.fields, group.title)}
+                  </Fragment>
+                ))}
               </div>
             )}
             {maintenanceCategories

@@ -323,6 +323,47 @@ it("assigns every schema field to exactly one tool or shared settings", () => {
       ).toHaveLength(1);
   }
 });
+it("edits one canonical operation control without changing the saved fallback", async () => {
+  set(document, "TorrentClient.one.Maintenance.ErrorRecovery.Enabled", true);
+  set(
+    document,
+    "TorrentClient.one.Maintenance.Operations.ErrorRecovery.Enabled",
+    null,
+  );
+  show();
+  await loaded();
+  const recovery = within(openTool("Error recovery"));
+  const enablement = recovery.getByRole("combobox", {
+    name: "Operation enablement",
+  });
+  expect(enablement).toHaveValue("inherit");
+  expect(
+    recovery.queryByLabelText("Enable error recovery (legacy fallback)"),
+  ).toBeNull();
+
+  fireEvent.change(enablement, { target: { value: "disabled" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() =>
+    expect(api.updateConfig).toHaveBeenCalledWith({
+      changes: {
+        "TorrentClient.one.Maintenance.Operations.ErrorRecovery.Enabled": false,
+      },
+    }),
+  );
+  expect(api.previewMaintenance).not.toHaveBeenCalled();
+});
+it("keeps retention controls with the retention tool rather than shared settings", async () => {
+  show();
+  await loaded();
+  expect(screen.queryByLabelText("Recycle retention (days)")).toBeNull();
+
+  const retention = within(openTool("Recycle-bin retention"));
+  expect(retention.getByLabelText("Recycle retention (days)")).toBeVisible();
+  expect(
+    retention.getByLabelText("Allow deletion of expired recycle files"),
+  ).toBeVisible();
+});
 it("checks only the selected tool and applies a reviewed preview once", async () => {
   show();
   await loaded();

@@ -18,21 +18,20 @@ function trackerProtectionSummary(
   if (!policy || typeof policy !== "object") return undefined;
   if (policy.Enabled === false)
     return "Protection is explicitly disabled here. Other applicable tracker obligations still apply.";
-  const preset = String(policy.Policy ?? "custom");
-  const hours =
-    preset === "onlyencodes"
-      ? 48
-      : preset === "torrentleech-power"
-        ? 192
-        : Number(policy.MinimumSeedHours ?? 48);
-  return (
-    `- **${name}** — ${preset} protection: ${hours} mandatory completed seed hours, ${Number(policy.AdditionalSeedHours ?? 6)} extra hours and ${Number(policy?.AccountingGraceMinutes ?? 60)} minutes of accounting grace. ` +
-    (preset === "onlyencodes"
-      ? "Ratio never replaces mandatory time. The default 168-hour warning deadline awaits confirmation. "
+  const mode = policy.CompletionMode ?? "or";
+  const time =
+    mode === "ratio"
+      ? ""
+      : `Minimum completed seed time: ${Number(policy.MinimumSeedHours ?? 48)} hours plus ${Number(policy.AdditionalSeedHours ?? 6)} extra hours. `;
+  const ratio =
+    mode === "time"
+      ? "Ratio never replaces required seeding time. "
       : policy.AllowClientRatioClearance
         ? "Client-estimated ratio clearance is explicitly enabled; it cannot guarantee tracker credit. "
-        : "Client-ratio-only clearance is disabled. ") +
-    `Incomplete torrents at or above ${preset === "custom" ? Number(policy.DownloadThresholdPercent ?? 10) : 10}% are always preserved. Completed clearance uses ${policy.CompletionMode ?? "or"} requirements. Unknown obligations remain protected. Every applicable tracker must clear; a missed deadline never permits removal.`
+        : "Client-ratio-only clearance is disabled. ";
+  return (
+    `- **${name}** — Configured protection. Completed clearance: ${mode}. ${time}${ratio}` +
+    `Accounting grace: ${Number(policy.AccountingGraceMinutes ?? 60)} minutes. Incomplete torrents at or above ${Number(policy.DownloadThresholdPercent ?? 10)}% are always preserved. Unknown obligations remain protected. Every applicable tracker must clear; a missed deadline never permits removal.`
   );
 }
 
