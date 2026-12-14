@@ -211,7 +211,7 @@ public static class OperationalIssueEndpoints
                     });
                 var total = await grouped.CountAsync(ct);
                 var groups = await grouped.OrderBy(g => g.severity == "error" ? 0 : 1).ThenByDescending(g => g.lastObserved)
-                    .Skip((int)Math.Min((long)currentPage * pageSize, int.MaxValue)).Take(pageSize).ToListAsync(ct);
+                    .Skip(Pagination.Offset(currentPage, pageSize)).Take(pageSize).ToListAsync(ct);
                 var items = new List<object>();
                 var subjects = new List<OperationalIssue>();
                 foreach (var group in groups)
@@ -271,7 +271,7 @@ public static class OperationalIssueEndpoints
                 }).Where(i => i.Category == issue.Category && i.Code == issue.Code && i.ArrInstance == issue.ArrInstance && i.ClientInstance == issue.ClientInstance);
                 query = ApplyFilters(query, category, severity, instance, q);
                 var current = Math.Max(0, page ?? 0); var size = Math.Clamp(page_size ?? 50, 1, 100);
-                var items = await query.OrderBy(i => i.ResolvedAt != null).ThenByDescending(i => i.LastObserved).ThenBy(i => i.Id).Skip((int)Math.Min((long)current * size, int.MaxValue)).Take(size).ToListAsync(ct);
+                var items = await query.OrderBy(i => i.ResolvedAt != null).ThenByDescending(i => i.LastObserved).ThenBy(i => i.Id).Skip(Pagination.Offset(current, size)).Take(size).ToListAsync(ct);
                 await DescribeSubjectsAsync(items, services, ct);
                 return Results.Ok(new { available = true, total = await query.CountAsync(ct), items, page = current, pageSize = size });
             }
