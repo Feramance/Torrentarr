@@ -62,7 +62,7 @@ public class TagAssignmentConcurrencyTests
         try
         {
             var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
-                .UseSqlite("Data Source=" + Path.Combine(directory, "test.db")).Options;
+                .UseSqlite("Data Source=" + Path.Combine(directory, "test.db") + ";Pooling=False").Options;
             await using var first = new TorrentarrDbContext(options);
             await using var second = new TorrentarrDbContext(options);
             await first.Database.EnsureCreatedAsync();

@@ -291,7 +291,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         try
         {
             var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
-                .UseSqlite($"Data Source={Path.Combine(directory.FullName, "torrentarr.db")}").Options;
+                .UseSqlite($"Data Source={Path.Combine(directory.FullName, "torrentarr.db")};Pooling=False").Options;
             using var host = new TorrentarrDbContext(options);
             using var worker = new TorrentarrDbContext(options);
             host.Database.EnsureCreated();
@@ -322,7 +322,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         try
         {
             var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
-                .UseSqlite($"Data Source={Path.Combine(directory.FullName, "torrentarr.db")}").Options;
+                .UseSqlite($"Data Source={Path.Combine(directory.FullName, "torrentarr.db")};Pooling=False").Options;
             using var db = new TorrentarrDbContext(options);
             using var worker = new TorrentarrDbContext(options);
             db.Database.EnsureCreated();
