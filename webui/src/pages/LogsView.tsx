@@ -156,6 +156,8 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
   /** Generation of the loaded JSON tail; zero while replacing the window. */
   const [tailReady, setTailReady] = useState(0);
 
+  const listGeneration = useRef(0);
+  const followRef = useRef(follow);
   const followStreamRef = useRef<string | null>("all");
   const linesRef = useRef<string[]>([]);
   const headBytesRef = useRef(0);
@@ -202,6 +204,10 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
     selectedRef.current = selected;
     windowEpoch.current++;
   }
+
+  useEffect(() => {
+    followRef.current = follow;
+  }, [follow]);
 
   useEffect(() => {
     liveUpdatesRef.current = liveUpdates;
@@ -273,39 +279,50 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
   );
 
   const loadList = useCallback(async (background = false) => {
+    const generation = ++listGeneration.current;
     if (!background) setLoadingList(true);
     try {
       const data = await getLogs();
+      if (generation !== listGeneration.current) return;
       const list = (data.files ?? []).map((file) =>
         typeof file === "string" ? file : file.name,
       );
       setFiles(list);
       setListError("");
       if (list.length) {
+        const aggregate = newestAggregate(list);
+        const stream = followStreamRef.current;
+        const canFollow =
+          liveUpdatesRef.current &&
+          activeRef.current &&
+          offsetFromEndRef.current === 0 &&
+          (!background || followRef.current);
         setSelected((prev) => {
-          const aggregate = newestAggregate(list);
-          const stream = followStreamRef.current;
           const latest =
             stream === "all"
               ? aggregate
               : stream
                 ? newestStreamLog(list, stream)
                 : undefined;
-          if (latest) return latest;
+          if (latest && (!prev || canFollow)) return latest;
           if (prev && list.includes(prev)) {
             return prev;
           }
           return (
-            aggregate ?? list.find((file) => file === "All.log") ?? list[0]
+            latest ??
+            aggregate ??
+            list.find((file) => file === "All.log") ??
+            list[0]
           );
         });
       } else {
         setSelected("");
       }
     } catch (error) {
-      setListError(describeError(error, "Failed to refresh log list"));
+      if (generation === listGeneration.current)
+        setListError(describeError(error, "Failed to refresh log list"));
     } finally {
-      if (!background) setLoadingList(false);
+      if (generation === listGeneration.current) setLoadingList(false);
     }
   }, []);
 
@@ -703,8 +720,10 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
       const distanceFromBottom =
         args.scrollHeight - args.scrollTop - args.clientHeight;
       if (distanceFromBottom > 80) {
+        followRef.current = false;
         if (follow) setFollow(false);
       } else if (distanceFromBottom <= 24) {
+        followRef.current = true;
         if (!follow) setFollow(true);
       }
     },

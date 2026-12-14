@@ -16,11 +16,22 @@ vi.mock("@melloware/react-logviewer", () => ({
   LazyLog: ({
     text,
     scrollToLine,
+    onScroll,
   }: {
     text: string;
     scrollToLine?: number;
+    onScroll?: (
+      metrics: Pick<
+        HTMLDivElement,
+        "scrollTop" | "scrollHeight" | "clientHeight"
+      >,
+    ) => void;
   }) => (
-    <div data-testid="lazy-log" data-scroll-to={scrollToLine}>
+    <div
+      data-testid="lazy-log"
+      data-scroll-to={scrollToLine}
+      onScroll={(event) => onScroll?.(event.currentTarget)}
+    >
       <input
         className="react-lazylog-searchbar-input"
         aria-label="Search Log"
@@ -527,6 +538,130 @@ it("preserves an explicitly selected historical log during rollover", async () =
     expect.anything(),
   );
 });
+
+it.each(["success", "failure"] as const)(
+  "ignores an older log list %s after a newer refresh",
+  async (oldOutcome) => {
+    vi.useFakeTimers();
+    try {
+      const current = "all-20261030.log";
+      const newest = "all-20261031.log";
+      const stale = "all-20261029.log";
+      const getLogs = vi.mocked(api.getLogs);
+      getLogs.mockResolvedValue({ files: [current] });
+      view();
+      await act(async () => vi.advanceTimersByTimeAsync(100));
+
+      let finishOld!: () => void;
+      getLogs.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            finishOld = () =>
+              oldOutcome === "success"
+                ? resolve({ files: [stale] })
+                : reject(new Error("obsolete failure"));
+          }),
+      );
+      await act(async () => vi.advanceTimersByTimeAsync(15100));
+      expect(getLogs).toHaveBeenCalledTimes(2);
+
+      getLogs.mockResolvedValue({ files: [newest, current] });
+      fireEvent.click(screen.getByRole("button", { name: "More" }));
+      fireEvent.click(
+        screen.getByRole("menuitem", { name: "Reload file list" }),
+      );
+      await act(async () => vi.advanceTimersByTimeAsync(100));
+      await act(async () => vi.advanceTimersByTimeAsync(100));
+      expect(api.getLogTailJson).toHaveBeenLastCalledWith(
+        newest,
+        expect.anything(),
+      );
+
+      await act(async () => {
+        finishOld();
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(api.getLogTailJson).toHaveBeenLastCalledWith(
+        newest,
+        expect.anything(),
+      );
+      expect(screen.queryByText(/obsolete failure/)).not.toBeInTheDocument();
+      fireEvent.keyDown(screen.getByRole("combobox"), { key: "ArrowDown" });
+      expect(
+        screen.getByRole("option", { name: "All logs · 2026-10-31" }),
+      ).toBeVisible();
+      expect(
+        screen.queryByRole("option", { name: "All logs · 2026-10-29" }),
+      ).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each(["pause", "scroll"] as const)(
+  "preserves the selected file on %s while rollover discovery is in flight",
+  async (action) => {
+    vi.useFakeTimers();
+    try {
+      const current = "all-20261030.log";
+      const newest = "all-20261031.log";
+      const getLogs = vi.mocked(api.getLogs);
+      getLogs.mockResolvedValue({ files: [current] });
+      view();
+      await act(async () => vi.advanceTimersByTimeAsync(100));
+
+      let finish!: () => void;
+      getLogs.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = () => resolve({ files: [newest, current] });
+          }),
+      );
+      await act(async () => vi.advanceTimersByTimeAsync(15100));
+      expect(getLogs).toHaveBeenCalledTimes(2);
+      if (action === "pause") {
+        fireEvent.click(screen.getByRole("switch", { name: "Live" }));
+      } else {
+        const viewer = screen.getByTestId("lazy-log");
+        Object.defineProperty(viewer, "scrollHeight", { value: 1000 });
+        Object.defineProperty(viewer, "clientHeight", { value: 200 });
+        fireEvent.scroll(viewer, { target: { scrollTop: 500 } });
+        expect(
+          screen.getByRole("button", { name: "Jump to latest" }),
+        ).toBeVisible();
+      }
+
+      await act(async () => {
+        finish();
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(api.getLogTailJson).toHaveBeenLastCalledWith(
+        current,
+        expect.anything(),
+      );
+      fireEvent.keyDown(screen.getByRole("combobox"), { key: "ArrowDown" });
+      expect(
+        screen.getByRole("option", { name: "All logs · 2026-10-31" }),
+      ).toBeVisible();
+
+      fireEvent.click(
+        action === "pause"
+          ? screen.getByRole("switch", { name: "Live" })
+          : screen.getByRole("button", { name: "Jump to latest" }),
+      );
+      getLogs.mockResolvedValue({ files: [newest, current] });
+      await act(async () => vi.advanceTimersByTimeAsync(15100));
+      await act(async () => vi.advanceTimersByTimeAsync(100));
+      expect(api.getLogTailJson).toHaveBeenLastCalledWith(
+        newest,
+        expect.anything(),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 it("shows a retryable failure and keeps the loaded lines during background rollover discovery", async () => {
   vi.useFakeTimers();
