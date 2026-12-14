@@ -4525,19 +4525,12 @@ li.config-value-row {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
-  align-items: center;
+  align-items: flex-end;
   flex-shrink: 0;
 }
 
-.logs-search-input {
-  flex: 1 1 200px;
-  min-width: 160px;
-  padding: 6px 10px;
-  border-radius: 4px;
-  border: 1px solid var(--border, #2a2f36);
-  background: var(--input-bg, transparent);
-  color: inherit;
-  font-size: 13px;
+.logs-search-bar > .field {
+  margin-bottom: 0;
 }
 
 .logs-search-results {
@@ -4630,7 +4623,8 @@ li.config-value-row {
 
 .logs-viewer__lazy {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr);
   flex: 1;
   min-height: 0;
 }
@@ -4660,6 +4654,8 @@ li.config-value-row {
 }
 
 .logs-viewer__lazy .react-lazylog {
+  /* The search toolbar has its own grid row, so the list fills its entire row. */
+  height: 100% !important;
   background: var(--surface-sunken);
   color: var(--on-surface);
 }
@@ -7442,12 +7438,12 @@ select,
 }
 .history-table {
   width: 100%;
-  min-width: 930px;
+  min-width: 976px;
   table-layout: fixed;
   border-collapse: collapse;
 }
 .history-col-time {
-  width: 108px;
+  width: 154px;
 }
 .history-col-worker {
   width: 130px;
@@ -7561,6 +7557,11 @@ select,
 .history-time {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.history-time > time {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .history-table > thead > tr > .history-row-actions,
 .history-table > tbody > tr > .history-row-actions {
@@ -7844,12 +7845,6 @@ select,
   flex-direction: column;
   align-items: flex-end;
   gap: 8px;
-}
-.logs-search-bar {
-  align-items: flex-end;
-}
-.logs-search-input {
-  width: 100%;
 }
 .result-disclosure:focus-visible {
   outline: 2px solid var(--accent);

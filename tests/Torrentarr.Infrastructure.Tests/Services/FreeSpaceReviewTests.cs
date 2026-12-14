@@ -104,6 +104,8 @@ public sealed class FreeSpaceReviewTests : IDisposable
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent with { Tags = tags });
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(torrents.ToList());
+        client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string hash, CancellationToken _) => torrents.FirstOrDefault(t => t.Hash == hash));
         client.Setup(c => c.GetTagsAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
         client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
@@ -114,6 +116,67 @@ public sealed class FreeSpaceReviewTests : IDisposable
         return client;
     }
     private FreeSpaceService Service() => new(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db);
+
+    [Fact]
+    public void FreeSpaceAndStallActionsCannotHoldTheSameDatabaseLock()
+    {
+        var directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={Path.Combine(directory.FullName, "torrentarr.db")}").Options;
+            using var host = new TorrentarrDbContext(options);
+            using var worker = new TorrentarrDbContext(options);
+            var torrent = new TorrentInfo { ClientInstanceId = "qBit", Hash = "abc" };
+            var workerTorrent = new TorrentInfo { ClientInstanceId = "QBIT", Hash = "ABC" };
+            Assert.True(FreeSpacePauseGuard.TryEnter(host, torrent, out var hostLease));
+            using (hostLease)
+                Assert.False(FreeSpacePauseGuard.TryEnter(worker, workerTorrent, out _));
+            Assert.True(FreeSpacePauseGuard.TryEnter(worker, workerTorrent, out var workerLease));
+            workerLease?.Dispose();
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public async Task FreeSpaceRetainsOwnershipDuringAStaleStallAndRecordsTheResume(bool tags, bool manualResume)
+    {
+        var torrent = new TorrentInfo { Hash = "abc", State = "stalledDL", Category = "movies", AmountLeft = 1, AddedOn = 1 };
+        var client = Client("named", tags, torrent);
+        SetLimit(long.MaxValue.ToString());
+        (await Pause()).Should().BeTrue();
+
+        SetLimit("1");
+        (await Resume()).Should().BeFalse();
+        FreeSpacePauseGuard.Read(_db, torrent).Owned.Should().BeTrue();
+
+        torrent.State = "stoppedDL";
+        if (manualResume)
+        {
+            SetLimit(long.MaxValue.ToString());
+            (await Resume()).Should().BeFalse();
+            FreeSpacePauseGuard.Read(_db, torrent).PauseObserved.Should().BeTrue();
+            torrent.State = "stalledDL";
+            SetLimit("1");
+        }
+        (await Resume()).Should().Be(!manualResume);
+        if (!manualResume)
+        {
+            FreeSpacePauseGuard.Read(_db, torrent).Owned.Should().BeTrue();
+            torrent.State = "stalledDL";
+            (await Resume()).Should().BeFalse();
+        }
+        var claim = FreeSpacePauseGuard.Read(_db, torrent);
+        claim.Owned.Should().BeFalse();
+        claim.ResumedAt.Should().BeGreaterThan(torrent.AddedOn);
+        FreeSpacePauseGuard.IsOwnedOrMarked(_db, torrent).Should().BeFalse();
+        client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()),
+            manualResume ? Times.Never() : Times.Once());
+    }
 
     private void SetLimit(string limit)
     {

@@ -82,6 +82,8 @@ public partial class ArrImportService
             if (!SameParkingPayload(expected, current) || !SeedingService.SameRemovalCandidate(expected, current!)
                 || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current!))
                 throw new IOException("The source torrent, its ownership, or its payload changed.");
+            if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current!))
+                throw new IOException("Free-space protection is holding the failed-category move.");
             if (_seedingService == null || !await _seedingService.HnrAllowsDeleteAsync(current!, "failed torrent parking", token))
                 throw new IOException("HnR obligations must clear before moving a torrent out of its monitored category.");
             var categories = await client.GetCategoriesAsync(token);
@@ -130,7 +132,7 @@ public partial class ArrImportService
             // Re-read after recording the intent. A manually managed torrent retains its storage path on category change.
             current = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
             if (!SameParkingPayload(expected, current) || current!.Category != receipt.Source
-                || !SeedingService.SameRemovalCandidate(expected, current))
+                || !SeedingService.SameRemovalCandidate(expected, current) || FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current))
                 throw new IOException("The torrent changed before the category update.");
             if (_seedingService == null || !await _seedingService.HnrAllowsDeleteAsync(current!, "failed torrent parking", token))
                 throw new IOException("HnR clearance changed before the category update; preserving the source category.");
@@ -183,6 +185,8 @@ public partial class ArrImportService
                 var receipt = FailedTorrentReceipt.Parse(row.Data);
                 var current = await ReadParkingTorrentAsync(clientId, hash, budget.Token);
                 if (current?.IsAutomationExcluded() == true || receipt.Stage == "moving" && current?.Category == receipt.Source) continue;
+                if (current == null || !FreeSpacePauseGuard.TryEnter(_dbContext, current, out var pauseLease)) continue;
+                using var locked = pauseLease;
                 using var queue = OpenParkingQueue(arr);
                 await FinishParkingAsync(instance, arr, clientId, hash, receipt, queue, budget.Token);
             }
@@ -210,7 +214,7 @@ public partial class ArrImportService
             ContentPath = receipt.ContentPath
         };
         var current = await ReadParkingTorrentAsync(clientId, hash, ct);
-        if (current?.IsAutomationExcluded() == true) return;
+        if (current != null && (current.IsAutomationExcluded() || FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current))) return;
         var settings = _config.GetTorrentClient(clientId);
         if (!SameParkingPayload(expected, current) || current!.Category != receipt.Destination
             || settings == null || ParkingClientIdentity(settings) != receipt.ClientHost
@@ -235,7 +239,8 @@ public partial class ArrImportService
         }
         while (true)
         {
-            var matches = await ReadOwnedQueueRowsAsync(queue, current, removed: false, ct);
+            var (matches, liveTorrent, _) = await ReadOwnedQueueAsync(queue, current, removed: false, ct);
+            if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, liveTorrent!)) return;
             if (receipt.QueueEvidence == null || matches.Any(row =>
                 !receipt.QueueEvidence.TryGetValue(row.Id, out var savedRow) || savedRow != QueueRowEvidence(row)))
                 throw new IOException("Arr queue identity could not be verified after the move.");

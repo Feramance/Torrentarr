@@ -11,10 +11,10 @@ public sealed class DownloadStallTracker
     private readonly ConcurrentDictionary<(string Client, string Hash), Observation> _observations = new();
 
     internal (long Seconds, bool Progress) Observe(TorrentInfo torrent, bool stalled, long now,
-        int gapSeconds, long configRevision)
+        int gapSeconds, long configRevision, long resumedAt = 0)
     {
         var key = (torrent.ClientInstanceId.ToUpperInvariant(), torrent.Hash.ToUpperInvariant());
-        if (!stalled || torrent.AddedOn <= 0)
+        if (!stalled || torrent.AddedOn <= 0 || now <= resumedAt)
         {
             _observations.TryRemove(key, out _);
             return (0, false);
@@ -27,7 +27,7 @@ public sealed class DownloadStallTracker
         {
             var continuous = previous.ConfigRevision == configRevision && previous.Category == next.Category
                 && previous.AddedOn == next.AddedOn && previous.State == next.State
-                && now >= previous.Seen && now - previous.Seen <= gapSeconds;
+                && previous.Since > resumedAt && now >= previous.Seen && now - previous.Seen <= gapSeconds;
             progress = continuous && next.Downloaded > previous.Downloaded
                 && next.AmountLeft >= 0 && next.AmountLeft < previous.AmountLeft;
             if (!continuous || progress || next.Downloaded < previous.Downloaded || next.AmountLeft > previous.AmountLeft)

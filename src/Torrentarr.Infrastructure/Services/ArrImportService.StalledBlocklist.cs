@@ -42,7 +42,7 @@ public partial class ArrImportService
 
             using var queue = OpenParkingQueue(arr, allowSeriesFallback: true);
             var (rows, current, otherRows) = await ReadOwnedQueueAsync(queue, torrent, removed: false, ct);
-            await VerifyQueueBlocklistStateAsync(torrent, arr, current!, requireStall, ct);
+            VerifyQueueBlocklistState(torrent, arr, current!, requireStall);
             var endpoint = ParkingClientIdentity(_config.GetTorrentClient(torrent.ClientInstanceId)!);
             if (rows.Length == 0)
             {
@@ -78,6 +78,8 @@ public partial class ArrImportService
             using var configuration = _config.BeginOperation();
             using var processing = ConfigMutationGuard.EnterProcessing();
             if (_config.Revision != _config.LatestRevision) return;
+            if (!FreeSpacePauseGuard.TryEnter(_dbContext, torrent, out var pauseLease)) return;
+            using var locked = pauseLease;
             var raw = await ReadParkingReceiptAsync(key, ct);
             var action = raw == null ? null : JsonConvert.DeserializeObject<StalledQueueAction>(raw);
             if (action == null || action.AddedOn != torrent.AddedOn || action.Stage == "done") return;
@@ -104,7 +106,7 @@ public partial class ArrImportService
             while (true)
             {
                 var (rows, current, _) = await ReadOwnedQueueAsync(queue, torrent, removed, ct);
-                if (!removed) await VerifyQueueBlocklistStateAsync(torrent, arr, current!, action.RequireStall, ct);
+                if (!removed) VerifyQueueBlocklistState(torrent, arr, current!, action.RequireStall);
                 if (action.InFlightRow.HasValue)
                     throw new IOException("An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.");
                 var confirmed = action.ConfirmedRows ?? [];
@@ -256,15 +258,15 @@ public partial class ArrImportService
         return (owned, current, owned.Length != queueRows.Length);
     }
 
-    private async Task VerifyQueueBlocklistStateAsync(TorrentInfo expected, ArrInstanceConfig arr, TorrentInfo current,
-        bool requireStall, CancellationToken ct)
+    private void VerifyQueueBlocklistState(TorrentInfo expected, ArrInstanceConfig arr, TorrentInfo current, bool requireStall)
     {
         if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current))
             throw new IOException("The torrent moved outside the verified Arr category.");
-        if (requireStall && !TorrentProcessor.HasExplicitStalledState(current) && !TorrentProcessor.AvailabilityIndicatesStall(current, arr)
-            || TorrentTags.Has(current.Tags, TorrentTags.FreeSpacePaused)
-            || await _dbContext.TorrentLibrary.AsNoTracking().AnyAsync(row =>
-                row.QbitInstance == expected.ClientInstanceId && row.Hash == current.Hash && row.FreeSpacePaused, ct))
+        var pause = FreeSpacePauseGuard.Read(_dbContext, current);
+        var scanInterval = _config.GetTorrentClient(expected.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30;
+        if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current, pause)
+            || requireStall && (!FreeSpacePauseGuard.StallObservationIsCurrent(expected, pause, scanInterval)
+                || !TorrentProcessor.HasExplicitStalledState(current) && !TorrentProcessor.AvailabilityIndicatesStall(current, arr)))
             throw new IOException("The torrent recovered or was paused for free space.");
     }
 

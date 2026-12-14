@@ -132,4 +132,10 @@ internal sealed record TrackerIssueObservation(string Key, TorrentAutomationIssu
 internal sealed class ScanCursor { public string Position { get; set; } = ""; }
 internal sealed class TagOwnership { public bool Owned { get; set; } public long AddedOn { get; set; } }
 
-internal sealed class PauseOwnership { public bool Owned { get; set; } public long AddedOn { get; set; } }
+internal sealed class PauseOwnership
+{
+    public bool Owned { get; set; }
+    public long AddedOn { get; set; }
+    public bool PauseObserved { get; set; }
+    public long ResumedAt { get; set; }
+}

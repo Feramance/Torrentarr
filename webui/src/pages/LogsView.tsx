@@ -919,7 +919,6 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
             <label className="field toolbar-search">
               Search file
               <input
-                className="logs-search-input"
                 type="search"
                 placeholder="Search log file on server…"
                 title="Server-side search across the selected log file (and rotated files if enabled). Use the viewer's find control to search loaded lines only."
@@ -1058,13 +1057,6 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
                 extraLines={1}
                 scrollToLine={pendingScrollLine ?? undefined}
                 onScroll={handleScroll}
-                style={{
-                  height: "100%",
-                  fontFamily:
-                    '"Cascadia Code", "Fira Code", "Consolas", "Monaco", monospace',
-                  fontSize: "13px",
-                  lineHeight: "1.5",
-                }}
               />
             </div>
           ) : (

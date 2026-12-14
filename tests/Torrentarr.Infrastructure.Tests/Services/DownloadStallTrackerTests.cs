@@ -7,6 +7,17 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public sealed class DownloadStallTrackerTests
 {
     [Fact]
+    public void ResumeRestartsTheWindowEvenIfNoWorkerObservedThePause()
+    {
+        var tracker = new DownloadStallTracker();
+        var torrent = new TorrentInfo { Hash = "payload", AddedOn = 10, State = "stalledDL" };
+        tracker.Observe(torrent, true, 100, 60, 1);
+        Assert.Equal(30, tracker.Observe(torrent, true, 130, 60, 1).Seconds);
+        Assert.Equal(0, tracker.Observe(torrent, true, 160, 60, 1, resumedAt: 145).Seconds);
+        Assert.Equal(30, tracker.Observe(torrent, true, 190, 60, 1, resumedAt: 145).Seconds);
+    }
+
+    [Fact]
     public void MetadataTransitionClearsTheWindowAndSustainedMetadataReachesItsThreshold()
     {
         var tracker = new DownloadStallTracker();

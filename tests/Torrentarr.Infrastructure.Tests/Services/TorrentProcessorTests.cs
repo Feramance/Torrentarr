@@ -220,16 +220,18 @@ public sealed class TorrentProcessorTests : IDisposable
     }
 
     [Theory]
-    [InlineData(-1, true, true, false, false, 1)]
-    [InlineData(15, true, true, false, false, 1)]
-    [InlineData(15, true, false, false, false, 0)]
-    [InlineData(15, false, true, false, false, 0)]
-    [InlineData(0, true, true, true, false, 1)]
-    [InlineData(0, true, true, false, false, 0)]
-    [InlineData(0, false, true, true, false, 1)]
-    [InlineData(0, true, true, true, true, 0)]
+    [InlineData(-1, true, true, false, false, false, 1)]
+    [InlineData(15, true, true, false, false, false, 1)]
+    [InlineData(15, true, false, false, false, false, 0)]
+    [InlineData(15, false, true, false, false, false, 0)]
+    [InlineData(0, true, true, true, false, false, 1)]
+    [InlineData(0, true, true, false, false, false, 0)]
+    [InlineData(0, false, true, true, false, false, 1)]
+    [InlineData(0, true, true, true, true, false, 0)]
+    [InlineData(15, true, true, false, false, true, 0)]
+    [InlineData(0, true, true, true, false, true, 0)]
     public async Task StalledBlocklistingOccursDuringGraceOrAfterConfirmedRemoval(
-        int delay, bool early, bool isStalled, bool removed, bool recovers, int expected)
+        int delay, bool early, bool isStalled, bool removed, bool recovers, bool freeSpaceOwned, int expected)
     {
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         var config = new TorrentarrConfig { Settings = { Tagless = true } };
@@ -252,6 +254,9 @@ public sealed class TorrentProcessorTests : IDisposable
             Progress = .5,
             AmountLeft = 100
         };
+        if (freeSpaceOwned)
+            MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent),
+                new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn });
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), null, It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
@@ -279,7 +284,7 @@ public sealed class TorrentProcessorTests : IDisposable
         await processor.ProcessTorrentAsync(torrent.Hash);
         imports.Verify(i => i.ProcessStalledBlocklistAsync(torrent, "movies", delay == 0, It.IsAny<CancellationToken>()), Times.Exactly(expected));
         deletion.Verify(s => s.RemoveTorrentForIntentAsync("client", torrent.Hash, true, TorrentRemovalIntent.StalledDownload,
-            It.IsAny<CancellationToken>()), delay == 0 && !recovers ? Times.Once() : Times.Never());
+            It.IsAny<CancellationToken>()), delay == 0 && !recovers && !freeSpaceOwned ? Times.Once() : Times.Never());
     }
 
     [Theory]

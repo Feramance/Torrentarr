@@ -37,6 +37,14 @@ public sealed class ReauditRegressionTests
     [InlineData("row-changed", false)]
     [InlineData("row-refreshed", true)]
     [InlineData("recovered", false)]
+    [InlineData("stopped-after-prepare", false)]
+    [InlineData("tagged-after-prepare", false)]
+    [InlineData("tagless-after-prepare", false)]
+    [InlineData("storage-claim-only-after-prepare", false)]
+    [InlineData("another-client-storage-claim", true)]
+    [InlineData("previous-incarnation-storage-claim", true)]
+    [InlineData("stale-after-resume", false)]
+    [InlineData("fresh-stall-after-resume", true)]
     [InlineData("removed", true)]
     [InlineData("before-dispatch", false)]
     [InlineData("after-dispatch", true)]
@@ -85,10 +93,29 @@ public sealed class ReauditRegressionTests
 
         if (scenario is "row-changed" or "row-refreshed") stub.QueueId = 2;
         if (scenario == "recovered") torrent.State = "uploading";
+        if (scenario == "stopped-after-prepare") torrent.State = "stoppedDL";
+        if (scenario == "tagged-after-prepare") torrent.Tags = TorrentTags.FreeSpacePaused;
         if (scenario is "removed" or "before-dispatch" or "after-dispatch" or "row-changed") current = null;
         if (scenario == "readded-after-dispatch")
             current = new TorrentInfo { Hash = torrent.Hash, Category = torrent.Category, AddedOn = 99, ContentPath = torrent.ContentPath };
         await using var db = new TorrentarrDbContext(options);
+        if (scenario == "tagless-after-prepare")
+        {
+            db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = torrent.ClientInstanceId, FreeSpacePaused = true });
+            await db.SaveChangesAsync();
+        }
+        if (scenario is "storage-claim-only-after-prepare" or "another-client-storage-claim" or "previous-incarnation-storage-claim")
+            MaintenancePersistence.Write(db, MaintenancePersistence.Key(
+                scenario == "another-client-storage-claim" ? "other" : "owner", torrent.Hash, "free-space-pause"),
+                new PauseOwnership { Owned = true, AddedOn = scenario == "previous-incarnation-storage-claim" ? 41 : torrent.AddedOn });
+        if (scenario is "stale-after-resume" or "fresh-stall-after-resume")
+        {
+            const long resumedAt = 100;
+            torrent.ObservedAtUnixSeconds = scenario == "stale-after-resume" ? resumedAt - 1
+                : resumedAt + cfg.TorrentClients["owner"].TorrentScanIntervalSeconds;
+            MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(torrent),
+                new PauseOwnership { AddedOn = torrent.AddedOn, ResumedAt = resumedAt });
+        }
         var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
         if (scenario is "before-dispatch" or "after-dispatch" or "readded-after-dispatch" or "row-changed")
             await imports.ReconcileImportRescuesAsync("media");

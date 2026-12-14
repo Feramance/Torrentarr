@@ -646,8 +646,9 @@ public class SeedingService : ISeedingService
             }
             if (torrent.IsAutomationExcluded())
                 Block("torrent.protected-tag", "Torrent is excluded from automation", "Review the torrent’s tags in qBittorrent.");
-            if (TorrentTags.Has(torrent.Tags, FreeSpacePausedTag))
-                Block("torrent.free-space-paused", $"Blocking tag '{FreeSpacePausedTag}' is present", "Wait for the free-space policy to resume the torrent.");
+            var pause = FreeSpacePauseGuard.Read(_dbContext, torrent);
+            if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, torrent, pause))
+                Block("torrent.free-space-paused", "The torrent has a free-space pause marker or ownership record.", "Wait for the free-space policy to resume the torrent.");
             if (torrent.SuperSeeding || torrent.State.Equals("forcedUP", StringComparison.OrdinalIgnoreCase))
                 Block("torrent.protected-state", $"SuperSeeding={torrent.SuperSeeding}; state={torrent.State}", "Disable forced/super-seeding intentionally before removal.");
             var arr = _config.ArrInstances.Values.FirstOrDefault(a => CategoryOwnershipHelper.ArrOwnsTorrent(_config, a, torrent));
@@ -706,6 +707,7 @@ public class SeedingService : ISeedingService
             if (intent == TorrentRemovalIntent.StalledDownload && !metadata && !stalled && !unavailable)
                 Block("stalled.trigger-cleared", $"State={torrent.State}; availability={torrent.Availability}; progress={torrent.Progress:P1}", "Wait for a fresh stalled-download evaluation; the original trigger no longer applies.");
             var reference = metadata ? torrent.AddedOn : torrent.LastActivity;
+            if (intent == TorrentRemovalIntent.StalledDownload) reference = Math.Max(reference, pause.ResumedAt);
             if (delay < 0 || reference <= 0 || reference > now || now - reference < Math.Max(age, delay * 60L))
                 Block("stalled.grace", $"StalledDelay={delay}min; reference={(metadata ? "AddedOn" : "LastActivity")}={reference}; idle={now - reference}s; required={Math.Max(age, delay * 60L)}s", "Wait for the configured stalled grace; a negative delay disables stalled removal.");
         }
