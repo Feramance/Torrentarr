@@ -108,7 +108,8 @@ public class TorrentTagMigrationTests
         else Assert.NotNull((await Run(client, db)).Error);
 
         Assert.Contains(Ignore, inventory);
-        Assert.DoesNotContain("remove", calls);
+        Assert.Contains(Ignore, assignments[Hash]);
+        Assert.DoesNotContain("delete", calls);
     }
 
     [Theory]

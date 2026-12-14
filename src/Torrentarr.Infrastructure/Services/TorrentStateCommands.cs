@@ -15,6 +15,7 @@ internal static class TorrentStateCommands
     internal const string Pause = "storage-pause";
     internal const string Resume = "storage-resume";
     internal const string Remove = "stall-removal";
+    internal const string Delete = "torrent-removal";
     internal const string Park = "failed-category-move";
 
     internal sealed record Receipt(string ActionId, string Kind, long AddedOn, string Stage, string? TargetCategory,
@@ -125,7 +126,7 @@ internal static class TorrentStateCommands
             if (separator <= 0 || !inventory.ObservedClients.TryGetValue(row.Key[..separator], out var observedAt)) continue;
             var receipt = Parse(row.Data);
             if (!Pending(receipt) || observedAt <= receipt.RecordedAt) continue;
-            SetObservedOutcome(db, row.Key, row.Data, receipt, receipt.Kind == Remove ? "confirmed" : "superseded");
+            SetObservedOutcome(db, row.Key, row.Data, receipt, receipt.Kind is Remove or Delete ? "confirmed" : "superseded");
         }
     }
 

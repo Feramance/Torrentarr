@@ -496,8 +496,19 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
 
     public void Cancel()
     {
-        lock (_stateLock)
-            foreach (var active in _activeRuns.Values) active.Cancellation.Cancel();
+        CancellationTokenSource[] active;
+        lock (_stateLock) active = _activeRuns.Values.Select(r => r.Cancellation).ToArray();
+        foreach (var cancellation in active)
+            try { cancellation.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
+    public bool Cancel(string runId)
+    {
+        CancellationTokenSource? cancellation;
+        lock (_stateLock) cancellation = _activeRuns.TryGetValue(runId, out var active) ? active.Cancellation : null;
+        if (cancellation == null) return false;
+        try { cancellation.Cancel(); return true; }
+        catch (ObjectDisposedException) { return false; }
     }
 
     public IReadOnlyList<MaintenanceRunSummary> GetHistory(int limit = 50)

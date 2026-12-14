@@ -1463,10 +1463,11 @@ public partial class TorrentProcessor : ITorrentProcessor
             return false;
         }
         TorrentStateCommands.Dispatch? command = null;
-        if (intent == TorrentRemovalIntent.StalledDownload)
+        if (!deleteFiles)
         {
-            if (_config.Revision != _config.LatestRevision) return false;
-            command = TorrentStateCommands.TryDispatch(_dbContext, current, TorrentStateCommands.Remove);
+            if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return false;
+            command = TorrentStateCommands.TryDispatch(_dbContext, current,
+                intent == TorrentRemovalIntent.StalledDownload ? TorrentStateCommands.Remove : TorrentStateCommands.Delete);
             if (command == null) return false;
         }
         bool deleted;
@@ -1488,7 +1489,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 deleted = await client.DeleteTorrentsAsync([torrent.Hash], false, ct);
                 if (!deleted) await Block("Torrent client rejected removal of torrent record.");
             }
-            if (command != null) TorrentStateCommands.RecordOutcome(_dbContext, command, deleted ? "confirmed" : "rejected");
+            if (command != null) TorrentStateCommands.RecordOutcome(_dbContext, command, deleted ? "confirmed" : "uncertain");
         }
         catch
         {

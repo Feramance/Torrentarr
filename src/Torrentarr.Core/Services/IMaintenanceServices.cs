@@ -69,6 +69,7 @@ public interface IMaintenanceCoordinator
     Task<MaintenanceRunSummary> ApplyOnceAsync(string planId, CancellationToken ct = default);
     Task<MaintenanceRunSummary> RunAsync(IEnumerable<string>? instanceIds = null, string trigger = "manual", CancellationToken ct = default, IEnumerable<MaintenanceOperation>? operations = null);
     void Cancel();
+    bool Cancel(string runId) => false;
     IReadOnlyList<MaintenanceRunSummary> GetHistory(int limit = 50);
 }
 

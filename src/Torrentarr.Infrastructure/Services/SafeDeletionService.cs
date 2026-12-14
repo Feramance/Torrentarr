@@ -98,8 +98,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
             await ArrImportService.RecordStalledDeletionAsync(db, expected, cfg, intent == TorrentRemovalIntent.StalledDownload, rejected, token);
         }
 
+        var remoteRemovalAttempted = false;
         async Task<bool> SendQueueTrackedDeletionAsync(bool deleteFiles)
         {
+            if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()
+                || !ReferenceEquals(client, _registry.GetClient(clientInstanceId)))
+                throw new IOException("Configuration or torrent client changed before removal.");
+            remoteRemovalAttempted = true;
             var removed = await client.DeleteTorrentsAsync([hash], deleteFiles, ct);
             if (!removed) await RecordQueueDeletionAsync(rejected: true, CancellationToken.None);
             return removed;
@@ -121,6 +126,27 @@ public sealed class SafeDeletionService : ISafeDeletionService
             return new(false, true, 0, clearance.Reason) { RemovalDecision = clearance };
         }
 
+        using var commandScope = _scopes?.CreateScope();
+        var commandDb = commandScope?.ServiceProvider.GetService<TorrentarrDbContext>();
+        var command = commandDb == null ? null : TorrentStateCommands.TryDispatch(commandDb, expected,
+            intent == TorrentRemovalIntent.StalledDownload ? TorrentStateCommands.Remove : TorrentStateCommands.Delete);
+        if (commandDb != null && command == null)
+            return new(false, true, 0, "A conflicting or unconfirmed torrent state command requires reconciliation.", Deferred: true);
+        try
+        {
+            var result = await ExecuteRemovalAsync();
+            if (command != null) TorrentStateCommands.RecordOutcome(commandDb!, command,
+                result.Success ? "confirmed" : remoteRemovalAttempted ? "uncertain" : "not-dispatched");
+            return result;
+        }
+        catch
+        {
+            if (command != null) TorrentStateCommands.RecordOutcome(commandDb!, command, remoteRemovalAttempted ? "uncertain" : "not-dispatched");
+            throw;
+        }
+
+        async Task<SafeDeletionResult> ExecuteRemovalAsync()
+        {
         if (!removeContent)
         {
             if (registrationTrackerKey != null)
@@ -156,7 +182,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     MaintenancePersistence.Write(db, key, previouslyPreserved.Concat(preservedPaths).Distinct().ToList());
                 }
             }
-            return await client.DeleteTorrentsAsync([hash], false, ct)
+            if (expected.AddedOn > 0 && !SameInspectedPayload((await client.GetTorrentsAsync(cancellationToken: ct))
+                .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))))
+                return new(false, true, 0, payloadChanged, Deferred: true);
+            return await SendQueueTrackedDeletionAsync(false)
                 ? new(true, true, 0)
                 : new(false, true, 0, "Torrent client did not confirm removal.");
         }
@@ -169,8 +198,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (deleteFiles && !client.Capabilities.ContentDeletion)
                 return new(false, true, 0, $"Client '{clientInstanceId}' does not support native content deletion. Recycling is disabled; no local files were touched.");
             if (!await InspectedPayloadStillPresentAsync(ct)) return new(false, true, 0, payloadChanged);
-            if (allowUnconfirmedImport && _config.Revision != _config.LatestRevision)
+            if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
                 return new(false, true, 0, "Configuration changed before removal.", Deferred: true);
+            if (!trackPostImportQueue && !allowUnconfirmedImport && expected.AddedOn > 0
+                && !SameInspectedPayload((await client.GetTorrentsAsync(cancellationToken: ct))
+                    .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))))
+                return new(false, true, 0, payloadChanged, Deferred: true);
             await RecordQueueDeletionAsync(rejected: false, ct);
             return await SendQueueTrackedDeletionAsync(deleteFiles)
                 ? new(true, !deleteFiles, 0)
@@ -270,7 +303,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))
                 ?? throw new IOException("Torrent no longer exists.");
             if (current.IsAutomationExcluded()) throw new IOException("Torrent is excluded from automation.");
-            if ((trackPostImportQueue || allowUnconfirmedImport) && !SameInspectedPayload(current)) throw new IOException(payloadChanged);
+            if ((trackPostImportQueue || allowUnconfirmedImport || expected.AddedOn > 0) && !SameInspectedPayload(current)) throw new IOException(payloadChanged);
+            if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
+                throw new IOException("Configuration changed before recycling.");
             if (!current.IsStopped && !current.State.Contains("paused", StringComparison.OrdinalIgnoreCase))
             {
                 if (!await client.PauseTorrentsAsync([hash], ct)) throw new IOException("Torrent client rejected pause.");
@@ -280,7 +315,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     current = (await client.GetTorrentsAsync(cancellationToken: ct))
                         .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))
                         ?? throw new IOException("Torrent disappeared while pausing.");
-                    if ((trackPostImportQueue || allowUnconfirmedImport) && !SameInspectedPayload(current)) throw new IOException(payloadChanged);
+                    if ((trackPostImportQueue || allowUnconfirmedImport || expected.AddedOn > 0) && !SameInspectedPayload(current)) throw new IOException(payloadChanged);
                     if (current.IsStopped || current.State.Contains("paused", StringComparison.OrdinalIgnoreCase)) break;
                     if (attempt >= 49) throw new IOException("Torrent did not stop; refusing to recycle active files.");
                     await Task.Delay(100, ct);
@@ -310,7 +345,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (skippedFiles.Any(file => GetRecycleSource(file, cfg) != null))
                 throw new IOException("A previously missing file appeared during recycling. Refresh inventory before retrying.");
             if (!await InspectedPayloadStillPresentAsync(ct)) throw new IOException(payloadChanged);
-            if (allowUnconfirmedImport && _config.Revision != _config.LatestRevision)
+            if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
                 throw new IOException("Configuration changed before removal.");
             await RecordQueueDeletionAsync(rejected: false, ct);
             removalAttempted = true;
@@ -362,6 +397,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         foreach (var entry in entries)
             TryWriteRecycleState(entry with { State = "committed", RecycledAt = DateTimeOffset.UtcNow });
         return new(true, false, moved);
+        }
     }
 
     private string? GetRecycleSource(TorrentFileInventoryItem file, TorrentClientInstanceConfig cfg)

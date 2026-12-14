@@ -136,6 +136,7 @@ public partial class ArrImportService
                 throw new IOException("The torrent changed before the category update.");
             if (_seedingService == null || !await _seedingService.HnrAllowsDeleteAsync(current!, "failed torrent parking", token))
                 throw new IOException("HnR clearance changed before the category update; preserving the source category.");
+            if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
             var command = TorrentStateCommands.TryDispatch(_dbContext, current!, TorrentStateCommands.Park, destination);
             if (command == null) return;
             try
