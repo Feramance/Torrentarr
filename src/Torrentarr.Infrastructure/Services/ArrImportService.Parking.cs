@@ -11,7 +11,7 @@ namespace Torrentarr.Infrastructure.Services;
 
 internal sealed record FailedTorrentReceipt(long AddedOn, string Server, string ClientHost, string OwnerCategory, string Source,
     string Destination, string SavePath, string ContentPath, string Stage, int[] QueueIds,
-    bool Blocklist, bool Replace, SearchCandidate[] Candidates, int[]? AttemptedQueueIds = null)
+    bool Blocklist, bool Replace, SearchCandidate[] Candidates, int[]? AttemptedQueueIds = null, int[]? ConfirmedQueueIds = null, Dictionary<int, string>? QueueEvidence = null)
 {
     internal static string Key(TorrentInfo torrent) =>
         MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "failed-parking");
@@ -43,7 +43,7 @@ internal sealed record FailedTorrentReceipt(long AddedOn, string Server, string 
 
 public partial class ArrImportService
 {
-    private sealed record ParkingQueueRow(int Id, string? Hash, SearchCandidate[] Candidates);
+    private sealed record ParkingQueueRow(int Id, string? Hash, string? OutputPath, SearchCandidate[] Candidates);
     private sealed record ParkingQueue(IArrActivityClient Adapter, Func<CancellationToken, Task<ParkingQueueRow[]>> Read,
         Func<int, bool, CancellationToken, Task<bool>> Remove) : IDisposable
     {
@@ -101,14 +101,15 @@ public partial class ArrImportService
                 throw new IOException("An earlier move has unresolved or changed evidence.");
             if (receipt == null || receipt.Stage == "done")
             {
-                var matches = (await queue.Read(token)).Where(row => HashMatches(row.Hash, expected.Hash)).ToArray();
-                if (matches.Length == 0 || matches.Any(row => row.Id <= 0))
+                var matches = await ReadOwnedQueueRowsAsync(queue, current!, removed: false, token);
+                if (matches.Length == 0 || matches.Any(row => row.Id <= 0) || matches.Select(row => row.Id).Distinct().Count() != matches.Length)
                     throw new IOException("A matching Arr queue entry could not be verified.");
                 if (replace && matches.Any(row => row.Candidates.Length == 0))
                     throw new IOException("Replacement requires verified Arr media identity.");
                 receipt = new(expected.AddedOn, server, clientHost, ownerCategory, expected.Category, destination, current!.SavePath, current.ContentPath,
-                    "moving", matches.Select(row => row.Id).Distinct().ToArray(), blocklist, replace,
-                    matches.SelectMany(row => row.Candidates).DistinctBy(candidate => candidate.ArrId).ToArray());
+                    "moving", matches.Select(row => row.Id).ToArray(), blocklist, blocklist && replace,
+                    matches.SelectMany(row => row.Candidates).DistinctBy(candidate => candidate.ArrId).ToArray(),
+                    QueueEvidence: matches.ToDictionary(row => row.Id, QueueRowEvidence));
                 await using var claim = await _dbContext.Database.BeginTransactionAsync(token);
                 if (ImportRescueReceipt.BlocksRemoval(_dbContext, expected, TorrentRemovalIntent.RejectedByAllowlist)
                     || !await StoreParkingAsync(key, receipt, previous, token)) return;
@@ -222,17 +223,20 @@ public partial class ArrImportService
         }
         while (true)
         {
-            var matches = (await queue.Read(ct)).Where(row => HashMatches(row.Hash, hash)).ToArray();
-            if (matches.Any(row => !receipt.QueueIds.Contains(row.Id)))
-                throw new IOException("Arr reported a new queue identity after the move.");
+            var matches = await ReadOwnedQueueRowsAsync(queue, current, removed: false, ct);
+            if (receipt.QueueEvidence == null || matches.Any(row =>
+                !receipt.QueueEvidence.TryGetValue(row.Id, out var savedRow) || savedRow != QueueRowEvidence(row)))
+                throw new IOException("Arr queue identity could not be verified after the move.");
+            if (receipt.Blocklist && receipt.AttemptedQueueIds?.Except(receipt.ConfirmedQueueIds ?? []).Any() == true)
+                throw new IOException("An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.");
+            if (matches.Any(row => receipt.ConfirmedQueueIds?.Contains(row.Id) == true))
+                throw new IOException("A confirmed Arr queue row reappeared.");
             if (matches.Length == 0)
             {
-                if (receipt.Blocklist && receipt.AttemptedQueueIds is not { Length: > 0 })
-                    throw new IOException("The Arr queue cleared before blocklisting was possible. Review the retained torrent in Arr.");
+                if (receipt.Blocklist && receipt.QueueIds.Except(receipt.ConfirmedQueueIds ?? []).Any())
+                    throw new IOException("The Arr queue cleared before all blocklist actions were confirmed.");
                 break;
             }
-            if (receipt.AttemptedQueueIds is { Length: > 0 } attempted && matches.Any(row => attempted.Contains(row.Id)))
-                throw new IOException("An earlier blocklist response is uncertain. Verify the Arr queue and blocklist before retrying.");
             var rowId = matches[0].Id;
             if (_config.Revision != _config.LatestRevision) return;
             if (receipt.Blocklist)
@@ -254,13 +258,19 @@ public partial class ArrImportService
                 { AttemptedQueueIds = receipt.AttemptedQueueIds!.Where(id => id != rowId).ToArray() }, raw, ct);
                 throw;
             }
+            if (receipt.Blocklist)
+            {
+                receipt = receipt with { ConfirmedQueueIds = [.. receipt.ConfirmedQueueIds ?? [], rowId] };
+                if (!await StoreParkingAsync(key, receipt, raw, ct)) return;
+                raw = JsonConvert.SerializeObject(receipt);
+            }
             if ((await queue.Read(ct)).Any(row => HashMatches(row.Hash, hash) && row.Id == rowId))
                 throw new IOException("Arr still reports the queue row after removal.");
         }
 
         await using var transaction = await _dbContext.Database.BeginTransactionAsync(ct);
         if (!await StoreParkingAsync(key, receipt with { Stage = "done" }, raw, ct)) return;
-        if (receipt.Replace)
+        if (receipt.Replace && arr.ReSearch)
         {
             var candidates = System.Text.Json.JsonSerializer.Serialize(receipt.Candidates);
             await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
@@ -334,6 +344,14 @@ public partial class ArrImportService
     private static SearchCandidate[] ParkingCandidates(string type, int? id, int? series = null) =>
         id is > 0 ? [new() { ArrId = id.Value, Type = type, SeriesId = series, Reason = "Retry" }] : [];
 
+    private static SearchCandidate[] ReadarrQueueCandidates(int? bookId, int? authorId) =>
+        ResolveReadarrReSearch(bookId is > 0 ? bookId : null, authorId is > 0 ? authorId : null) switch
+        {
+            ("book", var id) => ParkingCandidates("Book", id),
+            ("author", var id) => [new SearchCandidate { Type = "Author", ArrId = id, AuthorId = id, Reason = "Retry" }],
+            _ => []
+        };
+
     private static ParkingQueue OpenParkingQueue(ArrInstanceConfig arr, bool allowSeriesFallback = false)
     {
         switch (arr.Type.ToLowerInvariant())
@@ -341,12 +359,12 @@ public partial class ArrImportService
             case "radarr":
                 var r = new RadarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
                 return new(r, async ct => (await r.GetAllQueueAsync(ct)).Select(row =>
-                    new ParkingQueueRow(row.Id, row.DownloadId, ParkingCandidates("Movie", row.MovieId))).ToArray(),
+                    new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath, ParkingCandidates("Movie", row.MovieId))).ToArray(),
                     (id, block, ct) => r.DeleteFromQueueAsync(id, false, block, ct, skipRedownload: true, throwOnFailure: true, singleAttempt: true));
             case "sonarr":
                 var s = new SonarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
                 return new(s, async ct => (await s.GetAllQueueAsync(ct)).Select(row =>
-                    new ParkingQueueRow(row.Id, row.DownloadId,
+                    new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath,
                         allowSeriesFallback && row.EpisodeIds.All(id => id <= 0) && row.SeriesId is > 0
                             && arr.Search.SearchBySeries.Equals("series", StringComparison.OrdinalIgnoreCase)
                             ? [new SearchCandidate { Type = "Episode", SeriesId = row.SeriesId, Reason = "Retry" }]
@@ -355,14 +373,13 @@ public partial class ArrImportService
             case "lidarr":
                 var l = new LidarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
                 return new(l, async ct => (await l.GetAllQueueAsync(ct)).Select(row =>
-                    new ParkingQueueRow(row.Id, row.DownloadId, ParkingCandidates("Album", row.AlbumId))).ToArray(),
+                    new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath, ParkingCandidates("Album", row.AlbumId))).ToArray(),
                     (id, block, ct) => l.DeleteFromQueueAsync(id, false, block, ct, skipRedownload: true, throwOnFailure: true, singleAttempt: true));
             case "readarr":
                 var b = new ReadarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
                 return new(b, async ct => (await b.GetAllQueueAsync(ct)).Select(row =>
-                    new ParkingQueueRow(row.Id, row.DownloadId, allowSeriesFallback && row.BookId is not > 0 && row.AuthorId is > 0
-                        ? [new SearchCandidate { Type = "Author", ArrId = row.AuthorId.Value, AuthorId = row.AuthorId, Reason = "Retry" }]
-                        : ParkingCandidates("Book", row.BookId))).ToArray(),
+                    new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath,
+                        ReadarrQueueCandidates(row.BookId, allowSeriesFallback ? row.AuthorId : null))).ToArray(),
                     (id, block, ct) => b.DeleteFromQueueAsync(id, false, block, ct, skipRedownload: true, throwOnFailure: true, singleAttempt: true));
             default: throw new IOException("This Arr adapter has no verified queue-only removal.");
         }

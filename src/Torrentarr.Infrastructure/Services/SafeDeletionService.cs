@@ -39,6 +39,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
     public Task<SafeDeletionResult> RemoveTorrentAsync(string clientInstanceId, string hash, bool removeContent, CancellationToken ct = default)
         => RemoveAsync(clientInstanceId, hash, removeContent, null, ct);
 
+    public Task<SafeDeletionResult> RemovePostImportTorrentAsync(string clientInstanceId, string hash, CancellationToken ct = default)
+        => RemoveAsync(clientInstanceId, hash, true, null, ct, trackPostImportQueue: true);
+
     public Task<SafeDeletionResult> RemoveTorrentForIntentAsync(string clientInstanceId, string hash, bool removeContent,
         TorrentRemovalIntent intent, CancellationToken ct = default)
         => RemoveAsync(clientInstanceId, hash, removeContent, null, ct, intent);
@@ -58,7 +61,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     private async Task<SafeDeletionResult> RemoveAsync(string clientInstanceId, string hash, bool removeContent,
         TorrentInventory? validatedInventory, CancellationToken ct, TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit,
-        TorrentInfo? observedTorrent = null, string? registrationTrackerKey = null, bool allowUnconfirmedImport = false)
+        TorrentInfo? observedTorrent = null, string? registrationTrackerKey = null, bool allowUnconfirmedImport = false,
+        bool trackPostImportQueue = false)
     {
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
@@ -73,6 +77,22 @@ public sealed class SafeDeletionService : ISafeDeletionService
             ?? (await client.GetTorrentsAsync(cancellationToken: ct))
                 .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
         if (expected == null) return new(false, true, 0, "Torrent no longer exists in the client.");
+        expected.ClientInstanceId = clientInstanceId;
+        async Task RecordQueueDeletionAsync(bool rejected, CancellationToken token)
+        {
+            if (_scopes == null || !removeContent || (intent != TorrentRemovalIntent.StalledDownload && !trackPostImportQueue)) return;
+            using var scope = _scopes.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            await ArrImportService.RecordStalledDeletionAsync(db, expected, cfg, intent == TorrentRemovalIntent.StalledDownload, rejected, token);
+        }
+
+        async Task<bool> SendQueueTrackedDeletionAsync(bool deleteFiles)
+        {
+            var removed = await client.DeleteTorrentsAsync([hash], deleteFiles, ct);
+            if (!removed) await RecordQueueDeletionAsync(rejected: true, CancellationToken.None);
+            return removed;
+        }
+
         var clearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport);
         if (!clearance.Allowed)
         {
@@ -133,7 +153,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
         {
             if (!client.Capabilities.ContentDeletion)
                 return new(false, true, 0, $"Client '{clientInstanceId}' does not support native content deletion. Recycling is disabled; no local files were touched.");
-            return await client.DeleteTorrentsAsync([hash], true, ct)
+            await RecordQueueDeletionAsync(rejected: false, ct);
+            return await SendQueueTrackedDeletionAsync(deleteFiles: true)
                 ? new(true, false, 0)
                 : new(false, true, 0, $"Client '{clientInstanceId}' rejected native deletion of torrent '{hash}' with deleteFiles=true. Recycling is disabled. Check the client's permissions and API logs.");
         }
@@ -180,7 +201,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
         {
             var sharedClearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport);
             if (!sharedClearance.Allowed) return new(false, true, 0, sharedClearance.Reason) { RemovalDecision = sharedClearance };
-            var removed = await client.DeleteTorrentsAsync([hash], false, ct);
+            await RecordQueueDeletionAsync(rejected: false, ct);
+            var removed = await SendQueueTrackedDeletionAsync(deleteFiles: false);
             return removed
                 ? new(true, true, 0)
                 : new(false, true, 0, "Torrent client rejected cross-seed-safe removal.");
@@ -237,8 +259,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
             await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport);
             if (skippedFiles.Any(file => GetRecycleSource(file, cfg) != null))
                 throw new IOException("A previously missing file appeared during recycling. Refresh inventory before retrying.");
+            await RecordQueueDeletionAsync(rejected: false, ct);
             removalAttempted = true;
-            if (!await client.DeleteTorrentsAsync([hash], false, ct))
+            if (!await SendQueueTrackedDeletionAsync(deleteFiles: false))
             {
                 removalRejected = true;
                 throw new IOException("Torrent client rejected removal.");

@@ -44,7 +44,8 @@ public interface IArrImportService
     Task ProcessStalledBlocklistAsync(TorrentInfo torrent, string category, bool removed, CancellationToken ct = default)
         => Task.CompletedTask;
 
-    Task<bool> BlocklistAndReSearchAsync(string hash, string category, CancellationToken cancellationToken = default);
+    Task PreparePostImportBlocklistAsync(TorrentInfo torrent, string category, CancellationToken ct = default)
+        => Task.CompletedTask;
 }
 
 public enum ImportRescueOutcome { NotApplicable, Pending, Confirmed, Unconfirmed }

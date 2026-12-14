@@ -561,7 +561,10 @@ public partial class TorrentProcessor : ITorrentProcessor
             return;
 
         if (_safeDeletion == null) return;
-        var removed = await _safeDeletion.RemoveTorrentAsync(torrent.ClientInstanceId, torrent.Hash, true, ct);
+        var owner = ResolveOwner(torrent);
+        if (_importService != null && owner != null)
+            await _importService.PreparePostImportBlocklistAsync(torrent, owner, ct);
+        var removed = await _safeDeletion.RemovePostImportTorrentAsync(torrent.ClientInstanceId, torrent.Hash, ct);
         if (validationFailure != null)
         {
             _logger.LogWarning("Post-import cleanup for {Hash}: removed={Removed}; inspection cause={Cause}; {Summary}; existing AutoDelete policy applied",
@@ -582,8 +585,8 @@ public partial class TorrentProcessor : ITorrentProcessor
             _logger.LogInformation("Post-import cleanup blocked for {Hash}: {Reason}", torrent.Hash, removed.Error);
             return;
         }
-        if (_importService != null)
-            await _importService.BlocklistAndReSearchAsync(torrent.Hash, ResolveOwner(torrent) ?? "", ct);
+        if (_importService != null && owner != null)
+            await _importService.ProcessStalledBlocklistAsync(torrent, owner, removed: true, ct);
     }
 
     // ========================================================================================
@@ -744,6 +747,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 arrCfg,
                 stalledSettings.StalledDelay,
                 stalledSettings.IgnoreTorrentsYoungerThan,
+                continuousStallHold,
                 timeNow,
                 ct);
         }
@@ -1451,6 +1455,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         ArrInstanceConfig? arrCfg,
         int stalledDelay,
         int ignoreYoungerThan,
+        bool continuousStallHold,
         long timeNow,
         CancellationToken ct)
     {
@@ -1510,7 +1515,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                     await AddStalledTagAsync(torrent, client, ct);
 
             }
-            if (_importService != null && arrCfg?.Torrent.ReSearchStalled == true && !FailedTorrentRouting.Enabled(arrCfg)
+            if (!continuousStallHold && _importService != null && arrCfg?.Torrent.ReSearchStalled == true && !FailedTorrentRouting.Enabled(arrCfg)
                 && _qbitManager.GetClient(torrent.ClientInstanceId) is { } owner)
             {
                 var current = await owner.GetTorrentAsync(torrent.Hash, ct);

@@ -98,7 +98,9 @@ public static class InstanceRenamePersistence
                     state.Add(new("torrentarr_maintenance_state", "Key", rename.Name, destination,
                         await StateRowsAsync(connection, transaction, rename.Name, ct, "search-rest:")));
                     state.Add(new("torrentarr_maintenance_state", "ImportPlanInstance", rename.Name, destination,
-                        await ImportPlanRowsAsync(connection, transaction, rename.Name, ct)));
+                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "|import-plan", "$.Instance", ct)));
+                    state.Add(new("torrentarr_maintenance_state", "StalledQueueInstance", rename.Name, destination,
+                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "|stalled-queue", "$.Arr", ct)));
                 }
                 if (client != null)
                 {
@@ -240,13 +242,16 @@ public static class InstanceRenamePersistence
         return rows;
     }
 
-    private static async Task<List<long>> ImportPlanRowsAsync(DbConnection connection, DbTransaction transaction, string instance, CancellationToken ct)
+    private static async Task<List<long>> ReceiptInstanceRowsAsync(DbConnection connection, DbTransaction transaction, string instance,
+        string suffix, string field, CancellationToken ct)
     {
         await using var command = connection.CreateCommand(); command.Transaction = transaction;
         command.CommandText = """
-            SELECT rowid FROM torrentarr_maintenance_state WHERE substr(Key, -12) = '|import-plan'
-                AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Instance') END = $instance COLLATE NOCASE
+            SELECT rowid FROM torrentarr_maintenance_state WHERE substr(Key, -length($suffix)) = $suffix
+                AND CASE WHEN json_valid(Data) THEN json_extract(Data, $field) END = $instance COLLATE NOCASE
             """;
+        Add(command, "$suffix", suffix);
+        Add(command, "$field", field);
         Add(command, "$instance", instance);
         var rows = new List<long>();
         await using var reader = await command.ExecuteReaderAsync(ct);
@@ -258,19 +263,21 @@ public static class InstanceRenamePersistence
     {
         foreach (var move in journal.State)
         {
-            if (move.Table == "torrentarr_maintenance_state" && move.Column == "ImportPlanInstance")
+            if (move.Table == "torrentarr_maintenance_state" && move.Column is "ImportPlanInstance" or "StalledQueueInstance")
             {
+                var (suffix, field) = move.Column == "ImportPlanInstance" ? ("|import-plan", "$.Instance") : ("|stalled-queue", "$.Arr");
                 foreach (var row in move.Rows)
                 {
                     await using var command = connection.CreateCommand(); command.Transaction = transaction;
                     command.CommandText = """
-                        UPDATE torrentarr_maintenance_state SET Data=json_set(Data, '$.Instance', $destination)
-                        WHERE rowid=$row AND substr(Key, -12) = '|import-plan'
-                            AND json_extract(Data, '$.Instance') COLLATE NOCASE IN ($source, $destination)
+                        UPDATE torrentarr_maintenance_state SET Data=json_set(Data, $field, $destination)
+                        WHERE rowid=$row AND substr(Key, -length($suffix)) = $suffix
+                            AND json_extract(Data, $field) COLLATE NOCASE IN ($source, $destination)
                         """;
-                    Add(command, "$source", move.Source); Add(command, "$destination", move.Destination); Add(command, "$row", row);
+                    Add(command, "$source", move.Source); Add(command, "$destination", move.Destination);
+                    Add(command, "$suffix", suffix); Add(command, "$field", field); Add(command, "$row", row);
                     if (await command.ExecuteNonQueryAsync(ct) != 1)
-                        throw new InvalidOperationException("Import plan owner changed during rename recovery.");
+                        throw new InvalidOperationException("Saved Arr action owner changed during rename recovery.");
                 }
                 continue;
             }
@@ -307,7 +314,8 @@ public static class InstanceRenamePersistence
                             newKey = RecycleLedger.Key(move.Destination, data["Destination"]!.Value<string>()!);
                             data["Key"] = newKey;
                         }
-                        if (key.EndsWith("|import-plan", StringComparison.Ordinal)) data["Client"] = move.Destination;
+                        if (key.EndsWith("|import-plan", StringComparison.Ordinal) || key.EndsWith("|stalled-queue", StringComparison.Ordinal))
+                            data["Client"] = move.Destination;
                         json = data.ToString(Newtonsoft.Json.Formatting.None);
                     }
                     await using var update = connection.CreateCommand(); update.Transaction = transaction;

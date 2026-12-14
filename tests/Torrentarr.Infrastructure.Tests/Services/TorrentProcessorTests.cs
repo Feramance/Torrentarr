@@ -382,7 +382,7 @@ public sealed class TorrentProcessorTests : IDisposable
         await processor.ProcessTorrentAsync(torrent.Hash);
         (await _db.TorrentLibrary.SingleAsync()).Imported.Should().Be(imported);
         imports.Verify(service => service.IsCustomFormatUnmetAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
-        imports.Verify(service => service.BlocklistAndReSearchAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        imports.Verify(service => service.ProcessStalledBlocklistAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -1604,7 +1604,7 @@ public sealed class TorrentProcessorTests : IDisposable
                 imports.Object, seeding.Object, mediaValidation: validation.Object, safeDeletion: deletion.Object);
             await processor.ProcessTorrentAsync(torrent.Hash);
             imports.Verify(i => i.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), torrent.Category, It.IsAny<CancellationToken>()), Times.Once);
-            imports.Verify(i => i.BlocklistAndReSearchAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+            imports.Verify(i => i.ProcessStalledBlocklistAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
             File.Exists(path).Should().BeTrue();
             deletion.VerifyNoOtherCalls();
         }
@@ -1706,19 +1706,21 @@ public sealed class TorrentProcessorTests : IDisposable
             "StalledCheckAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
         var infinite = await (Task<bool>)check.Invoke(processor,
-            [torrent, TorrentState.ForcedMetaDL, null, -1, 60, now, CancellationToken.None])!;
+            [torrent, TorrentState.ForcedMetaDL, null, -1, 60, false, now, CancellationToken.None])!;
         var immediate = await (Task<bool>)check.Invoke(processor,
-            [torrent, TorrentState.ForcedMetaDL, null, 0, 60, now, CancellationToken.None])!;
+            [torrent, TorrentState.ForcedMetaDL, null, 0, 60, false, now, CancellationToken.None])!;
         var positive = await (Task<bool>)check.Invoke(processor,
-            [torrent, TorrentState.ForcedMetaDL, null, 15, 60, now, CancellationToken.None])!;
+            [torrent, TorrentState.ForcedMetaDL, null, 15, 60, false, now, CancellationToken.None])!;
 
         infinite.Should().BeTrue();
         immediate.Should().BeFalse();
         positive.Should().BeFalse("metadata stall age is based on AddedOn, not LastActivity");
     }
 
-    [Fact]
-    public async Task MetadataGrace_RequiresObservedContinuityAndFreshProtectionAtRemoval()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MetadataGrace_RequiresObservedContinuityBeforeRemovalOrEarlyBlocklist(bool earlyBlocklist)
     {
         var clock = new Mock<TimeProvider>();
         var now = DateTimeOffset.UtcNow;
@@ -1737,7 +1739,8 @@ public sealed class TorrentProcessorTests : IDisposable
         var configuration = new TorrentarrConfig();
         configuration.Settings.Tagless = true;
         configuration.ArrInstances["Sonarr"] = new ArrInstanceConfig { Category = "tv", Type = "sonarr" };
-        configuration.ArrInstances["Sonarr"].Torrent.StalledDelay = 0;
+        configuration.ArrInstances["Sonarr"].Torrent.StalledDelay = earlyBlocklist ? -1 : 0;
+        configuration.ArrInstances["Sonarr"].Torrent.ReSearchStalled = earlyBlocklist;
         configuration.ArrInstances["Sonarr"].Torrent.MetadataStallMinutes = 1;
         var seeding = new Mock<ISeedingService>();
         seeding.Setup(s => s.HnrAllowsDeleteAsync(torrent, It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
@@ -1746,9 +1749,10 @@ public sealed class TorrentProcessorTests : IDisposable
         var deletion = new Mock<ISafeDeletionService>();
         deletion.Setup(s => s.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.StalledDownload, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new SafeDeletionResult(true, false, 0));
+        var imports = new Mock<IArrImportService>();
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, configuration,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(),
-            seedingService: seeding.Object, safeDeletion: deletion.Object, clock: clock.Object, downloadStalls: new DownloadStallTracker());
+            imports.Object, seedingService: seeding.Object, safeDeletion: deletion.Object, clock: clock.Object, downloadStalls: new DownloadStallTracker());
         var process = typeof(TorrentProcessor).GetMethod("ProcessSingleTorrentAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
         async Task ObserveAsync()
         {
@@ -1759,9 +1763,16 @@ public sealed class TorrentProcessorTests : IDisposable
         now = now.AddSeconds(59);
         await ObserveAsync();
         deletion.VerifyNoOtherCalls();
+        imports.Verify(service => service.ProcessStalledBlocklistAsync(torrent, "tv", false, It.IsAny<CancellationToken>()), Times.Never);
         now = now.AddSeconds(1);
         await ObserveAsync();
-        deletion.VerifyAll();
+        if (earlyBlocklist)
+        {
+            imports.Verify(service => service.ProcessStalledBlocklistAsync(torrent, "tv", false, It.IsAny<CancellationToken>()), Times.Once);
+            deletion.VerifyNoOtherCalls();
+        }
+        else
+            deletion.VerifyAll();
     }
 
     [Fact]
@@ -1867,5 +1878,8 @@ public sealed class TorrentProcessorTests : IDisposable
             string? sort = null,
             CancellationToken cancellationToken = default)
             => Task.FromResult(_torrents);
+
+        public override Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
+            => Task.FromResult(_torrents.SingleOrDefault(torrent => torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)));
     }
 }

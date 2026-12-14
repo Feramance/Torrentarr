@@ -92,6 +92,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         _files = [new() { Index = 0, Name = "Movie/video.mkv", Size = 4, Progress = 1, Priority = 1 }];
         _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => [_torrent]);
+        _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _torrent);
         _client.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _files);
         _registry.Setup(registry => registry.GetClient("fixture")).Returns(_client.Object);
         _registry.Setup(registry => registry.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["fixture"] = _client.Object });
@@ -634,8 +635,10 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         _client.Verify(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
         _queueDeletes.Should().Equal(("false", blocklist ? "true" : "false", "true"),
             ("false", blocklist ? "true" : "false", "true"));
-        var replacement = await restartedDb.SonarrSearchRetries.SingleAsync();
-        replacement.BlocklistPending.Should().BeFalse();
+        if (blocklist)
+            (await restartedDb.SonarrSearchRetries.SingleAsync()).BlocklistPending.Should().BeFalse();
+        else
+            (await restartedDb.SonarrSearchRetries.CountAsync()).Should().Be(0);
         FailedTorrentReceipt.BlocksRemoval(restartedDb, _torrent).Should().BeTrue();
     }
 
@@ -649,6 +652,19 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: false);
         _torrent.Category.Should().Be("movies");
         _queueDeletes.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ParkingHoldsAnArrRowForAnotherPayload()
+    {
+        EnableParking();
+        _queue[0]!["outputPath"] = "/another-client/Movie";
+
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+
+        _torrent.Category.Should().Be("movies");
+        _queueDeletes.Should().BeEmpty();
+        (await _db.SonarrSearchRetries.CountAsync()).Should().Be(0);
     }
 
     [Fact]

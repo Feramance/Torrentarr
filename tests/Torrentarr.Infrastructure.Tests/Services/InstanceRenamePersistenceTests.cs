@@ -132,6 +132,28 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
     }
 
     [Fact]
+    public async Task RenameUpdatesBothOwnersOfAnInFlightQueueAction()
+    {
+        _before.ArrInstances["Radarr-before"] = new();
+        _after.ArrInstances["Radarr-after"] = new();
+        _loader.SaveConfig(_before);
+        _renames["Radarr-before"] = "Radarr-after";
+        var oldKey = MaintenancePersistence.Key("qBit-before", "abc", "stalled-queue");
+        MaintenancePersistence.Write(_db, oldKey, new { Client = "qBit-before", Arr = "Radarr-before", Stage = "removing", Server = "same-server" });
+
+        await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+
+        var key = MaintenancePersistence.Key("qBit-after", "abc", "stalled-queue");
+        var row = await _db.MaintenanceState.AsNoTracking().SingleAsync();
+        row.Key.Should().Be(key);
+        var receipt = JObject.Parse(row.Data);
+        receipt.Value<string>("Client").Should().Be("qBit-after");
+        receipt.Value<string>("Arr").Should().Be("Radarr-after");
+        receipt.Value<string>("Stage").Should().Be("removing");
+        receipt.Value<string>("Server").Should().Be("same-server");
+    }
+
+    [Fact]
     public async Task ArrRename_ReachesEveryMappedTable()
     {
         _before.ArrInstances["Radarr-before"] = new();

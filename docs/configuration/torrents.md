@@ -502,18 +502,24 @@ threshold and resets. [qBittorrent WebAPI transfer methods](https://github.com/q
 **Default:** `false`
 
 With `ReSearchStalled = true`, Torrentarr can blocklist the Arr queue entry during
-positive or infinite grace. The torrent stays in the client. If the Arr instance
+positive or infinite grace after any configured stall observation threshold has
+been met. The torrent stays in the client. If the Arr instance
 also has `ReSearch = true`, Torrentarr requests a replacement. A release that
 recovers after blocklisting may require manual import.
 
 With `ReSearchStalled = false` or `StalledDelay = 0`, Torrentarr waits for
 confirmed client removal before blocklisting and requesting any replacement.
-Torrentarr verifies the Arr queue rows against the torrent's client and checks
-configured clients for other copies of the same hash. A duplicate, unavailable
-client inventory, or changed queue identity holds the Arr action and replacement
-search. After a confirmed removal, Torrentarr can retry a saved queue action.
-An explicit failed-category move uses the queue entry when it verifies and parks
-the torrent.
+Torrentarr identifies the client automatically using the torrent hash and full
+content path reported by the client and the Arr queue. No client mapping setting
+is needed. Copies with different full paths can be distinguished. A shared,
+missing, or unverified path, an unavailable client inventory, or a changed queue
+row holds the Arr action and any replacement search. Failed-category moves and
+post-import blocklisting use the same check.
+
+After confirmed torrent removal, Torrentarr can resume a saved queue action.
+Replacement searches start after Arr confirms each required blocklist operation.
+Older saved blocklist requests without ownership evidence appear in Issues for
+manual review.
 
 ```toml
 ReSearchStalled = true
@@ -1092,15 +1098,17 @@ because a category change can relocate data.
 
 The worker retains the original torrent and files. Once the new category and the
 unchanged paths are confirmed, it clears the saved Arr queue entries using
-queue-only removal. Configured blocklisting uses that same queue request. A
-replacement is queued only after a fresh Arr queue read confirms clearance.
+queue-only removal. Torrentarr identifies those entries automatically from the
+hash and full payload path. When blocklisting and replacement are enabled, a
+replacement is queued after Arr confirms each blocklist request and a fresh
+queue read confirms clearance.
 Pending and confirmed import rescue take precedence over the move.
 
 SQLite records the original client, download epoch, Arr server and owner category,
 paths, and queue identities before the category change. Catalog sync can continue the queue step
 after a restart, including after the policy is disabled. It reviews up to 50
 pending receipts per batch with a 30-second budget. An ambiguous blocklist response
-holds the operation if the row is still present. A move never falls back to a
+holds the operation for review. A move never falls back to a
 torrent or file delete. Its receipt continues to protect the original download
 epoch against automatic removal, even after a later category or policy change.
 
