@@ -123,7 +123,7 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
         var ct = timeout.Token;
-        var settings = new ConnectionSettings(config.Type, config.Host, config.Port, config.UserName, config.Password, config.SkipTLSVerify, config.AuthMode, config.APIKey);
+        var settings = SettingsFor(config);
         var revision = _config?.Revision ?? 0;
         using var connectionScope = _logger.BeginScope(new Dictionary<string, object> { ["Operation"] = "ClientConnection", ["ClientInstance"] = name });
         _logger.LogDebug("Client connection reconciliation: type={Type}; endpoint={Host}:{Port}; disabled={Disabled}; revision={Revision}; probeBudget=5s", config.Type, DiagnosticText.Safe(config.Host), config.Port, config.Disabled, revision);
@@ -247,7 +247,16 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     public Task<int> EnsureAllConnectedAsync(IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>> instances, CancellationToken cancellationToken = default)
         => ReconcileAsync(instances, ct: cancellationToken);
 
-    public async Task<int> ReconcileAsync(IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>> instances, bool connect = true, CancellationToken ct = default)
+    public Task<int> ReconcileAsync(IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>> instances, bool connect = true, CancellationToken ct = default) =>
+        ReconcileCoreAsync(instances, connect, probeExisting: true, ct);
+
+    // Configuration changes need only retire obsolete connections and connect missing
+    // endpoints. Periodic recovery remains responsible for probing existing sessions.
+    public Task<int> ReconcileConfigurationAsync(IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>> instances, CancellationToken ct = default) =>
+        ReconcileCoreAsync(instances, connect: true, probeExisting: false, ct);
+
+    private async Task<int> ReconcileCoreAsync(IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>> instances,
+        bool connect, bool probeExisting, CancellationToken ct)
     {
         var desired = instances.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
         if (!await _reconcile.WaitAsync(TimeSpan.FromSeconds(5), ct))
@@ -266,35 +275,44 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
                 foreach (var name in _connectionErrors.Keys.Where(id => !desired.ContainsKey(id)).ToList())
                     _connectionErrors.Remove(name);
             }
+            if (!connect || !probeExisting)
+            {
+                // Invalidate every changed endpoint before starting any network probe.
+                lock (_clientsLock)
+                    foreach (var (name, config) in desired)
+                        RetireChangedConnection(name, config);
+            }
+            if (!connect) return 0;
+
             var count = 0;
             foreach (var (name, config) in desired)
             {
-                if (connect)
+                ct.ThrowIfCancellationRequested();
+                if (!probeExisting && IsConnected(name))
                 {
-                    if (await ConnectAsync(name, config, ct)) count++;
+                    count++;
+                    continue;
                 }
-                else
-                {
-                    var settings = new ConnectionSettings(config.Type, config.Host, config.Port, config.UserName, config.Password, config.SkipTLSVerify, config.AuthMode, config.APIKey);
-                    lock (_clientsLock)
-                    {
-                        var inactive = config.Disabled || config.Host == "CHANGE_ME";
-                        if (inactive || _settings.GetValueOrDefault(name) != settings)
-                            RemoveClient(name);
-                        // A failed login has no registered client settings. Do not clear its
-                        // rejection cache during a disconnect-only reconciliation unless the
-                        // credentials actually changed or the client was disabled.
-                        if (inactive || _authenticationFailures.TryGetValue(name, out var failure)
-                            && failure.Settings != settings)
-                            _authenticationFailures.Remove(name);
-                        if (inactive || !_authenticationFailures.ContainsKey(name))
-                            _connectionErrors.Remove(name);
-                    }
-                }
+                if (await ConnectAsync(name, config, ct)) count++;
             }
             return count;
         }
         finally { _reconcile.Release(); }
+    }
+
+    // Caller holds _clientsLock.
+    private void RetireChangedConnection(string name, TorrentClientInstanceConfig config)
+    {
+        var settings = SettingsFor(config);
+        var inactive = config.Disabled || config.Host == "CHANGE_ME";
+        if (inactive || _settings.GetValueOrDefault(name) != settings)
+            RemoveClient(name);
+        // Keep rejected credentials suppressed until the actual connection settings change.
+        if (inactive || _authenticationFailures.TryGetValue(name, out var failure)
+            && failure.Settings != settings)
+            _authenticationFailures.Remove(name);
+        if (inactive || !_authenticationFailures.ContainsKey(name))
+            _connectionErrors.Remove(name);
     }
 
     /// <summary>Connection errors for runtime diagnostics.</summary>

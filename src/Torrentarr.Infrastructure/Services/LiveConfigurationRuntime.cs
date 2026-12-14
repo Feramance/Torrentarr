@@ -29,7 +29,6 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
     {
         long applied = -1;
         long loggingApplied = -1;
-        Newtonsoft.Json.Linq.JToken? connectedSettings = null;
         HashSet<string>? managedCategories = null;
         void UpdateLogging(object? sender, ConfigReloadedEventArgs args)
         {
@@ -58,10 +57,6 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                             Interlocked.Exchange(ref loggingApplied, revision);
                         }
                         var desired = config.GetAllTorrentClients();
-                        var connectionSettings = Newtonsoft.Json.Linq.JToken.FromObject(desired.ToDictionary(
-                            p => p.Key, p => new { p.Value.Type, p.Value.Host, p.Value.Port, p.Value.UserName,
-                                p.Value.Password, p.Value.APIKey, p.Value.AuthMode, p.Value.SkipTLSVerify, p.Value.Disabled },
-                            StringComparer.OrdinalIgnoreCase));
                         var expected = desired.Values.Count(client => !client.Disabled && client.Host != "CHANGE_ME");
                         // Independent worker/category lifecycle work must not wait for client network probes.
                         if (services.GetService<WorkerProcessSupervisor>() is { } workers)
@@ -73,15 +68,9 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                             await categories.SyncWorkersWithConfigAsync();
                             managedCategories = desiredCategories;
                         }
-                        var needsConnectionReconciliation = connectedSettings == null
-                            || !Newtonsoft.Json.Linq.JToken.DeepEquals(connectedSettings, connectionSettings);
-                        var connected = expected;
-                        if (needsConnectionReconciliation)
-                        {
-                            // Retire changed endpoints before attempting any network connection.
-                            await clients.ReconcileAsync(desired, connect: false, ct: cycle.Token);
-                            connected = await clients.ReconcileAsync(desired, ct: cycle.Token);
-                        }
+                        var connected = clients is QBittorrentConnectionManager manager
+                            ? await manager.ReconcileConfigurationAsync(desired, cycle.Token)
+                            : await clients.ReconcileAsync(desired, ct: cycle.Token);
                         cycle.Token.ThrowIfCancellationRequested();
                         if (connected < expected)
                         {
@@ -92,7 +81,6 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                                 $"{id}: {(failures != null && failures.TryGetValue(id, out var error) ? error : "client not connected")}"));
                             throw new ClientActivationException($"Configuration revision {revision}: {expected - connected} of {expected} enabled torrent clients unavailable. {detail}");
                         }
-                        connectedSettings = connectionSettings;
                         reloader.Acknowledge("runtime", revision);
                         applied = revision;
                         lastFailure = null;
