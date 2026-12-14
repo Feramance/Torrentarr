@@ -325,8 +325,21 @@ it("shows library and ignored roots together in the hardlink audit", async () =>
   });
   expect(library).toBeVisible();
   expect(ignored).toBeVisible();
+  expect(
+    audit.getByText(/Each library root must exactly match a Torrentarr path/),
+  ).toBeVisible();
+  expect(
+    audit.getByText(/Each ignored root must exactly match a Torrentarr path/),
+  ).toBeVisible();
   expect(advanced).not.toContainElement(library);
   expect(advanced).not.toContainElement(ignored);
+  const findLinks = audit.getByRole("checkbox", {
+    name: "Find links inside library roots",
+  });
+  expect(findLinks).toBeEnabled();
+  expect(findLinks).not.toBeChecked();
+  fireEvent.click(findLinks);
+  expect(findLinks).toBeChecked();
   expect(
     within(advanced).getByRole("textbox", {
       name: "Maximum library entries per audit",
@@ -338,6 +351,11 @@ it("shows multiple tools and their advanced fields together", async () => {
   await loaded();
   const first = openTool("Error recovery");
   const second = openTool("Paused-torrent repair");
+  expect(
+    within(first).getByText(
+      /Recycle can permanently delete files through the torrent client/,
+    ),
+  ).toBeVisible();
   expect(
     within(first).getByLabelText(/Repair attempts per incident/),
   ).toBeVisible();
@@ -355,6 +373,63 @@ it("assigns every schema field to exactly one tool or shared settings", () => {
         maintenanceOperations.filter((tool) => tool.operation === owner),
       ).toHaveLength(1);
   }
+});
+it("edits one canonical operation control without changing the saved fallback", async () => {
+  set(document, "TorrentClient.one.Maintenance.ErrorRecovery.Enabled", true);
+  set(
+    document,
+    "TorrentClient.one.Maintenance.Operations.ErrorRecovery.Enabled",
+    null,
+  );
+  show();
+  await loaded();
+  const recovery = within(openTool("Error recovery"));
+  const enablement = recovery.getByRole("combobox", {
+    name: "Operation enablement",
+  });
+  expect(enablement).toHaveValue("inherit");
+  expect(
+    recovery.queryByLabelText("Enable error recovery (legacy fallback)"),
+  ).toBeNull();
+
+  fireEvent.change(enablement, { target: { value: "disabled" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() =>
+    expect(api.updateConfig).toHaveBeenCalledWith({
+      changes: {
+        "TorrentClient.one.Maintenance.Operations.ErrorRecovery.Enabled": false,
+      },
+    }),
+  );
+  expect(api.previewMaintenance).not.toHaveBeenCalled();
+});
+it("keeps retention controls with the retention tool rather than shared settings", async () => {
+  show();
+  await loaded();
+  expect(screen.queryByLabelText("Recycle retention (days)")).toBeNull();
+
+  const retention = within(openTool("Recycle-bin retention"));
+  expect(retention.getByLabelText("Recycle retention (days)")).toBeVisible();
+  expect(
+    retention.getByText(
+      /requires both the recycle bin and expired-file deletion to be enabled/i,
+    ),
+  ).toBeVisible();
+  expect(
+    retention.getByText(
+      /deleting expired files requires the recycle bin to be enabled/i,
+    ),
+  ).toBeVisible();
+  expect(
+    retention.getByLabelText("Allow deletion of expired recycle files"),
+  ).toBeVisible();
+  expect(retention.queryByText("Operation scope")).not.toBeInTheDocument();
+  expect(retention.queryByText("Included categories")).not.toBeInTheDocument();
+  expect(retention.queryByText("Excluded tags")).not.toBeInTheDocument();
+  expect(
+    retention.getByText(/Torrent category and tag filters do not apply/),
+  ).toBeVisible();
 });
 it("checks only the selected tool and applies a reviewed preview once", async () => {
   show();

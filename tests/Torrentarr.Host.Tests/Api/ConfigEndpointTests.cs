@@ -31,6 +31,39 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
     [Theory]
     [InlineData("/web/config")]
     [InlineData("/api/config")]
+    public async Task RejectedTrackerPresetsDoNotExposeAnnouncePasskeys(string endpoint)
+    {
+        using var client = _factory.CreateClientWithApiToken();
+        var loader = _factory.Services.GetRequiredService<ConfigurationLoader>();
+        var before = File.ReadAllText(loader.ConfigPath);
+        const string passkey = "fake-announce-passkey-for-regression";
+        using var response = await client.PostAsJsonAsync(endpoint, new
+        {
+            changes = new Dictionary<string, object>
+            {
+                ["TorrentClient.preset-fixture.Host"] = "fixture",
+                ["TorrentClient.preset-fixture.Disabled"] = true,
+                ["Trackers"] = new[]
+                {
+                    new
+                    {
+                        ClientIds = new[] { "preset-fixture" },
+                        URI = $"https://tracker.example/{passkey}/announce",
+                        Protection = new { Policy = "onlyencodes" }
+                    }
+                }
+            }
+        });
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await response.Content.ReadAsStringAsync()).Should()
+            .Contain("tracker.example").And.Contain("Remove Protection.Policy").And.NotContain(passkey);
+        File.ReadAllText(loader.ConfigPath).Should().Be(before);
+    }
+
+    [Theory]
+    [InlineData("/web/config")]
+    [InlineData("/api/config")]
     public async Task ConfigReadsRedactTheSavedWebhookDestination(string endpoint)
     {
         using var client = _factory.CreateClientWithApiToken();

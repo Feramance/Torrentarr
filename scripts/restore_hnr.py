@@ -40,10 +40,7 @@ def atomic_json(path, value):
 
 
 def host(value):
-    result = (urllib.parse.urlparse(value if "://" in value else "https://" + value).hostname or "").lower().rstrip(".")
-    if result == "tleechreload.org" or result.endswith(".tleechreload.org"):
-        result = result[:-len("tleechreload.org")] + "torrentleech.org"
-    return result
+    return (urllib.parse.urlparse(value if "://" in value else "https://" + value).hostname or "").lower().rstrip(".")
 
 
 def has_tag(tags, name):

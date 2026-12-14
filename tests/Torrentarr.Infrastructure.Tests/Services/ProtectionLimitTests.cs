@@ -71,7 +71,7 @@ public sealed class ProtectionLimitTests
     public void HistoricalThresholdEvidenceSurvivesButSeedingCreditRestarts(double progress, double historicalPercent, bool observe)
     {
         var config = new TorrentarrConfig();
-        config.TorrentClients["client"] = new() { Trackers = [new() { Uri = "tracker.example", Protection = new() { Policy = "onlyencodes" } }] };
+        config.TorrentClients["client"] = new() { Trackers = [new() { Uri = "tracker.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 } }] };
         var (service, _, db) = Create(config);
         using var database = db;
         MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", "hash", "protection:tracker.example:old-policy"),
@@ -109,7 +109,7 @@ public sealed class ProtectionLimitTests
     public void ReaddedTorrentDoesNotInheritAnOlderIncarnationsThreshold()
     {
         var config = new TorrentarrConfig();
-        config.TorrentClients["client"] = new() { Trackers = [new() { Uri = "tracker.example", Protection = new() { Policy = "onlyencodes" } }] };
+        config.TorrentClients["client"] = new() { Trackers = [new() { Uri = "tracker.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 } }] };
         var (service, _, db) = Create(config);
         using var database = db;
         MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", "hash", "protection-progress"),
@@ -154,7 +154,7 @@ public sealed class ProtectionLimitTests
     {
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new() { TorrentScanIntervalSeconds = 15 };
-        config.Trackers = [new() { ClientIds = ["client"], Uri = "tracker.example", Protection = new() { Policy = "onlyencodes" } }];
+        config.Trackers = [new() { ClientIds = ["client"], Uri = "tracker.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 } }];
         var clock = new TestClock();
         var (service, _, db) = Create(config, clock);
         using var database = db;

@@ -1188,20 +1188,16 @@ export const CONFIG_SCHEMA = {
           "Policy"
         ],
         "key": "CategorySeeding.Protection.Policy",
-        "label": "Tracker protection policy",
-        "kind": "select",
-        "default": "custom",
-        "comments": "Tracker protection policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "label": "Legacy policy marker",
+        "kind": "text",
+        "default": null,
+        "comments": "Legacy policy marker. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false,
-        "options": [
-          "custom",
-          "torrentleech-power",
-          "onlyencodes"
-        ]
+        "description": "Compatibility marker only. Omit it or use custom; named presets are not supported."
       },
       {
         "section": "qBit",
@@ -1259,7 +1255,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio."
+        "description": "Inherit uses the applicable parent setting (off if none). A client ratio does not prove tracker credit."
       },
       {
         "section": "qBit",
@@ -1298,7 +1294,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection.",
+        "description": "Blank inherits the parent deadline, if any. If no rule sets a deadline, there is no deadline. A missed deadline never clears protection.",
         "minimum": 1,
         "maximum": 876000
       },
@@ -1503,20 +1499,16 @@ export const CONFIG_SCHEMA = {
               "Policy"
             ],
             "key": "Protection.Policy",
-            "label": "Tracker protection policy",
-            "kind": "select",
+            "label": "Legacy policy marker",
+            "kind": "text",
             "default": null,
-            "comments": "Tracker protection policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Legacy policy marker. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
             "required": false,
             "secure": false,
-            "uiExpose": true,
+            "uiExpose": false,
             "applyLive": true,
             "requiresRestart": false,
-            "options": [
-              "custom",
-              "torrentleech-power",
-              "onlyencodes"
-            ]
+            "description": "Compatibility marker only. Omit it or use custom; named presets are not supported."
           },
           {
             "section": "TorrentClient",
@@ -1571,7 +1563,7 @@ export const CONFIG_SCHEMA = {
             "uiExpose": true,
             "applyLive": true,
             "requiresRestart": false,
-            "description": "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio."
+            "description": "Inherit uses the applicable parent setting (off if none). A client ratio does not prove tracker credit."
           },
           {
             "section": "TorrentClient",
@@ -1608,7 +1600,7 @@ export const CONFIG_SCHEMA = {
             "uiExpose": true,
             "applyLive": true,
             "requiresRestart": false,
-            "description": "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection.",
+            "description": "Blank inherits the parent deadline, if any. If no rule sets a deadline, there is no deadline. A missed deadline never clears protection.",
             "minimum": 1,
             "maximum": 876000
           },
@@ -2132,7 +2124,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Enable orphan scan. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false,
         "description": "Recycles unreferenced files when recycling is enabled; otherwise permanently deletes them. Requires complete ownership inspection and local path mappings."
@@ -2207,7 +2199,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Enable hardlink audit. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false
       },
@@ -2265,7 +2257,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Local library roots, each matching an explicit path mapping."
+        "description": "Each library root must exactly match a Torrentarr path in this client\u0027s path mappings."
       },
       {
         "section": "qBit",
@@ -2284,7 +2276,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Mapped local roots excluded from library coverage, such as nested cross-seed folders."
+        "description": "Each ignored root must exactly match a Torrentarr path in this client\u0027s path mappings. Add a separate mapping for a nested folder you want to exclude."
       },
       {
         "section": "qBit",
@@ -2356,7 +2348,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Enable automatic management. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false,
         "description": "Enables client automatic management, which may relocate content according to category paths."
@@ -2431,7 +2423,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Enable paused torrent repair. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false,
         "description": "Complete paused torrents are resumed, including intentionally paused torrents. Incomplete torrents are rechecked."
@@ -2469,7 +2461,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Enable unregistered cleanup. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false
       },
@@ -2583,7 +2575,7 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.RecycleBin.Enabled",
-        "label": "Enable recycle bin and retention",
+        "label": "Use recycle bin for eligible files",
         "kind": "checkbox",
         "default": false,
         "comments": "Opt-in local recycle storage. Off delegates authorized torrent/content deletion to the client without local mapping or global ownership checks. On requires safe recycling and never falls back to permanent deletion. Retention has a separate policy.",
@@ -2715,16 +2707,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.OrphanScan.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "qBit",
@@ -2786,7 +2778,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.OrphanScan.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "15 3 * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -2813,7 +2805,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "qBit",
@@ -2883,16 +2875,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.HardlinkAudit.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "qBit",
@@ -2954,7 +2946,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.HardlinkAudit.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "15 4 * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -2981,7 +2973,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "qBit",
@@ -3051,16 +3043,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.UnregisteredCleanup.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "qBit",
@@ -3122,7 +3114,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.UnregisteredCleanup.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/30 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -3149,7 +3141,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "qBit",
@@ -3219,16 +3211,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.CategoryReconcile.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "qBit",
@@ -3290,7 +3282,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.CategoryReconcile.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/15 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -3317,7 +3309,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "qBit",
@@ -3387,16 +3379,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.AutomaticManagement.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "qBit",
@@ -3458,7 +3450,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.AutomaticManagement.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/30 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -3485,7 +3477,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "qBit",
@@ -3555,16 +3547,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.PrivateTagging.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "qBit",
@@ -3626,7 +3618,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.PrivateTagging.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/30 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -3653,7 +3645,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "qBit",
@@ -3723,16 +3715,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.TrackerErrorTagging.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "qBit",
@@ -3794,7 +3786,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.TrackerErrorTagging.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/30 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -3821,7 +3813,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "qBit",
@@ -3891,16 +3883,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.RepairPaused.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "qBit",
@@ -3962,7 +3954,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.RepairPaused.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/30 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -3989,7 +3981,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "qBit",
@@ -4059,16 +4051,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.RecycleRetention.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "qBit",
@@ -4085,7 +4077,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false,
         "options": [
@@ -4130,7 +4122,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.RecycleRetention.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "45 4 * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -4154,10 +4146,10 @@ export const CONFIG_SCHEMA = {
         "comments": "Included categories. Empty applies no additional list entries; operation filters inherit client scope.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "qBit",
@@ -4174,7 +4166,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Excluded categories. Empty applies no additional list entries; operation filters inherit client scope.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false
       },
@@ -4193,7 +4185,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Excluded tags. Empty applies no additional list entries; operation filters inherit client scope.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false
       },
@@ -4227,16 +4219,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.ErrorRecovery.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "qBit",
@@ -4298,7 +4290,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.ErrorRecovery.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/5 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -4325,7 +4317,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "qBit",
@@ -4400,7 +4392,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Enable error recovery (legacy fallback). Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false
       },
@@ -4424,7 +4416,8 @@ export const CONFIG_SCHEMA = {
         "options": [
           "keep",
           "recycle"
-        ]
+        ],
+        "description": "Keep preserves files. Recycle moves eligible files to the recycle bin when it is enabled. If it is off, Recycle can permanently delete files through the torrent client. If the bin is enabled but the files cannot be safely mapped, removal is blocked."
       },
       {
         "section": "qBit",
@@ -4474,15 +4467,16 @@ export const CONFIG_SCHEMA = {
           "MaxPerRun"
         ],
         "key": "Maintenance.ErrorRecovery.MaxPerRun",
-        "label": "Maximum new rechecks per run",
+        "label": "Maximum error-recovery actions per run",
         "kind": "number",
         "default": 2,
-        "comments": "Maximum new rechecks per run. Zero permits no mutations for action/deletion caps; inspection budgets must be positive.",
+        "comments": "Maximum error-recovery actions per run. Zero permits no mutations for action/deletion caps; inspection budgets must be positive.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
+        "description": "Caps error-recovery actions, including rechecks and escalation. It is also the shared per-client limit for new maintenance rechecks, including paused-torrent repair.",
         "minimum": 0
       },
       {
@@ -4569,16 +4563,16 @@ export const CONFIG_SCHEMA = {
           "RetentionEnabled"
         ],
         "key": "Maintenance.RecycleBin.RetentionEnabled",
-        "label": "Enable expired-file deletion",
+        "label": "Allow deletion of expired recycle files",
         "kind": "checkbox",
         "default": true,
-        "comments": "Enable expired-file deletion. Off disables this behavior; operation enablement and authorization still apply.",
+        "comments": "Allow deletion of expired recycle files. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Independent of recycle storage. Off preserves recycled files indefinitely."
+        "description": "Deleting expired files requires the recycle bin to be enabled. Turn this off to keep recycled files indefinitely."
       },
       {
         "section": "qBit",
@@ -4616,7 +4610,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit local roots to scan. Each must match a path mapping. Blank disables filesystem scanning."
+        "description": "Explicit local roots to scan. Each must exactly match a Torrentarr path in this client\u0027s path mappings. Blank disables filesystem scanning."
       },
       {
         "section": "qBit",
@@ -5238,20 +5232,16 @@ export const CONFIG_SCHEMA = {
           "Policy"
         ],
         "key": "CategorySeeding.Protection.Policy",
-        "label": "Tracker protection policy",
-        "kind": "select",
-        "default": "custom",
-        "comments": "Tracker protection policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "label": "Legacy policy marker",
+        "kind": "text",
+        "default": null,
+        "comments": "Legacy policy marker. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false,
-        "options": [
-          "custom",
-          "torrentleech-power",
-          "onlyencodes"
-        ]
+        "description": "Compatibility marker only. Omit it or use custom; named presets are not supported."
       },
       {
         "section": "TorrentClient",
@@ -5309,7 +5299,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio."
+        "description": "Inherit uses the applicable parent setting (off if none). A client ratio does not prove tracker credit."
       },
       {
         "section": "TorrentClient",
@@ -5348,7 +5338,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection.",
+        "description": "Blank inherits the parent deadline, if any. If no rule sets a deadline, there is no deadline. A missed deadline never clears protection.",
         "minimum": 1,
         "maximum": 876000
       },
@@ -5553,20 +5543,16 @@ export const CONFIG_SCHEMA = {
               "Policy"
             ],
             "key": "Protection.Policy",
-            "label": "Tracker protection policy",
-            "kind": "select",
+            "label": "Legacy policy marker",
+            "kind": "text",
             "default": null,
-            "comments": "Tracker protection policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+            "comments": "Legacy policy marker. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
             "required": false,
             "secure": false,
-            "uiExpose": true,
+            "uiExpose": false,
             "applyLive": true,
             "requiresRestart": false,
-            "options": [
-              "custom",
-              "torrentleech-power",
-              "onlyencodes"
-            ]
+            "description": "Compatibility marker only. Omit it or use custom; named presets are not supported."
           },
           {
             "section": "TorrentClient",
@@ -5621,7 +5607,7 @@ export const CONFIG_SCHEMA = {
             "uiExpose": true,
             "applyLive": true,
             "requiresRestart": false,
-            "description": "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio."
+            "description": "Inherit uses the applicable parent setting (off if none). A client ratio does not prove tracker credit."
           },
           {
             "section": "TorrentClient",
@@ -5658,7 +5644,7 @@ export const CONFIG_SCHEMA = {
             "uiExpose": true,
             "applyLive": true,
             "requiresRestart": false,
-            "description": "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection.",
+            "description": "Blank inherits the parent deadline, if any. If no rule sets a deadline, there is no deadline. A missed deadline never clears protection.",
             "minimum": 1,
             "maximum": 876000
           },
@@ -6198,7 +6184,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Enable orphan scan. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false,
         "description": "Recycles unreferenced files when recycling is enabled; otherwise permanently deletes them. Requires complete ownership inspection and local path mappings."
@@ -6273,7 +6259,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Enable hardlink audit. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false
       },
@@ -6331,7 +6317,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Local library roots, each matching an explicit path mapping."
+        "description": "Each library root must exactly match a Torrentarr path in this client\u0027s path mappings."
       },
       {
         "section": "TorrentClient",
@@ -6350,7 +6336,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Mapped local roots excluded from library coverage, such as nested cross-seed folders."
+        "description": "Each ignored root must exactly match a Torrentarr path in this client\u0027s path mappings. Add a separate mapping for a nested folder you want to exclude."
       },
       {
         "section": "TorrentClient",
@@ -6422,7 +6408,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Enable automatic management. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false,
         "description": "Enables client automatic management, which may relocate content according to category paths."
@@ -6497,7 +6483,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Enable paused torrent repair. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false,
         "description": "Complete paused torrents are resumed, including intentionally paused torrents. Incomplete torrents are rechecked."
@@ -6535,7 +6521,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Enable unregistered cleanup. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false
       },
@@ -6649,7 +6635,7 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.RecycleBin.Enabled",
-        "label": "Enable recycle bin and retention",
+        "label": "Use recycle bin for eligible files",
         "kind": "checkbox",
         "default": false,
         "comments": "Opt-in local recycle storage. Off delegates authorized torrent/content deletion to the client without local mapping or global ownership checks. On requires safe recycling and never falls back to permanent deletion. Retention has a separate policy.",
@@ -6781,16 +6767,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.OrphanScan.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "TorrentClient",
@@ -6852,7 +6838,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.OrphanScan.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "15 3 * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -6879,7 +6865,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "TorrentClient",
@@ -6949,16 +6935,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.HardlinkAudit.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "TorrentClient",
@@ -7020,7 +7006,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.HardlinkAudit.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "15 4 * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -7047,7 +7033,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "TorrentClient",
@@ -7117,16 +7103,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.UnregisteredCleanup.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "TorrentClient",
@@ -7188,7 +7174,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.UnregisteredCleanup.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/30 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -7215,7 +7201,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "TorrentClient",
@@ -7285,16 +7271,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.CategoryReconcile.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "TorrentClient",
@@ -7356,7 +7342,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.CategoryReconcile.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/15 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -7383,7 +7369,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "TorrentClient",
@@ -7453,16 +7439,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.AutomaticManagement.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "TorrentClient",
@@ -7524,7 +7510,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.AutomaticManagement.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/30 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -7551,7 +7537,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "TorrentClient",
@@ -7621,16 +7607,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.PrivateTagging.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "TorrentClient",
@@ -7692,7 +7678,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.PrivateTagging.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/30 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -7719,7 +7705,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "TorrentClient",
@@ -7789,16 +7775,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.TrackerErrorTagging.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "TorrentClient",
@@ -7860,7 +7846,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.TrackerErrorTagging.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/30 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -7887,7 +7873,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "TorrentClient",
@@ -7957,16 +7943,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.RepairPaused.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "TorrentClient",
@@ -8028,7 +8014,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.RepairPaused.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/30 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -8055,7 +8041,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "TorrentClient",
@@ -8125,16 +8111,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.RecycleRetention.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "TorrentClient",
@@ -8151,7 +8137,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Operation scope. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false,
         "options": [
@@ -8196,7 +8182,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.RecycleRetention.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "45 4 * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -8220,10 +8206,10 @@ export const CONFIG_SCHEMA = {
         "comments": "Included categories. Empty applies no additional list entries; operation filters inherit client scope.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "TorrentClient",
@@ -8240,7 +8226,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Excluded categories. Empty applies no additional list entries; operation filters inherit client scope.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false
       },
@@ -8259,7 +8245,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Excluded tags. Empty applies no additional list entries; operation filters inherit client scope.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false
       },
@@ -8293,16 +8279,16 @@ export const CONFIG_SCHEMA = {
           "Enabled"
         ],
         "key": "Maintenance.Operations.ErrorRecovery.Enabled",
-        "label": "Enable operation",
+        "label": "Operation enablement",
         "kind": "checkbox",
-        "default": false,
-        "comments": "Enable operation. Off disables this behavior; operation enablement and authorization still apply.",
+        "default": null,
+        "comments": "Operation enablement. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit operation override. Existing configs without an override retain their legacy enablement."
+        "description": "Sets this tool\u2019s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on."
       },
       {
         "section": "TorrentClient",
@@ -8364,7 +8350,7 @@ export const CONFIG_SCHEMA = {
         "key": "Maintenance.Operations.ErrorRecovery.Schedule",
         "label": "Operation schedule (UTC)",
         "kind": "text",
-        "default": "*/5 * * * *",
+        "default": "",
         "comments": "Operation schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
@@ -8391,7 +8377,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank inherits client-wide scope. Entries narrow that scope."
+        "description": "Blank adds no category restriction. Entries narrow the effective operation scope."
       },
       {
         "section": "TorrentClient",
@@ -8466,7 +8452,7 @@ export const CONFIG_SCHEMA = {
         "comments": "Enable error recovery (legacy fallback). Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false
       },
@@ -8490,7 +8476,8 @@ export const CONFIG_SCHEMA = {
         "options": [
           "keep",
           "recycle"
-        ]
+        ],
+        "description": "Keep preserves files. Recycle moves eligible files to the recycle bin when it is enabled. If it is off, Recycle can permanently delete files through the torrent client. If the bin is enabled but the files cannot be safely mapped, removal is blocked."
       },
       {
         "section": "TorrentClient",
@@ -8540,15 +8527,16 @@ export const CONFIG_SCHEMA = {
           "MaxPerRun"
         ],
         "key": "Maintenance.ErrorRecovery.MaxPerRun",
-        "label": "Maximum new rechecks per run",
+        "label": "Maximum error-recovery actions per run",
         "kind": "number",
         "default": 2,
-        "comments": "Maximum new rechecks per run. Zero permits no mutations for action/deletion caps; inspection budgets must be positive.",
+        "comments": "Maximum error-recovery actions per run. Zero permits no mutations for action/deletion caps; inspection budgets must be positive.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
+        "description": "Caps error-recovery actions, including rechecks and escalation. It is also the shared per-client limit for new maintenance rechecks, including paused-torrent repair.",
         "minimum": 0
       },
       {
@@ -8635,16 +8623,16 @@ export const CONFIG_SCHEMA = {
           "RetentionEnabled"
         ],
         "key": "Maintenance.RecycleBin.RetentionEnabled",
-        "label": "Enable expired-file deletion",
+        "label": "Allow deletion of expired recycle files",
         "kind": "checkbox",
         "default": true,
-        "comments": "Enable expired-file deletion. Off disables this behavior; operation enablement and authorization still apply.",
+        "comments": "Allow deletion of expired recycle files. Off disables this behavior; operation enablement and authorization still apply.",
         "required": false,
         "secure": false,
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Independent of recycle storage. Off preserves recycled files indefinitely."
+        "description": "Deleting expired files requires the recycle bin to be enabled. Turn this off to keep recycled files indefinitely."
       },
       {
         "section": "TorrentClient",
@@ -8682,7 +8670,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Explicit local roots to scan. Each must match a path mapping. Blank disables filesystem scanning."
+        "description": "Explicit local roots to scan. Each must exactly match a Torrentarr path in this client\u0027s path mappings. Blank disables filesystem scanning."
       },
       {
         "section": "TorrentClient",
@@ -10701,20 +10689,16 @@ export const CONFIG_SCHEMA = {
           "Policy"
         ],
         "key": "Policy",
-        "label": "Tracker protection policy",
-        "kind": "select",
-        "default": "custom",
-        "comments": "Tracker protection policy. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "label": "Legacy policy marker",
+        "kind": "text",
+        "default": null,
+        "comments": "Legacy policy marker. Uses the displayed units and default; operation prerequisites and protection checks still apply.",
         "required": false,
         "secure": false,
-        "uiExpose": true,
+        "uiExpose": false,
         "applyLive": true,
         "requiresRestart": false,
-        "options": [
-          "custom",
-          "torrentleech-power",
-          "onlyencodes"
-        ]
+        "description": "Compatibility marker only. Omit it or use custom; named presets are not supported."
       },
       {
         "section": "TrackerProtection",
@@ -10766,7 +10750,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Off by default: a client ratio does not prove tracker credit. OnlyEncodes never clears on ratio."
+        "description": "Inherit uses the applicable parent setting (off if none). A client ratio does not prove tracker credit."
       },
       {
         "section": "TrackerProtection",
@@ -10801,7 +10785,7 @@ export const CONFIG_SCHEMA = {
         "uiExpose": true,
         "applyLive": true,
         "requiresRestart": false,
-        "description": "Blank means no deadline, except OnlyEncodes uses an explicitly unconfirmed 168-hour warning window. A missed deadline never clears protection.",
+        "description": "Blank inherits the parent deadline, if any. If no rule sets a deadline, there is no deadline. A missed deadline never clears protection.",
         "minimum": 1,
         "maximum": 876000
       },

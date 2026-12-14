@@ -13,19 +13,17 @@ public class UnifiedProtectionTests
     private static readonly DateTimeOffset Now = DateTimeOffset.UnixEpoch.AddDays(10);
 
     [Theory]
-    [InlineData("custom", "time")]
-    [InlineData("custom", "ratio")]
-    [InlineData("custom", "and")]
-    [InlineData("custom", "or")]
-    [InlineData("onlyencodes", "or")]
-    [InlineData("torrentleech-power", "or")]
-    public void EveryPolicyPreservesIncompleteDownloadsAtThreshold(string preset, string mode)
+    [InlineData("time")]
+    [InlineData("ratio")]
+    [InlineData("and")]
+    [InlineData("or")]
+    public void EveryCompletionModePreservesIncompleteDownloadsAtThreshold(string mode)
     {
         foreach (var progress in new[] { .1, .10001, .5, .99999 })
         {
             var torrent = new TorrentInfo { AddedOn = 1, Progress = progress, Ratio = 100, SeedingTime = 9999999 };
             var observation = new ProtectionObservation { AddedOn = 1, ClientSeedSeconds = 9999999, SeedSeconds = 9999999 };
-            var policy = new TrackerProtectionConfig { Policy = preset, CompletionMode = mode, AllowClientRatioClearance = true };
+            var policy = new TrackerProtectionConfig { CompletionMode = mode, AllowClientRatioClearance = true };
             TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, Now, true).State.Should().Be("protected");
         }
     }
@@ -143,7 +141,7 @@ public class UnifiedProtectionTests
             [[Trackers]]
             HitAndRunMode = 'disabled'
             MinSeedingTimeDays = 1
-            Protection = { Policy = 'onlyencodes', MinimumSeedHours = 48.0, AdditionalSeedHours = 6.0 }
+            Protection = { CompletionMode = 'time', MinimumSeedHours = 48.0, AdditionalSeedHours = 6.0 }
             """)!;
         UnifiedProtectionMigration.Migrate(table);
         var policy = (TomlTable)((TomlTableArray)table["Trackers"])[0]["Protection"];

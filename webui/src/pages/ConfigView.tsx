@@ -14,6 +14,7 @@ import { ConfigFieldSearch } from "./config/ConfigFieldSearch";
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -437,7 +438,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
   const editorRef = useRef<HTMLDivElement>(null);
   const editorTrigger = useRef<HTMLElement | null>(null);
   const [editorRequest, setEditorRequest] = useState(0);
-  useEffect(() => {
+  // Focus the linked field after the popup sets its initial focus, before paint.
+  useLayoutEffect(() => {
     const editor = editorRef.current;
     const requested = destinationFocus.current;
     if (!editorRequest || !editor || !requested) return;

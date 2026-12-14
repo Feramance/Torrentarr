@@ -2381,7 +2381,7 @@ it("opens tracker dialogs, discards canceled changes and keeps invalid edits ope
             Name: "First",
             URI: "https://user:secret@first.example/announce/passkey?token=hidden",
             ClientIds: ["qBit"],
-            Protection: { Policy: "onlyencodes" },
+            Protection: { CompletionMode: "time", MinimumSeedHours: 30 },
             RemoveTorrent: -1,
           },
           {
@@ -2412,7 +2412,7 @@ it("opens tracker dialogs, discards canceled changes and keeps invalid edits ope
   const firstCard = trackers.getByRole("article", { name: "First" });
   const secondCard = trackers.getByRole("article", { name: "Second" });
   expect(firstCard).toHaveTextContent("first.example");
-  expect(firstCard).toHaveTextContent("OnlyEncodes");
+  expect(firstCard).toHaveTextContent("Seeding time only");
   expect(firstCard).toHaveTextContent("Never remove");
   expect(firstCard).not.toHaveTextContent(
     /user|secret|announce|passkey|hidden/,
@@ -2421,6 +2421,15 @@ it("opens tracker dialogs, discards canceled changes and keeps invalid edits ope
   expect(secondCard).toHaveTextContent("Ratio only");
   expect(trackers.queryByRole("textbox", { name: "URI" })).toBeNull();
   await user.click(first);
+  expect(
+    editor().getByRole("combobox", {
+      name: "Allow client-estimated ratio clearance",
+    }),
+  ).toHaveValue("inherit");
+  expect(editor().getByLabelText("Minimum ratio")).toBeVisible();
+  expect(
+    editor().getByText(/Blank inherits the parent deadline/),
+  ).toBeVisible();
   await user.clear(uri());
   await user.type(uri(), "https://draft.example");
   expect(uri()).toHaveValue("https://draft.example");

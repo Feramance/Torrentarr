@@ -18,21 +18,32 @@ function trackerProtectionSummary(
   if (!policy || typeof policy !== "object") return undefined;
   if (policy.Enabled === false)
     return "Protection is explicitly disabled here. Other applicable tracker obligations still apply.";
-  const preset = String(policy.Policy ?? "custom");
-  const hours =
-    preset === "onlyencodes"
-      ? 48
-      : preset === "torrentleech-power"
-        ? 192
-        : Number(policy.MinimumSeedHours ?? 48);
+  const mode = policy.CompletionMode;
+  const details = [
+    `Completed clearance: ${mode ?? "inherited"}.`,
+    mode !== "ratio" && policy.MinimumSeedHours != null
+      ? `Minimum completed seed time: ${policy.MinimumSeedHours} hours.`
+      : "",
+    mode !== "ratio" && policy.AdditionalSeedHours != null
+      ? `Extra seed time: ${policy.AdditionalSeedHours} hours.`
+      : "",
+    mode === "time"
+      ? "Ratio never replaces required seeding time."
+      : policy.AllowClientRatioClearance === true
+        ? "Client-estimated ratio clearance is explicitly enabled; it cannot guarantee tracker credit."
+        : policy.AllowClientRatioClearance === false
+          ? "Client-estimated ratio clearance is explicitly disabled."
+          : "Client-estimated ratio clearance is inherited.",
+    policy.AccountingGraceMinutes != null
+      ? `Accounting grace: ${policy.AccountingGraceMinutes} minutes.`
+      : "",
+    policy.DownloadThresholdPercent != null
+      ? `Incomplete torrents at or above ${policy.DownloadThresholdPercent}% are always preserved.`
+      : "Incomplete torrents at or above the inherited threshold are preserved.",
+  ].filter(Boolean);
   return (
-    `- **${name}** — ${preset} protection: ${hours} mandatory completed seed hours, ${Number(policy.AdditionalSeedHours ?? 6)} extra hours and ${Number(policy?.AccountingGraceMinutes ?? 60)} minutes of accounting grace. ` +
-    (preset === "onlyencodes"
-      ? "Ratio never replaces mandatory time. The default 168-hour warning deadline awaits confirmation. "
-      : policy.AllowClientRatioClearance
-        ? "Client-estimated ratio clearance is explicitly enabled; it cannot guarantee tracker credit. "
-        : "Client-ratio-only clearance is disabled. ") +
-    `Incomplete torrents at or above ${preset === "custom" ? Number(policy.DownloadThresholdPercent ?? 10) : 10}% are always preserved. Completed clearance uses ${policy.CompletionMode ?? "or"} requirements. Unknown obligations remain protected. Every applicable tracker must clear; a missed deadline never permits removal.`
+    `- **${name}** — Configured protection. ${details.join(" ")} ` +
+    "Settings not specified here inherit from applicable parent rules or use defaults. Unknown obligations remain protected. Every applicable tracker must clear; a missed deadline never permits removal."
   );
 }
 

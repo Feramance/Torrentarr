@@ -38,6 +38,30 @@ public sealed class TrackerScopeTests : IDisposable
         loaded.Settings.TrackerRules.Should().BeEquivalentTo(config.Settings.TrackerRules);
     }
 
+    [Theory]
+    [InlineData("onlyencodes", true)]
+    [InlineData("torrentleech-power", false)]
+    public void LegacyPresetsBlockActivationWithoutRewritingTheUsersConfig(string preset, bool scoped)
+    {
+        var version = ConfigurationLoader.ExpectedConfigVersion;
+        var protection = $"Protection = {{ Policy = '{preset}', MinimumSeedHours = 36.0, CompletionMode = 'time' }}";
+        var section = scoped ? "[[Trackers]]\nClientIds = ['qBit']" : "[[qBit.Trackers]]";
+        const string passkey = "fake-announce-passkey-for-regression";
+        var original = $"[Settings]\nConfigVersion = '{version}'\n[qBit]\nHost = 'localhost'\n{section}\nURI = 'https://tracker.example/{passkey}/announce'\n{protection}\n";
+        File.WriteAllText(ConfigPath, original);
+        var loader = new ConfigurationLoader(ConfigPath);
+
+        var activate = () => loader.Load();
+        activate.Should().Throw<Exception>().WithMessage("*presets are no longer supported*")
+            .Which.Message.Should().Contain("Remove Protection.Policy").And.NotContain(passkey);
+        File.ReadAllText(ConfigPath).Should().Be(original);
+
+        File.WriteAllText(ConfigPath, original.Replace($"Policy = '{preset}', ", "", StringComparison.Ordinal));
+        var configured = TrackerRules.All(loader.Load()).Single().Protection!.Resolve();
+        configured.CompletionMode.Should().Be("time");
+        configured.MinimumSeedHours.Should().Be(36);
+    }
+
     [Fact]
     public void MixedConfigPreservesRulesAndScopesThroughMigrationAndSave()
     {
@@ -73,7 +97,7 @@ public sealed class TrackerScopeTests : IDisposable
             URI = 'https://tracker.example'
             Priority = 5
             [Sonarr-TV.Torrent.Trackers.Protection]
-            Policy = 'onlyencodes'
+            CompletionMode = 'time'
             AdditionalSeedHours = 8
             """;
         File.WriteAllText(ConfigPath, original);
@@ -246,7 +270,7 @@ public sealed class TrackerScopeTests : IDisposable
             URI = 'explicit.example.test'
             HitAndRunMode = 'or'
             [Trackers.Protection]
-            Policy = 'onlyencodes'
+            CompletionMode = 'time'
             """;
         File.WriteAllText(ConfigPath, original);
         var loader = new ConfigurationLoader(ConfigPath);
@@ -257,7 +281,7 @@ public sealed class TrackerScopeTests : IDisposable
         rule.Protection.MinimumSeedHours.Should().Be(48);
         rule.Protection.DownloadThresholdPercent.Should().Be(20);
         if (mode == "disabled") rule.Protection.Enabled.Should().BeFalse();
-        config.Trackers[1].Protection!.Resolve().Should().BeEquivalentTo(new TrackerProtectionConfig { Policy = "onlyencodes" });
+        config.Trackers[1].Protection!.Resolve().Should().BeEquivalentTo(new TrackerProtectionConfig { CompletionMode = "time" });
 
         var migrated = File.ReadAllText(ConfigPath);
         loader.Load().Trackers.Should().BeEquivalentTo(config.Trackers);
