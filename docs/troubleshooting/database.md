@@ -349,6 +349,9 @@ copy, so SQLite opens it without sidecars from the old database.
     torrentarr --backup-database /config/backups/torrentarr.db.$(date -u +%Y%m%d)
     ```
 
+    Choose a separate backup file. Torrentarr refuses to use the active database
+    or its SQLite companion files as the destination.
+
 === "Method 1: WAL Checkpoint"
     ```bash
     # Stop Torrentarr first

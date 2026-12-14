@@ -177,11 +177,13 @@ public class DatabaseHealthService : IDatabaseHealthService
         string? temporary = null;
         try
         {
-            if (!File.Exists(sourcePath)) throw new FileNotFoundException("Database file not found.", sourcePath);
-            var destination = Path.GetFullPath(destinationPath);
-            if (File.Exists(destination) && string.Equals(ResolvePath(new FileInfo(sourcePath)),
-                ResolvePath(new FileInfo(destination)), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                throw new IOException("Backup destination resolves to the source database.");
+            var sourceFile = new FileInfo(sourcePath);
+            if (!sourceFile.Exists) throw new FileNotFoundException("Database file not found.", sourcePath);
+            var destinationFile = new FileInfo(destinationPath);
+            var destination = destinationFile.FullName;
+            if (IsLiveDatabasePath(destination, sourceFile.FullName)
+                || IsLiveDatabasePath(ResolvePath(destinationFile), ResolvePath(sourceFile)))
+                throw new IOException("Backup destination resolves to the source database or one of its SQLite companion files.");
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
@@ -217,12 +219,21 @@ public class DatabaseHealthService : IDatabaseHealthService
             if (temporary != null && File.Exists(temporary)) File.Delete(temporary);
         }
 
+        static bool IsLiveDatabasePath(string destination, string source)
+        {
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            return new[] { "", "-wal", "-shm", "-journal" }
+                .Any(suffix => destination.Equals(source + suffix, comparison));
+        }
+
         static string ResolvePath(FileSystemInfo item)
         {
-            if (item.ResolveLinkTarget(returnFinalTarget: true) is { } target)
-                return ResolvePath(target);
             var parent = item is DirectoryInfo directory ? directory.Parent : ((FileInfo)item).Directory;
-            return parent == null ? item.FullName : Path.Combine(ResolvePath(parent), item.Name);
+            if (parent == null) return item.FullName;
+            if (item.Exists && (item.Attributes & FileAttributes.ReparsePoint) != 0
+                && item.ResolveLinkTarget(returnFinalTarget: true) is { } target)
+                return ResolvePath(target);
+            return Path.Combine(ResolvePath(parent), item.Name);
         }
     }
 
