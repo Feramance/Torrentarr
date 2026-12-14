@@ -2133,6 +2133,7 @@ class ProcessOrchestratorService : BackgroundService
     private bool _qbitConfigured;
     private readonly IConfigReloader? _reloader;
     private readonly SemaphoreSlim _configurationChanged = new(0, 1);
+    private long _automationRevision;
     private readonly Dictionary<string, (int Failed, int Recheck)> _specialCategoryCounts = new(StringComparer.OrdinalIgnoreCase);
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
@@ -2152,10 +2153,16 @@ class ProcessOrchestratorService : BackgroundService
         _scopeFactory = scopeFactory;
         _stateManager = stateManager;
         _safeDeletion = safeDeletion;
+        _automationRevision = config.GetLatestComponentRevision(string.Empty);
         RefreshConfiguration();
     }
 
-    private void OnConfigurationChanged(object? sender, ConfigReloadedEventArgs args) { if (args.Success) NotifyConfigurationChanged(); }
+    private void OnConfigurationChanged(object? sender, ConfigReloadedEventArgs args)
+    {
+        if (!args.Success) return;
+        var revision = _config.GetLatestComponentRevision(string.Empty);
+        if (Interlocked.Exchange(ref _automationRevision, revision) != revision) NotifyConfigurationChanged();
+    }
 
     public void NotifyConfigurationChanged()
     {
@@ -2237,8 +2244,7 @@ class ProcessOrchestratorService : BackgroundService
                 {
                     using var configuration = _config.BeginAutomationOperation();
                     passRevision = _config.Revision;
-                    using var cycle = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, _config.GetConfigurationChangedToken());
-                    using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(cycle.Token, stoppingToken);
+                    using var cycle = _config.BeginCycle(stoppingToken);
                     RefreshConfiguration();
                     intervals = TorrentScanSchedule.Intervals(_config);
                     freeSpaceEnabled = TorrentPolicyHelper.EnableFreeSpace(_config);
@@ -2250,7 +2256,7 @@ class ProcessOrchestratorService : BackgroundService
                         if (refresh || latest != connectionRevision)
                         { scans.Reset(); storageScans.Reset(); refresh = true; }
                         connectionRevision = latest;
-                        due = scans.TakeDue(intervals, passRevision);
+                        due = scans.TakeDue(intervals, _config.GetComponentRevision(string.Empty));
                         if (_qbitManager.IsConnected())
                         {
                             if (due.Count > 0) await ProcessSpecialCategoriesAsync(cycle.Token, due);

@@ -575,9 +575,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         using var processing = ConfigMutationGuard.EnterProcessing();
         var locks = plan.ClientInstanceIds.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
             .Select(id => _instanceLocks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1))).ToList();
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, _config.GetConfigurationChangedToken());
-        using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(linked.Token, lifetime.Token);
+        using var linked = _config.BeginCycle(outerCt);
         var hardlinkScans = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var run = new MaintenanceRunSummary
         {
@@ -595,7 +593,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         {
             if (_current != null) throw new InvalidOperationException("A maintenance run is already active.");
             _current = run;
-            _activeCancellation = lifetime;
+            _activeCancellation = linked.Lifetime;
         }
 
         var acquired = new List<SemaphoreSlim>(locks.Count);

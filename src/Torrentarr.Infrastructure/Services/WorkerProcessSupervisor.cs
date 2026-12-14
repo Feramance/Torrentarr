@@ -52,19 +52,40 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         await EnsureFFprobeUpdatedAsync(stoppingToken);
         stoppingToken.ThrowIfCancellationRequested();
         StartWorkers();
+        var notifiedRevision = _reloader?.Revision ?? 0;
+        var nextMonitor = DateTimeOffset.MinValue;
         try
         {
             while (!stoppingToken.IsCancellationRequested)
             {
                 var revision = _reloader?.Revision ?? 0;
-                await MonitorWorkersAsync(stoppingToken);
-                await StopRemovedWorkersAsync(stoppingToken);
+                if (revision != notifiedRevision)
+                {
+                    await NotifyWorkersAsync("config-reload", stoppingToken);
+                    notifiedRevision = revision;
+                }
+
+                if (DateTimeOffset.UtcNow >= nextMonitor)
+                {
+                    await MonitorWorkersAsync(stoppingToken);
+                    await StopRemovedWorkersAsync(stoppingToken);
+                    nextMonitor = DateTimeOffset.UtcNow.AddSeconds(5);
+                }
+                else if (_reloader?.GetStatus().State == "pending")
+                {
+                    // Delivery acknowledgement does not require the full health/restart pass.
+                    await GetProcessStatusAsync();
+                }
+
+                var delay = nextMonitor - DateTimeOffset.UtcNow;
+                if (delay <= TimeSpan.Zero) continue;
                 if (_reloader != null)
                 {
-                    await _reloader.WaitForChangeAsync(revision, TimeSpan.FromSeconds(1), stoppingToken);
-                    if (_reloader.Revision != revision) await NotifyWorkersAsync("config-reload", stoppingToken);
+                    if (_reloader.GetStatus().State == "pending" && delay > TimeSpan.FromSeconds(1))
+                        delay = TimeSpan.FromSeconds(1);
+                    await _reloader.WaitForChangeAsync(revision, delay, stoppingToken);
                 }
-                else await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+                else await Task.Delay(delay, stoppingToken);
             }
         }
         catch (OperationCanceledException) { }
@@ -382,7 +403,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
             {
                 _lastObservations[name] = heartbeat;
                 _reportedWorkers.Add(name);
-                _reloader?.Acknowledge("worker:" + name, Math.Max(heartbeat.ConfigRevision, heartbeat.LoadedConfigRevision));
+                _reloader?.Acknowledge("worker:" + name, heartbeat.LoadedConfigRevision > 0 ? heartbeat.LoadedConfigRevision : heartbeat.ConfigRevision);
             }
             var alive = !process.HasExited && (heartbeat != null
                 ? now - heartbeat.Heartbeat < TimeSpan.FromSeconds(15) && !heartbeat.IsStalled(now)

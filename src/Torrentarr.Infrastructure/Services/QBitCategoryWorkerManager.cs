@@ -226,9 +226,7 @@ public class QBitCategoryWorkerManager : BackgroundService
             while (!ct.IsCancellationRequested)
             {
                 using var configuration = _config.BeginAutomationOperation();
-                var configChanged = _config.GetConfigurationChangedToken();
-                using var cycle = CancellationTokenSource.CreateLinkedTokenSource(ct, configChanged);
-                using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(cycle.Token, ct);
+                using var cycle = _config.BeginCycle(ct);
                 var intervals = TorrentScanSchedule.Intervals(_config);
                 var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 try
@@ -241,20 +239,20 @@ public class QBitCategoryWorkerManager : BackgroundService
                     }
 
                     using var processing = ConfigMutationGuard.EnterProcessing();
-                    if (initializedRevision != _config.Revision)
+                    if (initializedRevision != _config.GetComponentRevision(string.Empty))
                     {
                         using var initScope = _scopeFactory.CreateScope();
                         var ensure = initScope.ServiceProvider.GetRequiredService<QBitCategoryEnsureService>();
                         await ensure.EnsureCategoryOnAllInstancesAsync(category, cycle.Token);
                         await EnsureTrackerTagsAsync(initScope, cycle.Token);
-                        initializedRevision = _config.Revision;
+                        initializedRevision = _config.GetComponentRevision(string.Empty);
                     }
                     _stateManager.Update(stateName, s => s.Status = "Processing torrents...");
                     using var scope = _scopeFactory.CreateScope();
                     var processor = scope.ServiceProvider.GetRequiredService<ITorrentProcessor>();
                     var pathTracker = scope.ServiceProvider.GetRequiredService<IImportPathTracker>();
 
-                    due = scans.TakeDue(intervals, _config.Revision);
+                    due = scans.TakeDue(intervals, _config.GetComponentRevision(string.Empty));
                     if (due.Count > 0) await processor.ProcessTorrentsAsync(category, due, cycle.Token);
 
                     ClientDownloadPaths.Clean(_config, pathTracker);
@@ -263,7 +261,7 @@ public class QBitCategoryWorkerManager : BackgroundService
                 {
                     break;
                 }
-                catch (OperationCanceledException) when (configChanged.IsCancellationRequested) { continue; }
+                catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested) { continue; }
                 catch (ConfigurationBusyException) { }
                 catch (TorrentProcessingUnavailableException ex)
                 {

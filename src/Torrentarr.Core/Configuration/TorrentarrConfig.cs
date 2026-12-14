@@ -53,6 +53,8 @@ public class TorrentarrConfig
 
     public long GetComponentRevision(string component) => VersionFor(Current, component).Revision;
 
+    public long GetLatestComponentRevision(string component) => VersionFor(Volatile.Read(ref _state), component).Revision;
+
     private static ComponentState VersionFor(State state, string? component) =>
         component != null && state.Components.TryGetValue(component, out var version)
             ? version : new(state.Revision, state.Superseded);
@@ -115,6 +117,37 @@ public class TorrentarrConfig
             _operation.Value = null;
         });
     }
+    // A cycle belongs to the current operation snapshot. Only the admission
+    // token is invalidated on reload; an already-dispatched request keeps its deadline.
+    public ConfigurationCycle BeginCycle(CancellationToken stoppingToken, TimeSpan? timeout = null) =>
+        new(stoppingToken, GetConfigurationChangedToken(), timeout);
+
+    public sealed class ConfigurationCycle : IDisposable
+    {
+        private readonly CancellationTokenSource _processing;
+        private readonly IDisposable _dispatch;
+        public CancellationTokenSource Lifetime { get; }
+        public CancellationToken ConfigurationChanged { get; }
+        public CancellationToken Token => _processing.Token;
+        public bool IsCancellationRequested => _processing.IsCancellationRequested;
+
+        internal ConfigurationCycle(CancellationToken stoppingToken, CancellationToken configurationChanged, TimeSpan? timeout)
+        {
+            ConfigurationChanged = configurationChanged;
+            Lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            if (timeout.HasValue) Lifetime.CancelAfter(timeout.Value);
+            _processing = CancellationTokenSource.CreateLinkedTokenSource(Lifetime.Token, configurationChanged);
+            _dispatch = ConfigMutationGuard.PreserveDispatchedActions(_processing.Token, Lifetime.Token);
+        }
+
+        public void Dispose()
+        {
+            _dispatch.Dispose();
+            _processing.Dispose();
+            Lifetime.Dispose();
+        }
+    }
+
     private sealed class Operation(Action release) : IDisposable
     {
         public void Dispose() => release();

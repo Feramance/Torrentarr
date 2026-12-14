@@ -49,8 +49,8 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                     try
                     {
                         using var operation = config.BeginOperation();
-                        changed = config.GetConfigurationChangedToken();
-                        using var cycle = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, changed);
+                        using var cycle = config.BeginCycle(stoppingToken);
+                        changed = cycle.ConfigurationChanged;
                         if (Interlocked.Read(ref loggingApplied) != revision)
                         {
                             levelSwitch.MinimumLevel = ParseLevel(config.Settings.ConsoleLevel);

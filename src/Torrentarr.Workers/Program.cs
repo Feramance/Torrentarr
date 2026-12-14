@@ -479,11 +479,7 @@ class ArrWorkerService : BackgroundService
             var outcome = "cancelled";
             var connectionRevision = _qbitManager.ConnectionRevision;
             _logger.LogInformation("Torrent cycle started for {Instance}; configurationRevision={Revision}", _context.InstanceName, _config.Revision);
-            var configChanged = _config.GetConfigurationChangedToken();
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            deadline.CancelAfter(WorkerLoopProgress.CycleTimeout);
-            using var cycle = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, configChanged);
-            using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(cycle.Token, deadline.Token);
+            using var cycle = _config.BeginCycle(cancellationToken, WorkerLoopProgress.CycleTimeout);
             _runtimeMetrics.Torrent = new("Running", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Torrent.LastSuccess);
             try
             {
@@ -536,7 +532,7 @@ class ArrWorkerService : BackgroundService
                 outcome = due.Count > 0 ? "success" : "idle";
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
-            catch (OperationCanceledException) when (configChanged.IsCancellationRequested)
+            catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested)
             {
                 outcome = "configuration changed";
                 continue;
@@ -598,11 +594,7 @@ class ArrWorkerService : BackgroundService
             var cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var outcome = "cancelled";
             _logger.LogInformation("Search cycle started for {Instance}; configurationRevision={Revision}", _context.InstanceName, _config.Revision);
-            var configChanged = _config.GetConfigurationChangedToken();
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            deadline.CancelAfter(WorkerLoopProgress.CycleTimeout);
-            using var cycle = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, configChanged);
-            using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(cycle.Token, deadline.Token);
+            using var cycle = _config.BeginCycle(cancellationToken, WorkerLoopProgress.CycleTimeout);
             _runtimeMetrics.Search = new("Running", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Search.LastSuccess);
             try
             {
@@ -644,7 +636,7 @@ class ArrWorkerService : BackgroundService
                 await ObserveLoopAsync("search", true, cycle.Token);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
-            catch (OperationCanceledException) when (configChanged.IsCancellationRequested)
+            catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested)
             {
                 outcome = "configuration changed";
                 continue;
@@ -1181,8 +1173,6 @@ sealed class WorkerRuntimeMetrics
             RestartRequested = restartRequested,
             ConfigRevision = revision,
             LoadedConfigRevision = Interlocked.Read(ref LoadedConfigRevision),
-            TorrentRevision = Interlocked.Read(ref TorrentRevision),
-            SearchRevision = Interlocked.Read(ref SearchRevision),
             SearchesTriggered = SearchesTriggered,
             ItemsSearched = ItemsSearched,
             DownloadingCount = DownloadingCount,
