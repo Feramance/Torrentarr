@@ -78,8 +78,6 @@ public partial class ArrImportService
             using var configuration = _config.BeginOperation();
             using var processing = ConfigMutationGuard.EnterProcessing();
             if (_config.Revision != _config.LatestRevision) return;
-            if (!FreeSpacePauseGuard.TryEnter(_dbContext, torrent, out var pauseLease)) return;
-            using var locked = pauseLease;
             var raw = await ReadParkingReceiptAsync(key, ct);
             var action = raw == null ? null : JsonConvert.DeserializeObject<StalledQueueAction>(raw);
             if (action == null || action.AddedOn != torrent.AddedOn || action.Stage == "done") return;
@@ -125,19 +123,30 @@ public partial class ArrImportService
                 if (rows.Length == 0) break;
 
                 var row = rows[0];
-                action = action with { InFlightRow = row.Id };
-                if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;
-                raw = JsonConvert.SerializeObject(action);
+                var command = removed ? null : TorrentStateCommands.TryDispatch(_dbContext, current!, TorrentStateCommands.Blocklist);
+                if (!removed && command == null) return;
                 try
                 {
-                    if (!await queue.Remove(row.Id, true, ct))
-                        throw new IOException("Arr did not confirm the queue-only blocklist.");
+                    action = action with { InFlightRow = row.Id };
+                    if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;
+                    raw = JsonConvert.SerializeObject(action);
+                    try
+                    {
+                        if (!await queue.Remove(row.Id, true, ct))
+                            throw new IOException("Arr did not confirm the queue-only blocklist.");
+                    }
+                    catch (ApiClients.Arr.ArrApiException ex) when (ex.StatusCode is
+                        System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                    {
+                        await WriteStalledQueueActionAsync(key, action with { InFlightRow = null }, raw, ct);
+                        throw;
+                    }
                 }
-                catch (ApiClients.Arr.ArrApiException ex) when (ex.StatusCode is
-                    System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+                finally
                 {
-                    await WriteStalledQueueActionAsync(key, action with { InFlightRow = null }, raw, ct);
-                    throw;
+                    // Queue-only uncertainty is already retained in InFlightRow. It is not
+                    // a pending mutation of the torrent's download state.
+                    if (command != null) TorrentStateCommands.RecordOutcome(_dbContext, command, "queue-reconciliation");
                 }
                 action = action with { InFlightRow = null, ConfirmedRows = [.. confirmed, row.Id] };
                 if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;

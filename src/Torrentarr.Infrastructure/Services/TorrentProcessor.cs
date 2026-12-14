@@ -1367,10 +1367,6 @@ public partial class TorrentProcessor : ITorrentProcessor
     {
         Task Block(string reason, string? cause = null, RemovalDecision? decision = null) => LogRemovalBlocked(torrent, intent,
             triggerEvidence == null ? reason : $"{triggerEvidence} Cleanup deferred: {reason}", cause, decision);
-        IDisposable? pauseLease = null;
-        if (intent == TorrentRemovalIntent.StalledDownload
-            && !FreeSpacePauseGuard.TryEnter(_dbContext, torrent, out pauseLease)) return false;
-        using var locked = pauseLease;
         var ownerCategory = ResolveOwner(torrent);
         var parking = intent is TorrentRemovalIntent.StalledDownload or TorrentRemovalIntent.RejectedByAllowlist
             or TorrentRemovalIntent.RejectedByCustomFormat
@@ -1461,27 +1457,43 @@ public partial class TorrentProcessor : ITorrentProcessor
             else await Block("Failed torrent routing is unavailable; the torrent was retained.", "torrent.failed-category");
             return false;
         }
-        bool deleted;
-        if (deleteFiles)
+        if (deleteFiles && _safeDeletion == null)
         {
-            if (_safeDeletion == null)
-            {
-                await Block("Safe deletion service is unavailable.");
-                return false;
-            }
-            var result = requireObservation
-                ? await _safeDeletion.RemoveObservedTorrentAsync(current, intent, ct)
-                : intent == TorrentRemovalIntent.SeedingLimit
-                ? await _safeDeletion.RemoveTorrentAsync(torrent.ClientInstanceId, torrent.Hash, true, ct)
-                : await _safeDeletion.RemoveTorrentForIntentAsync(torrent.ClientInstanceId, torrent.Hash, true, intent, ct);
-            deleted = result.Success;
-            if (!deleted)
-                await Block(result.Error ?? "Safe deletion rejected removal without a reason.", decision: result.RemovalDecision);
+            await Block("Safe deletion service is unavailable.");
+            return false;
         }
-        else
+        TorrentStateCommands.Dispatch? command = null;
+        if (intent == TorrentRemovalIntent.StalledDownload)
         {
-            deleted = await client.DeleteTorrentsAsync([torrent.Hash], false, ct);
-            if (!deleted) await Block("Torrent client rejected removal of torrent record.");
+            if (_config.Revision != _config.LatestRevision) return false;
+            command = TorrentStateCommands.TryDispatch(_dbContext, current, TorrentStateCommands.Remove);
+            if (command == null) return false;
+        }
+        bool deleted;
+        try
+        {
+            if (deleteFiles)
+            {
+                var result = requireObservation
+                    ? await _safeDeletion!.RemoveObservedTorrentAsync(current, intent, ct)
+                    : intent == TorrentRemovalIntent.SeedingLimit
+                    ? await _safeDeletion!.RemoveTorrentAsync(torrent.ClientInstanceId, torrent.Hash, true, ct)
+                    : await _safeDeletion!.RemoveTorrentForIntentAsync(torrent.ClientInstanceId, torrent.Hash, true, intent, ct);
+                deleted = result.Success;
+                if (!deleted)
+                    await Block(result.Error ?? "Safe deletion rejected removal without a reason.", decision: result.RemovalDecision);
+            }
+            else
+            {
+                deleted = await client.DeleteTorrentsAsync([torrent.Hash], false, ct);
+                if (!deleted) await Block("Torrent client rejected removal of torrent record.");
+            }
+            if (command != null) TorrentStateCommands.RecordOutcome(_dbContext, command, deleted ? "confirmed" : "rejected");
+        }
+        catch
+        {
+            if (command != null) TorrentStateCommands.RecordOutcome(_dbContext, command, "uncertain");
+            throw;
         }
         if (deleted)
         {
