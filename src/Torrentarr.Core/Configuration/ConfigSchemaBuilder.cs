@@ -201,8 +201,8 @@ public static class ConfigSchemaBuilder
         Field("Maintenance.Hardlinks.Enabled", "checkbox", "Enable hardlink audit", false) with { uiExpose = false },
         Field("Maintenance.Hardlinks.Tag", "text", "Missing hardlink tag", "noHL"),
         Field("Maintenance.Hardlinks.CountLinksInsideRoot", "checkbox", "Find links inside library roots", false) with { description = "Audit mapped library roots using filesystem identity. Requires Linux local filesystems; incomplete coverage preserves tags." },
-        Field("Maintenance.Hardlinks.LibraryRoots", "tags", "Library roots", Array.Empty<string>()) with { description = "Local library roots, each matching an explicit path mapping." },
-        Field("Maintenance.Hardlinks.IgnoredRoots", "tags", "Ignored hardlink roots", Array.Empty<string>()) with { description = "Mapped local roots excluded from library coverage, such as nested cross-seed folders." },
+        Field("Maintenance.Hardlinks.LibraryRoots", "tags", "Library roots", Array.Empty<string>()) with { description = "Each library root must exactly match a Torrentarr path in this client's path mappings." },
+        Field("Maintenance.Hardlinks.IgnoredRoots", "tags", "Ignored hardlink roots", Array.Empty<string>()) with { description = "Each ignored root must exactly match a Torrentarr path in this client's path mappings. Add a separate mapping for a nested folder you want to exclude." },
         Field("Maintenance.Hardlinks.MaxInspectedEntriesPerRun", "number", "Maximum library entries per audit", 10000, minimum: 1, maximum: 1000000),
         Field("Maintenance.Hardlinks.Categories", "tags", "Hardlink audit categories", Array.Empty<string>()),
         Field("Maintenance.Hardlinks.ExcludedTags", "tags", "Hardlink audit excluded tags", Array.Empty<string>()),
@@ -230,9 +230,9 @@ public static class ConfigSchemaBuilder
         Field("Maintenance.RecycleBin.ResumeDataPath", "text", "Resume data backup path", "") with { description = "Optional resume-data backup directory, used when the client supports export." },
         .. OperationPolicyFields(),
         .. RecoveryFields(),
-        Field("Maintenance.RecycleBin.RetentionEnabled", "checkbox", "Allow deletion of expired recycle files", true) with { description = "Independent of recycle storage. Off preserves recycled files indefinitely." },
+        Field("Maintenance.RecycleBin.RetentionEnabled", "checkbox", "Allow deletion of expired recycle files", true) with { description = "Deleting expired files requires the recycle bin to be enabled. Turn this off to keep recycled files indefinitely." },
         Field("Maintenance.RecycleBin.MaxFilesDeletedPerRun", "number", "Maximum recycle files deleted per run", 100, minimum: 0),
-        Field("Maintenance.Orphans.ScanRoots", "tags", "Orphan scan roots", Array.Empty<string>()) with { description = "Explicit local roots to scan. Each must match a path mapping. Blank disables filesystem scanning." },
+        Field("Maintenance.Orphans.ScanRoots", "tags", "Orphan scan roots", Array.Empty<string>()) with { description = "Explicit local roots to scan. Each must exactly match a Torrentarr path in this client's path mappings. Blank disables filesystem scanning." },
         Field("Maintenance.Orphans.MaxInspectedFilesPerRun", "number", "Maximum files inspected per scan", 10000, minimum: 1),
         Field("Maintenance.Hardlinks.MaxInspectedTorrentsPerRun", "number", "Maximum torrents inspected per hardlink audit", 1000, minimum: 1),
         Field("Maintenance.Hardlinks.RemoveClearedTag", "checkbox", "Remove cleared hardlink tags", false) with { description = "Remove only tags recorded as applied by Torrentarr, when additional hardlinks are found." },
@@ -264,23 +264,24 @@ public static class ConfigSchemaBuilder
         foreach (var operation in Enum.GetValues<Torrentarr.Core.Models.MaintenanceOperation>())
         {
             var prefix = "Maintenance.Operations." + operation + ".";
-            yield return Field(prefix + "Enabled", "checkbox", "Operation enablement", false) with { description = "Sets this tool’s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on." };
-            yield return Field(prefix + "Scope", "select", "Operation scope", "inherit", options: ["inherit", "all", "managed", "explicit"]);
+            var torrentScope = operation != Torrentarr.Core.Models.MaintenanceOperation.RecycleRetention;
+            yield return Field(prefix + "Enabled", "checkbox", "Operation enablement", null) with { description = "Sets this tool’s enablement. Inherit preserves the saved compatibility setting; the shared maintenance switch must also be on." };
+            yield return Field(prefix + "Scope", "select", "Operation scope", "inherit", options: ["inherit", "all", "managed", "explicit"]) with { uiExpose = torrentScope };
             yield return Field(prefix + "ExecutionMode", "select", "Execution mode", "manual", options: ["manual", "automatic"]) with { description = "Manual applies a reviewed preview once. Automatic runs on the saved schedule and remains enabled after restart." };
-            yield return Field(prefix + "Schedule", "text", "Operation schedule (UTC)", MaintenancePolicies.SuggestedSchedule(operation)) with { description = "Five-field cron expression in UTC. Blank inherits the client schedule." };
-            yield return Field(prefix + "IncludedCategories", "tags", "Included categories", Array.Empty<string>()) with { description = "Blank inherits client-wide scope. Entries narrow that scope." };
-            yield return Field(prefix + "ExcludedCategories", "tags", "Excluded categories", Array.Empty<string>());
-            yield return Field(prefix + "ExcludedTags", "tags", "Excluded tags", Array.Empty<string>());
+            yield return Field(prefix + "Schedule", "text", "Operation schedule (UTC)", "") with { description = "Five-field cron expression in UTC. Blank inherits the client schedule." };
+            yield return Field(prefix + "IncludedCategories", "tags", "Included categories", Array.Empty<string>()) with { uiExpose = torrentScope, description = "Blank adds no category restriction. Entries narrow the effective operation scope." };
+            yield return Field(prefix + "ExcludedCategories", "tags", "Excluded categories", Array.Empty<string>()) with { uiExpose = torrentScope };
+            yield return Field(prefix + "ExcludedTags", "tags", "Excluded tags", Array.Empty<string>()) with { uiExpose = torrentScope };
             yield return Field(prefix + "MaxActionsPerRun", "number", "Maximum actions per run", null, minimum: 0) with { description = "Blank preserves operation limits. Zero permits no mutations." };
         }
     }
 
     private static IEnumerable<ConfigSchemaField> RecoveryFields() => [
         Field("Maintenance.ErrorRecovery.Enabled", "checkbox", "Enable error recovery (legacy fallback)", false) with { uiExpose = false },
-        Field("Maintenance.ErrorRecovery.Outcome", "select", "Outcome after failed repair", "keep", options: ["keep", "recycle"]),
+        Field("Maintenance.ErrorRecovery.Outcome", "select", "Outcome after failed repair", "keep", options: ["keep", "recycle"]) with { description = "Keep preserves files. Recycle moves eligible files to the recycle bin when it is enabled. If it is off, Recycle can permanently delete files through the torrent client. If the bin is enabled but the files cannot be safely mapped, removal is blocked." },
         Field("Maintenance.ErrorRecovery.States", "tags", "Client error states", new[] { "error", "missingFiles" }),
         Field("Maintenance.ErrorRecovery.MaxRepairAttempts", "number", "Repair attempts per incident", 1, minimum: 1),
-        Field("Maintenance.ErrorRecovery.MaxPerRun", "number", "Maximum new rechecks per run", 2, minimum: 0),
+        Field("Maintenance.ErrorRecovery.MaxPerRun", "number", "Maximum error-recovery actions per run", 2, minimum: 0) with { description = "Caps error-recovery actions, including rechecks and escalation. It is also the shared per-client limit for new maintenance rechecks, including paused-torrent repair." },
         Field("Maintenance.ErrorRecovery.RetryMinutes", "number", "Rejected recheck retry delay (minutes)", 10, minimum: 1),
         Field("Maintenance.ErrorRecovery.RecheckTimeoutMinutes", "number", "Recheck confirmation timeout (minutes)", 60, minimum: 1),
         Field("Maintenance.ErrorRecovery.SustainedFailureMinutes", "number", "Confirmed recurring error delay (minutes)", 1440, minimum: 1),
@@ -293,9 +294,9 @@ public static class ConfigSchemaBuilder
         Field("Policy", "text", "Legacy policy marker", null) with { uiExpose = false, description = "Compatibility marker only. Omit it or use custom; named presets are not supported." },
         Field("MinimumSeedHours", "number", "Minimum completed seed time (hours)", 48, minimum: 0, maximum: 876000),
         Field("MinimumRatio", "number", "Minimum ratio", 1.0, minimum: 0),
-        Field("AllowClientRatioClearance", "checkbox", "Allow client-estimated ratio clearance", false) with { description = "Off by default: a client ratio does not prove tracker credit." },
+        Field("AllowClientRatioClearance", "checkbox", "Allow client-estimated ratio clearance", false) with { description = "Inherit uses the applicable parent setting (off if none). A client ratio does not prove tracker credit." },
         Field("DownloadThresholdPercent", "number", "Download obligation threshold (%)", 10, minimum: 0, maximum: 100),
-        Field("FulfillmentHours", "number", "Fulfillment window (hours)", null, minimum: 1, maximum: 876000) with { description = "Blank means no deadline. A missed deadline never clears protection." },
+        Field("FulfillmentHours", "number", "Fulfillment window (hours)", null, minimum: 1, maximum: 876000) with { description = "Blank inherits the parent deadline, if any. If no rule sets a deadline, there is no deadline. A missed deadline never clears protection." },
         Field("DeadlineStart", "select", "Deadline starts at", "added", options: ["added", "completed"]),
         Field("AdditionalSeedHours", "number", "Extra seed-time margin (hours)", 6, minimum: 0, maximum: 876000),
         Field("AccountingGraceMinutes", "number", "Accounting grace (minutes)", 60, minimum: 0, maximum: 52560000),

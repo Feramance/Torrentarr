@@ -17,7 +17,6 @@ export function trackerRemovalLabel(value: unknown): string {
 }
 
 export function trackerRuleFields(rule: ConfigDocument): FieldDefinition[] {
-  const protection = rule.Protection as ConfigDocument | undefined;
   return [
     {
       label: "Remove Torrent",
@@ -60,13 +59,7 @@ export function trackerRuleFields(rule: ConfigDocument): FieldDefinition[] {
           return field;
       }
     }),
-    ...(rule.Protection
-      ? getTrackerProtectionFields().filter(
-          (field) =>
-            field.path?.at(-1) !== "MinimumRatio" ||
-            protection?.AllowClientRatioClearance === true,
-        )
-      : []),
+    ...(rule.Protection ? getTrackerProtectionFields() : []),
   ];
 }
 

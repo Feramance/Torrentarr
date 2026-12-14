@@ -172,7 +172,7 @@ public static class ConfigValidationHelper
                 foreach (var rule in TrackerRules.ForTorrent(config, new TorrentInfo { ClientInstanceId = id, Category = category }))
                 {
                     var resolved = ProtectionOverrideConfig.Merge(inherited, rule.Protection);
-                    if (TrackerProtectionValidation.ValidateResolved(resolved?.Resolve()) is { } ruleError) return $"Tracker '{rule.Name ?? rule.Uri}' on '{id}', category '{category}': {ruleError}";
+                    if (TrackerProtectionValidation.ValidateResolved(resolved?.Resolve()) is { } ruleError) return $"Tracker '{rule.Name ?? TrackerRules.Host(rule.Uri)}' on '{id}', category '{category}': {ruleError}";
                 }
             }
         }

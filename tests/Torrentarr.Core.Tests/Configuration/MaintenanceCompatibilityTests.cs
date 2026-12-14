@@ -1,6 +1,8 @@
 using System.Text.RegularExpressions;
 using FluentAssertions;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 using Xunit;
 
 namespace Torrentarr.Core.Tests.Configuration;
@@ -16,6 +18,51 @@ public sealed class MaintenanceCompatibilityTests : IDisposable
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
         while (directory != null && !File.Exists(Path.Combine(directory.FullName, "config.example.toml"))) directory = directory.Parent;
         return directory?.FullName ?? throw new DirectoryNotFoundException("Repository root not found.");
+    }
+
+    [Theory]
+    [InlineData(true, false, true, true, false)]
+    [InlineData(true, true, false, true, false)]
+    [InlineData(true, true, true, false, false)]
+    [InlineData(false, true, true, true, false)]
+    [InlineData(true, true, true, true, true)]
+    [InlineData(true, true, true, null, true)]
+    public void RecycleRetentionRequiresSharedPrerequisites(bool maintenance, bool recycle, bool retention, bool? operation, bool expected)
+    {
+        var config = new MaintenanceConfig
+        {
+            Enabled = maintenance,
+            RecycleBin = new() { Enabled = recycle, RetentionEnabled = retention },
+            Operations = new() { [nameof(MaintenanceOperation.RecycleRetention)] = new() { Enabled = operation } }
+        };
+
+        MaintenanceRequirements.Enabled(MaintenanceOperation.RecycleRetention, config).Should().Be(expected);
+    }
+
+    [Fact]
+    public void RecycleRetentionTorrentFiltersStillRoundTrip()
+    {
+        File.WriteAllText(ConfigPath, $$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+            [TorrentClient.seedbox]
+            Host = 'localhost'
+            [TorrentClient.seedbox.Maintenance.Operations.RecycleRetention]
+            Scope = 'explicit'
+            IncludedCategories = ['movies']
+            ExcludedCategories = ['archive']
+            ExcludedTags = ['keep']
+            """);
+        var loader = new ConfigurationLoader(ConfigPath);
+        var config = loader.Load(false);
+
+        loader.SaveConfig(config);
+
+        var policy = loader.Load(false).TorrentClients["seedbox"].Maintenance.Operations[nameof(MaintenanceOperation.RecycleRetention)];
+        policy.Scope.Should().Be("explicit");
+        policy.IncludedCategories.Should().Equal("movies");
+        policy.ExcludedCategories.Should().Equal("archive");
+        policy.ExcludedTags.Should().Equal("keep");
     }
 
     [Theory]

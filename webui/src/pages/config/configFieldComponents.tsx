@@ -631,8 +631,12 @@ export function FieldGroup({
 
     if (
       field.type === "checkbox" &&
-      pathSegments.includes("Operations") &&
-      pathSegments.at(-1) === "Enabled"
+      ((pathSegments.includes("Operations") &&
+        pathSegments.at(-1) === "Enabled") ||
+        (pathSegments.includes("Protection") &&
+          ["Enabled", "AllowClientRatioClearance"].includes(
+            pathSegments.at(-1) ?? "",
+          )))
     ) {
       return (
         <label key={key} className={fieldClassName} data-field-path={dataPath}>
@@ -672,10 +676,6 @@ export function FieldGroup({
           <label title={tooltip}>
             <input
               type="checkbox"
-              disabled={
-                pathSegments.join(".") ===
-                  "Maintenance.Hardlinks.CountLinksInsideRoot" && !rawValue
-              }
               checked={Boolean(formatted)}
               onChange={(event) => onChange(path, field, event.target.checked)}
               aria-invalid={errorMessage ? true : undefined}

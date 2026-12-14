@@ -5,19 +5,20 @@ namespace Torrentarr.Core.Services;
 
 public static class MaintenanceRequirements
 {
-    public static bool Enabled(MaintenanceOperation operation, MaintenanceConfig config) => config.Enabled && (MaintenancePolicies.Get(config, operation)?.Enabled ?? (operation switch
-    {
-        MaintenanceOperation.OrphanScan => config.Orphans.Enabled,
-        MaintenanceOperation.HardlinkAudit => config.Hardlinks.Enabled,
-        MaintenanceOperation.UnregisteredCleanup => config.Unregistered.Enabled,
-        MaintenanceOperation.AutomaticManagement => config.AutomaticManagement.Enabled,
-        MaintenanceOperation.PrivateTagging => !string.IsNullOrWhiteSpace(config.AutomaticManagement.PrivateTag),
-        MaintenanceOperation.TrackerErrorTagging => !string.IsNullOrWhiteSpace(config.AutomaticManagement.TrackerErrorTag),
-        MaintenanceOperation.RepairPaused => config.Repair.Enabled,
-        MaintenanceOperation.RecycleRetention => config.RecycleBin.Enabled && config.RecycleBin.RetentionEnabled,
-        MaintenanceOperation.ErrorRecovery => config.ErrorRecovery.Enabled,
-        _ => true
-    }));
+    public static bool Enabled(MaintenanceOperation operation, MaintenanceConfig config) => config.Enabled
+        && (operation != MaintenanceOperation.RecycleRetention || config.RecycleBin.Enabled && config.RecycleBin.RetentionEnabled)
+        && (MaintenancePolicies.Get(config, operation)?.Enabled ?? (operation switch
+        {
+            MaintenanceOperation.OrphanScan => config.Orphans.Enabled,
+            MaintenanceOperation.HardlinkAudit => config.Hardlinks.Enabled,
+            MaintenanceOperation.UnregisteredCleanup => config.Unregistered.Enabled,
+            MaintenanceOperation.AutomaticManagement => config.AutomaticManagement.Enabled,
+            MaintenanceOperation.PrivateTagging => !string.IsNullOrWhiteSpace(config.AutomaticManagement.PrivateTag),
+            MaintenanceOperation.TrackerErrorTagging => !string.IsNullOrWhiteSpace(config.AutomaticManagement.TrackerErrorTag),
+            MaintenanceOperation.RepairPaused => config.Repair.Enabled,
+            MaintenanceOperation.ErrorRecovery => config.ErrorRecovery.Enabled,
+            _ => true
+        }));
 
     public static InventoryRequirements For(MaintenanceOperation operation, MaintenanceConfig config) => operation switch
     {

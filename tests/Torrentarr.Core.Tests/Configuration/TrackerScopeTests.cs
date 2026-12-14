@@ -46,12 +46,14 @@ public sealed class TrackerScopeTests : IDisposable
         var version = ConfigurationLoader.ExpectedConfigVersion;
         var protection = $"Protection = {{ Policy = '{preset}', MinimumSeedHours = 36.0, CompletionMode = 'time' }}";
         var section = scoped ? "[[Trackers]]\nClientIds = ['qBit']" : "[[qBit.Trackers]]";
-        var original = $"[Settings]\nConfigVersion = '{version}'\n[qBit]\nHost = 'localhost'\n{section}\nURI = 'tracker.example'\n{protection}\n";
+        const string passkey = "fake-announce-passkey-for-regression";
+        var original = $"[Settings]\nConfigVersion = '{version}'\n[qBit]\nHost = 'localhost'\n{section}\nURI = 'https://tracker.example/{passkey}/announce'\n{protection}\n";
         File.WriteAllText(ConfigPath, original);
         var loader = new ConfigurationLoader(ConfigPath);
 
         var activate = () => loader.Load();
-        activate.Should().Throw<Exception>().WithMessage("*presets are no longer supported*");
+        activate.Should().Throw<Exception>().WithMessage("*presets are no longer supported*")
+            .Which.Message.Should().Contain("Remove Protection.Policy").And.NotContain(passkey);
         File.ReadAllText(ConfigPath).Should().Be(original);
 
         File.WriteAllText(ConfigPath, original.Replace($"Policy = '{preset}', ", "", StringComparison.Ordinal));

@@ -161,9 +161,9 @@ export function TrackerSettings({
                 "Completed clearance",
                 protection.Enabled === false
                   ? "Disabled"
-                  : completionModeLabel(
-                      String(protection.CompletionMode ?? "or"),
-                    ),
+                  : protection.CompletionMode
+                    ? completionModeLabel(String(protection.CompletionMode))
+                    : "Inherited",
               ]);
             }
 

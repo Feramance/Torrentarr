@@ -23,7 +23,8 @@ it("explains mandatory completion-based protection without claiming legacy-off c
     Name: "Configured tracker",
     Protection: { CompletionMode: "time" },
   });
-  expect(tracker).toContain("Minimum completed seed time: 48 hours");
+  expect(tracker).not.toContain("48 hours");
+  expect(tracker).toContain("Settings not specified here inherit");
   expect(tracker).toContain("Ratio never replaces required seeding time");
   expect(summary).not.toContain("Configured tracker");
   expect(summary).toContain("Other applicable tracker obligations still apply");
@@ -53,9 +54,10 @@ it("describes unified OR clearance and unconditional partial preservation", () =
     },
   });
   expect(summary).toContain("Completed clearance: or");
-  expect(summary).toContain("Accounting grace: 60 minutes");
+  expect(summary).toContain("Minimum completed seed time: 192 hours");
+  expect(summary).not.toContain("Accounting grace: 60 minutes");
   expect(summary).toContain(
-    "Incomplete torrents at or above 10% are always preserved",
+    "Incomplete torrents at or above the inherited threshold",
   );
 });
 

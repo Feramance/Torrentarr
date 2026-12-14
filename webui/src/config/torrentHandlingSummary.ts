@@ -18,20 +18,32 @@ function trackerProtectionSummary(
   if (!policy || typeof policy !== "object") return undefined;
   if (policy.Enabled === false)
     return "Protection is explicitly disabled here. Other applicable tracker obligations still apply.";
-  const mode = policy.CompletionMode ?? "or";
-  const time =
-    mode === "ratio"
-      ? ""
-      : `Minimum completed seed time: ${Number(policy.MinimumSeedHours ?? 48)} hours plus ${Number(policy.AdditionalSeedHours ?? 6)} extra hours. `;
-  const ratio =
+  const mode = policy.CompletionMode;
+  const details = [
+    `Completed clearance: ${mode ?? "inherited"}.`,
+    mode !== "ratio" && policy.MinimumSeedHours != null
+      ? `Minimum completed seed time: ${policy.MinimumSeedHours} hours.`
+      : "",
+    mode !== "ratio" && policy.AdditionalSeedHours != null
+      ? `Extra seed time: ${policy.AdditionalSeedHours} hours.`
+      : "",
     mode === "time"
-      ? "Ratio never replaces required seeding time. "
-      : policy.AllowClientRatioClearance
-        ? "Client-estimated ratio clearance is explicitly enabled; it cannot guarantee tracker credit. "
-        : "Client-ratio-only clearance is disabled. ";
+      ? "Ratio never replaces required seeding time."
+      : policy.AllowClientRatioClearance === true
+        ? "Client-estimated ratio clearance is explicitly enabled; it cannot guarantee tracker credit."
+        : policy.AllowClientRatioClearance === false
+          ? "Client-estimated ratio clearance is explicitly disabled."
+          : "Client-estimated ratio clearance is inherited.",
+    policy.AccountingGraceMinutes != null
+      ? `Accounting grace: ${policy.AccountingGraceMinutes} minutes.`
+      : "",
+    policy.DownloadThresholdPercent != null
+      ? `Incomplete torrents at or above ${policy.DownloadThresholdPercent}% are always preserved.`
+      : "Incomplete torrents at or above the inherited threshold are preserved.",
+  ].filter(Boolean);
   return (
-    `- **${name}** — Configured protection. Completed clearance: ${mode}. ${time}${ratio}` +
-    `Accounting grace: ${Number(policy.AccountingGraceMinutes ?? 60)} minutes. Incomplete torrents at or above ${Number(policy.DownloadThresholdPercent ?? 10)}% are always preserved. Unknown obligations remain protected. Every applicable tracker must clear; a missed deadline never permits removal.`
+    `- **${name}** — Configured protection. ${details.join(" ")} ` +
+    "Settings not specified here inherit from applicable parent rules or use defaults. Unknown obligations remain protected. Every applicable tracker must clear; a missed deadline never permits removal."
   );
 }
 

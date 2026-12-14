@@ -292,8 +292,21 @@ it("shows library and ignored roots together in the hardlink audit", async () =>
   });
   expect(library).toBeVisible();
   expect(ignored).toBeVisible();
+  expect(
+    audit.getByText(/Each library root must exactly match a Torrentarr path/),
+  ).toBeVisible();
+  expect(
+    audit.getByText(/Each ignored root must exactly match a Torrentarr path/),
+  ).toBeVisible();
   expect(advanced).not.toContainElement(library);
   expect(advanced).not.toContainElement(ignored);
+  const findLinks = audit.getByRole("checkbox", {
+    name: "Find links inside library roots",
+  });
+  expect(findLinks).toBeEnabled();
+  expect(findLinks).not.toBeChecked();
+  fireEvent.click(findLinks);
+  expect(findLinks).toBeChecked();
   expect(
     within(advanced).getByRole("textbox", {
       name: "Maximum library entries per audit",
@@ -305,6 +318,11 @@ it("shows multiple tools and their advanced fields together", async () => {
   await loaded();
   const first = openTool("Error recovery");
   const second = openTool("Paused-torrent repair");
+  expect(
+    within(first).getByText(
+      /Recycle can permanently delete files through the torrent client/,
+    ),
+  ).toBeVisible();
   expect(
     within(first).getByLabelText(/Repair attempts per incident/),
   ).toBeVisible();
@@ -361,7 +379,23 @@ it("keeps retention controls with the retention tool rather than shared settings
   const retention = within(openTool("Recycle-bin retention"));
   expect(retention.getByLabelText("Recycle retention (days)")).toBeVisible();
   expect(
+    retention.getByText(
+      /requires both the recycle bin and expired-file deletion to be enabled/i,
+    ),
+  ).toBeVisible();
+  expect(
+    retention.getByText(
+      /deleting expired files requires the recycle bin to be enabled/i,
+    ),
+  ).toBeVisible();
+  expect(
     retention.getByLabelText("Allow deletion of expired recycle files"),
+  ).toBeVisible();
+  expect(retention.queryByText("Operation scope")).not.toBeInTheDocument();
+  expect(retention.queryByText("Included categories")).not.toBeInTheDocument();
+  expect(retention.queryByText("Excluded tags")).not.toBeInTheDocument();
+  expect(
+    retention.getByText(/Torrent category and tag filters do not apply/),
   ).toBeVisible();
 });
 it("checks only the selected tool and applies a reviewed preview once", async () => {

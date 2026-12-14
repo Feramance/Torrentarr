@@ -2244,6 +2244,28 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.ReadAllText(old).Should().Be("keep");
     }
 
+    [Theory]
+    [InlineData(false, true, true)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    public async Task RetentionPrerequisitesDisableStatusAndPreview(bool recycle, bool retention, bool operation)
+    {
+        var source = Path.Combine(_root, "old.mkv");
+        File.WriteAllText(source, "data");
+        (await _deletion.QuarantineFileAsync("one", source)).Success.Should().BeTrue();
+        var entry = _deletion.InspectRecycleEntries("one").Single();
+        MaintenancePersistence.Write(_db, entry.Key, entry with { RecycledAt = DateTimeOffset.UtcNow.AddDays(-31) });
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        ClientConfig.Maintenance.RecycleBin.RetentionEnabled = retention;
+        ClientConfig.Maintenance.Operations[nameof(MaintenanceOperation.RecycleRetention)] = new() { Enabled = operation };
+
+        _maintenance.GetStatus().Operations.Should().ContainSingle(status =>
+            status.ClientInstanceId == "one" && status.Operation == MaintenanceOperation.RecycleRetention)
+            .Which.Enabled.Should().BeFalse();
+        (await Preview(MaintenanceOperation.RecycleRetention)).Actions.Should().BeEmpty();
+        File.Exists(entry.Destination).Should().BeTrue();
+    }
+
     [Fact]
     public async Task RetentionUsesCommittedEntryTime_AndRejectsChangedFiles()
     {
@@ -2254,6 +2276,12 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.GetLastWriteTimeUtc(entry.Destination).Should().BeBefore(DateTime.UtcNow.AddYears(-4));
         (await Preview(MaintenanceOperation.RecycleRetention)).Actions.Should().BeEmpty();
         MaintenancePersistence.Write(_db, entry.Key, entry with { RecycledAt = DateTimeOffset.UtcNow.AddDays(-31) });
+        ClientConfig.Maintenance.Operations[nameof(MaintenanceOperation.RecycleRetention)] = new()
+        {
+            Scope = "explicit",
+            IncludedCategories = ["unrelated"],
+            ExcludedTags = ["keep"]
+        };
         var plan = await Preview(MaintenanceOperation.RecycleRetention);
         plan.Actions.Single().Kind.Should().Be(MaintenanceActionKind.DeleteExpiredRecycleItem);
         File.AppendAllText(entry.Destination, "new data");

@@ -2421,6 +2421,15 @@ it("opens tracker dialogs, discards canceled changes and keeps invalid edits ope
   expect(secondCard).toHaveTextContent("Ratio only");
   expect(trackers.queryByRole("textbox", { name: "URI" })).toBeNull();
   await user.click(first);
+  expect(
+    editor().getByRole("combobox", {
+      name: "Allow client-estimated ratio clearance",
+    }),
+  ).toHaveValue("inherit");
+  expect(editor().getByLabelText("Minimum ratio")).toBeVisible();
+  expect(
+    editor().getByText(/Blank inherits the parent deadline/),
+  ).toBeVisible();
   await user.clear(uri());
   await user.type(uri(), "https://draft.example");
   expect(uri()).toHaveValue("https://draft.example");

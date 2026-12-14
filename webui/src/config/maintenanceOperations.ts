@@ -34,7 +34,7 @@ export const maintenanceOperations: {
     category: "Recovery",
     group: "Recovery",
     description:
-      "Resume completed paused torrents or recheck incomplete downloads.",
+      "Resume completed paused torrents or recheck incomplete downloads. Incomplete rechecks also count toward the per-client limit set in Error recovery.",
     paths: ["Repair"],
     essential: ["Repair.ResumeCompleted", "Repair.RecheckIncomplete"],
   },
@@ -125,7 +125,7 @@ export const maintenanceOperations: {
     category: "Storage",
     group: "Storage",
     description:
-      "Permanently delete reviewed recycled files after their retention period.",
+      "Permanently delete reviewed recycled files after their retention period. Requires both the recycle bin and expired-file deletion to be enabled. Torrent category and tag filters do not apply to recycled files.",
     paths: [
       "RecycleBin.RetentionEnabled",
       "RecycleBin.RetentionDays",
