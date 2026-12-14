@@ -49,6 +49,18 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     private readonly Dictionary<string, string> _connectionErrors = new(StringComparer.OrdinalIgnoreCase);
     private sealed record ConnectionSettings(string Type, string Host, int Port, string UserName, string Password, bool SkipTLSVerify, string AuthMode, string APIKey);
     private sealed record AuthenticationFailure(ConnectionSettings Settings, long Revision);
+
+    private static ConnectionSettings SettingsFor(TorrentClientInstanceConfig config) =>
+        new(config.Type, config.Host, config.Port, config.UserName, config.Password, config.SkipTLSVerify, config.AuthMode, config.APIKey);
+
+    private bool IsDesiredConnectionCurrent(string name, ConnectionSettings settings)
+        => _config == null || _config.GetLatestTorrentClient(name) is { Disabled: false } current
+            && current.Host != "CHANGE_ME" && SettingsFor(current) == settings;
+
+    // Caller holds _clientsLock. The settings check blocks exposure of an old endpoint
+    // immediately on publication, even while a network reconciliation is outstanding.
+    private bool IsRegisteredCurrent(string name) =>
+        !_settings.TryGetValue(name, out var settings) || IsDesiredConnectionCurrent(name, settings);
     private readonly ConcurrentDictionary<string, DateTime> _lastConnected = new(StringComparer.OrdinalIgnoreCase);
     private readonly IReadOnlyDictionary<string, ITorrentClientFactory> _factories;
     private readonly TorrentarrConfig? _config;
@@ -196,7 +208,13 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
                 throw new IOException("Torrent client returned an empty version response.");
             lock (_clientsLock)
             {
-                _clients[name] = new RegisteredTorrentClient(client, TorrentClientTagTarget.From(config));
+                if (!IsDesiredConnectionCurrent(name, settings))
+                {
+                    (client as IDisposable)?.Dispose();
+                    return false;
+                }
+                _clients[name] = new RegisteredTorrentClient(client, TorrentClientTagTarget.From(config),
+                    () => IsDesiredConnectionCurrent(name, settings));
                 _settings[name] = settings;
                 _authenticationFailures.Remove(name);
                 _connectionErrors.Remove(name);
@@ -290,7 +308,7 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     /// </summary>
     public ITorrentClient? GetClient(string instanceName)
     {
-        lock (_clientsLock) return _clients.TryGetValue(instanceName, out var client) ? client : null;
+        lock (_clientsLock) return IsRegisteredCurrent(instanceName) && _clients.TryGetValue(instanceName, out var client) ? client : null;
     }
 
     /// <summary>
@@ -298,7 +316,8 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     /// </summary>
     public IReadOnlyDictionary<string, ITorrentClient> GetAllClients()
     {
-        lock (_clientsLock) return new Dictionary<string, ITorrentClient>(_clients, StringComparer.OrdinalIgnoreCase);
+        lock (_clientsLock) return _clients.Where(pair => IsRegisteredCurrent(pair.Key))
+            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -306,7 +325,7 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     /// </summary>
     public bool IsConnected()
     {
-        lock (_clientsLock) return _clients.Count > 0;
+        lock (_clientsLock) return _clients.Keys.Any(IsRegisteredCurrent);
     }
 
     /// <summary>
@@ -314,7 +333,7 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     /// </summary>
     public bool IsConnected(string instanceName)
     {
-        lock (_clientsLock) return _clients.ContainsKey(instanceName);
+        lock (_clientsLock) return _clients.ContainsKey(instanceName) && IsRegisteredCurrent(instanceName);
     }
 
     /// <summary>

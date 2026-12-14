@@ -7,7 +7,8 @@ using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 namespace Torrentarr.Infrastructure.Services;
 
 // Request leases let dispatched work finish while retired references reject new calls.
-internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClientTagTarget? tagTarget = null) : ITorrentClient, IDisposable
+internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClientTagTarget? tagTarget = null,
+    Func<bool>? isCurrent = null) : ITorrentClient, IDisposable
 {
     private readonly TorrentTagWriteGuard _tagWrites = new(
         client is QBittorrentClient qbit ? qbit.TagLockEndpoint : client.Identity?.InstanceId ?? "");
@@ -26,6 +27,8 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
         lock (_gate)
         {
             if (_retired) throw new ObjectDisposedException(nameof(RegisteredTorrentClient));
+            if (isCurrent != null && !isCurrent())
+                throw new ConfigurationBusyException("The torrent client connection configuration has changed.");
             _active++;
         }
         try { return await request(); }

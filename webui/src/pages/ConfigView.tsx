@@ -1322,7 +1322,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     <p role="status" className="settings-notice">
       {application.error ??
         (application.state === "pending"
-          ? "Configuration saved; waiting for active operations to finish"
+          ? "Configuration saved; synchronising configuration with workers"
           : "Some configuration changes could not be applied")}
       {Object.entries(application.components)
         .filter(([, value]) => value.error)

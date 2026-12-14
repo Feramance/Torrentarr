@@ -25,7 +25,7 @@ public class TorrentarrConfig
     private sealed record OperationState(State Snapshot, string? ArrInstance, JObject? Dependencies, CancellationTokenSource Invalidated);
     private readonly AsyncLocal<OperationState?> _operation = new();
     private readonly object _operationGate = new();
-    private readonly HashSet<OperationState> _scopedOperations = new();
+    private readonly HashSet<OperationState> _scopedOperations = new(ReferenceEqualityComparer.Instance);
     private string? _publicationPath;
 
     // Only the real publisher/worker transport binds a configuration to a shared snapshot.
@@ -50,6 +50,21 @@ public class TorrentarrConfig
         ? !operation.Invalidated.IsCancellationRequested : Revision == LatestRevision;
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
     public WebUIConfig LatestWebUI => Volatile.Read(ref _state).WebUI;
+    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
+    public string LatestConsoleLevel => Volatile.Read(ref _state).Settings.ConsoleLevel;
+
+    public TorrentClientInstanceConfig? GetLatestTorrentClient(string name)
+    {
+        var state = Volatile.Read(ref _state);
+        foreach (var (id, client) in state.TorrentClients)
+            if (string.Equals(id, name, StringComparison.OrdinalIgnoreCase)) return client;
+        foreach (var (id, client) in state.QBitInstances)
+            if (string.Equals(id, name, StringComparison.OrdinalIgnoreCase)) return client;
+        return null;
+    }
+
+    // Shared automation does not depend on per-Arr search pacing or presentation settings.
+    public IDisposable BeginAutomationOperation() => BeginOperation(string.Empty);
 
     public void Apply(TorrentarrConfig source, long revision)
     {

@@ -1217,7 +1217,7 @@ it.each([false, true])(
     });
     expect(
       screen.getByText(
-        "Configuration saved; waiting for active operations to finish",
+        "Configuration saved; synchronising configuration with workers",
       ),
     ).toBeInTheDocument();
     await open();
@@ -1255,7 +1255,7 @@ it.each([false, true])(
     await waitFor(() =>
       expect(
         screen.queryByText(
-          "Configuration saved; waiting for active operations to finish",
+          "Configuration saved; synchronising configuration with workers",
         ),
       ).not.toBeInTheDocument(),
     );
@@ -1269,7 +1269,7 @@ it.each([false, true])(
     );
     expect(
       screen.queryByText(
-        "Configuration saved; waiting for active operations to finish",
+        "Configuration saved; synchronising configuration with workers",
       ),
     ).not.toBeInTheDocument();
   },

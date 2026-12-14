@@ -29,6 +29,15 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
     {
         long applied = -1;
         long loggingApplied = -1;
+        Newtonsoft.Json.Linq.JToken? connectedSettings = null;
+        HashSet<string>? managedCategories = null;
+        void UpdateLogging(object? sender, ConfigReloadedEventArgs args)
+        {
+            if (!args.Success) return;
+            levelSwitch.MinimumLevel = ParseLevel(config.LatestConsoleLevel);
+            Interlocked.Exchange(ref loggingApplied, args.Revision);
+        }
+        reloader.ConfigReloaded += UpdateLogging;
         (long Revision, string ErrorType, string Message)? lastFailure = null;
         try
         {
@@ -37,21 +46,43 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                 var revision = reloader.Revision;
                 if (revision != applied)
                 {
+                    var changed = config.ConfigurationChangedToken;
                     try
                     {
                         using var operation = config.BeginOperation();
-                        if (loggingApplied != revision)
+                        changed = config.ConfigurationChangedToken;
+                        using var cycle = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, changed);
+                        if (Interlocked.Read(ref loggingApplied) != revision)
                         {
                             levelSwitch.MinimumLevel = ParseLevel(config.Settings.ConsoleLevel);
-                            loggingApplied = revision;
+                            Interlocked.Exchange(ref loggingApplied, revision);
                         }
                         var desired = config.GetAllTorrentClients();
-                        var connected = await clients.ReconcileAsync(desired, ct: stoppingToken);
+                        var connectionSettings = Newtonsoft.Json.Linq.JToken.FromObject(desired.ToDictionary(
+                            p => p.Key, p => new { p.Value.Type, p.Value.Host, p.Value.Port, p.Value.UserName,
+                                p.Value.Password, p.Value.APIKey, p.Value.AuthMode, p.Value.SkipTLSVerify, p.Value.Disabled },
+                            StringComparer.OrdinalIgnoreCase));
                         var expected = desired.Values.Count(client => !client.Disabled && client.Host != "CHANGE_ME");
+                        // Independent worker/category lifecycle work must not wait for client network probes.
                         if (services.GetService<WorkerProcessSupervisor>() is { } workers)
-                            await workers.ReconcileConfigurationAsync(stoppingToken);
-                        if (services.GetService<QBitCategoryWorkerManager>() is { } categories)
+                            await workers.ReconcileConfigurationAsync(cycle.Token);
+                        var desiredCategories = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(config).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        if (services.GetService<QBitCategoryWorkerManager>() is { } categories
+                            && (managedCategories == null || !managedCategories.SetEquals(desiredCategories)))
+                        {
                             await categories.SyncWorkersWithConfigAsync();
+                            managedCategories = desiredCategories;
+                        }
+                        var needsConnectionReconciliation = connectedSettings == null
+                            || !Newtonsoft.Json.Linq.JToken.DeepEquals(connectedSettings, connectionSettings);
+                        var connected = expected;
+                        if (needsConnectionReconciliation)
+                        {
+                            // Retire changed endpoints before attempting any network connection.
+                            await clients.ReconcileAsync(desired, connect: false, ct: cycle.Token);
+                            connected = await clients.ReconcileAsync(desired, ct: cycle.Token);
+                        }
+                        cycle.Token.ThrowIfCancellationRequested();
                         if (connected < expected)
                         {
                             var unavailable = desired.Where(pair => !pair.Value.Disabled && pair.Value.Host != "CHANGE_ME"
@@ -61,10 +92,13 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                                 $"{id}: {(failures != null && failures.TryGetValue(id, out var error) ? error : "client not connected")}"));
                             throw new ClientActivationException($"Configuration revision {revision}: {expected - connected} of {expected} enabled torrent clients unavailable. {detail}");
                         }
+                        connectedSettings = connectionSettings;
                         reloader.Acknowledge("runtime", revision);
                         applied = revision;
                         lastFailure = null;
                     }
+                    catch (OperationCanceledException) when (changed.IsCancellationRequested && !stoppingToken.IsCancellationRequested)
+                    { continue; }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         var failure = (Revision: revision, ErrorType: ex.GetType().Name, Message: ex.Message);
@@ -78,7 +112,10 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                         reloader.Acknowledge("runtime", revision, ex is ClientActivationException
                             ? ex.Message
                             : $"Configuration revision {revision}: runtime update failed ({ex.GetType().Name}). Inspect server logs.");
-                        await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+                        if (changed.IsCancellationRequested) continue;
+                        using var retry = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, changed);
+                        try { await Task.Delay(TimeSpan.FromSeconds(5), retry.Token); }
+                        catch (OperationCanceledException) when (changed.IsCancellationRequested && !stoppingToken.IsCancellationRequested) { }
                         continue;
                     }
                 }
@@ -86,5 +123,6 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        finally { reloader.ConfigReloaded -= UpdateLogging; }
     }
 }

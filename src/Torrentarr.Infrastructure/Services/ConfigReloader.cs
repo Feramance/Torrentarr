@@ -72,13 +72,17 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
 
     public ConfigurationApplicationStatus GetStatus()
     {
-        var components = _components.ToDictionary(p => p.Key, p => p.Value);
-        // Processing completion and connectivity are operational diagnostics, not configuration
-        // publication or worker delivery. Keep them in Components for troubleshooting.
-        var delivery = components.Where(c => IsDeliveryComponent(c.Key)).Select(c => c.Value).ToArray();
-        var state = _error != null || delivery.Any(c => c.Error != null) ? "error"
-            : delivery.Any(c => c.AppliedRevision < Revision) ? "pending" : "applied";
-        return new(Revision, state, components, _error);
+        lock (_gate)
+        {
+            var revision = Revision;
+            var components = _components.ToDictionary(p => p.Key, p => p.Value);
+            // Processing completion and connectivity are operational diagnostics, not configuration
+            // publication or worker delivery. Keep them in Components for troubleshooting.
+            var delivery = components.Where(c => IsDeliveryComponent(c.Key)).Select(c => c.Value).ToArray();
+            var state = _error != null || delivery.Any(c => c.Error != null) ? "error"
+                : delivery.Any(c => c.AppliedRevision < revision) ? "pending" : "applied";
+            return new(revision, state, components, _error);
+        }
     }
     private static bool IsDeliveryComponent(string name) => name is not
         ("runtime" or "torrent-policy" or "torrent-protection" or "storage-cleanup" or "auto-update");

@@ -11,6 +11,7 @@ internal static class ConfigurationDependencies
     {
         var result = JObject.FromObject(config);
         result.Remove("WebUI");
+        result.Remove("Arrs"); // Derived duplicate of ArrInstances, not an independent dependency.
         if (result["Settings"] is JObject settings) settings.Remove("ConsoleLevel");
         if (result["ArrInstances"] is JObject instances)
             foreach (var other in instances.Properties())

@@ -2235,7 +2235,7 @@ class ProcessOrchestratorService : BackgroundService
                 var freeSpaceEnabled = false;
                 try
                 {
-                    using var configuration = _config.BeginOperation();
+                    using var configuration = _config.BeginAutomationOperation();
                     passRevision = _config.Revision;
                     using var cycle = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, _config.ConfigurationChangedToken);
                     RefreshConfiguration();

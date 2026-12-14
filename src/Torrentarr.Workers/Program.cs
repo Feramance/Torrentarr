@@ -220,7 +220,7 @@ try
     {
         if (args.Success)
         {
-            levelSwitch.MinimumLevel = LiveConfigurationRuntime.ParseLevel(config.Settings.ConsoleLevel);
+            levelSwitch.MinimumLevel = LiveConfigurationRuntime.ParseLevel(config.LatestConsoleLevel);
             Interlocked.Exchange(ref runtimeMetrics.LoadedConfigRevision, args.Revision);
             try { heartbeatChanged.Release(); } catch (SemaphoreFullException) { }
         }

@@ -447,7 +447,7 @@ export function MaintenanceView({
           <p role="status">
             {application.error ??
               (application.state === "pending"
-                ? "Configuration saved; waiting for active operations to finish"
+                ? "Configuration saved; synchronising configuration with workers"
                 : "Configuration could not be applied completely")}
             {Object.entries(application.components ?? {})
               .filter(([, component]) => component.error)
