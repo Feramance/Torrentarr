@@ -9,8 +9,8 @@ public sealed class ConfigurationBusyException(string message, bool transient = 
 
 public static class ConfigMutationGuard
 {
-    private enum LeaseKind { Processing, Publication, Mutation }
-    private sealed class State { public int Readers; public bool Publishing; public bool Writing; public bool CoordinateProcesses; public object Gate { get; } = new(); }
+    private enum LeaseKind { Processing, Publication, Mutation, ActionAdmission }
+    private sealed class State { public int Readers; public int ActionReaders; public bool Publishing; public bool Writing; public bool CoordinateProcesses; public object Gate { get; } = new(); }
     private sealed class Lease(Action release, string path, LeaseKind kind) : IDisposable
     {
         public string Path { get; } = path;
@@ -64,7 +64,7 @@ public static class ConfigMutationGuard
     {
         ct.ThrowIfCancellationRequested();
         if (CurrentAction.Value is not { } scope) return null;
-        var lease = EnterPublication(scope.Path);
+        var lease = Enter(scope.Path, LeaseKind.ActionAdmission, false);
         try
         {
             ct.ThrowIfCancellationRequested();
@@ -189,7 +189,7 @@ public static class ConfigMutationGuard
         && Paths.Equals(owner.Path, Path.GetFullPath(path));
 
     public static bool OwnsPublication(string path) => Owner.Value is { Disposed: false } owner
-        && owner.Kind != LeaseKind.Processing && Paths.Equals(owner.Path, Path.GetFullPath(path));
+        && owner.Kind is LeaseKind.Publication or LeaseKind.Mutation && Paths.Equals(owner.Path, Path.GetFullPath(path));
 
     public static IDisposable EnterProcessing(string? path = null) => Enter(path, LeaseKind.Processing, false);
     public static IDisposable EnterPublication(string path) => Enter(path, LeaseKind.Publication, false);
@@ -200,7 +200,7 @@ public static class ConfigMutationGuard
         path = Path.GetFullPath(path ?? ConfigurationLoader.GetDefaultConfigPath());
         var ownsMutation = OwnsMutation(path);
         var ownsPublication = OwnsPublication(path);
-        if (kind == LeaseKind.Publication && ownsPublication || kind == LeaseKind.Mutation && ownsMutation)
+        if ((kind == LeaseKind.Publication || kind == LeaseKind.ActionAdmission) && ownsPublication || kind == LeaseKind.Mutation && ownsMutation)
             return new Lease(() => { }, path, kind);
         var state = States.GetOrAdd(path, _ => new());
         FileStream? processingLock = null;
@@ -214,7 +214,8 @@ public static class ConfigMutationGuard
         {
             if (state.Writing && !ownsMutation
                 || kind == LeaseKind.Mutation && (state.Readers > 0 || state.Publishing)
-                || kind == LeaseKind.Publication && state.Publishing)
+                || kind == LeaseKind.Publication && (state.Publishing || state.ActionReaders > 0)
+                || kind == LeaseKind.ActionAdmission && state.Publishing)
                 throw new ConfigurationBusyException("Configuration is busy. Retry after the current configuration change or exclusive operation completes.", transient: true);
             try
             {
@@ -227,7 +228,8 @@ public static class ConfigMutationGuard
                     processingLock = new FileStream(path + ".write-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite,
                         kind == LeaseKind.Mutation ? FileShare.None : FileShare.ReadWrite);
                     if (kind != LeaseKind.Processing)
-                        publicationLock = new FileStream(path + ".publish-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+                        publicationLock = new FileStream(path + ".publish-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite,
+                            kind == LeaseKind.ActionAdmission ? FileShare.ReadWrite : FileShare.None);
                 }
                 // Check after taking the barrier so a crashed rename cannot leave a journal between the check and acquisition.
                 if (!recovery && !ownsPublication && File.Exists(path + ".rename.json"))
@@ -247,7 +249,11 @@ public static class ConfigMutationGuard
             }
             if (kind == LeaseKind.Mutation) state.Writing = true;
             else if (kind == LeaseKind.Publication) state.Publishing = true;
-            else state.Readers++;
+            else
+            {
+                state.Readers++;
+                if (kind == LeaseKind.ActionAdmission) state.ActionReaders++;
+            }
         }
         var previous = Owner.Value;
         var lease = new Lease(() =>
@@ -256,7 +262,11 @@ public static class ConfigMutationGuard
             {
                 if (kind == LeaseKind.Mutation) state.Writing = false;
                 else if (kind == LeaseKind.Publication) state.Publishing = false;
-                else state.Readers--;
+                else
+                {
+                    state.Readers--;
+                    if (kind == LeaseKind.ActionAdmission) state.ActionReaders--;
+                }
                 publicationLock?.Dispose();
                 processingLock?.Dispose();
             }

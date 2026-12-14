@@ -163,6 +163,68 @@ public sealed class ConfigReloaderTests : IDisposable
     }
 
     [Fact]
+    public async Task WorkerWatcher_DeliversNewRevisionWhilePreviousOperationRemainsActive()
+    {
+        var loader = new ConfigurationLoader(_configPath);
+        var hostConfig = new TorrentarrConfig();
+        using var host = new ConfigReloader(NullLogger<ConfigReloader>.Instance, hostConfig, loader);
+        host.Apply(hostConfig).Should().BeTrue();
+        var workerConfig = new TorrentarrConfig();
+        using var worker = new ConfigReloader(NullLogger<ConfigReloader>.Instance, workerConfig, loader, worker: true);
+        worker.ReloadConfig().Should().BeTrue();
+        var old = worker.Revision;
+        var delivered = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
+        worker.ConfigReloaded += (_, args) =>
+        {
+            if (args.Success && args.Revision > old) delivered.TrySetResult(args.Revision);
+        };
+        await worker.StartAsync(default);
+        try
+        {
+            using (workerConfig.BeginOperation())
+            {
+                var candidate = Copy(hostConfig);
+                candidate.Settings.LoopSleepTimer = 30;
+                host.Apply(candidate).Should().BeTrue();
+                (await delivered.Task.WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(host.Revision);
+                workerConfig.Revision.Should().Be(old);
+                workerConfig.ConfigurationChangedToken.IsCancellationRequested.Should().BeTrue();
+            }
+            workerConfig.Settings.LoopSleepTimer.Should().Be(30);
+        }
+        finally { await worker.StopAsync(default); }
+    }
+
+    [Fact]
+    public async Task Admission_AllowsConcurrentReadersAndExcludesPublication()
+    {
+        var config = new TorrentarrConfig();
+        using var host = new ConfigReloader(NullLogger<ConfigReloader>.Instance, config, new ConfigurationLoader(_configPath));
+        host.Apply(config).Should().BeTrue();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reader = Task.Run(async () =>
+        {
+            using var operation = config.BeginOperation();
+            using var admission = ConfigMutationGuard.EnterActionAdmission();
+            entered.TrySetResult();
+            await release.Task;
+        });
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            using (config.BeginOperation())
+            using (ConfigMutationGuard.EnterActionAdmission())
+            {
+                Action publish = () => { using var lease = ConfigMutationGuard.EnterPublication(_configPath); };
+                publish.Should().Throw<ConfigurationBusyException>();
+            }
+        }
+        finally { release.TrySetResult(); await reader; }
+        host.Apply(new TorrentarrConfig { Settings = new() { LoopSleepTimer = 30 } }).Should().BeTrue();
+    }
+
+    [Fact]
     public void DispatchedActionToken_PreservesLifetimeButNotRevisionCancellation()
     {
         using var lifetime = new CancellationTokenSource();
