@@ -22,6 +22,10 @@ public class TorrentarrConfig
     }
     private State _state = new(new(), new(), new(), new(), new(), new(), 0);
     private readonly AsyncLocal<State?> _operation = new();
+    private string? _publicationPath;
+
+    // Only the real publisher/worker transport binds a configuration to a shared snapshot.
+    public void BindPublicationPath(string path) => Volatile.Write(ref _publicationPath, Path.GetFullPath(path));
     private State Current => _operation.Value ?? Volatile.Read(ref _state);
     public SettingsConfig Settings { get => Current.Settings; set => _state = _state with { Settings = value }; }
     public Dictionary<string, QBitConfig> QBitInstances { get => Current.QBitInstances; set => _state = _state with { QBitInstances = value }; }
@@ -54,7 +58,9 @@ public class TorrentarrConfig
     {
         var previous = _operation.Value;
         _operation.Value = Current;
-        return new Operation(() => _operation.Value = previous);
+        var path = Volatile.Read(ref _publicationPath);
+        var admission = path == null ? null : ConfigMutationGuard.BeginActionScope(path, Current.Revision);
+        return new Operation(() => { admission?.Dispose(); _operation.Value = previous; });
     }
     private sealed class Operation(Action release) : IDisposable
     {

@@ -575,7 +575,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         using var processing = ConfigMutationGuard.EnterProcessing();
         var locks = plan.ClientInstanceIds.OrderBy(x => x, StringComparer.OrdinalIgnoreCase)
             .Select(id => _instanceLocks.GetOrAdd(id, _ => new SemaphoreSlim(1, 1))).ToList();
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(outerCt);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(outerCt, _config.ConfigurationChangedToken);
         var hardlinkScans = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var run = new MaintenanceRunSummary
         {
@@ -721,6 +721,11 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         run.Errors.Add($"{action.ClientInstanceId}: {action.Kind} ({action.TorrentName ?? action.TorrentHash ?? action.Path ?? action.Id}): {result.Error ?? "Torrent client rejected the operation."}");
                     }
                     linked.Token.ThrowIfCancellationRequested();
+                }
+                catch (ConfigurationBusyException)
+                {
+                    // A publication can supersede an operation between inventory and admission.
+                    throw new OperationCanceledException("Configuration changed before maintenance action admission.");
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {

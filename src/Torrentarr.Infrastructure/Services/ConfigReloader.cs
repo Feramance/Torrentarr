@@ -158,6 +158,7 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
     {
         Volatile.Write(ref _renameHistory, snapshot.RenameHistory ?? []);
         Volatile.Write(ref _renames, snapshot.Renames ?? new(StringComparer.OrdinalIgnoreCase));
+        _config.BindPublicationPath(ConfigPath);
         _config.Apply(snapshot.Config, snapshot.Revision);
         Interlocked.Exchange(ref _revision, snapshot.Revision);
         _effectiveDigest = json;

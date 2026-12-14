@@ -5,6 +5,7 @@ using RestSharp;
 using Serilog;
 using System.Diagnostics;
 using Torrentarr.Core.Services;
+using Torrentarr.Core.Configuration;
 
 namespace Torrentarr.Infrastructure.Http;
 
@@ -49,7 +50,11 @@ public static class HttpRetryHelper
             Log.Debug("HTTP attempt {Attempt}: {HttpOperation}", attempt, description);
             try
             {
-                var response = await client.ExecuteAsync(request, current.CancellationToken);
+                // Fence each mutation attempt, including retries, against the shared published revision.
+                var pending = request.Method is Method.Get or Method.Head or Method.Options
+                    ? client.ExecuteAsync(request, current.CancellationToken)
+                    : ConfigMutationGuard.AdmitAction(() => client.ExecuteAsync(request, current.CancellationToken), current.CancellationToken);
+                var response = await pending;
                 Log.Debug("HTTP attempt {Attempt} completed: {HttpOperation}; status={Status}; transport={Transport}; elapsed={ElapsedMs:F1}ms; error={Error}",
                     attempt, description, (int)response.StatusCode, response.ResponseStatus, Stopwatch.GetElapsedTime(at).TotalMilliseconds,
                     response.ErrorException == null ? "none" : DiagnosticText.Error(response.ErrorException));

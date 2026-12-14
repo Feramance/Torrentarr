@@ -2,6 +2,7 @@ using System.Net;
 using Newtonsoft.Json;
 using RestSharp;
 using Torrentarr.Infrastructure.Http;
+using Torrentarr.Core.Configuration;
 
 namespace Torrentarr.Infrastructure.ApiClients.Arr;
 
@@ -24,7 +25,7 @@ internal static class ArrClientResponse
             RemoteCertificateValidationCallback = client.Options.RemoteCertificateValidationCallback
         });
         return await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
-            () => submission.ExecuteAsync(request, ct), ct: ct);
+            () => ConfigMutationGuard.AdmitAction(() => submission.ExecuteAsync(request, ct), ct), ct: ct);
     }
 
     internal static void EnsureSuccess(RestResponse response, string operation)

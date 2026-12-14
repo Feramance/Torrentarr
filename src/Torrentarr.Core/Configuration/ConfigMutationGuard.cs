@@ -27,6 +27,62 @@ public static class ConfigMutationGuard
     }
     private static readonly AsyncLocal<ProcessingScope?> Processing = new();
     private static readonly TimeSpan RetryInterval = TimeSpan.FromMilliseconds(100);
+    private sealed record ActionScope(string Path, long Revision);
+    private static readonly AsyncLocal<ActionScope?> CurrentAction = new();
+    private sealed class ScopeLease(Action release) : IDisposable
+    {
+        public void Dispose() => release();
+    }
+
+    internal static IDisposable BeginActionScope(string path, long revision)
+    {
+        var previous = CurrentAction.Value;
+        CurrentAction.Value = new(path, revision);
+        return new ScopeLease(() => CurrentAction.Value = previous);
+    }
+
+    // The publication lease is cross-process. Hold it only while admitting an action,
+    // not while awaiting the remote response. The on-disk revision is authoritative
+    // even if the worker has not received its reload notification yet.
+    public static IDisposable? EnterActionAdmission(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (CurrentAction.Value is not { } scope) return null;
+        var lease = EnterPublication(scope.Path);
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            var snapshotPath = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(scope.Path), "active-config.json");
+            using var stream = File.OpenRead(snapshotPath);
+            using var snapshot = System.Text.Json.JsonDocument.Parse(stream);
+            if (!snapshot.RootElement.TryGetProperty("Revision", out var revision)
+                || !revision.TryGetInt64(out var published) || published != scope.Revision)
+                throw new ConfigurationBusyException("Configuration changed before action admission.");
+            return lease;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+        {
+            lease.Dispose();
+            throw new ConfigurationBusyException("The current configuration could not be verified before action admission.");
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
+
+    public static T AdmitAction<T>(Func<T> dispatch, CancellationToken ct = default)
+    {
+        using var admission = EnterActionAdmission(ct);
+        return dispatch();
+    }
+
+    public static void AdmitAction(Action dispatch, CancellationToken ct = default)
+    {
+        using var admission = EnterActionAdmission(ct);
+        dispatch();
+    }
 
     public static bool IsSharingConflict(IOException error) =>
         (error.HResult & 0xFFFF) is 11 or 32 or 33 or 35;

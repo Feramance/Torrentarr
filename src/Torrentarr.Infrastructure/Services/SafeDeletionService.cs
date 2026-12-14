@@ -536,7 +536,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (validation != null) return Denied(validation);
         ct.ThrowIfCancellationRequested();
         var existed = File.Exists(path);
-        File.Delete(path);
+        ConfigMutationGuard.AdmitAction(() => File.Delete(path), ct);
         if (existed) await WorkerHistory.RecordAsync(new()
         {
             Type = "delete",
@@ -570,7 +570,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     public Task<SafeDeletionResult> DeleteOrphanFileAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default)
     {
-        var cfg = _config.GetTorrentClient(clientInstanceId);
+         using var configuration = _config.BeginOperation();
+       var cfg = _config.GetTorrentClient(clientInstanceId);
         if (cfg == null || cfg.Disabled || !MaintenanceRequirements.Enabled(MaintenanceOperation.OrphanScan, cfg.Maintenance)
             || cfg.Maintenance.RecycleBin.Enabled)
             return Task.FromResult(new SafeDeletionResult(false, true, 0, "Permanent orphan deletion is not enabled."));
@@ -587,13 +588,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
             || GetRecoveryPaths().Any(p => _paths.IsSafeDescendant(full, p)))
             return Task.FromResult(new SafeDeletionResult(false, true, 0, "File ownership is incomplete or the file is protected."));
         ct.ThrowIfCancellationRequested();
-        File.Delete(full);
+        ConfigMutationGuard.AdmitAction(() => File.Delete(full), ct);
         return Task.FromResult(new SafeDeletionResult(true, false, 0));
     }
 
     public Task<SafeDeletionResult> DeleteEmptyOrphanDirectoryAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default)
     {
-        var cfg = _config.GetTorrentClient(clientInstanceId);
+         using var configuration = _config.BeginOperation();
+       var cfg = _config.GetTorrentClient(clientInstanceId);
         var full = Path.GetFullPath(localPath);
         if (cfg == null || cfg.Disabled || !MaintenanceRequirements.Enabled(MaintenanceOperation.OrphanScan, cfg.Maintenance))
             return Task.FromResult(new SafeDeletionResult(false, true, 0, "Orphan cleanup is not enabled."));
@@ -608,13 +610,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
             || Directory.EnumerateFileSystemEntries(full).Any())
             return Task.FromResult(new SafeDeletionResult(false, true, 0, "Folder is protected, no longer orphaned, or not empty."));
         ct.ThrowIfCancellationRequested();
-        Directory.Delete(full, recursive: false);
+        ConfigMutationGuard.AdmitAction(() => Directory.Delete(full, recursive: false), ct);
         return Task.FromResult(new SafeDeletionResult(true, true, 0));
     }
 
     public async Task<SafeDeletionResult> QuarantineFileAsync(string clientInstanceId, string localPath, CancellationToken ct = default)
     {
-        var cfg = _config.GetTorrentClient(clientInstanceId);
+         using var configuration = _config.BeginOperation();
+       var cfg = _config.GetTorrentClient(clientInstanceId);
         if (cfg == null) return new(false, true, 0, "Torrent client is unconfigured.");
         var validation = ValidateFileSource(localPath, cfg);
         if (validation != null) return new(false, true, 0, validation);
@@ -736,7 +739,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     public Task<long> PurgeRecycleEntryAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files, CancellationToken ct = default)
     {
-        var cfg = _config.GetTorrentClient(clientInstanceId) ?? throw new InvalidOperationException("Unknown client.");
+         using var configuration = _config.BeginOperation();
+       var cfg = _config.GetTorrentClient(clientInstanceId) ?? throw new InvalidOperationException("Unknown client.");
         var entry = Ledger.Read().SingleOrDefault(e => e.Key == key && e.ClientInstanceId.Equals(clientInstanceId, StringComparison.OrdinalIgnoreCase));
         if (entry == null || entry.State != "committed" || !cfg.Maintenance.RecycleBin.Enabled || !cfg.Maintenance.RecycleBin.RetentionEnabled
             || (DateTimeOffset.UtcNow - entry.RecycledAt).TotalDays < cfg.Maintenance.RecycleBin.RetentionDays)
@@ -750,7 +754,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (_paths.ValidateLocalPath(file.Path, ClientRecycleDirectory(cfg, clientInstanceId) ?? ResolveRecycleRoot(cfg), true) != null) throw new IOException("Recycle path changed before deletion.");
             var info = new FileInfo(file.Path);
             if (info.Length != file.Bytes || info.LastWriteTimeUtc.Ticks != file.LastWriteTicks) throw new IOException("Recycle file changed before deletion.");
-            File.Delete(file.Path); bytes += file.Bytes;
+            ConfigMutationGuard.AdmitAction(() => File.Delete(file.Path), ct); bytes += file.Bytes;
         }
         if ((!File.Exists(entry.Destination) && !Directory.Exists(entry.Destination)) || InspectRecycleFiles(entry).Count == 0)
         {
@@ -759,8 +763,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 // Never recursively remove an uninspected file or link added during purge.
                 var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = false };
                 foreach (var directory in Directory.EnumerateDirectories(entry.Destination, "*", options).OrderByDescending(p => p.Length))
-                    if (_paths.ValidateLocalPath(directory, root: ClientRecycleDirectory(cfg, clientInstanceId) ?? ResolveRecycleRoot(cfg)) == null && !Directory.EnumerateFileSystemEntries(directory).Any()) Directory.Delete(directory);
-                if (!Directory.EnumerateFileSystemEntries(entry.Destination).Any()) Directory.Delete(entry.Destination);
+                    if (_paths.ValidateLocalPath(directory, root: ClientRecycleDirectory(cfg, clientInstanceId) ?? ResolveRecycleRoot(cfg)) == null && !Directory.EnumerateFileSystemEntries(directory).Any()) ConfigMutationGuard.AdmitAction(() => Directory.Delete(directory), ct);
+                if (!Directory.EnumerateFileSystemEntries(entry.Destination).Any()) ConfigMutationGuard.AdmitAction(() => Directory.Delete(entry.Destination), ct);
             }
             Ledger.Write(entry with { State = "purged" });
         }
@@ -830,7 +834,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var renamed = false;
         if (sourceMount == destinationMount)
         {
-            try { File.Move(source, destination); renamed = true; }
+            try { ConfigMutationGuard.AdmitAction(() => File.Move(source, destination), ct); renamed = true; }
             catch (IOException) { }
         }
         if (!renamed)
@@ -849,10 +853,15 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (new FileInfo(source).Length != new FileInfo(temporary).Length)
                     throw new IOException("Recycle copy verification failed.");
                 ct.ThrowIfCancellationRequested();
-                File.Move(temporary, destination);
-                try { File.Delete(source); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                { throw new RecyclePublishedException(destination); }
+                // Publish the verified copy and unlink its source as a single admitted commit.
+                // A failed unlink keeps the published copy for recovery.
+                ConfigMutationGuard.AdmitAction(() =>
+                {
+                    File.Move(temporary, destination);
+                    try { File.Delete(source); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    { throw new RecyclePublishedException(destination); }
+                }, ct);
             }
             finally
             {
@@ -888,7 +897,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     Path.GetFullPath(directory), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))) break;
             if (!Directory.Exists(directory) || Directory.EnumerateFileSystemEntries(directory).Any()) break;
             var parent = Directory.GetParent(directory)?.FullName;
-            Directory.Delete(directory);
+            ConfigMutationGuard.AdmitAction(() => Directory.Delete(directory));
             directory = parent;
         }
     }
