@@ -61,6 +61,36 @@ public sealed class ConfigReloaderTests : IDisposable
     private const string MinimalToml = "[Settings]\n";
 
     [Fact]
+    public void Publication_InvalidatesPinnedOperationWithoutChangingItsSnapshot()
+    {
+        var config = new TorrentarrConfig();
+        config.Apply(new TorrentarrConfig { Settings = new() { LoopSleepTimer = 5 } }, 1);
+        using (config.BeginOperation())
+        {
+            var changed = config.ConfigurationChangedToken;
+            config.Apply(new TorrentarrConfig { Settings = new() { LoopSleepTimer = 30 } }, 2);
+            changed.IsCancellationRequested.Should().BeTrue();
+            config.Revision.Should().Be(1);
+            config.Settings.LoopSleepTimer.Should().Be(5);
+        }
+        config.Revision.Should().Be(2);
+        config.Settings.LoopSleepTimer.Should().Be(30);
+        config.ConfigurationChangedToken.IsCancellationRequested.Should().BeFalse();
+    }
+
+    [Fact]
+    public void RuntimeProgressAndConnectionErrors_DoNotBlockPublication()
+    {
+        File.WriteAllText(_configPath, MinimalToml);
+        using var reloader = CreateReloader(_configPath);
+        reloader.ReloadConfig().Should().BeTrue();
+        reloader.Acknowledge("runtime", 0, "client unavailable");
+        reloader.Acknowledge("torrent-policy", 0);
+        reloader.GetStatus().State.Should().Be("applied");
+        reloader.GetStatus().Components["runtime"].Error.Should().Be("client unavailable");
+    }
+
+    [Fact]
     public async Task ValidatedHeartbeats_AcknowledgeWorkerRevisionsWithoutResurrectingRemovedComponents()
     {
         Environment.SetEnvironmentVariable("TORRENTARR_CONFIG", _configPath);

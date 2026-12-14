@@ -56,9 +56,15 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         {
             while (!stoppingToken.IsCancellationRequested)
             {
+                var revision = _reloader?.Revision ?? 0;
                 await MonitorWorkersAsync(stoppingToken);
                 await StopRemovedWorkersAsync(stoppingToken);
-                await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+                if (_reloader != null)
+                {
+                    await _reloader.WaitForChangeAsync(revision, TimeSpan.FromSeconds(1), stoppingToken);
+                    if (_reloader.Revision != revision) await NotifyWorkersAsync("config-reload", stoppingToken);
+                }
+                else await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
             }
         }
         catch (OperationCanceledException) { }
@@ -170,7 +176,9 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     /// Work continues uninterrupted; each worker reconnects on its next normal cycle.
     /// </summary>
     public async Task<(int Notified, IReadOnlyList<string> Failed)> NotifyClientReconnectAsync(
-        string clientId, CancellationToken ct = default)
+        string clientId, CancellationToken ct = default) => await NotifyWorkersAsync($"reconnect:{clientId}", ct);
+
+    private async Task<(int Notified, IReadOnlyList<string> Failed)> NotifyWorkersAsync(string command, CancellationToken ct)
     {
         await _lifecycle.WaitAsync(ct);
         try
@@ -184,7 +192,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 try
                 {
                     if (process.HasExited) continue;
-                    await process.StandardInput.WriteLineAsync($"reconnect:{clientId}".AsMemory(), ct);
+                    await process.StandardInput.WriteLineAsync(command.AsMemory(), ct);
                     await process.StandardInput.FlushAsync(ct);
                     notified++;
                 }
@@ -192,7 +200,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 catch (Exception ex) when (ex is IOException or InvalidOperationException or Win32Exception)
                 {
                     failed.Add(name);
-                    _logger.LogWarning("Unable to send client reconnect command to worker {Instance} ({ErrorType})",
+                    _logger.LogWarning("Unable to send control command to worker {Instance} ({ErrorType})",
                         name, ex.GetType().Name);
                 }
             }
@@ -374,7 +382,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
             {
                 _lastObservations[name] = heartbeat;
                 _reportedWorkers.Add(name);
-                _reloader?.Acknowledge("worker:" + name, heartbeat.ConfigRevision);
+                _reloader?.Acknowledge("worker:" + name, Math.Max(heartbeat.ConfigRevision, heartbeat.LoadedConfigRevision));
             }
             var alive = !process.HasExited && (heartbeat != null
                 ? now - heartbeat.Heartbeat < TimeSpan.FromSeconds(15) && !heartbeat.IsStalled(now)

@@ -23,6 +23,7 @@ public sealed record WorkerHeartbeat
     public DateTimeOffset Heartbeat { get; init; }
     public bool RestartRequested { get; init; }
     public long ConfigRevision { get; init; }
+    public long LoadedConfigRevision { get; init; }
     public int? SearchesTriggered { get; init; }
     public int? ItemsSearched { get; init; }
     public int? DownloadingCount { get; init; }

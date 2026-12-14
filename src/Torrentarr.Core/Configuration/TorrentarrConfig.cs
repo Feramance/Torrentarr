@@ -18,6 +18,7 @@ public class TorrentarrConfig
     {
         public HashSet<string>? Categories;
         public object CacheLock { get; } = new();
+        public CancellationTokenSource Superseded { get; } = new();
     }
     private State _state = new(new(), new(), new(), new(), new(), new(), 0);
     private readonly AsyncLocal<State?> _operation = new();
@@ -33,13 +34,19 @@ public class TorrentarrConfig
     public long Revision => Current.Revision;
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
     public long LatestRevision => Volatile.Read(ref _state).Revision;
+    // Operations retain a coherent snapshot, but can stop scheduling work as soon as it is superseded.
+    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
+    public CancellationToken ConfigurationChangedToken => Current.Superseded.Token;
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
     public WebUIConfig LatestWebUI => Volatile.Read(ref _state).WebUI;
 
     public void Apply(TorrentarrConfig source, long revision)
     {
-        Interlocked.Exchange(ref _state, new(source.Settings, source.QBitInstances, source.TorrentClients,
+        var previous = Interlocked.Exchange(ref _state, new(source.Settings, source.QBitInstances, source.TorrentClients,
             source.WebUI, source.ArrInstances, source.Trackers, revision));
+        // CancelAsync marks the token cancelled synchronously without executing arbitrary callbacks
+        // under the publisher's lock. Old scopes own their token until they are collected.
+        _ = previous.Superseded.CancelAsync();
         TorrentPolicyHelper.InvalidateMonitoredPolicyCategoriesCache(this);
     }
 

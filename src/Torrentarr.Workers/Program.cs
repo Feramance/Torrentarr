@@ -24,6 +24,7 @@ var statusPath = args.Contains("--status-path") && args.Length > Array.IndexOf(a
 var parentPid = args.Contains("--parent-pid") && args.Length > Array.IndexOf(args, "--parent-pid") + 1
     && int.TryParse(args[Array.IndexOf(args, "--parent-pid") + 1], out var parsedParentPid) ? parsedParentPid : 0;
 var runtimeMetrics = new WorkerRuntimeMetrics();
+using var heartbeatChanged = new SemaphoreSlim(0, 1);
 
 // Data directory: aligned with resolved config path (see ConfigurationLoader.GetDataDirectoryPath)
 var basePath = ConfigurationLoader.GetDataDirectoryPath();
@@ -107,7 +108,7 @@ try
                     {
                         Log.Warning(ex, "Unable to write worker status for {Instance}", instanceName);
                     }
-                    await Task.Delay(TimeSpan.FromSeconds(5), monitorCts.Token);
+                    await heartbeatChanged.WaitAsync(TimeSpan.FromSeconds(5), monitorCts.Token);
                 }
             }
             catch (OperationCanceledException) when (monitorCts.IsCancellationRequested) { }
@@ -217,7 +218,12 @@ try
     var liveConfig = host.Services.GetRequiredService<IConfigReloader>();
     liveConfig.ConfigReloaded += (_, args) =>
     {
-        if (args.Success) levelSwitch.MinimumLevel = LiveConfigurationRuntime.ParseLevel(config.Settings.ConsoleLevel);
+        if (args.Success)
+        {
+            levelSwitch.MinimumLevel = LiveConfigurationRuntime.ParseLevel(config.Settings.ConsoleLevel);
+            Interlocked.Exchange(ref runtimeMetrics.LoadedConfigRevision, args.Revision);
+            try { heartbeatChanged.Release(); } catch (SemaphoreFullException) { }
+        }
     };
     var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
     using var stoppingRegistration = lifetime.ApplicationStopping.Register(monitorCts.Cancel);
@@ -234,6 +240,11 @@ try
                 {
                     lifetime.StopApplication();
                     break;
+                }
+                if (command.Equals("config-reload", StringComparison.OrdinalIgnoreCase))
+                {
+                    liveConfig.ReloadConfig();
+                    continue;
                 }
                 if (command.StartsWith("reconnect:", StringComparison.OrdinalIgnoreCase))
                 {
@@ -468,7 +479,8 @@ class ArrWorkerService : BackgroundService
             var outcome = "cancelled";
             var connectionRevision = _qbitManager.ConnectionRevision;
             _logger.LogInformation("Torrent cycle started for {Instance}; configurationRevision={Revision}", _context.InstanceName, _config.Revision);
-            using var cycle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var configChanged = _config.ConfigurationChangedToken;
+            using var cycle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, configChanged);
             cycle.CancelAfter(WorkerLoopProgress.CycleTimeout);
             _runtimeMetrics.Torrent = new("Running", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Torrent.LastSuccess);
             try
@@ -481,6 +493,7 @@ class ArrWorkerService : BackgroundService
                 }
                 using var processing = ConfigMutationGuard.EnterProcessing();
                 RequireCurrentConfiguration();
+                cycle.Token.ThrowIfCancellationRequested();
                 Interlocked.Exchange(ref _runtimeMetrics.TorrentRevision, _config.Revision);
                 await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), cycle.Token);
                 connectionRevision = _qbitManager.ConnectionRevision;
@@ -521,6 +534,11 @@ class ArrWorkerService : BackgroundService
                 outcome = due.Count > 0 ? "success" : "idle";
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
+            catch (OperationCanceledException) when (configChanged.IsCancellationRequested)
+            {
+                outcome = "configuration changed";
+                continue;
+            }
             catch (TorrentProcessingUnavailableException ex)
             {
                 outcome = "waiting for torrent client";
@@ -578,7 +596,8 @@ class ArrWorkerService : BackgroundService
             var cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var outcome = "cancelled";
             _logger.LogInformation("Search cycle started for {Instance}; configurationRevision={Revision}", _context.InstanceName, _config.Revision);
-            using var cycle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var configChanged = _config.ConfigurationChangedToken;
+            using var cycle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, configChanged);
             cycle.CancelAfter(WorkerLoopProgress.CycleTimeout);
             _runtimeMetrics.Search = new("Running", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Search.LastSuccess);
             try
@@ -604,6 +623,7 @@ class ArrWorkerService : BackgroundService
                 }
                 using var processing = ConfigMutationGuard.EnterProcessing();
                 RequireCurrentConfiguration();
+                cycle.Token.ThrowIfCancellationRequested();
                 Interlocked.Exchange(ref _runtimeMetrics.SearchRevision, _config.Revision);
                 var result = await ProcessSearchAsync(cycle.Token, DateTimeOffset.UtcNow + WorkerLoopProgress.CycleTimeout - System.Diagnostics.Stopwatch.GetElapsedTime(cycleStart));
                 if (result?.Errors.Count > 0)
@@ -620,6 +640,11 @@ class ArrWorkerService : BackgroundService
                 await ObserveLoopAsync("search", true, cycle.Token);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
+            catch (OperationCanceledException) when (configChanged.IsCancellationRequested)
+            {
+                outcome = "configuration changed";
+                continue;
+            }
             catch (ConfigurationBusyException)
             {
                 outcome = "configuration pending";
@@ -1128,6 +1153,7 @@ sealed class WorkerRuntimeMetrics
     public string? InstanceName { get; set; }
     public long TorrentRevision;
     public long SearchRevision;
+    public long LoadedConfigRevision;
     private WorkerLoopProgress _torrent = new("Initializing", DateTimeOffset.UtcNow);
     private WorkerLoopProgress _search = new("Initializing", DateTimeOffset.UtcNow);
     public WorkerLoopProgress Torrent { get => Volatile.Read(ref _torrent); set => Volatile.Write(ref _torrent, value); }
@@ -1150,6 +1176,7 @@ sealed class WorkerRuntimeMetrics
             Heartbeat = DateTimeOffset.UtcNow,
             RestartRequested = restartRequested,
             ConfigRevision = revision,
+            LoadedConfigRevision = Interlocked.Read(ref LoadedConfigRevision),
             SearchesTriggered = SearchesTriggered,
             ItemsSearched = ItemsSearched,
             DownloadingCount = DownloadingCount,

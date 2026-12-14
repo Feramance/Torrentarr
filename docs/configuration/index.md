@@ -66,8 +66,7 @@ Numeric bounds, narrowing filters and explicit storage mappings are validated.
 Torrent scan intervals are selected per client from 5, 15, 30, 60, 90, or 120 seconds;
 `Settings.LoopSleepTimer` controls periodic Arr catalog refreshes into SQLite.
 Identity/connection sections open by default; validation opens affected sections.
-Worker cycles adopt saved revisions at safe boundaries. Use Config status to distinguish
-saved/pending/applied. Connection replacement failures do not reuse an old endpoint.
+Saved revisions are published atomically. Worker snapshots are reloaded on notification, with file polling as a fallback. Active torrent and search cycles are signalled when their configuration revision changes. Operations retain a coherent snapshot until they unwind; already dispatched requests may still complete. Config status tracks publication and worker delivery separately from operational reconciliation. Connection replacement failures do not reuse an old endpoint.
 
 Saving maintenance settings writes only maintenance settings. Checking and applying a reviewed preview are separate actions. Manual applies once; Automatic enables future scheduled runs without requiring a restart. Existing schedules survive migration; persistent automatic execution is explicit per operation. Private tracker protection runs independently, and unknown or unmet obligations preserve seeding. Recovery preserves unresolved failures unless an explicitly configured recycling outcome passes confirmed-repair, continuous-failure, ownership, and protection checks.
 

@@ -2236,13 +2236,15 @@ class ProcessOrchestratorService : BackgroundService
                 try
                 {
                     using var configuration = _config.BeginOperation();
+                    passRevision = _config.Revision;
+                    using var cycle = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, _config.ConfigurationChangedToken);
                     RefreshConfiguration();
                     intervals = TorrentScanSchedule.Intervals(_config);
                     freeSpaceEnabled = TorrentPolicyHelper.EnableFreeSpace(_config);
                     if (!freeSpaceEnabled) _stateManager.Update("FreeSpaceManager", state => state.Alive = false);
                     if (_qbitConfigured)
                     {
-                        await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), stoppingToken);
+                        await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), cycle.Token);
                         var latest = (_qbitManager as QBittorrentConnectionManager)?.ConnectionRevision;
                         if (refresh || latest != connectionRevision)
                         { scans.Reset(); storageScans.Reset(); refresh = true; }
@@ -2250,17 +2252,19 @@ class ProcessOrchestratorService : BackgroundService
                         due = scans.TakeDue(intervals, passRevision);
                         if (_qbitManager.IsConnected())
                         {
-                            if (due.Count > 0) await ProcessSpecialCategoriesAsync(stoppingToken, due);
+                            if (due.Count > 0) await ProcessSpecialCategoriesAsync(cycle.Token, due);
                             var managedCategories = TorrentPolicyHelper.GetAllMonitoredPolicyCategories(_config);
                             var sort = due.Count > 0 && TorrentPolicyHelper.EnableTrackerSort(_config);
                             if (managedCategories.Count > 0 && sort)
-                                await ProcessTorrentPolicyAsync(managedCategories, due, stoppingToken);
+                                await ProcessTorrentPolicyAsync(managedCategories, due, cycle.Token);
                             if (managedCategories.Count > 0 && freeSpaceEnabled && (refresh || storageScans.Delay <= TimeSpan.Zero))
-                                await ProcessFreeSpaceManagerAsync(managedCategories, stoppingToken, storageScans);
+                                await ProcessFreeSpaceManagerAsync(managedCategories, cycle.Token, storageScans);
                         }
                     }
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
+                catch (OperationCanceledException) when (passRevision != _config.LatestRevision)
+                { refresh = true; continue; }
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Error in orchestrator loop");
