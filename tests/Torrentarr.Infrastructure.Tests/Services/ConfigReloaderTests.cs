@@ -254,14 +254,17 @@ public sealed class ConfigReloaderTests : IDisposable
     }
 
     [Fact]
-    public void Cycle_ReloadCancelsProcessingButPreservesDispatchedLifetime()
+    public async Task Cycle_ReloadCancelsProcessingButPreservesDispatchedLifetime()
     {
         var config = new TorrentarrConfig();
         using var stop = new CancellationTokenSource();
         using var operation = config.BeginOperation();
         using var cycle = config.BeginCycle(stop.Token);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var registration = cycle.Token.Register(() => cancelled.TrySetResult());
         config.Apply(new TorrentarrConfig(), 1);
         cycle.ConfigurationChanged.IsCancellationRequested.Should().BeTrue();
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
         cycle.Token.IsCancellationRequested.Should().BeTrue();
         ConfigMutationGuard.DispatchedActionToken(cycle.Token).IsCancellationRequested.Should().BeFalse();
         stop.Cancel();
