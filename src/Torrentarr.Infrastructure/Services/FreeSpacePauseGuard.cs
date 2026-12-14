@@ -24,8 +24,9 @@ internal static class FreeSpacePauseGuard
         || db.TorrentLibrary.AsNoTracking().Any(row => row.QbitInstance == torrent.ClientInstanceId
             && row.Hash == torrent.Hash && row.FreeSpacePaused);
 
-    internal static bool StallObservationIsCurrent(TorrentInfo inspected, PauseOwnership claim, int scanInterval) =>
-        claim.ResumedAt == 0 || inspected.ObservedAtUnixSeconds >= claim.ResumedAt + Math.Max(1, scanInterval);
+    // The full stall window starts when the client confirms the download is active again.
+    internal static bool StallObservationIsCurrent(TorrentInfo inspected, PauseOwnership claim, int scanInterval, int stalledDelay) =>
+        claim.ResumedAt == 0 || inspected.ObservedAtUnixSeconds >= claim.ResumedAt + Math.Max(Math.Max(1, scanInterval), stalledDelay * 60L);
 
     internal static bool TryEnter(TorrentarrDbContext db, TorrentInfo torrent, out IDisposable? lease)
     {

@@ -1419,8 +1419,10 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             var pause = FreeSpacePauseGuard.Read(_dbContext, current);
             var scanInterval = _config.GetTorrentClient(current.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30;
+            var arr = _config.ArrInstances.Values.FirstOrDefault(a => CategoryPathHelper.CategoryEquals(a.Category, ownerCategory));
+            var (stalledDelay, _) = ResolveStalledSettings(_config, current, arr);
             if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current, pause)
-                || !FreeSpacePauseGuard.StallObservationIsCurrent(torrent, pause, scanInterval))
+                || !FreeSpacePauseGuard.StallObservationIsCurrent(torrent, pause, scanInterval, stalledDelay))
             {
                 await Block("Free-space pause or resume requires a fresh stall evaluation.", "torrent.free-space-paused");
                 return false;
@@ -1539,7 +1541,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             var pause = FreeSpacePauseGuard.Read(_dbContext, torrent);
             var scanInterval = _config.GetTorrentClient(torrent.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30;
-            if (pause.Owned || !FreeSpacePauseGuard.StallObservationIsCurrent(torrent, pause, scanInterval)) return true;
+            if (pause.Owned || !FreeSpacePauseGuard.StallObservationIsCurrent(torrent, pause, scanInterval, stalledDelay)) return true;
             if (stalledDelay == 0)
             {
                 if (HasTag(torrent, AllowedStalledTag))

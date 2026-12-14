@@ -40,10 +40,11 @@ public sealed class ReauditRegressionTests
     [InlineData("stopped-after-prepare", false)]
     [InlineData("tagged-after-prepare", false)]
     [InlineData("tagless-after-prepare", false)]
-    [InlineData("storage-claim-only-after-prepare", false)]
+    [InlineData("storage-claim-past-stall-delay", false)]
     [InlineData("another-client-storage-claim", true)]
     [InlineData("previous-incarnation-storage-claim", true)]
     [InlineData("stale-after-resume", false)]
+    [InlineData("delay-not-met-after-resume", false)]
     [InlineData("fresh-stall-after-resume", true)]
     [InlineData("removed", true)]
     [InlineData("before-dispatch", false)]
@@ -61,9 +62,20 @@ public sealed class ReauditRegressionTests
         var cfg = new TorrentarrConfig();
         cfg.ArrInstances["Arr"] = Config("radarr", stub.Url);
         cfg.ArrInstances["Arr"].Torrent.ReSearchStalled = true;
+        cfg.ArrInstances["Arr"].Torrent.StalledDelay = 15;
         cfg.TorrentClients["owner"] = new() { Host = "http://owner.example" };
         cfg.TorrentClients["other"] = new() { Host = "http://other.example" };
-        var torrent = new TorrentInfo { Hash = "ABC", ClientInstanceId = "owner", Category = "media", AddedOn = 42, State = "stalledDL", ContentPath = "/downloads/current" };
+        var torrent = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "owner",
+            Category = "media",
+            AddedOn = 42,
+            State = "stalledDL",
+            ContentPath = "/downloads/current",
+            LastActivity = 100,
+            ObservedAtUnixSeconds = 3700
+        };
         TorrentInfo? current = torrent;
         var owner = new Mock<ITorrentClient>();
         owner.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(() => current);
@@ -104,15 +116,20 @@ public sealed class ReauditRegressionTests
             db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = torrent.ClientInstanceId, FreeSpacePaused = true });
             await db.SaveChangesAsync();
         }
-        if (scenario is "storage-claim-only-after-prepare" or "another-client-storage-claim" or "previous-incarnation-storage-claim")
+        if (scenario is "storage-claim-past-stall-delay" or "another-client-storage-claim" or "previous-incarnation-storage-claim")
             MaintenancePersistence.Write(db, MaintenancePersistence.Key(
                 scenario == "another-client-storage-claim" ? "other" : "owner", torrent.Hash, "free-space-pause"),
                 new PauseOwnership { Owned = true, AddedOn = scenario == "previous-incarnation-storage-claim" ? 41 : torrent.AddedOn });
-        if (scenario is "stale-after-resume" or "fresh-stall-after-resume")
+        if (scenario is "stale-after-resume" or "delay-not-met-after-resume" or "fresh-stall-after-resume")
         {
-            const long resumedAt = 100;
-            torrent.ObservedAtUnixSeconds = scenario == "stale-after-resume" ? resumedAt - 1
-                : resumedAt + cfg.TorrentClients["owner"].TorrentScanIntervalSeconds;
+            const long resumedAt = 3700;
+            var fullDelay = cfg.ArrInstances["Arr"].Torrent.StalledDelay * 60L;
+            torrent.ObservedAtUnixSeconds = scenario switch
+            {
+                "stale-after-resume" => resumedAt - 1,
+                "delay-not-met-after-resume" => resumedAt + fullDelay - 1,
+                _ => resumedAt + fullDelay
+            };
             MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(torrent),
                 new PauseOwnership { AddedOn = torrent.AddedOn, ResumedAt = resumedAt });
         }

@@ -248,7 +248,7 @@ public sealed class TorrentProcessorTests : IDisposable
             Category = "movies",
             State = "downloading",
             AddedOn = now - 3600,
-            LastActivity = now - 60,
+            LastActivity = now - (freeSpaceOwned ? 3600 : 60),
             Availability = .5,
             DownloadSpeed = isStalled ? 0 : 1,
             Progress = .5,

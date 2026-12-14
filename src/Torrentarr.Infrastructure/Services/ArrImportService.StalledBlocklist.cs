@@ -264,8 +264,9 @@ public partial class ArrImportService
             throw new IOException("The torrent moved outside the verified Arr category.");
         var pause = FreeSpacePauseGuard.Read(_dbContext, current);
         var scanInterval = _config.GetTorrentClient(expected.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30;
+        var (stalledDelay, _) = TorrentProcessor.ResolveStalledSettings(_config, current, arr);
         if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current, pause)
-            || requireStall && (!FreeSpacePauseGuard.StallObservationIsCurrent(expected, pause, scanInterval)
+            || requireStall && (!FreeSpacePauseGuard.StallObservationIsCurrent(expected, pause, scanInterval, stalledDelay)
                 || !TorrentProcessor.HasExplicitStalledState(current) && !TorrentProcessor.AvailabilityIndicatesStall(current, arr)))
             throw new IOException("The torrent recovered or was paused for free space.");
     }
