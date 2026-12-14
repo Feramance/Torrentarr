@@ -1,7 +1,9 @@
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -14,9 +16,12 @@ internal static class TorrentStateCommands
 {
     internal const string Pause = "storage-pause";
     internal const string Resume = "storage-resume";
+    internal const string RoutinePause = "routine-pause";
+    internal const string RoutineResume = "routine-resume";
     internal const string Remove = "stall-removal";
     internal const string Delete = "torrent-removal";
     internal const string Park = "failed-category-move";
+    internal const string AutomaticManagement = "automatic-management";
 
     internal sealed record Receipt(string ActionId, string Kind, long AddedOn, string Stage, string? TargetCategory,
         long RecordedAt, string Category, string SavePath, string ContentPath);
@@ -47,7 +52,7 @@ internal static class TorrentStateCommands
     /// dispatched and, for destructive stall actions, storage protection still permits it.
     /// </summary>
     internal static bool CanRetry(Receipt receipt, string kind, long observationStartedAt, int intervalSeconds) =>
-        receipt.Kind == kind && (kind is Pause or Resume)
+        receipt.Kind == kind && (kind is Pause or Resume or RoutinePause or RoutineResume)
         && observationStartedAt > receipt.RecordedAt
         && DateTime.UtcNow.Ticks - receipt.RecordedAt >= TimeSpan.FromSeconds(Math.Max(30, intervalSeconds)).Ticks;
 
@@ -67,8 +72,8 @@ internal static class TorrentStateCommands
             // Retain ambiguous commands against the same incarnation for reconciliation.
             if (previous.AddedOn == torrent.AddedOn && !CanRetry(previous, kind, observationStartedAt, retryIntervalSeconds)) return null;
         }
-        if ((kind is Remove or Park) && FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent))
-            return null;
+        if (MaintenanceRecovery.HasPendingRecheck(db, torrent)
+            || (kind is Remove or Park or RoutineResume or AutomaticManagement) && FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent)) return null;
         var data = JsonConvert.SerializeObject(receipt);
         var changed = raw == null
             ? db.Database.ExecuteSqlInterpolated($"""
@@ -83,6 +88,99 @@ internal static class TorrentStateCommands
         return new(key, receipt, true);
     }
 
+    internal static bool IsDefinitiveRejection(FailureDiagnosis? failure)
+        => failure is null or { HttpStatus: 400 or 401 or 403 or 404 };
+
+    internal static bool IsPaused(TorrentInfo torrent) =>
+        torrent.IsStopped || torrent.State.StartsWith("paused", StringComparison.OrdinalIgnoreCase);
+
+    internal static async Task<bool> SetRunningAsync(TorrentarrDbContext db, ITorrentClient client,
+        TorrentInfo torrent, bool run, long observedAt, CancellationToken ct, bool ownRoutinePause = false)
+    {
+        ct.ThrowIfCancellationRequested();
+        var kind = run ? RoutineResume : RoutinePause;
+        Reconcile(db, torrent, observedAt, nonStorageOnly: true);
+        var command = TryDispatch(db, torrent, kind, observationStartedAt: observedAt);
+        if (command == null) return false;
+
+        var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
+        using var failure = FailureObservation.Begin();
+        bool accepted;
+        try
+        {
+            if (ownRoutinePause && !run)
+                MaintenancePersistence.Write(db, key, new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn });
+            accepted = run
+                ? await client.ResumeTorrentsAsync([torrent.Hash], ct)
+                : await client.PauseTorrentsAsync([torrent.Hash], ct);
+        }
+        catch
+        {
+            RecordOutcome(db, command, "uncertain");
+            throw;
+        }
+
+        var rejected = !accepted && IsDefinitiveRejection(failure.Failure);
+        if (ownRoutinePause && rejected && !run)
+            MaintenancePersistence.Write(db, key, new PauseOwnership());
+        RecordOutcome(db, command, accepted ? "awaiting-observation" : rejected ? "rejected" : "uncertain");
+        return accepted;
+    }
+
+    internal static async Task<SafeDeletionResult> ChangePlacementAsync(TorrentarrDbContext db, TorrentarrConfig config,
+        ITorrentClient client, TorrentInfo torrent, string? category, long observedAt, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        Reconcile(db, torrent, observedAt, nonStorageOnly: true);
+        var command = TryDispatch(db, torrent, category == null ? AutomaticManagement : Park, category);
+        if (command == null)
+            return new(false, true, 0, "A competing state command or protection requires reconciliation.", Deferred: true);
+        if (ct.IsCancellationRequested || config.Revision != config.LatestRevision || ConfigMutationGuard.IsRenamePending())
+        {
+            RecordOutcome(db, command, "not-dispatched");
+            ct.ThrowIfCancellationRequested();
+            return new(false, true, 0, "Configuration changed before the placement request was sent.", Deferred: true);
+        }
+
+        using var failure = FailureObservation.Begin();
+        bool accepted;
+        try
+        {
+            accepted = category == null
+                ? await client.SetAutomaticManagementAsync([torrent.Hash], true, ct)
+                : await client.SetCategoryAsync([torrent.Hash], category, ct);
+        }
+        catch
+        {
+            RecordOutcome(db, command, "uncertain");
+            throw;
+        }
+        var rejected = !accepted && IsDefinitiveRejection(failure.Failure);
+        RecordOutcome(db, command, accepted ? "awaiting-observation" : rejected ? "rejected" : "uncertain");
+        return accepted ? new(true, true, 0)
+            : new(false, true, 0, rejected ? "Torrent client rejected the placement request." : "Placement outcome is unconfirmed.");
+    }
+
+    internal static async Task<bool> DeleteRecordAsync(TorrentarrDbContext db, ITorrentClient client,
+        TorrentInfo torrent, string kind, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var command = TryDispatch(db, torrent, kind);
+        if (command == null) return false;
+        bool accepted;
+        try
+        {
+            accepted = await client.DeleteTorrentsAsync([torrent.Hash], deleteFiles: false, ct);
+        }
+        catch
+        {
+            RecordOutcome(db, command, "uncertain");
+            throw;
+        }
+        RecordOutcome(db, command, accepted ? "confirmed" : "rejected");
+        return accepted;
+    }
+
     internal static void RecordOutcome(TorrentarrDbContext db, Dispatch command, string stage)
     {
         if (!command.Persisted) return;
@@ -95,7 +193,8 @@ internal static class TorrentStateCommands
 
     // Only observed target states settle an ambiguous pause/resume/move. An uncertain
     // deletion against an unchanged live torrent must not be blindly repeated.
-    internal static void Reconcile(TorrentarrDbContext db, TorrentInfo torrent, long observationStartedAt, string? onlyKind = null)
+    internal static void Reconcile(TorrentarrDbContext db, TorrentInfo torrent, long observationStartedAt, string? onlyKind = null,
+        bool nonStorageOnly = false)
     {
         if (!db.Database.IsSqlite()) return;
         var key = Key(torrent);
@@ -103,11 +202,18 @@ internal static class TorrentStateCommands
         if (raw == null) return;
         var receipt = Parse(raw);
         if (!Pending(receipt) || observationStartedAt <= receipt.RecordedAt
-            || onlyKind != null && receipt.Kind != onlyKind) return;
+            || onlyKind != null && receipt.Kind != onlyKind
+            || nonStorageOnly && receipt.Kind is Pause or Resume) return;
         var stage = receipt.AddedOn != torrent.AddedOn ? "superseded"
             : receipt.Kind == Pause && TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(torrent.State)
                 || receipt.Kind == Resume && TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(torrent.State)
-                || receipt.Kind == Park && torrent.Category == receipt.TargetCategory
+                || receipt.Kind == RoutinePause && IsPaused(torrent)
+                || receipt.Kind == RoutineResume && (TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(torrent.State)
+                    || TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State) && !IsPaused(torrent)
+                        && !torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase))
+                || !torrent.State.Equals("moving", StringComparison.OrdinalIgnoreCase)
+                    && (receipt.Kind == Park && torrent.Category == receipt.TargetCategory
+                        || receipt.Kind == AutomaticManagement && torrent.AutoManaged == true)
             ? "confirmed" : null;
         if (stage == null) return;
         SetObservedOutcome(db, key, raw, receipt, stage);
@@ -133,8 +239,15 @@ internal static class TorrentStateCommands
     private static void SetObservedOutcome(TorrentarrDbContext db, string key, string raw, Receipt receipt, string stage)
     {
         var data = JsonConvert.SerializeObject(receipt with { Stage = stage });
-        db.Database.ExecuteSqlInterpolated($"""
+        using var transaction = stage == "confirmed" && receipt.Kind == RoutineResume
+            ? db.Database.BeginTransaction() : null;
+        var updated = db.Database.ExecuteSqlInterpolated($"""
             UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={key} AND Data={raw}
             """);
+        if (transaction == null) return;
+        var pauseKey = key[..^"state-command".Length] + "routine-pause";
+        if (updated == 1 && MaintenancePersistence.Read<PauseOwnership>(db, pauseKey).AddedOn == receipt.AddedOn)
+            MaintenancePersistence.Write(db, pauseKey, new PauseOwnership());
+        transaction.Commit();
     }
 }

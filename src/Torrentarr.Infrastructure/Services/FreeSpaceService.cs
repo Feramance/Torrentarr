@@ -393,7 +393,7 @@ public class FreeSpaceService(
                             sent = true;
                             if (!await current.Client.PauseTorrentAsync(torrent.Hash, cancellationToken))
                             {
-                                if (failure.Failure is null or { HttpStatus: 400 or 401 or 403 or 404 })
+                                if (TorrentStateCommands.IsDefinitiveRejection(failure.Failure))
                                 {
                                     TorrentStateCommands.RecordOutcome(db, command, "rejected");
                                     if (!claim.Owned) await ClearPauseAsync(current, CancellationToken.None);
@@ -474,7 +474,7 @@ public class FreeSpaceService(
                                     if (!await item.Client.ResumeTorrentAsync(torrent.Hash, cancellationToken))
                                     {
                                         TorrentStateCommands.RecordOutcome(db, command,
-                                            failure.Failure is null or { HttpStatus: 400 or 401 or 403 or 404 } ? "rejected" : "uncertain");
+                                            TorrentStateCommands.IsDefinitiveRejection(failure.Failure) ? "rejected" : "uncertain");
                                         throw new IOException("Torrent client did not confirm free-space resume.");
                                     }
                                     TorrentStateCommands.RecordOutcome(db, command, "awaiting-observation");

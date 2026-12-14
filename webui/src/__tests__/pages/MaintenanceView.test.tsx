@@ -43,6 +43,7 @@ vi.mock("../../api/client", async (importOriginal) => ({
   getMaintenanceHistory: vi.fn(),
   previewMaintenance: vi.fn(),
   applyMaintenance: vi.fn(),
+  cancelMaintenanceRun: vi.fn().mockResolvedValue(""),
   maintenanceCommand: vi.fn(),
 }));
 let status: MaintenanceStatus;
@@ -250,6 +251,38 @@ it("scopes the maintenance card summary to its client and tool", async () => {
   });
   expect(tool.queryByText("Running", { exact: true })).not.toBeInTheDocument();
   expect(tool.getByText("Not run", { exact: true })).toBeVisible();
+});
+
+it("shows concurrent runs and cancels only the selected run", async () => {
+  const run = {
+    startedAt: "2026-01-01T00:00:00Z",
+    trigger: "automatic",
+    planned: 1,
+    applied: 0,
+    skipped: 0,
+    failed: 0,
+    blocked: 0,
+    pending: 0,
+    bytesMoved: 0,
+    result: "running",
+    errors: [],
+    diagnostics: [],
+    operationResults: [],
+  };
+  status.running = true;
+  status.currentRuns = [
+    { ...run, clientInstanceIds: ["one"], runId: "first" },
+    { ...run, clientInstanceIds: ["two"], runId: "second" },
+  ];
+
+  show();
+  await loaded();
+  const secondRun = screen.getByText(/Run in progress \(two\)/);
+  fireEvent.click(
+    within(secondRun).getByRole("button", { name: "Cancel run" }),
+  );
+  expect(screen.getByText(/Run in progress \(one\)/)).toBeVisible();
+  expect(api.cancelMaintenanceRun).toHaveBeenCalledExactlyOnceWith("second");
 });
 
 it("shows the selected category without scanning or mutating", async () => {

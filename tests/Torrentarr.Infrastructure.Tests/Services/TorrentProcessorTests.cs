@@ -1194,7 +1194,7 @@ public sealed class TorrentProcessorTests : IDisposable
             .Should().BeFalse("Arr still reports the item in queue on the first pass");
         client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Contains(hash)),
             It.IsAny<CancellationToken>()), Times.Once);
-        MaintenancePersistence.Read<PauseOwnership>(_db, pauseKey).Owned.Should().BeFalse();
+        MaintenancePersistence.Read<PauseOwnership>(_db, pauseKey).Owned.Should().BeTrue("the client has not yet been observed running again");
 
         if (filesAvailable)
             torrent.State = "uploading";
@@ -1434,13 +1434,14 @@ public sealed class TorrentProcessorTests : IDisposable
 
             client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Contains(torrent.Hash)),
                 It.IsAny<CancellationToken>()), Times.Once);
-            MaintenancePersistence.Read<PauseOwnership>(_db, pauseKey).Owned.Should().BeFalse();
+            MaintenancePersistence.Read<PauseOwnership>(_db, pauseKey).Owned.Should().BeTrue("the client has not yet been observed running again");
             (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).AutoDeletePendingAddedOn.Should().Be(torrent.AddedOn);
             seeding.Verify(s => s.EvaluateRemovalAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash),
                 TorrentRemovalIntent.SeedingLimit, It.IsAny<CancellationToken>()), Times.Exactly(2));
             client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Once);
             protectedByTracker = false;
             torrent.State = "uploading";
+            TorrentStateCommands.Reconcile(_db, torrent, DateTime.UtcNow.Ticks, nonStorageOnly: true);
         }
 
         await Process(Processor(new ImportPathTracker()));

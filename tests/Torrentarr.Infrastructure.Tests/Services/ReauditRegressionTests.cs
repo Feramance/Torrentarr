@@ -298,8 +298,14 @@ public sealed class ReauditRegressionTests
         client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()))
             .Returns(async () =>
             {
-                var receipt = await db.MaintenanceState.AsNoTracking().SingleAsync();
-                Newtonsoft.Json.Linq.JObject.Parse(receipt.Data).Value<string>("Stage").Should().Be("removing");
+                var queueKey = MaintenancePersistence.Key("owner", torrent.Hash, "stalled-queue");
+                var queueReceipt = await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == queueKey);
+                Newtonsoft.Json.Linq.JObject.Parse(queueReceipt.Data).Value<string>("Stage").Should().Be("removing");
+                TorrentStateCommands.PendingCommand(db, torrent).Should().BeEquivalentTo(new
+                {
+                    Kind = TorrentStateCommands.Remove,
+                    Stage = "dispatching"
+                });
                 if (!responseLost) return false;
                 current = null;
                 throw new HttpRequestException("Client response was lost.");
@@ -752,7 +758,7 @@ public sealed class ReauditRegressionTests
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, cfg,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object, issues: reporter.Object);
         var method = typeof(TorrentProcessor).GetMethod("ProcessObservedTorrentAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-        Func<Task> action = () => (Task)method.Invoke(processor, [torrent, "media", new TorrentProcessingStats(), CancellationToken.None])!;
+        Func<Task> action = () => (Task)method.Invoke(processor, [torrent, "media", new TorrentProcessingStats(), DateTime.UtcNow.Ticks, CancellationToken.None])!;
         if (refreshCanceled)
         {
             await FluentActions.Awaiting(action).Should().ThrowAsync<OperationCanceledException>();

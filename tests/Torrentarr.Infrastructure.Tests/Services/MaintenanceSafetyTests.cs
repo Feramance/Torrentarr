@@ -2872,6 +2872,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         maintenance.Unregistered.ParkIncomplete = true;
         var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" } };
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => trackers);
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(accepted);
 
         var plan = await Preview(MaintenanceOperation.UnregisteredCleanup);
@@ -3352,6 +3353,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         ClientConfig.Maintenance.CategoryMappings = [new() { ClientPath = "/downloads", Category = "seed" }];
         ClientConfig.Maintenance.AutomaticManagement.PrivateTag = "private";
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://tracker.example", Status = 0, Msg = "offline" }]);
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         _client.Setup(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "seed", It.IsAny<CancellationToken>())).ReturnsAsync(true);
         _client.Setup(c => c.SetAutomaticManagementAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>())).ReturnsAsync(true);
         _client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
@@ -3370,6 +3372,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         ClientConfig.Maintenance.TrackerAssignments = [new() { TrackerContains = "tracker.example", Category = "seed", Tags = ["matched"] }];
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce" }]);
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         _client.Setup(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "seed", It.IsAny<CancellationToken>())).ReturnsAsync(true);
         _client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
 

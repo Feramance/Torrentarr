@@ -37,7 +37,7 @@ public sealed class TrackerRecoveryTests : IDisposable
         _client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         _client.Setup(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         _client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync([_torrent]);
-        _client.Setup(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _client.Setup(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>())).ReturnsAsync(true);
     }
     private Task<bool> Recover(DateTimeOffset now, bool budget = true, CancellationToken ct = default) =>
         TrackerRecovery.RecoverAsync(_db, _config, _settings, _client.Object, _torrent, _trackers, _decisions, now, budget, ct);
@@ -180,16 +180,16 @@ public sealed class TrackerRecoveryTests : IDisposable
     {
         _torrent.State = "pausedUP";
         await Recover(DateTimeOffset.UtcNow);
-        _client.Verify(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>()), Times.Never());
+        _client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>()), Times.Never());
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", "hash", "routine-pause"), new PauseOwnership { Owned = true, AddedOn = 1 });
         _decisions[0].NativeStopLimitRisk = true;
         await Recover(DateTimeOffset.UtcNow);
         _decisions[0].NativeStopLimitRisk = false; _torrent.Tags = "qBitrr-free_space_paused";
         await Recover(DateTimeOffset.UtcNow);
-        _client.Verify(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>()), Times.Never());
+        _client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>()), Times.Never());
         _torrent.Tags = "";
         await Recover(DateTimeOffset.UtcNow);
-        _client.Verify(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>()), Times.Once());
+        _client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>()), Times.Once());
         _decisions[0].State.Should().Be("unknown");
     }
 
@@ -202,7 +202,7 @@ public sealed class TrackerRecoveryTests : IDisposable
         MaintenancePersistence.Read<PauseOwnership>(_db, key).Owned.Should().BeFalse();
         _torrent.State = "pausedUP";
         await Recover(DateTimeOffset.UtcNow);
-        _client.Verify(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>()), Times.Never());
+        _client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>()), Times.Never());
     }
 
     [Fact]

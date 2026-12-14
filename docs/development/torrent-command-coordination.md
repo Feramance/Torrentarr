@@ -5,7 +5,7 @@ Torrentarr no longer uses hash-bucket free-space lock files or endpoint-wide tag
 - Free-space pauses and resumes record durable dispatch evidence before the client mutation. A stopped observation, rather than a successful HTTP response alone, releases its storage commitment. An unobserved resume retains its allocation. Ambiguous destructive operations must be reconciled, not blindly repeated.
 - Removal and category parking use action evidence, fresh torrent identities and configuration revisions. SQLite writes are short and remote calls run outside database transactions. Existing import and tracker/H&R checks remain necessary.
 - Tag migration adds and verifies a canonical assignment before removing that torrent's legacy assignment. The global tag definition is retained, since another torrent could acquire it concurrently. A conflicting assignment may be deferred, but unrelated tag writes continue.
-- Maintenance runs have independent state and cancellation. The existing cancel-all endpoint remains compatible; an individual run can be cancelled with POST to /maintenance/cancel/{runId}. Potentially overlapping filesystem mutations are deferred conservatively, because paths may be shared across clients.
+- Maintenance runs have independent state and cancellation. The Maintenance view shows each active run and cancels it individually. The existing cancel-all endpoint remains compatible; an individual run can be cancelled with POST to /maintenance/cancel/{runId}. Potentially overlapping filesystem mutations are deferred conservatively, because paths may be shared across clients.
 
 ## Upgrading
 
@@ -13,7 +13,7 @@ Stop the old Host and **all** old Workers before starting the new version. Do no
 
 Old free-space lock files and .torrent-tags-*.lock / .intent files are inert under the new implementation. They can be removed after all old binaries have stopped. Never remove lock files while an older process may be using them.
 
-A pending receipt with an uncertain destructive result is intentionally retained until fresh evidence settles it. Inspect the corresponding client state and logs before manual intervention. Do not delete the database to clear an uncertain command.
+Terminal command receipts are pruned after seven days. A pending receipt with an uncertain destructive result is intentionally retained until fresh evidence settles it. Inspect the corresponding client state and logs before manual intervention. Do not delete the database to clear an uncertain command.
 
 ## Validation
 

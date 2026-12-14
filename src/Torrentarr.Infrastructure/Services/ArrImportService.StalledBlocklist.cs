@@ -126,14 +126,14 @@ public partial class ArrImportService
                 // Commit the queue-only intent and recheck storage evidence in the
                 // same short transaction. The Arr request never holds a database writer.
                 // Its own InFlightRow receipt protects against duplicate blocklisting.
-                await using (var transaction = await _dbContext.Database.BeginTransactionAsync(ct))
+                await using (var rowTransaction = await _dbContext.Database.BeginTransactionAsync(ct))
                 {
                     if (!removed && (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current!)
                         || TorrentStateCommands.PendingCommand(_dbContext, current!) != null)) return;
                     action = action with { InFlightRow = row.Id };
                     if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;
                     raw = JsonConvert.SerializeObject(action);
-                    await transaction.CommitAsync(ct);
+                    await rowTransaction.CommitAsync(ct);
                 }
                 try
                 {

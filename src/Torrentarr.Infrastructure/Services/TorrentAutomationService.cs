@@ -299,6 +299,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     await observations.WaitAsync(inspectionCt);
                     try
                     {
+                        TorrentStateCommands.Reconcile(db, torrent, inspectionStarted.UtcTicks, nonStorageOnly: true);
                         foreach (var operation in new[] { MaintenanceOperation.ErrorRecovery, MaintenanceOperation.RepairPaused })
                         {
                             var failed = operation == MaintenanceOperation.ErrorRecovery && MaintenanceRecovery.IsError(torrent, cfg.Maintenance);

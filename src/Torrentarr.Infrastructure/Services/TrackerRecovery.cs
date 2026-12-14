@@ -157,7 +157,7 @@ internal static class TrackerRecovery
         }
         var ownerKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
         var owner = MaintenancePersistence.Read<PauseOwnership>(db, ownerKey);
-        if (!stopped && owner.Owned)
+        if (!stopped && owner.Owned && TorrentStateCommands.PendingCommand(db, torrent)?.Kind != TorrentStateCommands.RoutinePause)
             await MaintenancePersistence.DeleteAsync(db, ownerKey, ct);
         // Reannounce affects every tracker on the torrent, so never repeat a definitive rejection.
         if (real.Any(t => PermanentRejection(t.Msg)))
@@ -190,6 +190,7 @@ internal static class TrackerRecovery
             { Describe("Waiting for fresh inventory to confirm native stop limits are cleared."); return false; }
             if (notBefore > now)
             { Describe("Waiting for the tracker announce cooldown before resuming.", notBefore); return false; }
+            var observedAt = DateTime.UtcNow.Ticks;
             var current = (await client.GetTorrentsAsync(cancellationToken: ct)).FirstOrDefault(t =>
                 t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
             if (current == null || !SeedingService.SameRemovalCandidate(torrent, current)
@@ -199,8 +200,9 @@ internal static class TrackerRecovery
                 || TorrentTags.MatchAny(current.Tags, settings.Maintenance.ExcludedTags) != null
                 || config.Revision != config.LatestRevision)
             { Describe("Fresh torrent state does not permit automatic resume."); return false; }
-            Describe(await client.ResumeTorrentAsync(torrent.Hash, ct)
-                ? "Resume requested; waiting for a fresh observation." : "Client did not confirm automatic resume. " + failureObservation.Failure?.Summary);
+            current.ClientInstanceId = torrent.ClientInstanceId;
+            Describe(await TorrentStateCommands.SetRunningAsync(db, client, current, true, observedAt, ct)
+                ? "Resume requested; waiting for a fresh observation." : "Automatic resume was deferred or not confirmed.");
             return false;
         }
         if (stopped || torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase)

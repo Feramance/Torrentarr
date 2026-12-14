@@ -139,17 +139,20 @@ public partial class ArrImportService
             if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
             var command = TorrentStateCommands.TryDispatch(_dbContext, current!, TorrentStateCommands.Park, destination);
             if (command == null) return;
+            using var failure = FailureObservation.Begin();
+            bool accepted;
             try
             {
-                if (!await client.SetCategoryAsync([expected.Hash], destination, token))
-                    throw new IOException("The client did not confirm the category update.");
-                TorrentStateCommands.RecordOutcome(_dbContext, command, "awaiting-observation");
+                accepted = await client.SetCategoryAsync([expected.Hash], destination, token);
             }
             catch
             {
                 TorrentStateCommands.RecordOutcome(_dbContext, command, "uncertain");
                 throw;
             }
+            TorrentStateCommands.RecordOutcome(_dbContext, command, accepted ? "awaiting-observation"
+                : TorrentStateCommands.IsDefinitiveRejection(failure.Failure) ? "rejected" : "uncertain");
+            if (!accepted) throw new IOException("The client did not confirm the category update.");
             await FinishParkingAsync(instance, arr, expected.ClientInstanceId, expected.Hash, receipt, queue, token);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }

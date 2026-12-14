@@ -1041,6 +1041,11 @@ export const maintenanceCommand = (
     body: JSON.stringify({ clientInstanceIds, operations }),
   });
 
+export const cancelMaintenanceRun = (runId: string): Promise<string> =>
+  fetchTextResponse(`/web/maintenance/cancel/${encodeURIComponent(runId)}`, {
+    method: "POST",
+  });
+
 export function getReadarrOpenAuthorUrl(
   category: string,
   authorId: number,

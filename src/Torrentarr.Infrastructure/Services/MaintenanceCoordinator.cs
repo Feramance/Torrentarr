@@ -63,6 +63,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         var automation = _automation?.GetStatus();
         lock (_stateLock)
         {
+            var runs = _activeRuns.Values.Select(r => r.Run).OrderBy(r => r.StartedAt).ToList();
             return new MaintenanceStatus
             {
                 ConfigurationFingerprint = Fingerprint(),
@@ -80,9 +81,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 Protection = automation?.Protection ?? [],
                 Inspections = automation?.Inspections ?? [],
                 Recovery = automation?.Recovery ?? [],
-                Running = _activeRuns.Count > 0,
-                CurrentRun = _activeRuns.Values.Select(r => r.Run).OrderBy(r => r.StartedAt).FirstOrDefault(),
-                CurrentRuns = _activeRuns.Values.Select(r => r.Run).OrderBy(r => r.StartedAt).ToList(),
+                Running = runs.Count > 0,
+                CurrentRun = runs.FirstOrDefault(),
+                CurrentRuns = runs,
                 LastRun = _last,
                 Armed = _config.GetAllTorrentClients().ToDictionary(
                     pair => pair.Key, _ => false, StringComparer.OrdinalIgnoreCase),
@@ -835,10 +836,6 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         MaintenancePersistence.Key(action.ClientInstanceId, action.TorrentHash!, "tag:" + tag.ToUpperInvariant()), new TagOwnership { Owned = adding, AddedOn = tagTorrent.AddedOn });
                 }
                 return Result(success);
-            case MaintenanceActionKind.SetCategory:
-                return Result(await client.SetCategoryAsync([action.TorrentHash!], action.Arguments["category"], ct));
-            case MaintenanceActionKind.SetAutomaticManagement:
-                return Result(await client.SetAutomaticManagementAsync([action.TorrentHash!], true, ct));
             case MaintenanceActionKind.Recheck:
                 {
                     using var recoveryScope = _scopes.CreateScope();
@@ -846,10 +843,33 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     var torrent = inventory.Torrents.Single(t => t.Torrent.ClientInstanceId == action.ClientInstanceId && t.Torrent.Hash == action.TorrentHash).Torrent;
                     return await MaintenanceRecovery.RequestWithResultAsync(db, client, torrent, action.Operation.ToString(), _config.GetTorrentClient(action.ClientInstanceId)!.Maintenance.ErrorRecovery, ct);
                 }
+            case MaintenanceActionKind.SetCategory:
+            case MaintenanceActionKind.SetAutomaticManagement:
             case MaintenanceActionKind.Resume:
-                return Result(await client.ResumeTorrentsAsync([action.TorrentHash!], ct));
             case MaintenanceActionKind.ParkTorrent:
-                return Result(await client.PauseTorrentsAsync([action.TorrentHash!], ct));
+                {
+                    using var commandScope = _scopes.CreateScope();
+                    var db = commandScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+                    var observedAt = DateTime.UtcNow.Ticks;
+                    var torrent = await client.GetTorrentAsync(action.TorrentHash!, ct);
+                    var planned = inventory.Torrents.Single(t => t.Torrent.ClientInstanceId == action.ClientInstanceId
+                        && t.Torrent.Hash == action.TorrentHash).Torrent;
+                    if (torrent == null || torrent.IsAutomationExcluded() || torrent.Tags != planned.Tags
+                        || torrent.AutoManaged != planned.AutoManaged || !SeedingService.SameRemovalCandidate(planned, torrent)
+                        || torrent.State.Equals("moving", StringComparison.OrdinalIgnoreCase))
+                        return new(false, true, 0, "Torrent state changed after review.", Deferred: true);
+                    torrent.ClientInstanceId = action.ClientInstanceId;
+                    if (action.Kind == MaintenanceActionKind.SetCategory)
+                    {
+                        if (!action.Arguments.TryGetValue("category", out var category) || category == null)
+                            return new(false, true, 0, "A category change requires an explicit target category.", Deferred: true);
+                        return await TorrentStateCommands.ChangePlacementAsync(db, _config, client, torrent, category, observedAt, ct);
+                    }
+                    if (action.Kind == MaintenanceActionKind.SetAutomaticManagement)
+                        return await TorrentStateCommands.ChangePlacementAsync(db, _config, client, torrent, null, observedAt, ct);
+                    return Result(await TorrentStateCommands.SetRunningAsync(db, client, torrent,
+                        action.Kind == MaintenanceActionKind.Resume, observedAt, ct));
+                }
             case MaintenanceActionKind.RemoveUnregisteredEntry:
                 return await _deletion.RemoveUnregisteredTorrentAsync(action.ClientInstanceId, action.TorrentHash!, inventory,
                     action.Arguments["registration"], ct);
