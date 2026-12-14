@@ -228,6 +228,7 @@ public class QBitCategoryWorkerManager : BackgroundService
                 using var configuration = _config.BeginAutomationOperation();
                 var configChanged = _config.ConfigurationChangedToken;
                 using var cycle = CancellationTokenSource.CreateLinkedTokenSource(ct, configChanged);
+                using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(cycle.Token, ct);
                 var intervals = TorrentScanSchedule.Intervals(_config);
                 var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 try

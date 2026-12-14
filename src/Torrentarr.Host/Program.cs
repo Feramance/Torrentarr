@@ -2238,6 +2238,7 @@ class ProcessOrchestratorService : BackgroundService
                     using var configuration = _config.BeginAutomationOperation();
                     passRevision = _config.Revision;
                     using var cycle = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, _config.ConfigurationChangedToken);
+                    using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(cycle.Token, stoppingToken);
                     RefreshConfiguration();
                     intervals = TorrentScanSchedule.Intervals(_config);
                     freeSpaceEnabled = TorrentPolicyHelper.EnableFreeSpace(_config);

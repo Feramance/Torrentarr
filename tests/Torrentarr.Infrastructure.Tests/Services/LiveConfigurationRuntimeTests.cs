@@ -171,6 +171,8 @@ public class LiveConfigurationRuntimeTests
             config.TorrentClients["one"].ManagedCategories = ["new"];
             Volatile.Write(ref revision, 2);
             await second.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            clients.Verify(c => c.ReconcileAsync(It.IsAny<IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>>>(), true,
+                It.IsAny<CancellationToken>()), Times.Once(), "category edits do not probe unrelated connections");
         }
         finally { await runtime.StopAsync(default); await manager.SuspendAsync(); }
     }

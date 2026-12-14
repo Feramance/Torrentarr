@@ -24,6 +24,8 @@ public sealed record WorkerHeartbeat
     public bool RestartRequested { get; init; }
     public long ConfigRevision { get; init; }
     public long LoadedConfigRevision { get; init; }
+    public long TorrentRevision { get; init; }
+    public long SearchRevision { get; init; }
     public int? SearchesTriggered { get; init; }
     public int? ItemsSearched { get; init; }
     public int? DownloadingCount { get; init; }

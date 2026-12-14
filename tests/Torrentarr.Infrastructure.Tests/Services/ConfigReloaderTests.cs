@@ -90,6 +90,92 @@ public sealed class ConfigReloaderTests : IDisposable
         reloader.GetStatus().Components["runtime"].Error.Should().Be("client unavailable");
     }
 
+    private static TorrentarrConfig Copy(TorrentarrConfig config) =>
+        Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentarrConfig>(
+            Newtonsoft.Json.JsonConvert.SerializeObject(config))!;
+
+    [Fact]
+    public void WorkerAdmission_RejectsStaleRevisionBeforeWorkerReloadAndReleasesLeaseOnDispatch()
+    {
+        var loader = new ConfigurationLoader(_configPath);
+        var hostConfig = new TorrentarrConfig();
+        using var host = new ConfigReloader(NullLogger<ConfigReloader>.Instance, hostConfig, loader);
+        host.Apply(hostConfig).Should().BeTrue();
+        var workerConfig = new TorrentarrConfig();
+        using var worker = new ConfigReloader(NullLogger<ConfigReloader>.Instance, workerConfig, loader, worker: true);
+        worker.ReloadConfig().Should().BeTrue();
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (workerConfig.BeginOperation())
+        {
+            var dispatched = ConfigMutationGuard.AdmitAction<Task>(() => pending.Task);
+            var candidate = Copy(hostConfig);
+            candidate.Settings.LoopSleepTimer = 30;
+            host.Apply(candidate).Should().BeTrue("the dispatched task must not retain the publication lease");
+            dispatched.IsCompleted.Should().BeFalse();
+            var called = false;
+            Action stale = () => ConfigMutationGuard.AdmitAction(() => { called = true; });
+            stale.Should().Throw<ConfigurationBusyException>();
+            called.Should().BeFalse();
+            pending.SetResult();
+            worker.ReloadConfig().Should().BeTrue();
+            workerConfig.ConfigurationChangedToken.IsCancellationRequested.Should().BeTrue();
+        }
+        using (workerConfig.BeginOperation())
+        {
+            workerConfig.Settings.LoopSleepTimer.Should().Be(30);
+            ConfigMutationGuard.AdmitAction(() => true).Should().BeTrue();
+        }
+    }
+
+    [Fact]
+    public void ScopedWorker_ContinuesForUnrelatedSearchPacingButRejectsItsOwnChangeBeforeDelivery()
+    {
+        var loader = new ConfigurationLoader(_configPath);
+        var hostConfig = new TorrentarrConfig();
+        hostConfig.ArrInstances["Radarr"] = new() { URI = "http://fixture", Category = "movies" };
+        hostConfig.ArrInstances["Sonarr"] = new() { URI = "http://fixture-tv", Category = "tv" };
+        using var host = new ConfigReloader(NullLogger<ConfigReloader>.Instance, hostConfig, loader);
+        host.Apply(hostConfig).Should().BeTrue();
+        var workerConfig = new TorrentarrConfig();
+        using var worker = new ConfigReloader(NullLogger<ConfigReloader>.Instance, workerConfig, loader, worker: true);
+        worker.ReloadConfig().Should().BeTrue();
+        using (workerConfig.BeginOperation("Radarr"))
+        {
+            var token = workerConfig.ConfigurationChangedToken;
+            var candidate = Copy(hostConfig);
+            candidate.ArrInstances["Sonarr"].Search.SearchLimit = 12;
+            candidate.WebUI.Theme = "Light";
+            host.Apply(candidate).Should().BeTrue();
+            ConfigMutationGuard.AdmitAction(() => true).Should().BeTrue();
+            worker.ReloadConfig().Should().BeTrue();
+            token.IsCancellationRequested.Should().BeFalse();
+            workerConfig.IsOperationCurrent.Should().BeTrue();
+            candidate = Copy(hostConfig);
+            candidate.ArrInstances["Radarr"].Search.SearchLimit = 7;
+            host.Apply(candidate).Should().BeTrue();
+            Action stale = () => ConfigMutationGuard.AdmitAction(() => { });
+            stale.Should().Throw<ConfigurationBusyException>();
+            worker.ReloadConfig().Should().BeTrue();
+            token.IsCancellationRequested.Should().BeTrue();
+            workerConfig.IsOperationCurrent.Should().BeFalse();
+        }
+        workerConfig.ArrInstances["Radarr"].Search.SearchLimit.Should().Be(7);
+    }
+
+    [Fact]
+    public void DispatchedActionToken_PreservesLifetimeButNotRevisionCancellation()
+    {
+        using var lifetime = new CancellationTokenSource();
+        using var changed = new CancellationTokenSource();
+        using var cycle = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, changed.Token);
+        using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(cycle.Token, lifetime.Token);
+        changed.Cancel();
+        cycle.Token.IsCancellationRequested.Should().BeTrue();
+        ConfigMutationGuard.DispatchedActionToken(cycle.Token).IsCancellationRequested.Should().BeFalse();
+        lifetime.Cancel();
+        ConfigMutationGuard.DispatchedActionToken(cycle.Token).IsCancellationRequested.Should().BeTrue();
+    }
+
     [Fact]
     public async Task ValidatedHeartbeats_AcknowledgeWorkerRevisionsWithoutResurrectingRemovedComponents()
     {
@@ -108,18 +194,18 @@ public sealed class ConfigReloaderTests : IDisposable
         var paths = (Dictionary<string, string>)typeof(WorkerProcessSupervisor)
             .GetField("_statusFiles", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(supervisor)!;
         var path = paths["Radarr"] = Path.Combine(_tempDir, "heartbeat.json");
-        async Task Heartbeat(int pid, long applied)
+        async Task Heartbeat(int pid, long applied, long loaded = 0)
         {
             File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(new Torrentarr.Core.Models.WorkerHeartbeat
-            { Instance = "Radarr", Pid = pid, Heartbeat = DateTimeOffset.UtcNow, ConfigRevision = applied }, Torrentarr.Core.Models.WorkerHeartbeat.JsonOptions));
+            { Instance = "Radarr", Pid = pid, Heartbeat = DateTimeOffset.UtcNow, ConfigRevision = applied, LoadedConfigRevision = loaded }, Torrentarr.Core.Models.WorkerHeartbeat.JsonOptions));
             await supervisor.GetProcessStatusAsync();
         }
         await Heartbeat(process.Id + 1, revision);
         reloader.GetStatus().Components["worker:Radarr"].AppliedRevision.Should().Be(0);
         await Heartbeat(process.Id, 0);
         reloader.GetStatus().State.Should().Be("pending");
-        await Heartbeat(process.Id, revision);
-        reloader.GetStatus().State.Should().Be("applied");
+        await Heartbeat(process.Id, 0, revision);
+        reloader.GetStatus().State.Should().Be("applied", "worker delivery does not wait for both loops to complete");
         var removed = new TorrentarrConfig();
         using var operation = config.BeginOperation();
         reloader.Apply(removed).Should().BeTrue();

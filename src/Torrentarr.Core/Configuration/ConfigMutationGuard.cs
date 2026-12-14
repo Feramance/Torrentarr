@@ -30,10 +30,24 @@ public static class ConfigMutationGuard
     private sealed record ActionScope(string Path, long Revision, string? ArrInstance,
         Newtonsoft.Json.Linq.JObject? Dependencies, CancellationToken Invalidated);
     private static readonly AsyncLocal<ActionScope?> CurrentAction = new();
+    private sealed record DispatchCancellation(CancellationToken Cycle, CancellationToken Lifetime);
+    private static readonly AsyncLocal<DispatchCancellation?> DispatchTokens = new();
     private sealed class ScopeLease(Action release) : IDisposable
     {
         public void Dispose() => release();
     }
+
+    // Revision cancellation stops new decisions, not a request already admitted to the
+    // remote service. Retain the caller's shutdown/deadline cancellation for that request.
+    public static IDisposable PreserveDispatchedActions(CancellationToken cycle, CancellationToken lifetime)
+    {
+        var previous = DispatchTokens.Value;
+        DispatchTokens.Value = new(cycle, lifetime);
+        return new ScopeLease(() => DispatchTokens.Value = previous);
+    }
+
+    public static CancellationToken DispatchedActionToken(CancellationToken ct) =>
+        DispatchTokens.Value is { } tokens && tokens.Cycle == ct ? tokens.Lifetime : ct;
 
     internal static IDisposable BeginActionScope(string path, long revision, string? arrInstance,
         Newtonsoft.Json.Linq.JObject? dependencies, CancellationToken invalidated)

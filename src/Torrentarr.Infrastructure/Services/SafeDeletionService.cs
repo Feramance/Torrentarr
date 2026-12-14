@@ -329,7 +329,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 {
                     if (File.Exists(source) || Directory.Exists(source)) throw new IOException("Source path was recreated; refusing to overwrite it.");
                     Directory.CreateDirectory(Path.GetDirectoryName(source)!);
-                    await MoveToRecycleAsync(destination, source, CancellationToken.None);
+                    await MoveToRecycleAsync(destination, source, CancellationToken.None, restoring: true);
                 }
                 catch (Exception rollbackEx)
                 {
@@ -824,9 +824,16 @@ public sealed class SafeDeletionService : ISafeDeletionService
     private sealed class RecyclePublishedException(string destination)
         : IOException($"Source removal failed; copied content preserved at {destination}.");
 
-    private async Task<long> MoveToRecycleAsync(string source, string destination, CancellationToken ct)
+    private async Task<long> MoveToRecycleAsync(string source, string destination, CancellationToken ct, bool restoring = false)
     {
         ct.ThrowIfCancellationRequested();
+        // Only rollback of a previously journalled move can bypass revision admission.
+        // The enclosing processing lease excludes renames; rollback never overwrites a recreated source.
+        void Commit(Action action)
+        {
+            if (restoring) action();
+            else ConfigMutationGuard.AdmitAction(action, ct);
+        }
         var bytes = new FileInfo(source).Length;
         // File.Move can copy across filesystems before failing to unlink the source.
         var sourceMount = FreeSpaceService.StorageIdentity(Path.GetDirectoryName(source)!, distinguishMounts: true);
@@ -834,7 +841,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var renamed = false;
         if (sourceMount == destinationMount)
         {
-            try { ConfigMutationGuard.AdmitAction(() => File.Move(source, destination), ct); renamed = true; }
+            try { Commit(() => File.Move(source, destination)); renamed = true; }
             catch (IOException) { }
         }
         if (!renamed)
@@ -855,13 +862,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 ct.ThrowIfCancellationRequested();
                 // Publish the verified copy and unlink its source as a single admitted commit.
                 // A failed unlink keeps the published copy for recovery.
-                ConfigMutationGuard.AdmitAction(() =>
+                Commit(() =>
                 {
                     File.Move(temporary, destination);
                     try { File.Delete(source); }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     { throw new RecyclePublishedException(destination); }
-                }, ct);
+                });
             }
             finally
             {

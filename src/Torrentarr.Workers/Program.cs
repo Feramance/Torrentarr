@@ -480,8 +480,10 @@ class ArrWorkerService : BackgroundService
             var connectionRevision = _qbitManager.ConnectionRevision;
             _logger.LogInformation("Torrent cycle started for {Instance}; configurationRevision={Revision}", _context.InstanceName, _config.Revision);
             var configChanged = _config.ConfigurationChangedToken;
-            using var cycle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, configChanged);
-            cycle.CancelAfter(WorkerLoopProgress.CycleTimeout);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(WorkerLoopProgress.CycleTimeout);
+            using var cycle = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, configChanged);
+            using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(cycle.Token, deadline.Token);
             _runtimeMetrics.Torrent = new("Running", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Torrent.LastSuccess);
             try
             {
@@ -597,8 +599,10 @@ class ArrWorkerService : BackgroundService
             var outcome = "cancelled";
             _logger.LogInformation("Search cycle started for {Instance}; configurationRevision={Revision}", _context.InstanceName, _config.Revision);
             var configChanged = _config.ConfigurationChangedToken;
-            using var cycle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, configChanged);
-            cycle.CancelAfter(WorkerLoopProgress.CycleTimeout);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            deadline.CancelAfter(WorkerLoopProgress.CycleTimeout);
+            using var cycle = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, configChanged);
+            using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(cycle.Token, deadline.Token);
             _runtimeMetrics.Search = new("Running", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Search.LastSuccess);
             try
             {
@@ -1177,6 +1181,8 @@ sealed class WorkerRuntimeMetrics
             RestartRequested = restartRequested,
             ConfigRevision = revision,
             LoadedConfigRevision = Interlocked.Read(ref LoadedConfigRevision),
+            TorrentRevision = Interlocked.Read(ref TorrentRevision),
+            SearchRevision = Interlocked.Read(ref SearchRevision),
             SearchesTriggered = SearchesTriggered,
             ItemsSearched = ItemsSearched,
             DownloadingCount = DownloadingCount,
