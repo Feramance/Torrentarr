@@ -109,10 +109,7 @@ public static class ManualSqliteMigrations
             """);
 
         CreateTableIfMissing(db, "searchactivity", "CREATE TABLE IF NOT EXISTS searchactivity ( category TEXT NOT NULL PRIMARY KEY, summary TEXT, timestamp TEXT );");
-        CreateTableIfMissing(db, "torrentarr_sonarr_search_retries", "CREATE TABLE IF NOT EXISTS torrentarr_sonarr_search_retries ( ArrInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, CandidatesJson TEXT NOT NULL DEFAULT '[]', PRIMARY KEY (ArrInstance, DownloadId) );");
-
-        AddColumnIfMissing(db, "torrentarr_sonarr_search_retries", "BlocklistPending", "INTEGER NOT NULL DEFAULT 0");
-        AddColumnIfMissing(db, "torrentarr_sonarr_search_retries", "ConsecutiveFailures", "INTEGER NOT NULL DEFAULT 0");
+        EnsureReplacementRetryIdentity(db);
 
         CreateTableIfMissing(db, "bookfilesmodel", """
             CREATE TABLE IF NOT EXISTS bookfilesmodel (
@@ -343,6 +340,41 @@ public static class ManualSqliteMigrations
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_ConfirmedAt ON torrentarr_arr_operations (ConfirmedAt)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Instance_DownloadId ON torrentarr_arr_operations (Instance, DownloadId)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Instance_Outcome ON torrentarr_arr_operations (Instance, Outcome)");
+        transaction.Commit();
+    }
+
+    private static void EnsureReplacementRetryIdentity(TorrentarrDbContext db)
+    {
+        using var transaction = db.Database.BeginTransaction();
+        var columns = db.Database.SqlQueryRaw<string>("SELECT name AS Value FROM pragma_table_info('torrentarr_sonarr_search_retries')")
+            .AsEnumerable().ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (!columns.Contains("ActionId"))
+        {
+            if (columns.Count > 0)
+                db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries RENAME TO torrentarr_sonarr_search_retries_legacy");
+
+            db.Database.ExecuteSqlRaw("""
+                CREATE TABLE torrentarr_sonarr_search_retries (
+                    ArrInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, ActionId TEXT NOT NULL DEFAULT '',
+                    CandidatesJson TEXT NOT NULL DEFAULT '[]', BlocklistPending INTEGER NOT NULL DEFAULT 0,
+                    ConsecutiveFailures INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (ArrInstance, DownloadId, ActionId)
+                )
+                """);
+
+            if (columns.Count > 0)
+            {
+                if (!columns.Contains("BlocklistPending"))
+                    db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries_legacy ADD COLUMN BlocklistPending INTEGER NOT NULL DEFAULT 0");
+                if (!columns.Contains("ConsecutiveFailures"))
+                    db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries_legacy ADD COLUMN ConsecutiveFailures INTEGER NOT NULL DEFAULT 0");
+                db.Database.ExecuteSqlRaw("""
+                    INSERT INTO torrentarr_sonarr_search_retries (ArrInstance, DownloadId, CandidatesJson, BlocklistPending, ConsecutiveFailures)
+                    SELECT ArrInstance, DownloadId, CandidatesJson, BlocklistPending, ConsecutiveFailures
+                    FROM torrentarr_sonarr_search_retries_legacy
+                    """);
+                db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_sonarr_search_retries_legacy");
+            }
+        }
         transaction.Commit();
     }
 

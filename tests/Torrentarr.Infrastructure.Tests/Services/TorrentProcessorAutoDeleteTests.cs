@@ -99,7 +99,7 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
         var import = new Mock<IArrImportService>();
 
         var deletion = new Mock<ISafeDeletionService>();
-        deletion.Setup(d => d.RemovePostImportTorrentAsync(It.IsAny<string>(), "abc", It.IsAny<CancellationToken>()))
+        deletion.Setup(d => d.RemovePostImportTorrentAsync(It.Is<TorrentInfo>(torrent => torrent.Hash == "abc"), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new SafeDeletionResult(allowed, true, 0));
         var processor = CreateProcessor(import.Object, media.Object, deletion.Object);
 

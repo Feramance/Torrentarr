@@ -39,8 +39,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
     public Task<SafeDeletionResult> RemoveTorrentAsync(string clientInstanceId, string hash, bool removeContent, CancellationToken ct = default)
         => RemoveAsync(clientInstanceId, hash, removeContent, null, ct);
 
-    public Task<SafeDeletionResult> RemovePostImportTorrentAsync(string clientInstanceId, string hash, CancellationToken ct = default)
-        => RemoveAsync(clientInstanceId, hash, true, null, ct, trackPostImportQueue: true);
+    public Task<SafeDeletionResult> RemovePostImportTorrentAsync(TorrentInfo inspected, CancellationToken ct = default)
+        => inspected.AddedOn > 0 && !string.IsNullOrWhiteSpace(inspected.ContentPath) && !string.IsNullOrWhiteSpace(inspected.SavePath)
+            ? RemoveAsync(inspected.ClientInstanceId, inspected.Hash, true, null, ct, observedTorrent: inspected, trackPostImportQueue: true)
+            : Task.FromResult(new SafeDeletionResult(false, true, 0, "The inspected torrent has no verifiable add time or payload paths."));
 
     public Task<SafeDeletionResult> RemoveTorrentForIntentAsync(string clientInstanceId, string hash, bool removeContent,
         TorrentRemovalIntent intent, CancellationToken ct = default)
@@ -78,6 +80,16 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
         if (expected == null) return new(false, true, 0, "Torrent no longer exists in the client.");
         expected.ClientInstanceId = clientInstanceId;
+        bool SameInspectedPayload(TorrentInfo? current) =>
+            current != null && expected.AddedOn > 0 && current.AddedOn == expected.AddedOn
+            && current.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
+            && current.Category == expected.Category && current.SavePath == expected.SavePath
+            && current.ContentPath == expected.ContentPath && !current.IsAutomationExcluded();
+
+        async Task<bool> InspectedPayloadStillPresentAsync(CancellationToken token) =>
+            !trackPostImportQueue || SameInspectedPayload(await client.GetTorrentAsync(hash, token));
+
+        const string payloadChanged = "The inspected torrent changed before deletion.";
         async Task RecordQueueDeletionAsync(bool rejected, CancellationToken token)
         {
             if (_scopes == null || !removeContent || (intent != TorrentRemovalIntent.StalledDownload && !trackPostImportQueue)) return;
@@ -153,6 +165,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         {
             if (!client.Capabilities.ContentDeletion)
                 return new(false, true, 0, $"Client '{clientInstanceId}' does not support native content deletion. Recycling is disabled; no local files were touched.");
+            if (!await InspectedPayloadStillPresentAsync(ct)) return new(false, true, 0, payloadChanged);
             await RecordQueueDeletionAsync(rejected: false, ct);
             return await SendQueueTrackedDeletionAsync(deleteFiles: true)
                 ? new(true, false, 0)
@@ -201,6 +214,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         {
             var sharedClearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport);
             if (!sharedClearance.Allowed) return new(false, true, 0, sharedClearance.Reason) { RemovalDecision = sharedClearance };
+            if (!await InspectedPayloadStillPresentAsync(ct)) return new(false, true, 0, payloadChanged);
             await RecordQueueDeletionAsync(rejected: false, ct);
             var removed = await SendQueueTrackedDeletionAsync(deleteFiles: false);
             return removed
@@ -222,6 +236,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))
                 ?? throw new IOException("Torrent no longer exists.");
             if (current.IsAutomationExcluded()) throw new IOException("Torrent is excluded from automation.");
+            if (trackPostImportQueue && !SameInspectedPayload(current)) throw new IOException(payloadChanged);
             if (!current.IsStopped && !current.State.Contains("paused", StringComparison.OrdinalIgnoreCase))
             {
                 if (!await client.PauseTorrentsAsync([hash], ct)) throw new IOException("Torrent client rejected pause.");
@@ -231,6 +246,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     current = (await client.GetTorrentsAsync(cancellationToken: ct))
                         .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))
                         ?? throw new IOException("Torrent disappeared while pausing.");
+                    if (trackPostImportQueue && !SameInspectedPayload(current)) throw new IOException(payloadChanged);
                     if (current.IsStopped || current.State.Contains("paused", StringComparison.OrdinalIgnoreCase)) break;
                     if (attempt >= 49) throw new IOException("Torrent did not stop; refusing to recycle active files.");
                     await Task.Delay(100, ct);
@@ -259,6 +275,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport);
             if (skippedFiles.Any(file => GetRecycleSource(file, cfg) != null))
                 throw new IOException("A previously missing file appeared during recycling. Refresh inventory before retrying.");
+            if (!await InspectedPayloadStillPresentAsync(ct)) throw new IOException(payloadChanged);
             await RecordQueueDeletionAsync(rejected: false, ct);
             removalAttempted = true;
             if (!await SendQueueTrackedDeletionAsync(deleteFiles: false))
@@ -291,7 +308,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
             {
                 try
                 {
-                    if (!await client.ResumeTorrentsAsync([hash], CancellationToken.None))
+                    if (await InspectedPayloadStillPresentAsync(CancellationToken.None)
+                        && !await client.ResumeTorrentsAsync([hash], CancellationToken.None))
                         errors.Add("Content restored, but torrent client rejected resume.");
                 }
                 catch (Exception resumeEx) { errors.Add($"Content restored, but resume failed: {resumeEx.Message}"); }

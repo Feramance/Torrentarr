@@ -219,7 +219,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         var search = JObject.Parse(_requests.Single(r => r.Method == "POST").Body);
         search["episodeIds"]!.ToObject<List<int>>()!.Should().Equal(failSubmission ? 1 : 2);
         (await db.SonarrSearchRetries.CountAsync()).Should().Be(failSubmission ? 2 : 1);
-        (await db.SonarrSearchRetries.FindAsync("Sonarr-test", "A-invalid")).Should().NotBeNull();
+        (await db.SonarrSearchRetries.FindAsync("Sonarr-test", "A-invalid", "")).Should().NotBeNull();
     }
 
     [Theory]

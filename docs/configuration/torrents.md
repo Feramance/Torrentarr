@@ -519,7 +519,8 @@ post-import blocklisting use the same check.
 After confirmed torrent removal, Torrentarr can resume a saved queue action.
 Replacement searches start after Arr confirms each required blocklist operation.
 Older saved blocklist requests without ownership evidence appear in Issues for
-manual review.
+manual review. Verified replacement searches remain independent, including when
+several actions share the same torrent hash.
 
 ```toml
 ReSearchStalled = true
@@ -1108,7 +1109,9 @@ SQLite records the original client, download epoch, Arr server and owner categor
 paths, and queue identities before the category change. Catalog sync can continue the queue step
 after a restart, including after the policy is disabled. It reviews up to 50
 pending receipts per batch with a 30-second budget. An ambiguous blocklist response
-holds the operation for review. A move never falls back to a
+holds the operation for review. After an upgrade, an older receipt without verified
+queue evidence can resume automatically only while the torrent is still in its
+source category and the saved queue rows can be verified again. A move never falls back to a
 torrent or file delete. Its receipt continues to protect the original download
 epoch against automatic removal, even after a later category or policy change.
 

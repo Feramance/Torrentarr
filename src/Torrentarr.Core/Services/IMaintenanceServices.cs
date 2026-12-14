@@ -33,8 +33,8 @@ public interface ISafeDeletionService
 {
     Task<bool> DeleteOwnedFileAsync(string clientInstanceId, string hash, string path, CancellationToken ct = default) => Task.FromResult(false);
     Task<SafeDeletionResult> RemoveTorrentAsync(string clientInstanceId, string hash, bool removeContent, CancellationToken ct = default);
-    Task<SafeDeletionResult> RemovePostImportTorrentAsync(string clientInstanceId, string hash, CancellationToken ct = default)
-        => RemoveTorrentAsync(clientInstanceId, hash, true, ct);
+    Task<SafeDeletionResult> RemovePostImportTorrentAsync(TorrentInfo inspected, CancellationToken ct = default)
+        => Task.FromResult(new SafeDeletionResult(false, true, 0, "Inspected-payload removal is unsupported by this deletion service."));
     /// <summary>Keep the original removal trigger across final HnR and content-safety checks.</summary>
     Task<SafeDeletionResult> RemoveTorrentForIntentAsync(string clientInstanceId, string hash, bool removeContent,
         TorrentRemovalIntent intent, CancellationToken ct = default)

@@ -18,6 +18,18 @@ public static class SonarrRetryQueue
         "Check Arr connectivity, command access and Logs. Torrentarr retries the saved request after recovery.",
         ArrInstance: instance, SubjectType: "torrent", SubjectId: hash);
 
+    internal static Task EnqueueVerifiedAsync(TorrentarrDbContext db, string instance, string hash, string actionId,
+        IReadOnlyList<SearchCandidate> candidates, CancellationToken ct)
+    {
+        var serialized = JsonSerializer.Serialize(candidates);
+        return db.Database.ExecuteSqlInterpolatedAsync($"""
+            INSERT INTO torrentarr_sonarr_search_retries
+                (ArrInstance, DownloadId, ActionId, CandidatesJson, BlocklistPending, ConsecutiveFailures)
+            VALUES ({instance}, {hash.ToUpperInvariant()}, {actionId}, {serialized}, 0, 0)
+            ON CONFLICT(ArrInstance, DownloadId, ActionId) DO NOTHING
+            """, ct);
+    }
+
     public static Task<bool> ExecuteAsync(TorrentarrDbContext db, ISearchExecutor executor,
         string instanceName, ILogger logger, CancellationToken ct, ArrInstanceConfig? config = null,
         IOperationalIssueReporter? issues = null)

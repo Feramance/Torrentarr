@@ -533,6 +533,18 @@ public partial class TorrentProcessor : ITorrentProcessor
             ? (IReadOnlyCollection<string>)arrCfg.Torrent.FileExtensionAllowlist
             : null;
 
+        var inspected = new TorrentInfo
+        {
+            ClientInstanceId = torrent.ClientInstanceId,
+            Hash = torrent.Hash,
+            AddedOn = torrent.AddedOn,
+            Category = torrent.Category,
+            SavePath = torrent.SavePath,
+            ContentPath = torrent.ContentPath,
+            State = torrent.State,
+            Progress = torrent.Progress,
+            LastActivity = torrent.LastActivity
+        };
         var hasValidMedia = false;
         FailureDiagnosis? validationFailure = null;
         if (Directory.Exists(contentPath))
@@ -561,10 +573,10 @@ public partial class TorrentProcessor : ITorrentProcessor
             return;
 
         if (_safeDeletion == null) return;
-        var owner = ResolveOwner(torrent);
+        var owner = ResolveOwner(inspected);
         if (_importService != null && owner != null)
-            await _importService.PreparePostImportBlocklistAsync(torrent, owner, ct);
-        var removed = await _safeDeletion.RemovePostImportTorrentAsync(torrent.ClientInstanceId, torrent.Hash, ct);
+            await _importService.PreparePostImportBlocklistAsync(inspected, owner, ct);
+        var removed = await _safeDeletion.RemovePostImportTorrentAsync(inspected, ct);
         if (validationFailure != null)
         {
             _logger.LogWarning("Post-import cleanup for {Hash}: removed={Removed}; inspection cause={Cause}; {Summary}; existing AutoDelete policy applied",
@@ -586,7 +598,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             return;
         }
         if (_importService != null && owner != null)
-            await _importService.ProcessStalledBlocklistAsync(torrent, owner, removed: true, ct);
+            await _importService.ProcessStalledBlocklistAsync(inspected, owner, removed: true, ct);
     }
 
     // ========================================================================================

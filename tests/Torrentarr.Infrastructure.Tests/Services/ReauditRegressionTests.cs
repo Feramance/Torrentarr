@@ -106,6 +106,113 @@ public sealed class ReauditRegressionTests
             retries.Should().BeEmpty();
     }
 
+    [Fact]
+    public async Task PostImportCleanupHoldsAReaddedTorrentAtTheDeleteBoundary()
+    {
+        using var stub = new ArrStub();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Arr"] = Config("radarr", stub.Url);
+        config.TorrentClients["owner"] = new() { Host = "fixture" };
+        var inspected = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "owner",
+            Category = "media",
+            AddedOn = 42,
+            ContentPath = "/downloads/current",
+            SavePath = "/downloads"
+        };
+        var replacement = new TorrentInfo
+        {
+            Hash = inspected.Hash,
+            Category = inspected.Category,
+            AddedOn = 99,
+            ContentPath = "/new/copy",
+            SavePath = "/new"
+        };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync([inspected]);
+        client.Setup(c => c.GetTorrentAsync(inspected.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(replacement);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(s => s.EvaluateRemovalAsync(inspected, TorrentRemovalIntent.SeedingLimit, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RemovalDecision([]));
+        await using var services = new ServiceCollection().AddSingleton(seeding.Object).BuildServiceProvider();
+        var deletion = new SafeDeletionService(registry.Object, Mock.Of<ITorrentInventoryService>(),
+            Mock.Of<IPathMappingService>(), config, NullLogger<SafeDeletionService>.Instance,
+            services.GetRequiredService<IServiceScopeFactory>());
+
+        var result = await deletion.RemovePostImportTorrentAsync(inspected);
+
+        result.Success.Should().BeFalse();
+        result.Error.Should().Contain("inspected torrent changed");
+        client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task TwoVerifiedActionsSharingAHashSurviveAlongsideTheLegacyRetry()
+    {
+        using var stub = new ArrStub { ExtraQueueId = 2, ExtraOutputPath = "/other/copy" };
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances["Arr"] = Config("radarr", stub.Url);
+        cfg.ArrInstances["Arr"].Torrent.ReSearchStalled = true;
+        var first = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "owner",
+            Category = "media",
+            AddedOn = 42,
+            State = "stalledDL",
+            ContentPath = "/downloads/current"
+        };
+        var second = new TorrentInfo
+        {
+            Hash = first.Hash,
+            ClientInstanceId = "other",
+            Category = "media",
+            AddedOn = 43,
+            State = "stalledDL",
+            ContentPath = "/other/copy"
+        };
+        var registry = new Mock<ITorrentClientRegistry>();
+        foreach (var torrent in new[] { first, second })
+        {
+            cfg.TorrentClients[torrent.ClientInstanceId] = new() { Host = torrent.ClientInstanceId };
+            var client = new Mock<ITorrentClient>();
+            client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+            registry.Setup(r => r.GetClient(torrent.ClientInstanceId)).Returns(client.Object);
+        }
+
+        await using (var original = new TorrentarrDbContext(options))
+        {
+            await original.Database.EnsureCreatedAsync();
+            original.SonarrSearchRetries.Add(new() { ArrInstance = "Arr", DownloadId = "ABC", BlocklistPending = true });
+            await original.SaveChangesAsync();
+            var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, original);
+            await service.ProcessStalledBlocklistAsync(first, "media", removed: false);
+            await service.ProcessStalledBlocklistAsync(second, "media", removed: false);
+            await service.ProcessStalledBlocklistAsync(first, "media", removed: false);
+        }
+
+        stub.SuccessfulRows.Should().Equal(1, 2);
+        await using var restarted = new TorrentarrDbContext(options);
+        var retries = await restarted.SonarrSearchRetries.AsNoTracking().ToListAsync();
+        retries.Should().ContainSingle(retry => retry.ActionId == "" && retry.BlocklistPending);
+        retries.Where(retry => !retry.BlocklistPending).Select(retry => retry.ActionId)
+            .Should().HaveCount(2).And.OnlyHaveUniqueItems().And.OnlyContain(id => id.Length > 0);
+        var executor = new Mock<ISearchExecutor>();
+        executor.Setup(e => e.ExecuteSearchesAsync("Arr", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SearchResult { LoopCompleted = true });
+        await SonarrRetryQueue.ExecuteAsync(restarted, executor.Object, "Arr", NullLogger.Instance, default);
+        executor.Verify(e => e.ExecuteSearchesAsync("Arr", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+        (await restarted.SonarrSearchRetries.SingleAsync()).BlocklistPending.Should().BeTrue();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -556,6 +663,7 @@ public sealed class ReauditRegressionTests
         public int? FailedRow { get; set; }
         public int FailureStatus { get; set; }
         public int? ExtraQueueId { get; set; }
+        public string? ExtraOutputPath { get; set; }
         public readonly List<int> SuccessfulRows = [];
         public int Deletes, Puts, Searches;
         public int QueueId = 1;
@@ -580,8 +688,8 @@ public sealed class ReauditRegressionTests
                             {
                                 id,
                                 downloadId = "ABC",
-                                outputPath = QueueOutputPath,
-                                movieId = 42,
+                                outputPath = id == ExtraQueueId ? ExtraOutputPath ?? QueueOutputPath : QueueOutputPath,
+                                movieId = id == ExtraQueueId && ExtraOutputPath != null ? 43 : 42,
                                 albumId = 42,
                                 bookId = 42,
                                 episodeIds = new[] { 42 },

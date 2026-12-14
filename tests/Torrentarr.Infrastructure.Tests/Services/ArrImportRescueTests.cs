@@ -667,6 +667,40 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         (await _db.SonarrSearchRetries.CountAsync()).Should().Be(0);
     }
 
+    [Theory]
+    [InlineData(false, true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    public async Task LegacyParkingReverifiesAnUnmovedTorrentBeforeChangingCategory(bool alreadyMoved, bool stillMatches, bool completes)
+    {
+        EnableParking();
+        _client.Setup(client => client.SetCategoryAsync(It.IsAny<List<string>>(), "parked", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(false);
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+
+        var key = FailedTorrentReceipt.Key(_torrent);
+        var saved = await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key);
+        var legacy = FailedTorrentReceipt.Parse(saved.Data) with { QueueEvidence = null, ActionId = null };
+        MaintenancePersistence.Write(_db, key, legacy);
+        if (!stillMatches)
+            _queue[0]!["outputPath"] = "/another-client/Movie";
+        _client.Invocations.Clear();
+        EnableParking();
+        if (alreadyMoved)
+        {
+            _torrent.Category = "parked";
+            await Service().ReconcileFailedTorrentMovesAsync("movies");
+        }
+        else
+            await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), "parked", It.IsAny<CancellationToken>()),
+            completes ? Times.Once() : Times.Never());
+        _torrent.Category.Should().Be(alreadyMoved || completes ? "parked" : "movies");
+        _queueDeletes.Should().HaveCount(completes ? 1 : 0);
+        (await _db.SonarrSearchRetries.CountAsync()).Should().Be(completes ? 1 : 0);
+    }
+
     [Fact]
     public async Task ParkingNeverRepeatsAnAmbiguousBlocklist()
     {

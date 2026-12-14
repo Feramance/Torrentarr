@@ -79,8 +79,13 @@ public class ManualSqliteMigrationsTests
         connection.Open();
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
         db.Database.EnsureCreated();
-        db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries DROP COLUMN BlocklistPending");
-        db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries DROP COLUMN ConsecutiveFailures");
+        db.Database.ExecuteSqlRaw("""
+            DROP TABLE torrentarr_sonarr_search_retries;
+            CREATE TABLE torrentarr_sonarr_search_retries (
+                ArrInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, CandidatesJson TEXT NOT NULL DEFAULT '[]',
+                PRIMARY KEY (ArrInstance, DownloadId)
+            );
+            """);
         using var command = connection.CreateCommand();
         command.CommandText = "INSERT INTO torrentarr_sonarr_search_retries VALUES ('Sonarr-test', 'ABC', '[{\"ArrId\":42}]')";
         command.ExecuteNonQuery();
@@ -94,6 +99,43 @@ public class ManualSqliteMigrationsTests
         db.ChangeTracker.Clear();
         db.SonarrSearchRetries.Single().BlocklistPending.Should().BeTrue();
         db.SonarrSearchRetries.Single().ConsecutiveFailures.Should().Be(2);
+    }
+
+    [Fact]
+    public void Apply_PreservesCurrentRetryRowsAndAllowsIndependentActionsForTheSameDownload()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        db.Database.ExecuteSqlRaw("""
+            DROP TABLE torrentarr_sonarr_search_retries;
+            CREATE TABLE torrentarr_sonarr_search_retries (
+                ArrInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, CandidatesJson TEXT NOT NULL,
+                BlocklistPending INTEGER NOT NULL, ConsecutiveFailures INTEGER NOT NULL, PRIMARY KEY (ArrInstance, DownloadId)
+            );
+            """);
+        var legacyCandidates = """[{"ArrId":42}]""";
+        var searchCandidates = """[{"ArrId":43}]""";
+        db.Database.ExecuteSqlInterpolated($"""
+            INSERT INTO torrentarr_sonarr_search_retries VALUES ('Sonarr-test','ABC',{legacyCandidates},1,3);
+            INSERT INTO torrentarr_sonarr_search_retries VALUES ('Sonarr-test','DEF',{searchCandidates},0,2);
+            """);
+
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        var legacy = db.SonarrSearchRetries.AsNoTracking().Single(retry => retry.DownloadId == "ABC");
+        legacy.ActionId.Should().BeEmpty();
+        legacy.BlocklistPending.Should().BeTrue();
+        legacy.ConsecutiveFailures.Should().Be(3);
+        legacy.CandidatesJson.Should().Contain("42");
+        var searchOnly = db.SonarrSearchRetries.AsNoTracking().Single(retry => retry.DownloadId == "DEF");
+        searchOnly.BlocklistPending.Should().BeFalse();
+        searchOnly.ConsecutiveFailures.Should().Be(2);
+
+        db.SonarrSearchRetries.Add(new() { ArrInstance = legacy.ArrInstance, DownloadId = legacy.DownloadId, ActionId = "verified" });
+        db.SaveChanges();
+        db.SonarrSearchRetries.AsNoTracking().Count(retry => retry.DownloadId == "ABC").Should().Be(2);
     }
 
     [Fact]

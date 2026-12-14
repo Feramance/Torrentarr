@@ -11,7 +11,7 @@ namespace Torrentarr.Infrastructure.Services;
 
 internal sealed record FailedTorrentReceipt(long AddedOn, string Server, string ClientHost, string OwnerCategory, string Source,
     string Destination, string SavePath, string ContentPath, string Stage, int[] QueueIds,
-    bool Blocklist, bool Replace, SearchCandidate[] Candidates, int[]? AttemptedQueueIds = null, int[]? ConfirmedQueueIds = null, Dictionary<int, string>? QueueEvidence = null)
+    bool Blocklist, bool Replace, SearchCandidate[] Candidates, int[]? AttemptedQueueIds = null, int[]? ConfirmedQueueIds = null, Dictionary<int, string>? QueueEvidence = null, string? ActionId = null)
 {
     internal static string Key(TorrentInfo torrent) =>
         MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "failed-parking");
@@ -99,17 +99,27 @@ public partial class ArrImportService
                 || receipt.Destination != destination || receipt.SavePath != current!.SavePath
                 || receipt.ContentPath != current.ContentPath))
                 throw new IOException("An earlier move has unresolved or changed evidence.");
-            if (receipt == null || receipt.Stage == "done")
+            var legacyMove = receipt is { Stage: "moving", QueueEvidence: null };
+            if (receipt == null || receipt.Stage == "done" || legacyMove)
             {
+                if (legacyMove && (receipt!.AttemptedQueueIds is { Length: > 0 } || receipt.ConfirmedQueueIds is { Length: > 0 }))
+                    throw new IOException("An older move has an uncertain Arr outcome and requires review.");
                 var matches = await ReadOwnedQueueRowsAsync(queue, current!, removed: false, token);
-                if (matches.Length == 0 || matches.Any(row => row.Id <= 0) || matches.Select(row => row.Id).Distinct().Count() != matches.Length)
-                    throw new IOException("A matching Arr queue entry could not be verified.");
-                if (replace && matches.Any(row => row.Candidates.Length == 0))
+                var queueIds = matches.Select(row => row.Id).ToArray();
+                if (matches.Length == 0 || queueIds.Any(id => id <= 0) || queueIds.Distinct().Count() != matches.Length
+                    || legacyMove && !queueIds.ToHashSet().SetEquals(receipt!.QueueIds))
+                    throw new IOException("The Arr queue entries for this move could not be verified.");
+                if (legacyMove)
+                {
+                    blocklist = receipt!.Blocklist;
+                    replace = receipt.Replace;
+                }
+                if (blocklist && replace && matches.Any(row => row.Candidates.Length == 0))
                     throw new IOException("Replacement requires verified Arr media identity.");
                 receipt = new(expected.AddedOn, server, clientHost, ownerCategory, expected.Category, destination, current!.SavePath, current.ContentPath,
-                    "moving", matches.Select(row => row.Id).ToArray(), blocklist, blocklist && replace,
+                    "moving", queueIds, blocklist, blocklist && replace,
                     matches.SelectMany(row => row.Candidates).DistinctBy(candidate => candidate.ArrId).ToArray(),
-                    QueueEvidence: matches.ToDictionary(row => row.Id, QueueRowEvidence));
+                    QueueEvidence: matches.ToDictionary(row => row.Id, QueueRowEvidence), ActionId: Guid.NewGuid().ToString("N"));
                 await using var claim = await _dbContext.Database.BeginTransactionAsync(token);
                 if (ImportRescueReceipt.BlocksRemoval(_dbContext, expected, TorrentRemovalIntent.RejectedByAllowlist)
                     || !await StoreParkingAsync(key, receipt, previous, token)) return;
@@ -211,6 +221,8 @@ public partial class ArrImportService
         var raw = await ReadParkingReceiptAsync(key, ct) ?? throw new IOException("The move receipt disappeared.");
         var saved = FailedTorrentReceipt.Parse(raw);
         if (saved.Stage == "done") return;
+        if (saved.QueueEvidence == null)
+            throw new IOException("An older move has no verified Arr queue evidence and requires review.");
         if (saved.AddedOn != receipt.AddedOn || saved.Destination != receipt.Destination || saved.Server != receipt.Server
             || saved.OwnerCategory != CategoryPathHelper.NormalizeCategory(arr.Category).ToUpperInvariant())
             throw new IOException("The move receipt changed.");
@@ -269,16 +281,10 @@ public partial class ArrImportService
         }
 
         await using var transaction = await _dbContext.Database.BeginTransactionAsync(ct);
-        if (!await StoreParkingAsync(key, receipt with { Stage = "done" }, raw, ct)) return;
+        receipt = receipt with { Stage = "done", ActionId = receipt.ActionId ?? Guid.NewGuid().ToString("N") };
+        if (!await StoreParkingAsync(key, receipt, raw, ct)) return;
         if (receipt.Replace && arr.ReSearch)
-        {
-            var candidates = System.Text.Json.JsonSerializer.Serialize(receipt.Candidates);
-            await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
-                INSERT INTO torrentarr_sonarr_search_retries (ArrInstance, DownloadId, CandidatesJson, BlocklistPending, ConsecutiveFailures)
-                VALUES ({instance}, {hash.ToUpperInvariant()}, {candidates}, 0, 0)
-                ON CONFLICT(ArrInstance, DownloadId) DO NOTHING
-                """, ct);
-        }
+            await SonarrRetryQueue.EnqueueVerifiedAsync(_dbContext, instance, hash, receipt.ActionId, receipt.Candidates, ct);
         await transaction.CommitAsync(ct);
         if (_issues != null) await _issues.ResolveAsync(ParkingIssue(instance, clientId, hash), ct);
         _logger.LogInformation("Retained failed torrent {Client}/{Hash} in {Category} after confirming the Arr queue outcome",

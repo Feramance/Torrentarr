@@ -12,7 +12,7 @@ public partial class ArrImportService
 {
     private sealed record StalledQueueAction(string Arr, string Server, string Category, long AddedOn,
         string ClientEndpoint, string Client, string Hash, string TorrentCategory, int[] Rows, SearchCandidate[] Candidates, bool Replace, string Stage,
-        string? ContentPath = null, bool RequireStall = true, int? InFlightRow = null, int[]? ConfirmedRows = null, Dictionary<int, string>? QueueEvidence = null);
+        string? ContentPath = null, bool RequireStall = true, int? InFlightRow = null, int[]? ConfirmedRows = null, Dictionary<int, string>? QueueEvidence = null, string? ActionId = null);
 
     private static string StalledQueueKey(TorrentInfo torrent) =>
         MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "stalled-queue");
@@ -36,12 +36,9 @@ public partial class ArrImportService
         {
             var key = StalledQueueKey(torrent);
             var prior = await ReadParkingReceiptAsync(key, ct);
-            if (prior != null)
-            {
-                var old = JsonConvert.DeserializeObject<StalledQueueAction>(prior);
-                if (old?.AddedOn == torrent.AddedOn
-                    && (old.Stage != "prepared" || old.InFlightRow.HasValue || old.ConfirmedRows is { Length: > 0 })) return;
-            }
+            var old = prior == null ? null : JsonConvert.DeserializeObject<StalledQueueAction>(prior);
+            if (old?.AddedOn == torrent.AddedOn
+                && (old.Stage != "prepared" || old.InFlightRow.HasValue || old.ConfirmedRows is { Length: > 0 })) return;
 
             using var queue = OpenParkingQueue(arr, allowSeriesFallback: true);
             var (rows, current, otherRows) = await ReadOwnedQueueAsync(queue, torrent, removed: false, ct);
@@ -60,7 +57,8 @@ public partial class ArrImportService
             var action = new StalledQueueAction(instance, ArrActivityTracking.ServerKey(arr),
                 category, torrent.AddedOn, endpoint, torrent.ClientInstanceId, torrent.Hash, torrent.Category, rows.Select(row => row.Id).Distinct().ToArray(),
                 candidates, arr.ReSearch, "prepared", QueuePayloadPath(torrent.ContentPath), requireStall,
-                QueueEvidence: rows.ToDictionary(row => row.Id, QueueRowEvidence));
+                QueueEvidence: rows.ToDictionary(row => row.Id, QueueRowEvidence),
+                ActionId: (old?.AddedOn == torrent.AddedOn ? old.ActionId : null) ?? Guid.NewGuid().ToString("N"));
             await WriteStalledQueueActionAsync(key, action, prior, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -145,16 +143,10 @@ public partial class ArrImportService
             }
 
             await using var transaction = await _dbContext.Database.BeginTransactionAsync(ct);
-            if (!await WriteStalledQueueActionAsync(key, action with { Stage = "done" }, raw, ct)) return;
+            action = action with { Stage = "done", ActionId = action.ActionId ?? Guid.NewGuid().ToString("N") };
+            if (!await WriteStalledQueueActionAsync(key, action, raw, ct)) return;
             if (action.Replace && arr.ReSearch)
-            {
-                var candidates = System.Text.Json.JsonSerializer.Serialize(action.Candidates);
-                await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
-                    INSERT INTO torrentarr_sonarr_search_retries (ArrInstance, DownloadId, CandidatesJson, BlocklistPending, ConsecutiveFailures)
-                    VALUES ({action.Arr}, {torrent.Hash.ToUpperInvariant()}, {candidates}, 0, 0)
-                    ON CONFLICT(ArrInstance, DownloadId) DO NOTHING
-                    """, ct);
-            }
+                await SonarrRetryQueue.EnqueueVerifiedAsync(_dbContext, action.Arr, torrent.Hash, action.ActionId, action.Candidates, ct);
             await transaction.CommitAsync(ct);
             if (_issues != null) await _issues.ResolveAsync(StalledQueueIssue(torrent, category), ct);
         }

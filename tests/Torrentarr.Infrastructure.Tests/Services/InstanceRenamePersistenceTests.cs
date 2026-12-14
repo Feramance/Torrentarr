@@ -141,6 +141,12 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         var oldKey = MaintenancePersistence.Key("qBit-before", "abc", "stalled-queue");
         MaintenancePersistence.Write(_db, oldKey, new { Client = "qBit-before", Arr = "Radarr-before", Stage = "removing", Server = "same-server" });
 
+        _db.SonarrSearchRetries.AddRange(
+            new SonarrSearchRetry { ArrInstance = "Radarr-before", DownloadId = "abc", BlocklistPending = true },
+            new SonarrSearchRetry { ArrInstance = "Radarr-before", DownloadId = "abc", ActionId = "first" },
+            new SonarrSearchRetry { ArrInstance = "Radarr-before", DownloadId = "abc", ActionId = "second" });
+        await _db.SaveChangesAsync();
+
         await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
 
         var key = MaintenancePersistence.Key("qBit-after", "abc", "stalled-queue");
@@ -151,6 +157,9 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         receipt.Value<string>("Arr").Should().Be("Radarr-after");
         receipt.Value<string>("Stage").Should().Be("removing");
         receipt.Value<string>("Server").Should().Be("same-server");
+        var renamedRetries = await _db.SonarrSearchRetries.AsNoTracking().ToListAsync();
+        renamedRetries.Should().OnlyContain(retry => retry.ArrInstance == "Radarr-after");
+        renamedRetries.Select(retry => retry.ActionId).Should().BeEquivalentTo(new[] { "", "first", "second" });
     }
 
     [Fact]
