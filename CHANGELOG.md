@@ -1,5 +1,63 @@
 # Changelog
 
+## v7.1.0-1 (2026-12-14)
+
+### Bug Fixes
+- Fix stalled queue ownership and WebUI session handling ([7e67d64](https://github.com/Feramance/Torrentarr/commit/7e67d649b309ce9437063ed703e6129293a5ac0d))
+- Fix remaining WebUI spacing and interaction inconsistencies ([f03dd04](https://github.com/Feramance/Torrentarr/commit/f03dd04b67c8c556851cf74a373ebc1a6d849629))
+
+### Maintenance
+- Require the full stall delay after a free-space resume ([b1d8c7d](https://github.com/Feramance/Torrentarr/commit/b1d8c7d81fdb6ca9e28c69fb2e75a704056e1483))
+- Protect free-space pauses from stalled torrent replacement ([8204e30](https://github.com/Feramance/Torrentarr/commit/8204e30e3b641a5de7f50f60b0d8e77842c7ca3d))
+- Migrate command receipts on rename and forward global share limits ([bd2e4a9](https://github.com/Feramance/Torrentarr/commit/bd2e4a94a5bbf4ed8e0493c67b855d10b3688b88))
+- Keep config schema version owned by the release workflow ([f2fa508](https://github.com/Feramance/Torrentarr/commit/f2fa5088f0ecf50baebdadae86d3b1949bac9a9d))
+- Address PR 595 review findings and stabilize SQLite writes ([bca8f06](https://github.com/Feramance/Torrentarr/commit/bca8f06a8120dbf2d42f5f910c783d3326a31d60))
+- Preserve inspected torrent and verified replacement identity ([52ac333](https://github.com/Feramance/Torrentarr/commit/52ac333aa71f87c24227ee8861d5edca5ac00e98))
+- Verify Arr queue ownership from observed torrents ([416e38c](https://github.com/Feramance/Torrentarr/commit/416e38cd94d4ac535f06bc8d233696d028cc8b30))
+- Bump postcss from 8.5.33 to 8.5.34 in /webui ([ed64c79](https://github.com/Feramance/Torrentarr/commit/ed64c79db4f8edc6e57ef652df40de2f2bb9b61f))
+- Align WebUI stream and cookie expiration ([d53a1d0](https://github.com/Feramance/Torrentarr/commit/d53a1d0db28ab8ef69137a116964fa77b271d00f))
+- Match qBitrr stalled and finished torrent handling ([972832d](https://github.com/Feramance/Torrentarr/commit/972832d8fca6613484b064b444708721c841c17e))
+- Bump Microsoft.EntityFrameworkCore from 10.0.15 to 10.0.16 ([4408e79](https://github.com/Feramance/Torrentarr/commit/4408e79f840a83b092d1a9d6af1e3ac11a371e9f))
+- Bump Microsoft.AspNetCore.Mvc.Testing from 10.0.15 to 10.0.16 ([ed01e14](https://github.com/Feramance/Torrentarr/commit/ed01e14360b8e8a4e1338107b68080b30305d8ac))
+- Bump Microsoft.AspNetCore.Authentication.OpenIdConnect from 10.0.15 to 10.0.16 ([45bb20d](https://github.com/Feramance/Torrentarr/commit/45bb20d5948009364b78f5ba000aa717dbb1fdf6))
+- Bump @mantine/core from 9.8.1 to 9.9.0 in /webui ([8e7d324](https://github.com/Feramance/Torrentarr/commit/8e7d324ff3827fce7e6a8ce61f46f16b75748cad))
+- Bump eslint-plugin-react-refresh from 0.5.7 to 0.5.8 in /webui ([067c54b](https://github.com/Feramance/Torrentarr/commit/067c54bc7fdd1a9e3f72535ed1e0dc51282b1d0d))
+- Bump @testing-library/jest-dom from 7.0.1 to 8.0.0 in /webui ([5622d76](https://github.com/Feramance/Torrentarr/commit/5622d7692adb04f5bf484db288d2757672138702))
+- Bump msw from 3.0.5 to 3.0.10 in /webui ([d3ac686](https://github.com/Feramance/Torrentarr/commit/d3ac686a62aaf978d2d9896fd5c977665d9e4c79))
+- Revoke anonymous streams when WebUI authentication is enabled ([e59849d](https://github.com/Feramance/Torrentarr/commit/e59849df5a46db70ec6f1ddbd747144fbf1b57a6))
+- Finish OIDC stream revocation before policy broadcasts ([3f5e51a](https://github.com/Feramance/Torrentarr/commit/3f5e51a3b21a8840695dc901530dc1b0a71f4d6d))
+- Revoke OIDC sessions and streams when authorization ends ([d489b06](https://github.com/Feramance/Torrentarr/commit/d489b0612b8cbcb4e3ae740754bc9ab8abace811))
+- Harden OIDC sessions and torrent maintenance safeguards ([daae426](https://github.com/Feramance/Torrentarr/commit/daae426d1a8279d7b5f3589a13b7a3788249a5dc))
+- Default to optional import confirmation for torrent removal ([c67e8ea](https://github.com/Feramance/Torrentarr/commit/c67e8ea72d58c2b949884177efdc02ef7d63be14))
+- Make import confirmation configurable for torrent removal ([927cdf9](https://github.com/Feramance/Torrentarr/commit/927cdf9849a4b793960fe9008123def5ddefc863))
+- Bump Microsoft.Extensions.Logging.Abstractions and Serilog.Extensions.Hosting ([76ae6ed](https://github.com/Feramance/Torrentarr/commit/76ae6ed5360702085fe76408b68acda65677ef8b))
+- Bump the nuget group with 2 updates ([e47e1c2](https://github.com/Feramance/Torrentarr/commit/e47e1c2f12dfe0f2c7cccf645cbd405aef14b448))
+- Keep Mantine core and hooks on the same version ([6129df7](https://github.com/Feramance/Torrentarr/commit/6129df7f8292010b2571d8ebc89bb262910ec72b))
+- Honor tracker announce cooldowns in storage resumes ([6f6dc50](https://github.com/Feramance/Torrentarr/commit/6f6dc509c3fcbb3ff38f4e71c364abf8fc0f2d5e))
+- Address PR review findings and repair CI validation ([8c4317a](https://github.com/Feramance/Torrentarr/commit/8c4317a3e131b28de2a46726bfa5ca8e423b4157))
+- Bump cross-spawn in /webui in the npm_and_yarn group across 1 directory ([c31ceed](https://github.com/Feramance/Torrentarr/commit/c31ceed541f63378c4bfd646bd52eeced8e24967))
+- Use installed-file custom format scores for Arr decisions ([2e05dcf](https://github.com/Feramance/Torrentarr/commit/2e05dcf4ad0c74e7916a4f5d3f2e8899adf1c54c))
+- Show custom formats in wider media dialogs ([38f572b](https://github.com/Feramance/Torrentarr/commit/38f572b900050392adb19cf2b8221f8e58437f29))
+- Refine media detail dialogs across Arr catalogs ([5277a4f](https://github.com/Feramance/Torrentarr/commit/5277a4fca7fbabc9437e8115278033ddd04ac1c9))
+- Keep routine tracker and storage waits out of active issues ([d0eea3a](https://github.com/Feramance/Torrentarr/commit/d0eea3adea506ec7d0b5dd91348af76e1fcdeaa4))
+- Automate tracker and maintenance issue recovery ([c6f7adf](https://github.com/Feramance/Torrentarr/commit/c6f7adf1af22150aa46660b4162f1b787b35d141))
+- Restore spacing within Settings and torrent categories ([be1f6b9](https://github.com/Feramance/Torrentarr/commit/be1f6b933b03b489a0580b85c676049534646215))
+- Standardize WebUI navigation, controls, and editors ([a66e5a5](https://github.com/Feramance/Torrentarr/commit/a66e5a5b177633fc4c4e4d6fba7f797726b38268))
+- Move instance settings into dialogs and expose connection tests ([fdc77ae](https://github.com/Feramance/Torrentarr/commit/fdc77ae34c9cfb9c1a14f989d3661b996a5e8f14))
+- Reoffer legacy tag migration and improve issue guidance ([f542df6](https://github.com/Feramance/Torrentarr/commit/f542df6e43ccab020de366890e3f582e375636c7))
+- Queue tag migrations and instance renames without blocking settings saves ([1ac0c54](https://github.com/Feramance/Torrentarr/commit/1ac0c543e92dd78721101dc55452ac287b4a76df))
+- Offer verified qBitrr tag migration in the WebUI ([76fe206](https://github.com/Feramance/Torrentarr/commit/76fe2069ca230cc390d9c3f30c51a5eb818585c3))
+- Recover torrent pauses and acknowledge tracker warnings ([fae9315](https://github.com/Feramance/Torrentarr/commit/fae9315b77c9ed92924798420ea9b6081caca2c0))
+- Recover tracker seeding and guard registration cleanup ([81983e1](https://github.com/Feramance/Torrentarr/commit/81983e1e0e67e5d3475095781772e78b6fe61c20))
+- Diagnose dependency failures without blaming torrents ([e8d4b75](https://github.com/Feramance/Torrentarr/commit/e8d4b7527bcbd7dd053c8074ad5233737fffb75f))
+- Respect tracker backoff and credit budgeted protection observations ([9273559](https://github.com/Feramance/Torrentarr/commit/927355962741e9540761cc5975b95cce92172188))
+- Recover tracker failures and automate guarded unregistered cleanup ([05f40c2](https://github.com/Feramance/Torrentarr/commit/05f40c2d78be9944276bbb47f571aea52283a60f))
+- Group tracker and HnR alerts by shared cause ([c778395](https://github.com/Feramance/Torrentarr/commit/c778395651dadde821897572cfa0fd0f74097bd0))
+- Reconcile persisted HnR deferrals after fresh protection checks ([7b038d4](https://github.com/Feramance/Torrentarr/commit/7b038d4838c8f958fa344771dc358fc91b472616))
+- Avoid duplicate removal incidents for HnR deadline deferrals ([fe2553a](https://github.com/Feramance/Torrentarr/commit/fe2553a4f30139ac5be45e90faf4f976296ffeb6))
+
+---
+
 ## v7.0.0-1 (2026-11-17)
 
 ### Features
