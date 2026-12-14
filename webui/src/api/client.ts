@@ -651,6 +651,7 @@ export async function searchLogs(
     context?: number;
     includeRotated?: boolean;
     includeDates?: boolean;
+    levels?: readonly string[];
   },
 ): Promise<LogSearchResponse> {
   const params = new URLSearchParams();
@@ -662,6 +663,7 @@ export async function searchLogs(
   if (options?.context != null) params.set("context", String(options.context));
   if (options?.includeRotated === false) params.set("include_rotated", "0");
   if (options?.includeDates) params.set("include_dates", "1");
+  if (options?.levels?.length) params.set("levels", options.levels.join(","));
   return fetchJson<LogSearchResponse>(
     `/web/logs/${encodeURIComponent(name)}/search?${params}`,
   );

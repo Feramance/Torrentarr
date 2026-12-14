@@ -8,6 +8,33 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public class LogFileApiTests
 {
     [Fact]
+    public void SearchLevels_KeepMatchingContinuationsAndReadOnlySelectedRotations()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-log-levels-");
+        try
+        {
+            var primary = "worker-A-20261117_001.log";
+            var archive = "worker-A-20261117.log.1";
+            File.WriteAllText(Path.Combine(directory.FullName, primary),
+                "[2026-11-17 12:00:00][INFO    ][Worker]match with [ERROR] in the message\n" +
+                "[2026-11-17 12:00:01][ERR     ][Worker]failure\n    at MatchError()\n");
+            File.WriteAllText(Path.Combine(directory.FullName, archive),
+                "2026-11-17 11:59:00 +00:00 [ERR] archive match\n");
+            File.WriteAllText(Path.Combine(directory.FullName, "worker-B-20261117.log"), "[ERROR] other stream match\n");
+
+            var request = new DefaultHttpContext().Request;
+            request.QueryString = new QueryString("?q=match&levels=ERROR&context=0");
+            var result = (IValueHttpResult)LogFileApi.SearchFromRequest(directory.FullName, primary, request);
+            var response = System.Text.Json.JsonSerializer.Serialize(result.Value);
+            response.Should().Contain("MatchError").And.Contain("archive match");
+            response.Should().NotContain("in the message").And.NotContain("other stream match");
+            LogFileApi.ListFiles(directory.FullName).Select(Path.GetFileName).Should().Contain(archive);
+            LogFileApi.ResolveLogFile(directory.FullName, archive).Should().Be(Path.Combine(directory.FullName, archive));
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
     public void Search_FindsMatchingLines()
     {
         var dir = Path.Combine(Path.GetTempPath(), $"torrentarr-logs-{Guid.NewGuid():N}");
