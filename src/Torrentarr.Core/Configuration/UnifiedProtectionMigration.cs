@@ -6,7 +6,6 @@ namespace Torrentarr.Core.Configuration;
 /// <summary>One-time import of historical HnR settings; runtime policies have no legacy mode.</summary>
 public static class UnifiedProtectionMigration
 {
-    public static readonly Version SchemaVersion = new(7, 0, 1);
     public static readonly string[] RemovedKeys = ["HitAndRunMode", "HitAndRunClearMode", "MinSeedRatio",
         "MinSeedingTimeDays", "MinSeedingTime", "MinSeedTime", "HitAndRunMinimumDownloadPercent",
         "HitAndRunPartialSeedRatio", "TrackerUpdateBuffer", "RequireLegacyClearance", "PartialPolicy", "ThresholdInclusive"];

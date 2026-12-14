@@ -252,7 +252,7 @@ tracker actions. `SortTorrents` applies only to managed torrents matching an ena
 rule by announce host or configured tag. The tracker editor leaves optional overrides
 inherited until configured.
 
-### Unified protection and migration (7.0.1)
+### Unified protection and migration
 
 All HnR rules use one protection evaluator. Incomplete downloads at or above the
 configured threshold are always preserved, regardless of ratio, seed counters or

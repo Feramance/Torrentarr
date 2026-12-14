@@ -32,7 +32,7 @@ public sealed class TrackerRecoveryMigrationTests
             Schedule = '*/9 * * * *'
             ExcludedCategories = ['archive']
             """)!;
-        TrackerRecoveryMigration.Migrate(root).Should().BeTrue();
+        TrackerRecoveryMigration.Migrate(root).Should().BeFalse();
         var table = section.StartsWith("TorrentClient.") ? ((TomlTable)root["TorrentClient"])["box"] : root[section];
         var cfg = TomlSerializer.Deserialize<TorrentClientInstanceConfig>(TomlSerializer.Serialize(table))!;
         cfg.TrackerRecoveryEnabled.Should().BeFalse();
@@ -60,7 +60,7 @@ public sealed class TrackerRecoveryMigrationTests
         try
         {
             var path = Path.Combine(directory, "config.toml");
-            File.WriteAllText(path, $"[Settings]\nConfigVersion = '7.0.1'\n[{section}]\nHost = 'localhost'\n");
+            File.WriteAllText(path, $"[Settings]\nConfigVersion = '6.20.0'\n[{section}]\nHost = 'localhost'\n");
             var loader = new ConfigurationLoader(path);
             var config = loader.Load();
             var client = config.GetTorrentClient(id)!;

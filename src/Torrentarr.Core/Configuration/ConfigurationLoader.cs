@@ -18,12 +18,11 @@ internal sealed class TorrentClientConfigDocument
 /// </summary>
 public class ConfigurationLoader
 {
+    // Bumped only by the release workflow (.bumpversion.cfg). Never edit by hand.
     private const string ReleaseConfigVersion = "7.0.0";
-    private static readonly Version ExpectedSchemaVersion = Version.Parse(ReleaseConfigVersion) < TrackerRecoveryMigration.SchemaVersion
-        ? TrackerRecoveryMigration.SchemaVersion
-        : Version.Parse(ReleaseConfigVersion);
+    private static readonly Version ExpectedSchemaVersion = Version.Parse(ReleaseConfigVersion);
 
-    /// <summary>Expected config schema version, including migrations ahead of the last release.</summary>
+    /// <summary>Expected config schema version, owned by the release workflow.</summary>
     public static string ExpectedConfigVersion { get; } = ExpectedSchemaVersion.ToString();
 
     /// <summary>
@@ -421,14 +420,14 @@ public class ConfigurationLoader
 
         if (MaintenanceSimplificationMigration.Migrate(root)) changed = true;
         if (StorageConfigMigration.Migrate(root)) changed = true;
-        if (currentVersion < TrackerRecoveryMigration.SchemaVersion && TrackerRecoveryMigration.Migrate(root)) changed = true;
+        if (TrackerRecoveryMigration.Migrate(root)) changed = true;
 
         // Validate and fill missing config values with defaults
         if (ValidateAndFillConfig(root))
             changed = true;
 
         if (MigrateTrackerScopes(root)) changed = true;
-        if (UnifiedProtectionMigration.Migrate(root, currentVersion < UnifiedProtectionMigration.SchemaVersion))
+        if (UnifiedProtectionMigration.Migrate(root, oldSchema: currentVersion < ExpectedSchemaVersion))
         {
             changed = true;
             Console.WriteLine("Migrated HnR protection: incomplete torrents at or above the download threshold are always preserved; seeding observations restart conservatively.");
