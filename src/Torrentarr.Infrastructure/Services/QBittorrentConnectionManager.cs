@@ -4,6 +4,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -52,14 +53,16 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     private readonly ConcurrentDictionary<string, DateTime> _lastConnected = new(StringComparer.OrdinalIgnoreCase);
     private readonly IReadOnlyDictionary<string, ITorrentClientFactory> _factories;
     private readonly TorrentarrConfig? _config;
+    private readonly IServiceScopeFactory? _scopes;
 
     public QBittorrentConnectionManager(
         ILogger<QBittorrentConnectionManager> logger,
         IEnumerable<ITorrentClientFactory>? factories = null,
-        TorrentarrConfig? config = null)
+        TorrentarrConfig? config = null, IServiceScopeFactory? scopes = null)
     {
         _logger = logger;
         _config = config;
+        _scopes = scopes;
         _factories = (factories ?? [new QBittorrentTorrentClientFactory()])
             .ToDictionary(factory => factory.Type, StringComparer.OrdinalIgnoreCase);
     }
@@ -196,7 +199,7 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
                 throw new IOException("Torrent client returned an empty version response.");
             lock (_clientsLock)
             {
-                _clients[name] = new RegisteredTorrentClient(client, TorrentClientTagTarget.From(config));
+                _clients[name] = new RegisteredTorrentClient(client, TorrentClientTagTarget.From(config), _scopes);
                 _settings[name] = settings;
                 _authenticationFailures.Remove(name);
                 _connectionErrors.Remove(name);

@@ -18,7 +18,7 @@ public class TorrentTagMigrationTests
     private const string Destination = "torrentarr-custom";
 
     [Fact]
-    public async Task MigrationCopiesAllConfirmedTagsBeforeDeletingAndCanBeRepeated()
+    public async Task MigrationCopiesVerifiedAssignmentsWithoutDeletingGlobalAliases()
     {
         await using var db = CreateDatabase();
         var client = CreateClient(out var inventory, out var torrents, out var calls);
@@ -27,10 +27,13 @@ public class TorrentTagMigrationTests
         var result = await Run(client, db);
 
         Assert.Null(result.Error);
-        Assert.Equal(3, result.TagsMigrated);
+        Assert.Equal(2, result.TagsMigrated);
         Assert.Equal(1, result.TorrentsUpdated);
-        Assert.Equal(["create", "add", "add", "delete"], calls);
-        Assert.Equal(["favorite", Destination, TorrentTags.Ignored, "torrentarr-unused"], inventory);
+        Assert.Equal(["create", "add", "remove", "add", "remove", "remove"], calls);
+        Assert.Contains(Ignore, inventory);
+        Assert.Contains(Custom, inventory);
+        Assert.Contains(Unused, inventory);
+        Assert.Contains(TorrentTags.Ignored, inventory);
         Assert.True(torrents[Hash].SetEquals(["favorite", TorrentTags.Ignored, Destination]));
         Assert.True(torrents[OtherHash].SetEquals([Destination]));
         Assert.True(MaintenancePersistence.Read<TagOwnership>(db,
@@ -39,49 +42,45 @@ public class TorrentTagMigrationTests
             MaintenancePersistence.Key("client", OtherHash, "tag:" + Destination.ToUpperInvariant())).Owned);
 
         Assert.Equal(new TagMigrationResult("client", 0, 0), await Run(client, db));
-        Assert.Equal(4, calls.Count);
+        Assert.Equal(6, calls.Count);
     }
 
     [Fact]
-    public async Task RetryAfterUnconfirmedDeletionReusesVerifiedAssignments()
+    public async Task RetryAfterUnconfirmedRemovalReusesVerifiedAssignments()
     {
         await using var db = CreateDatabase();
-        var client = CreateClient(out var inventory, out _, out var calls);
-        client.SetupSequence(c => c.DeleteTagsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(false).ReturnsAsync(() =>
+        var client = CreateClient(out _, out var assignments, out var calls);
+        client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(false);
+        Assert.NotNull((await Run(client, db)).Error);
+        Assert.Contains(Ignore, assignments[Hash]);
+        Assert.Contains(TorrentTags.Ignored, assignments[Hash]);
+        client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((List<string> hashes, List<string> names, CancellationToken _) =>
             {
-                inventory.RemoveAll(TorrentTags.IsLegacy);
+                foreach (var hash in hashes) assignments[hash].ExceptWith(names);
                 return true;
             });
-
-        Assert.NotNull((await Run(client, db)).Error);
-        Assert.Contains(Ignore, inventory);
         Assert.Null((await Run(client, db)).Error);
-        Assert.Equal(["create", "add", "add"], calls);
+        Assert.Equal(2, calls.Count(call => call == "add"));
     }
 
     [Fact]
-    public async Task ChangedTargetAfterCopyPreventsLegacyDeletion()
+    public async Task ChangedTargetAfterCopyPreventsLegacyRemoval()
     {
         await using var db = CreateDatabase();
-        var client = CreateClient(out var inventory, out _, out var calls);
-        var destinationKey = MaintenancePersistence.Key("client", Hash, "tag:" + Destination.ToUpperInvariant());
-        MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", Hash, "tag:" + Custom.ToUpperInvariant()),
-            new TagOwnership { Owned = true, AddedOn = 123 });
+        var client = CreateClient(out _, out var assignments, out var calls);
         void ConfirmTarget()
         {
-            if (calls.Count(call => call == "add") == 2)
+            if (calls.Contains("add"))
                 throw new BackgroundOperationException("Client settings changed.");
         }
 
         await Assert.ThrowsAsync<BackgroundOperationException>(() => TorrentTagMigration.ApplyAsync("client",
             client.Object, new HashSet<string> { Ignore, Custom, Unused }, db, default, ConfirmTarget));
-        Assert.Contains(Ignore, inventory);
-        Assert.DoesNotContain("delete", calls);
-        Assert.False(MaintenancePersistence.Read<TagOwnership>(db, destinationKey).Owned);
+        Assert.Contains(Ignore, assignments[Hash]);
+        Assert.DoesNotContain("remove", calls);
         Assert.Null((await Run(client, db)).Error);
-        Assert.True(MaintenancePersistence.Read<TagOwnership>(db, destinationKey).Owned);
-        Assert.Equal(["create", "add", "add", "delete"], calls);
     }
 
     [Theory]
@@ -93,8 +92,8 @@ public class TorrentTagMigrationTests
     public async Task MigrationKeepsLegacyTagsWhenCopyCannotBeVerified(string failure)
     {
         await using var db = CreateDatabase();
-        var client = CreateClient(out var inventory, out _, out var calls);
-        if (failure == "unconfirmed") inventory.Add("qBitrr-new");
+        var client = CreateClient(out var inventory, out var assignments, out var calls);
+        if (failure == "unconfirmed") assignments[Hash].Add("qBitrr-new");
         if (failure == "create-rejected")
             client.Setup(c => c.CreateTagsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
         if (failure is "add-rejected" or "not-assigned")
@@ -109,7 +108,7 @@ public class TorrentTagMigrationTests
         else Assert.NotNull((await Run(client, db)).Error);
 
         Assert.Contains(Ignore, inventory);
-        Assert.DoesNotContain("delete", calls);
+        Assert.DoesNotContain("remove", calls);
     }
 
     [Theory]
@@ -159,17 +158,19 @@ public class TorrentTagMigrationTests
                 foreach (var hash in hashes) assignments[hash].UnionWith(names);
                 return true;
             });
-        client.Setup(c => c.DeleteTagsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((List<string> names, CancellationToken _) =>
+        client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string hash, CancellationToken _) => assignments.TryGetValue(hash, out var value)
+                ? new TorrentInfo { Hash = hash, Tags = string.Join(", ", value), AddedOn = 123 } : null);
+        client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((List<string> hashes, List<string> names, CancellationToken _) =>
             {
-                actions.Add("delete");
-                foreach (var tag in names)
-                {
-                    Assert.All(assignments.Values.Where(set => set.Contains(tag)), set =>
-                        Assert.Contains(set, current => !TorrentTags.IsLegacy(current) && TorrentTags.Equivalent(tag, current)));
-                    tags.Remove(tag);
-                    foreach (var set in assignments.Values) set.Remove(tag);
-                }
+                actions.Add("remove");
+                foreach (var hash in hashes)
+                    foreach (var tag in names)
+                    {
+                        Assert.Contains(assignments[hash], current => !TorrentTags.IsLegacy(current) && TorrentTags.Equivalent(tag, current));
+                        assignments[hash].Remove(tag);
+                    }
                 return true;
             });
         return client;

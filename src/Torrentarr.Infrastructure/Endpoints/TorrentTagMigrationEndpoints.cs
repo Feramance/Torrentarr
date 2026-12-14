@@ -33,7 +33,8 @@ public static class TorrentTagMigrationEndpoints
                 if (!client.Capabilities.Tags) continue;
                 try
                 {
-                    var tags = (await client.GetTagsAsync(ct)).Where(TorrentTags.IsLegacy).Order(StringComparer.Ordinal).ToList();
+                    var tags = (await client.GetTorrentsAsync(cancellationToken: ct)).SelectMany(t => TorrentTags.Split(t.Tags))
+                        .Where(TorrentTags.IsLegacy).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
                     if (tags.Count > 0) clients.Add(new(id, tags));
                 }
                 catch (Exception) when (!ct.IsCancellationRequested) { unavailable.Add(id); }
