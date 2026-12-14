@@ -699,7 +699,7 @@ try
         var files = new List<object>();
         if (Directory.Exists(logsPath))
         {
-            foreach (var file in Directory.GetFiles(logsPath, "*.log").OrderByDescending(f => f))
+            foreach (var file in LogFileApi.ListFiles(logsPath))
             {
                 var fi = new FileInfo(file);
                 files.Add(new { name = fi.Name, size = fi.Length, modified = fi.LastWriteTimeUtc.ToString("o") });
@@ -714,7 +714,7 @@ try
         if (request.Query["format"] == "json")
             return await LogFileApi.TailFromRequestAsync(logsPath, name, request, request.HttpContext.RequestAborted);
 
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         var logFile = Path.Combine(logsPath, name);
         if (!File.Exists(logFile))
@@ -727,7 +727,7 @@ try
     // Web Log Download
     app.MapGet("/web/logs/{name}/download", async (string name, HttpContext context) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         var logFile = Path.Combine(logsPath, name);
         try
@@ -741,14 +741,14 @@ try
 
     app.MapGet("/web/logs/{name}/search", (string name, HttpRequest request) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         return LogFileApi.SearchFromRequest(logsPath, name, request);
     });
 
     app.MapGet("/web/logs/{name}/stream", async (string name, HttpContext ctx) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
         {
             ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
             await ctx.Response.WriteAsJsonAsync(new { error = "Invalid log file name" });
@@ -1339,7 +1339,7 @@ try
         var files = new List<string>();
         if (Directory.Exists(logsPath))
         {
-            foreach (var file in Directory.GetFiles(logsPath, "*.log").OrderByDescending(f => f))
+            foreach (var file in LogFileApi.ListFiles(logsPath))
                 files.Add(Path.GetFileName(file));
         }
         return Results.Ok(new { files });
@@ -1350,7 +1350,7 @@ try
         if (request.Query["format"] == "json")
             return await LogFileApi.TailFromRequestAsync(logsPath, name, request, request.HttpContext.RequestAborted);
 
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         var logFile = Path.Combine(logsPath, name);
         if (!File.Exists(logFile))
@@ -1361,7 +1361,7 @@ try
 
     app.MapGet("/api/logs/{name}/download", async (string name, HttpContext context) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         var logFile = Path.Combine(logsPath, name);
         try
@@ -1375,14 +1375,14 @@ try
 
     app.MapGet("/api/logs/{name}/search", (string name, HttpRequest request) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         return LogFileApi.SearchFromRequest(logsPath, name, request);
     });
 
     app.MapGet("/api/logs/{name}/stream", async (string name, HttpContext ctx) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
         {
             ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
             await ctx.Response.WriteAsJsonAsync(new { error = "Invalid log file name" });
@@ -1699,17 +1699,6 @@ finally
 return 0;
 
 // ── Log file helpers ──────────────────────────────────────────────────────
-
-/// <summary>
-/// Validates that a log file name is a plain filename ending in .log with no path components.
-/// Prevents directory traversal attacks.
-/// </summary>
-static bool IsValidLogFileName(string name) =>
-    !string.IsNullOrWhiteSpace(name)
-    && !name.Contains('/')
-    && !name.Contains('\\')
-    && !name.Contains("..")
-    && name.EndsWith(".log", StringComparison.OrdinalIgnoreCase);
 
 /// <summary>
 /// Reads the last <paramref name="maxLines"/> lines from a log file efficiently,

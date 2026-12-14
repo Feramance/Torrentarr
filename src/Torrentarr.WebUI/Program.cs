@@ -950,14 +950,6 @@ app.MapPost("/web/processes/restart_all", () =>
     return Results.Problem("worker supervisor unavailable", statusCode: StatusCodes.Status503ServiceUnavailable);
 });
 
-// Validates that a log file name is a plain filename ending in .log with no path components (matches Host).
-static bool IsValidLogFileName(string name) =>
-    !string.IsNullOrWhiteSpace(name)
-    && !name.Contains('/')
-    && !name.Contains('\\')
-    && !name.Contains("..")
-    && name.EndsWith(".log", StringComparison.OrdinalIgnoreCase);
-
 // Logs endpoint - list available log files
 app.MapGet("/web/logs", () =>
 {
@@ -965,7 +957,7 @@ app.MapGet("/web/logs", () =>
 
     if (Directory.Exists(logsPath))
     {
-        foreach (var file in Directory.GetFiles(logsPath, "*.log").OrderByDescending(f => f))
+        foreach (var file in LogFileApi.ListFiles(logsPath))
         {
             var fileInfo = new FileInfo(file);
             files.Add(new
@@ -987,7 +979,7 @@ app.MapGet("/web/logs/{name}", async (string name, HttpRequest request, int? lin
         return await LogFileApi.TailFromRequestAsync(logsPath, name, request, request.HttpContext.RequestAborted);
 
     var safeName = Path.GetFileName(name);
-    if (!IsValidLogFileName(safeName))
+    if (!LogFileApi.IsValidLogFileName(safeName))
         return Results.BadRequest(new { error = "Invalid log file name" });
 
     var logFile = Path.Combine(logsPath, safeName);
@@ -1035,14 +1027,14 @@ app.MapGet("/web/logs/{name}/download", async (string name, HttpContext context)
 
 app.MapGet("/web/logs/{name}/search", (string name, HttpRequest request) =>
 {
-    if (!IsValidLogFileName(name))
+    if (!LogFileApi.IsValidLogFileName(name))
         return Results.BadRequest(new { error = "Invalid log file name" });
     return LogFileApi.SearchFromRequest(logsPath, name, request);
 });
 
 app.MapGet("/web/logs/{name}/stream", async (string name, HttpContext ctx) =>
 {
-    if (!IsValidLogFileName(name))
+    if (!LogFileApi.IsValidLogFileName(name))
     {
         ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
         await ctx.Response.WriteAsJsonAsync(new { error = "Invalid log file name" });

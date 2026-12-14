@@ -170,12 +170,21 @@ public static class LogFileApi
         }
     }
 
+    private static readonly Regex FileName = new(
+        @"^(?<stream>.+?)(?:-(?<date>\d{8}))?(?:_\d{3,})?\.log(?:\.\d+)?\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
     public static bool IsValidLogFileName(string name) =>
         !string.IsNullOrWhiteSpace(name)
         && !name.Contains('/')
         && !name.Contains('\\')
         && !name.Contains("..")
-        && name.EndsWith(".log", StringComparison.OrdinalIgnoreCase);
+        && FileName.IsMatch(name);
+
+    public static IEnumerable<string> ListFiles(string logsRoot) =>
+        Directory.Exists(logsRoot)
+            ? Directory.EnumerateFiles(Path.GetFullPath(logsRoot)).Where(file => IsValidLogFileName(Path.GetFileName(file))).OrderDescending(StringComparer.Ordinal)
+            : [];
 
     public static string? ResolveLogFile(string logsRoot, string name)
     {
@@ -202,7 +211,8 @@ public static class LogFileApi
             request.Query["include_rotated"].FirstOrDefault(),
             maxMatches,
             context,
-            request.Query["include_dates"].FirstOrDefault() == "1");
+            request.Query["include_dates"].FirstOrDefault() == "1",
+            request.Query["levels"].FirstOrDefault());
     }
 
     public static IResult Search(
@@ -214,7 +224,8 @@ public static class LogFileApi
         string? includeRotatedFlag,
         int? maxMatches,
         int? context,
-        bool includeDates = false)
+        bool includeDates = false,
+        string? levelFilter = null)
     {
         var q = (query ?? "").Trim();
         if (string.IsNullOrEmpty(q))
@@ -240,7 +251,9 @@ public static class LogFileApi
         if (files.Count == 0)
             return Results.NotFound(new { error = "not found" });
 
-        var (matches, truncated) = SearchFiles(files, matcher, matchCap, contextN);
+        var levels = (levelFilter ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(NormalizeLevel).ToHashSet(StringComparer.Ordinal);
+        var (matches, truncated) = SearchFiles(files, matcher, matchCap, contextN, levels);
         return Results.Ok(new
         {
             query = q,
@@ -397,29 +410,47 @@ public static class LogFileApi
         if (primary == null || !includeRotated || !Directory.Exists(logsRoot))
             return files;
 
-        var prefix = Regex.Replace(Path.GetFileName(name), @"(?:_\d{3,})?\.log$", "");
-        var daily = Regex.Match(prefix, @"^(.*)-\d{8}$");
-        var streamPattern = includeDates && daily.Success ? Regex.Escape(daily.Groups[1].Value) + @"-\d{8}" : Regex.Escape(prefix);
-        var sibling = new Regex("^" + streamPattern + @"(?:_\d{3,})?\.log(?:\..*)?$", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
-        foreach (var candidate in Directory.EnumerateFiles(logsRoot))
+        var selected = FileName.Match(name);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (var candidate in ListFiles(logsRoot))
         {
-            if (!sibling.IsMatch(Path.GetFileName(candidate)) || files.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+            if (string.Equals(primary, candidate, comparison)) continue;
+            var sibling = FileName.Match(Path.GetFileName(candidate));
+            if (!string.Equals(sibling.Groups["stream"].Value, selected.Groups["stream"].Value, comparison))
                 continue;
-            files.Add(candidate);
+            var sameDate = sibling.Groups["date"].Value == selected.Groups["date"].Value;
+            if (sameDate || includeDates && sibling.Groups["date"].Success && selected.Groups["date"].Success)
+                files.Add(candidate);
         }
 
-        return files
-            .OrderBy(f => Path.GetFileName(f) == Path.GetFileName(name) ? 0 : 1)
-            .ThenByDescending(f => Path.GetFileName(f).StartsWith(prefix + "_", StringComparison.Ordinal))
+        return files.OrderBy(f => f == primary ? 0 : 1)
             .ThenByDescending(f => File.GetLastWriteTimeUtc(f))
             .ToList();
     }
+
+    private const string LevelNames = "TRACE|DEBUG|INFORMATION|INFO|NOTICE|WARNING|WARN|ERROR|CRITICAL|FATAL|SUCCESS|INF|WRN|ERR|DBG|VRB|FTL|VERBOSE";
+    private static readonly Regex LevelHeader = new(
+        @"^(?:\[[^\]]+\]\s*|\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:\s*[+-]\d{2}:\d{2})?\s*(?:-\s*)?)?(?:\[(?<level>" + LevelNames + @")\s*\]|(?<level>" + LevelNames + @")\s*:)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    private static readonly Regex Ansi = new(@"\x1b\[[0-9;]*m");
+
+    private static string NormalizeLevel(string name) => name.ToUpperInvariant() switch
+    {
+        "INF" or "INFORMATION" => "INFO",
+        "WRN" or "WARN" => "WARNING",
+        "ERR" => "ERROR",
+        "DBG" => "DEBUG",
+        "VRB" or "VERBOSE" => "TRACE",
+        "FTL" or "FATAL" => "CRITICAL",
+        var level => level
+    };
 
     private static (List<object> Matches, bool Truncated) SearchFiles(
         List<string> files,
         Func<string, bool> matcher,
         int maxMatches,
-        int context)
+        int context,
+        HashSet<string> levels)
     {
         var matches = new List<object>();
         var truncated = false;
@@ -438,9 +469,10 @@ public static class LogFileApi
             var before = new Queue<string>();
             try
             {
-                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 using var reader = new StreamReader(fs);
                 var lineNo = 0;
+                var level = "";
                 string? raw;
                 while ((raw = reader.ReadLine()) != null)
                 {
@@ -453,7 +485,13 @@ public static class LogFileApi
                         break;
                     }
 
-                    if (matcher(raw))
+                    if (levels.Count > 0)
+                    {
+                        var header = LevelHeader.Match(raw.Contains('\x1b') ? Ansi.Replace(raw, "") : raw);
+                        if (header.Success) level = NormalizeLevel(header.Groups["level"].Value);
+                    }
+
+                    if ((levels.Count == 0 || levels.Contains(level)) && matcher(raw))
                     {
                         if (matches.Count >= maxMatches)
                         {
