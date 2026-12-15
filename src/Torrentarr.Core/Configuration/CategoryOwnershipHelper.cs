@@ -60,7 +60,7 @@ public static class CategoryOwnershipHelper
     /// <summary>Find Arr section name for a category owner key.</summary>
     public static string? FindArrSectionForCategory(TorrentarrConfig config, string ownerCategory)
     {
-        if (HasCompetingArrOwners(config, ownerCategory)) return null;
+        if (HasCompetingArrOwners(config, CategoryPathHelper.NormalizeCategory(ownerCategory))) return null;
         foreach (var (name, arr) in config.ArrInstances)
         {
             if (CategoryPathHelper.CategoryEquals(arr.Category, ownerCategory))

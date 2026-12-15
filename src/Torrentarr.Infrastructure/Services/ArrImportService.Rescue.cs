@@ -276,6 +276,7 @@ public partial class ArrImportService
             if (!await RescueTorrentUnchangedAsync(torrent, token)) return ImportRescueOutcome.NotApplicable;
             var freshQueue = (await client.GetAllQueueAsync(token)).Where(item => string.Equals(item.DownloadId, torrent.Hash, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (freshQueue.Length != 1 || freshQueue[0].Id != matching[0].Id || freshQueue[0].MovieId != matching[0].MovieId
+                || !string.Equals(freshQueue[0].DownloadId, matching[0].DownloadId, StringComparison.Ordinal)
                 || !SupportedRescue(freshQueue[0]) || !RescueOutputMatches(torrent, freshQueue[0].OutputPath, settings.Maintenance.PathMappings))
                 return ImportRescueOutcome.NotApplicable;
             using (var importClient = ArrImportClient.Create(arr))

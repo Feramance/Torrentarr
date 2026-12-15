@@ -47,6 +47,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     private int _queueReads;
     private int _previewReads;
     private string? _caseSensitivePreviewId;
+    private bool _refreshNormalizesDownloadId;
     private readonly ConcurrentQueue<string?> _previewIds = new();
     private bool _replaceBeforeImportConfirmation;
     private readonly ConcurrentQueue<int[]> _fileBatches = new();
@@ -295,6 +296,28 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
 
         _previewIds.Should().Equal(arrId);
         _commands.Single()["files"]![0]!["downloadId"]!.Value<string>().Should().Be(arrId);
+    }
+
+    [Fact]
+    public async Task RadarrRescueDoesNotSubmitStaleDownloadIdSpelling()
+    {
+        _torrent.Hash = new string('a', 40);
+        var arrId = _torrent.Hash.ToUpperInvariant();
+        _caseSensitivePreviewId = arrId;
+        _refreshNormalizesDownloadId = true;
+        _queue[0]!["downloadId"] = arrId;
+        _preview[0]!["downloadId"] = arrId;
+        _config.ArrInstances["Radarr-Movies"].Search.ForceMinimumCustomFormat = false;
+        _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _torrent);
+        _client.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _files);
+
+        var service = Service();
+        var stale = await service.TryRescueImportAsync(_torrent, "movies");
+        _commands.Should().BeEmpty();
+        stale.Should().Be(ImportRescueOutcome.NotApplicable);
+
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        _commands.Single()["files"]![0]!["downloadId"]!.Value<string>().Should().Be(_torrent.Hash);
     }
 
     [Fact]
@@ -807,7 +830,12 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                 switch (context.Request.Url!.AbsolutePath)
                 {
                     case "/api/v3/queue":
-                        Interlocked.Increment(ref _queueReads);
+                        if (Interlocked.Increment(ref _queueReads) == 2 && _refreshNormalizesDownloadId)
+                        {
+                            _caseSensitivePreviewId = _torrent.Hash;
+                            _queue[0]!["downloadId"] = _torrent.Hash;
+                            _preview[0]!["downloadId"] = _torrent.Hash;
+                        }
                         response = new JObject { ["page"] = 1, ["pageSize"] = 100, ["totalRecords"] = _queue.Count, ["records"] = _queue.DeepClone() }; break;
                     case "/api/v3/queue/7" when context.Request.HttpMethod == "DELETE":
                         _queueDeletes.Enqueue((context.Request.QueryString["removeFromClient"],

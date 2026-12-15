@@ -457,24 +457,53 @@ public class ConfigurationLoader
 
     private static void RestoreInterleavedTrackerRows(string content, TomlTable root)
     {
-        if (!root.TryGetValue("Trackers", out var current) || current is not TomlTableArray rows)
-            return;
-
-        // Tomlyn 2.10.1 drops preceding array entries when a later [[Trackers]] section
-        // follows another table. Reparse only the root Tracker syntax, preserving row order and subtables.
-        var tables = SyntaxParser.ParseStrict(content).Tables.Where(table => (table.Name?.Key switch
+        static string Key(BareKeyOrStringValueSyntax? key) => key switch
         {
-            BareKeySyntax key => key.Key?.Text,
-            StringValueSyntax key => key.Value,
-            _ => null
-        }) == "Trackers").ToArray();
-        var expected = tables.Count(table => table is TableArraySyntax && table.Name?.DotKeys?.Any() != true);
-        if (expected == rows.Count) return;
+            BareKeySyntax bare => bare.Key?.Text ?? "",
+            StringValueSyntax quoted => quoted.Value ?? "",
+            _ => ""
+        };
 
-        var trackerDocument = TomlSerializer.Deserialize<TomlTable>(string.Join("\n", tables));
-        if (trackerDocument?["Trackers"] is not TomlTableArray recovered || recovered.Count != expected)
-            throw new InvalidDataException("Could not read all root tracker rules; configuration was not changed.");
-        root["Trackers"] = recovered;
+        // Tomlyn 2.10.1 drops preceding array entries when the next block follows another
+        // table. Reparse only affected tracker arrays, with their subtables in source order.
+        var tables = SyntaxParser.ParseStrict(content).Tables.Select(table => (Table: table, Path: new[]
+        {
+            Key(table.Name?.Key)
+        }.Concat(table.Name?.DotKeys?.Select(part => Key(part.Key)) ?? []).ToArray())).ToArray();
+        var arrays = tables.Where(entry => entry.Table is TableArraySyntax && entry.Path switch
+        {
+            ["Trackers"] => true,
+            [var client, "Trackers"] => client == "qBit" || client.StartsWith("qBit-", StringComparison.OrdinalIgnoreCase),
+            ["TorrentClient", _, "Trackers"] => true,
+            [var arr, "Torrent", "Trackers"] => ArrSectionHelper.IsArrSection(arr),
+            _ => false
+        }).GroupBy(entry => (entry.Path[0], entry.Path.ElementAtOrDefault(1), entry.Path.ElementAtOrDefault(2)));
+
+        static TomlTable Parent(TomlTable document, string[] path)
+        {
+            foreach (var segment in path[..^1])
+            {
+                if (!document.TryGetValue(segment, out var item) || item is not TomlTable child)
+                    throw new InvalidDataException("Could not read all tracker rules; configuration was not changed.");
+                document = child;
+            }
+            return document;
+        }
+
+        foreach (var array in arrays)
+        {
+            var path = array.First().Path;
+            var parent = Parent(root, path);
+            var expected = array.Count();
+            if (parent.TryGetValue("Trackers", out var current) && current is TomlTableArray rows && rows.Count == expected)
+                continue;
+
+            var source = string.Join("\n", tables.Where(entry => entry.Path.AsSpan().StartsWith(path)).Select(entry => entry.Table));
+            var parsed = Parent(TomlSerializer.Deserialize<TomlTable>(source)!, path);
+            if (!parsed.TryGetValue("Trackers", out var value) || value is not TomlTableArray recovered || recovered.Count != expected)
+                throw new InvalidDataException("Could not read all tracker rules; configuration was not changed.");
+            parent["Trackers"] = recovered;
+        }
     }
 
     private static bool MigrateTrackerScopes(TomlTable root)
