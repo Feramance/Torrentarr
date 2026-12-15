@@ -432,15 +432,32 @@ public class FreeSpaceService(
                     }
                     else if (fits && (!stopped || safe))
                     {
-                        Reserve(needed);
+                        // Keep pending commands and deadline-priority H&R allocations; other pauses are not yet committed.
+                        var reserved = !stopped || pending[item] != null || urgent.ContainsKey(item);
+                        if (reserved) Reserve(needed);
                         if (stopped && safe)
                         {
                             async Task ResumeAsync()
                             {
-                                var fresh = await ReadCurrentAsync(item, cancellationToken);
-                                if (fresh == null || !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(fresh.Torrent.State)
-                                    || fresh.Torrent.AmountLeft != torrent.AmountLeft) return;
+                                var fresh = await ReadCurrentAsync(item, cancellationToken, includeExcluded: true);
+                                if (fresh == null)
+                                {
+                                    if (!reserved) Reserve(needed);
+                                    throw new IOException("Unable to confirm the paused download still belongs to this storage allocation.");
+                                }
                                 var current = fresh.Torrent;
+                                if (!TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(current.State))
+                                {
+                                    // A newly running torrent still consumes capacity even though we will not send a resume.
+                                    Reserve(Math.Max(0, Math.Max(0, current.AmountLeft) - (reserved ? needed : 0)));
+                                    return;
+                                }
+                                if (current.IsAutomationExcluded() || current.AmountLeft != torrent.AmountLeft) return;
+                                if (!reserved && remaining <= needed)
+                                {
+                                    capacityBlocked = true;
+                                    return;
+                                }
                                 if ((urgent.ContainsKey(item) || OwnsStoragePause(torrent, item.InstanceName, db))
                                     && config.GetTorrentClient(item.InstanceName) is { } clientConfig
                                     && TrackerRecovery.ExclusionReason(config, clientConfig, current,
@@ -460,6 +477,8 @@ public class FreeSpaceService(
                                     }
                                 }
                                 if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
+                                // From admission onward another action or a lost reply may leave a running download.
+                                if (!reserved) Reserve(needed);
                                 var command = TorrentStateCommands.TryDispatch(db, current, TorrentStateCommands.Resume,
                                     observationStartedAt: fresh.ObservationStartedAt, retryIntervalSeconds: retryInterval);
                                 if (command == null)
@@ -546,7 +565,7 @@ public class FreeSpaceService(
 
     private bool Tagless(FreeSpaceTorrent item) => config.Settings.Tagless || !item.Client.Capabilities.Tags;
 
-    private static async Task<FreeSpaceTorrent?> ReadCurrentAsync(FreeSpaceTorrent item, CancellationToken ct)
+    private static async Task<FreeSpaceTorrent?> ReadCurrentAsync(FreeSpaceTorrent item, CancellationToken ct, bool includeExcluded = false)
     {
         var inspected = item.Torrent;
         var observedAt = DateTime.UtcNow.Ticks;
@@ -554,7 +573,7 @@ public class FreeSpaceService(
         if (current == null || current.AddedOn != inspected.AddedOn || current.Category != inspected.Category
             || !current.Hash.Equals(inspected.Hash, StringComparison.OrdinalIgnoreCase)
             || current.SavePath != inspected.SavePath || current.ContentPath != inspected.ContentPath
-            || current.IsAutomationExcluded()) return null;
+            || (!includeExcluded && current.IsAutomationExcluded())) return null;
         current.ClientInstanceId = item.InstanceName;
         return item with { Torrent = current, ObservationStartedAt = observedAt };
     }

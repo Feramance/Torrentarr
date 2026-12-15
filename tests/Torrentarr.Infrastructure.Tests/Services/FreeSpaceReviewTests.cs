@@ -190,6 +190,60 @@ public sealed class FreeSpaceReviewTests : IDisposable
         client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Exactly(resumes ? 1 : 0));
     }
 
+    [Theory]
+    [InlineData("protected")]
+    [InlineData("running")]
+    [InlineData("ignored")]
+    public async Task ManualPauseUsesFreshStateForSharedCapacity(string freshState)
+    {
+        var alreadyRunning = freshState == "running";
+        var withheld = new TorrentInfo
+        {
+            Hash = "withheld",
+            State = "pausedDL",
+            Category = "movies",
+            AmountLeft = 60,
+            AddedOn = 1,
+            IsPrivate = true
+        };
+        var eligible = new TorrentInfo
+        {
+            Hash = "eligible",
+            State = "pausedDL",
+            Category = "movies",
+            AmountLeft = 60,
+            AddedOn = 2
+        };
+        var first = Client("one", true, withheld);
+        var second = Client("two", true, eligible);
+        if (freshState != "protected")
+            first.Setup(c => c.GetTorrentAsync(withheld.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(new TorrentInfo
+            {
+                Hash = withheld.Hash,
+                AddedOn = withheld.AddedOn,
+                Category = withheld.Category,
+                SavePath = withheld.SavePath,
+                ContentPath = withheld.ContentPath,
+                State = alreadyRunning ? "downloading" : "pausedDL",
+                AmountLeft = alreadyRunning ? 75 : 60,
+                Tags = freshState == "ignored" ? TorrentTags.Ignored : ""
+            });
+        first.Setup(c => c.GetTorrentTrackersAsync(withheld.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        second.Setup(c => c.GetTorrentTrackersAsync(eligible.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var seeding = new Mock<Torrentarr.Core.Services.ISeedingService>();
+        seeding.Setup(s => s.GetProtectionDecisions(withheld, It.IsAny<IReadOnlyList<TorrentTracker>>(), false))
+            .Returns([new() { State = "protected", NativeStopLimitRisk = true }]);
+        SetLimit("10");
+        var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, new(), seeding.Object);
+
+        (await service.ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(alreadyRunning ? 0 : 1);
+        first.Verify(c => c.ResumeTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never());
+        second.Verify(c => c.ResumeTorrentAsync(eligible.Hash, It.IsAny<CancellationToken>()), Times.Exactly(alreadyRunning ? 0 : 1));
+        (await service.GetFreeSpaceStatsAsync()).Should().OnlyContain(stats =>
+            stats.CommittedBytes == (alreadyRunning ? 75 : 60) && stats.RemainingAllocationBytes == (alreadyRunning ? 15 : 30)
+            && (stats.BlockedReason == null) == !alreadyRunning);
+    }
+
     [Fact]
     public async Task IgnoreTagAddedAfterInventoryPreventsManualResume()
     {
@@ -1000,8 +1054,9 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     private sealed class DiagnosticService(ILogger<FreeSpaceService> logger, TorrentarrConfig config,
-        ITorrentClientRegistry registry, TorrentarrDbContext db, FreeSpaceObservations observations)
-        : FreeSpaceService(logger, config, registry, db, observations)
+        ITorrentClientRegistry registry, TorrentarrDbContext db, FreeSpaceObservations observations,
+        Torrentarr.Core.Services.ISeedingService? seeding = null)
+        : FreeSpaceService(logger, config, registry, db, observations, seeding: seeding)
     {
         protected override string IdentifyStorage(string path) => "diagnostic-disk";
         protected override StorageSpace ReadSpace(string path) => new("diagnostic-disk", 1000, 100);

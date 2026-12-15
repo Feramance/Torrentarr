@@ -7,6 +7,8 @@ namespace Torrentarr.Infrastructure.Services;
 
 internal static class RootHardlinkInspector
 {
+    private const int OpenIdentityOnly = 0x200000; // Linux O_PATH
+
     internal static HardlinkRootInspection Inspect(IReadOnlyList<string> files, IReadOnlyList<string> roots,
         IReadOnlyList<string> ignored, int budget, CancellationToken ct)
     {
@@ -94,8 +96,8 @@ internal static class RootHardlinkInspector
 
     internal static bool AreSameDirectory(string first, string second)
     {
-        using var firstDirectory = OpenPath(first, directory: true);
-        using var secondDirectory = OpenPath(second, directory: true);
+        using var firstDirectory = OpenPath(first, directory: true, identityOnly: true);
+        using var secondDirectory = OpenPath(second, directory: true, identityOnly: true);
         var a = Read(firstDirectory, "");
         var b = Read(secondDirectory, "");
         return (a.DeviceMajor, a.DeviceMinor, a.Inode) == (b.DeviceMajor, b.DeviceMinor, b.Inode);
@@ -110,16 +112,16 @@ internal static class RootHardlinkInspector
         return metadata;
     }
 
-    private static SafeFileHandle OpenPath(string path, bool directory)
+    private static SafeFileHandle OpenPath(string path, bool directory, bool identityOnly = false)
     {
         if (!Path.IsPathFullyQualified(path)) throw new IOException("Inspection requires absolute local paths.");
-        var current = new SafeFileHandle((IntPtr)NativeOpenAt(-100, "/", 0x10000 | 0x80000), true);
+        var current = new SafeFileHandle((IntPtr)NativeOpenAt(-100, "/", 0x10000 | 0x80000 | (identityOnly ? OpenIdentityOnly : 0)), true);
         try
         {
             var parts = Path.GetFullPath(path).Split('/', StringSplitOptions.RemoveEmptyEntries);
             for (var i = 0; i < parts.Length; i++)
             {
-                var next = OpenAt(current, parts[i], i < parts.Length - 1 || directory);
+                var next = OpenAt(current, parts[i], i < parts.Length - 1 || directory, identityOnly);
                 current.Dispose();
                 current = next;
             }
@@ -130,10 +132,10 @@ internal static class RootHardlinkInspector
         finally { current?.Dispose(); }
     }
 
-    private static SafeFileHandle OpenAt(SafeFileHandle parent, string name, bool directory)
+    private static SafeFileHandle OpenAt(SafeFileHandle parent, string name, bool directory, bool identityOnly = false)
     {
         var handle = new SafeFileHandle((IntPtr)NativeOpenAt(parent.DangerousGetHandle().ToInt32(), name,
-            0x20000 | 0x80000 | (directory ? 0x10000 : 0x200000)), true);
+            0x20000 | 0x80000 | (directory ? 0x10000 : 0) | (identityOnly || !directory ? OpenIdentityOnly : 0)), true);
         if (!handle.IsInvalid) return handle;
         handle.Dispose();
         throw new IOException("A file or directory is missing, inaccessible, or a symbolic link.");

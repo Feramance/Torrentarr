@@ -96,6 +96,48 @@ public sealed class DatabaseHealthServiceTests : IDisposable
         finally { directory.Delete(recursive: true); }
     }
 
+    [SkippableFact]
+    public async Task BackupToSameNameInSearchableButUnlistableDirectories()
+    {
+        if (!OperatingSystem.IsLinux()) { Skip.If(true, "Requires Linux directory search permissions."); return; }
+        Skip.If(Environment.UserName == "root", "Requires a user subject to filesystem permissions.");
+        var scratch = Directory.CreateTempSubdirectory("torrentarr-backup-search-");
+        try
+        {
+            var source = Path.Combine(scratch.FullName, "torrentarr.db");
+            var parent = Directory.CreateDirectory(Path.Combine(scratch.FullName, "unlistable"));
+            var leaf = parent.CreateSubdirectory("destination");
+            var destination = Path.Combine(leaf.FullName, Path.GetFileName(source));
+            await using (var original = new SqliteConnection($"Data Source={source};Pooling=False"))
+            {
+                await original.OpenAsync();
+                await using var insert = original.CreateCommand();
+                insert.CommandText = "CREATE TABLE fixture (value INTEGER); INSERT INTO fixture VALUES (42);";
+                await insert.ExecuteNonQueryAsync();
+            }
+
+            const UnixFileMode searchable = UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            File.SetUnixFileMode(parent.FullName, searchable);
+            File.SetUnixFileMode(leaf.FullName, searchable);
+            try
+            {
+                Assert.Throws<UnauthorizedAccessException>(() => Directory.GetFileSystemEntries(leaf.FullName));
+                Assert.True(await DatabaseHealthService.BackupFileAsync(source, destination, NullLogger.Instance));
+                await using var backup = new SqliteConnection($"Data Source={destination};Mode=ReadOnly;Pooling=False");
+                await backup.OpenAsync();
+                await using var query = backup.CreateCommand();
+                query.CommandText = "SELECT value FROM fixture";
+                Assert.Equal(42L, await query.ExecuteScalarAsync());
+            }
+            finally
+            {
+                File.SetUnixFileMode(leaf.FullName, searchable | UnixFileMode.UserRead);
+                File.SetUnixFileMode(parent.FullName, searchable | UnixFileMode.UserRead);
+            }
+        }
+        finally { scratch.Delete(recursive: true); }
+    }
+
     [Theory]
     [InlineData("-wal")]
     [InlineData("-shm")]
