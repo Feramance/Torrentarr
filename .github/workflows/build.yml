@@ -151,6 +151,34 @@ jobs:
     - name: Run Docker permission smoke test
       run: bash scripts/smoke-docker-permissions.sh
 
+  docker-permissions-arm64:
+    name: Docker permission smoke test (ARM64)
+    runs-on: ubuntu-24.04-arm
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+      with:
+        repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
+        ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('refs/heads/{0}', github.event.repository.default_branch) || github.sha) }}
+        persist-credentials: false
+
+    - name: Run native ARM64 Docker permission smoke test
+      env:
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        test "$RUNNER_ARCH_NAME" = ARM64
+        test "$(uname -m)" = aarch64
+        case "$(docker info --format '{{.OSType}}/{{.Architecture}}')" in
+          linux/aarch64|linux/arm64) ;;
+          *) echo "Docker daemon is not native Linux ARM64" >&2; exit 1 ;;
+        esac
+        image=torrentarr:permission-smoke
+        docker build --platform linux/arm64 --tag "$image" .
+        test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/arm64
+        TORRENTARR_SMOKE_SKIP_BUILD=1 bash scripts/smoke-docker-permissions.sh "$image"
+
   docker-nightly:
     name: Build and push Docker image (nightly)
     needs: [build, docker-permissions]
