@@ -362,6 +362,44 @@ public sealed class ReauditRegressionTests
     }
 
     [Theory]
+    [InlineData(false, false, 0, 1, 1)]
+    [InlineData(true, false, 0, 0, 0)]
+    [InlineData(false, true, 0, 0, 0)]
+    [InlineData(false, false, 500, 0, 0)]
+    public async Task SonarrDownloadedEpisodeRowsAreOneBlocklistAction(bool otherPath, bool pathChanged, int failureStatus, int expectedDeletes, int expectedRetries)
+    {
+        using var stub = new ArrStub { ExtraQueueId = 2, ExtraOutputPath = otherPath ? "/downloads/other" : null, ClearDownloadOnDelete = true, FailedRow = failureStatus == 0 ? null : 1, FailureStatus = failureStatus };
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances["Arr"] = Config("sonarr", stub.Url);
+        cfg.TorrentClients["owner"] = new() { Host = "http://owner.example" };
+        var torrent = new TorrentInfo { Hash = "ABC", ClientInstanceId = "owner", Category = "media", AddedOn = 42, ContentPath = "/downloads/current" };
+        TorrentInfo? current = torrent;
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(() => current);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
+        await using (var db = new TorrentarrDbContext(options))
+        {
+            await db.Database.EnsureCreatedAsync();
+            var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
+            await imports.PreparePostImportBlocklistAsync(torrent, "media");
+            if (pathChanged) stub.ExtraOutputPath = "/downloads/other";
+            current = null;
+            await imports.ProcessStalledBlocklistAsync(torrent, "media", removed: true);
+            var retries = await db.SonarrSearchRetries.ToListAsync();
+            retries.Should().HaveCount(expectedRetries);
+            if (expectedRetries > 0)
+                Newtonsoft.Json.JsonConvert.DeserializeObject<SearchCandidate[]>(retries.Single().CandidatesJson)!
+                    .Select(candidate => candidate.ArrId).Should().BeEquivalentTo([42, 43]);
+        }
+
+        stub.Deletes.Should().Be(expectedDeletes);
+    }
+
+    [Theory]
     [InlineData(400, true)]
     [InlineData(500, false)]
     public async Task StalledBlocklistKeepsConfirmedRowsAndHoldsUncertainResponses(int failureStatus, bool canRetry)
@@ -835,6 +873,7 @@ public sealed class ReauditRegressionTests
     {
         private readonly HttpListener _listener = new(); private readonly Task _loop;
         public string Url { get; }
+        public bool ClearDownloadOnDelete { get; set; }
         public bool RejectSearch { get; set; }
         public bool RejectCapacity { get; set; }
         public int? FailedRow { get; set; }
@@ -869,7 +908,7 @@ public sealed class ReauditRegressionTests
                                 movieId = id == ExtraQueueId && ExtraOutputPath != null ? 43 : 42,
                                 albumId = 42,
                                 bookId = 42,
-                                episodeIds = new[] { 42 },
+                                episodeId = ClearDownloadOnDelete && id == ExtraQueueId ? 43 : 42,
                                 seriesId = 7
                             }).ToArray();
                         body = System.Text.Json.JsonSerializer.Serialize(new { page = 1, pageSize = 1000, totalRecords = records.Length, records });
@@ -883,6 +922,7 @@ public sealed class ReauditRegressionTests
                         {
                             Deletes++;
                             SuccessfulRows.Add(id);
+                            if (ClearDownloadOnDelete && ExtraQueueId is int sibling) SuccessfulRows.Add(sibling);
                         }
                         body = "{}";
                     }

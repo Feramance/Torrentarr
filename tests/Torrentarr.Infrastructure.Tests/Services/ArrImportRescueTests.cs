@@ -722,6 +722,29 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     }
 
     [Theory]
+    [InlineData(false, 1, 1)]
+    [InlineData(true, 0, 0)]
+    public async Task ParkingSonarrBlocklistsOneDownloadWithMultipleEpisodeRows(bool otherPath, int deletes, int retries)
+    {
+        EnableParking();
+        _config.ArrInstances["Radarr-Movies"].Type = "sonarr";
+        _queue[0]!["seriesId"] = 10;
+        _queue[0]!["episodeId"] = 42;
+        var sibling = _queue[0]!.DeepClone();
+        sibling["id"] = 8;
+        sibling["episodeId"] = 43;
+        if (otherPath) sibling["outputPath"] = "/another-client/Movie";
+        _queue.Add(sibling);
+
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+
+        _torrent.Category.Should().Be(otherPath ? "movies" : "parked");
+        _queueDeletes.Should().HaveCount(deletes);
+        (await _db.SonarrSearchRetries.CountAsync()).Should().Be(retries);
+        _client.Verify(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData(true)]
     public async Task ParkingHoldsWhenAutomaticManagementIsUnknownOrEnabled(bool? automatic)

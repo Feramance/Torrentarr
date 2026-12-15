@@ -299,7 +299,10 @@ public partial class ArrImportService
             }
             if (receipt.Blocklist)
             {
-                receipt = receipt with { ConfirmedQueueIds = [.. receipt.ConfirmedQueueIds ?? [], rowId] };
+                receipt = receipt with
+                {
+                    ConfirmedQueueIds = ConfirmBlocklistRows(queue, matches, receipt.ConfirmedQueueIds ?? [])
+                };
                 var confirmed = JsonConvert.SerializeObject(receipt);
                 if (!await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw, confirmed)) return;
                 raw = confirmed;
