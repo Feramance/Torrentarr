@@ -7,7 +7,9 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
+using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
 
@@ -36,6 +38,47 @@ public class SeedingServiceTests
         registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns(client.Object);
         return new SeedingService(NullLogger<SeedingService>.Instance, dbContext, config ?? new TorrentarrConfig(), registry.Object, stalled);
 
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TrackerActionsNeverMutateOnTimeoutAndWorkerReportsTheFailure(bool workerPass)
+    {
+        var (service, client) = SetupTrackerInventoryRace();
+        var timeout = new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent trackers", "timeout"));
+        client.Setup(c => c.GetTorrentTrackersAsync("first", It.IsAny<CancellationToken>())).ThrowsAsync(timeout);
+        using var pass = workerPass ? new QBittorrentClient.TrackerReadPass() : null;
+        var torrent = new TorrentInfo { QBitInstanceName = "client", Hash = "first", Progress = 0.5 };
+        if (workerPass)
+            (await FluentActions.Awaiting(() => service.ApplyTrackerActionsForTorrentAsync(torrent)).Should().ThrowAsync<HttpRequestException>())
+                .Which.Should().BeSameAs(timeout);
+        else
+            await service.ApplyTrackerActionsForTorrentAsync(torrent);
+
+        client.Verify(c => c.GetTorrentTrackersAsync("first", It.IsAny<CancellationToken>()), Times.Exactly(workerPass ? 1 : 2));
+        client.Verify(c => c.SetSuperSeedingAsync(It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Fact]
+    public async Task TrackerDeadlineDoesNotFallBackToGenericSeedingLimits()
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { CategorySeeding = new() { DownloadRateLimitPerTorrent = 123 } };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        var timeout = new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent trackers", "timeout"));
+        client.Setup(c => c.GetTorrentTrackersAsync("fixture", It.IsAny<CancellationToken>())).ThrowsAsync(timeout);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
+
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Hash = "fixture", IsPrivate = true };
+        (await FluentActions.Awaiting(() => service.ApplySeedingLimitsAsync(torrent)).Should().ThrowAsync<HttpRequestException>())
+            .Which.Should().BeSameAs(timeout);
+        client.Verify(c => c.SetDownloadLimitAsync("fixture", It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never());
     }
 
     [Fact]
@@ -96,6 +139,7 @@ public class SeedingServiceTests
         client.Setup(c => c.GetTorrentTrackersAsync("second", It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
         var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
         return (new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object), client);
     }

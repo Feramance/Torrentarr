@@ -9,6 +9,119 @@ namespace Torrentarr.Infrastructure.Tests.ApiClients;
 
 public sealed class QBittorrentInventoryResponseTests
 {
+    private const string TargetHash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    [Theory]
+    [InlineData(200, "null")]
+    [InlineData(200, "[{}]")]
+    [InlineData(200, "[null]")]
+    [InlineData(200, "[{\"hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]")]
+    [InlineData(404, "proxy response")]
+    public Task TargetedInventoryDoesNotReportAbsenceForUnreliableResponses(int status, string body) =>
+        Request(status, body, "targeted", async action =>
+            await FluentActions.Awaiting(action).Should().ThrowAsync<HttpRequestException>());
+
+    [Fact]
+    public Task TargetedInventoryAcceptsAnExplicitEmptyArray() =>
+        Request(200, "[]", "targeted", async action => await action());
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task TrackerReadDistinguishesItsOwnDeadlineFromCallerCancellation(bool callerCancels, bool renewSession)
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var caller = CancellationTokenSource.CreateLinkedTokenSource(safety.Token);
+        var clock = new TrackerReadClock();
+        using var client = new QBittorrentClient("127.0.0.1", port, "user", "password") { Clock = clock };
+        var read = client.GetTorrentTrackersAsync("fixture", caller.Token);
+        var pending = await listener.GetContextAsync().WaitAsync(safety.Token);
+        if (renewSession)
+        {
+            pending.Response.StatusCode = 403;
+            pending.Response.ContentLength64 = 0;
+            pending.Response.Close();
+            pending = await listener.GetContextAsync().WaitAsync(safety.Token);
+            pending.Request.Url!.AbsolutePath.Should().Be("/api/v2/auth/login");
+        }
+        try
+        {
+            if (callerCancels)
+            {
+                caller.Cancel();
+                (await FluentActions.Awaiting(() => read).Should().ThrowAsync<OperationCanceledException>())
+                    .Which.CancellationToken.Should().Be(caller.Token);
+            }
+            else
+            {
+                clock.Expire();
+                var error = (await FluentActions.Awaiting(() => read).Should().ThrowAsync<HttpRequestException>()).Which;
+                error.Should().BeAssignableTo<Torrentarr.Core.Services.IFailureDiagnostic>()
+                    .Which.Diagnosis.Cause.Should().Be("timeout");
+                caller.IsCancellationRequested.Should().BeFalse();
+            }
+        }
+        finally { pending.Response.Abort(); }
+    }
+
+    [Fact]
+    public async Task TrackerDeadlineDefersOnlyThatClientUntilTheNextPass()
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var clock = new TrackerReadClock();
+        using var slow = new QBittorrentClient("127.0.0.1", port, "user", "password", instanceId: "slow") { Clock = clock };
+        using var healthy = new QBittorrentClient("127.0.0.1", port, "user", "password", instanceId: "healthy");
+        async Task ReplyAsync(string hash, QBittorrentClient client)
+        {
+            var reading = client.GetTorrentTrackersAsync(hash, safety.Token);
+            var request = await listener.GetContextAsync().WaitAsync(safety.Token);
+            request.Request.QueryString["hash"].Should().Be(hash);
+            await request.Response.OutputStream.WriteAsync("[]"u8.ToArray(), safety.Token);
+            request.Response.Close();
+            (await reading).Should().BeEmpty();
+        }
+
+        using (new QBittorrentClient.TrackerReadPass())
+        {
+            var first = slow.GetTorrentTrackersAsync("first", safety.Token);
+            var pending = await listener.GetContextAsync().WaitAsync(safety.Token);
+            try
+            {
+                clock.Expire();
+                await FluentActions.Awaiting(() => first).Should().ThrowAsync<HttpRequestException>();
+                await FluentActions.Awaiting(() => slow.GetTorrentTrackersAsync("skip-this", safety.Token))
+                    .Should().ThrowAsync<HttpRequestException>();
+                await ReplyAsync("sibling", healthy);
+            }
+            finally { pending.Response.Abort(); }
+        }
+        using (new QBittorrentClient.TrackerReadPass())
+            await ReplyAsync("fresh-next-pass", slow);
+    }
+
+    private sealed class TrackerReadClock : TimeProvider
+    {
+        private TimerCallback? _callback;
+        private object? _state;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            dueTime.Should().Be(TimeSpan.FromSeconds(20));
+            _callback = callback;
+            _state = state;
+            return TimeProvider.System.CreateTimer(callback, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
+
+        public void Expire()
+        {
+            _callback.Should().NotBeNull("the tracker operation should have its own deadline");
+            _callback!(_state);
+        }
+    }
+
     [Theory]
     [InlineData(200, true)]
     [InlineData(400, false)]
@@ -125,6 +238,7 @@ public sealed class QBittorrentInventoryResponseTests
     [InlineData(403, "", "files")]
     [InlineData(503, "secret-response", "files")]
     [InlineData(403, "", "trackers")]
+    [InlineData(404, "proxy-response", "trackers")]
     [InlineData(200, "null", "torrents")]
     [InlineData(200, "{}", "files")]
     [InlineData(200, "invalid", "trackers")]
@@ -224,6 +338,11 @@ public sealed class QBittorrentInventoryResponseTests
                 {
                     var request = await listener.GetContextAsync().WaitAsync(cancellation.Token);
                     Interlocked.Increment(ref requests);
+                    if (operation == "targeted")
+                    {
+                        request.Request.Url!.AbsolutePath.Should().Be("/api/v2/torrents/info");
+                        request.Request.QueryString["hashes"].Should().Be(TargetHash);
+                    }
                     if (operation == "alternate-speed")
                         request.Request.Url!.AbsolutePath.Should().Be("/api/v2/transfer/speedLimitsMode");
                     if (operation == "bypass")
@@ -258,6 +377,8 @@ public sealed class QBittorrentInventoryResponseTests
             "version" => async () => { await client.GetVersionAsync(); }
             ,
             "files" => async () => { (await client.GetTorrentFilesAsync("abc")).Should().BeEmpty(); }
+            ,
+            "targeted" => async () => { (await client.GetTorrentAsync(TargetHash)).Should().BeNull(); }
             ,
             "trackers" => async () => { (await client.GetTorrentTrackersAsync("abc")).Should().BeEmpty(); }
             ,

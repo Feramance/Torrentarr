@@ -3,6 +3,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Database.Models;
 using Microsoft.EntityFrameworkCore;
@@ -236,6 +237,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             throw new TorrentProcessingUnavailableException("No connected torrent client is available for the requested scan.");
         try
         {
+            using var trackerReads = new QBittorrentClient.TrackerReadPass();
             // Ensure tags exist on all clients (skip in Tagless mode — §1.6)
             if (!_config.Settings.Tagless)
             {
@@ -531,7 +533,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
         else if (result.Deferred)
         {
-            _logger.LogInformation("Import deferred for torrent {Hash}: {Message}", hash, result.Message);
+            _logger.Log(result.RoutineDeferral ? LogLevel.Debug : LogLevel.Information,
+                "Import deferred for torrent {Hash}: {Message}", hash, result.Message);
         }
         else
         {

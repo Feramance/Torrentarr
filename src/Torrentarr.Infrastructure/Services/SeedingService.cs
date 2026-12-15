@@ -338,7 +338,7 @@ public class SeedingService : ISeedingService
             var torrentTrackers = await client.GetTorrentTrackersAsync(torrent.Hash, cancellationToken);
             return SelectTrackerConfig(trackers, torrentTrackers);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException && ex is not HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound })
+        catch (Exception ex) when (ex is not OperationCanceledException && !QBittorrentClient.IsTrackerReadTimeout(ex) && ex is not HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound })
         {
             _logger.LogWarning(ex, "Error getting tracker config for torrent {Hash}", torrent.Hash);
             return null;
@@ -1247,7 +1247,7 @@ public class SeedingService : ISeedingService
             {
                 trackerEvidence = await client.GetTorrentTrackersAsync(torrent.Hash, cancellationToken);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException && !QBittorrentClient.IsTrackerReadTimeout(ex))
             {
                 _logger.LogWarning(ex, "Error getting tracker evidence for torrent {Hash}", torrent.Hash);
             }
@@ -1428,7 +1428,7 @@ public class SeedingService : ISeedingService
         {
             await ApplyTrackerActionsAsync(client, torrent, cancellationToken);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException && !QBittorrentClient.IsTrackerReadTimeout(ex, duringPassOnly: true))
         {
             _logger.LogError(ex, "Error applying tracker actions for {Hash}", torrent.Hash);
         }
@@ -1438,7 +1438,7 @@ public class SeedingService : ISeedingService
             await ProcessTrackerMessagesAsync(client, torrent, cancellationToken);
         }
         catch (SqliteWriteBusyException) { }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException && !QBittorrentClient.IsTrackerReadTimeout(ex, duringPassOnly: true))
         {
             _logger.LogError(ex, "Error processing tracker messages for {Hash}", torrent.Hash);
         }

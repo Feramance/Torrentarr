@@ -2451,6 +2451,23 @@ class ProcessOrchestratorService : BackgroundService
         });
     }
 
+    internal static async Task<List<TorrentTracker>?> ReadTrackersForSortAsync(
+        ITorrentClient client, string hash, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await client.GetTorrentTrackersAsync(hash, cancellationToken);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            // A proxy can also return 404. Only skip after a successful lookup confirms removal.
+            var torrent = await client.GetTorrentAsync(hash, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (torrent == null) return null;
+            throw;
+        }
+    }
+
     /// <summary>
     /// qBitrr <c>Arr._sort_torrents_by_tracker_priority</c> when <c>categories</c> is set (TorrentPolicyManager).
     /// </summary>
@@ -2484,7 +2501,8 @@ class ProcessOrchestratorService : BackgroundService
                 {
                     var rules = TrackerRules.ForTorrent(_config, torrent).Where(rule => rule.SortTorrents).ToList();
                     if (rules.Count == 0) continue;
-                    var announces = await client.GetTorrentTrackersAsync(torrent.Hash, cancellationToken);
+                    var announces = await ReadTrackersForSortAsync(client, torrent.Hash, cancellationToken);
+                    if (announces == null) continue;
                     var tags = torrent.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                         .ToHashSet(StringComparer.OrdinalIgnoreCase);
                     var priorities = rules.Where(rule => SeedingService.MatchesTracker(rule, announces) ||

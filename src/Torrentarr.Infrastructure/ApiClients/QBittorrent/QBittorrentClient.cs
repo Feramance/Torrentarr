@@ -6,6 +6,7 @@ using RestSharp;
 using Torrentarr.Infrastructure.Http;
 using Torrentarr.Core.Services;
 using System.Net;
+using System.Collections.Concurrent;
 
 namespace Torrentarr.Infrastructure.ApiClients.QBittorrent;
 
@@ -299,7 +300,11 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         AddAuthCookie(request);
         var response = await ExecuteAuthenticatedAsync(request, ct);
         ct.ThrowIfCancellationRequested();
-        return ReadInventoryList<TorrentInfo>(response).SingleOrDefault(torrent => torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+        var inventory = ReadInventoryList<TorrentInfo>(response);
+        if (inventory.Count == 0) return null;
+        if (inventory.Count == 1 && string.Equals(inventory[0]?.Hash, hash, StringComparison.OrdinalIgnoreCase))
+            return inventory[0];
+        throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent by hash", "malformed-response"));
     }
 
     /// <summary>
@@ -487,20 +492,59 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         return ReadInventoryList<string>(response);
     }
 
+    private static readonly AsyncLocal<TrackerReadPass?> CurrentTrackerReadPass = new();
+
+    internal sealed class TrackerReadPass : IDisposable
+    {
+        private readonly TrackerReadPass? _previous = CurrentTrackerReadPass.Value;
+        private readonly ConcurrentDictionary<string, byte> _timedOutClients = new(StringComparer.OrdinalIgnoreCase);
+
+        internal TrackerReadPass() => CurrentTrackerReadPass.Value = this;
+
+        internal bool IsDeferred(string clientId) => _timedOutClients.ContainsKey(clientId);
+        internal void Defer(string clientId) => _timedOutClients.TryAdd(clientId, 0);
+
+        public void Dispose() => CurrentTrackerReadPass.Value = _previous;
+    }
+
     /// <summary>
-    /// Get torrent trackers
+    /// Get torrent trackers using one budget across retries and any session renewal.
     /// </summary>
     public async Task<List<TorrentTracker>> GetTorrentTrackersAsync(string hash, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+        var pass = CurrentTrackerReadPass.Value;
+        if (pass?.IsDeferred(Identity.InstanceId) == true)
+            throw TrackerReadTimeout("deferred after an earlier tracker deadline in this scan");
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20), Clock);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
         var request = new RestRequest("api/v2/torrents/trackers", Method.Get);
         AddAuthCookie(request);
         request.AddQueryParameter("hash", hash);
 
-        var response = await ExecuteAuthenticatedAsync(request, ct);
-        ct.ThrowIfCancellationRequested();
-
-        return ReadInventoryList<TorrentTracker>(response);
+        try
+        {
+            var response = await ExecuteAuthenticatedAsync(request, linked.Token);
+            linked.Token.ThrowIfCancellationRequested();
+            return ReadInventoryList<TorrentTracker>(response);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException ||
+            ex is MutationNotDispatchedException && linked.IsCancellationRequested)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!deadline.IsCancellationRequested) throw;
+            pass?.Defer(Identity.InstanceId);
+            throw TrackerReadTimeout("tracker read deadline expired");
+        }
     }
+
+    internal static bool IsTrackerReadTimeout(Exception error, bool duringPassOnly = false) =>
+        (!duringPassOnly || CurrentTrackerReadPass.Value != null) &&
+        error is IFailureDiagnostic { Diagnosis: { Operation: "read torrent trackers", Cause: "timeout" } };
+
+    private static DependencyHttpException TrackerReadTimeout(string transport) =>
+        new(FailureDiagnostics.Create("qBittorrent", "read torrent trackers", "timeout", transport: transport));
 
     /// <summary>
     /// Get torrent properties

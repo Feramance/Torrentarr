@@ -157,6 +157,43 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task RoutineImportDeferralsKeepCooldownAndRecheckChangedEvidence()
+    {
+        var service = Service();
+        var initial = await service.TriggerImportAsync(_torrent, "media");
+        initial.Deferred.Should().BeTrue();
+        initial.RoutineDeferral.Should().BeFalse();
+        var checkedAt = Receipt().CheckedAt;
+        var reads = _reads.Count;
+        Advance(899);
+
+        (await service.TriggerImportAsync(_torrent, "media")).RoutineDeferral.Should().BeTrue();
+        _reads.Count.Should().Be(reads);
+        Receipt().CheckedAt.Should().Be(checkedAt);
+        _posts.Should().BeEmpty();
+
+        Advance(1);
+        var unchanged = await service.TriggerImportAsync(_torrent, "media");
+        unchanged.Deferred.Should().BeTrue();
+        unchanged.RoutineDeferral.Should().BeTrue();
+        _reads.Count.Should().BeGreaterThan(reads);
+        Receipt().CheckedAt.Should().Be(checkedAt + 900);
+
+        AddEpisode("new.mkv", [1], 1000);
+        Advance();
+        var submitted = await service.TriggerImportAsync(_torrent, "media");
+        submitted.Success.Should().BeTrue();
+        submitted.RoutineDeferral.Should().BeFalse();
+        _posts.Should().ContainSingle();
+
+        Advance();
+        var pending = await service.TriggerImportAsync(_torrent, "media");
+        pending.Deferred.Should().BeTrue();
+        pending.RoutineDeferral.Should().BeFalse();
+        _posts.Should().ContainSingle();
+    }
+
+    [Fact]
     public async Task MissingMediaImportsWithoutReplacementScores()
     {
         AddEpisode("episode.mkv", [1], null);

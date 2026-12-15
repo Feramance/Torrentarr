@@ -100,8 +100,6 @@ public partial class ArrImportService
         var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr))
             return new() { Message = $"No Arr instance configured for category {category}" };
-        using var activityClient = ArrActivityTracking.ForClient(torrent.ClientInstanceId);
-        using var activity = ArrActivityTracking.Begin(_dbContext, _logger, instance, arr, "import", torrent.Hash);
         var key = ImportPlanReceipt.Key(torrent);
         var previous = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefaultAsync(cancellationToken);
         ImportPlanReceipt? receipt = null;
@@ -117,11 +115,13 @@ public partial class ArrImportService
             var same = receipt != null && receipt.AddedOn == torrent.AddedOn && receipt.Server == ArrActivityTracking.ServerKey(arr)
                 && receipt.Instance == instance && ClientPathKey(receipt.ContentPath) == ClientPathKey(torrent.ContentPath)
                 && ClientPathKey(receipt.SavePath) == ClientPathKey(torrent.SavePath);
-            if (same && now - receipt!.CheckedAt < 900) return Held("Import eligibility is cooling down.");
+            if (same && now - receipt!.CheckedAt < 900) return Held("Import eligibility is cooling down.", routine: true);
             if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, torrent) || torrent.AddedOn <= 0
                 || torrent.Progress < 1 || torrent.AmountLeft != 0 || torrent.CompletionOn <= 0
                 || now - torrent.CompletionOn < 60 || !TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State))
                 return Held("Import requires an owned, completed and stable torrent.");
+            using var activityClient = ArrActivityTracking.ForClient(torrent.ClientInstanceId);
+            using var activity = ArrActivityTracking.Begin(_dbContext, _logger, instance, arr, "import", torrent.Hash);
             using var timeout = _config.BeginCycle(cancellationToken, TimeSpan.FromSeconds(60));
             var ct = timeout.Token;
             using var client = ArrImportClient.Create(arr);
@@ -197,9 +197,10 @@ public partial class ArrImportService
             SetPlanState(next);
             await ObserveAsync("preflight", category, torrent.Hash, true, ct);
             if (!await StoreImportPlanAsync(key, next, previous, ct)) return Held("Another observer owns this import decision.");
-            if (receipt == null || receipt.State != next.State || JsonConvert.SerializeObject(receipt.Files) != JsonConvert.SerializeObject(next.Files))
+            var changed = receipt == null || receipt.State != next.State || JsonConvert.SerializeObject(receipt.Files) != JsonConvert.SerializeObject(next.Files);
+            if (changed)
                 await RecordImportPlanAsync(torrent, next, next.State);
-            if (ready.Length == 0) return Held("No new eligible files: " + string.Join("; ", next.Files.Select(file => file.Reason).Where(reason => reason.Length > 0).Distinct()));
+            if (ready.Length == 0) return Held("No new eligible files: " + string.Join("; ", next.Files.Select(file => file.Reason).Where(reason => reason.Length > 0).Distinct()), routine: same && !changed);
             // Claim first, then POST once. A definitive rejection releases only this submission's claim.
             var claimed = JsonConvert.SerializeObject(next);
             int commandId;
@@ -266,7 +267,7 @@ public partial class ArrImportService
         }
     }
 
-    private static ImportResult Held(string reason) => new() { Deferred = true, Message = reason };
+    private static ImportResult Held(string reason, bool routine = false) => new() { Deferred = true, RoutineDeferral = routine, Message = reason };
 
     private async Task<bool> StoreImportPlanAsync(string key, ImportPlanReceipt receipt, string? previous, CancellationToken ct)
     {
