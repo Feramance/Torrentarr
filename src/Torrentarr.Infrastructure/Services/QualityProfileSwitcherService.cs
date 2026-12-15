@@ -10,7 +10,8 @@ namespace Torrentarr.Infrastructure.Services;
 
 /// <summary>Records profile recovery intent before changing Arr; never overwrites an unrelated profile.</summary>
 public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService> logger, TorrentarrDbContext db,
-    DatabaseRestartCoordinator restartCoordinator, IOperationalIssueReporter? issues = null)
+    DatabaseRestartCoordinator restartCoordinator, IOperationalIssueReporter? issues = null,
+    LidarrProfileTransitions? lidarrTransitions = null, TorrentarrConfig? runtimeConfig = null)
 {
     public Task ForceResetAllTempProfilesAsync(string instanceName, ArrInstanceConfig config, CancellationToken ct = default)
         => config.Search.ForceResetTempProfiles ? RunAsync(instanceName, config, null, null, ct) : Task.CompletedTask;
@@ -58,7 +59,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                     var l = new LidarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
                     return await ProcessAsync<ArtistFilesModel>(instance, config, candidates?.Where(c => c.ArtistId.HasValue).Select(c => c.ArtistId!.Value).ToHashSet(), cutoff,
                         async id => (await l.GetArtistAsync(id, ct))?.QualityProfileId,
-                        id => l.GetQualityProfilesAsync(ct), (id, profile, expected) => l.UpdateArtistQualityProfileAsync(id, profile, ct, expected), ct);
+                        id => l.GetQualityProfilesAsync(ct), (id, profile, expected) => UpdateLidarrAsync(l, instance, id, expected, profile, ct), ct);
                 case "readarr":
                     var b = new ReadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
                     return await ProcessAsync<AuthorFilesModel>(instance, config, candidates?.Where(c => c.AuthorId.HasValue).Select(c => c.AuthorId!.Value).ToHashSet(), cutoff,
@@ -74,6 +75,45 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             if (issues != null) await issues.ReportAsync(Issue(instance, subject, failureSubject).WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "Arr", "quality profile"), ct);
             return false;
         }
+    }
+
+    private async Task<bool> UpdateLidarrAsync(LidarrClient client, string instance, int artist, int before, int after,
+        CancellationToken ct)
+    {
+        var revision = runtimeConfig?.GetComponentRevision(instance);
+        HashSet<(int Id, string ForeignId)>? inherited = null;
+        if (lidarrTransitions != null && revision is { } current)
+        {
+            // Supersede any old observation before a new remote attempt.
+            lidarrTransitions.Discard(instance, artist);
+            if (before != after && runtimeConfig!.GetLatestComponentRevision(instance) == current)
+            {
+                try
+                {
+                    using var probe = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    probe.CancelAfter(TimeSpan.FromSeconds(5));
+                    var albums = await client.GetAlbumsAsync(artist, probe.Token);
+                    if (albums.Count is > 0 and <= 256
+                        && albums.All(a => a is { Id: > 0 } && a.ArtistId == artist
+                            && a.Artist?.Id == artist && a.Artist.QualityProfileId == before && !string.IsNullOrWhiteSpace(a.ForeignAlbumId))
+                        && albums.Select(a => a.Id).Distinct().Count() == albums.Count
+                        && albums.Select(a => a.ForeignAlbumId).Distinct(StringComparer.Ordinal).Count() == albums.Count)
+                        inherited = albums.Where(a => a.QualityProfileId == null).Select(a => (a.Id, a.ForeignAlbumId)).ToHashSet();
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    logger.LogDebug(ex, "Lidarr album inheritance is unknown for {Instance}/{Artist}", instance, artist);
+                }
+            }
+        }
+
+        ct.ThrowIfCancellationRequested();
+        // Do not replay a possibly accepted PUT without the outer retry's fresh expected-profile read.
+        var acknowledged = await client.UpdateArtistQualityProfileAsync(artist, after, ct, before, singleSubmission: lidarrTransitions != null);
+        if (acknowledged && inherited is { Count: > 0 } && revision is { } observed
+            && runtimeConfig!.GetLatestComponentRevision(instance) == observed)
+            lidarrTransitions!.Remember(instance, artist, new(observed, before, after, inherited, System.Diagnostics.Stopwatch.GetTimestamp()));
+        return acknowledged;
     }
 
     // All four catalog owners use the same mapped recovery columns and failure rules.

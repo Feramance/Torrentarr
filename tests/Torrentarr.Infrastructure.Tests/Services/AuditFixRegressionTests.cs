@@ -84,6 +84,119 @@ public sealed class AuditFixRegressionTests
     }
 
     [Fact]
+    public void LidarrReceiptIsOneShotAndScopedToExactRevision()
+    {
+        var transitions = new LidarrProfileTransitions();
+        var receipt = new LidarrProfileTransitions.Receipt(42, 7, 99, [(101, "album")], System.Diagnostics.Stopwatch.GetTimestamp());
+        transitions.Remember("Arr", 17, receipt);
+        transitions.Take("Other", 17, 42).Should().BeNull();
+        transitions.Take("Arr", 18, 42).Should().BeNull();
+        transitions.Take("Arr", 17, 42).Should().BeSameAs(receipt);
+        transitions.Take("Arr", 17, 42).Should().BeNull();
+        transitions.Remember("Arr", 17, receipt);
+        transitions.Take("Arr", 17, 43).Should().BeNull();
+        transitions.Take("Arr", 17, 42).Should().BeNull();
+        transitions.Remember("Arr", 17, receipt with { RecordedAt = receipt.RecordedAt - 601 * System.Diagnostics.Stopwatch.Frequency });
+        transitions.Take("Arr", 17, 42).Should().BeNull();
+        transitions.Remember("Arr", 17, receipt);
+        transitions.TakeForCatalog("Arr", 42).Should().ContainKey(17);
+        transitions.Take("Arr", 17, 42).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("accepted", true)]
+    [InlineData("rejected", false)]
+    [InlineData("no receipt after restart", false)]
+    [InlineData("uncertain", false)]
+    [InlineData("duplicate snapshot", false)]
+    [InlineData("no-op alignment", false)]
+    public async Task LidarrParentAckRetainsOnlyUnchangedInheritedAlbumProgress(string scenario, bool preserve)
+    {
+        using var stub = new ArrStub("lidarr");
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        var cfg = Config("lidarr", stub.Url);
+        cfg.Category = "media";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Arr"] = cfg;
+        var transitions = new LidarrProfileTransitions();
+        ArrSyncService Sync(TorrentarrDbContext db, LidarrProfileTransitions? evidence) =>
+            new(NullLogger<ArrSyncService>.Instance, config, db, new(), null, null, lidarrTransitions: evidence);
+        QualityProfileSwitcherService Switcher(TorrentarrDbContext db) =>
+            new(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), lidarrTransitions: transitions, runtimeConfig: config);
+        var candidates = new[] { new SearchCandidate { ArrId = 101, ArtistId = 42, Type = "Album", Reason = "Missing" } };
+        await using (var db = new TorrentarrDbContext(options))
+        {
+            await db.Database.EnsureCreatedAsync();
+            await Sync(db, transitions).SyncAsync("Arr");
+            var albums = await db.Albums.ToListAsync();
+            albums.Should().HaveCount(5);
+            albums.ForEach(a => { a.Searched = true; a.Upgrade = true; });
+            db.Albums.Add(new AlbumFilesModel
+            {
+                ArrInstance = "Unrelated",
+                ArrId = 101,
+                ArtistId = 42,
+                ForeignAlbumId = "album-101",
+                QualityProfileId = 7,
+                Searched = true
+            });
+            if (scenario == "no-op alignment")
+            {
+                var artist = await db.Artists.SingleAsync(a => a.ArrId == 42);
+                artist.OriginalProfileId = 7;
+                artist.CurrentProfileId = 99;
+                stub.Profile = 99;
+            }
+            await db.SaveChangesAsync();
+
+            stub.RejectPut = scenario == "rejected";
+            stub.ApplyWithFailedReceipt = scenario == "uncertain";
+            if (stub.ApplyWithFailedReceipt) cfg.Search.ProfileSwitchRetryAttempts = 2;
+            stub.DuplicateAlbumProbe = scenario == "duplicate snapshot";
+            (await Switcher(db).SwitchToTempProfilesAsync("Arr", cfg, candidates))
+                .Should().Be(scenario is not ("rejected" or "uncertain"));
+            stub.Puts.Should().Be(scenario == "no-op alignment" ? 0 : 1);
+            // After a rejected PUT, another actor selects the same target. It is not our change.
+            if (scenario == "rejected") stub.Profile = 99;
+            stub.ExplicitExternalAlbum = true;
+        }
+
+        await using var later = new TorrentarrDbContext(options);
+        await Sync(later, scenario == "no receipt after restart" ? new() : transitions).SyncAsync("Arr");
+        var rows = await later.Albums.AsNoTracking().Where(a => a.ArrInstance == "Arr").ToDictionaryAsync(a => a.ArrId);
+        rows[101].QualityProfileId.Should().Be(99);
+        rows[101].QualityProfileName.Should().Be("Any");
+        rows[101].Searched.Should().Be(preserve);
+        rows[101].Upgrade.Should().Be(preserve);
+        rows[102].QualityProfileId.Should().Be(7);
+        rows[102].Searched.Should().BeTrue("an unchanged explicit child override is independent of the artist");
+        rows[103].QualityProfileId.Should().Be(99);
+        rows[103].Searched.Should().BeFalse("the fresh child gained an explicit override after the artist snapshot");
+        rows[105].QualityProfileId.Should().Be(99);
+        rows[105].Searched.Should().BeFalse("real non-profile eligibility changed after the receipt");
+        rows[104].QualityProfileId.Should().Be(7);
+        rows[104].Searched.Should().BeTrue("unrelated artist");
+        (await later.Albums.SingleAsync(a => a.ArrInstance == "Unrelated")).Searched.Should().BeTrue();
+
+        if (preserve)
+        {
+            await Switcher(later).ForceResetAllTempProfilesAsync("Arr", cfg);
+            later.ChangeTracker.Clear();
+            await Sync(later, transitions).SyncAsync("Arr");
+            var album = await later.Albums.SingleAsync(a => a.ArrInstance == "Arr" && a.ArrId == 101);
+            album.QualityProfileId.Should().Be(7);
+            album.QualityProfileName.Should().Be("HD");
+            album.Searched.Should().BeTrue();
+            stub.Profile = 99;
+            later.ChangeTracker.Clear();
+            await Sync(later, transitions).SyncAsync("Arr");
+            (await later.Albums.SingleAsync(a => a.ArrInstance == "Arr" && a.ArrId == 101)).Searched.Should().BeFalse("receipt is consumed");
+        }
+    }
+
+    [Fact]
     public async Task OwnedRadarrProfileChangesKeepSearchProgressButExternalChangesInvalidateIt()
     {
         using var stub = new ArrStub("radarr");
@@ -410,6 +523,9 @@ public sealed class AuditFixRegressionTests
         public int Puts;
         public List<string> ProfileAndSearchRequests { get; } = [];
         public bool RejectPut;
+        public bool ApplyWithFailedReceipt;
+        public bool ExplicitExternalAlbum;
+        public bool DuplicateAlbumProbe;
         public int RejectId;
         public bool ChangeOnSecondRead;
         private int _profileReads;
@@ -431,6 +547,30 @@ public sealed class AuditFixRegressionTests
                     var body = path == "/api" ? """{"current":"v3"}""" : path.EndsWith("qualityprofile") ? """[{"id":7,"name":"HD"},{"id":99,"name":"Any"}]"""
                         : path.EndsWith("system/status") ? """{"version":"4.0.0"}"""
                         : $"{{\"id\":{itemId},\"qualityProfileId\":{Profile},\"title\":\"Item\",\"tags\":[3],\"metadataProfileId\":1}}";
+                    if (type == "lidarr" && path.EndsWith("/artist"))
+                        body = JsonSerializer.Serialize(new[] {
+                            new { id = 42, artistName = "Fixture", monitored = true, qualityProfileId = Profile },
+                            new { id = 52, artistName = "Other", monitored = true, qualityProfileId = 7 }
+                        });
+                    if (type == "lidarr" && path.EndsWith("/album"))
+                    {
+                        (int Id, int Artist, int? Explicit)[] templates = [(101, 42, null), (102, 42, 7),
+                            (103, 42, ExplicitExternalAlbum ? 99 : null), (104, 52, null), (105, 42, null)];
+                        var artistFilter = context.Request.QueryString["artistId"];
+                        var selected = templates.Where(a => artistFilter == null || a.Artist.ToString() == artistFilter).ToArray();
+                        if (artistFilter != null && DuplicateAlbumProbe) selected = [.. selected, selected[0]];
+                        body = JsonSerializer.Serialize(selected.Select(a => new
+                        {
+                            id = a.Id,
+                            artistId = a.Artist,
+                            qualityProfileId = a.Explicit,
+                            artist = new { id = a.Artist, qualityProfileId = a.Artist == 42 ? Profile : 7 },
+                            foreignAlbumId = $"album-{a.Id}",
+                            title = $"Fixture {a.Id}",
+                            monitored = a.Id != 105 || !ExplicitExternalAlbum
+                        }));
+                    }
+                    if (type == "lidarr" && path.EndsWith("/track")) body = "[]";
                     if (path.EndsWith("/movie"))
                         body = JsonSerializer.Serialize(new[] { new { id = 42, tmdbId = 42, title = "Fixture movie",
                             year = 2000, monitored = true, qualityProfileId = Profile, hasFile = false, minimumAvailability = "announced" } });
@@ -470,7 +610,12 @@ public sealed class AuditFixRegressionTests
                         using var reader = new StreamReader(context.Request.InputStream);
                         var raw = await reader.ReadToEndAsync();
                         if (RejectPut || RejectId != 0 && path.EndsWith("/" + RejectId)) context.Response.StatusCode = 400;
-                        else { Profile = JsonDocument.Parse(raw).RootElement.GetProperty("qualityProfileId").GetInt32(); body = raw; }
+                        else
+                        {
+                            Profile = JsonDocument.Parse(raw).RootElement.GetProperty("qualityProfileId").GetInt32();
+                            if (ApplyWithFailedReceipt) context.Response.StatusCode = 503;
+                            body = raw;
+                        }
                     }
                     var bytes = Encoding.UTF8.GetBytes(body); context.Response.ContentType = "application/json"; context.Response.ContentLength64 = bytes.Length;
                     await context.Response.OutputStream.WriteAsync(bytes); context.Response.Close();

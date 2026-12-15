@@ -149,8 +149,9 @@ public partial class LidarrClient : IArrActivityClient
     /// Update an artist's quality profile (§1.2 UseTempForMissing), preserving unmapped fields
     /// via a raw JSON round-trip.
     /// </summary>
-    public Task<bool> UpdateArtistQualityProfileAsync(int artistId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null) =>
-        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/artist/{artistId}", qualityProfileId, ct, expectedProfileId);
+    public Task<bool> UpdateArtistQualityProfileAsync(int artistId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null,
+        bool singleSubmission = false) =>
+        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/artist/{artistId}", qualityProfileId, ct, expectedProfileId, singleSubmission);
 
     /// <summary>
     /// Get wanted/missing albums
@@ -460,6 +461,9 @@ public class LidarrAlbum
 
     [JsonProperty("artistId")]
     public int ArtistId { get; set; }
+
+    [JsonProperty("artist")]
+    public LidarrArtist? Artist { get; set; }
 
     [JsonProperty("monitored")]
     public bool Monitored { get; set; }
