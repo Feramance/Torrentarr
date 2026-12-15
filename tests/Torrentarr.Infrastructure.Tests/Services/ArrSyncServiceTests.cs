@@ -352,15 +352,35 @@ public sealed class ArrSyncServiceTests : IDisposable
                 AirDateUtc = DateTime.UtcNow.AddDays(-2)
             });
         }
+        foreach (var (id, season, episode) in new[] { (4, 1, 2), (5, 1, 3), (6, 2, 1) })
+        {
+            _db.Episodes.Add(new EpisodeFilesModel
+            {
+                ArrInstance = "Sonarr",
+                ArrId = id,
+                SeriesId = 1,
+                ArrSeriesId = 1,
+                Monitored = true,
+                SeasonNumber = season,
+                EpisodeNumber = episode,
+                AirDateUtc = DateTime.UtcNow.AddDays(-2)
+            });
+        }
         await _db.SaveChangesAsync();
+        string? endpoint = null;
+        string? incomplete = null;
         using var http = new HttpClient(new OverseerrRequestFetcherTests.StubHandler
         {
             OnSend = req =>
             {
-                req.RequestUri!.AbsolutePath.Should().Be("/api/v1/Request/tvlite");
+                endpoint = req.RequestUri!.AbsolutePath;
+                if (incomplete != null)
+                    return OverseerrRequestFetcherTests.Json(incomplete);
                 return OverseerrRequestFetcherTests.Json("""
-                    [{"tvDbId":1,"childRequests":[{"denied":true},{"approved":true}]},
-                     {"tvDbId":2,"childRequests":[{"approved":false},{"approved":true,"available":true}]},
+                    [{"tvDbId":1,"childRequests":[{"denied":true},{"approved":true,"seasonRequests":[
+                       {"seasonNumber":1,"episodes":[{"episodeNumber":1,"requested":true},{"episodeNumber":3,"available":true}]}]}]},
+                     {"tvDbId":2,"childRequests":[{"approved":false,"seasonRequests":[
+                       {"seasonNumber":1,"episodes":[{"episodeNumber":1,"requested":false}]}]},{"approved":true,"available":true}]},
                      {"tvDbId":3,"childRequests":[{"approved":true,"denied":true}]}]
                     """);
             }
@@ -369,8 +389,27 @@ public sealed class ArrSyncServiceTests : IDisposable
         await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
         var episodes = await _db.Episodes.AsNoTracking().ToListAsync();
         var candidates = SonarrSearchScope.Candidates(episodes, arr.Search, DateTime.UtcNow);
-        candidates.Should().HaveCount(3);
+        candidates.Should().HaveCount(6);
         candidates.Where(c => c.Priority == 0).Select(c => c.ArrId).Should().BeEquivalentTo(Enumerable.Range(1, preferredCount));
+        endpoint.Should().Be("/api/v1/Request/tv");
+
+        foreach (var malformed in new[]
+        {
+            """[{"tvDbId":1,"childRequests":[{"approved":true}]}]""",
+            """[{"tvDbId":0,"childRequests":[]},{"childRequests":[]}]""",
+            """[{"tvDbId":0,"childRequests":[]},{"tvDbId":null,"childRequests":[]}]""",
+            """[{"tvDbId":0,"childRequests":[]},{"tvDbId":"1","childRequests":[]}]"""
+        })
+        {
+            incomplete = malformed;
+            await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
+            (await _db.Episodes.AsNoTracking().Where(e => e.IsRequest).Select(e => e.ArrId).ToListAsync())
+                .Should().BeEquivalentTo(Enumerable.Range(1, preferredCount));
+        }
+
+        incomplete = """[{"tvDbId":0,"childRequests":[]}]""";
+        await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
+        (await _db.Episodes.AsNoTracking().AnyAsync(e => e.IsRequest)).Should().BeFalse();
     }
 
     [Fact]

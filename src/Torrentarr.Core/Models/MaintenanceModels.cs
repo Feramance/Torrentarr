@@ -38,7 +38,8 @@ public enum MaintenanceActionKind
 
 public sealed class MaintenanceAction
 {
-    [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    [Newtonsoft.Json.JsonIgnore]
+    [JsonIgnore]
     public string? ReviewedOrphanIdentity { get; init; }
     public string Id { get; init; } = Guid.NewGuid().ToString("N");
     public MaintenanceActionKind Kind { get; init; }

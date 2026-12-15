@@ -732,6 +732,7 @@ public class ArrSyncService
 
         var requestTmdbIds = new HashSet<int>();
         var requestTvdbIds = new HashSet<int>();
+        var ombiEpisodes = new HashSet<(int TvdbId, int Season, int Episode)>();
 
         var ombiHttp = requestHttp ?? (ombi?.SkipTLSVerify == true ? _skipTlsHttpClient : _sharedHttpClient);
 
@@ -740,24 +741,37 @@ public class ArrSyncService
             try
             {
                 var isMovie = arrConfig.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase);
-                var endpoint = isMovie ? "/api/v1/Request/movie" : "/api/v1/Request/tvlite";
+                var endpoint = isMovie ? "/api/v1/Request/movie" : "/api/v1/Request/tv";
                 using var req = new HttpRequestMessage(HttpMethod.Get, $"{ombi!.OmbiURI.TrimEnd('/')}{endpoint}");
                 req.Headers.Add("ApiKey", ombi.OmbiAPIKey);
                 using var resp = await ombiHttp.SendAsync(req, ct);
                 resp.EnsureSuccessStatusCode();
                 var requests = JArray.Parse(await resp.Content.ReadAsStringAsync(ct));
-                var ids = isMovie ? requestTmdbIds : requestTvdbIds;
                 foreach (var entry in requests)
                 {
                     if (entry is not JObject request)
                         throw new Newtonsoft.Json.JsonException("Ombi response contains an invalid request.");
-                    var eligible = isMovie
-                        ? IsEligibleOmbiRequest(request, ombi.ApprovedOnly)
-                        : (request["childRequests"] as JArray)?.OfType<JObject>()
-                            .Any(child => IsEligibleOmbiRequest(child, ombi.ApprovedOnly)) == true;
-                    var id = request[isMovie ? "theMovieDbId" : "tvDbId"]?.ToObject<int?>() ?? 0;
-                    if (eligible && id > 0)
-                        ids.Add(id);
+                    var id = isMovie ? request["theMovieDbId"]?.ToObject<int?>() ?? 0 : OmbiIndex(request, "tvDbId");
+                    if (id <= 0) continue;
+                    if (isMovie)
+                    {
+                        if (IsEligibleOmbiRequest(request, ombi.ApprovedOnly))
+                            requestTmdbIds.Add(id);
+                        continue;
+                    }
+
+                    foreach (var child in OmbiItems(request, "childRequests").Where(child => IsEligibleOmbiRequest(child, ombi.ApprovedOnly)))
+                        foreach (var season in OmbiItems(child, "seasonRequests"))
+                        {
+                            var seasonNumber = OmbiIndex(season, "seasonNumber");
+                            foreach (var episode in OmbiItems(season, "episodes"))
+                            {
+                                var episodeNumber = OmbiIndex(episode, "episodeNumber");
+                                // Ombi stores selected episodes even before the approval path sets their requested bit.
+                                if (episode["available"]?.ToObject<bool?>() != true)
+                                    ombiEpisodes.Add((id, seasonNumber, episodeNumber));
+                            }
+                        }
                 }
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -804,21 +818,23 @@ public class ArrSyncService
             }
             else if (arrConfig.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase))
             {
-                var requestSeriesIds = await _db.Series
-                    .Where(s => s.ArrInstance == instanceName && requestTvdbIds.Contains(s.TvdbId))
-                    .Select(s => s.EntryId)
-                    .ToHashSetAsync(ct);
+                var seriesTvdbIds = await _db.Series
+                    .Where(s => s.ArrInstance == instanceName)
+                    .ToDictionaryAsync(s => s.EntryId, s => s.TvdbId, ct);
                 var allEps = await _db.Episodes
                     .Where(e => e.ArrInstance == instanceName)
                     .ToListAsync(ct);
+                var markedSeriesIds = new HashSet<int>();
                 foreach (var ep in allEps)
                 {
-                    ep.IsRequest = requestSeriesIds.Contains(ep.SeriesId);
+                    ep.IsRequest = seriesTvdbIds.TryGetValue(ep.SeriesId, out var tvdbId)
+                        && (requestTvdbIds.Contains(tvdbId) || ombiEpisodes.Contains((tvdbId, ep.SeasonNumber, ep.EpisodeNumber)));
+                    if (ep.IsRequest) markedSeriesIds.Add(ep.SeriesId);
                     _logger.LogInformation("Request marking evaluated for {Title} S{Season}E{Episode} [id={ArrId}]: requested={Requested}; awaiting database save", ep.SeriesTitle, ep.SeasonNumber, ep.EpisodeNumber, ep.ArrId, ep.IsRequest);
                 }
                 await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
                 _logger.LogInformation("ArrSyncService: marked episodes for {Count} requested series for {Name}",
-                    requestSeriesIds.Count, instanceName);
+                    markedSeriesIds.Count, instanceName);
             }
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -826,6 +842,16 @@ public class ArrSyncService
             _logger.LogError(ex, "ArrSyncService: failed to update IsRequest flags for {Name}", instanceName);
         }
     }
+
+    private static IEnumerable<JObject> OmbiItems(JObject parent, string name) =>
+        parent[name] is JArray items && items.All(item => item is JObject)
+            ? items.Cast<JObject>()
+            : throw new Newtonsoft.Json.JsonException($"Ombi response has missing or invalid {name}.");
+
+    private static int OmbiIndex(JObject parent, string name) =>
+        parent[name] is { Type: JTokenType.Integer } index && index.Value<int>() is >= 0 and var value
+            ? value
+            : throw new Newtonsoft.Json.JsonException($"Ombi response has missing or invalid {name}.");
 
     private static bool IsEligibleOmbiRequest(JObject request, bool approvedOnly) =>
         request["denied"]?.ToObject<bool?>() != true
