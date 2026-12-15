@@ -455,14 +455,36 @@ public static class ArrCatalogEndpoints
             var artist = await db.Artists
                 .FirstOrDefaultAsync(a => keys.Contains(a.ArrInstance) && a.ArrId == artistId);
             if (artist is null)
-                return Results.NotFound(new { error = "Artist not found" });
+            {
+                var lidarr = cfg.ArrInstances.Where(kvp =>
+                    string.Equals(kvp.Value.Type, "lidarr", StringComparison.OrdinalIgnoreCase)
+                    && (string.Equals(kvp.Key, category, StringComparison.OrdinalIgnoreCase)
+                        || CategoryPathHelper.CategoryEquals(kvp.Value.Category, category)))
+                    .ToDictionary();
+                if (lidarr.Count == 0)
+                    return Results.NotFound(new { error = "Artist not found" });
+                keys = ArrCatalogIdentity.QueryKeys(lidarr, category);
+            }
 
-            var (albumCounts, _, trackCounts) = await rollups.GetLidarrRollupsAsync(keys);
             var albums = await db.Albums
-                .Where(al => keys.Contains(al.ArrInstance) && al.ArtistId == artist.ArrId)
+                .Where(al => keys.Contains(al.ArrInstance) && al.ArtistId == artistId)
                 .OrderBy(al => al.Title)
                 .ToListAsync();
+            if (artist is null)
+            {
+                if (albums.Count == 0)
+                    return Results.NotFound(new { error = "Artist not found" });
 
+                // The filtered list can link directly to an artist represented only by cached albums.
+                artist = new ArtistFilesModel
+                {
+                    ArrId = artistId,
+                    Title = albums.Select(al => al.ArtistTitle).Min(StringComparer.Ordinal) ?? "",
+                    Monitored = albums.Any(al => al.Monitored)
+                };
+            }
+
+            var (albumCounts, _, trackCounts) = await rollups.GetLidarrRollupsAsync(keys);
             var albumIds = albums.Select(a => a.EntryId).ToList();
             var tracks = await db.Tracks
                 .Where(t => keys.Contains(t.ArrInstance) && albumIds.Contains(t.AlbumId))

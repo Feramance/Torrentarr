@@ -128,6 +128,63 @@ public class LidarrArtistsEndpointTests : IClassFixture<ArrCatalogWebApplication
             .Should().Equal(401);
     }
 
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
+    public async Task GetLidarrArtistDetail_OpensScopedSparseArtist(string prefix)
+    {
+        _factory.SetConfigEnv();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await CatalogTestDataSeeder.SeedLidarrArtistsAsync(db);
+        (await db.Artists.SingleAsync(a => a.ArrId == 401)).Monitored = false;
+        db.Artists.Add(new ArtistFilesModel { ArrInstance = "lidarr-sibling", ArrId = 403, Title = "Sibling artist" });
+        db.Albums.AddRange(
+            new AlbumFilesModel { EntryId = 103, ArrInstance = "lidarr", ArrId = 503, ArtistId = 403, ArtistTitle = "Artist Sparse", Title = "Own album", Monitored = true },
+            new AlbumFilesModel { EntryId = 104, ArrInstance = "lidarr-sibling", ArrId = 503, ArtistId = 403, ArtistTitle = "Sibling artist", Title = "Sibling album" },
+            new AlbumFilesModel { EntryId = 105, ArrInstance = "lidarr-sibling", ArrId = 505, ArtistId = 404, ArtistTitle = "Sibling only" });
+        db.Tracks.AddRange(
+            new TrackFilesModel { ArrInstance = "lidarr", AlbumId = 103, Title = "Own track", TrackNumber = "A1" },
+            new TrackFilesModel { ArrInstance = "lidarr-sibling", AlbumId = 103, Title = "Sibling track" });
+        await db.SaveChangesAsync();
+
+        using var client = _factory.CreateClientWithApiToken();
+        using var listed = await client.GetAsync($"{prefix}/lidarr/lidarr/artists?q=Sparse&missing=true");
+        listed.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var list = JsonDocument.Parse(await listed.Content.ReadAsStringAsync());
+        var id = list.RootElement.GetProperty("artists").EnumerateArray().Single().GetProperty("artist").GetProperty("id").GetInt32();
+        id.Should().Be(403);
+
+        using var detail = await client.GetAsync($"{prefix}/lidarr/lidarr/artist/{id}");
+        detail.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var json = JsonDocument.Parse(await detail.Content.ReadAsStringAsync());
+        var artist = json.RootElement.GetProperty("artist");
+        artist.GetProperty("id").GetInt32().Should().Be(id);
+        artist.GetProperty("name").GetString().Should().Be("Artist Sparse");
+        artist.GetProperty("monitored").GetBoolean().Should().BeTrue();
+        artist.GetProperty("albumCount").GetInt32().Should().Be(1);
+        artist.GetProperty("trackTotalCount").GetInt32().Should().Be(1);
+        var album = json.RootElement.GetProperty("albums").EnumerateArray().Single();
+        album.GetProperty("album").GetProperty("title").GetString().Should().Be("Own album");
+        var track = album.GetProperty("tracks").EnumerateArray().Single();
+        track.GetProperty("title").GetString().Should().Be("Own track");
+        track.GetProperty("trackNumber").GetString().Should().Be("A1");
+
+        using var authoritative = await client.GetAsync($"{prefix}/lidarr/lidarr/artist/401");
+        authoritative.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var known = JsonDocument.Parse(await authoritative.Content.ReadAsStringAsync());
+        known.RootElement.GetProperty("artist").GetProperty("monitored").GetBoolean().Should().BeFalse();
+
+        foreach (var missingId in new[] { 404, 999 })
+        {
+            using var unknown = await client.GetAsync($"{prefix}/lidarr/lidarr/artist/{missingId}");
+            unknown.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        }
+
+        using var unconfigured = await client.GetAsync($"{prefix}/lidarr/lidarr-unconfigured/artist/{id}");
+        unconfigured.StatusCode.Should().Be(HttpStatusCode.NotFound);
+    }
+
     [Fact]
     public async Task GetLidarrArtistDetail_DoesNotMixLocalAndArrIds()
     {
