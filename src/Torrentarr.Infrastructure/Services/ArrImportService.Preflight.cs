@@ -134,9 +134,9 @@ public partial class ArrImportService
             var previewResource = PreviewResource(downloadId);
             var preview = await client.ReadImportAsync(previewResource, ct) as JArray
                 ?? throw new IOException("Invalid manual import preview.");
-            // Stock Radarr tracks qBittorrent IDs in uppercase, including downloads missing from the queue.
+            // Stock Radarr and Sonarr track qBittorrent IDs in uppercase, including downloads missing from the queue.
             var upperId = downloadId.ToUpperInvariant();
-            if (preview.Count == 0 && queue.Count == 0 && arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
+            if (preview.Count == 0 && queue.Count == 0 && (arr.Type.ToLowerInvariant() is "radarr" or "sonarr")
                 && upperId != downloadId && downloadId.Length is 40 or 64 && downloadId.All(Uri.IsHexDigit))
             {
                 previewResource = PreviewResource(upperId);

@@ -263,9 +263,10 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task RadarrImportUsesCaseSensitiveDownloadIdForBothPreviews(bool hasQueueEvidence)
+    [InlineData("radarr", false)]
+    [InlineData("sonarr", false)]
+    [InlineData("radarr", true)]
+    public async Task ImportUsesCaseSensitiveDownloadIdForBothPreviews(string type, bool hasQueueEvidence)
     {
         _torrent.Hash = new string('a', 40);
         var arrId = _torrent.Hash.ToUpperInvariant();
@@ -276,6 +277,13 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         else _queue = [];
         _preview[0]!["downloadId"] = arrId;
         _preview[0]!["customFormatScore"] = 750;
+
+        _config.ArrInstances["Radarr-Movies"].Type = type;
+        if (type == "sonarr")
+        {
+            _preview[0]!["series"] = new JObject { ["id"] = 10 };
+            _preview[0]!["episodes"] = new JArray(new JObject { ["id"] = 11 });
+        }
 
         var result = await Service().TriggerImportAsync(_torrent, "movies");
 
@@ -847,6 +855,18 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                     case "/api/v3/movie":
                         context.Response.StatusCode = _movieCatalogStatus;
                         response = _emptyMovieCatalog ? new JArray() : new JArray(MovieEvidence());
+                        break;
+                    case "/api":
+                        response = new JObject { ["current"] = "v3" };
+                        break;
+                    case "/api/v3/system/status":
+                        response = new JObject { ["version"] = "4.0.20.3014" };
+                        break;
+                    case "/api/v3/series/10":
+                        response = new JObject { ["id"] = 10, ["qualityProfileId"] = 2 };
+                        break;
+                    case "/api/v3/episode/11":
+                        response = new JObject { ["id"] = 11, ["seriesId"] = 10, ["episodeFileId"] = 0, ["hasFile"] = false };
                         break;
                     case "/api/v3/movie/10":
                         response = MovieEvidence();
