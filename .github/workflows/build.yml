@@ -267,6 +267,8 @@ jobs:
     permissions:
       packages: write
       contents: read
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
 
     steps:
     - id: repo
@@ -310,6 +312,7 @@ jobs:
           org.opencontainers.image.version=${{ steps.version.outputs.value }}
 
     - name: Build and push Docker image
+      id: publish
       uses: docker/build-push-action@v7
       with:
         context: .
@@ -321,6 +324,45 @@ jobs:
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha
         cache-to: type=gha,mode=max
+
+  docker-published-arm64:
+    name: Published PR image smoke test (ARM64)
+    needs: docker-pr
+    runs-on: ubuntu-24.04-arm
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+
+    steps:
+    - name: Checkout smoke script
+      uses: actions/checkout@v7
+      with:
+        repository: ${{ github.event.pull_request.head.repo.full_name }}
+        ref: ${{ github.event.pull_request.head.sha }}
+        persist-credentials: false
+
+    - name: Run published ARM64 image by digest
+      env:
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+        IMAGE_DIGEST: ${{ needs.docker-pr.outputs.digest }}
+      run: |
+        test "$RUNNER_ARCH_NAME" = ARM64
+        test "$(uname -m)" = aarch64
+        case "$(docker info --format '{{.OSType}}/{{.Architecture}}')" in
+          linux/aarch64|linux/arm64) ;;
+          *) echo "Docker daemon is not native Linux ARM64" >&2; exit 1 ;;
+        esac
+        if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+          echo "PR publisher did not provide a valid OCI digest" >&2
+          exit 1
+        fi
+        export DOCKER_CONFIG
+        DOCKER_CONFIG="$(mktemp -d)"
+        trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+        image="ghcr.io/${GITHUB_REPOSITORY,,}@$IMAGE_DIGEST"
+        docker pull --platform linux/arm64 "$image"
+        test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/arm64
+        TORRENTARR_SMOKE_SKIP_BUILD=1 bash scripts/smoke-docker-permissions.sh "$image"
 
   lint:
     runs-on: ubuntu-latest
