@@ -108,6 +108,59 @@ public sealed class DatabaseHealthServiceTests : IDisposable
     }
 
     [SkippableFact]
+    public async Task BackupRejectsSourceThroughWindowsDirectoryJunction()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "Requires a native Windows directory junction.");
+        var directory = Directory.CreateTempSubdirectory("torrentarr-backup-junction-");
+        var junction = Path.Combine(directory.FullName, "alias");
+        try
+        {
+            var source = Path.Combine(directory.CreateSubdirectory("actual").FullName, "source.db");
+            await using (var connection = new SqliteConnection($"Data Source={source};Pooling=False"))
+            {
+                await connection.OpenAsync();
+                await using var command = connection.CreateCommand();
+                command.CommandText = "CREATE TABLE test (value INTEGER); INSERT INTO test VALUES (42);";
+                await command.ExecuteNonQueryAsync();
+            }
+
+            using var create = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c mklink /J alias actual")
+            {
+                UseShellExecute = false,
+                WorkingDirectory = directory.FullName
+            })!;
+            try
+            {
+                await create.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            }
+            catch (TimeoutException)
+            {
+                try { create.Kill(); }
+                catch (InvalidOperationException) when (create.HasExited) { }
+                await create.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                throw;
+            }
+            create.ExitCode.Should().Be(0);
+            File.GetAttributes(junction).Should().HaveFlag(FileAttributes.ReparsePoint);
+            var original = await File.ReadAllBytesAsync(source);
+            var destination = Path.Combine(junction, "source.db");
+            (await File.ReadAllBytesAsync(destination)).Should().Equal(original);
+
+            var logger = new Mock<ILogger>();
+            (await DatabaseHealthService.BackupFileAsync(source, destination, logger.Object)).Should().BeFalse();
+            logger.Invocations.SelectMany(call => call.Arguments.OfType<IOException>()).Should()
+                .ContainSingle(error => error.Message.Contains("Backup destination resolves to the source database"));
+            (await File.ReadAllBytesAsync(source)).Should().Equal(original);
+        }
+        finally
+        {
+            if (Directory.Exists(junction)) Directory.Delete(junction);
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [SkippableFact]
     public async Task BackupToSameNameInSearchableButUnlistableDirectories()
     {
         if (!OperatingSystem.IsLinux()) { Skip.If(true, "Requires Linux directory search permissions."); return; }
