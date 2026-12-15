@@ -119,6 +119,8 @@ jobs:
         fi
 
     - name: Run .NET tests (non-live)
+      env:
+        TORRENTARR_PACKAGED_HOST: ${{ runner.temp }}/torrentarr-standalone/Torrentarr.Host${{ runner.os == 'Windows' && '.exe' || '' }}
       run: dotnet test --configuration Release --no-build --verbosity normal --filter "Category!=Live"
 
     - name: Check OpenAPI parity vs qBitrr v5.14.6-1

@@ -316,7 +316,8 @@ public static class ArrCatalogEndpoints
 
             if (total == 0 && albumTotal > 0 && (missingOnly || reasonFilter is not null || !string.IsNullOrWhiteSpace(q)))
             {
-                var albumFallback = db.Albums.Where(al => keys.Contains(al.ArrInstance));
+                var albumFallback = db.Albums.Where(al => keys.Contains(al.ArrInstance)
+                    && !db.Artists.Any(a => keys.Contains(a.ArrInstance) && a.ArrId == al.ArtistId));
                 if (!string.IsNullOrWhiteSpace(q))
                     albumFallback = albumFallback.Where(al => al.ArtistTitle != null && al.ArtistTitle.Contains(q));
                 if (missingOnly)
