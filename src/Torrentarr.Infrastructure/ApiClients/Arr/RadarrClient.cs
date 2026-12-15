@@ -77,33 +77,44 @@ public partial class RadarrClient : IArrActivityClient
     /// <summary>
     /// Trigger movie search
     /// </summary>
-    public async Task<bool> SearchMovieAsync(int movieId, CancellationToken ct = default)
+    public Task<bool> SearchMovieAsync(int movieId, CancellationToken ct = default) =>
+        SearchMovieAsync(movieId, NewSearchReceipt(), reconcileOnly: false, accepted: null, ct);
+
+    internal static string NewSearchReceipt() => $"Torrentarr/{Guid.NewGuid():N}";
+
+    internal async Task<bool> SearchMovieAsync(int movieId, string receipt, bool reconcileOnly,
+        Func<int, Task>? accepted, CancellationToken ct)
     {
-        var request = new RestRequest("/api/v3/command", Method.Post);
-        AddApiKeyHeader(request);
-
-        var command = new
+        async Task<bool> ConfirmAsync(int commandId)
         {
-            name = "MoviesSearch",
-            movieIds = new[] { movieId }
-        };
-
-        request.AddJsonBody(command);
-        // Radarr retains this header as clientUserAgent on its command resource.
-        var receipt = $"Torrentarr/{Guid.NewGuid():N}";
-        request.AddHeader("UserAgent", receipt);
-
-        var response = await ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
-        if (response.IsSuccessful)
-        {
-            await ArrActivityTracking.RecordAcceptedAsync(request, response, ConfigMutationGuard.DispatchedActionToken(ct));
+            if (accepted != null) await accepted(commandId);
+            await ArrActivityTracking.RecordObservedCommandAsync(commandId, ConfigMutationGuard.DispatchedActionToken(ct));
             return true;
         }
 
-        ct.ThrowIfCancellationRequested();
-        if ((int)response.StatusCode is >= 400 and < 500 && response.StatusCode != HttpStatusCode.RequestTimeout)
-            return false;
+        if (!reconcileOnly)
+        {
+            var request = new RestRequest("/api/v3/command", Method.Post);
+            AddApiKeyHeader(request);
+            request.AddJsonBody(new { name = "MoviesSearch", movieIds = new[] { movieId } });
+            // Radarr retains this header as clientUserAgent on its command resource.
+            request.AddHeader("UserAgent", receipt);
 
+            var response = await ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
+            if (response.IsSuccessful)
+            {
+                var commandId = 0;
+                try { int.TryParse(JObject.Parse(response.Content ?? "{}")["id"]?.Value<string>(), out commandId); }
+                catch (JsonException) { }
+                return await ConfirmAsync(commandId);
+            }
+
+            if ((int)response.StatusCode is >= 400 and < 500 && response.StatusCode != HttpStatusCode.RequestTimeout)
+                return false;
+            ct.ThrowIfCancellationRequested();
+        }
+
+        var matchId = 0;
         using var reconciliation = CancellationTokenSource.CreateLinkedTokenSource(ct);
         reconciliation.CancelAfter(TimeSpan.FromSeconds(5));
         try
@@ -114,18 +125,15 @@ public partial class RadarrClient : IArrActivityClient
                 && string.Equals(match.Name, "MoviesSearch", StringComparison.OrdinalIgnoreCase)
                 && match.Body is JObject body && body["movieIds"] is JArray { Count: 1 } ids
                 && ids[0]?.Type == JTokenType.Integer && ids[0]!.Value<int>() == movieId)
-            {
-                ct.ThrowIfCancellationRequested();
-                await ArrActivityTracking.RecordObservedCommandAsync(match.Id, ConfigMutationGuard.DispatchedActionToken(ct));
-                return true;
-            }
+                matchId = match.Id;
         }
         catch (Exception) when (!ct.IsCancellationRequested)
         {
-            // An inaccessible or malformed command inventory does not prove a rejection.
+            // Unreadable inventory cannot prove whether Radarr accepted the search.
         }
         ct.ThrowIfCancellationRequested();
-        throw new RadarrSearchSubmissionUnknownException();
+        if (matchId > 0) return await ConfirmAsync(matchId);
+        throw new RadarrSearchSubmissionUnknownException(reconcileOnly);
     }
 
     /// <summary>
@@ -707,8 +715,11 @@ public class CommandResponse
     public DateTime? Ended { get; set; }
 }
 
-internal sealed class RadarrSearchSubmissionUnknownException() : IOException(
-    "Radarr search may have been accepted; no matching command was confirmed.");
+internal sealed class RadarrSearchSubmissionUnknownException(bool previouslyHeld = false) : IOException(
+    "Radarr search may have been accepted. Verify Radarr command history before starting a manual search; automatic retries are held while acceptance is unknown.")
+{
+    internal bool PreviouslyHeld { get; } = previouslyHeld;
+}
 
 public class CommandStatus
 {

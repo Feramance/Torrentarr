@@ -1,3 +1,6 @@
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using Torrentarr.Infrastructure.Database;
 using System.Diagnostics;
 using FluentAssertions;
 using Microsoft.Extensions.DependencyInjection;
@@ -69,6 +72,72 @@ public class WorkerLifecycleTests
         attempts.Should().Be(3);
         (await supervisor.GetProcessStatusAsync())["Radarr"].Status.Should().Be("Stopped");
         (await supervisor.GetProcessStatusAsync())["Radarr"].LastFailure.Should().Contain("launch failed");
+    }
+
+    [SkippableFact]
+    public async Task MonitorRecoversOnlyObservedExitedOwnerAfterInitialDatabaseBusyBudget()
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses Unix child processes.");
+        var database = $"Data Source=worker-{Guid.NewGuid():N};Mode=Memory;Cache=Shared;Pooling=False";
+        using var connection = new SqliteConnection(database);
+        connection.Open();
+        var services = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(database));
+        using var provider = services.BuildServiceProvider();
+        using var data = provider.CreateScope();
+        var db = data.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        db.Database.EnsureCreated();
+        var config = Config();
+        config.Settings.AutoRestartProcesses = false;
+        var attempts = 0;
+        var initialBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scopes = new Mock<IServiceScopeFactory>();
+        scopes.Setup(scope => scope.CreateScope()).Returns(() =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                initialBusy.TrySetResult();
+                throw new SqliteWriteBusyException("synthetic exhausted budget", new SqliteException("busy", 5));
+            }
+            return provider.CreateScope();
+        });
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var ownerPath = Path.Combine(root.FullName, "owner");
+            var exitPath = Path.Combine(root.FullName, "exit");
+            using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
+                Mock.Of<IMediaValidationService>(), _ => new ProcessStartInfo("/bin/sh")
+                {
+                    ArgumentList = { "-c", $"printf '%s' \"${TorrentStateCommands.WorkerOwnerVariable}\" > \"$1\"; while [ ! -f \"$2\" ]; do sleep 0.02; done; exit 1", "fixture", ownerPath, exitPath },
+                    UseShellExecute = false
+                }, scopes: scopes.Object);
+            await supervisor.StartAsync(CancellationToken.None);
+            try
+            {
+                await WaitUntil(() => File.Exists(ownerPath) && new FileInfo(ownerPath).Length > 0);
+                var owner = await File.ReadAllTextAsync(ownerPath);
+                const string dead = "fixture|dead|state-command";
+                const string other = "fixture|other|state-command";
+                db.MaintenanceState.AddRange(
+                    new() { Key = dead, Data = System.Text.Json.JsonSerializer.Serialize(new { Stage = "dispatching", Owner = owner }) },
+                    new() { Key = other, Data = "{\"Stage\":\"dispatching\",\"Owner\":\"other\"}" });
+                await db.SaveChangesAsync();
+                File.WriteAllText(exitPath, "");
+                await initialBusy.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                while (true)
+                {
+                    var value = await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == dead, timeout.Token);
+                    if (value.Data.Contains("uncertain", StringComparison.Ordinal)) break;
+                    await Task.Delay(50, timeout.Token);
+                }
+                (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == other)).Data.Should().Contain("dispatching");
+                attempts.Should().Be(2);
+            }
+            finally { await supervisor.StopAsync(CancellationToken.None); }
+        }
+        finally { root.Delete(recursive: true); }
     }
 
     [SkippableFact]

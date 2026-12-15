@@ -1,3 +1,4 @@
+using Torrentarr.Infrastructure.ApiClients.Arr;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -71,6 +72,27 @@ public class SearchExecutorTests
         logger.Messages.Should().Contain(m => m.Contains(accepted ? "Search accepted" : "search not triggered"));
         if (!accepted) logger.Messages.Should().NotContain(m => m.Contains("Search accepted"));
         result.SearchesTriggered.Should().Be(accepted ? 1 : 0);
+    }
+
+    [Fact]
+    public async Task PreviouslyHeldRadarrSearchDoesNotStopAnotherMovie()
+    {
+        var config = CreateConfigWithRadarr();
+        config.Settings.SearchLoopDelay = 1;
+        var service = CreateTestService(config);
+        service.OnTrigger = candidate => candidate.ArrId == 1
+            ? throw new RadarrSearchSubmissionUnknownException(previouslyHeld: true)
+            : true;
+
+        var result = await service.ExecuteSearchesAsync("Radarr-test",
+        [
+            new() { ArrId = 1, Type = "Movie", Reason = "Missing" },
+            new() { ArrId = 2, Type = "Movie", Reason = "Missing" }
+        ]);
+
+        result.SearchedIds.Should().Equal(2);
+        result.Errors.Should().ContainSingle().Which.Should().Contain("Verify Radarr command history");
+        result.LoopCompleted.Should().BeFalse();
     }
 
     [Fact]
@@ -715,6 +737,7 @@ public class SearchExecutorTests
 internal sealed class TestSearchExecutor : SearchExecutor
 {
     public bool TriggerAccepted { get; set; } = true;
+    public Func<SearchCandidate, bool>? OnTrigger { get; set; }
     public bool FailProgressSave { get; set; }
     public int ActiveCommandCount { get; set; }
     public Action? OnCapacityRead { get; set; }
@@ -748,7 +771,7 @@ internal sealed class TestSearchExecutor : SearchExecutor
         CancellationToken cancellationToken)
     {
         TriggeredCandidates.Add(candidate);
-        return Task.FromResult(TriggerAccepted);
+        return Task.FromResult(OnTrigger?.Invoke(candidate) ?? TriggerAccepted);
     }
 
     protected override Task MarkAsSearchedAsync(

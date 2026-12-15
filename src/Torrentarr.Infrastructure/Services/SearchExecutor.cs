@@ -308,10 +308,12 @@ public class SearchExecutor : ISearchExecutor
                     bool triggered;
                     int? commandId = null;
                     long? submittedAt = null;
+                    Func<Task>? finishSearchClaim = null;
                     try
                     {
                         using var activity = ArrActivityTracking.Begin(_db, _logger, instanceName, arrConfig, "search",
-                            receipt: (id, at) => (commandId, submittedAt) = (id, at));
+                            receipt: (id, at) => (commandId, submittedAt) = (id, at),
+                            searchCompletion: finish => finishSearchClaim = finish);
                         triggered = isSonarr
                             ? await TriggerSonarrSearchAsync(instanceName, arrConfig, plan, cancellationToken)
                             : await TriggerSearchForCandidateAsync(instanceName, arrConfig, candidate, false, cancellationToken);
@@ -329,6 +331,7 @@ public class SearchExecutor : ISearchExecutor
                             await MarkAsSearchedAsync(instanceName, arrConfig, covered, cancellationToken);
                             result.SearchedIds.Add(covered.ArrId);
                         }
+                        if (finishSearchClaim != null) await finishSearchClaim();
                         if (_issues != null)
                         {
                             await _issues.ResolveAsync(SearchIssue(instanceName, "submission", candidate.ArrId.ToString()), cancellationToken);
@@ -355,8 +358,16 @@ public class SearchExecutor : ISearchExecutor
                     result.Errors.Add($"Failed to search {candidate.Title}: {DiagnosticText.Error(ex)}");
                     if (!commandAccepted)
                         await history.RecordAsync(plan, "submission uncertain", cycle, cancellationToken);
-                    if (_issues != null) await _issues.ReportAsync(SearchIssue(instanceName, commandAccepted ? "progress" : "submission", candidate.ArrId.ToString())
-                        .WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; commandAccepted={commandAccepted}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; {DiagnosticText.Error(ex)}").WithFailure(ex, "Arr", "search"), cancellationToken);
+                    if (_issues != null)
+                    {
+                        var issue = SearchIssue(instanceName, commandAccepted ? "progress" : "submission", candidate.ArrId.ToString())
+                            .WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; commandAccepted={commandAccepted}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; {DiagnosticText.Error(ex)}")
+                            .WithFailure(ex, "Arr", "search");
+                        if (ex is RadarrSearchSubmissionUnknownException)
+                            issue = issue with { Remediation = "Verify Radarr command history before starting a manual search. Torrentarr holds this automatic search until acceptance can be confirmed." };
+                        await _issues.ReportAsync(issue, cancellationToken);
+                    }
+                    if (ex is RadarrSearchSubmissionUnknownException { PreviouslyHeld: true }) continue;
                     break;
                 }
             }
@@ -629,7 +640,7 @@ public class SearchExecutor : ISearchExecutor
             switch (rawClient)
             {
                 case RadarrClient radarrClient:
-                    return await radarrClient.SearchMovieAsync(candidate.ArrId, cancellationToken);
+                    return await RadarrSearchReceipt.SubmitAsync(_db, instanceName, arrConfig, radarrClient, candidate.ArrId, cancellationToken);
 
                 case SonarrClient sonarrClient:
                     // §2.11: SearchBySeries — use SeriesSearch when useSeriesSearch=true and SeriesId is available

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
@@ -26,6 +27,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     private readonly Dictionary<string, List<DateTime>> _restartTimes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CancellationTokenSource> _pendingRetries = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<Task> _retryTasks = new();
+    private readonly ConcurrentQueue<(string Instance, string Owner, long ExitedAt)> _deferredReceiptRecovery = new();
     private readonly Func<string, ProcessStartInfo> _startInfo;
     private volatile bool _stopping;
     private readonly object _gate = new();
@@ -60,6 +62,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         StartWorkers();
         var notifiedRevision = _reloader?.Revision ?? 0;
         var nextMonitor = DateTimeOffset.MinValue;
+        var receiptRecovery = Task.CompletedTask;
         try
         {
             while (!stoppingToken.IsCancellationRequested)
@@ -75,6 +78,10 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 {
                     await MonitorWorkersAsync(stoppingToken);
                     await StopRemovedWorkersAsync(stoppingToken);
+                    // One bounded retry per monitor pass, off the worker lifecycle path.
+                    if (!_stopping && receiptRecovery.IsCompleted && _deferredReceiptRecovery.TryDequeue(out var deferred))
+                        receiptRecovery = Task.Run(() => RecoverExitedWorkerCommandsAsync(
+                            deferred.Instance, deferred.Owner, deferred.ExitedAt, stoppingToken));
                     nextMonitor = DateTimeOffset.UtcNow.AddSeconds(5);
                 }
                 else if (_reloader?.GetStatus()?.State == "pending")
@@ -518,7 +525,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         }
     }
 
-    private async Task RecoverExitedWorkerCommandsAsync(string instance, string owner, long exitObservedAt)
+    private async Task RecoverExitedWorkerCommandsAsync(string instance, string owner, long exitObservedAt, CancellationToken ct = default)
     {
         if (_scopes == null) return;
         try
@@ -527,8 +534,14 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
             var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
             await SqliteWriteRetry.RunAsync(db, "recover exited worker dispatches",
                 token => TorrentStateCommands.MarkExitedWorkerCommandsUncertainAsync(db, owner, exitObservedAt, token),
-                CancellationToken.None, _logger, instance: instance);
+                ct, _logger, instance: instance);
         }
+        catch (SqliteWriteBusyException) when (!_stopping && !ct.IsCancellationRequested)
+        {
+            // Keep only OS-confirmed exits in memory; no inference survives a Host restart.
+            _deferredReceiptRecovery.Enqueue((instance, owner, exitObservedAt));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Unable to recover dispatch evidence for exited worker {Instance}", instance);

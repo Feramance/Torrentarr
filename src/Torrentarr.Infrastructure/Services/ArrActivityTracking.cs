@@ -14,7 +14,8 @@ namespace Torrentarr.Infrastructure.Services;
 internal sealed class ArrActivityTracking : IDisposable
 {
     private sealed record Context(TorrentarrDbContext? Db, ILogger? Logger, string Instance,
-        ArrInstanceConfig? Config, string Kind, string Hash, string Client, Action<int, long>? Receipt = null);
+        ArrInstanceConfig? Config, string Kind, string Hash, string Client, Action<int, long>? Receipt = null,
+        Action<Func<Task>>? SearchCompletion = null);
     private static readonly AsyncLocal<Context?> Current = new();
     internal static string ClientInstance => Current.Value?.Client ?? "";
     private readonly Context? _previous;
@@ -22,8 +23,10 @@ internal sealed class ArrActivityTracking : IDisposable
     internal static IDisposable ForClient(string? client) => new ArrActivityTracking(
         new(null, null, "", null, "", "", client ?? ""));
     internal static IDisposable Begin(TorrentarrDbContext db, ILogger logger, string instance,
-        ArrInstanceConfig config, string kind, string hash = "", Action<int, long>? receipt = null) => new ArrActivityTracking(
-            new(db, logger, instance, config, kind, hash, Current.Value?.Client ?? "", receipt));
+        ArrInstanceConfig config, string kind, string hash = "", Action<int, long>? receipt = null,
+            Action<Func<Task>>? searchCompletion = null) => new ArrActivityTracking(
+            new(db, logger, instance, config, kind, hash, Current.Value?.Client ?? "", receipt, searchCompletion));
+    internal static void CompleteSearchAfterProgress(Func<Task> complete) => Current.Value?.SearchCompletion?.Invoke(complete);
     public void Dispose() => Current.Value = _previous;
     internal static string ServerKey(ArrInstanceConfig config) => Convert.ToHexString(
         SHA256.HashData(Encoding.UTF8.GetBytes(config.URI.TrimEnd('/'))));
