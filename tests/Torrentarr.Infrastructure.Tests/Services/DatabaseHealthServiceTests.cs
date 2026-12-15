@@ -77,6 +77,17 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             var loggedErrors = logger.Invocations.SelectMany(call => call.Arguments.OfType<Exception>());
             backedUp.Should().BeTrue("an ordinary destination must work; logged errors: {0}", string.Join(", ", loggedErrors));
             (await DatabaseHealthService.BackupFileAsync(source, source, logger.Object)).Should().BeFalse();
+            if (OperatingSystem.IsWindows() || OperatingSystem.IsMacOS())
+            {
+                var alternateCase = Path.Combine(directory.FullName, "SOURCE.DB");
+                var isAlias = File.Exists(alternateCase);
+                if (Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
+                    isAlias.Should().BeTrue("the native CI temp volume must exercise a real case alias");
+                var original = await File.ReadAllBytesAsync(source);
+                (await DatabaseHealthService.BackupFileAsync(source, alternateCase, logger.Object)).Should().BeFalse();
+                (await File.ReadAllBytesAsync(source)).Should().Equal(original);
+                File.Exists(alternateCase).Should().Be(isAlias);
+            }
             var previous = await File.ReadAllBytesAsync(destination);
             await File.WriteAllTextAsync(source, "invalid sqlite");
             (await DatabaseHealthService.BackupFileAsync(source, destination, logger.Object)).Should().BeFalse();

@@ -221,7 +221,7 @@ public class DatabaseHealthService : IDatabaseHealthService
 
         static bool IsLiveDatabasePath(string destination, string source)
         {
-            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             return new[] { "", "-wal", "-shm", "-journal" }
                 .Any(suffix => destination.Equals(source + suffix, comparison));
         }
