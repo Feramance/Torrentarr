@@ -228,10 +228,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
             const InventoryRequirements ownership = InventoryRequirements.Metadata | InventoryRequirements.Files
                 | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
+            Task<TorrentInventory> CollectOwnershipAsync() => _inventory.CollectAsync(_config.GetAllTorrentClients()
+                .Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME")
+                .ToDictionary(pair => pair.Key, _ => ownership, StringComparer.OrdinalIgnoreCase), ct);
             var inventory = validatedInventory ?? (allowUnconfirmedImport
-                ? await _inventory.CollectAsync(_config.GetAllTorrentClients()
-                    .Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME")
-                    .ToDictionary(pair => pair.Key, _ => ownership, StringComparer.OrdinalIgnoreCase), ct)
+                ? await CollectOwnershipAsync()
                 : await _inventory.BuildAsync(ct: ct));
             if (!inventory.IsComplete)
             {
@@ -309,6 +310,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             var movedPaths = new List<(string Source, string Destination)>();
             var entries = new List<RecycleEntry>();
             var pausedForRecycle = false;
+            var ownershipVerifiedAfterStaging = false;
             string? stateBeforeOwnedPause = null;
             try
             {
@@ -356,6 +358,15 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 }
                 ct.ThrowIfCancellationRequested();
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport);
+                // The original inventory predates staging. A new mapped owner can still need the source path.
+                var freshOwnership = await CollectOwnershipAsync();
+                if (!freshOwnership.IsComplete)
+                    throw new IOException("Unable to verify file ownership after recycling preparation.");
+                if (movedPaths.Any(move => freshOwnership.LocalPathReferences.TryGetValue(Path.GetFullPath(move.Source), out var owners)
+                    && owners.Any(IsOtherOwner)))
+                    throw new IOException("Cannot complete recycling because another torrent now owns a staged source path.");
+                ownershipVerifiedAfterStaging = true;
+                await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport);
                 if (skippedFiles.Any(file => GetRecycleSource(file, cfg) != null))
                     throw new IOException("A previously missing file appeared during recycling. Refresh inventory before retrying.");
                 if (!await InspectedPayloadStillPresentAsync(ct)) throw new IOException(payloadChanged);
@@ -394,7 +405,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     var resumed = false;
                     try
                     {
-                        resumed = _config.IsOperationCurrent()
+                        resumed = (movedPaths.Count == 0 || ownershipVerifiedAfterStaging) && _config.IsOperationCurrent()
                             && await InspectedPayloadStillPresentAsync(CancellationToken.None)
                             && await client.ResumeTorrentsAsync([hash], CancellationToken.None);
                         if (!resumed) errors.Add("Content restored; resume was deferred or rejected.");

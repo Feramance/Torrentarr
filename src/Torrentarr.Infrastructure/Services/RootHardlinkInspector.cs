@@ -103,6 +103,26 @@ internal static class RootHardlinkInspector
         return (a.DeviceMajor, a.DeviceMinor, a.Inode) == (b.DeviceMajor, b.DeviceMinor, b.Inode);
     }
 
+    internal static string ReadOrphanIdentity(string path, bool directory)
+    {
+        try
+        {
+            using var parent = OpenPath(Path.GetDirectoryName(path)!, directory: true, identityOnly: true);
+            using var entry = OpenAt(parent, Path.GetFileName(path), directory, identityOnly: true);
+            var parentId = Read(parent, "");
+            var entryId = Read(entry, "");
+            if (entryId.Type != (directory ? 0x4000 : 0x8000))
+                throw new IOException("Orphan path is no longer the expected file or directory type.");
+            // Planned removal of children changes directory ctime, but not directory identity.
+            return FormattableString.Invariant(
+                $"{parentId.DeviceMajor}:{parentId.DeviceMinor}:{parentId.Inode}/{entryId.DeviceMajor}:{entryId.DeviceMinor}:{entryId.Inode}:{(directory ? 0 : entryId.ChangeSeconds)}:{(directory ? 0 : entryId.ChangeNanoseconds)}");
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            throw new IOException("Orphan path identity is unavailable.", ex);
+        }
+    }
+
     private static Metadata ReadFile(string path)
     {
         using var file = OpenPath(path, directory: false);

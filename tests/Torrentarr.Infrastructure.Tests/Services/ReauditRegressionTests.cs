@@ -444,7 +444,11 @@ public sealed class ReauditRegressionTests
         using var stub = new ArrStub { RejectSearch = true };
         var cfg = new TorrentarrConfig(); cfg.ArrInstances["Arr"] = Config(type, stub.Url);
         var reports = new List<string>(); var resolved = new List<string>(); var reporter = Reporter(reports, resolved);
-        await using var db = new TorrentarrDbContext(Options());
+        // The production replacement path owns a durable SQLite search receipt.
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
         db.SonarrSearchRetries.Add(new()
         {
             ArrInstance = "Arr",
@@ -468,6 +472,8 @@ public sealed class ReauditRegressionTests
         await Retry();
         (await db.SonarrSearchRetries.CountAsync()).Should().Be(0);
         resolved.Should().Contain("import.replacement");
+        stub.Searches.Should().Be(4);
+        (await db.MaintenanceState.AnyAsync(row => row.Key.EndsWith("|radarr-search"))).Should().BeFalse();
         stub.Deletes.Should().Be(0);
     }
 
@@ -883,7 +889,16 @@ public sealed class ReauditRegressionTests
                     else if (method == "PUT") { Puts++; body = "{}"; }
                     else if (path.EndsWith("/command"))
                     {
-                        if (method == "POST") { Searches++; if (RejectSearch) context.Response.StatusCode = 400; }
+                        if (method == "POST")
+                        {
+                            Searches++;
+                            if (RejectSearch) context.Response.StatusCode = 400;
+                            else
+                            {
+                                context.Response.StatusCode = 201;
+                                body = System.Text.Json.JsonSerializer.Serialize(new { id = Searches });
+                            }
+                        }
                         else if (RejectCapacity) context.Response.StatusCode = 400;
                     }
                     context.Response.ContentType = "application/json";

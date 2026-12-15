@@ -1198,6 +1198,32 @@ public sealed class MaintenanceSafetyTests : IDisposable
         (await Preview(MaintenanceOperation.OrphanScan)).Actions.Should().BeEmpty();
     }
 
+    [SkippableFact]
+    public async Task OrphanApply_PreservesReplacementAtTheReviewedPath()
+    {
+        Skip.IfNot(OperatingSystem.IsLinux(), "Requires Linux filesystem identity.");
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        var path = Path.Combine(_root, "orphan.mkv");
+        var replacement = Path.Combine(_root, "replacement");
+        var lastWrite = DateTime.UtcNow.AddDays(-1);
+        File.WriteAllText(path, "old");
+        File.SetLastWriteTimeUtc(path, lastWrite);
+        var plan = await Preview(MaintenanceOperation.OrphanScan);
+        plan.CandidateCount.Should().Be(1);
+
+        File.WriteAllText(replacement, "new");
+        File.SetLastWriteTimeUtc(replacement, lastWrite);
+        File.Move(replacement, path, overwrite: true);
+        var stale = await Apply(plan);
+        stale.Applied.Should().Be(0);
+        stale.SkippedReasons.Should().ContainSingle(x => x.Contains("reviewed orphan path changed"));
+        File.ReadAllText(path).Should().Be("new");
+
+        (await Apply(await Preview(MaintenanceOperation.OrphanScan))).Applied.Should().Be(1);
+        File.Exists(path).Should().BeFalse();
+    }
+
     [Fact]
     public async Task PermanentOrphanApply_RechecksNewIncompleteOwner()
     {
@@ -1799,6 +1825,91 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CreateHardLink(string newFileName, string existingFileName, IntPtr securityAttributes);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RecyclingWithNewMappedOwnerRestoresContentWithoutDispatchingRemoval(bool inspectable)
+    {
+        var torrent = AddTorrent();
+        torrent.State = "uploading";
+        _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => { torrent.State = "pausedUP"; return true; });
+        var original = Path.Combine(_root, "movie.mkv");
+        var lateOwner = false;
+        _config.TorrentClients["two"] = new()
+        {
+            Host = "second-fixture",
+            Maintenance = new() { PathMappings = [new() { ClientPath = "/mirror", LocalPath = _root }] }
+        };
+        var other = new Mock<ITorrentClient>();
+        other.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("two", "fake"));
+        other.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        other.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (!lateOwner) return [];
+                if (!inspectable) throw new HttpRequestException("Fixture lost the sibling inventory.");
+                return [new() { Hash = "other", SavePath = "/mirror", ContentPath = "/mirror/movie.mkv", Size = 4 }];
+            });
+        other.Setup(c => c.GetTorrentFilesAsync("other", It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Name = "movie.mkv", Size = 4 }]);
+        _registry.Setup(r => r.GetClient("two")).Returns(other.Object);
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (!File.Exists(original)) lateOwner = true;
+                return [];
+            });
+        _client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(false);
+
+        var result = await _deletion.RemoveMaintenanceTorrentAsync("one", torrent.Hash, true, await _inventory.BuildAsync());
+
+        Assert.True(lateOwner);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.False(result.Success);
+        Assert.True(result.ContentPreserved);
+        Assert.Contains(inspectable ? "another torrent now owns" : "Unable to verify file ownership", result.Error);
+        _client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.True(MaintenancePersistence.Read<PauseOwnership>(_db, MaintenancePersistence.Key("one", torrent.Hash, "routine-pause")).Owned);
+        Assert.Equal("data", File.ReadAllText(original));
+        Assert.Equal("restored", Assert.Single(new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>()).Read()).State);
+    }
+
+    [Fact]
+    public async Task CancellationAfterStagingRestoresContentWithoutUnverifiedResume()
+    {
+        var torrent = AddTorrent();
+        torrent.State = "uploading";
+        var original = Path.Combine(_root, "movie.mkv");
+        using var cancel = new CancellationTokenSource();
+        var staged = false;
+        _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => { torrent.State = "pausedUP"; return true; });
+        _client.Setup(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (File.Exists(original)) return [];
+                staged = true;
+                cancel.Cancel();
+                throw new OperationCanceledException(cancel.Token);
+            });
+        var inventory = await _inventory.BuildAsync();
+
+        var result = await _deletion.RemoveMaintenanceTorrentAsync("one", torrent.Hash, true, inventory, cancel.Token);
+
+        Assert.True(staged);
+        Assert.False(result.Success);
+        Assert.True(result.ContentPreserved);
+        Assert.Equal("data", File.ReadAllText(original));
+        Assert.Equal("restored", Assert.Single(new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>()).Read()).State);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        _client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.True(MaintenancePersistence.Read<PauseOwnership>(_db, MaintenancePersistence.Key("one", torrent.Hash, "routine-pause")).Owned);
+    }
 
     [Fact]
     public async Task Recycling_DoesNotMoveFilesUntilPauseIsConfirmed()

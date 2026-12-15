@@ -228,16 +228,20 @@ public sealed class AuditFixRegressionTests
         using var stub = new ArrStub("radarr");
         var config = new TorrentarrConfig(); config.Settings.SearchLoopDelay = 1; config.ArrInstances.Clear(); config.ArrInstances["Arr"] = Config("radarr", stub.Url);
         config.ArrInstances["Arr"].Search.SearchLimit = 1;
-        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
         db.Movies.AddRange(new MoviesFilesModel { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 7 }, new MoviesFilesModel { EntryId = 2, ArrId = 43, ArrInstance = "Arr", QualityProfileId = 7 });
         await db.SaveChangesAsync();
         var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
         var candidates = new[] { new SearchCandidate { ArrId = 42, Type = "Movie", Reason = "Missing" }, new SearchCandidate { ArrId = 43, Type = "Movie", Reason = "Missing" } };
         var full = new CapacityExecutor(config, db, switcher, () => 1);
         (await full.ExecuteSearchesAsync("Arr", candidates)).SearchesTriggered.Should().Be(0); stub.Puts.Should().Be(0);
+        stub.ProfileAndSearchRequests.Should().BeEmpty();
         var checks = 0;
         var one = new CapacityExecutor(config, db, switcher, () => ++checks <= 2 ? 0 : 1);
         (await one.ExecuteSearchesAsync("Arr", candidates)).SearchesTriggered.Should().Be(1); stub.Puts.Should().Be(1);
+        stub.ProfileAndSearchRequests.Should().Equal("profile:42", "search:42");
         (await db.Movies.SingleAsync(m => m.ArrId == 43)).OriginalProfileId.Should().BeNull();
         (await db.Movies.SingleAsync(m => m.ArrId == 43)).Searched.Should().BeFalse();
     }
@@ -247,12 +251,15 @@ public sealed class AuditFixRegressionTests
     {
         using var stub = new ArrStub("radarr") { RejectId = 42 };
         var config = new TorrentarrConfig(); config.Settings.SearchLoopDelay = 1; config.ArrInstances.Clear(); config.ArrInstances["Arr"] = Config("radarr", stub.Url);
-        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
         db.Movies.AddRange(new MoviesFilesModel { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 7 }, new MoviesFilesModel { EntryId = 2, ArrId = 43, ArrInstance = "Arr", QualityProfileId = 7 }); await db.SaveChangesAsync();
         var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
         var executor = new CapacityExecutor(config, db, switcher, () => 0);
         var result = await executor.ExecuteSearchesAsync("Arr", [new SearchCandidate { ArrId = 42, Type = "Movie", Reason = "Missing" }, new SearchCandidate { ArrId = 43, Type = "Movie", Reason = "Missing" }]);
         result.SearchesTriggered.Should().Be(1); result.Errors.Should().ContainSingle(); result.LoopCompleted.Should().BeFalse();
+        stub.ProfileAndSearchRequests.Should().Equal("profile:42", "profile:43", "search:43");
         db.ChangeTracker.Clear();
         (await db.Movies.SingleAsync(m => m.ArrId == 42)).Searched.Should().BeFalse();
         (await db.Movies.SingleAsync(m => m.ArrId == 42)).OriginalProfileId.Should().Be(7);
@@ -275,7 +282,6 @@ public sealed class AuditFixRegressionTests
         : SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db, switcher, new())
     {
         public override Task<int> GetActiveCommandCountAsync(string instanceName, CancellationToken ct = default) => Task.FromResult(active());
-        protected override Task<bool> TriggerSearchForCandidateAsync(string instanceName, ArrInstanceConfig config, SearchCandidate candidate, bool series, CancellationToken ct) => Task.FromResult(true);
     }
 
     private static ArrInstanceConfig Config(string type, string url) => new() { Type = type, URI = url, APIKey = "test", Search = new() { UseTempForMissing = true, ForceResetTempProfiles = true, ProfileSwitchRetryAttempts = 1, QualityProfileMappings = new() { ["HD"] = "Any" } } };
@@ -292,6 +298,7 @@ public sealed class AuditFixRegressionTests
         public string Url { get; }
         public int Profile = 7;
         public int Puts;
+        public List<string> ProfileAndSearchRequests { get; } = [];
         public bool RejectPut;
         public int RejectId;
         public bool ChangeOnSecondRead;
@@ -309,10 +316,11 @@ public sealed class AuditFixRegressionTests
                     HttpListenerContext context;
                     try { context = await _listener.GetContextAsync(); } catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException) { break; }
                     var path = context.Request.Url!.AbsolutePath;
+                    var itemId = int.TryParse(path.AsSpan(path.LastIndexOf('/') + 1), out var id) ? id : 42;
                     if (context.Request.HttpMethod == "GET" && path.EndsWith("/movie/42") && ++_profileReads == 2 && ChangeOnSecondRead) Profile = 11;
                     var body = path == "/api" ? """{"current":"v3"}""" : path.EndsWith("qualityprofile") ? """[{"id":7,"name":"HD"},{"id":99,"name":"Any"}]"""
                         : path.EndsWith("system/status") ? """{"version":"4.0.0"}"""
-                        : $"{{\"id\":42,\"qualityProfileId\":{Profile},\"title\":\"Item\",\"tags\":[3],\"metadataProfileId\":1}}";
+                        : $"{{\"id\":{itemId},\"qualityProfileId\":{Profile},\"title\":\"Item\",\"tags\":[3],\"metadataProfileId\":1}}";
                     if (path.EndsWith("/history/since"))
                         body = ImportHistoryDate is { } date
                             ? JsonSerializer.Serialize(new[] { new { id = 1, downloadId = "TARGET", eventType = "downloadFolderImported", date } })
@@ -324,9 +332,17 @@ public sealed class AuditFixRegressionTests
                             : [];
                         body = JsonSerializer.Serialize(new { page = 1, pageSize = 1000, totalRecords = records.Length, records });
                     }
+                    if (context.Request.HttpMethod == "POST" && path == "/api/v3/command")
+                    {
+                        using var command = await JsonDocument.ParseAsync(context.Request.InputStream);
+                        var movieId = command.RootElement.GetProperty("movieIds")[0].GetInt32();
+                        ProfileAndSearchRequests.Add($"search:{movieId}");
+                        body = JsonSerializer.Serialize(new { id = movieId, status = "queued" });
+                    }
                     if (context.Request.HttpMethod == "PUT")
                     {
                         Puts++;
+                        ProfileAndSearchRequests.Add($"profile:{itemId}");
                         using var reader = new StreamReader(context.Request.InputStream);
                         var raw = await reader.ReadToEndAsync();
                         if (RejectPut || RejectId != 0 && path.EndsWith("/" + RejectId)) context.Response.StatusCode = 400;
