@@ -310,6 +310,51 @@ public class StandaloneRadarrEndpointTests
     }
 
     [Fact]
+    public async Task StandaloneRadarr_AppliesDocumentedMovieFiltersBeforePaging()
+    {
+        await using var factory = new StandaloneFactory();
+        using var client = factory.CreateClient();
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var rows = new (int Year, bool Monitored, bool QualityMet, bool IsRequest)[]
+        {
+            (2019, true, true, true), (2020, true, true, true), (2021, true, true, true),
+            (2022, false, true, true), (2022, true, false, true), (2022, true, true, false),
+            (2023, true, true, true)
+        };
+        db.Movies.AddRange(rows.Select((row, i) => new MoviesFilesModel
+        {
+            EntryId = i + 1,
+            ArrId = i + 1,
+            ArrInstance = "Radarr",
+            Title = $"Fixture movie {i}",
+            Year = row.Year,
+            Monitored = row.Monitored,
+            QualityMet = row.QualityMet,
+            IsRequest = row.IsRequest
+        }));
+        await db.SaveChangesAsync();
+
+        const string endpoint = "/web/radarr/movies/movies";
+        var full = await client.GetFromJsonAsync<JsonElement>(endpoint);
+        const string filters = "year_min=2020&year_max=2022&monitored=true&quality_met=true&is_request=true";
+        foreach (var (page, expectedYear) in new[] { (0, 2021), (1, 2020) })
+        {
+            var result = await client.GetFromJsonAsync<JsonElement>($"{endpoint}?{filters}&page={page}&pageSize=1");
+            result.GetProperty("total").GetInt32().Should().Be(2);
+            result.GetProperty("page_size").GetInt32().Should().Be(1);
+            result.GetProperty("movies").EnumerateArray().Should().ContainSingle()
+                .Which.GetProperty("year").GetInt32().Should().Be(expectedYear);
+            JsonElement.DeepEquals(result.GetProperty("counts"), full.GetProperty("counts")).Should().BeTrue();
+        }
+
+        var unmonitored = await client.GetFromJsonAsync<JsonElement>($"{endpoint}?monitored=false");
+        unmonitored.GetProperty("total").GetInt32().Should().Be(1);
+        unmonitored.GetProperty("movies").EnumerateArray().Should().ContainSingle()
+            .Which.GetProperty("monitored").GetBoolean().Should().BeFalse();
+    }
+
+    [Fact]
     public async Task StandaloneMaintenance_PreviewAndApplyUseRegisteredSeedingService()
     {
         await using var factory = new StandaloneFactory();

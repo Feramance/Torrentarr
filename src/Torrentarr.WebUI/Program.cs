@@ -1095,7 +1095,8 @@ app.MapTorrentMaintenanceEndpoints("/api", standalone: true);
 app.MapQbitOverviewEndpoints();
 
 // Radarr movies for specific category
-app.MapGet("/web/radarr/{category}/movies", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, int? page, int? pageSize, int? page_size, string? q, bool? has_file, string? reason) =>
+app.MapGet("/web/radarr/{category}/movies", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, int? page, int? pageSize, int? page_size, string? q,
+    int? year_min, int? year_max, bool? monitored, bool? has_file, bool? quality_met, bool? is_request, string? reason) =>
 {
     var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
     var currentPage = page ?? 0;
@@ -1107,8 +1108,18 @@ app.MapGet("/web/radarr/{category}/movies", async (string category, TorrentarrCo
     // §6.3: text search filter
     if (!string.IsNullOrWhiteSpace(q))
         allMovies = allMovies.Where(m => m.Title != null && m.Title.Contains(q));
+    if (year_min.HasValue)
+        allMovies = allMovies.Where(m => m.Year >= year_min.Value);
+    if (year_max.HasValue)
+        allMovies = allMovies.Where(m => m.Year <= year_max.Value);
+    if (monitored.HasValue)
+        allMovies = allMovies.Where(m => m.Monitored == monitored.Value);
     if (has_file.HasValue)
         allMovies = allMovies.Where(m => m.HasFile == has_file.Value);
+    if (quality_met.HasValue)
+        allMovies = allMovies.Where(m => m.QualityMet == quality_met.Value);
+    if (is_request.HasValue)
+        allMovies = allMovies.Where(m => m.IsRequest == is_request.Value);
     allMovies = ArrCatalogEndpoints.FilterRadarrMoviesByReason(allMovies, reason);
     var totalMovies = await allMovies.CountAsync();
     var monitoredCount = await baseQuery.CountAsync(m => m.Monitored);
