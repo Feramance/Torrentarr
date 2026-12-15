@@ -34,6 +34,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     private string? _statusJson;
     private bool _failWrites;
     private bool _failSearchWrites;
+    private int? _rejectQueueRow;
     private string? _profilesJson;
     private bool _specialsSeasonMonitored;
     private bool _enumDeleteContract;
@@ -358,7 +359,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         _requests.Count(r => r.Method == "DELETE").Should().Be(1);
     }
 
-    private async Task<bool> BlocklistVerifiedAsync(TorrentarrConfig config, TorrentarrDbContext db)
+    private async Task<bool> BlocklistVerifiedAsync(TorrentarrConfig config, TorrentarrDbContext db, Func<Task>? afterFirstPass = null)
     {
         const string payload = "/downloads/fixture";
         config.Settings.SearchLoopDelay = Math.Max(1, config.Settings.SearchLoopDelay);
@@ -387,6 +388,11 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             await imports.PreparePostImportBlocklistAsync(torrent, "tv");
             current = null;
             await imports.ProcessStalledBlocklistAsync(torrent, "tv", removed: true);
+            if (afterFirstPass != null)
+            {
+                await afterFirstPass();
+                await imports.ProcessStalledBlocklistAsync(torrent, "tv", removed: true);
+            }
         }
         finally
         {
@@ -784,6 +790,46 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         _requests.Should().NotContain(r => r.Method == "POST");
     }
 
+    [Fact]
+    public async Task Blocklist_RejectedSecondRowRetriesOnlyThatRowBeforeReplacementSearch()
+    {
+        _queueJson = """
+            {"records":[{"id":11,"downloadId":"ABC","seriesId":7,"episodeIds":[1]},
+            {"id":12,"downloadId":"abc","seriesId":7,"episodeIds":[2]},
+            {"id":13,"downloadId":"OTHER","seriesId":7,"episodeIds":[99]}]}
+            """;
+        _rejectQueueRow = 12;
+        _commandResponseJson = """{"id":42}""";
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances["Sonarr-test"] = new ArrInstanceConfig
+        { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv", ReSearch = true };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+
+        (await BlocklistVerifiedAsync(cfg, db, async () =>
+        {
+            _requests.Where(r => r.Method is "DELETE" or "POST").Select(r => r.Path.Split('?')[0])
+                .Should().Equal("/sonarr/api/v5/queue/11", "/sonarr/api/v5/queue/12");
+            (await db.SonarrSearchRetries.AnyAsync()).Should().BeFalse();
+            var receipt = JObject.Parse((await db.MaintenanceState.AsNoTracking()
+                .SingleAsync(row => row.Key.EndsWith("|stalled-queue"))).Data);
+            receipt["ConfirmedRows"]!.Values<int>().Should().Equal(11);
+            receipt.Value<int?>("InFlightRow").Should().BeNull();
+            _rejectQueueRow = null;
+        })).Should().BeTrue();
+
+        var mutations = _requests.Where(r => r.Method is "DELETE" or "POST").ToArray();
+        mutations.Select(r => r.Path.Split('?')[0]).Should().Equal(
+            "/sonarr/api/v5/queue/11", "/sonarr/api/v5/queue/12", "/sonarr/api/v5/queue/12", "/sonarr/api/v5/command");
+        mutations.Take(3).Should().OnlyContain(r => r.Method == "DELETE"
+            && r.Path.Contains("removeFromClient=false") && r.Path.Contains("blocklist=true")
+            && r.Path.Contains("skipRedownload=true"));
+        JObject.Parse(mutations[^1].Body)["episodeIds"]!.Values<int>().Should().Equal(1, 2);
+        (await db.SonarrSearchRetries.AnyAsync()).Should().BeFalse();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1103,7 +1149,10 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                 json = queue.ToString(Formatting.None);
             }
             ctx.Response.StatusCode = relative == "" ? _discoveryStatus : relative.EndsWith("/system/status") ? _statusCode : (_failWrites && ctx.Request.HttpMethod == "DELETE" || _failSearchWrites && ctx.Request.HttpMethod == "POST") ? 400 : 200;
-            if (ctx.Request.HttpMethod == "DELETE" && !_failWrites)
+            if (ctx.Request.HttpMethod == "DELETE" && _rejectQueueRow is { } rejectRow
+                && ctx.Request.Url!.AbsolutePath.EndsWith($"/queue/{rejectRow}", StringComparison.Ordinal))
+                ctx.Response.StatusCode = 400;
+            if (ctx.Request.HttpMethod == "DELETE" && ctx.Response.StatusCode == 200)
             {
                 var query = ctx.Request.QueryString;
                 if (_enumDeleteContract)
