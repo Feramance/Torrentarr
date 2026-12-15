@@ -6,8 +6,17 @@ namespace Torrentarr.Core.Configuration;
 /// <summary>Config validation helpers (qBitrr category_paths.py overlap parity).</summary>
 public static class ConfigValidationHelper
 {
+    internal static string? DuplicateArrCategoryError(TorrentarrConfig config)
+    {
+        var duplicate = config.ArrInstances
+            .GroupBy(pair => CategoryPathHelper.NormalizeCategory(pair.Value.Category), StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(group => group.Key.Length > 0 && group.Skip(1).Any());
+        return duplicate == null ? null : $"The same Arr category '{duplicate.Key}' is assigned to multiple instances: {string.Join(", ", duplicate.Select(pair => pair.Key))}.";
+    }
+
     public static (bool Ok, string? Error) ValidateArrCategoryPaths(TorrentarrConfig config)
     {
+        if (DuplicateArrCategoryError(config) is { } duplicate) return (false, duplicate);
         var categories = config.ArrInstances.Values
             .Select(a => a.Category)
             .Where(c => !string.IsNullOrWhiteSpace(c))

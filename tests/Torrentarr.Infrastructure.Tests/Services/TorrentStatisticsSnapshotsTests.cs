@@ -58,6 +58,52 @@ public class TorrentStatisticsSnapshotsTests
         unavailable.Error.Should().NotBeNull();
     }
     [Fact]
+    public async Task CombinedOverviewKeepsStaleClientDataSeparateFromFreshEmptyAndRecovery()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["fresh"] = new() { Host = "fresh", ManagedCategories = ["movies"], TorrentScanIntervalSeconds = 30 };
+        config.TorrentClients["stale"] = new() { Host = "stale", ManagedCategories = ["movies"], TorrentScanIntervalSeconds = 30 };
+        var fresh = new Mock<ITorrentClient>();
+        fresh.SetupSequence(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TorrentInfo { Hash = "same", Category = "movies" }]).ReturnsAsync([]);
+        var stale = new Mock<ITorrentClient>();
+        stale.SetupSequence(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TorrentInfo { Hash = "same", Category = "movies" }])
+            .ThrowsAsync(new IOException("offline"))
+            .ReturnsAsync([new TorrentInfo { Hash = "replacement", Category = "movies" }]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("fresh")).Returns(fresh.Object);
+        registry.Setup(r => r.GetClient("stale")).Returns(stale.Object);
+        var snapshots = new TorrentStatisticsSnapshots();
+
+        async Task<JsonElement> Overview() => JsonSerializer.SerializeToElement(
+            await QbitOverviewBuilder.BuildAsync(config, registry.Object, null, snapshots: snapshots));
+        static JsonElement Observation(JsonElement view, string id) => view.GetProperty("observations").GetProperty(id);
+        static JsonElement Torrents(JsonElement view, string id) => view.GetProperty("categories").EnumerateArray()
+            .Single(category => category.GetProperty("instance").GetString() == id).GetProperty("torrents");
+
+        var initial = await Overview();
+        var lastStaleTime = Observation(initial, "stale").GetProperty("ObservedAt").GetDateTimeOffset();
+        config.TorrentClients["fresh"].TorrentScanIntervalSeconds = 5;
+        config.TorrentClients["stale"].TorrentScanIntervalSeconds = 5;
+
+        var partial = await Overview();
+        Observation(partial, "fresh").GetProperty("Error").ValueKind.Should().Be(JsonValueKind.Null);
+        Observation(partial, "fresh").GetProperty("ObservedAt").ValueKind.Should().Be(JsonValueKind.String);
+        Torrents(partial, "fresh").GetArrayLength().Should().Be(0);
+        Observation(partial, "stale").GetProperty("ObservedAt").GetDateTimeOffset().Should().Be(lastStaleTime);
+        Observation(partial, "stale").GetProperty("Error").GetString().Should().NotBeNullOrEmpty();
+        Torrents(partial, "stale").EnumerateArray().Should().ContainSingle().Which.GetProperty("hash").GetString().Should().Be("same");
+
+        config.TorrentClients["stale"].TorrentScanIntervalSeconds = 10;
+
+        var recovered = await Overview();
+        Observation(recovered, "stale").GetProperty("Error").ValueKind.Should().Be(JsonValueKind.Null);
+        Torrents(recovered, "stale").EnumerateArray().Should().ContainSingle().Which.GetProperty("hash").GetString().Should().Be("replacement");
+        Torrents(recovered, "fresh").GetArrayLength().Should().Be(0);
+    }
+
+    [Fact]
     public async Task ParentAndChildCategories_DoNotDoubleCount_OrUseTruncatedListTotals()
     {
         var config = new TorrentarrConfig();

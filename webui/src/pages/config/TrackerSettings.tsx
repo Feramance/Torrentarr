@@ -176,7 +176,7 @@ export function TrackerSettings({
                 key={position}
                 name={name}
                 subtitle={
-                  configOverviewUrl(item.URI)?.hostname ??
+                  configOverviewUrl(item.Uri ?? item.URI)?.hostname ??
                   "Tracker address not configured"
                 }
                 active={index === position}

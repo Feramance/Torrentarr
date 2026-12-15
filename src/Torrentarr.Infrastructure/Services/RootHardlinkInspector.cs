@@ -92,6 +92,15 @@ internal static class RootHardlinkInspector
         return path == root || path.StartsWith(prefix, StringComparison.Ordinal);
     }
 
+    internal static bool AreSameDirectory(string first, string second)
+    {
+        using var firstDirectory = OpenPath(first, directory: true);
+        using var secondDirectory = OpenPath(second, directory: true);
+        var a = Read(firstDirectory, "");
+        var b = Read(secondDirectory, "");
+        return (a.DeviceMajor, a.DeviceMinor, a.Inode) == (b.DeviceMajor, b.DeviceMinor, b.Inode);
+    }
+
     private static Metadata ReadFile(string path)
     {
         using var file = OpenPath(path, directory: false);

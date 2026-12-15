@@ -60,6 +60,7 @@ public static class CategoryOwnershipHelper
     /// <summary>Find Arr section name for a category owner key.</summary>
     public static string? FindArrSectionForCategory(TorrentarrConfig config, string ownerCategory)
     {
+        if (HasCompetingArrOwners(config, ownerCategory)) return null;
         foreach (var (name, arr) in config.ArrInstances)
         {
             if (CategoryPathHelper.CategoryEquals(arr.Category, ownerCategory))
@@ -67,6 +68,10 @@ public static class CategoryOwnershipHelper
         }
         return null;
     }
+
+    private static bool HasCompetingArrOwners(TorrentarrConfig config, string category) =>
+        config.ArrInstances.Values.Where(arr => string.Equals(CategoryPathHelper.NormalizeCategory(arr.Category),
+            category, StringComparison.OrdinalIgnoreCase)).Skip(1).Any();
 
     public static bool QBitMatchSubcategories(TorrentarrConfig config, string qbitSection)
     {
@@ -145,7 +150,7 @@ public static class CategoryOwnershipHelper
                 && !(local?.ManagedCategories.Any(c => CategoryPathHelper.CategoryEquals(c, category)) ?? false));
         }
         if (managed.Contains(norm))
-            return norm;
+            return HasCompetingArrOwners(config, norm) ? null : norm;
 
         var eligible = managed
             .Where(k => PrefixMatchAllowedForOwner(config, k, qbitSection))
@@ -155,7 +160,7 @@ public static class CategoryOwnershipHelper
             return null;
 
         var match = CategoryPathHelper.MatchesConfigured(norm, eligible, prefix: true);
-        return match != null && managed.Contains(match) ? match : null;
+        return match != null && managed.Contains(match) && !HasCompetingArrOwners(config, match) ? match : null;
     }
 
     /// <summary>

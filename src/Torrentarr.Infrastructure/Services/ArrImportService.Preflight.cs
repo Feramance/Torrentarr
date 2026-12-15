@@ -128,9 +128,21 @@ public partial class ArrImportService
             var queue = await ReadImportQueueAsync(client, torrent.Hash, ct);
             if (queue.Any(item => string.Equals(item["trackedDownloadState"]?.Value<string>(), "importing", StringComparison.OrdinalIgnoreCase)))
                 return Held("Arr is already importing this download.");
-            var previewResource = $"manualimport?downloadId={Uri.EscapeDataString(torrent.Hash)}&filterExistingFiles=true&replaceExistingFiles=true";
+            static string PreviewResource(string downloadId) =>
+                $"manualimport?downloadId={Uri.EscapeDataString(downloadId)}&filterExistingFiles=true&replaceExistingFiles=true";
+            var downloadId = queue.First?["downloadId"]?.Value<string>() ?? torrent.Hash;
+            var previewResource = PreviewResource(downloadId);
             var preview = await client.ReadImportAsync(previewResource, ct) as JArray
                 ?? throw new IOException("Invalid manual import preview.");
+            // Stock Radarr tracks qBittorrent IDs in uppercase, including downloads missing from the queue.
+            var upperId = downloadId.ToUpperInvariant();
+            if (preview.Count == 0 && queue.Count == 0 && arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
+                && upperId != downloadId && downloadId.Length is 40 or 64 && downloadId.All(Uri.IsHexDigit))
+            {
+                previewResource = PreviewResource(upperId);
+                preview = await client.ReadImportAsync(previewResource, ct) as JArray
+                    ?? throw new IOException("Invalid manual import preview.");
+            }
             var torrentClient = _qbitManager.GetClient(torrent.ClientInstanceId) ?? throw new IOException("Torrent client is unavailable.");
             var files = await torrentClient.GetTorrentFilesAsync(torrent.Hash, ct);
             var prepared = await PrepareImportFilesAsync(torrent, arr, client, queue, files, preview, ct);

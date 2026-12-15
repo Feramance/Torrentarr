@@ -270,7 +270,7 @@ public partial class ArrImportService
             var filters = _sharedFilters?.Capture(arr.Torrent);
             if (arr.Torrent.SharedFileFilters.Count > 0 && filters?.Available != true) return ImportRescueOutcome.Pending;
             var files = await torrentClient.GetTorrentFilesAsync(torrent.Hash, token);
-            var preview = await client.GetManualImportsAsync(torrent.Hash, token);
+            var preview = await client.GetManualImportsAsync(matching[0].DownloadId!, token);
             var prepared = PrepareRescueFile(torrent, matching[0], arr.Torrent, settings.Maintenance.PathMappings, files, preview, filters, token);
             if (prepared == null) return ImportRescueOutcome.NotApplicable;
             if (!await RescueTorrentUnchangedAsync(torrent, token)) return ImportRescueOutcome.NotApplicable;
@@ -288,7 +288,7 @@ public partial class ArrImportService
                 if (arr.Search.ForceMinimumCustomFormat)
                 {
                     var refreshed = PrepareRescueFile(torrent, freshQueue[0], arr.Torrent, settings.Maintenance.PathMappings,
-                        files, await client.GetManualImportsAsync(torrent.Hash, token), filters, token);
+                        files, await client.GetManualImportsAsync(freshQueue[0].DownloadId!, token), filters, token);
                     var profile = await ReadFormatProfileAsync(Read, current);
                     if (refreshed == null || !JToken.DeepEquals(prepared.File, refreshed.File)
                         || AssessCustomFormat(CustomFormatScore(refreshed.Candidate, profile), [], true, ReadMinimumFormatScore(profile))
@@ -457,7 +457,7 @@ public partial class ArrImportService
         {
             ["path"] = candidate["path"]!.DeepClone(),
             ["movieId"] = queue.MovieId,
-            ["downloadId"] = torrent.Hash,
+            ["downloadId"] = candidate["downloadId"]!.DeepClone(),
             ["quality"] = candidate["quality"]!.DeepClone(),
             ["languages"] = candidate["languages"]!.DeepClone()
         };

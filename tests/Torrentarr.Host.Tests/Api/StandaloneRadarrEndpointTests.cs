@@ -1,6 +1,7 @@
 extern alias Standalone;
 using Torrentarr.Infrastructure.Endpoints;
 
+using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.Extensions.Options;
@@ -28,6 +29,26 @@ namespace Torrentarr.Host.Tests.Api;
 [Collection("HostWebCatalog")]
 public class StandaloneRadarrEndpointTests
 {
+    [Fact]
+    public async Task StandaloneApiConfigRequiresBearerAndReturnsRedactedTypedJson()
+    {
+        await using var factory = new StandaloneFactory(authDisabled: false);
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+
+        using var unauthorized = await client.GetAsync("/api/config");
+        unauthorized.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "standalone-test");
+        using var response = await client.GetAsync("/api/config");
+        response.EnsureSuccessStatusCode();
+        response.Content.Headers.ContentType!.MediaType.Should().Be("application/json");
+        var json = await response.Content.ReadFromJsonAsync<JsonElement>();
+        json.GetProperty("WebUI").GetProperty("Token").GetString().Should().Be(WebUIAuthHelpers.RedactedPlaceholder);
+        json.GetProperty("ArrInstances").GetProperty("Radarr").GetProperty("Category").GetString().Should().Be("movies");
+        (await response.Content.ReadAsStringAsync()).Should().NotContain("standalone-test");
+    }
+
     [Theory]
     [InlineData("TorrentClient.storage-migration-fixture")]
     [InlineData("qBit-storage-migration-fixture")]
@@ -45,6 +66,41 @@ public class StandaloneRadarrEndpointTests
         await using var factory = new StandaloneFactory();
         using var client = factory.CreateClient();
         await SetPasswordEndpointTests.AssertBootstrapCredentialSources(client, "standalone-test");
+    }
+
+    [Theory]
+    [InlineData("/web/qbit/overview?instance=missing&summary_only=true", HttpStatusCode.OK, null)]
+    [InlineData("/web/qbit/overview/torrents?instance=missing&category=movies&page_size=0", HttpStatusCode.BadRequest,
+        "Provide a client and category, a nonnegative page, and a positive page size.")]
+    [InlineData("/web/qbit/overview/torrents?instance=missing&category=movies", HttpStatusCode.NotFound,
+        "Monitored category not found for this client.")]
+    public async Task SharedTorrentOverviewKeepsReadOnlyContractAcrossEntryPoints(string path, HttpStatusCode status, string? error)
+    {
+        JsonElement hosted;
+        using (var host = new TorrentarrWebApplicationFactory())
+        using (var client = host.CreateClientWithApiToken())
+            hosted = await Read(client);
+
+        await using var standalone = new StandaloneFactory();
+        using var standaloneClient = standalone.CreateClient();
+        JsonElement.DeepEquals(hosted, await Read(standaloneClient)).Should().BeTrue();
+
+        async Task<JsonElement> Read(HttpClient client)
+        {
+            using var response = await client.GetAsync(path);
+            response.StatusCode.Should().Be(status);
+            response.Content.Headers.ContentType?.MediaType.Should().Be("application/json");
+            var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+            if (error != null) body.GetProperty("error").GetString().Should().Be(error);
+            else
+            {
+                body.GetProperty("ready").GetBoolean().Should().BeTrue();
+                foreach (var list in new[] { "instances", "categories", "summaries", "matchingSummaries" })
+                    body.GetProperty(list).GetArrayLength().Should().Be(0);
+                body.GetProperty("observations").EnumerateObject().Should().BeEmpty();
+            }
+            return body;
+        }
     }
 
     [Fact]
@@ -498,14 +554,14 @@ public class StandaloneRadarrEndpointTests
         private readonly string? _previousOverride = ConfigurationLoader.TestConfigPathOverride;
         public string ConfigPath => Path.Combine(_directory, "config.toml");
 
-        public StandaloneFactory(string urlBase = "", string configVersion = "6.14.6")
+        public StandaloneFactory(string urlBase = "", string configVersion = "6.14.6", bool authDisabled = true)
         {
             Directory.CreateDirectory(_directory);
             File.WriteAllText(ConfigPath, $$"""
                 [Settings]
                 ConfigVersion = '{{configVersion}}'
                 [WebUI]
-                AuthDisabled = true
+                AuthDisabled = {{(authDisabled ? "true" : "false")}}
                 AllowInsecureExposure = true
                 Token = 'standalone-test'
                 UrlBase = '{{urlBase}}'

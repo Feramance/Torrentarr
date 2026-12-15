@@ -23,9 +23,14 @@ internal static class TorrentStateCommands
     internal const string Delete = "torrent-removal";
     internal const string Park = "failed-category-move";
     internal const string AutomaticManagement = "automatic-management";
+    internal const string WorkerOwnerVariable = "TORRENTARR_INTERNAL_WORKER_DISPATCH_OWNER";
+    private static readonly string? WorkerOwner = Guid.TryParseExact(
+        Environment.GetEnvironmentVariable(WorkerOwnerVariable), "N", out var owner) ? owner.ToString("N") : null;
+
 
     internal sealed record Receipt(string ActionId, string Kind, long AddedOn, string Stage, string? TargetCategory,
-        long RecordedAt, string Category, string SavePath, string ContentPath);
+        long RecordedAt, string Category, string SavePath, string ContentPath,
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? Owner = null);
     internal sealed record Dispatch(string Key, Receipt Receipt, bool Persisted);
 
     private static string Key(TorrentInfo torrent) =>
@@ -65,7 +70,7 @@ internal static class TorrentStateCommands
     {
         var key = Key(torrent);
         var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, torrent.AddedOn, "dispatching", targetCategory,
-            DateTime.UtcNow.Ticks, torrent.Category, torrent.SavePath, torrent.ContentPath);
+            DateTime.UtcNow.Ticks, torrent.Category, torrent.SavePath, torrent.ContentPath, WorkerOwner);
         if (!db.Database.IsSqlite()) return new(key, receipt, false);
 
         using var transaction = db.Database.BeginTransaction();
@@ -199,6 +204,20 @@ internal static class TorrentStateCommands
             UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={command.Key} AND Data={old}
             """);
     }
+
+    // A verified child exit proves only that it can no longer send, not whether the remote accepted.
+    // Timestamp the transition so only observations started after the exit can settle it.
+    internal static Task<int> MarkExitedWorkerCommandsUncertainAsync(TorrentarrDbContext db, string owner,
+        long exitObservedAt, CancellationToken ct)
+        => db.Database.IsSqlite()
+            ? db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE torrentarr_maintenance_state
+                SET Data=json_set(Data, '$.Stage', 'uncertain', '$.RecordedAt', {exitObservedAt})
+                WHERE Key LIKE '%|state-command'
+                    AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END = 'dispatching'
+                    AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Owner') END = {owner}
+                """, ct)
+            : Task.FromResult(0);
 
     // Only observed target states settle an ambiguous pause/resume/move. An uncertain
     // deletion against an unchanged live torrent must not be blindly repeated.

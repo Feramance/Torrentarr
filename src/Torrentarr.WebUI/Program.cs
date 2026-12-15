@@ -587,6 +587,12 @@ app.MapGet("/web/config", (TorrentarrConfig config) =>
     return Results.Content(flat.ToString(Newtonsoft.Json.Formatting.None), "application/json");
 });
 
+app.MapGet("/api/config", (TorrentarrConfig config) =>
+{
+    var token = Newtonsoft.Json.Linq.JObject.FromObject(config);
+    return Results.Content(WebUIAuthHelpers.RedactConfigResponse(token).ToString(Newtonsoft.Json.Formatting.None), "application/json");
+});
+
 // §6.8: POST /web/config — partial config changes with reload-type detection
 // Accepts { "changes": { "Section.Key": value, ... } }, saves and returns reloadType
 Delegate saveConfig = async (HttpContext ctx, TorrentarrConfig config, ConfigurationLoader loader, IConfigReloader reloader,

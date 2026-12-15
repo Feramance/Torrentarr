@@ -181,9 +181,9 @@ public class DatabaseHealthService : IDatabaseHealthService
             if (!sourceFile.Exists) throw new FileNotFoundException("Database file not found.", sourcePath);
             var destinationFile = new FileInfo(destinationPath);
             var destination = destinationFile.FullName;
-            if (IsLiveDatabasePath(destination, sourceFile.FullName)
-                || IsLiveDatabasePath(ResolvePath(destinationFile), ResolvePath(sourceFile)))
+            if (IsLiveDatabasePath(destination, sourceFile.FullName) || IsResolvedLiveDatabasePath(destinationFile, sourceFile))
                 throw new IOException("Backup destination resolves to the source database or one of its SQLite companion files.");
+
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
@@ -224,6 +224,18 @@ public class DatabaseHealthService : IDatabaseHealthService
             var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             return new[] { "", "-wal", "-shm", "-journal" }
                 .Any(suffix => destination.Equals(source + suffix, comparison));
+        }
+
+        static bool IsResolvedLiveDatabasePath(FileInfo destination, FileInfo source)
+        {
+            var resolvedSource = ResolvePath(source);
+            var resolvedDestination = ResolvePath(destination);
+            return IsLiveDatabasePath(resolvedDestination, resolvedSource)
+                || (OperatingSystem.IsLinux()
+                    && IsLiveDatabasePath(Path.GetFileName(resolvedDestination), Path.GetFileName(resolvedSource))
+                    && Path.GetDirectoryName(resolvedDestination) is { } destinationDirectory
+                    && Directory.Exists(destinationDirectory)
+                    && RootHardlinkInspector.AreSameDirectory(Path.GetDirectoryName(resolvedSource)!, destinationDirectory));
         }
 
         static string ResolvePath(FileSystemInfo item)

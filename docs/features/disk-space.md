@@ -37,23 +37,27 @@ Limit = '10G'
 Set Enabled deliberately after verifying paths. Limit accepts non-negative bytes or
 K/M/G/T suffixes; invalid values and traversal paths are rejected. Zero reserves no
 extra bytes. An unavailable monitor fails conservatively for affected downloads.
-If any enabled client’s torrent inventory is unavailable, resumes are withheld on
-all storage until a complete inventory establishes its download locations. Active
-downloads with unresolved paths also withhold resumes across monitored storage.
-Mapped paths use the longest matching prefix. Unmapped/ambiguous ownership cannot
-justify optimistic free-space decisions.
+If a client's torrent inventory is unavailable, its downloads are excluded from
+committed bytes. Torrentarr keeps the configured storage reserve and continues
+managing reachable clients. The returning client is included on the next scan.
+An unresolved download path on a reachable client still withholds resumes across
+monitored storage. Mapped paths use the longest matching prefix; ambiguous
+ownership cannot justify optimistic free-space decisions.
 
 ## How it works
 
 For each filesystem the manager budgets current free bytes, the largest reserve,
-and remaining downloading work. It pauses downloading work when capacity is
-insufficient and resumes only work carrying Torrentarr's own free-space pause marker.
-This includes `pausedDL` on qBittorrent 4 and `stoppedDL` on qBittorrent 5. A
-marked download remains paused until its remaining bytes fit above the reserve.
-Manually paused downloads stay unmarked. A failed pause rolls back a newly created
-marker; lost markers on tagless clients are stored in SQLite per client/hash.
-Completed seeders are not paused as a space-saving substitute. Unresolved pressure
-is reported; files are not deleted to satisfy the reserve.
+and unfinished downloads on reachable clients. It pauses applicable downloads
+when capacity is insufficient. An enabled free-space monitor can resume otherwise
+eligible incomplete downloads when they fit above the reserve, even if they were
+paused manually. To keep a torrent paused, add the ignored tag
+(`torrentarr-ignored`) or turn off the client's free-space monitor. This manager
+does not resume completed seeders or override a tracker safety hold.
+
+A failed pause rolls back a newly created marker; tagless clients store pause
+markers in SQLite per client/hash. Manual pauses are not tagged as app-owned
+pauses. Unresolved pressure is reported; files are not deleted to satisfy the
+reserve.
 
 ## Migration
 
@@ -72,8 +76,8 @@ A path mapping alone cannot create access to a filesystem. Verify mount identity
 permissions, free bytes and required reserve before changing limits.
 
 For repeated pauses, budget unfinished downloads, imports and other applications
-sharing the disk. For missing resumes, inspect pause ownership and available capacity;
-never assume a manual pause belongs to Torrentarr. A delayed worker or unavailable
-client may postpone handling, but does not make protected content eligible for removal.
+sharing the disk. For missing resumes, inspect available capacity, the monitor, and torrent tags.
+A delayed worker or unavailable client does not make protected content eligible
+for removal.
 See [path troubleshooting](../troubleshooting/path-mapping.md) and
 [maintenance protection](torrent-maintenance.md).

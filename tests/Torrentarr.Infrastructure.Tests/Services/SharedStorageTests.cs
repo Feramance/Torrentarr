@@ -165,15 +165,16 @@ public sealed class SharedStorageTests : IDisposable
     }
 
     [Fact]
-    public async Task FailedInventoryWithUnknownDownloadLocationsWithholdsAllResumes()
+    public async Task FailedInventoryDoesNotBlockReachableClientsOnSharedOrIndependentStorage()
     {
         var failed = Client("one", "disk-a", 1);
         failed.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException());
         var same = Client("two", "disk-a", 1, state: "pausedDL");
         var independent = Client("three", "disk-b", 1, state: "pausedDL");
-        (await Process()).Resumed.Should().Be(0);
-        same.Verify(c => c.ResumeTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
-        independent.Verify(c => c.ResumeTorrentAsync("three", It.IsAny<CancellationToken>()), Times.Never);
+        (await Process()).Resumed.Should().Be(2);
+        failed.Verify(c => c.ResumeTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        same.Verify(c => c.ResumeTorrentAsync("two", It.IsAny<CancellationToken>()), Times.Once);
+        independent.Verify(c => c.ResumeTorrentAsync("three", It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]

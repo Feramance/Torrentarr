@@ -1,3 +1,4 @@
+using System.Net;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Torrentarr.Core.Configuration;
@@ -67,13 +68,40 @@ public class UpdateServiceTests
         service.AssetsForChannel("stable")!.WorkerUrl.Should().EndWith("/2.0.0/worker");
     }
 
-    private sealed class DownloadHandler(Action<Uri> observe) : HttpMessageHandler
+    [Fact]
+    public async Task FailedWorkerDownloadDoesNotReturnAnInstallablePairAndCanRetry()
+    {
+        var assets = new UpdateService.ReleaseAssets("stable", "https://example.test/host", "host.zip", null,
+            "https://example.test/worker", "worker");
+        var workerRequests = 0;
+        using var http = new HttpClient(new DownloadHandler(_ => { }, uri =>
+            uri.AbsolutePath == "/worker" && ++workerRequests == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK));
+        var directory = Directory.CreateTempSubdirectory("torrentarr-update-retry-");
+        try
+        {
+            var first = directory.CreateSubdirectory("first").FullName;
+            var retry = directory.CreateSubdirectory("retry").FullName;
+
+            var failed = await FluentActions.Awaiting(() => UpdateService.DownloadReleaseAssetsAsync(http, assets, first))
+                .Should().ThrowAsync<HttpRequestException>();
+            failed.Which.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+            File.Exists(Path.Combine(first, "worker")).Should().BeFalse();
+
+            var (host, worker) = await UpdateService.DownloadReleaseAssetsAsync(http, assets, retry);
+            workerRequests.Should().Be(2);
+            (await File.ReadAllTextAsync(host)).Should().Be("/host");
+            (await File.ReadAllTextAsync(worker)).Should().Be("/worker");
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    private sealed class DownloadHandler(Action<Uri> observe, Func<Uri, HttpStatusCode>? status = null) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var uri = request.RequestUri!;
             observe(uri);
-            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(uri.AbsolutePath) });
+            return Task.FromResult(new HttpResponseMessage(status?.Invoke(uri) ?? HttpStatusCode.OK) { Content = new StringContent(uri.AbsolutePath) });
         }
     }
 

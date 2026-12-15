@@ -3,11 +3,13 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Torrentarr.Core.Models;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -18,6 +20,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     private readonly ILogger<WorkerProcessSupervisor> _logger;
     private readonly IMediaValidationService _mediaValidation;
     private readonly IConfigReloader? _reloader;
+    private readonly IServiceScopeFactory? _scopes;
     private readonly Dictionary<Process, long> _processRevisions = new();
     private readonly Dictionary<string, Process> _processes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<DateTime>> _restartTimes = new(StringComparer.OrdinalIgnoreCase);
@@ -34,16 +37,19 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     // A failed launch or exhausted retry allowance must not be bypassed by another config reconciliation.
     private readonly Dictionary<string, long> _attemptedLaunchRevisions = new(StringComparer.OrdinalIgnoreCase);
 
-    public WorkerProcessSupervisor(TorrentarrConfig config, ILogger<WorkerProcessSupervisor> logger, IMediaValidationService mediaValidation, IConfigReloader? reloader = null)
-        : this(config, logger, mediaValidation, name => ResolveWorkerStartInfo(name), reloader) { }
+    public WorkerProcessSupervisor(TorrentarrConfig config, ILogger<WorkerProcessSupervisor> logger,
+        IMediaValidationService mediaValidation, IConfigReloader? reloader = null, IServiceScopeFactory? scopes = null)
+        : this(config, logger, mediaValidation, name => ResolveWorkerStartInfo(name), reloader, scopes) { }
 
     internal WorkerProcessSupervisor(TorrentarrConfig config, ILogger<WorkerProcessSupervisor> logger,
-        IMediaValidationService mediaValidation, Func<string, ProcessStartInfo> startInfo, IConfigReloader? reloader = null)
+        IMediaValidationService mediaValidation, Func<string, ProcessStartInfo> startInfo, IConfigReloader? reloader = null,
+        IServiceScopeFactory? scopes = null)
     {
         _config = config;
         _logger = logger;
         _mediaValidation = mediaValidation;
         _reloader = reloader;
+        _scopes = scopes;
         _startInfo = startInfo;
     }
 
@@ -470,9 +476,19 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                     startInfo.ArgumentList[statusArgument] = path;
                     _statusFiles[instanceName] = path;
                 }
+                var dispatchOwner = Guid.NewGuid().ToString("N");
+                startInfo.Environment[TorrentStateCommands.WorkerOwnerVariable] = dispatchOwner;
                 process = Process.Start(startInfo) ?? throw new InvalidOperationException("Process.Start returned no process");
                 var child = process;
-                process.Exited += (sender, args) => { _ = Task.Run(() => WorkerExited(instanceName, child)); };
+                process.Exited += (_, _) =>
+                {
+                    var exitObservedAt = DateTime.UtcNow.Ticks;
+                    _ = Task.Run(async () =>
+                    {
+                        await RecoverExitedWorkerCommandsAsync(instanceName, dispatchOwner, exitObservedAt);
+                        WorkerExited(instanceName, child);
+                    });
+                };
                 _reportedWorkers.Remove(instanceName);
                 _lastFailures.Remove(instanceName);
                 _processes[instanceName] = process;
@@ -499,6 +515,22 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 _logger.LogError("Unable to start worker for {Instance}: {Error}", instanceName, _lastFailures[instanceName].Error);
                 ScheduleRetry(instanceName);
             }
+        }
+    }
+
+    private async Task RecoverExitedWorkerCommandsAsync(string instance, string owner, long exitObservedAt)
+    {
+        if (_scopes == null) return;
+        try
+        {
+            await using var scope = _scopes.CreateAsyncScope();
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await TorrentStateCommands.MarkExitedWorkerCommandsUncertainAsync(db, owner, exitObservedAt, timeout.Token);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Unable to recover dispatch evidence for exited worker {Instance}", instance);
         }
     }
 

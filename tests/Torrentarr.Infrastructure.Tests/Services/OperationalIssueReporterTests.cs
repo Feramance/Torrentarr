@@ -116,6 +116,53 @@ public sealed class OperationalIssueReporterTests
     }
 
     [Fact]
+    public async Task DelayedVerificationDoesNotResolveNewerFailureReportedByAnotherWorker()
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection)).BuildServiceProvider();
+        using var read = services.CreateScope();
+        var db = read.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var clock = new IssueClock(new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero));
+        var config = new TorrentarrConfig();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var verifier = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, config, clock);
+        using var worker = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, config, clock);
+        var issue = new OperationalIssueReport("test.health", "automation", "First failure", "Work held", "Retry", ArrInstance: "Arr");
+        await worker.ReportAsync(issue);
+        clock.Advance();
+        var oldVerification = clock.GetUtcNow().UtcDateTime;
+        config.Apply(config, 2);
+        clock.Advance();
+        var newFailure = clock.GetUtcNow().UtcDateTime;
+        await worker.ReportAsync(issue with { Title = "Newer failure" });
+        clock.Advance();
+
+        await verifier.ResolveVerifiedAsync(issue, oldVerification, "Old check completed");
+
+        var active = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        active.ResolvedAt.Should().BeNull();
+        active.LastObserved.Should().Be(newFailure);
+        active.Title.Should().Be("Newer failure");
+        active.Occurrences.Should().Be(2);
+
+        var freshVerification = clock.GetUtcNow().UtcDateTime;
+        clock.Advance();
+        await verifier.ResolveVerifiedAsync(issue, freshVerification, "New check confirmed recovery");
+        var recovered = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        recovered.ResolvedAt.Should().Be(clock.GetUtcNow().UtcDateTime);
+        recovered.Resolution.Should().Be("New check confirmed recovery");
+    }
+
+    private sealed class IssueClock(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+        public void Advance() => now = now.AddSeconds(10);
+    }
+
+    [Fact]
     public async Task RetentionKeepsActiveIssues_AndRemovedInstancesAreExplicitlyRetired()
     {
         var path = Path.Combine(Path.GetTempPath(), "issues-retention-" + Guid.NewGuid().ToString("N") + ".db");

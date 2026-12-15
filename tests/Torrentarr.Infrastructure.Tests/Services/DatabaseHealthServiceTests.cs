@@ -63,7 +63,7 @@ public sealed class DatabaseHealthServiceTests : IDisposable
         try
         {
             var source = Path.Combine(directory.FullName, "source.db");
-            var destination = Path.Combine(directory.FullName, "backup.db");
+            var destination = Path.Combine(directory.CreateSubdirectory("backup").FullName, Path.GetFileName(source));
             var logger = new Mock<ILogger>();
             await using (var connection = new SqliteConnection($"Data Source={source};Pooling=False"))
             {
@@ -81,7 +81,17 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             await File.WriteAllTextAsync(source, "invalid sqlite");
             (await DatabaseHealthService.BackupFileAsync(source, destination, logger.Object)).Should().BeFalse();
             (await File.ReadAllBytesAsync(destination)).Should().Equal(previous);
-            directory.GetFiles().Should().HaveCount(2);
+            directory.GetFiles("*", SearchOption.AllDirectories).Should().HaveCount(2);
+
+            var restored = Path.Combine(directory.FullName, "restored.db");
+            File.Copy(destination, restored);
+            await using var reopened = new SqliteConnection($"Data Source={restored};Mode=ReadOnly;Pooling=False");
+            await reopened.OpenAsync();
+            await using var read = reopened.CreateCommand();
+            read.CommandText = "PRAGMA integrity_check";
+            (await read.ExecuteScalarAsync()).Should().Be("ok");
+            read.CommandText = "SELECT value FROM test";
+            (await read.ExecuteScalarAsync()).Should().Be(42L);
         }
         finally { directory.Delete(recursive: true); }
     }

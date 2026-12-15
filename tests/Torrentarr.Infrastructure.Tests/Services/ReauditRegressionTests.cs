@@ -258,10 +258,11 @@ public sealed class ReauditRegressionTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public async Task SafeDeletionRecordsAuthorizationBeforeSendingTheClientRequest(bool responseLost, bool clientChanged)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, true)]
+    public async Task SafeDeletionRecordsAuthorizationBeforeSendingTheClientRequest(bool responseLost, bool clientChanged, bool retireAfterAdmission)
     {
         using var stub = new ArrStub();
         await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
@@ -311,6 +312,11 @@ public sealed class ReauditRegressionTests
                     Kind = TorrentStateCommands.Remove,
                     Stage = "dispatching"
                 });
+                if (retireAfterAdmission)
+                {
+                    config.Apply(new TorrentarrConfig(), 1);
+                    registry.Setup(r => r.GetClient("owner")).Returns((ITorrentClient?)null);
+                }
                 if (!responseLost) return false;
                 current = null;
                 throw new HttpRequestException("Client response was lost.");
@@ -338,8 +344,21 @@ public sealed class ReauditRegressionTests
             pendingRemoval.Should().BeNull("a definitive rejection permits a fresh attempt");
         await imports.ReconcileImportRescuesAsync("media");
 
-        stub.Deletes.Should().Be(responseLost ? 1 : 0);
-        (await db.SonarrSearchRetries.CountAsync()).Should().Be(responseLost ? 1 : 0);
+        client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()),
+            clientChanged ? Times.Never() : Times.Once());
+        if (retireAfterAdmission)
+        {
+            config.LatestRevision.Should().Be(1);
+            QueueStage().Should().Be("removing");
+            TorrentStateCommands.PendingCommand(db, torrent)?.Stage.Should().Be("uncertain");
+            stub.Deletes.Should().Be(0);
+            (await db.SonarrSearchRetries.CountAsync()).Should().Be(0);
+        }
+        else
+        {
+            stub.Deletes.Should().Be(responseLost ? 1 : 0);
+            (await db.SonarrSearchRetries.CountAsync()).Should().Be(responseLost ? 1 : 0);
+        }
     }
 
     [Theory]

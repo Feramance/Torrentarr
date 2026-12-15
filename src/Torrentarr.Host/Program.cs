@@ -2246,16 +2246,16 @@ class ProcessOrchestratorService : BackgroundService
                         { scans.Reset(); storageScans.Reset(); refresh = true; }
                         connectionRevision = latest;
                         due = scans.TakeDue(intervals, _config.GetComponentRevision(string.Empty));
+                        var managedCategories = TorrentPolicyHelper.GetAllMonitoredPolicyCategories(_config);
                         if (_qbitManager.IsConnected())
                         {
                             if (due.Count > 0) await ProcessSpecialCategoriesAsync(cycle.Token, due);
-                            var managedCategories = TorrentPolicyHelper.GetAllMonitoredPolicyCategories(_config);
                             var sort = due.Count > 0 && TorrentPolicyHelper.EnableTrackerSort(_config);
                             if (managedCategories.Count > 0 && sort)
                                 await ProcessTorrentPolicyAsync(managedCategories, due, cycle.Token);
-                            if (managedCategories.Count > 0 && freeSpaceEnabled && (refresh || storageScans.Delay <= TimeSpan.Zero))
-                                await ProcessFreeSpaceManagerAsync(managedCategories, cycle.Token, storageScans);
                         }
+                        if (managedCategories.Count > 0 && freeSpaceEnabled && (refresh || storageScans.Delay <= TimeSpan.Zero))
+                            await ProcessFreeSpaceManagerAsync(managedCategories, cycle.Token, storageScans);
                     }
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }

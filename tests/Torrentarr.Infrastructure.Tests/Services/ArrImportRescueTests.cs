@@ -46,6 +46,8 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     private int _movieCatalogStatus = 200;
     private int _queueReads;
     private int _previewReads;
+    private string? _caseSensitivePreviewId;
+    private readonly ConcurrentQueue<string?> _previewIds = new();
     private bool _replaceBeforeImportConfirmation;
     private readonly ConcurrentQueue<int[]> _fileBatches = new();
     private int _commandStatus = 201;
@@ -257,6 +259,42 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         _preview[0]!["customFormatScore"] = incoming;
         await Service().TriggerImportAsync(_torrent, "movies");
         _commands.Count.Should().Be(allowed ? 1 : 0);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RadarrImportUsesCaseSensitiveDownloadIdForBothPreviews(bool hasQueueEvidence)
+    {
+        _torrent.Hash = new string('a', 40);
+        var arrId = _torrent.Hash.ToUpperInvariant();
+        _caseSensitivePreviewId = arrId;
+        _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _torrent);
+        _client.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _files);
+        if (hasQueueEvidence) _queue[0]!["downloadId"] = arrId;
+        else _queue = [];
+        _preview[0]!["downloadId"] = arrId;
+        _preview[0]!["customFormatScore"] = 750;
+
+        var result = await Service().TriggerImportAsync(_torrent, "movies");
+
+        result.Success.Should().BeTrue(result.Message);
+        _previewIds.Should().Equal(hasQueueEvidence ? [arrId, arrId] : [_torrent.Hash, arrId, arrId]);
+        _commands.Single()["files"]![0]!["downloadId"]!.Value<string>().Should().Be(arrId);
+    }
+
+    [Fact]
+    public async Task RadarrRescueUsesTheExactDownloadIdFromTheMatchingQueueRecord()
+    {
+        var arrId = _torrent.Hash.ToUpperInvariant();
+        _caseSensitivePreviewId = arrId;
+        _queue[0]!["downloadId"] = arrId;
+        _preview[0]!["downloadId"] = arrId;
+
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+
+        _previewIds.Should().Equal(arrId);
+        _commands.Single()["files"]![0]!["downloadId"]!.Value<string>().Should().Be(arrId);
     }
 
     [Fact]
@@ -804,7 +842,10 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                             _movieFileId = 6756;
                             _installedScore = 1000;
                         }
-                        response = _preview.DeepClone();
+                        var downloadId = context.Request.QueryString["downloadId"];
+                        _previewIds.Enqueue(downloadId);
+                        response = _caseSensitivePreviewId != null && _caseSensitivePreviewId != downloadId
+                            ? new JArray() : _preview.DeepClone();
                         break;
                     case "/api/v3/history/since": response = _history.DeepClone(); break;
                     case "/api/v3/command" when context.Request.HttpMethod == "GET": response = _commandInventory.DeepClone(); break;

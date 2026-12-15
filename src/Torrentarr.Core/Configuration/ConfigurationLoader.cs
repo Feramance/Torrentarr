@@ -1,5 +1,7 @@
 using Tomlyn;
 using Tomlyn.Model;
+using Tomlyn.Parsing;
+using Tomlyn.Syntax;
 
 namespace Torrentarr.Core.Configuration;
 
@@ -105,6 +107,7 @@ public class ConfigurationLoader
 
         var tomlContent = File.ReadAllText(_configPath);
         var tomlTable = TomlSerializer.Deserialize<TomlTable>(tomlContent)!;
+        RestoreInterleavedTrackerRows(tomlContent, tomlTable);
 
         if (!persistMigrations && !tomlTable.ContainsKey("Settings"))
             throw new FormatException("Live configuration requires a Settings section.");
@@ -190,6 +193,8 @@ public class ConfigurationLoader
 
         // Parse Arr instances (Radarr-*, Sonarr-*, Lidarr-*, Readarr-*)
         config.ArrInstances = ParseArrInstances(tomlTable);
+        if (ConfigValidationHelper.DuplicateArrCategoryError(config) is { } duplicateCategory)
+            throw new InvalidDataException(duplicateCategory);
 
         if (tomlTable.TryGetValue("Trackers", out var trackerRows))
             config.Trackers = ReadTrackerRows(trackerRows).Select(ParseScopedTracker).ToList();
@@ -448,6 +453,28 @@ public class ConfigurationLoader
         }
 
         return changed;
+    }
+
+    private static void RestoreInterleavedTrackerRows(string content, TomlTable root)
+    {
+        if (!root.TryGetValue("Trackers", out var current) || current is not TomlTableArray rows)
+            return;
+
+        // Tomlyn 2.10.1 drops preceding array entries when a later [[Trackers]] section
+        // follows another table. Reparse only the root Tracker syntax, preserving row order and subtables.
+        var tables = SyntaxParser.ParseStrict(content).Tables.Where(table => (table.Name?.Key switch
+        {
+            BareKeySyntax key => key.Key?.Text,
+            StringValueSyntax key => key.Value,
+            _ => null
+        }) == "Trackers").ToArray();
+        var expected = tables.Count(table => table is TableArraySyntax && table.Name?.DotKeys?.Any() != true);
+        if (expected == rows.Count) return;
+
+        var trackerDocument = TomlSerializer.Deserialize<TomlTable>(string.Join("\n", tables));
+        if (trackerDocument?["Trackers"] is not TomlTableArray recovered || recovered.Count != expected)
+            throw new InvalidDataException("Could not read all root tracker rules; configuration was not changed.");
+        root["Trackers"] = recovered;
     }
 
     private static bool MigrateTrackerScopes(TomlTable root)

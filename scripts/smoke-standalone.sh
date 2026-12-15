@@ -30,7 +30,8 @@ cp "$binary" "$app"
 worker="$work_dir/torrentarr-worker$extension"
 cp "$worker_binary" "$worker"
 chmod +x "$app" "$worker" 2>/dev/null || true
-node "$script_dir/smoke-arr.mjs" "$work_dir/arr-port" &
+pending="$work_dir/arr-pending"
+node "$script_dir/smoke-arr.mjs" "$work_dir/arr-port" "$pending" &
 stub_pid=$!
 for _ in $(seq 1 60); do [[ -s "$work_dir/arr-port" ]] && break; sleep 0.1; done
 arr_port=$(cat "$work_dir/arr-port")
@@ -39,6 +40,7 @@ cat > "$work_dir/config.toml" <<CONFIG
 [Settings]
 ConfigVersion = "6.14.6"
 FFprobeAutoUpdate = false
+AutoUpdateEnabled = false
 LoopSleepTimer = 5
 FailedCategory = "failed"
 RecheckCategory = "recheck"
@@ -62,6 +64,8 @@ URI = "http://127.0.0.1:$arr_port"
 APIKey = "smoke"
 Category = "smoke"
 SearchOnly = true
+RssSyncTimer = 0
+RefreshDownloadsTimer = 0
 [Radarr-Smoke.Search]
 SearchMissing = false
 CONFIG
@@ -127,17 +131,37 @@ wait_for_worker() {
   echo "Worker did not complete both processing loops" >&2
   return 1
 }
-wait_for_worker
-worker_pid=$(node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1])); if(s.instance!=="Radarr-Smoke" || s.pid===Number(process.argv[2]) || !s.torrent || !s.search) process.exit(1); console.log(s.pid)' "$status_file" "$pid")
-kill -0 "$worker_pid"
-curl --fail --silent -X POST "$base_url/web/processes/Radarr-Smoke/worker/restart" >/dev/null
 for _ in $(seq 1 60); do
-  next_pid=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1])).pid)' "$status_file")
-  [[ "$next_pid" != "$worker_pid" ]] && break
+  if [[ -s "$pending" ]] && worker_pid=$(node -e '
+    const s = JSON.parse(require("fs").readFileSync(process.argv[1]));
+    if (s.instance !== "Radarr-Smoke" || !Number.isSafeInteger(s.pid) || s.pid <= 1 ||
+        s.pid === Number(process.argv[2]) || s.search?.phase !== "Running" || s.search.lastSuccess) process.exit(1);
+    console.log(s.pid);
+  ' "$status_file" "$pid" 2>/dev/null); then
+    break
+  fi
   sleep 0.5
 done
-[[ "$next_pid" != "$worker_pid" ]]
+[[ -n "${worker_pid:-}" && ! -e "$pending.closed" ]] || {
+  echo "Worker did not remain active with its first catalog read pending" >&2
+  exit 1
+}
+kill -0 "$worker_pid"
+curl --fail --silent --max-time 20 -X POST "$base_url/web/processes/Radarr-Smoke/worker/restart" >/dev/null
+next_pid=""
+for _ in $(seq 1 60); do
+  if next_pid=$(node -e '
+    const {pid} = JSON.parse(require("fs").readFileSync(process.argv[1]));
+    if (!Number.isSafeInteger(pid) || pid <= 1) process.exit(1);
+    console.log(pid);
+  ' "$status_file" 2>/dev/null) && [[ "$next_pid" != "$worker_pid" ]]; then
+    break
+  fi
+  sleep 0.5
+done
+[[ -n "$next_pid" && "$next_pid" != "$worker_pid" ]]
 wait_for_worker
+[[ -s "$pending.closed" ]] || { echo "Original catalog read survived worker restart" >&2; exit 1; }
 if kill -0 "$worker_pid" 2>/dev/null; then echo "Old worker survived restart" >&2; exit 1; fi
 worker_pid=$next_pid
 kill "$pid"
@@ -149,4 +173,5 @@ if kill -0 "$worker_pid" 2>/dev/null; then
   echo "Worker survived Host shutdown" >&2
   exit 1
 fi
-echo "Standalone Host/worker startup, restart and shutdown passed"
+[[ ! -e "$pending.write" ]] || { echo "Read-only Arr fixture received an unexpected mutation" >&2; exit 1; }
+echo "Standalone Host/worker startup, restart during a pending Arr read, and shutdown passed"

@@ -44,22 +44,25 @@ public sealed class FreeSpaceInventory
         foreach (var (id, client) in clients)
         {
             if (config.GetTorrentClient(id) is not { Disabled: false }) continue;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
             try
             {
                 // One complete response avoids publishing a client's partially read categories.
                 var observedAt = DateTime.UtcNow.Ticks;
-                var torrents = await client.GetTorrentsAsync(cancellationToken: ct);
+                var torrents = await client.GetTorrentsAsync(cancellationToken: timeout.Token);
                 foreach (var torrent in torrents) torrent.QBitInstanceName = id;
                 result.Torrents.AddRange(torrents.Select(t => new FreeSpaceTorrent(id, client, t, observedAt)));
                 result.ObservedClients[id] = observedAt;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!ct.IsCancellationRequested
+                && (ex is not OperationCanceledException || timeout.IsCancellationRequested))
             {
                 result.FailedClients.Add(id);
                 logger.LogWarning(ex, "[{Instance}] FreeSpace: unable to enumerate torrents", id);
             }
         }
-        if (!result.Complete) logger.LogWarning("FreeSpace: incomplete download inventory for {Clients}; resumes withheld for all storage", string.Join(", ", result.FailedClients));
+        if (!result.Complete) logger.LogWarning("FreeSpace: incomplete download inventory for {Clients}; allocating only for reachable clients", string.Join(", ", result.FailedClients));
         return result;
     }
 

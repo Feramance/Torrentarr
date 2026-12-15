@@ -272,6 +272,56 @@ public sealed class ArrSyncServiceTests : IDisposable
         (await MarkedIds()).Should().BeEmpty();
     }
 
+    [Fact]
+    public async Task MalformedProviderBatchCannotPromotePartialRequestsOrBlockAFreshSibling()
+    {
+        ArrInstanceConfig Arr(string scope)
+        {
+            var arr = MakeInstance("radarr");
+            arr.Category = scope;
+            arr.Search.SearchMissing = true;
+            arr.Search.Ombi = new()
+            {
+                SearchOmbiRequests = true,
+                ApprovedOnly = true,
+                OmbiURI = $"http://{scope}.test",
+                OmbiAPIKey = "fixture"
+            };
+            return arr;
+        }
+        var config = new TorrentarrConfig { ArrInstances = new() { ["Failed"] = Arr("failed"), ["Healthy"] = Arr("healthy") } };
+        var sync = CreateService(config);
+        foreach (var instance in config.ArrInstances.Keys)
+            _db.Movies.AddRange(
+                new MoviesFilesModel { ArrInstance = instance, ArrId = 1, TmdbId = 1, Monitored = true, IsRequest = true, Reason = "Missing" },
+                new MoviesFilesModel { ArrInstance = instance, ArrId = 2, TmdbId = 2, Monitored = true, Reason = "Missing" });
+        await _db.SaveChangesAsync();
+
+        using var http = new HttpClient(new OverseerrRequestFetcherTests.StubHandler
+        {
+            OnSend = req => OverseerrRequestFetcherTests.Json(req.RequestUri!.Host == "failed.test"
+                ? """[{"theMovieDbId":2,"approved":true},null]"""
+                : """[{"theMovieDbId":2,"approved":true}]""")
+        });
+        await sync.MarkRequestsAsync("Failed", http, CancellationToken.None);
+        await sync.MarkRequestsAsync("Healthy", http, CancellationToken.None);
+        var flagged = await _db.Movies.AsNoTracking().Where(m => m.IsRequest)
+            .Select(m => new { m.ArrInstance, m.ArrId }).ToArrayAsync();
+        flagged.Should().BeEquivalentTo(new[] { new { ArrInstance = "Failed", ArrId = 1 }, new { ArrInstance = "Healthy", ArrId = 2 } });
+
+        var executor = new Mock<ISearchExecutor>();
+        var requests = new Dictionary<string, int[]>();
+        executor.Setup(e => e.ExecuteSearchesAsync(It.IsAny<string>(), It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
+            .Callback((string instance, IEnumerable<SearchCandidate> candidates, CancellationToken _) =>
+                requests[instance] = candidates.Where(candidate => candidate.Priority == 0).Select(candidate => candidate.ArrId).ToArray())
+            .ReturnsAsync(new SearchResult());
+        var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, _db, config, executor.Object, sync);
+        await media.SearchMissingMediaAsync("failed");
+        await media.SearchMissingMediaAsync("healthy");
+        requests["Failed"].Should().Equal(new[] { 1 }, because: "the truncated new response must not promote a partial request");
+        requests["Healthy"].Should().Equal(new[] { 2 }, because: "a complete sibling poll independently replaces its confirmed request");
+    }
+
     [Theory]
     [InlineData(true, 1)]
     [InlineData(false, 2)]
