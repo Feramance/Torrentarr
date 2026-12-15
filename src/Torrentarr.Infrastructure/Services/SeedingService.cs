@@ -1061,6 +1061,7 @@ public class SeedingService : ISeedingService
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                if (QBittorrentClient.IsRepeatTrackerReadTimeout(instanceName, ex)) continue;
                 _logger.LogError(ex, "[{Instance}] Error processing torrent {Hash} for removal", instanceName, torrent.Hash);
                 result.Errors.Add($"{torrent.Name}: {ex.Message}");
             }
@@ -1114,6 +1115,7 @@ public class SeedingService : ISeedingService
                             error = new AggregateException("Unable to verify torrent disappearance against fresh inventory.", error, refreshError);
                         }
                     }
+                    if (QBittorrentClient.IsRepeatTrackerReadTimeout(instanceName, error)) return;
                     failures.Add(error);
                     _logger.LogError(error, "Error in {Operation} for torrent {Hash} on {Instance}", operation, torrent.Hash, instanceName);
                 }

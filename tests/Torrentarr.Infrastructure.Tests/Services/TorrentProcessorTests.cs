@@ -12,6 +12,7 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
 
@@ -644,6 +645,79 @@ public sealed class TorrentProcessorTests : IDisposable
         await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("autobrr"))
             .Should().ThrowAsync<TorrentProcessingUnavailableException>().WithMessage("*qBit-missing*");
         (await _db.TorrentLibrary.SingleAsync()).Hash.Should().Be("healthy");
+    }
+
+    [Fact]
+    public async Task TrackerDeadlineIsReportedOncePerClientAcrossProcessingAndSeeding()
+    {
+        const string category = "autobrr";
+        var config = new TorrentarrConfig();
+        config.Settings.Tagless = true;
+        var registry = new Mock<ITorrentClientRegistry>();
+        var clients = new Dictionary<string, ITorrentClient>(StringComparer.OrdinalIgnoreCase);
+        Mock<ITorrentClient> AddClient(string name, params string[] hashes)
+        {
+            config.TorrentClients[name] = new() { Host = "fixture", ManagedCategories = [category] };
+            var torrents = hashes.Select(hash => new TorrentInfo
+            {
+                Hash = hash,
+                Name = hash,
+                Category = category,
+                ClientInstanceId = name,
+                State = "uploading",
+                Progress = 1,
+                IsPrivate = true,
+                AddedOn = 1
+            }).ToList();
+            var client = new Mock<ITorrentClient>();
+            client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+            client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(torrents);
+            client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+            clients.Add(name, client.Object);
+            registry.Setup(r => r.GetClient(name)).Returns(client.Object);
+            return client;
+        }
+
+        static DependencyHttpException Deadline(string detail) =>
+            new(FailureDiagnostics.Create("qBittorrent", "read torrent trackers", "timeout", transport: detail));
+
+        var first = Deadline("first actual tracker deadline");
+        var deferred = Deadline("subsequent deferred tracker reads");
+        var other = Deadline("second client's actual tracker deadline");
+        var unrelated = new IOException("unrelated processing failure");
+        var slow = AddClient("slow", "first", "deferred-1", "deferred-2", "unrelated");
+        slow.Setup(c => c.GetTorrentTrackersAsync("first", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(first);
+        slow.Setup(c => c.GetTorrentTrackersAsync(It.Is<string>(hash => hash.StartsWith("deferred-")), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(deferred);
+        slow.Setup(c => c.GetTorrentTrackersAsync("unrelated", It.IsAny<CancellationToken>())).ThrowsAsync(unrelated);
+        var second = AddClient("another-slow", "other");
+        second.Setup(c => c.GetTorrentTrackersAsync("other", It.IsAny<CancellationToken>())).ThrowsAsync(other);
+        var healthy = AddClient("healthy", "healthy");
+        registry.Setup(r => r.GetAllClients()).Returns(clients);
+
+        var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, config, registry.Object);
+        var reporter = new Mock<IOperationalIssueReporter>();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding, issues: reporter.Object);
+        var aggregate = (await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync(category))
+            .Should().ThrowAsync<AggregateException>()).Which.Flatten();
+        aggregate.InnerExceptions.Count(e => ReferenceEquals(e, first)).Should().Be(1);
+        aggregate.InnerExceptions.Count(e => ReferenceEquals(e, other)).Should().Be(1);
+        aggregate.InnerExceptions.Count(e => e.Message.Contains(first.Message, StringComparison.Ordinal)).Should().Be(2);
+        aggregate.InnerExceptions.Should().Contain(unrelated).And.NotContain(deferred);
+        reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "torrent.processing"
+            && issue.SubjectType == "category" && issue.SubjectId == category),
+            It.IsAny<CancellationToken>()), Times.Once);
+        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "torrent.processing"
+            && issue.SubjectType == "category" && issue.SubjectId == category),
+            It.IsAny<CancellationToken>()), Times.Never);
+        reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "torrent.processing"
+            && issue.SubjectType == "torrent" && issue.SubjectId == "deferred-1"),
+            It.IsAny<CancellationToken>()), Times.Once);
+        healthy.Verify(c => c.GetTorrentTrackersAsync("healthy", It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+        slow.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]

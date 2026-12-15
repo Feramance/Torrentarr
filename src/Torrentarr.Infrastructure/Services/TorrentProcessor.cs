@@ -282,6 +282,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                     catch (SqliteWriteBusyException) { }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
+                        if (QBittorrentClient.IsRepeatTrackerReadTimeout(torrent.ClientInstanceId, ex)) continue;
                         failures.Add(ex);
                         _logger.LogError(ex, "Error processing torrent {Hash} ({Name})", torrent.Hash, torrent.Name);
                     }

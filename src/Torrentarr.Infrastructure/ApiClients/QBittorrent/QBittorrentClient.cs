@@ -498,11 +498,13 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     {
         private readonly TrackerReadPass? _previous = CurrentTrackerReadPass.Value;
         private readonly ConcurrentDictionary<string, byte> _timedOutClients = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, byte> _reportedTimeouts = new(StringComparer.OrdinalIgnoreCase);
 
         internal TrackerReadPass() => CurrentTrackerReadPass.Value = this;
 
         internal bool IsDeferred(string clientId) => _timedOutClients.ContainsKey(clientId);
         internal void Defer(string clientId) => _timedOutClients.TryAdd(clientId, 0);
+        internal bool TryReportTimeout(string clientId) => _reportedTimeouts.TryAdd(clientId, 0);
 
         public void Dispose() => CurrentTrackerReadPass.Value = _previous;
     }
@@ -542,6 +544,10 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     internal static bool IsTrackerReadTimeout(Exception error, bool duringPassOnly = false) =>
         (!duringPassOnly || CurrentTrackerReadPass.Value != null) &&
         error is IFailureDiagnostic { Diagnosis: { Operation: "read torrent trackers", Cause: "timeout" } };
+
+    // Processing and its follow-on maintenance share one failure result for this pass.
+    internal static bool IsRepeatTrackerReadTimeout(string clientId, Exception error) =>
+        CurrentTrackerReadPass.Value is { } pass && IsTrackerReadTimeout(error) && !pass.TryReportTimeout(clientId);
 
     private static DependencyHttpException TrackerReadTimeout(string transport) =>
         new(FailureDiagnostics.Create("qBittorrent", "read torrent trackers", "timeout", transport: transport));
