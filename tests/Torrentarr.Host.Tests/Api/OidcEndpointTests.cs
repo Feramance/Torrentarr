@@ -28,6 +28,8 @@ public class OidcEndpointTests
     [Theory]
     [InlineData(false, "valid")]
     [InlineData(true, "valid")]
+    [InlineData(false, "unavailable")]
+    [InlineData(true, "unavailable")]
     [InlineData(false, "rollback")]
     [InlineData(true, "rollback")]
     [InlineData(false, "stream-expiry")]
@@ -89,6 +91,14 @@ public class OidcEndpointTests
             client.DefaultRequestHeaders.Add("X-Forwarded-Proto", "https");
         }
         var challenge = await client.GetAsync(prefix + "/web/auth/oidc/challenge");
+        if (scenario == "unavailable")
+        {
+            challenge.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+            (await challenge.Content.ReadAsStringAsync()).Should().Contain("The OIDC sign-in provider is unavailable.");
+            (await Session()).GetProperty("authenticated").GetBoolean().Should().BeFalse();
+            return;
+        }
+
         challenge.StatusCode.Should().Be(HttpStatusCode.Redirect);
         var query = QueryHelpers.ParseQuery(challenge.Headers.Location!.Query);
         query["response_type"].ToString().Should().Be("code");
@@ -235,6 +245,7 @@ public class OidcEndpointTests
                     Issuer = Issuer,
                     AuthorizationEndpoint = Issuer + "/authorize",
                     TokenEndpoint = Issuer + "/token",
+                    PushedAuthorizationRequestEndpoint = scenario == "unavailable" ? Issuer + "/par" : null!,
                     SigningKeys = { new RsaSecurityKey(_key) { KeyId = "test" } }
                 };
             });
@@ -242,6 +253,11 @@ public class OidcEndpointTests
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
+            if (scenario == "unavailable")
+            {
+                request.RequestUri!.AbsoluteUri.Should().Be(Issuer + "/par");
+                return new HttpResponseMessage(HttpStatusCode.BadGateway) { Content = new StringContent("Bad Gateway") };
+            }
             request.RequestUri!.AbsoluteUri.Should().Be(Issuer + "/token");
             var form = QueryHelpers.ParseQuery(await request.Content!.ReadAsStringAsync(cancellationToken));
             form["code"].ToString().Should().Be("test-authorization-code");

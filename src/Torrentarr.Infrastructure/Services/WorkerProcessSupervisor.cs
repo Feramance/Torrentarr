@@ -485,8 +485,8 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                     var exitObservedAt = DateTime.UtcNow.Ticks;
                     _ = Task.Run(async () =>
                     {
-                        await RecoverExitedWorkerCommandsAsync(instanceName, dispatchOwner, exitObservedAt);
                         WorkerExited(instanceName, child);
+                        await RecoverExitedWorkerCommandsAsync(instanceName, dispatchOwner, exitObservedAt);
                     });
                 };
                 _reportedWorkers.Remove(instanceName);
@@ -525,8 +525,9 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         {
             await using var scope = _scopes.CreateAsyncScope();
             var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await TorrentStateCommands.MarkExitedWorkerCommandsUncertainAsync(db, owner, exitObservedAt, timeout.Token);
+            await SqliteWriteRetry.RunAsync(db, "recover exited worker dispatches",
+                token => TorrentStateCommands.MarkExitedWorkerCommandsUncertainAsync(db, owner, exitObservedAt, token),
+                CancellationToken.None, _logger, instance: instance);
         }
         catch (Exception ex)
         {

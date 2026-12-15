@@ -1,4 +1,8 @@
+using System.Net;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Infrastructure.Services;
 using RestSharp;
 
 namespace Torrentarr.Infrastructure.ApiClients.Arr;
@@ -85,9 +89,43 @@ public partial class RadarrClient : IArrActivityClient
         };
 
         request.AddJsonBody(command);
+        // Radarr retains this header as clientUserAgent on its command resource.
+        var receipt = $"Torrentarr/{Guid.NewGuid():N}";
+        request.AddHeader("UserAgent", receipt);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
+        var response = await ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
+        if (response.IsSuccessful)
+        {
+            await ArrActivityTracking.RecordAcceptedAsync(request, response, ConfigMutationGuard.DispatchedActionToken(ct));
+            return true;
+        }
+
+        ct.ThrowIfCancellationRequested();
+        if ((int)response.StatusCode is >= 400 and < 500 && response.StatusCode != HttpStatusCode.RequestTimeout)
+            return false;
+
+        using var reconciliation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        reconciliation.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            var matches = (await GetCommandsAsync(reconciliation.Token))
+                .Where(candidate => candidate.ClientUserAgent == receipt).Take(2).ToArray();
+            if (matches is [var match] && match.Id > 0
+                && string.Equals(match.Name, "MoviesSearch", StringComparison.OrdinalIgnoreCase)
+                && match.Body is JObject body && body["movieIds"] is JArray { Count: 1 } ids
+                && ids[0]?.Type == JTokenType.Integer && ids[0]!.Value<int>() == movieId)
+            {
+                ct.ThrowIfCancellationRequested();
+                await ArrActivityTracking.RecordObservedCommandAsync(match.Id, ConfigMutationGuard.DispatchedActionToken(ct));
+                return true;
+            }
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            // An inaccessible or malformed command inventory does not prove a rejection.
+        }
+        ct.ThrowIfCancellationRequested();
+        throw new RadarrSearchSubmissionUnknownException();
     }
 
     /// <summary>
@@ -669,6 +707,9 @@ public class CommandResponse
     public DateTime? Ended { get; set; }
 }
 
+internal sealed class RadarrSearchSubmissionUnknownException() : IOException(
+    "Radarr search may have been accepted; no matching command was confirmed.");
+
 public class CommandStatus
 {
     [JsonProperty("id")]
@@ -679,6 +720,12 @@ public class CommandStatus
 
     [JsonProperty("status")]
     public string Status { get; set; } = "";
+
+    [JsonProperty("clientUserAgent")]
+    public string? ClientUserAgent { get; set; }
+
+    [JsonProperty("body")]
+    public JToken? Body { get; set; }
 }
 
 public class SystemInfo

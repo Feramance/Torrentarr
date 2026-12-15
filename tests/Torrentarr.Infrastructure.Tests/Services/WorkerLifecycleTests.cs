@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Torrentarr.Core.Configuration;
@@ -68,6 +69,44 @@ public class WorkerLifecycleTests
         attempts.Should().Be(3);
         (await supervisor.GetProcessStatusAsync())["Radarr"].Status.Should().Be("Stopped");
         (await supervisor.GetProcessStatusAsync())["Radarr"].LastFailure.Should().Contain("launch failed");
+    }
+
+    [SkippableFact]
+    public async Task ExitedWorker_RestartsWhileReceiptRecoveryIsWaiting()
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses Unix child processes.");
+        var config = Config();
+        config.Settings.ProcessRestartDelay = 0;
+        var launches = 0;
+        var recovering = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseRecovery = new ManualResetEventSlim();
+        var scopes = new Mock<IServiceScopeFactory>();
+        scopes.Setup(scope => scope.CreateScope()).Returns(() =>
+        {
+            recovering.TrySetResult();
+            releaseRecovery.Wait(TimeSpan.FromSeconds(10));
+            throw new IOException("Synthetic delayed receipt recovery");
+        });
+        using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
+            Mock.Of<IMediaValidationService>(), _ => new ProcessStartInfo("/bin/sh")
+            {
+                ArgumentList = { "-c", Interlocked.Increment(ref launches) == 1 ? "exit 1" : "read command" },
+                UseShellExecute = false,
+                RedirectStandardInput = true
+            }, scopes: scopes.Object);
+        var orchestrator = (IProcessOrchestrator)supervisor;
+        try
+        {
+            await orchestrator.StartAsync();
+            await recovering.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await WaitUntil(() => Volatile.Read(ref launches) >= 2);
+            (await supervisor.GetProcessStatusAsync())["Radarr"].IsAlive.Should().BeTrue();
+        }
+        finally
+        {
+            releaseRecovery.Set();
+            await orchestrator.StopAsync();
+        }
     }
 
     [SkippableFact]

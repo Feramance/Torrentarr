@@ -36,7 +36,21 @@ internal sealed class ArrActivityTracking : IDisposable
         try
         {
             var id = JObject.Parse(response.Content ?? "{}")["id"]?.Value<int>() ?? 0;
-            if (id <= 0) return;
+            await RecordObservedCommandAsync(id, ct);
+        }
+        catch (Exception ex)
+        {
+            context.Logger?.LogDebug("Activity response unreadable for {Instance}; error={ErrorType}",
+                DiagnosticText.Safe(context.Instance), ex.GetType().Name);
+        }
+    }
+
+    internal static async Task RecordObservedCommandAsync(int id, CancellationToken ct)
+    {
+        var context = Current.Value;
+        if (id <= 0 || context?.Db == null || context.Config == null || !context.Db.Database.IsSqlite()) return;
+        try
+        {
             var server = ServerKey(context.Config);
             var submitted = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             context.Receipt?.Invoke(id, submitted);

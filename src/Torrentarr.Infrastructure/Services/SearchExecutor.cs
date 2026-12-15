@@ -650,6 +650,7 @@ public class SearchExecutor : ISearchExecutor
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (RadarrSearchSubmissionUnknownException) { throw; }
         catch (Exception ex)
         {
             FailureObservation.Record(FailureDiagnostics.FromException(ex, "Arr", "search submission"));

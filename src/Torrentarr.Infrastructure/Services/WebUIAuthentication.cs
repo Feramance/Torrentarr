@@ -313,7 +313,7 @@ public static class WebUIAuthentication
             return Results.Redirect(UrlBaseHelper.WithUrlBase(UrlBaseHelper.NormalizeUrlBase(config.WebUI.UrlBase), "/login"));
         });
 
-        app.MapGet("/web/auth/oidc/challenge", (HttpContext context) =>
+        app.MapGet("/web/auth/oidc/challenge", async Task<IResult> (HttpContext context) =>
         {
             var generation = context.RequestServices.GetRequiredService<OidcPolicy>().Current();
             var web = generation.Settings;
@@ -327,7 +327,21 @@ public static class WebUIAuthentication
                 return Results.BadRequest(new { error = "OIDC requires a local URL base" });
             var properties = new AuthenticationProperties { RedirectUri = pathBase.ToUriComponent() + "/ui" };
             properties.Items[OidcStamp] = generation.Id;
-            return Results.Challenge(properties, [OidcScheme]);
+            try
+            {
+                await context.ChallengeAsync(OidcScheme, properties);
+                return Results.Empty;
+            }
+            catch (Exception exception) when (!context.Response.HasStarted
+                && !context.RequestAborted.IsCancellationRequested
+                && exception is InvalidOperationException or HttpRequestException or TaskCanceledException)
+            {
+                context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(WebUIAuthentication))
+                    .LogWarning("OIDC sign-in challenge failed ({FailureType}); check provider connectivity, TLS and client configuration.",
+                        exception.GetType().Name);
+                return Results.Problem("The OIDC sign-in provider is unavailable.",
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
         });
     }
 
