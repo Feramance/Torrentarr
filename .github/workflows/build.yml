@@ -135,6 +135,55 @@ jobs:
         path: src/*/bin/Release/
         retention-days: 7
 
+  standalone-arm64:
+    name: Standalone runtime and database backup smoke test (ARM64)
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+
+    steps:
+    - name: Checkout PR head
+      uses: actions/checkout@v7
+      with:
+        repository: ${{ github.event.pull_request.head.repo.full_name }}
+        ref: ${{ github.event.pull_request.head.sha }}
+        persist-credentials: false
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v6.1.0
+      with:
+        global-json-file: global.json
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: 22.22.2
+
+    - name: Build WebUI
+      working-directory: webui
+      run: npm ci && npm run build
+
+    - name: Publish and smoke-test native standalone Host and worker
+      env:
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        test "$RUNNER_ARCH_NAME" = ARM64
+        test "$(uname -m)" = aarch64
+        package="$RUNNER_TEMP/torrentarr-standalone"
+        dotnet publish src/Torrentarr.Host/Torrentarr.Host.csproj -c Release -r linux-arm64 --self-contained true -o "$package"
+        dotnet publish src/Torrentarr.Workers/Torrentarr.Workers.csproj -c Release -r linux-arm64 --self-contained true \
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$package"
+        for binary in "$package/Torrentarr.Host" "$package/Torrentarr.Workers"; do
+          test -x "$binary"
+          LC_ALL=C readelf -h "$binary" | grep -Eq 'Machine:[[:space:]]+AArch64[[:space:]]*$'
+        done
+        bash scripts/smoke-standalone.sh "$package/Torrentarr.Host" 6969 "$package/Torrentarr.Workers"
+
+    - name: Verify native packaged backup and restore
+      env:
+        TORRENTARR_PACKAGED_HOST: ${{ runner.temp }}/torrentarr-standalone/Torrentarr.Host
+      run: dotnet test tests/Torrentarr.Infrastructure.Tests/Torrentarr.Infrastructure.Tests.csproj -c Release --filter FullyQualifiedName~PackagedDatabaseBackupTests
+
   docker-permissions:
     name: Docker permission smoke test
     runs-on: ubuntu-latest
