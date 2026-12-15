@@ -28,6 +28,8 @@ public sealed class PackagedDatabaseBackupTests
         var sourceDb = Path.Combine(source, "torrentarr.db");
         var restoredDb = Path.Combine(restored, "torrentarr.db");
         var backup = Path.Combine(root.FullName, "backup.db");
+        var extraction = Path.Combine(root.FullName, "extract");
+        Exception? testFailure = null;
         try
         {
             await using (var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
@@ -69,7 +71,24 @@ public sealed class PackagedDatabaseBackupTests
             }
             await AssertDatabaseAsync(restoredDb);
         }
-        finally { root.Delete(recursive: true); }
+        catch (Exception ex)
+        {
+            testFailure = ex;
+            throw;
+        }
+        finally
+        {
+            try
+            {
+                if (OperatingSystem.IsWindows())
+                    await DeleteExtractedBundleAsync(extraction);
+                root.Delete(recursive: true);
+            }
+            catch (Exception cleanupFailure) when (testFailure is not null)
+            {
+                throw new AggregateException("The backup test and its fixture cleanup both failed.", testFailure, cleanupFailure);
+            }
+        }
 
         Process Start(string directory, params string[] arguments)
         {
@@ -87,7 +106,7 @@ public sealed class PackagedDatabaseBackupTests
 
             start.Environment["TORRENTARR_CONFIG"] = Path.Combine(directory, "config.toml");
             start.Environment["TORRENTARR_OVERRIDES_DATA_PATH"] = directory;
-            start.Environment["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = Path.Combine(root.FullName, "extract");
+            start.Environment["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = extraction;
             foreach (var argument in arguments) start.ArgumentList.Add(argument);
             return Process.Start(start) ?? throw new InvalidOperationException("Failed to start packaged Host.");
         }
@@ -151,6 +170,26 @@ public sealed class PackagedDatabaseBackupTests
             Assert.Equal("ok", await command.ExecuteScalarAsync(ct));
             command.CommandText = "SELECT title FROM moviesfilesmodel WHERE arrid = 42;";
             Assert.Equal(sentinel, await command.ExecuteScalarAsync(ct));
+        }
+
+        static async Task DeleteExtractedBundleAsync(string path)
+        {
+            // Windows can briefly retain a lock on a DLL after the child has exited.
+            for (var attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+                    return;
+                }
+                catch (Exception ex) when (attempt < 20 && ex.HResult is
+                    unchecked((int)0x80070005) or // Access denied
+                    unchecked((int)0x80070020) or // Sharing violation
+                    unchecked((int)0x80070021))   // Lock violation
+                {
+                    await Task.Delay(250);
+                }
+            }
         }
 
         static async Task StopAsync(Process process)
