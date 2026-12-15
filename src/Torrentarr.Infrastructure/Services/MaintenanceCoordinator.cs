@@ -64,20 +64,28 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         lock (_stateLock)
         {
             var runs = _activeRuns.Values.Select(r => r.Run).OrderBy(r => r.StartedAt).ToList();
-            return new MaintenanceStatus
+            var now = DateTimeOffset.UtcNow;
+            var clients = _config.GetAllTorrentClients();
+            var operations = clients.SelectMany(pair => Enum.GetValues<MaintenanceOperation>().Select(op =>
             {
-                ConfigurationFingerprint = Fingerprint(),
-                Operations = _config.GetAllTorrentClients().SelectMany(pair => Enum.GetValues<MaintenanceOperation>().Select(op => new MaintenanceOperationStatus
+                var schedule = MaintenancePolicies.Schedule(pair.Value.Maintenance, op);
+                var authorized = IsAutomatic(_config, pair.Value, op);
+                return new MaintenanceOperationStatus
                 {
                     ClientInstanceId = pair.Key,
                     Operation = op,
                     Enabled = MaintenanceRequirements.Enabled(op, pair.Value.Maintenance),
                     ExecutionMode = MaintenancePolicies.Mode(pair.Value.Maintenance, op),
-                    Schedule = MaintenancePolicies.Schedule(pair.Value.Maintenance, op),
-                    Authorized = CanRunAutomatically(pair.Key, op),
-                    NextRun = CanRunAutomatically(pair.Key, op)
-                        ? CronSchedule.Next(MaintenancePolicies.Schedule(pair.Value.Maintenance, op), DateTimeOffset.UtcNow)?.ToString("O") : null
-                })).ToList(),
+                    Schedule = schedule,
+                    Authorized = authorized,
+                    NextRun = authorized ? CronSchedule.Next(schedule, now)?.ToString("O") : null
+                };
+            })).ToList();
+            var nextRuns = operations.ToLookup(op => op.ClientInstanceId, op => op.NextRun, StringComparer.OrdinalIgnoreCase);
+            return new MaintenanceStatus
+            {
+                ConfigurationFingerprint = Fingerprint(),
+                Operations = operations,
                 Protection = automation?.Protection ?? [],
                 Inspections = automation?.Inspections ?? [],
                 Recovery = automation?.Recovery ?? [],
@@ -89,12 +97,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     pair => pair.Key, _ => false, StringComparer.OrdinalIgnoreCase),
                 ArmedOperations = _config.GetAllTorrentClients().Keys.ToDictionary(id => id,
                     _ => new List<MaintenanceOperation>(), StringComparer.OrdinalIgnoreCase),
-                NextScheduledRun = _config.GetAllTorrentClients().ToDictionary(
-                    pair => pair.Key,
-                    pair => pair.Value.Maintenance.Enabled && CanRunAutomatically(pair.Key)
-                        ? CronSchedule.Next(pair.Value.Maintenance.Schedule, DateTimeOffset.UtcNow)?.ToString("O")
-                        : null,
-                    StringComparer.OrdinalIgnoreCase)
+                NextScheduledRun = clients.Keys.ToDictionary(
+                    id => id, id => nextRuns[id].Min(StringComparer.Ordinal), StringComparer.OrdinalIgnoreCase)
             };
         }
     }

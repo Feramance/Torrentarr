@@ -3664,6 +3664,42 @@ public sealed class MaintenanceSafetyTests : IDisposable
             .Should().Contain(d => d.State == "protected");
     }
 
+    [Theory]
+    [InlineData(true, "automatic", "10 * * * *", "20 * * * *")]
+    [InlineData(true, "automatic", "", "")]
+    [InlineData(true, "manual", "10 * * * *", "20 * * * *")]
+    [InlineData(false, "automatic", "10 * * * *", "20 * * * *")]
+    public void NextScheduledRunReflectsTheEarliestAuthorizedTool(
+        bool maintenanceEnabled, string mode, string privateSchedule, string trackerSchedule)
+    {
+        ClientConfig.Maintenance.Enabled = maintenanceEnabled;
+        ClientConfig.Maintenance.Schedule = "59 * * * *";
+        ClientConfig.Maintenance.AutomaticManagement.PrivateTag = "schedule-fixture";
+        ClientConfig.Maintenance.Operations["PrivateTagging"] = new() { Enabled = true, ExecutionMode = mode, Schedule = privateSchedule };
+        ClientConfig.Maintenance.Operations["TrackerErrorTagging"] = new() { Enabled = true, ExecutionMode = mode, Schedule = trackerSchedule };
+
+        var status = _maintenance.GetStatus();
+        status.NextScheduledRun.Should().ContainKey("one");
+        var upcoming = status.Operations.Where(o => o.ClientInstanceId == "one" && o.NextRun != null)
+            .Select(o => DateTimeOffset.Parse(o.NextRun!, System.Globalization.CultureInfo.InvariantCulture)).ToArray();
+        if (maintenanceEnabled && mode == "automatic")
+        {
+            upcoming.Should().HaveCount(2);
+            var expected = upcoming.Min();
+            DateTimeOffset.Parse(status.NextScheduledRun["one"]!, System.Globalization.CultureInfo.InvariantCulture)
+                .Should().Be(expected);
+            if (string.IsNullOrEmpty(privateSchedule)) expected.Minute.Should().Be(59);
+            else expected.Minute.Should().BeOneOf(10, 20);
+        }
+        else
+        {
+            upcoming.Should().BeEmpty();
+            status.NextScheduledRun["one"].Should().BeNull();
+        }
+        _maintenance.GetHistory().Should().BeEmpty();
+        _client.VerifyNoOtherCalls();
+    }
+
     [Fact]
     public async Task DailyCleanupClaimsOnceAcrossRestart_AndDoesNotCatchUpMissedRuns()
     {
