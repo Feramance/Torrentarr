@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 
@@ -334,7 +335,7 @@ public static class WebUIAuthentication
             }
             catch (Exception exception) when (!context.Response.HasStarted
                 && !context.RequestAborted.IsCancellationRequested
-                && exception is InvalidOperationException or HttpRequestException or TaskCanceledException)
+                && exception is InvalidOperationException or HttpRequestException or TaskCanceledException or OpenIdConnectProtocolException)
             {
                 context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(WebUIAuthentication))
                     .LogWarning("OIDC sign-in challenge failed ({FailureType}); check provider connectivity, TLS and client configuration.",

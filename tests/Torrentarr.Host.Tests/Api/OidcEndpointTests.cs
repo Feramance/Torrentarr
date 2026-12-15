@@ -30,6 +30,8 @@ public class OidcEndpointTests
     [InlineData(true, "valid")]
     [InlineData(false, "unavailable")]
     [InlineData(true, "unavailable")]
+    [InlineData(false, "redirect-mismatch")]
+    [InlineData(true, "redirect-mismatch")]
     [InlineData(false, "rollback")]
     [InlineData(true, "rollback")]
     [InlineData(false, "stream-expiry")]
@@ -91,11 +93,20 @@ public class OidcEndpointTests
             client.DefaultRequestHeaders.Add("X-Forwarded-Proto", "https");
         }
         var challenge = await client.GetAsync(prefix + "/web/auth/oidc/challenge");
-        if (scenario == "unavailable")
+        if (scenario is "unavailable" or "redirect-mismatch")
         {
             challenge.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
-            (await challenge.Content.ReadAsStringAsync()).Should().Contain("The OIDC sign-in provider is unavailable.");
+            var body = await challenge.Content.ReadAsStringAsync();
+            body.Should().Contain("The OIDC sign-in provider is unavailable.")
+                .And.NotContain("fixture-provider-diagnostic");
+            challenge.Headers.Location.Should().BeNull();
+            if (challenge.Headers.TryGetValues("Set-Cookie", out var cookies))
+                cookies.Should().NotContain(cookie => cookie.StartsWith("torrentarr_session="));
             (await Session()).GetProperty("authenticated").GetBoolean().Should().BeFalse();
+            using var configRequest = new HttpRequestMessage(HttpMethod.Get, prefix + "/web/config");
+            configRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            (await client.SendAsync(configRequest)).StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+            (await client.GetAsync(prefix + "/health")).StatusCode.Should().Be(HttpStatusCode.OK);
             return;
         }
 
@@ -245,7 +256,7 @@ public class OidcEndpointTests
                     Issuer = Issuer,
                     AuthorizationEndpoint = Issuer + "/authorize",
                     TokenEndpoint = Issuer + "/token",
-                    PushedAuthorizationRequestEndpoint = scenario == "unavailable" ? Issuer + "/par" : null!,
+                    PushedAuthorizationRequestEndpoint = scenario is "unavailable" or "redirect-mismatch" ? Issuer + "/par" : null!,
                     SigningKeys = { new RsaSecurityKey(_key) { KeyId = "test" } }
                 };
             });
@@ -253,9 +264,20 @@ public class OidcEndpointTests
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            if (scenario == "unavailable")
+            if (scenario is "unavailable" or "redirect-mismatch")
             {
                 request.RequestUri!.AbsoluteUri.Should().Be(Issuer + "/par");
+                if (scenario == "redirect-mismatch")
+                {
+                    var par = QueryHelpers.ParseQuery(await request.Content!.ReadAsStringAsync(cancellationToken));
+                    par["redirect_uri"].ToString().Should().Be("https://torrentarr.example.test/nested/oidc/callback");
+                    return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                    {
+                        Content = new StringContent("""
+                            {"error":"invalid_request","error_description":"Invalid parameter: redirect_uri (fixture-provider-diagnostic)"}
+                            """, Encoding.UTF8, "application/json")
+                    };
+                }
                 return new HttpResponseMessage(HttpStatusCode.BadGateway) { Content = new StringContent("Bad Gateway") };
             }
             request.RequestUri!.AbsoluteUri.Should().Be(Issuer + "/token");
