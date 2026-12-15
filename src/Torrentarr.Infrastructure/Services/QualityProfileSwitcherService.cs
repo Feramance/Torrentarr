@@ -99,6 +99,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             var switchedAt = entry.Property<DateTime?>("LastProfileSwitchTime");
             var issue = Issue(instance, ids == null ? "restore" : "prepare", id.ToString());
             var confirmedEpisodes = new List<EpisodeFilesModel>();
+            var catalogRebased = false;
             try
             {
                 var observed = await read(id) ?? throw new IOException("Current Arr profile is unknown.");
@@ -114,7 +115,8 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         {
                             if (!await RetryAsync(() => update(id, original.CurrentValue.Value, observed), config, ct))
                                 throw new IOException("Arr did not confirm profile restoration.");
-                            await RecordConfirmedProfileAsync(row, observed, original.CurrentValue.Value, confirmedEpisodes, ct);
+                            catalogRebased = await RecordConfirmedProfileAsync(row, observed, original.CurrentValue.Value,
+                                available?.FirstOrDefault(p => p.Id == original.CurrentValue.Value)?.Name, confirmedEpisodes, ct);
                         }
                         temporary.CurrentValue = original.CurrentValue;
                         original.CurrentValue = null;
@@ -126,7 +128,9 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                     {
                         if (!temporary.CurrentValue.HasValue || !await RetryAsync(() => update(id, temporary.CurrentValue.Value, observed), config, ct))
                             throw new IOException("Arr did not confirm temporary profile preparation.");
-                        if (await RecordConfirmedProfileAsync(row, observed, temporary.CurrentValue.Value, confirmedEpisodes, ct))
+                        catalogRebased = await RecordConfirmedProfileAsync(row, observed, temporary.CurrentValue.Value,
+                            available?.FirstOrDefault(p => p.Id == temporary.CurrentValue.Value)?.Name, confirmedEpisodes, ct);
+                        if (catalogRebased)
                             await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
                     }
                 }
@@ -153,16 +157,21 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                     // Commit intent first. A crash or uncertain PUT must never lose the original profile.
                     await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
                     if (!await RetryAsync(() => update(id, target.Id, observed), config, ct)) throw new IOException("Arr did not confirm temporary profile preparation.");
-                    if (await RecordConfirmedProfileAsync(row, observed, target.Id, confirmedEpisodes, ct))
+                    catalogRebased = await RecordConfirmedProfileAsync(row, observed, target.Id, target.Name, confirmedEpisodes, ct);
+                    if (catalogRebased)
                         await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
                 }
                 logger.LogInformation("Profile operation completed for {Instance}/{Id}: operation={Operation}, observedProfile={Profile}", instance, id, ids == null ? "restore" : "prepare", observed);
                 if (issues != null) await issues.ResolveAsync(issue, ct);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { RestoreUnsavedEpisodeProfiles(confirmedEpisodes); throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                RestoreUnsavedProfiles(row, catalogRebased, confirmedEpisodes);
+                throw;
+            }
             catch (Exception ex)
             {
-                RestoreUnsavedEpisodeProfiles(confirmedEpisodes);
+                RestoreUnsavedProfiles(row, catalogRebased, confirmedEpisodes);
                 ok = false;
                 // Discard uncommitted local changes, including a failed restoration save.
                 entry.State = EntityState.Detached;
@@ -176,11 +185,12 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
 
     // Keep cached profile IDs in step with an acknowledged write, without resetting search progress.
     private async Task<bool> RecordConfirmedProfileAsync(object row, int observed, int target,
-        List<EpisodeFilesModel> confirmedEpisodes, CancellationToken ct)
+        string? targetName, List<EpisodeFilesModel> confirmedEpisodes, CancellationToken ct)
     {
         if (row is MoviesFilesModel movie && movie.QualityProfileId == observed)
         {
             movie.QualityProfileId = target;
+            movie.QualityProfileName = targetName;
             return true;
         }
 
@@ -190,17 +200,28 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             && e.SeriesId == series.EntryId && e.ArrSeriesId == series.ArrId
             && e.QualityProfileId == observed).ToListAsync(ct);
         confirmedEpisodes.AddRange(episodes.Where(e => e.QualityProfileId == observed));
-        foreach (var episode in confirmedEpisodes) episode.QualityProfileId = target;
+        foreach (var episode in confirmedEpisodes)
+        {
+            episode.QualityProfileId = target;
+            episode.QualityProfileName = targetName;
+        }
         return confirmedEpisodes.Count > 0;
     }
 
-    private void RestoreUnsavedEpisodeProfiles(List<EpisodeFilesModel> confirmedEpisodes)
+    private void RestoreUnsavedProfiles(object row, bool catalogRebased, List<EpisodeFilesModel> confirmedEpisodes)
     {
-        foreach (var episode in confirmedEpisodes)
+        if (catalogRebased && row is MoviesFilesModel) Restore(row);
+        foreach (var episode in confirmedEpisodes) Restore(episode);
+
+        void Restore(object item)
         {
-            var profile = db.Entry(episode).Property(e => e.QualityProfileId);
-            profile.CurrentValue = profile.OriginalValue;
-            profile.IsModified = false;
+            var entry = db.Entry(item);
+            foreach (var field in new[] { nameof(MoviesFilesModel.QualityProfileId), nameof(MoviesFilesModel.QualityProfileName) })
+            {
+                var property = entry.Property(field);
+                property.CurrentValue = property.OriginalValue;
+                property.IsModified = false;
+            }
         }
     }
 

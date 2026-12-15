@@ -105,6 +105,7 @@ public sealed class AuditFixRegressionTests
                 [new SearchCandidate { ArrId = 42, Type = "Movie", Reason = "Missing" }])).Should().BeTrue();
             stub.Profile.Should().Be(99);
             var movie = await db.Movies.SingleAsync();
+            movie.QualityProfileName.Should().Be("Any");
             movie.Searched = true;
             movie.Upgrade = true;
             await db.SaveChangesAsync();
@@ -118,10 +119,12 @@ public sealed class AuditFixRegressionTests
         current.Upgrade.Should().BeTrue();
         await Switcher(restarted).ForceResetAllTempProfilesAsync("Arr", cfg);
         stub.Profile.Should().Be(7);
+        (await restarted.Movies.SingleAsync()).QualityProfileName.Should().BeNull();
         restarted.ChangeTracker.Clear();
         await Sync(restarted).SyncAsync("Arr");
         current = await restarted.Movies.SingleAsync();
         current.QualityProfileId.Should().Be(7);
+        current.QualityProfileName.Should().Be("HD");
         current.OriginalProfileId.Should().BeNull();
         current.Searched.Should().BeTrue();
         current.Upgrade.Should().BeTrue();
@@ -159,6 +162,7 @@ public sealed class AuditFixRegressionTests
             stub.Profile.Should().Be(99);
             var episodes = await db.Episodes.OrderBy(e => e.ArrId).ToArrayAsync();
             episodes.Select(e => e.QualityProfileId).Should().Equal(99, 7);
+            episodes.Select(e => e.QualityProfileName).Should().Equal("Any", "HD");
             episodes[0].Searched = episodes[0].Upgrade = true;
             await db.SaveChangesAsync();
         }
@@ -176,7 +180,11 @@ public sealed class AuditFixRegressionTests
         await AssertProgress(99, true);
         await Switcher(restarted).ForceResetAllTempProfilesAsync("Arr", cfg);
         stub.Profile.Should().Be(7);
+        (await restarted.Episodes.OrderBy(e => e.ArrId).Select(e => e.QualityProfileName).ToArrayAsync())
+            .Should().Equal(null, "HD");
         await AssertProgress(7, true);
+        (await restarted.Episodes.OrderBy(e => e.ArrId).Select(e => e.QualityProfileName).ToArrayAsync())
+            .Should().Equal("HD", "HD");
         stub.Profile = 11;
         await AssertProgress(11, false);
         stub.Puts.Should().Be(2);
@@ -187,7 +195,7 @@ public sealed class AuditFixRegressionTests
     {
         using var stub = new ArrStub("radarr");
         await using var db = new FailingDb(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        db.Movies.Add(new() { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 7 }); await db.SaveChangesAsync();
+        db.Movies.Add(new() { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 7, QualityProfileName = "HD" }); await db.SaveChangesAsync();
         var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
         var candidates = new[] { new SearchCandidate { ArrId = 42, Reason = "Missing" } };
         db.FailSaves = true;
@@ -197,7 +205,9 @@ public sealed class AuditFixRegressionTests
         (await switcher.SwitchToTempProfilesAsync("Arr", Config("radarr", stub.Url), candidates)).Should().BeFalse();
         db.ChangeTracker.Clear();
         (await db.Movies.SingleAsync()).OriginalProfileId.Should().Be(7);
-        (await db.Movies.SingleAsync()).QualityProfileId.Should().Be(7, "an unconfirmed PUT must not update cached evidence");
+        var movie = await db.Movies.SingleAsync();
+        movie.QualityProfileId.Should().Be(7, "an unconfirmed PUT must not update cached evidence");
+        movie.QualityProfileName.Should().Be("HD");
     }
 
     [Theory]
