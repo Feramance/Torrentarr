@@ -66,10 +66,14 @@ public sealed class PackagedDatabaseBackupTests
             var restoredPort = Configure(restored);
             using (var host = Start(restored))
             {
-                try { await AssertCatalogAsync(host, restoredPort); }
+                try
+                {
+                    await AssertCatalogAsync(host, restoredPort);
+                    // Validate normal restore while the Host still owns its WAL, not crash recovery after Kill.
+                    await AssertDatabaseAsync(restoredDb);
+                }
                 finally { await StopAsync(host); }
             }
-            await AssertDatabaseAsync(restoredDb);
         }
         catch (Exception ex)
         {
