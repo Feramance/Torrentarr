@@ -317,9 +317,12 @@ public static class LogFileApi
         var started = DateTime.UtcNow;
         var lastPing = DateTime.UtcNow;
         long lastLength = 0;
+        long lastFingerprint = 0;
         try
         {
-            lastLength = new FileInfo(path).Length;
+            await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            lastLength = fs.Length;
+            lastFingerprint = await CursorFingerprintAsync(fs, lastLength, ct);
         }
         catch
         {
@@ -333,14 +336,19 @@ public static class LogFileApi
 
             try
             {
-                var info = new FileInfo(path);
-                if (info.Exists && info.Length > lastLength)
+                await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var length = fs.Length;
+                // A rotated log can have the same size as its predecessor.
+                var offset = lastLength <= length && (lastLength == 0
+                    || lastFingerprint == await CursorFingerprintAsync(fs, lastLength, ct)) ? lastLength : 0;
+                if (length > offset)
                 {
-                    await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                    fs.Seek(lastLength, SeekOrigin.Begin);
+                    fs.Seek(offset, SeekOrigin.Begin);
                     using var reader = new StreamReader(fs);
                     var chunk = await reader.ReadToEndAsync(ct);
-                    lastLength = fs.Length;
+                    var end = fs.Position;
+                    lastFingerprint = await CursorFingerprintAsync(fs, end, ct);
+                    lastLength = end;
                     if (!string.IsNullOrEmpty(chunk))
                     {
                         foreach (var line in chunk.Replace("\r\n", "\n").Split('\n'))
@@ -355,9 +363,14 @@ public static class LogFileApi
             {
                 break;
             }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                lastLength = 0;
+                lastFingerprint = 0;
+            }
             catch
             {
-                // keep the stream alive across rotations / brief IO errors
+                // Keep the stream alive across brief IO errors.
             }
 
             if ((DateTime.UtcNow - lastPing).TotalSeconds >= SsePingSeconds)
