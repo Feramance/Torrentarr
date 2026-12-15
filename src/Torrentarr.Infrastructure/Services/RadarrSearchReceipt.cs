@@ -46,6 +46,22 @@ internal static class RadarrSearchReceipt
             return true;
         }
 
+        if (ownsNewClaim)
+        {
+            bool prepared;
+            try { prepared = await ArrActivityTracking.PrepareNewSearchAsync(); }
+            catch
+            {
+                await MaintenancePersistence.FinishClaimAsync(db, key, stored!, null);
+                throw;
+            }
+            if (!prepared)
+            {
+                await MaintenancePersistence.FinishClaimAsync(db, key, stored!, null);
+                return false;
+            }
+        }
+
         try
         {
             var accepted = await client.SearchMovieAsync(movieId, claim.Marker, reconcileOnly: !ownsNewClaim,

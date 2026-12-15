@@ -77,9 +77,9 @@ public class SearchExecutorTests
     [Fact]
     public async Task PreviouslyHeldRadarrSearchDoesNotStopAnotherMovie()
     {
-        var config = CreateConfigWithRadarr();
-        config.Settings.SearchLoopDelay = 1;
-        var service = CreateTestService(config);
+        var service = CreateTestService(CreateConfigWithRadarr(searchLoopDelay: 300));
+        var clock = new ManualClock();
+        service.Clock = clock;
         service.OnTrigger = candidate => candidate.ArrId == 1
             ? throw new RadarrSearchSubmissionUnknownException(previouslyHeld: true)
             : true;
@@ -88,11 +88,13 @@ public class SearchExecutorTests
         [
             new() { ArrId = 1, Type = "Movie", Reason = "Missing" },
             new() { ArrId = 2, Type = "Movie", Reason = "Missing" }
-        ]);
+        ], clock.Now.AddMinutes(2), default);
 
         result.SearchedIds.Should().Equal(2);
         result.Errors.Should().ContainSingle().Which.Should().Contain("Verify Radarr command history");
-        result.LoopCompleted.Should().BeFalse();
+        result.BudgetExhausted.Should().BeFalse();
+        result.LoopCompleted.Should().BeTrue();
+        clock.Delays.Should().BeEmpty();
     }
 
     [Fact]

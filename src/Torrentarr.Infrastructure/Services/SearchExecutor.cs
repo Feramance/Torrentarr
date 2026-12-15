@@ -150,6 +150,7 @@ public class SearchExecutor : ISearchExecutor
             candidatesList.Count, instanceName, searchLimit, searchLoopDelay);
 
         var isSonarr = arrConfig.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase);
+        var isRadarr = arrConfig.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase);
         var usePacing = arrConfig.Search.ActiveDownloadCeiling > 0 || arrConfig.Search.RecentGrabCooldownMinutes > 0
             || arrConfig.Search.QuietHoursEnabled || SearchLibraryGates.Enabled(arrConfig.Search)
             || arrConfig.Search.UnsuccessfulSearchRestMinutes > 0;
@@ -257,16 +258,25 @@ public class SearchExecutor : ISearchExecutor
                             continue;
                         }
                     }
-                    if (!await _profileSwitcher.SwitchToTempProfilesAsync(instanceName, arrConfig, plan.Covered, cancellationToken))
+                    async Task<bool> PrepareAsync()
                     {
-                        drained = false; submissionStopped = true;
-                        result.Errors.Add($"Search skipped for {candidate.Title}: temporary profile preparation failed.");
-                        _logger.LogInformation("Search skipped for {Title} [id={ArrId}]: temporary profile preparation failed", candidate.Title, candidate.ArrId);
-                        await history.RecordAsync(plan, "temporary profile unavailable", cycle, cancellationToken);
+                        if (!await _profileSwitcher.SwitchToTempProfilesAsync(instanceName, arrConfig, plan.Covered, cancellationToken))
+                        {
+                            drained = false; submissionStopped = true;
+                            result.Errors.Add($"Search skipped for {candidate.Title}: temporary profile preparation failed.");
+                            _logger.LogInformation("Search skipped for {Title} [id={ArrId}]: temporary profile preparation failed", candidate.Title, candidate.ArrId);
+                            await history.RecordAsync(plan, "temporary profile unavailable", cycle, cancellationToken);
+                            return false;
+                        }
+                        if (!OutOfBudget(TimeSpan.Zero)) return true;
+                        Yield(); drained = false; submissionStopped = true;
+                        return false;
+                    }
+                    if (!isRadarr && !await PrepareAsync())
+                    {
+                        if (result.BudgetExhausted) break;
                         continue;
                     }
-                    if (OutOfBudget(TimeSpan.Zero))
-                    { Yield(); drained = false; submissionStopped = true; break; }
                     var useSeriesSearch = plan.Command == "SeriesSearch";
                     if (isSonarr)
                         _logger.LogInformation("Sonarr {Command}: series={SeriesId}, season={Season}, eligible={Eligible}/{Total}",
@@ -309,16 +319,37 @@ public class SearchExecutor : ISearchExecutor
                     int? commandId = null;
                     long? submittedAt = null;
                     Func<Task>? finishSearchClaim = null;
+                    var recordSubmissionTiming = true;
+                    var skipBeforePost = false;
                     try
                     {
                         using var activity = ArrActivityTracking.Begin(_db, _logger, instanceName, arrConfig, "search",
                             receipt: (id, at) => (commandId, submittedAt) = (id, at),
-                            searchCompletion: finish => finishSearchClaim = finish);
+                            searchCompletion: finish => finishSearchClaim = finish,
+                            searchPreparation: isRadarr ? async () =>
+                            {
+                                skipBeforePost = !await PrepareAsync();
+                                return !skipBeforePost;
+                            }
+                        : null);
                         triggered = isSonarr
                             ? await TriggerSonarrSearchAsync(instanceName, arrConfig, plan, cancellationToken)
                             : await TriggerSearchForCandidateAsync(instanceName, arrConfig, candidate, false, cancellationToken);
                     }
-                    finally { _timing.Record(instanceName, Clock.GetUtcNow()); }
+                    catch (RadarrSearchSubmissionUnknownException ex) when (ex.PreviouslyHeld)
+                    {
+                        recordSubmissionTiming = false;
+                        throw;
+                    }
+                    finally
+                    {
+                        if (recordSubmissionTiming && !skipBeforePost) _timing.Record(instanceName, Clock.GetUtcNow());
+                    }
+                    if (skipBeforePost)
+                    {
+                        if (result.BudgetExhausted) break;
+                        continue;
+                    }
                     if (triggered)
                     {
                         _logger.LogInformation("Search accepted for {Title} [id={ArrId}, reason={Reason}], covering {Count} items", candidate.Title, candidate.ArrId, candidate.Reason, plan.Covered.Count);
@@ -352,8 +383,12 @@ public class SearchExecutor : ISearchExecutor
                 catch (ConfigurationBusyException) { throw; }
                 catch (Exception ex)
                 {
-                    submissionStopped = true;
-                    drained = false;
+                    var previouslyHeld = ex is RadarrSearchSubmissionUnknownException { PreviouslyHeld: true };
+                    if (!previouslyHeld)
+                    {
+                        submissionStopped = true;
+                        drained = false;
+                    }
                     _logger.LogError(ex, "SearchExecutor: error searching {Title}", candidate.Title);
                     result.Errors.Add($"Failed to search {candidate.Title}: {DiagnosticText.Error(ex)}");
                     if (!commandAccepted)
@@ -367,7 +402,7 @@ public class SearchExecutor : ISearchExecutor
                             issue = issue with { Remediation = "Verify Radarr command history before starting a manual search. Torrentarr holds this automatic search until acceptance can be confirmed." };
                         await _issues.ReportAsync(issue, cancellationToken);
                     }
-                    if (ex is RadarrSearchSubmissionUnknownException { PreviouslyHeld: true }) continue;
+                    if (previouslyHeld) continue;
                     break;
                 }
             }

@@ -74,8 +74,10 @@ public class WorkerLifecycleTests
         (await supervisor.GetProcessStatusAsync())["Radarr"].LastFailure.Should().Contain("launch failed");
     }
 
-    [SkippableFact]
-    public async Task MonitorRecoversOnlyObservedExitedOwnerAfterInitialDatabaseBusyBudget()
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MonitorRecoversOnlyObservedExitedOwnerAfterInitialDatabaseBusyBudget(bool pauseWorkers)
     {
         Skip.If(OperatingSystem.IsWindows(), "Uses Unix child processes.");
         var database = $"Data Source=worker-{Guid.NewGuid():N};Mode=Memory;Cache=Shared;Pooling=False";
@@ -91,12 +93,14 @@ public class WorkerLifecycleTests
         config.Settings.AutoRestartProcesses = false;
         var attempts = 0;
         var initialBusy = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseRecovery = new ManualResetEventSlim(!pauseWorkers);
         var scopes = new Mock<IServiceScopeFactory>();
         scopes.Setup(scope => scope.CreateScope()).Returns(() =>
         {
             if (Interlocked.Increment(ref attempts) == 1)
             {
                 initialBusy.TrySetResult();
+                releaseRecovery.Wait(TimeSpan.FromSeconds(10));
                 throw new SqliteWriteBusyException("synthetic exhausted budget", new SqliteException("busy", 5));
             }
             return provider.CreateScope();
@@ -125,6 +129,18 @@ public class WorkerLifecycleTests
                 await db.SaveChangesAsync();
                 File.WriteAllText(exitPath, "");
                 await initialBusy.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                if (pauseWorkers)
+                {
+                    var orchestrator = (IProcessOrchestrator)supervisor;
+                    await orchestrator.StopAsync();
+                    releaseRecovery.Set();
+                    // Give the monitor a full pass while the orchestrator remains paused.
+                    await Task.Delay(TimeSpan.FromSeconds(6));
+                    attempts.Should().Be(1);
+                    (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == dead)).Data.Should().Contain("dispatching");
+                    config.ArrInstances["Radarr"].Managed = false;
+                    await orchestrator.StartAsync();
+                }
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
                 while (true)
                 {
@@ -135,7 +151,7 @@ public class WorkerLifecycleTests
                 (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == other)).Data.Should().Contain("dispatching");
                 attempts.Should().Be(2);
             }
-            finally { await supervisor.StopAsync(CancellationToken.None); }
+            finally { releaseRecovery.Set(); await supervisor.StopAsync(CancellationToken.None); }
         }
         finally { root.Delete(recursive: true); }
     }

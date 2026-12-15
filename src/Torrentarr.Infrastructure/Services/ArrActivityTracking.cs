@@ -15,7 +15,7 @@ internal sealed class ArrActivityTracking : IDisposable
 {
     private sealed record Context(TorrentarrDbContext? Db, ILogger? Logger, string Instance,
         ArrInstanceConfig? Config, string Kind, string Hash, string Client, Action<int, long>? Receipt = null,
-        Action<Func<Task>>? SearchCompletion = null);
+        Action<Func<Task>>? SearchCompletion = null, Func<Task<bool>>? SearchPreparation = null);
     private static readonly AsyncLocal<Context?> Current = new();
     internal static string ClientInstance => Current.Value?.Client ?? "";
     private readonly Context? _previous;
@@ -24,8 +24,9 @@ internal sealed class ArrActivityTracking : IDisposable
         new(null, null, "", null, "", "", client ?? ""));
     internal static IDisposable Begin(TorrentarrDbContext db, ILogger logger, string instance,
         ArrInstanceConfig config, string kind, string hash = "", Action<int, long>? receipt = null,
-            Action<Func<Task>>? searchCompletion = null) => new ArrActivityTracking(
-            new(db, logger, instance, config, kind, hash, Current.Value?.Client ?? "", receipt, searchCompletion));
+            Action<Func<Task>>? searchCompletion = null, Func<Task<bool>>? searchPreparation = null) => new ArrActivityTracking(
+            new(db, logger, instance, config, kind, hash, Current.Value?.Client ?? "", receipt, searchCompletion, searchPreparation));
+    internal static Task<bool> PrepareNewSearchAsync() => Current.Value?.SearchPreparation?.Invoke() ?? Task.FromResult(true);
     internal static void CompleteSearchAfterProgress(Func<Task> complete) => Current.Value?.SearchCompletion?.Invoke(complete);
     public void Dispose() => Current.Value = _previous;
     internal static string ServerKey(ArrInstanceConfig config) => Convert.ToHexString(

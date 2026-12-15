@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Http;
@@ -126,6 +127,96 @@ public sealed class RadarrSearchReceiptTests : IDisposable
             await FluentActions.Awaiting(() => RadarrSearchReceipt.SubmitAsync(db, "first", config, client, 8, safety.Token))
                 .Should().ThrowAsync<MutationNotDispatchedException>();
         (await db.MaintenanceState.CountAsync(safety.Token)).Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task TemporaryProfileIsPreparedOnlyForNewPost(bool held, bool profileFails)
+    {
+        const string instance = "Radarr";
+        const int movieId = 8;
+        await using var db = OpenDatabase();
+        await db.Database.EnsureCreatedAsync();
+        db.Movies.Add(new() { ArrInstance = instance, ArrId = movieId, Title = "Fixture movie" });
+        await db.SaveChangesAsync();
+
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var config = new TorrentarrConfig();
+        var arr = new ArrInstanceConfig { URI = $"http://127.0.0.1:{port}", Type = "radarr", APIKey = "fixture" };
+        config.ArrInstances[instance] = arr;
+        arr.Search.UseTempForMissing = true;
+        arr.Search.QualityProfileMappings["Normal"] = "Temporary";
+
+        var claimKey = MaintenancePersistence.Key(instance, $"{ArrActivityTracking.ServerKey(arr)}:{movieId}", "radarr-search");
+        if (held) MaintenancePersistence.Write(db, claimKey, new { Marker = RadarrClient.NewSearchReceipt() });
+
+        var observed = new List<string>();
+        var fake = Task.Run(async () =>
+        {
+            while (!safety.IsCancellationRequested)
+            {
+                HttpListenerContext context;
+                try { context = await listener.GetContextAsync().WaitAsync(safety.Token); }
+                catch (OperationCanceledException) when (safety.IsCancellationRequested) { break; }
+                var key = context.Request.HttpMethod + " " + context.Request.Url!.AbsolutePath;
+                observed.Add(key);
+                var payload = key switch
+                {
+                    "GET /api/v3/command" => "[]",
+                    "GET /api/v3/movie/8" => """{"id":8,"qualityProfileId":1}""",
+                    "GET /api/v3/qualityprofile" => profileFails ? "[]" : """[{"id":1,"name":"Normal"},{"id":2,"name":"Temporary"}]""",
+                    "PUT /api/v3/movie/8" => """{"id":8,"qualityProfileId":2}""",
+                    "POST /api/v3/command" => """{"id":12}""",
+                    _ => throw new InvalidOperationException(key)
+                };
+                var bytes = Encoding.UTF8.GetBytes(payload);
+                context.Response.StatusCode = 200;
+                context.Response.ContentType = "application/json";
+                context.Response.ContentLength64 = bytes.Length;
+                await context.Response.OutputStream.WriteAsync(bytes, safety.Token);
+                context.Response.Close();
+            }
+        });
+        var restart = new DatabaseRestartCoordinator();
+        var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart),
+            restart);
+        SearchResult result;
+        try
+        {
+            result = await executor.ExecuteSearchesAsync(instance,
+                [new() { ArrId = movieId, Type = "Movie", Title = "Fixture movie", Reason = "Missing" }], safety.Token);
+        }
+        finally
+        {
+            safety.Cancel();
+            await fake;
+        }
+
+        if (held)
+        {
+            observed.Should().OnlyContain(call => call == "GET /api/v3/command");
+            result.Errors.Should().ContainSingle().Which.Should().Contain("Verify Radarr command history");
+            (await db.MaintenanceState.AnyAsync(row => row.Key == claimKey)).Should().BeTrue();
+        }
+        else
+        {
+            observed.Should().Contain("GET /api/v3/qualityprofile");
+            (await db.MaintenanceState.AnyAsync(row => row.Key == claimKey)).Should().BeFalse();
+            if (profileFails)
+            {
+                observed.Should().NotContain("POST /api/v3/command");
+                result.Errors.Should().ContainSingle().Which.Should().Contain("temporary profile preparation failed");
+            }
+            else
+            {
+                observed.Should().ContainInOrder("PUT /api/v3/movie/8", "POST /api/v3/command");
+                result.SearchedIds.Should().Equal(movieId);
+            }
+        }
     }
 
     public void Dispose() => _scratch.Delete(true);

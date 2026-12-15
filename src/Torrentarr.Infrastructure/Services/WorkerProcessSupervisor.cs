@@ -30,6 +30,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     private readonly ConcurrentQueue<(string Instance, string Owner, long ExitedAt)> _deferredReceiptRecovery = new();
     private readonly Func<string, ProcessStartInfo> _startInfo;
     private volatile bool _stopping;
+    private CancellationToken _hostStoppingToken;
     private readonly object _gate = new();
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly HashSet<string> _reportedWorkers = new(StringComparer.OrdinalIgnoreCase);
@@ -57,6 +58,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        _hostStoppingToken = stoppingToken;
         await EnsureFFprobeUpdatedAsync(stoppingToken);
         stoppingToken.ThrowIfCancellationRequested();
         StartWorkers();
@@ -493,7 +495,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                     _ = Task.Run(async () =>
                     {
                         WorkerExited(instanceName, child);
-                        await RecoverExitedWorkerCommandsAsync(instanceName, dispatchOwner, exitObservedAt);
+                        await RecoverExitedWorkerCommandsAsync(instanceName, dispatchOwner, exitObservedAt, _hostStoppingToken);
                     });
                 };
                 _reportedWorkers.Remove(instanceName);
@@ -525,9 +527,9 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         }
     }
 
-    private async Task RecoverExitedWorkerCommandsAsync(string instance, string owner, long exitObservedAt, CancellationToken ct = default)
+    private async Task RecoverExitedWorkerCommandsAsync(string instance, string owner, long exitObservedAt, CancellationToken ct)
     {
-        if (_scopes == null) return;
+        if (_scopes == null || ct.IsCancellationRequested) return;
         try
         {
             await using var scope = _scopes.CreateAsyncScope();
@@ -536,9 +538,9 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 token => TorrentStateCommands.MarkExitedWorkerCommandsUncertainAsync(db, owner, exitObservedAt, token),
                 ct, _logger, instance: instance);
         }
-        catch (SqliteWriteBusyException) when (!_stopping && !ct.IsCancellationRequested)
+        catch (SqliteWriteBusyException) when (!ct.IsCancellationRequested)
         {
-            // Keep only OS-confirmed exits in memory; no inference survives a Host restart.
+            // A reversible worker stop pauses retries, but must not discard confirmed exits.
             _deferredReceiptRecovery.Enqueue((instance, owner, exitObservedAt));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
