@@ -84,6 +84,105 @@ public sealed class AuditFixRegressionTests
     }
 
     [Fact]
+    public async Task OwnedRadarrProfileChangesKeepSearchProgressButExternalChangesInvalidateIt()
+    {
+        using var stub = new ArrStub("radarr");
+        using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        var cfg = Config("radarr", stub.Url);
+        cfg.Category = "media";
+        cfg.Search.SearchMissing = true;
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Arr"] = cfg;
+        ArrSyncService Sync(TorrentarrDbContext db) => new(NullLogger<ArrSyncService>.Instance, config, db, new());
+        QualityProfileSwitcherService Switcher(TorrentarrDbContext db) => new(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        await using (var db = new TorrentarrDbContext(options))
+        {
+            await db.Database.EnsureCreatedAsync();
+            await Sync(db).SyncAsync("Arr");
+            (await Switcher(db).SwitchToTempProfilesAsync("Arr", cfg,
+                [new SearchCandidate { ArrId = 42, Type = "Movie", Reason = "Missing" }])).Should().BeTrue();
+            stub.Profile.Should().Be(99);
+            var movie = await db.Movies.SingleAsync();
+            movie.Searched = true;
+            movie.Upgrade = true;
+            await db.SaveChangesAsync();
+        }
+
+        await using var restarted = new TorrentarrDbContext(options);
+        await Sync(restarted).SyncAsync("Arr");
+        var current = await restarted.Movies.SingleAsync();
+        current.QualityProfileId.Should().Be(99);
+        current.Searched.Should().BeTrue();
+        current.Upgrade.Should().BeTrue();
+        await Switcher(restarted).ForceResetAllTempProfilesAsync("Arr", cfg);
+        stub.Profile.Should().Be(7);
+        restarted.ChangeTracker.Clear();
+        await Sync(restarted).SyncAsync("Arr");
+        current = await restarted.Movies.SingleAsync();
+        current.QualityProfileId.Should().Be(7);
+        current.OriginalProfileId.Should().BeNull();
+        current.Searched.Should().BeTrue();
+        current.Upgrade.Should().BeTrue();
+
+        stub.Profile = 11;
+        restarted.ChangeTracker.Clear();
+        await Sync(restarted).SyncAsync("Arr");
+        current = await restarted.Movies.SingleAsync();
+        current.QualityProfileId.Should().Be(11);
+        current.Searched.Should().BeFalse();
+        current.Upgrade.Should().BeFalse();
+        stub.Puts.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task OwnedSonarrSeriesProfileChangesKeepEpisodeProgressButExternalChangesInvalidateIt()
+    {
+        using var stub = new ArrStub("sonarr");
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        var cfg = Config("sonarr", stub.Url);
+        cfg.Category = "media";
+        cfg.Search.SearchMissing = true;
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Arr"] = cfg;
+        ArrSyncService Sync(TorrentarrDbContext db) => new(NullLogger<ArrSyncService>.Instance, config, db, new());
+        QualityProfileSwitcherService Switcher(TorrentarrDbContext db) => new(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        await using (var db = new TorrentarrDbContext(options))
+        {
+            await db.Database.EnsureCreatedAsync();
+            await Sync(db).SyncAsync("Arr");
+            (await Switcher(db).SwitchToTempProfilesAsync("Arr", cfg,
+                [new SearchCandidate { ArrId = 43, SeriesId = 42, Type = "Episode", Reason = "Missing" }])).Should().BeTrue();
+            stub.Profile.Should().Be(99);
+            var episodes = await db.Episodes.OrderBy(e => e.ArrId).ToArrayAsync();
+            episodes.Select(e => e.QualityProfileId).Should().Equal(99, 7);
+            episodes[0].Searched = episodes[0].Upgrade = true;
+            await db.SaveChangesAsync();
+        }
+
+        await using var restarted = new TorrentarrDbContext(options);
+        async Task AssertProgress(int profile, bool expected)
+        {
+            restarted.ChangeTracker.Clear();
+            await Sync(restarted).SyncAsync("Arr");
+            var episodes = await restarted.Episodes.OrderBy(e => e.ArrId).ToArrayAsync();
+            episodes.Select(e => e.QualityProfileId).Should().Equal(profile, 7);
+            episodes[0].Searched.Should().Be(expected);
+            episodes[0].Upgrade.Should().Be(expected);
+        }
+        await AssertProgress(99, true);
+        await Switcher(restarted).ForceResetAllTempProfilesAsync("Arr", cfg);
+        stub.Profile.Should().Be(7);
+        await AssertProgress(7, true);
+        stub.Profile = 11;
+        await AssertProgress(11, false);
+        stub.Puts.Should().Be(2);
+    }
+
+    [Fact]
     public async Task FailedIntentSavePreventsRemotePut_AndFailedPutRetainsIntent()
     {
         using var stub = new ArrStub("radarr");
@@ -98,6 +197,7 @@ public sealed class AuditFixRegressionTests
         (await switcher.SwitchToTempProfilesAsync("Arr", Config("radarr", stub.Url), candidates)).Should().BeFalse();
         db.ChangeTracker.Clear();
         (await db.Movies.SingleAsync()).OriginalProfileId.Should().Be(7);
+        (await db.Movies.SingleAsync()).QualityProfileId.Should().Be(7, "an unconfirmed PUT must not update cached evidence");
     }
 
     [Theory]
@@ -321,6 +421,20 @@ public sealed class AuditFixRegressionTests
                     var body = path == "/api" ? """{"current":"v3"}""" : path.EndsWith("qualityprofile") ? """[{"id":7,"name":"HD"},{"id":99,"name":"Any"}]"""
                         : path.EndsWith("system/status") ? """{"version":"4.0.0"}"""
                         : $"{{\"id\":{itemId},\"qualityProfileId\":{Profile},\"title\":\"Item\",\"tags\":[3],\"metadataProfileId\":1}}";
+                    if (path.EndsWith("/movie"))
+                        body = JsonSerializer.Serialize(new[] { new { id = 42, tmdbId = 42, title = "Fixture movie",
+                            year = 2000, monitored = true, qualityProfileId = Profile, hasFile = false, minimumAvailability = "announced" } });
+                    if (path.EndsWith("/series"))
+                        body = JsonSerializer.Serialize(new[] {
+                            new { id = 42, tvdbId = 42, title = "Fixture series", monitored = true, qualityProfileId = Profile },
+                            new { id = 52, tvdbId = 52, title = "Other series", monitored = true, qualityProfileId = 7 }
+                        });
+                    if (path.EndsWith("/episode"))
+                    {
+                        var seriesId = int.Parse(context.Request.QueryString["seriesId"]!);
+                        body = JsonSerializer.Serialize(new[] { new { id = seriesId + 1, seriesId, title = "Fixture episode",
+                            monitored = true, seasonNumber = 1, episodeNumber = 1, hasFile = false, airDateUtc = "2000-01-01T00:00:00Z" } });
+                    }
                     if (path.EndsWith("/history/since"))
                         body = ImportHistoryDate is { } date
                             ? JsonSerializer.Serialize(new[] { new { id = 1, downloadId = "TARGET", eventType = "downloadFolderImported", date } })

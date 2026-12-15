@@ -98,6 +98,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             var temporary = entry.Property<int?>("CurrentProfileId");
             var switchedAt = entry.Property<DateTime?>("LastProfileSwitchTime");
             var issue = Issue(instance, ids == null ? "restore" : "prepare", id.ToString());
+            var confirmedEpisodes = new List<EpisodeFilesModel>();
             try
             {
                 var observed = await read(id) ?? throw new IOException("Current Arr profile is unknown.");
@@ -109,8 +110,12 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         throw new InvalidOperationException("Arr profile changed outside Torrentarr; manual reconciliation required.");
                     if (ids == null)
                     {
-                        if (observed != original.CurrentValue && !await RetryAsync(() => update(id, original.CurrentValue.Value, observed), config, ct))
-                            throw new IOException("Arr did not confirm profile restoration.");
+                        if (observed != original.CurrentValue)
+                        {
+                            if (!await RetryAsync(() => update(id, original.CurrentValue.Value, observed), config, ct))
+                                throw new IOException("Arr did not confirm profile restoration.");
+                            await RecordConfirmedProfileAsync(row, observed, original.CurrentValue.Value, confirmedEpisodes, ct);
+                        }
                         temporary.CurrentValue = original.CurrentValue;
                         original.CurrentValue = null;
                         switchedAt.CurrentValue = null;
@@ -121,6 +126,8 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                     {
                         if (!temporary.CurrentValue.HasValue || !await RetryAsync(() => update(id, temporary.CurrentValue.Value, observed), config, ct))
                             throw new IOException("Arr did not confirm temporary profile preparation.");
+                        if (await RecordConfirmedProfileAsync(row, observed, temporary.CurrentValue.Value, confirmedEpisodes, ct))
+                            await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
                     }
                 }
                 else if (ids != null)
@@ -146,13 +153,16 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                     // Commit intent first. A crash or uncertain PUT must never lose the original profile.
                     await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
                     if (!await RetryAsync(() => update(id, target.Id, observed), config, ct)) throw new IOException("Arr did not confirm temporary profile preparation.");
+                    if (await RecordConfirmedProfileAsync(row, observed, target.Id, confirmedEpisodes, ct))
+                        await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
                 }
                 logger.LogInformation("Profile operation completed for {Instance}/{Id}: operation={Operation}, observedProfile={Profile}", instance, id, ids == null ? "restore" : "prepare", observed);
                 if (issues != null) await issues.ResolveAsync(issue, ct);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { RestoreUnsavedEpisodeProfiles(confirmedEpisodes); throw; }
             catch (Exception ex)
             {
+                RestoreUnsavedEpisodeProfiles(confirmedEpisodes);
                 ok = false;
                 // Discard uncommitted local changes, including a failed restoration save.
                 entry.State = EntityState.Detached;
@@ -162,6 +172,36 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         }
         if (ok && issues != null) await issues.ResolveAsync(Issue(instance, ids == null ? "restore" : "prepare", ids == null ? "" : string.Join(",", ids.Order())), ct);
         return ok;
+    }
+
+    // Keep cached profile IDs in step with an acknowledged write, without resetting search progress.
+    private async Task<bool> RecordConfirmedProfileAsync(object row, int observed, int target,
+        List<EpisodeFilesModel> confirmedEpisodes, CancellationToken ct)
+    {
+        if (row is MoviesFilesModel movie && movie.QualityProfileId == observed)
+        {
+            movie.QualityProfileId = target;
+            return true;
+        }
+
+        if (row is not SeriesFilesModel series) return false;
+        // Sonarr episodes always inherit their owning series profile.
+        var episodes = await db.Episodes.Where(e => e.ArrInstance == series.ArrInstance
+            && e.SeriesId == series.EntryId && e.ArrSeriesId == series.ArrId
+            && e.QualityProfileId == observed).ToListAsync(ct);
+        confirmedEpisodes.AddRange(episodes.Where(e => e.QualityProfileId == observed));
+        foreach (var episode in confirmedEpisodes) episode.QualityProfileId = target;
+        return confirmedEpisodes.Count > 0;
+    }
+
+    private void RestoreUnsavedEpisodeProfiles(List<EpisodeFilesModel> confirmedEpisodes)
+    {
+        foreach (var episode in confirmedEpisodes)
+        {
+            var profile = db.Entry(episode).Property(e => e.QualityProfileId);
+            profile.CurrentValue = profile.OriginalValue;
+            profile.IsModified = false;
+        }
     }
 
     private static OperationalIssueReport Issue(string instance, string operation, string id = "") => new(
