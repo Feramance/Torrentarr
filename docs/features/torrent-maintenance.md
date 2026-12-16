@@ -21,6 +21,18 @@ Every original configuration option remains available. Common options appear fir
 
 Drafts stay available while moving between Settings and Maintenance. Switching maintenance clients or leaving both groups prompts before discarding changes. Preview plans expire at their configured TTL, execute once, and become invalid after relevant configuration changes. Preview results appear in the originating category. Open **Maintenance → Recent Runs** for history.
 
+## If a move is interrupted
+
+A qBittorrent category or save-path change does not prove that the files moved.
+After an interrupted cross-filesystem move, the destination may contain an
+incomplete file of the expected size. Do not retry over that file or delete the
+original based on the displayed progress.
+
+Keep the original and the incomplete copy separate. Once you have verified which
+copy is intact, restore the destination from it and have qBittorrent force a
+recheck. Verify completion before removing either copy, and honor the torrent's
+seeding requirements.
+
 ## Scheduling and protection
 
 Every torrent removal and deletion of referenced torrent content requires current HnR clearance. Manual execution, custom-format rejection, failed categories, import errors, and file exclusions cannot bypass it. Unmet or unknown obligations prevent those deletion actions. They do not block imports, configured pauses/resumes, tracker/category changes, or repair; those actions retain their own scope, capability, path, and ownership checks. Arr queue removal and blocklisting for failed downloads follow confirmed protected removal; Arr is not asked to remove the torrent independently. Recycle preparation rechecks clearance and restores moved content if clearance changes before client removal.

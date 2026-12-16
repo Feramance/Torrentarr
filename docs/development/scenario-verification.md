@@ -104,6 +104,26 @@ torrent moved it to the writable destination with identical bytes and the same
 inode. The ignored torrent and its file were unchanged. This check did not
 exercise an interrupted move, an automatic retry, or a live torrent.
 
+In a separate network-isolated Linux test with stock qBittorrent 5.3.1, the
+client was killed while it was copying a generated file across filesystems.
+The source and control files survived with unchanged checksums. The destination
+held an incomplete file of the expected size. A direct retry reported 100%
+without replacing the incomplete bytes; a forced recheck dropped progress to
+0%. Keeping the original, separating the partial file, restoring the verified
+bytes, restarting the client and forcing another recheck returned it to 100%.
+Both torrent records remained and no peers or uploads were involved. This test
+used the stock client's **Set Location** API, not an interrupted Torrentarr
+request.
+
+## Unix updater interruption
+
+At `71e8270`, a disposable Linux x64 fixture stopped the production Unix
+updater after it replaced the Worker and before it replaced the Host. The next
+launch path contained an old Host and a new Worker. Both backups were intact.
+Without the interruption, both new files were installed and staging was
+removed. The fixture used marker files and did not publish or install a release.
+The mixed-version interruption outcome remains open.
+
 ## Repeat the deterministic checks
 
 Run from the repository root with the prerequisites in [Testing](testing.md). The new assertions reuse [test projects](https://github.com/Feramance/Torrentarr/tree/e07f6bbadf9c2ada8b12a5a9073f3b96afbbb482/tests), disposable SQLite and files, and fake external responses. Filters include pre-existing assertions.
