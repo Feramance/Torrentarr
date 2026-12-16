@@ -143,6 +143,21 @@ Fix `AutoUpdateCron` to five fields with valid ranges (hour 0–23, etc.). Inval
 
 Ensure the process user can write to the executable directory and temp space for the download. Check Host logs and `update_state` on `GET /web/meta`.
 
+### Interrupted Linux or macOS update
+
+Run only one Host per installation directory and let its process supervisor
+finish stopping the old process before starting the replacement. If the
+updater is interrupted after it begins replacing the binaries, the next Host
+startup checks the installed Host and Worker. It normally restores the previous
+Worker when the previous Host is still installed, or keeps the new pair when
+both replacements completed.
+
+If startup cannot verify the pair, it stops without launching a Worker. Keep
+the update journal and backup copies, and restore both executables from the
+same verified release. Do not mix the files or delete the recovery records
+just to make startup proceed. Recovery does not apply to a self-update that
+was started by an older release without a journal.
+
 ### No binary for this platform
 
 Release assets follow CI naming (e.g. `linux-x64`, `linux-arm64`, `osx-x64`, `osx-arm64`, `win-x64`). If no asset matches, use **Docker** or **build from source**.

@@ -242,6 +242,60 @@ public class UpdateServiceTests
     }
 
     [Theory]
+    [InlineData("staged", "old host", "old worker", true)]
+    [InlineData("worker-replaced", "old host", "new worker", true)]
+    [InlineData("both-replaced", "new host", "new worker", true)]
+    [InlineData("externally-changed", "new host", "unknown worker", false)]
+    [InlineData("missing-backup", "old host", "new worker", false)]
+    [InlineData("different-configured-path", "old host", "new worker", false)]
+    public void UnixUpdateRecovery_OnlyUsesVerifiedFiles(string cut, string hostBytes, string workerBytes, bool canRecover)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var dir = Directory.CreateTempSubdirectory("torrentarr-unix-recovery-");
+        try
+        {
+            var host = Path.Combine(dir.FullName, "host");
+            var worker = Path.Combine(dir.FullName, "worker");
+            var pathAtStartup = cut == "different-configured-path" ? worker + "-changed" : worker;
+            var suffix = Guid.NewGuid().ToString("N");
+            var pending = host + ".update-pending";
+            static string Digest(string text) => Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+
+            File.WriteAllText(host, hostBytes);
+            File.WriteAllText(worker, workerBytes);
+            File.WriteAllText(host + ".bak-" + suffix, "old host");
+            if (cut != "missing-backup") File.WriteAllText(worker + ".bak-" + suffix, "old worker");
+            File.WriteAllText(pending, System.Text.Json.JsonSerializer.Serialize(new
+            {
+                Suffix = suffix,
+                WorkerPath = worker,
+                OldHost = Digest("old host"),
+                NewHost = Digest("new host"),
+                OldWorker = Digest("old worker"),
+                NewWorker = Digest("new worker")
+            }));
+
+            if (canRecover)
+            {
+                UpdateService.RecoverUnixUpdate(host, pathAtStartup);
+                UpdateService.RecoverUnixUpdate(host, pathAtStartup);
+                File.Exists(pending).Should().BeFalse();
+                File.ReadAllText(worker).Should().Be(hostBytes == "old host" ? "old worker" : "new worker");
+            }
+            else
+            {
+                FluentActions.Invoking(() => UpdateService.RecoverUnixUpdate(host, pathAtStartup)).Should().Throw<IOException>();
+                File.Exists(pending).Should().BeTrue();
+                File.Exists(host + ".bak-" + suffix).Should().BeTrue();
+                File.ReadAllText(worker).Should().Be(workerBytes);
+            }
+            File.ReadAllText(host).Should().Be(hostBytes);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Theory]
     [InlineData("worker.dll")]
     [InlineData("missing-worker")]
     [InlineData("host")]

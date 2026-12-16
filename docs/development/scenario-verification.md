@@ -122,7 +122,13 @@ updater after it replaced the Worker and before it replaced the Host. The next
 launch path contained an old Host and a new Worker. Both backups were intact.
 Without the interruption, both new files were installed and staging was
 removed. The fixture used marker files and did not publish or install a release.
-The mixed-version interruption outcome remains open.
+With the Unix journal in place, an isolated updater child was killed at the
+same rename boundary. A normal new invocation of the old Host restored the
+old Worker before starting application services; another launch was
+idempotent. Guard tests exercise both outcome pairs and reject changed paths,
+missing backups, and unknown binary contents. This verifies supervised
+process restart, not concurrent Host launches sharing the installation or
+physical power loss.
 
 ## Repeat the deterministic checks
 

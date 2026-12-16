@@ -21,6 +21,7 @@ public class UpdateService
     private readonly TorrentarrConfig _config;
     private readonly WorkerProcessSupervisor? _workers;
     private readonly IOperationalIssueReporter? _issues;
+    private int _applyClaim;
     private static OperationalIssueReport Issue(string operation) => new("update." + operation, "system", "Application update " + operation + " failed", "Update progress could not be confirmed; the last known installation is retained.", "Check network connectivity, release availability and application logs.");
 
     // Cached check result — refreshed at most once per hour
@@ -302,6 +303,9 @@ public class UpdateService
             return Task.CompletedTask;
         }
 
+        if (Interlocked.CompareExchange(ref _applyClaim, 1, 0) != 0)
+            return Task.CompletedTask;
+
         ApplyState.InProgress = true;
         ApplyState.LastResult = null;
         ApplyState.LastError = null;
@@ -311,9 +315,11 @@ public class UpdateService
             string? tempDir = null;
             var helperStarted = false;
             var workersStopped = false;
+            var unixActivated = false;
+            string? currentExe = null;
             try
             {
-                var currentExe = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName
+                currentExe = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName
                     ?? throw new InvalidOperationException("Cannot determine current executable path");
                 var currentDir = Path.GetDirectoryName(currentExe)!;
                 tempDir = Path.Combine(Path.GetTempPath(), $"torrentarr-update-{Guid.NewGuid():N}");
@@ -366,10 +372,15 @@ public class UpdateService
                 }
                 else
                 {
+                    if (_workers != null)
+                    {
+                        workersStopped = true;
+                        await ((Torrentarr.Core.Interfaces.IProcessOrchestrator)_workers).StopAsync(CancellationToken.None);
+                    }
                     await ApplyUnixUpdateAsync(currentExe, currentDir, extractDir);
+                    unixActivated = true;
                     ApplyState.LastResult = "success";
                     ApplyState.CompletedAt = DateTime.UtcNow;
-                    ApplyState.InProgress = false;
                 }
                 ApplyState.LastError = null;
 
@@ -380,15 +391,22 @@ public class UpdateService
             }
             catch (Exception ex)
             {
-                if (workersStopped && !helperStarted && _workers != null)
+                var unixRecoveryPending = !OperatingSystem.IsWindows() && currentExe != null && File.Exists(UnixJournalPath(currentExe));
+                if (helperStarted || unixActivated || unixRecoveryPending)
+                    lifetime.StopApplication();
+                else if (workersStopped && !helperStarted && _workers != null)
                     try { await ((Torrentarr.Core.Interfaces.IProcessOrchestrator)_workers).StartAsync(CancellationToken.None); }
                     catch (Exception restartError) { _logger.LogError(restartError, "Unable to resume workers after failed update"); }
-                if (_issues != null) await _issues.ReportAsync(Issue("apply"), ct);
                 _logger.LogError(ex, "UpdateService: Update failed");
-                ApplyState.InProgress = false;
                 ApplyState.LastResult = "error";
                 ApplyState.LastError = ex.Message;
                 ApplyState.CompletedAt = DateTime.UtcNow;
+                if (!helperStarted && !unixActivated && !unixRecoveryPending)
+                {
+                    ApplyState.InProgress = false;
+                    Interlocked.Exchange(ref _applyClaim, 0);
+                }
+                if (_issues != null) await _issues.ReportAsync(Issue("apply"), CancellationToken.None);
             }
             finally
             {
@@ -461,43 +479,98 @@ public class UpdateService
         }
     }
 
+    private sealed record UnixUpdateJournal(string Suffix, string WorkerPath, string OldHost, string NewHost, string? OldWorker, string NewWorker);
+    private static string UnixJournalPath(string host) => host + ".update-pending";
+    private static FileStream LockUnixUpdate(string host) =>
+        new(host + ".update-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    private static string? DigestIfPresent(string path)
+    {
+        if (!File.Exists(path)) return null;
+        using var stream = File.OpenRead(path);
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
+    }
+
     internal static Task ApplyUnixUpdateAsync(string currentExe, string currentDir, string extractDir, string? configuredWorker = null)
     {
         var targets = ResolveUpdateTargets(currentExe, currentDir, extractDir, configuredWorker);
+        var worker = targets[0];
+        var host = targets[1];
+        using var gate = LockUnixUpdate(currentExe);
+        RecoverUnixUpdate(currentExe, worker.Destination);
+        if (!File.Exists(host.Destination))
+            throw new IOException("The installed Host executable is unavailable.");
         StageUpdate(targets, unix: true);
-        var installed = new List<UpdateTarget>();
-        var recovered = true;
+        var pending = UnixJournalPath(currentExe);
+        var temporary = pending + ".new-" + Guid.NewGuid().ToString("N");
         try
         {
-            foreach (var target in targets)
+            var journal = new UnixUpdateJournal(host.Staged[(host.Destination.Length + 5)..],
+                Path.GetFullPath(worker.Destination), DigestIfPresent(host.Backup)!, DigestIfPresent(host.Staged)!,
+                DigestIfPresent(worker.Backup), DigestIfPresent(worker.Staged)!);
+            if (journal.OldHost == journal.NewHost && journal.OldWorker != journal.NewWorker)
+                throw new IOException("Cannot change the Worker without a distinct Host binary.");
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                File.Move(target.Staged, target.Destination, overwrite: true);
-                installed.Add(target);
+                System.Text.Json.JsonSerializer.Serialize(stream, journal);
+                stream.Flush(flushToDisk: true);
             }
-        }
-        catch
-        {
-            foreach (var target in installed.AsEnumerable().Reverse())
-            {
-                try
-                {
-                    if (target.Existed) File.Move(target.Backup, target.Destination, overwrite: true);
-                    else File.Delete(target.Destination);
-                }
-                catch { recovered = false; }
-            }
-            if (!recovered) throw new IOException("Update rollback failed; recovery copies remain beside the installed executables");
-            throw;
+            File.Move(temporary, pending, overwrite: false);
+            File.Move(worker.Staged, worker.Destination, overwrite: true);
+            File.Move(host.Staged, host.Destination, overwrite: true);
         }
         finally
         {
-            foreach (var target in targets)
-            {
-                File.Delete(target.Staged);
-                if (recovered) File.Delete(target.Backup);
-            }
+            if (File.Exists(pending)) RecoverUnixUpdate(currentExe, worker.Destination);
+            else foreach (var target in targets) { File.Delete(target.Staged); File.Delete(target.Backup); }
+            File.Delete(temporary);
         }
         return Task.CompletedTask;
+    }
+
+    internal static void RecoverUnixUpdateOnStartup()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var host = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
+        if (host == null || !File.Exists(UnixJournalPath(host))) return;
+        var worker = Environment.GetEnvironmentVariable("TORRENTARR_WORKER_PATH");
+        if (string.IsNullOrWhiteSpace(worker))
+        {
+            worker = Path.Combine(Path.GetDirectoryName(host)!, "torrentarr-workers-" + GetWorkerAssetPattern());
+        }
+        using var gate = LockUnixUpdate(host);
+        RecoverUnixUpdate(host, Path.GetFullPath(worker));
+    }
+
+    internal static void RecoverUnixUpdate(string host, string worker)
+    {
+        var pending = UnixJournalPath(host);
+        if (!File.Exists(pending)) return;
+        using var input = File.OpenRead(pending);
+        var journal = System.Text.Json.JsonSerializer.Deserialize<UnixUpdateJournal>(input);
+        if (journal == null || !Guid.TryParseExact(journal.Suffix, "N", out _) ||
+            !string.Equals(journal.WorkerPath, Path.GetFullPath(worker), StringComparison.Ordinal) ||
+            journal.OldHost == null || journal.NewHost == null || journal.NewWorker == null ||
+            string.Equals(Path.GetFullPath(host), Path.GetFullPath(worker), StringComparison.Ordinal))
+            throw new IOException("The interrupted update journal is invalid; recovery copies were preserved.");
+        var hostDigest = DigestIfPresent(host);
+        var workerDigest = DigestIfPresent(worker);
+        if (hostDigest == journal.OldHost && workerDigest == journal.NewWorker && workerDigest != journal.OldWorker)
+        {
+            var backup = worker + ".bak-" + journal.Suffix;
+            if (journal.OldWorker == null) File.Delete(worker);
+            else if (DigestIfPresent(backup) == journal.OldWorker) File.Move(backup, worker, overwrite: true);
+            else throw new IOException("The previous Worker could not be verified; recovery copies were preserved.");
+        }
+        else if (!(hostDigest == journal.OldHost && workerDigest == journal.OldWorker) &&
+                 !(hostDigest == journal.NewHost && workerDigest == journal.NewWorker))
+            throw new IOException("The installed Host/Worker pair could not be verified; recovery copies were preserved.");
+        // Once the pair is verified, a restart can repeat cleanup safely.
+        foreach (var destination in new[] { host, worker })
+        {
+            File.Delete(destination + ".new-" + journal.Suffix);
+            File.Delete(destination + ".bak-" + journal.Suffix);
+        }
+        File.Delete(pending);
     }
 
     private static void ApplyWindowsUpdate(string currentExe, string currentDir, string extractDir, int[] workerPids)
