@@ -3552,6 +3552,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("added")]
     [InlineData("completion")]
     [InlineData("counter")]
+    [InlineData("clock-backward")]
+    [InlineData("clock-forward")]
     public async Task FinalRemovalBoundary_RejectsPersistedClearanceFromBeforeAReset(string change)
     {
         var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.SeedingTime = 200000; torrent.CompletionOn = 1;
@@ -3576,6 +3578,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
         if (change == "added") torrent.AddedOn++;
         if (change == "completion") torrent.CompletionOn++;
         if (change == "counter") torrent.SeedingTime--;
+        if (change == "clock-backward") _hnrClock.Now = _hnrClock.Now.AddSeconds(-1);
+        if (change == "clock-forward") _hnrClock.Now = _hnrClock.Now.AddMinutes(4);
         var result = await _deletion.RemoveMaintenanceTorrentAsync("one", torrent.Hash, true, await _inventory.BuildAsync());
         result.Success.Should().BeFalse(); File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
