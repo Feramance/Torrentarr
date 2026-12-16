@@ -11,12 +11,14 @@ coverage changes here and do not close the live combined scenarios.
 
 All 53 scenario IDs and nine combined priorities are listed, not certified. A source comparison is not an execution. TestServer, browser HTTP stubs, packaged worker binaries, and a real deployed service are distinct evidence.
 
+For the latest results, use the [53-row evidence index](https://github.com/Feramance/Torrentarr/issues/629#issuecomment-7739868117) and the [verification log](https://github.com/Feramance/Torrentarr/issues/629#verification-progress). The matrix below retains earlier observations at their recorded revisions. Passing PR checks and testing a PR image do not verify a subsequently published release. The Linux kernel SMB3 read-only mount check was excluded and not run.
+
 
 ## Scenario rows
 
 **Evidence labels describe what is recorded, not overall completion.** A live fixture uses a real packaged process, client, browser, or filesystem for the stated behavior. An automated fixture may stub dependencies or use a TestServer. An inspected fixture was read, not credited as executed here. Anything listed as remaining is unverified in the stated combination. Some rows have more than one type of evidence; the label highlights the strongest relevant evidence for a subcase, not every edge.
 
-The most recent targeted packaged checks below used Linux x86_64 at [#630 commit `ba53efc`](https://github.com/Feramance/Torrentarr/tree/ba53efc748a8ed999dbddeb1eee3627bc41d5d5a). They used stock qBittorrent 5.3.1 for shared ownership and tracker-loss rollback, Torrentarr 7.1.0-1 for the old-package migration and restore, and a disposable pinned Caddy/Keycloak setup for browser authentication. Earlier runs retain their own revision or release context below. CI status and platform builds do not certify native install, rollback, or mounted filesystem behavior.
+An earlier set of targeted packaged checks used Linux x86_64 at [#630 commit `ba53efc`](https://github.com/Feramance/Torrentarr/tree/ba53efc748a8ed999dbddeb1eee3627bc41d5d5a). They used stock qBittorrent 5.3.1 for shared ownership and tracker-loss rollback, Torrentarr 7.1.0-1 for the old-package migration and restore, and a disposable pinned Caddy/Keycloak setup for browser authentication. Earlier runs retain their own revision or release context below. CI status and platform builds do not certify native install, rollback, or mounted filesystem behavior.
 
 | ID | Scenario | Recorded evidence | Evidence / remaining work |
 | --- | --- | --- | --- |
@@ -87,6 +89,20 @@ The most recent targeted packaged checks below used Linux x86_64 at [#630 commit
 | P1-7 | Large catalog/datasets + long-running maintenance + rotations + sparse schedule + worker restart. | Verified in one packaged Linux run: while maintenance was held, the log rolled and remained readable, the worker was replaced and completed a successful read, and a 1,051-item catalog still paged without duplicates. Leap-day Monday projection stayed 2044-02-29T00:00:00Z; only one dummy placement and no Arr writes. A second combined packaged run deleted and recreated a shorter streamed log while maintenance and catalog work stayed active; the fixed legacy stream resumed, JSON signalled rotation, and search recovered. External sync, mixed-client stale/empty and other clock boundaries remain open. |
 | P1-8 | Live client side effects lost/rejected, real hardlinks and mounted volumes, cross-seed owners and path aliases across OSes. | Partial (RC, Linux): separately verified live qBittorrent placement with lost reply and same-inode rollback on a private tmpfs with a simulated lost removal reply. Two stock qBittorrent clients with different hashes shared one mapped file; record-only removal left the sibling and shared bytes alone. A separate staged file was restored on tracker transport loss with no removal request. New ownership after staging, live tracker credit and Windows/macOS mounts remain open. |
 | P2-9 | Release packaging, upgrades and restore from supported versions; Windows/macOS/Linux plus Docker/arm64 where shipped. | Linux x64 artifact replacement and rollback passed with disposable state. Platform builds are tracked in PR CI; native install and restore are separate evidence and not implied by build success. |
+
+## Category placement: command accepted versus files moved
+
+In a disposable Linux fixture with qBittorrent 5.3.1, the client accepted the
+category change but could not move the generated file to a read-only mount.
+The reported category and save path changed; the file remained at its original
+location. A transport acknowledgment or an empty follow-up preview is not proof
+that the move finished.
+
+After correcting the destination, the client did not retry the move on its own
+during the check. Explicitly using **Set Location** on that one disposable
+torrent moved it to the writable destination with identical bytes and the same
+inode. The ignored torrent and its file were unchanged. This check did not
+exercise an interrupted move, an automatic retry, or a live torrent.
 
 ## Repeat the deterministic checks
 
