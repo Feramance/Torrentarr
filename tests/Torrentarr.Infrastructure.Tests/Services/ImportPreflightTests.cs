@@ -569,6 +569,47 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         _posts.Should().BeEmpty();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RechecksTorrentOwnershipAfterRefreshingImportEvidence(bool secondOwnerAppears)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        _config.TorrentClients["sibling"] = new() { Host = "sibling" };
+        var sibling = new Mock<ITorrentClient>();
+        _registry.Setup(registry => registry.GetClient("sibling")).Returns(sibling.Object);
+        var fileReads = 0;
+        _client.Setup(client => client.GetTorrentFilesAsync("download", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => { fileReads++; return _files; });
+        var duplicate = new TorrentInfo
+        {
+            Hash = _torrent.Hash,
+            ClientInstanceId = "sibling",
+            Name = "Pack",
+            AddedOn = 2,
+            Category = "media",
+            Progress = 1,
+            State = "uploading",
+            ContentPath = "/downloads/Pack",
+            SavePath = "/downloads"
+        };
+        sibling.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => secondOwnerAppears && fileReads >= 2 ? [duplicate] : []);
+
+        var result = await Service().TriggerImportAsync(_torrent, "media");
+
+        fileReads.Should().BeGreaterThanOrEqualTo(2);
+        if (secondOwnerAppears)
+        {
+            result.Deferred.Should().BeTrue();
+            _posts.Should().BeEmpty();
+        }
+        else
+        {
+            _posts.Should().ContainSingle();
+        }
+    }
+
     [Fact]
     public async Task ChangedArrIdentityDuringPreflightPreventsSubmission()
     {

@@ -185,7 +185,6 @@ public partial class ArrImportService
             var ready = prepared.Where(item => item.Decision.State == "ready").ToArray();
             if (ready.Length > 0)
             {
-                if (!await RescueTorrentUnchangedAsync(torrent, ct)) return Held("Torrent identity changed or is ambiguous across clients.");
                 foreach (var item in ready)
                 {
                     var info = new FileInfo(item.LocalPath!);
@@ -203,6 +202,7 @@ public partial class ArrImportService
                     && fresh.Decision.Fingerprint == item.Decision.Fingerprint))) return Held("Import eligibility changed during preflight.");
                 if (await HasUnfinishedImportCommandAsync(client, torrent.Hash, ct))
                     return Held("An import command is already active for this download.");
+                if (!await RescueTorrentUnchangedAsync(torrent, ct)) return Held("Torrent identity changed or is ambiguous across clients.");
                 foreach (var item in ready) { item.Decision.State = "pending"; item.Decision.SubmittedAt = now; }
             }
             var importMode = ready.Length > 0 ? await ResolveProtectedImportModeAsync(torrent, arr, ct) : "Copy";
