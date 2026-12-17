@@ -155,7 +155,7 @@ public static class MaintenanceRecovery
     public static bool CanRecycle(RecoveryIncident state, ErrorRecoveryConfig cfg, DateTimeOffset now)
         => state.Stage == "recurring" && state.CompletedAt.HasValue && state.FailureSince.HasValue
             && now - state.FailureSince >= TimeSpan.FromMinutes(cfg.SustainedFailureMinutes)
-            && state.LastObserved.HasValue && now - state.LastObserved <= TimeSpan.FromMinutes(6);
+            && state.LastObserved is { } observed && now >= observed && now - observed <= TimeSpan.FromMinutes(6);
 
     public static async Task<bool> RequestAsync(TorrentarrDbContext db, ITorrentClient client, TorrentInfo torrent, string kind, ErrorRecoveryConfig cfg, CancellationToken ct)
         => (await RequestWithResultAsync(db, client, torrent, kind, cfg, ct)).Success;

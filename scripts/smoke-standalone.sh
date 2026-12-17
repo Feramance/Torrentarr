@@ -76,6 +76,23 @@ TORRENTARR_WORKER_PATH="$worker" \
 DOTNET_BUNDLE_EXTRACT_BASE_DIR="$work_dir/extract" \
   "$app" --repair-database
 
+# Model a stopped updater after Worker replacement, before Host replacement.
+node - "$app" "$worker" <<'JS'
+const fs = require("node:fs");
+const {createHash, randomUUID} = require("node:crypto");
+const [host, worker] = process.argv.slice(2);
+const digest = bytes => createHash("sha256").update(bytes).digest("hex").toUpperCase();
+const suffix = randomUUID().replace(/-/g, "");
+const oldWorker = digest(fs.readFileSync(worker));
+const newWorker = "interrupted update smoke marker";
+fs.renameSync(worker, worker + ".bak-" + suffix);
+fs.writeFileSync(worker, newWorker);
+fs.writeFileSync(host + ".update-pending", JSON.stringify({
+  Suffix: suffix, WorkerPath: worker, OldHost: digest(fs.readFileSync(host)),
+  NewHost: digest("different host"), OldWorker: oldWorker, NewWorker: digest(newWorker)
+}));
+JS
+
 TORRENTARR_CONFIG="$work_dir/config.toml" \
 TORRENTARR_WORKER_PATH="$worker" \
 DOTNET_BUNDLE_EXTRACT_BASE_DIR="$work_dir/extract" \
@@ -91,6 +108,9 @@ for _ in $(seq 1 60); do
 done
 
 curl --fail --silent "$base_url/health" | grep -q '"healthy"'
+cmp "$worker_binary" "$worker"
+[[ ! -e "$app.update-pending" ]]
+echo "Standalone Host restored the matching Worker before startup"
 index=$(curl --fail --silent --location "$base_url/ui/")
 [[ "$index" == *'<html'* ]]
 asset=$(printf '%s\n' "$index" | node -e '

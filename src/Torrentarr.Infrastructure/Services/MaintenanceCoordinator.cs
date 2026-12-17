@@ -563,6 +563,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         using var processing = ConfigMutationGuard.EnterProcessing();
         if (expectedRevision.HasValue && expectedRevision != _config.Revision) return;
         var minute = new DateTimeOffset(now.UtcDateTime.AddTicks(-(now.UtcDateTime.Ticks % TimeSpan.TicksPerMinute)), TimeSpan.Zero);
+        var claim = minute.ToString("O");
         foreach (var (id, cfg) in _config.GetAllTorrentClients())
         {
             if (cfg.Disabled || !cfg.Maintenance.Enabled) continue;
@@ -576,8 +577,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 due = due.Where(op =>
                 {
                     var key = MaintenancePersistence.Key(id, op.ToString(), "scheduled-minute");
-                    if (MaintenancePersistence.Read<ScanCursor>(db, key).Position == minute.ToString("O")) return false;
-                    MaintenancePersistence.Write(db, key, new ScanCursor { Position = minute.ToString("O") });
+                    // UTC round-trip strings preserve minute order, even after the clock moves backwards.
+                    if (string.CompareOrdinal(MaintenancePersistence.Read<ScanCursor>(db, key).Position, claim) >= 0) return false;
+                    MaintenancePersistence.Write(db, key, new ScanCursor { Position = claim });
                     return true;
                 }).ToList();
                 transaction.Commit();

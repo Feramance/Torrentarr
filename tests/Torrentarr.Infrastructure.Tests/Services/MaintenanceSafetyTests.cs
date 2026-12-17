@@ -930,6 +930,36 @@ public sealed class MaintenanceSafetyTests : IDisposable
         MaintenanceRecovery.CanRecycle(MaintenanceRecovery.Read(_db, torrent, "ErrorRecovery"), cfg, now.AddMinutes(1500)).Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(-7, false)]
+    [InlineData(-1, true)]
+    [InlineData(1, false)]
+    public async Task RecoveryPreview_RequiresRecentNonFutureFailureObservation(int observationOffsetMinutes, bool eligible)
+    {
+        var torrent = AddTorrent();
+        torrent.State = "error";
+        var config = ClientConfig.Maintenance.ErrorRecovery;
+        config.Enabled = true;
+        config.Outcome = "recycle";
+        var now = DateTimeOffset.UtcNow;
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "recovery:ErrorRecovery"),
+            new RecoveryIncident
+            {
+                AddedOn = torrent.AddedOn,
+                Stage = "recurring",
+                Attempts = config.MaxRepairAttempts,
+                CompletedAt = now.AddDays(-2),
+                FailureSince = now.AddDays(-2),
+                LastObserved = now.AddMinutes(observationOffsetMinutes)
+            });
+
+        var plan = await Preview(MaintenanceOperation.ErrorRecovery);
+        plan.Actions.Should().HaveCount(eligible ? 1 : 0);
+        if (eligible) plan.Actions.Single().Kind.Should().Be(MaintenanceActionKind.RecycleContent);
+        File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
     private readonly AdjustableTimeProvider _hnrClock = new();
 
     private void ObserveHnrThroughGrace(TorrentInfo torrent, List<TorrentTracker> trackers)
@@ -3641,6 +3671,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
 
         var accepted = await Remove();
         accepted.Success.Should().BeTrue(accepted.Error);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Once);
         _client.Verify(c => c.DeleteTorrentsAsync(It.Is<List<string>>(hashes => hashes.SequenceEqual(new[] { torrent.Hash })),
             !recycle, It.IsAny<CancellationToken>()), Times.Once);
         if (!recycle)
@@ -3790,6 +3821,35 @@ public sealed class MaintenanceSafetyTests : IDisposable
             _deletion, NullLogger<MaintenanceCoordinator>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
         await restarted.RunDueAsync(day);
         restarted.GetHistory().Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task ScheduledMaintenanceDoesNotReplayEarlierMinutesAfterClockRollback()
+    {
+        ClientConfig.Maintenance.AutomaticManagement.PrivateTag = "schedule-fixture";
+        ClientConfig.Maintenance.Operations["PrivateTagging"] = new() { Enabled = true, ExecutionMode = "automatic", Schedule = "* * * * *" };
+        var firstMinute = new DateTimeOffset(2026, 12, 16, 3, 15, 0, TimeSpan.Zero);
+        await _maintenance.RunDueAsync(firstMinute);
+        await _maintenance.RunDueAsync(firstMinute.AddMinutes(1));
+
+        var torrent = AddTorrent("new", "new.mkv");
+        torrent.IsPrivate = true;
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        _client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        using var restarted = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(), Mock.Of<IHardlinkInspector>(),
+            _deletion, NullLogger<MaintenanceCoordinator>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+
+        await restarted.RunDueAsync(firstMinute);
+        await restarted.RunDueAsync(firstMinute.AddMinutes(1));
+        restarted.GetHistory().Should().HaveCount(2);
+        _client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+
+        await restarted.RunDueAsync(firstMinute.AddMinutes(2));
+        await restarted.RunDueAsync(firstMinute.AddMinutes(2));
+        restarted.GetHistory().Should().HaveCount(3);
+        _client.Verify(c => c.AddTagsAsync(It.Is<List<string>>(hashes => hashes.SequenceEqual(new[] { "new" })),
+            It.Is<List<string>>(tags => tags.SequenceEqual(new[] { "schedule-fixture" })), It.IsAny<CancellationToken>()), Times.Once());
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
     }
 
     [Fact]

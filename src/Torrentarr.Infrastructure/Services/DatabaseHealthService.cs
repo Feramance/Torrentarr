@@ -14,6 +14,8 @@ namespace Torrentarr.Infrastructure.Services;
 /// </summary>
 public class DatabaseHealthService : IDatabaseHealthService
 {
+    private static readonly string[] SqliteCompanionSuffixes = ["-wal", "-shm", "-journal"];
+
     private readonly ILogger<DatabaseHealthService> _logger;
     private readonly TorrentarrDbContext _dbContext;
     private readonly string _dbPath;
@@ -184,6 +186,7 @@ public class DatabaseHealthService : IDatabaseHealthService
             if (IsLiveDatabasePath(destination, sourceFile.FullName) || IsResolvedLiveDatabasePath(destinationFile, sourceFile))
                 throw new IOException("Backup destination resolves to the source database or one of its SQLite companion files.");
 
+            RejectDestinationWithCompanions(destination);
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
@@ -205,6 +208,7 @@ public class DatabaseHealthService : IDatabaseHealthService
             }
 
             ct.ThrowIfCancellationRequested();
+            RejectDestinationWithCompanions(destination);
             File.Move(temporary, destination, overwrite: true);
             logger.LogInformation("Database backup complete: {Destination}", destination);
             return true;
@@ -219,11 +223,17 @@ public class DatabaseHealthService : IDatabaseHealthService
             if (temporary != null && File.Exists(temporary)) File.Delete(temporary);
         }
 
+        static void RejectDestinationWithCompanions(string destination)
+        {
+            if (SqliteCompanionSuffixes.Any(suffix => File.Exists(destination + suffix)))
+                throw new IOException("Backup destination has SQLite companion files. Close its database or select a different path.");
+        }
+
         static bool IsLiveDatabasePath(string destination, string source)
         {
             var comparison = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            return new[] { "", "-wal", "-shm", "-journal" }
-                .Any(suffix => destination.Equals(source + suffix, comparison));
+            return destination.Equals(source, comparison)
+                || SqliteCompanionSuffixes.Any(suffix => destination.Equals(source + suffix, comparison));
         }
 
         static bool IsResolvedLiveDatabasePath(FileInfo destination, FileInfo source)

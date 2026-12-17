@@ -107,6 +107,57 @@ public sealed class DatabaseHealthServiceTests : IDisposable
         finally { directory.Delete(recursive: true); }
     }
 
+    [Fact]
+    public async Task BackupRefusesDestinationWithActiveWalAndAllowsRetryAfterClose()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-backup-active-");
+        try
+        {
+            var source = Path.Combine(directory.FullName, "source.db");
+            var destination = Path.Combine(directory.FullName, "backup.db");
+            SqliteConnection Open(string path) => new($"Data Source={path};Pooling=False");
+            async Task<object?> Execute(SqliteConnection connection, string sql)
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = sql;
+                return await command.ExecuteScalarAsync();
+            }
+
+            await using var input = Open(source);
+            await input.OpenAsync();
+            await Execute(input, "CREATE TABLE test (value INTEGER); INSERT INTO test VALUES (42);");
+            (await DatabaseHealthService.BackupFileAsync(source, destination, NullLogger.Instance)).Should().BeTrue();
+
+            await using (var prior = Open(destination))
+            {
+                await prior.OpenAsync();
+                (await Execute(prior, "PRAGMA journal_mode=WAL;")).Should().Be("wal");
+                await Execute(prior, "PRAGMA wal_autocheckpoint=0;");
+                await Execute(prior, "UPDATE test SET value=7;");
+                await Execute(input, "UPDATE test SET value=43;");
+                File.Exists(destination + "-wal").Should().BeTrue();
+                File.Exists(destination + "-shm").Should().BeTrue();
+
+                var logger = new Mock<ILogger>();
+                (await DatabaseHealthService.BackupFileAsync(source, destination, logger.Object)).Should().BeFalse();
+                logger.Invocations.SelectMany(call => call.Arguments.OfType<IOException>()).Should()
+                    .Contain(error => error.Message.Contains("SQLite companion files"));
+                await using var reopened = Open(destination);
+                await reopened.OpenAsync();
+                (await Execute(reopened, "SELECT value FROM test")).Should().Be(7L);
+                (await Execute(prior, "SELECT value FROM test")).Should().Be(7L);
+                directory.GetFiles("*.tmp").Should().BeEmpty();
+            }
+
+            (await DatabaseHealthService.BackupFileAsync(source, destination, NullLogger.Instance)).Should().BeTrue();
+            await using var restored = Open(destination);
+            await restored.OpenAsync();
+            (await Execute(restored, "PRAGMA quick_check")).Should().Be("ok");
+            (await Execute(restored, "SELECT value FROM test")).Should().Be(43L);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
     [SkippableFact]
     public async Task BackupRejectsSourceThroughWindowsDirectoryJunction()
     {

@@ -34,6 +34,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     private string? _statusJson;
     private bool _failWrites;
     private bool _failSearchWrites;
+    private int _searchWriteError = 400;
     private bool _keepQueueAfterDelete;
     private string? _profilesJson;
     private bool _specialsSeasonMonitored;
@@ -994,6 +995,45 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         _automaticSearches.Should().Be(0);
     }
 
+    [Fact]
+    public async Task Search_RedirectDoesNotReplayPostOrExposeDestination()
+    {
+        _failSearchWrites = true;
+        _searchWriteError = 307;
+
+        var outcome = await FluentActions.Awaiting(() => new SonarrClient(_url, _key).SearchEpisodeAsync([1]))
+            .Should().ThrowAsync<SonarrSearchSubmissionUnknownException>();
+
+        outcome.Which.Diagnosis.HttpStatus.Should().Be(307);
+        outcome.Which.Remediation.Should().Contain("final Sonarr URL").And.NotContain("redirect-target");
+        _requests.Should().ContainSingle(r => r.Method == "POST").And.NotContain(r => r.Path.EndsWith("redirect-target"));
+    }
+
+    [Theory]
+    [InlineData("v3", "episode", 502)]
+    [InlineData("v3", "series", 408)]
+    [InlineData("v5", "season", 429)]
+    [InlineData("v5", "episode", 503)]
+    public async Task Search_AmbiguousResponseIsNotReplayedOrTreatedAsRejection(string version, string scope, int status)
+    {
+        _version = version;
+        _failSearchWrites = true;
+        _searchWriteError = status;
+        var client = new SonarrClient(_url, _key);
+        Func<Task<bool>> search = scope switch
+        {
+            "episode" => () => client.SearchEpisodeAsync([1, 2]),
+            "series" => () => client.SearchSeriesAsync(7),
+            _ => () => client.SearchSeasonAsync(7, 2)
+        };
+
+        var outcome = await FluentActions.Awaiting(() => search()).Should()
+            .ThrowAsync<SonarrSearchSubmissionUnknownException>();
+
+        outcome.Which.Diagnosis.HttpStatus.Should().Be(status);
+        _requests.Should().ContainSingle(r => r.Method == "POST");
+    }
+
     [Theory]
     [InlineData("v3")]
     [InlineData("v5")]
@@ -1144,7 +1184,16 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                 queue["totalRecords"] = ((JArray)queue["records"]!).Count;
                 json = queue.ToString(Formatting.None);
             }
-            ctx.Response.StatusCode = relative == "" ? _discoveryStatus : relative.EndsWith("/system/status") ? _statusCode : (_failWrites && ctx.Request.HttpMethod == "DELETE" || _failSearchWrites && ctx.Request.HttpMethod == "POST") ? 400 : 200;
+            ctx.Response.StatusCode = relative switch
+            {
+                "" => _discoveryStatus,
+                _ when relative.EndsWith("/system/status") => _statusCode,
+                _ when _failWrites && ctx.Request.HttpMethod == "DELETE" => 400,
+                _ when _failSearchWrites && ctx.Request.HttpMethod == "POST" => _searchWriteError,
+                _ => 200
+            };
+            if (ctx.Response.StatusCode == 307)
+                ctx.Response.RedirectLocation = _url + "/redirect-target";
             if (ctx.Request.HttpMethod == "DELETE" && ctx.Response.StatusCode == 200)
             {
                 var query = ctx.Request.QueryString;

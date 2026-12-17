@@ -400,6 +400,8 @@ public class SearchExecutor : ISearchExecutor
                             .WithFailure(ex, "Arr", "search");
                         if (ex is RadarrSearchSubmissionUnknownException)
                             issue = issue with { Remediation = "Verify Radarr command history before starting a manual search. Torrentarr holds this automatic search until acceptance can be confirmed." };
+                        else if (ex is SonarrSearchSubmissionUnknownException sonarrFailure)
+                            issue = issue with { Remediation = sonarrFailure.Remediation };
                         await _issues.ReportAsync(issue, cancellationToken);
                     }
                     if (previouslyHeld) continue;
@@ -696,7 +698,7 @@ public class SearchExecutor : ISearchExecutor
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-        catch (RadarrSearchSubmissionUnknownException) { throw; }
+        catch (Exception ex) when (ex is RadarrSearchSubmissionUnknownException or SonarrSearchSubmissionUnknownException) { throw; }
         catch (Exception ex)
         {
             FailureObservation.Record(FailureDiagnostics.FromException(ex, "Arr", "search submission"));
