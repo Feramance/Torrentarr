@@ -398,8 +398,11 @@ public sealed class OperationalIssueEndpointTests
             var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
             db.OperationalIssues.AddRange(scenarios.Select(test => new Torrentarr.Infrastructure.Database.Models.OperationalIssue
             {
-                Code = test.Code, Category = "automation", Title = "Visibility fixture",
-                FirstObserved = now.AddMinutes(-10), LastObserved = test.Observed
+                Code = test.Code,
+                Category = "automation",
+                Title = "Visibility fixture",
+                FirstObserved = now.AddMinutes(-10),
+                LastObserved = test.Observed
             }));
             await db.SaveChangesAsync();
         }
