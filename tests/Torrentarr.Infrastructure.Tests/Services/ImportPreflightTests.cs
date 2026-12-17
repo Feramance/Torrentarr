@@ -39,6 +39,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     private bool _queueClear;
     private int _postStatus = 201;
     private int _previewReads;
+    private Action? _afterPost;
     private bool _changePreviewOnRefresh;
     private string _apiVersion = "v3";
     private const string Type = "sonarr";
@@ -358,6 +359,49 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         Advance();
         (await Service(restarted).TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
         _posts.Should().HaveCount(2);
+    }
+
+    [Fact]
+    public async Task OwnerAppearingAfterAcceptanceHoldsDurableReceiptUntilUniquenessReturns()
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        var source = Path.Combine(_root, "Pack", "episode.mkv");
+        var original = File.ReadAllBytes(source);
+        var duplicate = false;
+        var protectedBeforeAck = false;
+        var sibling = new Mock<ITorrentClient>();
+        sibling.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => duplicate ? [new TorrentInfo { Hash = _torrent.Hash, ClientInstanceId = "sibling" }] : []);
+        _config.TorrentClients["sibling"] = new() { Host = "sibling" };
+        _registry.Setup(registry => registry.GetClient("sibling")).Returns(sibling.Object);
+        _afterPost = () =>
+        {
+            using var observer = OpenDb();
+            protectedBeforeAck = ImportRescueReceipt.BlocksRemoval(observer, _torrent, TorrentRemovalIntent.RejectedByAllowlist);
+            duplicate = true;
+        };
+        (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        protectedBeforeAck.Should().BeTrue();
+        _posts.Single()["importMode"]!.Value<string>().Should().Be("Copy");
+        _commands = [new JObject { ["id"] = 42, ["status"] = "completed" }];
+        _history = [ImportEvent(1, "episode.mkv")];
+        _queueClear = true;
+
+        Advance();
+        using var restarted = OpenDb();
+        (await Service(restarted).TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Pending);
+        (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        (await Service(restarted).TriggerImportAsync(_torrent, "media")).Success.Should().BeFalse();
+        Receipt().State.Should().Be("pending");
+        ImportRescueReceipt.BlocksRemoval(restarted, _torrent, TorrentRemovalIntent.RejectedByAllowlist).Should().BeTrue();
+        _posts.Should().ContainSingle();
+        File.ReadAllBytes(source).Should().Equal(original);
+
+        duplicate = false;
+        (await Service(restarted).TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
+        Receipt().State.Should().Be("confirmed");
+        _posts.Should().ContainSingle();
+        File.ReadAllBytes(source).Should().Equal(original);
     }
 
     [Fact]
@@ -711,6 +755,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
                 {
                     using var reader = new StreamReader(context.Request.InputStream);
                     _posts.Enqueue(JObject.Parse(await reader.ReadToEndAsync()));
+                    _afterPost?.Invoke();
                     context.Response.StatusCode = _postStatus;
                     response = new JObject { ["id"] = 42, ["status"] = "queued" };
                 }
