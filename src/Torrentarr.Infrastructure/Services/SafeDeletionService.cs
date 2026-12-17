@@ -842,7 +842,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (info.Length != file.Bytes || info.LastWriteTimeUtc.Ticks != file.LastWriteTicks) throw new IOException("Recycle file changed before deletion.");
             ConfigMutationGuard.AdmitAction(() =>
             {
-                if (OperatingSystem.IsLinux() && file.ReviewedIdentity != RootHardlinkInspector.ReadOrphanIdentity(file.Path, directory: false, includeFileChangeTime: false))
+                if (file.ReviewedIdentity != RecycleFileIdentity.Read(file.Path))
                     throw new IOException("Recycle file identity changed after preview; check again.");
                 File.Delete(file.Path);
             }, ct);

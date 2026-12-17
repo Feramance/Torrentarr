@@ -1,0 +1,79 @@
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace Torrentarr.Infrastructure.Services;
+
+internal static class RecycleFileIdentity
+{
+    internal static string? Read(string path)
+    {
+        if (OperatingSystem.IsLinux())
+            return RootHardlinkInspector.ReadOrphanIdentity(path, directory: false, includeFileChangeTime: false);
+        try
+        {
+            if (OperatingSystem.IsWindows()) return ReadWindows(path);
+            if (OperatingSystem.IsMacOS()) return ReadMac(path);
+            return null;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            throw new IOException("Recycle file identity is unavailable.", ex);
+        }
+    }
+
+    private static string ReadWindows(string path)
+    {
+        const uint readAttributes = 0x80, openExisting = 3, openReparsePoint = 0x00200000;
+        const int fileAttributeTagInfo = 9, fileIdInfo = 18;
+        using var handle = CreateFile(path, readAttributes, FileShare.ReadWrite | FileShare.Delete,
+            IntPtr.Zero, openExisting, openReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid ||
+            !GetAttributes(handle, fileAttributeTagInfo, out var attributes, (uint)Marshal.SizeOf<WindowsAttributes>()) ||
+            (attributes.Flags & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != 0 ||
+            !GetIdentity(handle, fileIdInfo, out var identity, (uint)Marshal.SizeOf<WindowsIdentity>()) ||
+            identity.FileId == Guid.Empty)
+            throw new IOException("Recycle file identity is unavailable.");
+        return FormattableString.Invariant($"{identity.Volume}:{identity.FileId:N}");
+    }
+
+    private static string ReadMac(string path)
+    {
+        const uint deviceId = 0x2, objectType = 0x8, fileId = 0x02000000, regularFile = 1;
+        const nuint noFollow = 1;
+        var requested = new MacAttributeList { BitmapCount = 5, Common = deviceId | objectType | fileId };
+        var bytes = (nuint)Marshal.SizeOf<MacAttributes>();
+        if (GetAttributes(path, ref requested, out var info, bytes, noFollow) != 0 ||
+            info.Length != bytes || info.Type != regularFile || info.FileId == 0)
+            throw new IOException("Recycle file identity is unavailable.");
+        return FormattableString.Invariant($"{info.Device}:{info.FileId}");
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowsAttributes { public FileAttributes Flags; public uint ReparseTag; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowsIdentity { public ulong Volume; public Guid FileId; }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern SafeFileHandle CreateFile(string path, uint access, FileShare share, IntPtr security,
+        uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetAttributes(SafeFileHandle handle, int informationClass, out WindowsAttributes result, uint length);
+
+    [DllImport("kernel32.dll", EntryPoint = "GetFileInformationByHandleEx", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetIdentity(SafeFileHandle handle, int informationClass, out WindowsIdentity result, uint length);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MacAttributeList { public ushort BitmapCount, Reserved; public uint Common, Volume, Directory, File, Fork; }
+
+    // getattrlist packs its length and requested attributes on 4-byte boundaries on both macOS architectures.
+    [StructLayout(LayoutKind.Sequential, Pack = 4)]
+    private struct MacAttributes { public uint Length; public int Device; public uint Type; public ulong FileId; }
+
+    [DllImport("libc", EntryPoint = "getattrlist", SetLastError = true)]
+    private static extern int GetAttributes([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        ref MacAttributeList requested, out MacAttributes result, nuint length, nuint options);
+}

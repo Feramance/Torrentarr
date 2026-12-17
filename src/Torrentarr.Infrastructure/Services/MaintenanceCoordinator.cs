@@ -386,9 +386,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             }
             if ((DateTimeOffset.UtcNow - entry.RecycledAt).TotalDays < cfg.Maintenance.RecycleBin.RetentionDays || remaining == 0) continue;
             var files = _deletion.InspectRecycleFiles(entry).Take(remaining)
-                .Select(file => OperatingSystem.IsLinux()
-                    ? file with { ReviewedIdentity = RootHardlinkInspector.ReadOrphanIdentity(file.Path, directory: false, includeFileChangeTime: false) }
-                    : file).ToList();
+                .Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToList();
             remaining -= files.Count;
             if (files.Count == 0) continue;
             actions.Add(new()

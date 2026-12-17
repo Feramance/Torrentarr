@@ -1813,17 +1813,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var original = Path.Combine(_root, "movie.mkv");
         var library = Directory.CreateDirectory(Path.Combine(_root, "fixture-library"));
         var alias = Path.Combine(library.FullName, "copy.mkv");
-        if (OperatingSystem.IsWindows())
-        {
-            if (!CreateHardLink(alias, original, IntPtr.Zero))
-                throw new Win32Exception(Marshal.GetLastWin32Error());
-        }
-        else
-        {
-            using var ln = Process.Start(new ProcessStartInfo("ln") { ArgumentList = { original, alias }, UseShellExecute = false })!;
-            await ln.WaitForExitAsync();
-            Assert.Equal(0, ln.ExitCode);
-        }
+        await CreateFixtureHardlinkAsync(original, alias);
         var links = new HardlinkInspector();
         Assert.Equal(2, await links.GetLinkCountAsync(original));
         bool? originalAtDispatch = null;
@@ -1850,6 +1840,21 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), Times.Once);
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Never);
         _client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    private static async Task CreateFixtureHardlinkAsync(string original, string alias)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            if (!CreateHardLink(alias, original, IntPtr.Zero))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        else
+        {
+            using var ln = Process.Start(new ProcessStartInfo("ln") { ArgumentList = { original, alias }, UseShellExecute = false })!;
+            await ln.WaitForExitAsync();
+            Assert.Equal(0, ln.ExitCode);
+        }
     }
 
     [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
@@ -2580,7 +2585,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [SkippableFact]
     public async Task RetentionApply_PreservesAReplacementWithTheSameSizeAndTimestamp()
     {
-        Skip.IfNot(OperatingSystem.IsLinux(), "Requires Linux filesystem identity.");
+        Skip.IfNot(OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsWindows(),
+            "Requires native recycle file identity.");
         var source = Path.Combine(_root, "expired.mkv");
         File.WriteAllText(source, "old");
         (await _deletion.QuarantineFileAsync("one", source)).Success.Should().BeTrue();
@@ -2591,8 +2597,11 @@ public sealed class MaintenanceSafetyTests : IDisposable
 
         var replacement = Path.Combine(_root, "replacement");
         File.WriteAllText(replacement, "new");
-        File.SetLastWriteTimeUtc(replacement, File.GetLastWriteTimeUtc(entry.Destination));
+        var lastWrite = File.GetLastWriteTimeUtc(entry.Destination);
+        File.SetLastWriteTimeUtc(replacement, lastWrite);
         File.Move(replacement, entry.Destination, overwrite: true);
+        File.GetLastWriteTimeUtc(entry.Destination).Should().Be(lastWrite);
+        new FileInfo(entry.Destination).Length.Should().Be(3);
         var stale = await Apply(plan);
         stale.Applied.Should().Be(0);
         stale.BytesReclaimed.Should().Be(0);
@@ -2607,15 +2616,14 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [SkippableFact]
     public async Task RetentionApply_PurgesBothReviewedHardlinkNamesWithinTheFileBudget()
     {
-        Skip.IfNot(OperatingSystem.IsLinux(), "Requires Linux filesystem identity.");
+        Skip.IfNot(OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsWindows(),
+            "Requires native recycle file identity.");
         var path = Path.Combine(_root, ".recycle", "one", "folder");
         Directory.CreateDirectory(path);
         var first = Path.Combine(path, "first");
         var second = Path.Combine(path, "second");
         File.WriteAllText(first, "one");
-        using var ln = Process.Start(new ProcessStartInfo("ln") { ArgumentList = { first, second }, UseShellExecute = false })!;
-        await ln.WaitForExitAsync();
-        ln.ExitCode.Should().Be(0);
+        await CreateFixtureHardlinkAsync(first, second);
         var key = RecycleLedger.Key("one", path);
         MaintenancePersistence.Write(_db, key, new RecycleEntry(key, "one", "original", path, DateTimeOffset.UtcNow.AddDays(-40), "committed"));
         ClientConfig.Maintenance.RecycleBin.MaxFilesDeletedPerRun = 2;
