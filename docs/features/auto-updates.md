@@ -143,7 +143,7 @@ Fix `AutoUpdateCron` to five fields with valid ranges (hour 0–23, etc.). Inval
 
 Ensure the process user can write to the executable directory and temp space for the download. Check Host logs and `update_state` on `GET /web/meta`.
 
-### Interrupted Linux or macOS update
+### Interrupted binary update
 
 Run only one Host per installation directory and let its process supervisor
 finish stopping the old process before starting the replacement. If the
@@ -151,6 +151,12 @@ updater is interrupted after it begins replacing the binaries, the next Host
 startup checks the installed Host and Worker. It normally restores the previous
 Worker when the previous Host is still installed, or keeps the new pair when
 both replacements completed.
+
+On Windows, the update helper waits for the old Host and Workers to exit
+before replacing either file. Let the helper finish before restarting the
+Host. If Windows PowerShell cannot compile the helper's file replacement
+command, the update fails before changing either executable. Install the
+matching release files manually if your system policy forbids this operation.
 
 If startup cannot verify the pair, it stops without launching a Worker. Keep
 the update journal and backup copies, and restore both executables from the

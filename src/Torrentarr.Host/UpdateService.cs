@@ -359,14 +359,12 @@ public class UpdateService
 
                 if (OperatingSystem.IsWindows())
                 {
-                    var workerPids = _workers == null ? Array.Empty<int>() : (await _workers.GetProcessStatusAsync()).Values
-                        .Where(s => s.ProcessId.HasValue).Select(s => s.ProcessId!.Value).ToArray();
                     if (_workers != null)
                     {
                         workersStopped = true;
                         await ((Torrentarr.Core.Interfaces.IProcessOrchestrator)_workers).StopAsync(CancellationToken.None);
                     }
-                    ApplyWindowsUpdate(currentExe, currentDir, extractDir, workerPids);
+                    ApplyWindowsUpdate(currentExe, currentDir, extractDir);
                     helperStarted = true;
                     ApplyState.LastResult = "pending";
                 }
@@ -391,8 +389,8 @@ public class UpdateService
             }
             catch (Exception ex)
             {
-                var unixRecoveryPending = !OperatingSystem.IsWindows() && currentExe != null && File.Exists(UnixJournalPath(currentExe));
-                if (helperStarted || unixActivated || unixRecoveryPending)
+                var recoveryPending = currentExe != null && File.Exists(JournalPath(currentExe));
+                if (helperStarted || unixActivated || recoveryPending)
                     lifetime.StopApplication();
                 else if (workersStopped && !helperStarted && _workers != null)
                     try { await ((Torrentarr.Core.Interfaces.IProcessOrchestrator)_workers).StartAsync(CancellationToken.None); }
@@ -401,7 +399,7 @@ public class UpdateService
                 ApplyState.LastResult = "error";
                 ApplyState.LastError = ex.Message;
                 ApplyState.CompletedAt = DateTime.UtcNow;
-                if (!helperStarted && !unixActivated && !unixRecoveryPending)
+                if (!helperStarted && !unixActivated && !recoveryPending)
                 {
                     ApplyState.InProgress = false;
                     Interlocked.Exchange(ref _applyClaim, 0);
@@ -479,10 +477,11 @@ public class UpdateService
         }
     }
 
-    private sealed record UnixUpdateJournal(string Suffix, string WorkerPath, string OldHost, string NewHost, string? OldWorker, string NewWorker);
-    private static string UnixJournalPath(string host) => host + ".update-pending";
-    private static FileStream LockUnixUpdate(string host) =>
-        new(host + ".update-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+    private sealed record UpdateJournal(string Suffix, string WorkerPath, string OldHost, string NewHost, string? OldWorker, string NewWorker);
+    private static string JournalPath(string host) => host + ".update-pending";
+    private static string UpdateLockPath(string host) => host + ".update-lock";
+    private static FileStream LockUpdate(string host) =>
+        new(UpdateLockPath(host), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
     private static string? DigestIfPresent(string path)
     {
         if (!File.Exists(path)) return null;
@@ -490,70 +489,108 @@ public class UpdateService
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
     }
 
-    internal static Task ApplyUnixUpdateAsync(string currentExe, string currentDir, string extractDir, string? configuredWorker = null)
+    private static UpdateJournal DescribeUpdate(UpdateTarget host, UpdateTarget worker)
     {
-        var targets = ResolveUpdateTargets(currentExe, currentDir, extractDir, configuredWorker);
-        var worker = targets[0];
-        var host = targets[1];
-        using var gate = LockUnixUpdate(currentExe);
-        RecoverUnixUpdate(currentExe, worker.Destination);
-        if (!File.Exists(host.Destination))
-            throw new IOException("The installed Host executable is unavailable.");
-        StageUpdate(targets, unix: true);
-        var pending = UnixJournalPath(currentExe);
-        var temporary = pending + ".new-" + Guid.NewGuid().ToString("N");
+        var journal = new UpdateJournal(host.Staged[(host.Destination.Length + 5)..],
+            Path.GetFullPath(worker.Destination),
+            DigestIfPresent(host.Backup) ?? throw new IOException("The installed Host executable is unavailable."),
+            DigestIfPresent(host.Staged) ?? throw new IOException("The staged Host executable is unavailable."),
+            DigestIfPresent(worker.Backup),
+            DigestIfPresent(worker.Staged) ?? throw new IOException("The staged Worker executable is unavailable."));
+        if (journal.OldHost == journal.NewHost && journal.OldWorker != journal.NewWorker)
+            throw new IOException("Cannot change the Worker without a distinct Host binary.");
+        return journal;
+    }
+
+    private static void WriteUpdateJournal(string pending, UpdateJournal journal)
+    {
+        var temporary = pending + ".new-" + journal.Suffix;
         try
         {
-            var journal = new UnixUpdateJournal(host.Staged[(host.Destination.Length + 5)..],
-                Path.GetFullPath(worker.Destination), DigestIfPresent(host.Backup)!, DigestIfPresent(host.Staged)!,
-                DigestIfPresent(worker.Backup), DigestIfPresent(worker.Staged)!);
-            if (journal.OldHost == journal.NewHost && journal.OldWorker != journal.NewWorker)
-                throw new IOException("Cannot change the Worker without a distinct Host binary.");
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 System.Text.Json.JsonSerializer.Serialize(stream, journal);
                 stream.Flush(flushToDisk: true);
             }
             File.Move(temporary, pending, overwrite: false);
+        }
+        finally { File.Delete(temporary); }
+    }
+
+    internal static Task ApplyUnixUpdateAsync(string currentExe, string currentDir, string extractDir, string? configuredWorker = null)
+    {
+        var targets = ResolveUpdateTargets(currentExe, currentDir, extractDir, configuredWorker);
+        var worker = targets[0];
+        var host = targets[1];
+        using var gate = LockUpdate(currentExe);
+        RecoverUpdate(currentExe, worker.Destination);
+        if (!File.Exists(host.Destination))
+            throw new IOException("The installed Host executable is unavailable.");
+        StageUpdate(targets, unix: true);
+        var pending = JournalPath(currentExe);
+        try
+        {
+            WriteUpdateJournal(pending, DescribeUpdate(host, worker));
             File.Move(worker.Staged, worker.Destination, overwrite: true);
             File.Move(host.Staged, host.Destination, overwrite: true);
         }
         finally
         {
-            if (File.Exists(pending)) RecoverUnixUpdate(currentExe, worker.Destination);
+            if (File.Exists(pending)) RecoverUpdate(currentExe, worker.Destination);
             else foreach (var target in targets) { File.Delete(target.Staged); File.Delete(target.Backup); }
-            File.Delete(temporary);
         }
         return Task.CompletedTask;
     }
 
-    internal static void RecoverUnixUpdateOnStartup()
+    internal static void RecoverUpdateOnStartup(string? host = null, string? worker = null, string? resultPath = null)
     {
-        if (OperatingSystem.IsWindows()) return;
-        var host = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
-        if (host == null || !File.Exists(UnixJournalPath(host))) return;
-        var worker = Environment.GetEnvironmentVariable("TORRENTARR_WORKER_PATH");
+        host ??= System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
+        if (host == null) return;
+        var windows = OperatingSystem.IsWindows();
+        if (!File.Exists(JournalPath(host)) && (!windows || !File.Exists(UpdateLockPath(host)))) return;
+        using var gate = windows
+            ? new FileStream(UpdateLockPath(host), FileMode.Open, FileAccess.Read, FileShare.None)
+            : LockUpdate(host);
+        worker ??= Environment.GetEnvironmentVariable("TORRENTARR_WORKER_PATH");
         if (string.IsNullOrWhiteSpace(worker))
         {
-            worker = Path.Combine(Path.GetDirectoryName(host)!, "torrentarr-workers-" + GetWorkerAssetPattern());
+            worker = Path.Combine(Path.GetDirectoryName(host)!, "torrentarr-workers-" + GetWorkerAssetPattern() + (windows ? ".exe" : ""));
         }
-        using var gate = LockUnixUpdate(host);
-        RecoverUnixUpdate(host, Path.GetFullPath(worker));
+        if (RecoverUpdate(host, Path.GetFullPath(worker)) is bool updated && windows)
+        {
+            // A stopped helper cannot report its result. Do not overwrite any result it did write.
+            var status = resultPath ?? UpdateResultPath;
+            try
+            {
+                using var output = new FileStream(status, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                System.Text.Json.JsonSerializer.Serialize(output, new UpdateApplyState
+                {
+                    LastResult = updated ? "success" : "error",
+                    LastError = updated ? null : "The update was interrupted; the previous binaries were retained.",
+                    CompletedAt = DateTime.UtcNow
+                });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
     }
 
-    internal static void RecoverUnixUpdate(string host, string worker)
+    internal static bool? RecoverUpdate(string host, string worker)
     {
-        var pending = UnixJournalPath(host);
-        if (!File.Exists(pending)) return;
-        using var input = File.OpenRead(pending);
-        var journal = System.Text.Json.JsonSerializer.Deserialize<UnixUpdateJournal>(input);
+        var pending = JournalPath(host);
+        if (!File.Exists(pending)) return null;
+        UpdateJournal? journal;
+        using (var input = File.OpenRead(pending))
+            journal = System.Text.Json.JsonSerializer.Deserialize<UpdateJournal>(input);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (journal == null || !Guid.TryParseExact(journal.Suffix, "N", out _) ||
-            !string.Equals(journal.WorkerPath, Path.GetFullPath(worker), StringComparison.Ordinal) ||
+            !string.Equals(journal.WorkerPath, Path.GetFullPath(worker), comparison) ||
             journal.OldHost == null || journal.NewHost == null || journal.NewWorker == null ||
-            string.Equals(Path.GetFullPath(host), Path.GetFullPath(worker), StringComparison.Ordinal))
+            journal.OldHost == journal.NewHost && journal.OldWorker != journal.NewWorker ||
+            string.Equals(Path.GetFullPath(host), Path.GetFullPath(worker), comparison))
             throw new IOException("The interrupted update journal is invalid; recovery copies were preserved.");
         var hostDigest = DigestIfPresent(host);
         var workerDigest = DigestIfPresent(worker);
+        var updated = hostDigest == journal.NewHost && workerDigest == journal.NewWorker;
         if (hostDigest == journal.OldHost && workerDigest == journal.NewWorker && workerDigest != journal.OldWorker)
         {
             var backup = worker + ".bak-" + journal.Suffix;
@@ -561,8 +598,7 @@ public class UpdateService
             else if (DigestIfPresent(backup) == journal.OldWorker) File.Move(backup, worker, overwrite: true);
             else throw new IOException("The previous Worker could not be verified; recovery copies were preserved.");
         }
-        else if (!(hostDigest == journal.OldHost && workerDigest == journal.OldWorker) &&
-                 !(hostDigest == journal.NewHost && workerDigest == journal.NewWorker))
+        else if (!updated && !(hostDigest == journal.OldHost && workerDigest == journal.OldWorker))
             throw new IOException("The installed Host/Worker pair could not be verified; recovery copies were preserved.");
         // Once the pair is verified, a restart can repeat cleanup safely.
         foreach (var destination in new[] { host, worker })
@@ -571,13 +607,14 @@ public class UpdateService
             File.Delete(destination + ".bak-" + journal.Suffix);
         }
         File.Delete(pending);
+        return updated;
     }
 
-    private static void ApplyWindowsUpdate(string currentExe, string currentDir, string extractDir, int[] workerPids)
+    private static void ApplyWindowsUpdate(string currentExe, string currentDir, string extractDir)
     {
-        var targets = ResolveUpdateTargets(currentExe, currentDir, extractDir, null);
-        StageUpdate(targets, unix: false);
-        var script = BuildWindowsUpdateScript(currentExe, Path.GetDirectoryName(extractDir)!, Environment.ProcessId, workerPids, UpdateResultPath, targets);
+        using var host = System.Diagnostics.Process.GetCurrentProcess();
+        var script = PrepareWindowsUpdateScript(currentExe, currentDir, extractDir, host.Id,
+            host.StartTime.ToUniversalTime().Ticks, UpdateResultPath, cleanupDirectory: Path.GetDirectoryName(extractDir)!);
         try
         {
             var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
@@ -591,62 +628,96 @@ public class UpdateService
         }
         catch
         {
+            RecoverUpdateOnStartup(currentExe);
+            throw;
+        }
+    }
+
+    internal static string PrepareWindowsUpdateScript(string currentExe, string currentDir, string extractDir, int pid, long startedAt,
+        string resultPath, string? configuredWorker = null, string? cleanupDirectory = null)
+    {
+        var targets = ResolveUpdateTargets(currentExe, currentDir, extractDir, configuredWorker);
+        using var gate = LockUpdate(currentExe);
+        RecoverUpdate(currentExe, targets[0].Destination);
+        StageUpdate(targets, unix: false);
+        try
+        {
+            var journal = DescribeUpdate(targets[1], targets[0]);
+            var script = BuildWindowsUpdateScript(currentExe, cleanupDirectory ?? extractDir, pid, startedAt, resultPath, targets, journal);
+            File.Delete(resultPath);
+            WriteUpdateJournal(JournalPath(currentExe), journal);
+            return script;
+        }
+        catch
+        {
             foreach (var target in targets) { File.Delete(target.Staged); File.Delete(target.Backup); }
             throw;
         }
     }
 
-    internal static string PrepareWindowsUpdateScript(string currentExe, string currentDir, string extractDir, int pid,
-        int[]? workerPids = null, string? configuredWorker = null, string? resultPath = null)
-    {
-        var targets = ResolveUpdateTargets(currentExe, currentDir, extractDir, configuredWorker);
-        StageUpdate(targets, unix: false);
-        return BuildWindowsUpdateScript(currentExe, extractDir, pid, workerPids, resultPath ?? UpdateResultPath, targets);
-    }
-
-    private static string BuildWindowsUpdateScript(string currentExe, string cleanupDirectory, int pid, int[]? workerPids,
-        string resultPath, List<UpdateTarget> targets)
+    private static string BuildWindowsUpdateScript(string currentExe, string cleanupDirectory, int pid, long startedAt,
+        string resultPath, List<UpdateTarget> targets, UpdateJournal journal)
     {
         static string Quote(string value) => "'" + value.Replace("'", "''", StringComparison.Ordinal) + "'";
         var targetObjects = string.Join(",\n", targets.Select(t =>
-            $"@{{Destination={Quote(t.Destination)};Staged={Quote(t.Staged)};Backup={Quote(t.Backup)};Existed=${t.Existed.ToString().ToLowerInvariant()}}}"));
-        var pids = string.Join(",", (workerPids ?? []).Append(pid).Distinct());
+            $"@{{Destination={Quote(t.Destination)};Staged={Quote(t.Staged)}}}"));
+        var pending = JournalPath(currentExe);
         return $$"""
             $ErrorActionPreference = 'Stop'
             $targets = @({{targetObjects}})
             $resultPath = {{Quote(resultPath)}}
-            $installed = @()
-            $recovered = $true
+            $resultStaging = {{Quote(resultPath + ".new-" + journal.Suffix)}}
+            $pending = {{Quote(pending)}}
+            $journal = {{Quote(System.Text.Json.JsonSerializer.Serialize(journal))}}
+            $gate = $null
+            $claimed = $false
             $result = @{LastResult='error';LastError=$null;CompletedAt=$null}
             try {
-                $processes = @(Get-Process -Id {{pids}} -ErrorAction SilentlyContinue)
-                foreach ($process in $processes) { $process.WaitForExit() }
+                $process = Get-Process -Id {{pid}} -ErrorAction SilentlyContinue
+                if ($process) {
+                    try {
+                        $sameHost = $false
+                        try {
+                            $null = $process.Handle
+                            $sameHost = $process.StartTime.ToUniversalTime().Ticks -eq {{startedAt}}
+                        } catch { if (-not $process.HasExited) { throw } }
+                        if ($sameHost) { $process.WaitForExit() }
+                    } finally { $process.Dispose() }
+                }
+                $gate = [IO.File]::Open({{Quote(UpdateLockPath(currentExe))}}, 'Open', 'ReadWrite', 'None')
+                if (-not [IO.File]::Exists($pending) -or [IO.File]::ReadAllText($pending) -cne $journal) { return }
+                $claimed = $true
+                Add-Type -Namespace Torrentarr -Name UpdateFiles -MemberDefinition @'
+            [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "MoveFileExW",
+                CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+            private static extern bool MoveFileEx(string source, string destination, int flags);
+            public static void Install(string source, string destination)
+            {
+                // Staged files share the destination directory: replace by rename, never copy or pre-delete.
+                const int replaceExisting = 1;
+                if (!MoveFileEx(source, destination, replaceExisting))
+                    throw new System.ComponentModel.Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error());
+            }
+            '@
                 foreach ($target in $targets) {
-                    Move-Item -LiteralPath $target.Staged -Destination $target.Destination -Force
-                    $installed += $target
+                    [Torrentarr.UpdateFiles]::Install($target.Staged, $target.Destination)
                 }
                 $result.LastResult = 'success'
             } catch {
                 $result.LastError = $_.Exception.Message
-                [array]::Reverse($installed)
-                foreach ($target in $installed) {
-                    try {
-                        if ($target.Existed) { Move-Item -LiteralPath $target.Backup -Destination $target.Destination -Force }
-                        else { Remove-Item -LiteralPath $target.Destination -Force }
-                    } catch { $recovered = $false; $result.LastError += '; rollback: ' + $_.Exception.Message }
-                }
             } finally {
                 try {
-                $result.CompletedAt = [DateTime]::UtcNow.ToString('o')
-                [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($resultPath)) | Out-Null
-                $result | ConvertTo-Json | Set-Content -LiteralPath $resultPath -Encoding UTF8
-                foreach ($target in $targets) {
-                    Remove-Item -LiteralPath $target.Staged -Force -ErrorAction SilentlyContinue
-                    if ($recovered) { Remove-Item -LiteralPath $target.Backup -Force -ErrorAction SilentlyContinue }
-                }
-                Remove-Item -LiteralPath {{Quote(cleanupDirectory)}} -Recurse -Force -ErrorAction SilentlyContinue
+                    if ($claimed) {
+                        $result.CompletedAt = [DateTime]::UtcNow.ToString('o')
+                        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($resultPath)) | Out-Null
+                        [IO.File]::WriteAllText($resultStaging, ($result | ConvertTo-Json -Compress))
+                        [IO.File]::Move($resultStaging, $resultPath)
+                    }
+                    Remove-Item -LiteralPath {{Quote(cleanupDirectory)}} -Recurse -Force -ErrorAction SilentlyContinue
                 } finally {
-                    Start-Process -FilePath {{Quote(currentExe)}} -WorkingDirectory {{Quote(Directory.GetCurrentDirectory())}}
+                    if ($claimed) { Remove-Item -LiteralPath $resultStaging -Force -ErrorAction SilentlyContinue }
+                    if ($gate) { $gate.Dispose() }
+                    if ($claimed) { Start-Process -FilePath {{Quote(currentExe)}} -WorkingDirectory {{Quote(Directory.GetCurrentDirectory())}} }
                 }
             }
             """;

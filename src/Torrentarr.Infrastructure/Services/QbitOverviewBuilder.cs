@@ -135,11 +135,6 @@ public static class QbitOverviewBuilder
         if (categoryName is null) return null;
 
         var client = registry.GetClient(entry.Key);
-        if (client is null)
-        {
-            await registry.EnsureAllConnectedAsync([entry], ct);
-            client = registry.GetClient(entry.Key);
-        }
         var snapshot = client is null
             ? snapshots.Unavailable(entry.Key, cfg)
             : await snapshots.GetAsync(entry.Key, cfg, client, ct);

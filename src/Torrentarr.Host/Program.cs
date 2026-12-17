@@ -138,7 +138,7 @@ try
     // TestServer clones share a fixture config; the existing test override never applies in production.
     using var ownership = ConfigurationLoader.TestConfigPathOverride != null
         ? null : HostConfigOwnership.Acquire(ConfigurationLoader.GetDefaultConfigPath());
-    UpdateService.RecoverUnixUpdateOnStartup();
+    UpdateService.RecoverUpdateOnStartup();
     await InstanceRenamePersistence.RecoverAsync(ConfigurationLoader.GetDefaultConfigPath(), dbPath);
 
     // Load configuration
