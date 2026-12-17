@@ -119,6 +119,20 @@ jobs:
           bash scripts/smoke-standalone.sh "$RUNNER_TEMP/torrentarr-standalone/Torrentarr.Host" 6969 "$RUNNER_TEMP/torrentarr-standalone/Torrentarr.Workers"
         fi
 
+    - name: Observe native mid-copy backup interruption (PR 630 only)
+      if: github.repository == 'Feramance/Torrentarr' && github.event_name == 'pull_request' && github.event.pull_request.number == 630 && (runner.os == 'Windows' || runner.os == 'macOS')
+      timeout-minutes: 5
+      env:
+        TORRENTARR_PACKAGED_HOST: ${{ runner.temp }}/torrentarr-standalone/Torrentarr.Host${{ runner.os == 'Windows' && '.exe' || '' }}
+        TORRENTARR_RUN_BACKUP_INTERRUPT_DIAGNOSTIC: '1'
+      run: |
+        for attempt in 1 2 3; do
+          echo "Native backup interruption attempt $attempt of 3"
+          dotnet test tests/Torrentarr.Infrastructure.Tests/ -c Release --no-build \
+            --filter 'FullyQualifiedName~PackagedHostBackupPreservesSourceAndPreviousSnapshotAfterMidCopyKill' \
+            --logger 'console;verbosity=detailed'
+        done
+
     - name: Run .NET tests (non-live)
       env:
         TORRENTARR_PACKAGED_HOST: ${{ runner.temp }}/torrentarr-standalone/Torrentarr.Host${{ runner.os == 'Windows' && '.exe' || '' }}
