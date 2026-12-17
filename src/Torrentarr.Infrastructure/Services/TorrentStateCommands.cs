@@ -21,6 +21,7 @@ internal static class TorrentStateCommands
     internal const string RoutineResume = "routine-resume";
     internal const string Remove = "stall-removal";
     internal const string Delete = "torrent-removal";
+    internal const string ProtectedRecycle = "protected-recycle";
     internal const string Park = "failed-category-move";
     internal const string AutomaticManagement = "automatic-management";
     internal const string WorkerOwnerVariable = "TORRENTARR_INTERNAL_WORKER_DISPATCH_OWNER";
@@ -79,8 +80,9 @@ internal static class TorrentStateCommands
         {
             var previous = Parse(raw);
             if (previous.AddedOn > torrent.AddedOn
-                || previous.AddedOn == torrent.AddedOn && Pending(previous)
-                    && !CanRetry(previous, kind, observationStartedAt, retryIntervalSeconds)) return null;
+                || previous.AddedOn == torrent.AddedOn
+                    && (previous.Kind == ProtectedRecycle && previous.Stage == "confirmed"
+                        || Pending(previous) && !CanRetry(previous, kind, observationStartedAt, retryIntervalSeconds))) return null;
         }
         if (MaintenanceRecovery.HasPendingRecheck(db, torrent)
             || (kind is Remove or Park or RoutineResume or AutomaticManagement) && FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent)) return null;
@@ -195,14 +197,18 @@ internal static class TorrentStateCommands
     }
 
     internal static void RecordOutcome(TorrentarrDbContext db, Dispatch command, string stage)
+        => TryRecordOutcome(db, command, stage);
+
+    internal static Dispatch? TryRecordOutcome(TorrentarrDbContext db, Dispatch command, string stage, string? kind = null)
     {
-        if (!command.Persisted) return;
+        if (!command.Persisted) return null;
         var old = JsonConvert.SerializeObject(command.Receipt);
         // An observation collected while the original request was underway cannot settle its outcome.
-        var data = JsonConvert.SerializeObject(command.Receipt with { Stage = stage, RecordedAt = DateTime.UtcNow.Ticks });
-        db.Database.ExecuteSqlInterpolated($"""
+        var receipt = command.Receipt with { Stage = stage, Kind = kind ?? command.Receipt.Kind, RecordedAt = DateTime.UtcNow.Ticks };
+        var data = JsonConvert.SerializeObject(receipt);
+        return db.Database.ExecuteSqlInterpolated($"""
             UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={command.Key} AND Data={old}
-            """);
+            """) == 1 ? command with { Receipt = receipt } : null;
     }
 
     // A verified child exit proves only that it can no longer send, not whether the remote accepted.
@@ -261,7 +267,7 @@ internal static class TorrentStateCommands
             var separator = row.Key.IndexOf('|');
             if (separator <= 0 || !inventory.ObservedClients.TryGetValue(row.Key[..separator], out var observedAt)) continue;
             var receipt = Parse(row.Data);
-            if (!Pending(receipt) || observedAt <= receipt.RecordedAt) continue;
+            if (!Pending(receipt) || receipt.Kind == ProtectedRecycle || observedAt <= receipt.RecordedAt) continue;
             SetObservedOutcome(db, row.Key, row.Data, receipt, receipt.Kind is Remove or Delete ? "confirmed" : "superseded");
         }
     }

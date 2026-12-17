@@ -4150,6 +4150,141 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData("accepted")]
+    [InlineData("lost-ack")]
+    [InlineData("late-owner")]
+    [InlineData("late-alias")]
+    [InlineData("replacement")]
+    [InlineData("partial-inventory")]
+    [InlineData("outage")]
+    [InlineData("receipt-failure")]
+    [InlineData("visible-after-ack")]
+    [InlineData("ledger-commit-failure")]
+    public async Task PrivateHnrRecycleKeepsOriginalUntilConfirmedRecordRemoval(string outcome)
+    {
+        var torrent = AddTorrent();
+        torrent.State = "uploading";
+        torrent.IsPrivate = true;
+        torrent.CompletionOn = 1;
+        ClientConfig.Trackers = [new()
+        {
+            Uri = "https://tracker.example",
+            Protection = new() { CompletionMode = "time", MinimumSeedHours = 5.0 / 3600, AdditionalSeedHours = 0, AccountingGraceMinutes = 1 }
+        }];
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }];
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            outcome == "outage" && ledger.Read().Count > 0
+                ? [new() { Url = trackers[0].Url, Status = 4, Msg = "Fixture tracker stopped responding" }]
+                : trackers);
+        _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            torrent.State = "pausedUP";
+            trackers[0].Status = 1;
+            return true;
+        });
+        for (var scan = 0; scan < 5; scan++)
+        {
+            _hnrClock.Now = _hnrClock.Now.AddSeconds(25);
+            torrent.SeedingTime += 25;
+            _seeding.GetProtectionDecisions(torrent, trackers, observe: true);
+        }
+        var source = Path.Combine(_root, "movie.mkv");
+        var originalModified = File.GetLastWriteTimeUtc(source);
+        RecycleEntry? before = null;
+        string? atDispatch = null;
+        _client.Setup(c => c.DeleteTorrentsAsync(It.Is<List<string>>(h => h.SequenceEqual(new[] { torrent.Hash })),
+            false, It.IsAny<CancellationToken>())).Returns(async () =>
+        {
+            before = ledger.Read().Single();
+            atDispatch = File.ReadAllText(source);
+            if (outcome == "lost-ack") throw new HttpRequestException("Fixture lost acknowledgment.");
+            if (outcome != "visible-after-ack") _torrents.Remove(torrent);
+            if (outcome == "late-owner") AddTorrent("late", "movie.mkv");
+            if (outcome == "late-alias")
+            {
+                AddTorrent("late", "alias.mkv");
+                var alias = Path.Combine(_root, "alias.mkv");
+                File.Delete(alias);
+                await CreateFixtureHardlinkAsync(source, alias);
+            }
+            if (outcome == "replacement")
+            {
+                File.Move(source, source + ".old");
+                File.WriteAllText(source, "new!");
+                File.SetLastWriteTimeUtc(source, originalModified);
+            }
+            if (outcome == "receipt-failure")
+                _db.Database.ExecuteSqlRaw("""
+                    CREATE TRIGGER reject_confirmed_receipt BEFORE UPDATE ON torrentarr_maintenance_state
+                    WHEN NEW.Key LIKE '%|state-command' AND json_extract(NEW.Data, '$.Stage') = 'awaiting-observation'
+                    BEGIN SELECT RAISE(FAIL, 'fixture receipt failure'); END;
+                    """);
+            if (outcome == "ledger-commit-failure")
+                _db.Database.ExecuteSqlRaw("""
+                    CREATE TRIGGER reject_committed_recycle BEFORE UPDATE ON torrentarr_maintenance_state
+                    WHEN NEW.Key LIKE '%|recycle:%' AND json_extract(NEW.Data, '$.State') = 'committed'
+                    BEGIN SELECT RAISE(FAIL, 'fixture commit failure'); END;
+                    """);
+            if (outcome == "partial-inventory") _config.TorrentClients["unavailable"] = new() { Host = "fixture" };
+            return true;
+        });
+
+        var result = await _deletion.RemoveTorrentAsync("one", torrent.Hash, true);
+
+        if (outcome == "outage")
+        {
+            result.Success.Should().BeFalse();
+            result.RemovalDecision!.Blockers.Should().Contain(b => b.Code.StartsWith("hnr."));
+            File.ReadAllText(source).Should().Be("data");
+            ledger.Read().Should().ContainSingle().Which.State.Should().Be("restored");
+            _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+            return;
+        }
+        before.Should().NotBeNull().And.BeEquivalentTo(new { State = "preparing" });
+        atDispatch.Should().Be("data");
+        result.Success.Should().Be(outcome == "accepted", result.Error);
+        result.BytesMoved.Should().Be(outcome is "accepted" or "ledger-commit-failure" ? 4 : 0);
+        var entry = ledger.Read().Should().ContainSingle().Subject;
+        entry.State.Should().Be(outcome == "accepted" ? "committed" : "needs-recovery");
+        var commandKey = MaintenancePersistence.Key("one", torrent.Hash, "state-command");
+        var command = JsonConvert.DeserializeObject<TorrentStateCommands.Receipt>(_db.MaintenanceState.AsNoTracking().Single(row => row.Key == commandKey).Data)!;
+        command.Stage.Should().Be(outcome switch
+        {
+            "lost-ack" => "uncertain",
+            "receipt-failure" => "dispatching",
+            "partial-inventory" or "visible-after-ack" => "awaiting-observation",
+            _ => "confirmed"
+        });
+        command.Kind.Should().Be(TorrentStateCommands.ProtectedRecycle);
+        if (outcome is "accepted" or "ledger-commit-failure")
+        {
+            File.Exists(source).Should().BeFalse();
+            File.ReadAllText(entry.Destination).Should().Be("data");
+            if (outcome == "ledger-commit-failure") _deletion.GetRecoveryPaths().Should().Contain(entry.Destination);
+        }
+        else
+        {
+            File.ReadAllText(source).Should().Be(outcome == "replacement" ? "new!" : "data");
+            File.Exists(entry.Destination).Should().BeFalse();
+            _deletion.GetRecoveryPaths().Should().Contain(source);
+        }
+        _client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Never);
+        if (outcome == "visible-after-ack")
+        {
+            // Neither an unrelated native inventory nor a local observation that slips out of the selected path may replay removal.
+            var unrelated = new FreeSpaceInventory();
+            unrelated.ObservedClients["one"] = DateTime.UtcNow.AddSeconds(1).Ticks;
+            TorrentStateCommands.ReconcileAbsent(_db, unrelated);
+            TorrentStateCommands.PendingCommand(_db, torrent)!.Stage.Should().Be("awaiting-observation");
+            torrent.State = "pausedUP";
+        }
+        (await _deletion.RemoveTorrentAsync("one", torrent.Hash, true)).Success.Should().BeFalse();
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task ClearanceLostAfterRecyclingRestoresFilesAndPreservesTorrent()
     {

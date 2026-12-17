@@ -43,6 +43,8 @@ The maintenance coordinator owns repair execution. Normal torrent processing and
 
 ## Recycling and retention
 
+When recycling a completed, single-file private torrent with observed seed credit, Torrentarr can remove the torrent record before moving its file on the same filesystem. This checks tracker clearance while the torrent is still seeding, since stopping it can clear the client's tracker status. If the client does not acknowledge the removal or the file or its ownership changes afterward, Torrentarr leaves the original in place for manual recovery.
+
 Recycling records durable source and destination paths and a committed recycling timestamp. Retention starts at that timestamp, rather than the media file's original modification time. Moving files on one filesystem does not reclaim disk space; permanently deleting expired recycled files does.
 
 Incomplete moves and ambiguous ownership preserve files for manual recovery. Legacy recycled content receives a full retention interval when explicitly registered. Purges revalidate reviewed file size and modification time and respect actual file-count budgets. On Linux, macOS, and Windows they also reject files whose native identity changed or cannot be verified after preview. Orphan cleanup requires a fresh ownership inventory across configured clients and excludes recycle, resume-data, database, log, and pending recovery paths.
