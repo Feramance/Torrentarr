@@ -45,6 +45,9 @@ public sealed class PackagedDatabaseBackupTests
             var sourceDigest = await DigestAsync(source);
             string? stage = null;
             var killed = false;
+            long largestObservedStage = -1;
+            var sharingRetries = 0;
+            int exitCode;
             using (var child = Start(binary!, root.FullName, extraction, "--backup-database", backup))
             {
                 try
@@ -55,8 +58,18 @@ public sealed class PackagedDatabaseBackupTests
                     {
                         foreach (var file in root.EnumerateFiles("backup.db.*.tmp"))
                         {
-                            try { if (file.Length > 0 && file.Length < sourceSize) stage = file.FullName; }
+                            try
+                            {
+                                var size = ReadStageLength(file);
+                                largestObservedStage = Math.Max(largestObservedStage, size);
+                                if (size > 0 && size < sourceSize) stage = file.FullName;
+                            }
                             catch (FileNotFoundException) { } // The child may have just published the stage.
+                            catch (IOException ex) when (OperatingSystem.IsWindows() &&
+                                ex.HResult is unchecked((int)0x80070020) or unchecked((int)0x80070021))
+                            {
+                                sharingRetries++; // Stage creation initially holds an exclusive handle.
+                            }
                         }
                         if (stage == null) await Task.Delay(1, ct);
                     }
@@ -68,9 +81,10 @@ public sealed class PackagedDatabaseBackupTests
                         { }
                     }
                     await child.WaitForExitAsync(ct);
+                    exitCode = child.ExitCode;
                     var logs = await output + await error;
-                    if (!killed) Assert.True(child.ExitCode == 0, logs);
-                    killed &= child.ExitCode != 0;
+                    if (!killed) Assert.True(exitCode == 0, logs);
+                    killed &= exitCode != 0;
                 }
                 finally { await StopAsync(child); }
             }
@@ -78,12 +92,14 @@ public sealed class PackagedDatabaseBackupTests
             Assert.Equal(sourceDigest, await DigestAsync(source));
             await AssertPayloadAsync(source, 257, 268435457);
             var backupDigest = await DigestAsync(backup);
-            var partialBytes = stage != null && File.Exists(stage) ? new FileInfo(stage).Length : 0;
+            var partialBytes = stage != null && File.Exists(stage) ? ReadStageLength(new FileInfo(stage)) : 0;
             if (!killed || partialBytes <= 0 || partialBytes >= sourceSize)
             {
                 if (killed && oldBackup.SequenceEqual(backupDigest)) await AssertPayloadAsync(backup, 1, 1);
                 else await AssertPayloadAsync(backup, 257, 268435457);
-                Skip.If(true, "The timing window was missed; source and snapshot passed integrity checks, but a mid-copy kill was not proven.");
+                Skip.If(true, "The timing window was missed; source and snapshot passed integrity checks, but a mid-copy kill was not proven. " +
+                    $"Largest stage observed: {largestObservedStage} bytes (-1 means no sample); retained: {partialBytes}; " +
+                    $"source: {sourceSize}; sharing retries: {sharingRetries}; killed: {killed}; exit code: {exitCode}.");
             }
 
             Assert.Equal(oldBackup, backupDigest);
@@ -97,6 +113,14 @@ public sealed class PackagedDatabaseBackupTests
         {
             if (OperatingSystem.IsWindows()) await DeleteAfterProcessExitAsync(root.FullName);
             else root.Delete(recursive: true);
+        }
+
+        static long ReadStageLength(FileInfo file)
+        {
+            if (!OperatingSystem.IsWindows()) return file.Length;
+            // Directory-entry attributes can lag writes made through SQLite's open handle on NTFS.
+            using var handle = File.OpenHandle(file.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return RandomAccess.GetLength(handle);
         }
 
         async Task BackupAsync()
