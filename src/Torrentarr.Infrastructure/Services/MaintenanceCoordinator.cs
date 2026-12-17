@@ -832,7 +832,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         switch (action.Kind)
         {
             case MaintenanceActionKind.QuarantineFile:
-                return await _deletion.QuarantineFileAsync(action.ClientInstanceId, action.Path!, ct);
+                return await _deletion.QuarantineFileAsync(action.ClientInstanceId, action.Path!, ct, action.ReviewedOrphanIdentity);
             case MaintenanceActionKind.DeleteOrphanFile:
                 return await _deletion.DeleteOrphanFileAsync(action.ClientInstanceId, action.Path!, inventory, ct);
             case MaintenanceActionKind.DeleteEmptyOrphanDirectory:

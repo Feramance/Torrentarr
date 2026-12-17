@@ -860,7 +860,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         return Task.FromResult(new SafeDeletionResult(true, true, 0));
     }
 
-    public async Task<SafeDeletionResult> QuarantineFileAsync(string clientInstanceId, string localPath, CancellationToken ct = default)
+    public async Task<SafeDeletionResult> QuarantineFileAsync(string clientInstanceId, string localPath, CancellationToken ct = default, string? reviewedIdentity = null)
     {
         using var configuration = _config.BeginOperation();
         var cfg = _config.GetTorrentClient(clientInstanceId);
@@ -869,13 +869,19 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (validation != null) return new(false, true, 0, validation);
         if (GetRecoveryPaths().Any(p => _paths.IsSafeDescendant(localPath, p)))
             return new(false, true, 0, "The file is protected by maintenance recovery evidence.");
+        reviewedIdentity ??= RecycleFileIdentity.ReadOrphan(localPath, directory: false);
         var destination = BuildRecycleDestination(localPath, clientInstanceId, "orphans", cfg);
         var entry = Ledger.Prepare(clientInstanceId, localPath, destination);
         try
         {
-            var bytes = await MoveToRecycleAsync(localPath, destination, ct);
+            var bytes = await MoveRecycleFileAsync(localPath, destination, ct, restoring: false, reviewedIdentity);
             Ledger.Write(entry with { State = "committed", RecycledAt = DateTimeOffset.UtcNow });
             return new(true, false, bytes);
+        }
+        catch (ReviewedOrphanChangedException)
+        {
+            Ledger.Write(entry with { State = "restored" });
+            return new(false, true, 0, "The reviewed orphan path changed or could not be verified; preview again.", Deferred: true);
         }
         catch { Ledger.Write(entry with { State = "needs-recovery" }); throw; }
     }
@@ -1077,13 +1083,17 @@ public sealed class SafeDeletionService : ISafeDeletionService
     private sealed class RecyclePublishedException(string destination)
         : IOException($"Source removal failed; copied content preserved at {destination}.");
 
+    private sealed class ReviewedOrphanChangedException(Exception? cause = null)
+        : IOException("The reviewed orphan path changed or could not be verified.", cause);
+
     private Task<long> MoveToRecycleAsync(string source, string destination, CancellationToken ct) =>
         MoveRecycleFileAsync(source, destination, ct, restoring: false);
 
     private Task<long> RestoreRecycleMoveAsync(string source, string destination) =>
         MoveRecycleFileAsync(source, destination, CancellationToken.None, restoring: true);
 
-    private async Task<long> MoveRecycleFileAsync(string source, string destination, CancellationToken ct, bool restoring)
+    private async Task<long> MoveRecycleFileAsync(string source, string destination, CancellationToken ct, bool restoring,
+        string? reviewedOrphanIdentity = null)
     {
         ct.ThrowIfCancellationRequested();
         // Only rollback of a previously journalled move can bypass revision admission.
@@ -1091,7 +1101,17 @@ public sealed class SafeDeletionService : ISafeDeletionService
         void Commit(Action action)
         {
             if (restoring) action();
-            else ConfigMutationGuard.AdmitAction(action, ct);
+            else ConfigMutationGuard.AdmitAction(() =>
+            {
+                if (reviewedOrphanIdentity is not null)
+                {
+                    string? current;
+                    try { current = RecycleFileIdentity.ReadOrphan(source, directory: false); }
+                    catch (IOException ex) { throw new ReviewedOrphanChangedException(ex); }
+                    if (current != reviewedOrphanIdentity) throw new ReviewedOrphanChangedException();
+                }
+                action();
+            }, ct);
         }
         var bytes = new FileInfo(source).Length;
         // File.Move can copy across filesystems before failing to unlink the source.
@@ -1101,7 +1121,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (sourceMount == destinationMount)
         {
             try { Commit(() => File.Move(source, destination)); renamed = true; }
-            catch (IOException) { }
+            catch (IOException ex) when (ex is not ReviewedOrphanChangedException) { }
         }
         if (!renamed)
         {
@@ -1116,13 +1136,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     await input.CopyToAsync(output, ct);
                     await output.FlushAsync(ct);
                 }
-                if (new FileInfo(source).Length != new FileInfo(temporary).Length)
-                    throw new IOException("Recycle copy verification failed.");
                 ct.ThrowIfCancellationRequested();
                 // Publish the verified copy and unlink its source as a single admitted commit.
                 // A failed unlink keeps the published copy for recovery.
                 Commit(() =>
                 {
+                    if (new FileInfo(source).Length != new FileInfo(temporary).Length)
+                        throw new IOException("Recycle copy verification failed.");
                     File.Move(temporary, destination);
                     try { File.Delete(source); }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

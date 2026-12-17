@@ -2472,8 +2472,10 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.ReadAllText(second).Should().Be("second");
     }
 
-    [Fact]
-    public async Task CancelOrphanApplyAfterFirstQuarantinePreservesTheNextFileAndCommittedJournal()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancelOrphanApplyAfterFirstQuarantinePreservesTheNextFileAndCommittedJournal(bool replaceConfiguration)
     {
         var owned = AddTorrent();
         ClientConfig.Maintenance.Orphans.Enabled = true;
@@ -2491,6 +2493,15 @@ public sealed class MaintenanceSafetyTests : IDisposable
             {
                 if (++fileReads == 1) return Task.FromResult(_files[owned.Hash]);
                 var running = _maintenance.GetStatus().CurrentRuns.Should().ContainSingle().Subject;
+                if (replaceConfiguration)
+                {
+                    var replacement = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentarrConfig>(
+                        Newtonsoft.Json.JsonConvert.SerializeObject(_config))!;
+                    replacement.GetTorrentClient("one")!.Maintenance.Orphans.Enabled = false;
+                    _config.Apply(replacement, _config.LatestRevision + 1);
+                    // The client may finish its inventory read even after publication.
+                    return Task.FromResult(_files[owned.Hash]);
+                }
                 _maintenance.Cancel(running.RunId).Should().BeTrue();
                 return Task.FromCanceled<List<TorrentFileRecord>>(ct);
             });
@@ -2499,6 +2510,10 @@ public sealed class MaintenanceSafetyTests : IDisposable
         run.Result.Should().Be("cancelled");
         run.Applied.Should().Be(1);
         fileReads.Should().Be(2);
+        _config.GetLatestTorrentClient("one")!.Maintenance.Orphans.Enabled.Should().Be(!replaceConfiguration);
+        _maintenance.GetStatus().CurrentRuns.Should().BeEmpty();
+        _maintenance.GetHistory().Should().ContainSingle()
+            .Which.Should().BeEquivalentTo(run);
         File.Exists(first).Should().BeFalse();
         File.ReadAllText(second).Should().Be("second");
         File.ReadAllText(Path.Combine(_root, "movie.mkv")).Should().Be("data");
@@ -2697,6 +2712,31 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var fresh = await Preview(MaintenanceOperation.RecycleRetention);
         (await Apply(fresh)).BytesReclaimed.Should().Be(12);
         File.Exists(entry.Destination).Should().BeFalse();
+    }
+
+    [SkippableFact]
+    public async Task QuarantineRequiresTheReviewedFileIdentityAtTheMove()
+    {
+        Skip.IfNot(RecycleFileIdentity.IsSupported, "Requires native orphan file identity.");
+        var file = Path.Combine(_root, "orphan.mkv");
+        var independent = Path.Combine(_root, "different.mkv");
+        File.WriteAllText(file, "first");
+        File.WriteAllText(independent, "other");
+
+        var mismatchedIdentity = RecycleFileIdentity.ReadOrphan(independent, directory: false);
+        var rejected = await _deletion.QuarantineFileAsync("one", file, reviewedIdentity: mismatchedIdentity);
+        rejected.Deferred.Should().BeTrue();
+        File.ReadAllText(file).Should().Be("first");
+        File.ReadAllText(independent).Should().Be("other");
+        _deletion.InspectRecycleEntries("one").Should().BeEmpty();
+
+        var reviewedIdentity = RecycleFileIdentity.ReadOrphan(file, directory: false);
+        var result = await _deletion.QuarantineFileAsync("one", file, reviewedIdentity: reviewedIdentity);
+        result.Success.Should().BeTrue();
+        File.Exists(file).Should().BeFalse();
+        File.ReadAllText(_deletion.InspectRecycleEntries("one").Should().ContainSingle().Subject.Destination)
+            .Should().Be("first");
+        File.ReadAllText(independent).Should().Be("other");
     }
 
     [SkippableFact]
