@@ -2577,6 +2577,60 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.Exists(entry.Destination).Should().BeFalse();
     }
 
+    [SkippableFact]
+    public async Task RetentionApply_PreservesAReplacementWithTheSameSizeAndTimestamp()
+    {
+        Skip.IfNot(OperatingSystem.IsLinux(), "Requires Linux filesystem identity.");
+        var source = Path.Combine(_root, "expired.mkv");
+        File.WriteAllText(source, "old");
+        (await _deletion.QuarantineFileAsync("one", source)).Success.Should().BeTrue();
+        var entry = _deletion.InspectRecycleEntries("one").Should().ContainSingle().Subject;
+        MaintenancePersistence.Write(_db, entry.Key, entry with { RecycledAt = DateTimeOffset.UtcNow.AddDays(-31) });
+        var plan = await Preview(MaintenanceOperation.RecycleRetention);
+        plan.Actions.Should().ContainSingle().Which.Kind.Should().Be(MaintenanceActionKind.DeleteExpiredRecycleItem);
+
+        var replacement = Path.Combine(_root, "replacement");
+        File.WriteAllText(replacement, "new");
+        File.SetLastWriteTimeUtc(replacement, File.GetLastWriteTimeUtc(entry.Destination));
+        File.Move(replacement, entry.Destination, overwrite: true);
+        var stale = await Apply(plan);
+        stale.Applied.Should().Be(0);
+        stale.BytesReclaimed.Should().Be(0);
+        File.ReadAllText(entry.Destination).Should().Be("new");
+        _deletion.InspectRecycleEntries("one").Should().ContainSingle().Which.State.Should().Be("committed");
+
+        (await Apply(await Preview(MaintenanceOperation.RecycleRetention))).BytesReclaimed.Should().Be(3);
+        File.Exists(entry.Destination).Should().BeFalse();
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [SkippableFact]
+    public async Task RetentionApply_PurgesBothReviewedHardlinkNamesWithinTheFileBudget()
+    {
+        Skip.IfNot(OperatingSystem.IsLinux(), "Requires Linux filesystem identity.");
+        var path = Path.Combine(_root, ".recycle", "one", "folder");
+        Directory.CreateDirectory(path);
+        var first = Path.Combine(path, "first");
+        var second = Path.Combine(path, "second");
+        File.WriteAllText(first, "one");
+        using var ln = Process.Start(new ProcessStartInfo("ln") { ArgumentList = { first, second }, UseShellExecute = false })!;
+        await ln.WaitForExitAsync();
+        ln.ExitCode.Should().Be(0);
+        var key = RecycleLedger.Key("one", path);
+        MaintenancePersistence.Write(_db, key, new RecycleEntry(key, "one", "original", path, DateTimeOffset.UtcNow.AddDays(-40), "committed"));
+        ClientConfig.Maintenance.RecycleBin.MaxFilesDeletedPerRun = 2;
+
+        var plan = await Preview(MaintenanceOperation.RecycleRetention);
+        plan.Actions.Should().ContainSingle().Which.ReviewedRecycleFiles.Should().HaveCount(2);
+        var result = await Apply(plan);
+        result.Result.Should().Be("success");
+        result.Applied.Should().Be(1);
+        File.Exists(first).Should().BeFalse();
+        File.Exists(second).Should().BeFalse();
+        Directory.Exists(path).Should().BeFalse();
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
     [Theory]
     [InlineData("preparing")]
     [InlineData("needs-recovery")]

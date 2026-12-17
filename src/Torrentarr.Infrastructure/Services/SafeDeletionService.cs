@@ -835,11 +835,18 @@ public sealed class SafeDeletionService : ISafeDeletionService
         foreach (var file in files.Take(cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun))
         {
             ct.ThrowIfCancellationRequested();
-            if (!current.TryGetValue(file.Path, out var fresh) || fresh != file) throw new IOException("Recycle file changed after preview; check again.");
+            if (!current.TryGetValue(file.Path, out var fresh) || fresh.Bytes != file.Bytes || fresh.LastWriteTicks != file.LastWriteTicks)
+                throw new IOException("Recycle file changed after preview; check again.");
             if (_paths.ValidateLocalPath(file.Path, ClientRecycleDirectory(cfg, clientInstanceId) ?? ResolveRecycleRoot(cfg), true) != null) throw new IOException("Recycle path changed before deletion.");
             var info = new FileInfo(file.Path);
             if (info.Length != file.Bytes || info.LastWriteTimeUtc.Ticks != file.LastWriteTicks) throw new IOException("Recycle file changed before deletion.");
-            ConfigMutationGuard.AdmitAction(() => File.Delete(file.Path), ct); bytes += file.Bytes;
+            ConfigMutationGuard.AdmitAction(() =>
+            {
+                if (OperatingSystem.IsLinux() && file.ReviewedIdentity != RootHardlinkInspector.ReadOrphanIdentity(file.Path, directory: false, includeFileChangeTime: false))
+                    throw new IOException("Recycle file identity changed after preview; check again.");
+                File.Delete(file.Path);
+            }, ct);
+            bytes += file.Bytes;
         }
         if ((!File.Exists(entry.Destination) && !Directory.Exists(entry.Destination)) || InspectRecycleFiles(entry).Count == 0)
         {

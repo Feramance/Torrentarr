@@ -45,7 +45,7 @@ The maintenance coordinator owns repair execution. Normal torrent processing and
 
 Recycling records durable source and destination paths and a committed recycling timestamp. Retention starts at that timestamp, rather than the media file's original modification time. Moving files on one filesystem does not reclaim disk space; permanently deleting expired recycled files does.
 
-Incomplete moves and ambiguous ownership preserve files for manual recovery. Legacy recycled content receives a full retention interval when explicitly registered. Purges revalidate reviewed file size and modification time and respect actual file-count budgets. Orphan cleanup requires a fresh ownership inventory across configured clients and excludes recycle, resume-data, database, log, and pending recovery paths.
+Incomplete moves and ambiguous ownership preserve files for manual recovery. Legacy recycled content receives a full retention interval when explicitly registered. Purges revalidate reviewed file size and modification time and respect actual file-count budgets. On Linux they also reject files whose identity changed after preview. Orphan cleanup requires a fresh ownership inventory across configured clients and excludes recycle, resume-data, database, log, and pending recovery paths.
 
 ## Compatibility
 

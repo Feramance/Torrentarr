@@ -103,7 +103,7 @@ internal static class RootHardlinkInspector
         return (a.DeviceMajor, a.DeviceMinor, a.Inode) == (b.DeviceMajor, b.DeviceMinor, b.Inode);
     }
 
-    internal static string ReadOrphanIdentity(string path, bool directory)
+    internal static string ReadOrphanIdentity(string path, bool directory, bool includeFileChangeTime = true)
     {
         try
         {
@@ -113,9 +113,10 @@ internal static class RootHardlinkInspector
             var entryId = Read(entry, "");
             if (entryId.Type != (directory ? 0x4000 : 0x8000))
                 throw new IOException("Orphan path is no longer the expected file or directory type.");
-            // Planned removal of children changes directory ctime, but not directory identity.
+            // Removing children or another hardlink changes ctime without changing the object identity.
+            var trackChangeTime = !directory && includeFileChangeTime;
             return FormattableString.Invariant(
-                $"{parentId.DeviceMajor}:{parentId.DeviceMinor}:{parentId.Inode}/{entryId.DeviceMajor}:{entryId.DeviceMinor}:{entryId.Inode}:{(directory ? 0 : entryId.ChangeSeconds)}:{(directory ? 0 : entryId.ChangeNanoseconds)}");
+                $"{parentId.DeviceMajor}:{parentId.DeviceMinor}:{parentId.Inode}/{entryId.DeviceMajor}:{entryId.DeviceMinor}:{entryId.Inode}:{(trackChangeTime ? entryId.ChangeSeconds : 0)}:{(trackChangeTime ? entryId.ChangeNanoseconds : 0)}");
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {

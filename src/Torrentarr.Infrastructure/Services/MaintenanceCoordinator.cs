@@ -385,7 +385,10 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 continue;
             }
             if ((DateTimeOffset.UtcNow - entry.RecycledAt).TotalDays < cfg.Maintenance.RecycleBin.RetentionDays || remaining == 0) continue;
-            var files = _deletion.InspectRecycleFiles(entry).Take(remaining).ToList();
+            var files = _deletion.InspectRecycleFiles(entry).Take(remaining)
+                .Select(file => OperatingSystem.IsLinux()
+                    ? file with { ReviewedIdentity = RootHardlinkInspector.ReadOrphanIdentity(file.Path, directory: false, includeFileChangeTime: false) }
+                    : file).ToList();
             remaining -= files.Count;
             if (files.Count == 0) continue;
             actions.Add(new()
@@ -397,6 +400,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 Bytes = files.Sum(f => f.Bytes),
                 Destructive = true,
                 Arguments = new() { ["entry"] = entry.Key, ["files"] = JsonConvert.SerializeObject(files) },
+                ReviewedRecycleFiles = files,
                 Reason = $"Permanently delete {files.Count} reviewed files after their recycling retention period."
             });
         }
@@ -672,7 +676,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     SafeDeletionResult result;
                     if (action.Kind == MaintenanceActionKind.DeleteExpiredRecycleItem)
                     {
-                        var files = JsonConvert.DeserializeObject<List<RecycleFileSnapshot>>(action.Arguments["files"])!;
+                        var files = action.ReviewedRecycleFiles;
                         if (purgedByClient.GetValueOrDefault(action.ClientInstanceId) + files.Count > cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun)
                             throw new InvalidOperationException("Per-run purge limit reached.");
                         run.BytesReclaimed += await _deletion.PurgeRecycleEntryAsync(action.ClientInstanceId, action.Arguments["entry"], files, linked.Token);
@@ -810,12 +814,6 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         {
             _deletion.RegisterLegacyRecycleEntry(action.ClientInstanceId, action.Path!);
             return new(true, true, 0);
-        }
-        if (action.Kind == MaintenanceActionKind.DeleteExpiredRecycleItem)
-        {
-            var files = JsonConvert.DeserializeObject<List<RecycleFileSnapshot>>(action.Arguments["files"])!;
-            await _deletion.PurgeRecycleEntryAsync(action.ClientInstanceId, action.Arguments["entry"], files, ct);
-            return new(true, false, 0);
         }
         var client = _registry.GetClient(action.ClientInstanceId)
             ?? throw new InvalidOperationException("Torrent client disconnected before apply.");
