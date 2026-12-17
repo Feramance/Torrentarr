@@ -787,6 +787,31 @@ public sealed class SafeDeletionService : ISafeDeletionService
             .Any(name => Path.GetFullPath(path) == Path.Combine(data, name));
     }
 
+    // On macOS, err on the side of keeping aliases even when the volume is case-sensitive.
+    internal static string OrphanOwnershipKey(string path)
+    {
+        if (!OperatingSystem.IsMacOS()) return path;
+        try { return path.Normalize(); }
+        catch (ArgumentException ex) { throw new IOException("An ownership path could not be normalized.", ex); }
+    }
+
+    private static StringComparison OrphanOwnershipComparison =>
+        OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+    internal static StringComparer OrphanOwnershipComparer { get; } = StringComparer.FromComparison(OrphanOwnershipComparison);
+
+    internal static bool OrphanPathIsOwned(IEnumerable<string> references, string path, bool includeDescendants)
+    {
+        var key = OrphanOwnershipKey(path);
+        var prefix = Path.TrimEndingDirectorySeparator(key) + Path.DirectorySeparatorChar;
+        var comparison = OrphanOwnershipComparison;
+        foreach (var reference in references)
+        {
+            var owner = OrphanOwnershipKey(reference);
+            if (owner.Equals(key, comparison) || includeDescendants && owner.StartsWith(prefix, comparison)) return true;
+        }
+        return false;
+    }
+
     public Task<SafeDeletionResult> DeleteOrphanFileAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default)
     {
         using var configuration = _config.BeginOperation();
@@ -803,7 +828,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (mapping == null || File.GetLastWriteTimeUtc(full) > DateTime.UtcNow.AddMinutes(-cfg.Maintenance.Orphans.MinimumAgeMinutes)
             || cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, Path.GetRelativePath(mapping.LocalPath, full), OperatingSystem.IsWindows()))
             || IsAutomationStorage(full, _config, _paths)
-            || !inventory.IsComplete || inventory.LocalPathReferences.ContainsKey(full)
+            || !inventory.IsComplete || (OperatingSystem.IsMacOS()
+                ? OrphanPathIsOwned(inventory.LocalPathReferences.Keys, full, includeDescendants: false)
+                : inventory.LocalPathReferences.ContainsKey(full))
             || GetRecoveryPaths().Any(p => _paths.IsSafeDescendant(full, p)))
             return Task.FromResult(new SafeDeletionResult(false, true, 0, "File ownership is incomplete or the file is protected."));
         ct.ThrowIfCancellationRequested();
@@ -824,7 +851,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             || cfg.Maintenance.PathMappings.Any(m => Path.TrimEndingDirectorySeparator(Path.GetFullPath(m.LocalPath)).Equals(
                     Path.TrimEndingDirectorySeparator(Path.GetFullPath(full)), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
             || IsAutomationStorage(full, _config, _paths) || GetRecoveryPaths().Any(p => _paths.IsSafeDescendant(full, p))
-            || !inventory.IsComplete || inventory.LocalPathReferences.Keys.Any(p => _paths.IsSafeDescendant(p, full))
+            || !inventory.IsComplete || OrphanPathIsOwned(inventory.LocalPathReferences.Keys, full, includeDescendants: true)
             || cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, Path.GetRelativePath(mapping.LocalPath, full), OperatingSystem.IsWindows()))
             || Directory.EnumerateFileSystemEntries(full).Any())
             return Task.FromResult(new SafeDeletionResult(false, true, 0, "Folder is protected, no longer orphaned, or not empty."));

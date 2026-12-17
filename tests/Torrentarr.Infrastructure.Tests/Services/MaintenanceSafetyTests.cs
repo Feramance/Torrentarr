@@ -1290,6 +1290,87 @@ public sealed class MaintenanceSafetyTests : IDisposable
         Directory.Exists(previous).Should().BeTrue();
     }
 
+    [SkippableTheory]
+    [InlineData("movie.mkv", "MOVIE.mkv", false)]
+    [InlineData("movie.mkv", "MOVIE.mkv", true)]
+    [InlineData("caf\u00e9.mkv", "cafe\u0301.mkv", false)]
+    [InlineData("caf\u00e9.mkv", "cafe\u0301.mkv", true)]
+    public async Task MacOrphanPreviewAndApply_ProtectCaseAndCanonicalUnicodeAliases(string native, string alias, bool recycling)
+    {
+        Skip.IfNot(OperatingSystem.IsMacOS(), "Requires a native macOS filesystem.");
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycling;
+        var path = Path.Combine(_root, native);
+        File.WriteAllText(path, "data");
+        File.Exists(Path.Combine(_root, alias)).Should().BeTrue("the fixture must exercise a real filesystem alias");
+        var plan = await Preview(MaintenanceOperation.OrphanScan);
+        plan.Actions.Should().ContainSingle();
+
+        var torrent = AddTorrent(filename: native);
+        torrent.ContentPath = "/downloads/" + alias;
+        _files[torrent.Hash][0].Name = alias;
+        var inventory = await _inventory.BuildAsync();
+        inventory.IsComplete.Should().BeTrue();
+        inventory.LocalPathReferences.Keys.Should().Contain(p => string.Equals(p, Path.Combine(_root, alias), StringComparison.Ordinal));
+        var apply = await Apply(plan);
+        apply.Applied.Should().Be(0);
+        apply.SkippedReasons.Should().ContainSingle(reason => reason.Contains("no longer orphaned"));
+        if (!recycling)
+            (await _deletion.DeleteOrphanFileAsync("one", path, inventory)).Success.Should().BeFalse();
+        File.ReadAllText(path).Should().Be("data");
+        var unrelated = Path.Combine(_root, "unrelated.mkv");
+        File.WriteAllText(unrelated, "none");
+        var fresh = await Preview(MaintenanceOperation.OrphanScan);
+        fresh.Actions.Should().ContainSingle().Which.Path.Should().Be(unrelated);
+        (await Apply(fresh)).Applied.Should().Be(1);
+        File.Exists(unrelated).Should().BeFalse();
+        File.ReadAllText(path).Should().Be("data");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OrphanApply_PreservesFileThatIsParentOfExpectedOwnedPath(bool recycling)
+    {
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycling;
+        var path = Path.Combine(_root, "reviewed");
+        File.WriteAllText(path, "keep");
+        var plan = await Preview(MaintenanceOperation.OrphanScan);
+        plan.Actions.Should().ContainSingle().Which.Path.Should().Be(path);
+
+        var torrent = AddTorrent();
+        torrent.ContentPath = "/downloads/reviewed/child.mkv";
+        _files[torrent.Hash][0].Name = "reviewed/child.mkv";
+        var inventory = await _inventory.BuildAsync();
+        inventory.IsComplete.Should().BeTrue();
+        inventory.LocalPathReferences.Keys.Should().Contain(Path.Combine(path, "child.mkv"));
+        var result = await Apply(plan);
+        result.Applied.Should().Be(0);
+        result.SkippedReasons.Should().ContainSingle(reason => reason.Contains("no longer orphaned"));
+        File.ReadAllText(path).Should().Be("keep");
+    }
+
+    [SkippableFact]
+    public async Task LinuxOrphanApply_LeavesOwnedCaseVariantAndRemovesDistinctOrphan()
+    {
+        Skip.IfNot(OperatingSystem.IsLinux(), "Requires Linux filesystem identity.");
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        AddTorrent(filename: "MOVIE.mkv");
+        var path = Path.Combine(_root, "movie.mkv");
+        File.Exists(path).Should().BeFalse("the fixture must exercise two distinct files on a case-sensitive filesystem");
+        File.WriteAllText(path, "different");
+        var plan = await Preview(MaintenanceOperation.OrphanScan);
+        plan.Actions.Should().ContainSingle().Which.Path.Should().Be(path);
+        (await Apply(plan)).Applied.Should().Be(1);
+        File.Exists(path).Should().BeFalse();
+        File.ReadAllText(Path.Combine(_root, "MOVIE.mkv")).Should().Be("data");
+    }
+
     [Fact]
     public async Task PermanentOrphanApply_RechecksNewIncompleteOwner()
     {

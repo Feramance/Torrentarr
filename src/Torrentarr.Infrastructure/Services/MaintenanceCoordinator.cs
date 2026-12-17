@@ -928,9 +928,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         if (action.Kind is MaintenanceActionKind.QuarantineFile or MaintenanceActionKind.DeleteOrphanFile or MaintenanceActionKind.DeleteEmptyOrphanDirectory && action.Path != null)
         {
             var normalized = Path.GetFullPath(action.Path);
-            var comparer = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            if (inventory.LocalPathReferences.Keys.Any(path => path.Equals(normalized, comparer)
-                || path.StartsWith(normalized.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, comparer)))
+            if (SafeDeletionService.OrphanPathIsOwned(inventory.LocalPathReferences.Keys, normalized,
+                includeDescendants: true))
                 return "File is no longer orphaned.";
             if (!MaintenanceRequirements.Enabled(MaintenanceOperation.OrphanScan, cfg.Maintenance) || !(action.Kind == MaintenanceActionKind.DeleteEmptyOrphanDirectory ? Directory.Exists(normalized) : File.Exists(normalized)) || SafeDeletionService.IsAutomationStorage(normalized, _config, _paths) || _deletion.GetRecoveryPaths().Any(p => _paths.IsSafeDescendant(normalized, p))
                 || action.Kind != MaintenanceActionKind.DeleteEmptyOrphanDirectory && File.GetLastWriteTimeUtc(normalized) > DateTime.UtcNow.AddMinutes(-cfg.Maintenance.Orphans.MinimumAgeMinutes))
@@ -1005,10 +1004,11 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     {
         if (!inventory.IsComplete) yield break;
         if (result != null) { result.Examined = 0; result.Excluded = 0; result.Uninspectable = 0; }
-        var referenced = inventory.LocalPathReferences.Keys.ToHashSet(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var referenced = inventory.LocalPathReferences.Keys.Select(SafeDeletionService.OrphanOwnershipKey)
+            .ToHashSet(SafeDeletionService.OrphanOwnershipComparer);
         var yielded = 0;
-        var plannedPaths = new HashSet<string>(referenced.Comparer);
         var inspectedPaths = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        var plannedPaths = new HashSet<string>(inspectedPaths.Comparer);
         var inspected = 0;
         var recoveryPaths = _deletion.GetRecoveryPaths();
         using var cursorScope = _scopes.CreateScope();
@@ -1054,7 +1054,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (string.IsNullOrWhiteSpace(recycleRoot) && cfg.Maintenance.PathMappings.Count > 0)
                 recycleRoot = Path.Combine(cfg.Maintenance.PathMappings[0].LocalPath, ".torrentarr-recycle");
             if (!string.IsNullOrWhiteSpace(recycleRoot) && _paths.IsSafeDescendant(file, recycleRoot)) continue;
-            if (referenced.Contains(Path.GetFullPath(file))) continue;
+            if (referenced.Contains(SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(file)))) continue;
             var relative = Path.GetRelativePath(mapping.LocalPath, file);
             if (cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, relative, OperatingSystem.IsWindows()))) continue;
             if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(file)).TotalMinutes < cfg.Maintenance.Orphans.MinimumAgeMinutes) continue;
@@ -1085,7 +1085,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                 || _paths.ValidateLocalPath(directory, root) != null || SafeDeletionService.IsAutomationStorage(directory, _config, _paths)
                 || recoveryPaths.Any(p => _paths.IsSafeDescendant(directory, p))
-                || referenced.Any(p => _paths.IsSafeDescendant(p, directory))
+                || SafeDeletionService.OrphanPathIsOwned(referenced, directory, includeDescendants: true)
                 || cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, Path.GetRelativePath(root, directory), OperatingSystem.IsWindows()))
                 || Directory.EnumerateFileSystemEntries(directory).Any(p => !plannedPaths.Contains(Path.GetFullPath(p)))) continue;
             yielded++;

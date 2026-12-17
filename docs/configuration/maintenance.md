@@ -119,6 +119,10 @@ Before enabling automatic tagging, verify that each path mapping points to the
 same underlying files the torrent client sees. A valid path and identical file
 contents alone do not prove that the configured bind mount points to the right source.
 
+On macOS, orphan cleanup protects paths that differ from a torrent's mapped path only
+in case or Unicode spelling. Case-sensitive volumes can therefore retain a separate
+file with an ambiguous name rather than risk removing a torrent's file.
+
 ## Automatic tracker recovery
 
 `TrackerRecoveryEnabled = true` on each torrent client enables automatic retries for
