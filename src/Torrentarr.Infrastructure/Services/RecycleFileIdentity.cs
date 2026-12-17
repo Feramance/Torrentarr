@@ -5,46 +5,59 @@ namespace Torrentarr.Infrastructure.Services;
 
 internal static class RecycleFileIdentity
 {
-    internal static string? Read(string path)
+    internal static bool IsSupported => OperatingSystem.IsLinux() || OperatingSystem.IsWindows() || OperatingSystem.IsMacOS();
+
+    internal static string? Read(string path) => Read(path, directory: false);
+
+    internal static string? ReadOrphan(string path, bool directory)
     {
         if (OperatingSystem.IsLinux())
-            return RootHardlinkInspector.ReadOrphanIdentity(path, directory: false, includeFileChangeTime: false);
+            return RootHardlinkInspector.ReadOrphanIdentity(path, directory);
+        if (!IsSupported) return null;
+        return $"{Read(Path.GetDirectoryName(path)!, directory: true)}/{Read(path, directory)}";
+    }
+
+    private static string? Read(string path, bool directory)
+    {
+        if (OperatingSystem.IsLinux())
+            return RootHardlinkInspector.ReadOrphanIdentity(path, directory, includeFileChangeTime: false);
         try
         {
-            if (OperatingSystem.IsWindows()) return ReadWindows(path);
-            if (OperatingSystem.IsMacOS()) return ReadMac(path);
+            if (OperatingSystem.IsWindows()) return ReadWindows(path, directory);
+            if (OperatingSystem.IsMacOS()) return ReadMac(path, directory);
             return null;
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
         {
-            throw new IOException("Recycle file identity is unavailable.", ex);
+            throw new IOException("Maintenance path identity is unavailable.", ex);
         }
     }
 
-    private static string ReadWindows(string path)
+    private static string ReadWindows(string path, bool directory)
     {
-        const uint readAttributes = 0x80, openExisting = 3, openReparsePoint = 0x00200000;
+        const uint readAttributes = 0x80, openExisting = 3, openReparsePoint = 0x00200000, backupSemantics = 0x02000000;
         const int fileAttributeTagInfo = 9, fileIdInfo = 18;
         using var handle = CreateFile(path, readAttributes, FileShare.ReadWrite | FileShare.Delete,
-            IntPtr.Zero, openExisting, openReparsePoint, IntPtr.Zero);
+            IntPtr.Zero, openExisting, openReparsePoint | (directory ? backupSemantics : 0), IntPtr.Zero);
         if (handle.IsInvalid ||
             !GetAttributes(handle, fileAttributeTagInfo, out var attributes, (uint)Marshal.SizeOf<WindowsAttributes>()) ||
-            (attributes.Flags & (FileAttributes.Directory | FileAttributes.ReparsePoint | FileAttributes.Device)) != 0 ||
+            (attributes.Flags & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0 ||
+            attributes.Flags.HasFlag(FileAttributes.Directory) != directory ||
             !GetIdentity(handle, fileIdInfo, out var identity, (uint)Marshal.SizeOf<WindowsIdentity>()) ||
             identity.FileId == Guid.Empty)
-            throw new IOException("Recycle file identity is unavailable.");
+            throw new IOException("Maintenance path identity is unavailable.");
         return FormattableString.Invariant($"{identity.Volume}:{identity.FileId:N}");
     }
 
-    private static string ReadMac(string path)
+    private static string ReadMac(string path, bool directory)
     {
-        const uint deviceId = 0x2, objectType = 0x8, fileId = 0x02000000, regularFile = 1;
+        const uint deviceId = 0x2, objectType = 0x8, fileId = 0x02000000, regularFile = 1, directoryType = 2;
         const nuint noFollow = 1;
         var requested = new MacAttributeList { BitmapCount = 5, Common = deviceId | objectType | fileId };
         var bytes = (nuint)Marshal.SizeOf<MacAttributes>();
         if (GetAttributes(path, ref requested, out var info, bytes, noFollow) != 0 ||
-            info.Length != bytes || info.Type != regularFile || info.FileId == 0)
-            throw new IOException("Recycle file identity is unavailable.");
+            info.Length != bytes || info.Type != (directory ? directoryType : regularFile) || info.FileId == 0)
+            throw new IOException("Maintenance path identity is unavailable.");
         return FormattableString.Invariant($"{info.Device}:{info.FileId}");
     }
 

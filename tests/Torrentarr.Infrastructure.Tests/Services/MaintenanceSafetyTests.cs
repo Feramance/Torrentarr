@@ -1228,23 +1228,28 @@ public sealed class MaintenanceSafetyTests : IDisposable
         (await Preview(MaintenanceOperation.OrphanScan)).Actions.Should().BeEmpty();
     }
 
-    [SkippableFact]
-    public async Task OrphanApply_PreservesReplacementAtTheReviewedPath()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OrphanApply_PreservesReplacementAtTheReviewedPath(bool recycling)
     {
-        Skip.IfNot(OperatingSystem.IsLinux(), "Requires Linux filesystem identity.");
         ClientConfig.Maintenance.Orphans.Enabled = true;
         ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycling;
         var path = Path.Combine(_root, "orphan.mkv");
         var replacement = Path.Combine(_root, "replacement");
-        var lastWrite = DateTime.UtcNow.AddDays(-1);
+        var lastWrite = DateTime.UtcNow.Date.AddDays(-1);
         File.WriteAllText(path, "old");
         File.SetLastWriteTimeUtc(path, lastWrite);
         var plan = await Preview(MaintenanceOperation.OrphanScan);
-        plan.CandidateCount.Should().Be(1);
+        var action = plan.Actions.Should().ContainSingle().Subject;
+        action.ReviewedOrphanIdentity.Should().NotBeNull();
 
         File.WriteAllText(replacement, "new");
         File.SetLastWriteTimeUtc(replacement, lastWrite);
         File.Move(replacement, path, overwrite: true);
+        File.GetLastWriteTimeUtc(path).Should().Be(lastWrite);
+        new FileInfo(path).Length.Should().Be(action.Bytes);
         var stale = await Apply(plan);
         stale.Applied.Should().Be(0);
         stale.SkippedReasons.Should().ContainSingle(x => x.Contains("reviewed orphan path changed"));
@@ -1252,6 +1257,37 @@ public sealed class MaintenanceSafetyTests : IDisposable
 
         (await Apply(await Preview(MaintenanceOperation.OrphanScan))).Applied.Should().Be(1);
         File.Exists(path).Should().BeFalse();
+        var entries = _deletion.InspectRecycleEntries("one");
+        if (recycling)
+            File.ReadAllText(entries.Should().ContainSingle().Subject.Destination).Should().Be("new");
+        else
+            entries.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task OrphanApply_PreservesReplacementDirectoryAtTheReviewedPath()
+    {
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.ExcludePatterns = ["previous"];
+        var path = Path.Combine(_root, "empty");
+        var previous = Path.Combine(_root, "previous");
+        Directory.CreateDirectory(path);
+        var plan = await Preview(MaintenanceOperation.OrphanScan);
+        var action = plan.Actions.Should().ContainSingle().Subject;
+        action.Kind.Should().Be(MaintenanceActionKind.DeleteEmptyOrphanDirectory);
+        action.ReviewedOrphanIdentity.Should().NotBeNull();
+
+        Directory.Move(path, previous);
+        Directory.CreateDirectory(path);
+        var stale = await Apply(plan);
+        stale.Applied.Should().Be(0);
+        stale.SkippedReasons.Should().ContainSingle(x => x.Contains("reviewed orphan path changed"));
+        Directory.Exists(path).Should().BeTrue();
+        Directory.Exists(previous).Should().BeTrue();
+
+        (await Apply(await Preview(MaintenanceOperation.OrphanScan))).Applied.Should().Be(1);
+        Directory.Exists(path).Should().BeFalse();
+        Directory.Exists(previous).Should().BeTrue();
     }
 
     [Fact]

@@ -815,12 +815,12 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         }
         var client = _registry.GetClient(action.ClientInstanceId)
             ?? throw new InvalidOperationException("Torrent client disconnected before apply.");
-        if (OperatingSystem.IsLinux() && action.Kind is (MaintenanceActionKind.QuarantineFile
+        if (RecycleFileIdentity.IsSupported && action.Kind is (MaintenanceActionKind.QuarantineFile
             or MaintenanceActionKind.DeleteOrphanFile or MaintenanceActionKind.DeleteEmptyOrphanDirectory))
         {
             try
             {
-                if (action.ReviewedOrphanIdentity != RootHardlinkInspector.ReadOrphanIdentity(
+                if (action.ReviewedOrphanIdentity is null || action.ReviewedOrphanIdentity != RecycleFileIdentity.ReadOrphan(
                     action.Path!, action.Kind == MaintenanceActionKind.DeleteEmptyOrphanDirectory))
                     return new(false, true, 0, "The reviewed orphan path changed; preview again.", Deferred: true);
             }
@@ -1066,7 +1066,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 Kind = cfg.Maintenance.RecycleBin.Enabled ? MaintenanceActionKind.QuarantineFile : MaintenanceActionKind.DeleteOrphanFile,
                 ClientInstanceId = id,
                 Path = file,
-                ReviewedOrphanIdentity = OperatingSystem.IsLinux() ? RootHardlinkInspector.ReadOrphanIdentity(file, directory: false) : null,
+                ReviewedOrphanIdentity = RecycleFileIdentity.ReadOrphan(file, directory: false),
                 Bytes = new FileInfo(file).Length,
                 Reason = cfg.Maintenance.RecycleBin.Enabled
                     ? "File is not referenced by any connected torrent; it will be recycled."
@@ -1095,7 +1095,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 Kind = MaintenanceActionKind.DeleteEmptyOrphanDirectory,
                 ClientInstanceId = id,
                 Path = directory,
-                ReviewedOrphanIdentity = OperatingSystem.IsLinux() ? RootHardlinkInspector.ReadOrphanIdentity(directory, directory: true) : null,
+                ReviewedOrphanIdentity = RecycleFileIdentity.ReadOrphan(directory, directory: true),
                 Reason = "Remove orphan folder only after its contents have been cleaned up and it is empty.",
                 Destructive = true
             };
