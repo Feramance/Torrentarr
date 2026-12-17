@@ -6,6 +6,20 @@ port=${2:-6969}
 worker_binary=${3:?usage: smoke-standalone.sh <host> <port> <worker>}
 script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
 work_dir=$(mktemp -d)
+updater_launcher_active() {
+  [[ -n "${updater_launcher:-}" ]] && jobs -pr | grep -Fx "$updater_launcher" >/dev/null
+}
+updater_child_active() {
+  local ancestor=$1 i
+  updater_launcher_active || return 1
+  [[ "$ancestor" =~ ^[0-9]+$ && "$ancestor" -gt 1 && "$ancestor" != "$updater_launcher" ]] || return 1
+  for ((i=0; i<20; i++)); do
+    ancestor=$(ps -p "$ancestor" -o ppid= | tr -d '[:space:]') || return 1
+    [[ "$ancestor" =~ ^[0-9]+$ && "$ancestor" -gt 1 ]] || return 1
+    [[ "$ancestor" != "$updater_launcher" ]] || return 0
+  done
+  return 1
+}
 cleanup() {
   result=$?
   if [[ "$result" != 0 ]]; then
@@ -15,6 +29,11 @@ cleanup() {
   if [[ -n "${pid:-}" ]]; then
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
+  fi
+  if [[ -n "${updater_launcher:-}" ]]; then
+    if updater_child_active "${updater_pid:-}"; then kill -KILL "$updater_pid" 2>/dev/null || true; fi
+    if updater_launcher_active; then kill -KILL "$updater_launcher" 2>/dev/null || true; fi
+    wait "$updater_launcher" 2>/dev/null || true
   fi
   if [[ -n "${stub_pid:-}" ]]; then kill "$stub_pid" 2>/dev/null || true; wait "$stub_pid" 2>/dev/null || true; fi
   rm -rf "$work_dir"
@@ -76,8 +95,47 @@ TORRENTARR_WORKER_PATH="$worker" \
 DOTNET_BUNDLE_EXTRACT_BASE_DIR="$work_dir/extract" \
   "$app" --repair-database
 
-# Model a stopped updater after Worker replacement, before Host replacement.
-node - "$app" "$worker" <<'JS'
+if [[ -n "${TORRENTARR_UPDATER_TEST_ASSEMBLY:-}" ]]; then
+  # Kill the actual production updater child at its Worker-first rename boundary.
+  download="$work_dir/update-download"
+  mkdir "$download"
+  printf 'candidate host' > "$download/torrentarr-candidate"
+  printf 'candidate worker' > "$download/torrentarr-workers-candidate"
+  TORRENTARR_NATIVE_UPDATER_FIXTURE="$work_dir" dotnet vstest "$TORRENTARR_UPDATER_TEST_ASSEMBLY" \
+    --TestCaseFilter:FullyQualifiedName~UpdateServiceTests.UnixUpdateChild_WaitAfterInstallingWorker \
+    >"$work_dir/updater.log" 2>&1 &
+  updater_launcher=$!
+  for _ in $(seq 1 160); do
+    [[ -s "$work_dir/updater-ready" ]] && break
+    kill -0 "$updater_launcher" 2>/dev/null || break
+    sleep 0.25
+  done
+  [[ -s "$work_dir/updater-ready" ]] || { cat "$work_dir/updater.log"; exit 1; }
+  updater_pid=$(cat "$work_dir/updater-ready")
+  updater_child_active "$updater_pid"
+  cmp "$app" "$binary"
+  cmp "$worker" "$download/torrentarr-workers-candidate"
+  [[ -s "$app.update-pending" ]]
+  updater_child_active "$updater_pid"
+  kill -KILL "$updater_pid"
+  updater_pid=""
+  for _ in $(seq 1 80); do
+    updater_launcher_active || break
+    sleep 0.25
+  done
+  if updater_launcher_active; then
+    cat "$work_dir/updater.log"
+    exit 1
+  fi
+  if wait "$updater_launcher"; then
+    echo "The interrupted updater unexpectedly finished normally" >&2
+    exit 1
+  fi
+  updater_launcher=""
+  echo "Killed the real updater after Worker replacement and before Host replacement"
+else
+  # Model the same on-disk interruption on other platforms.
+  node - "$app" "$worker" <<'JS'
 const fs = require("node:fs");
 const {createHash, randomUUID} = require("node:crypto");
 const [host, worker] = process.argv.slice(2);
@@ -92,6 +150,7 @@ fs.writeFileSync(host + ".update-pending", JSON.stringify({
   NewHost: digest("different host"), OldWorker: oldWorker, NewWorker: digest(newWorker)
 }));
 JS
+fi
 
 TORRENTARR_CONFIG="$work_dir/config.toml" \
 TORRENTARR_WORKER_PATH="$worker" \

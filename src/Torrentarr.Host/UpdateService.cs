@@ -517,7 +517,8 @@ public class UpdateService
         finally { File.Delete(temporary); }
     }
 
-    internal static Task ApplyUnixUpdateAsync(string currentExe, string currentDir, string extractDir, string? configuredWorker = null)
+    internal static Task ApplyUnixUpdateAsync(string currentExe, string currentDir, string extractDir,
+        string? configuredWorker = null, Action? afterWorkerInstalled = null)
     {
         var targets = ResolveUpdateTargets(currentExe, currentDir, extractDir, configuredWorker);
         var worker = targets[0];
@@ -532,6 +533,7 @@ public class UpdateService
         {
             WriteUpdateJournal(pending, DescribeUpdate(host, worker));
             File.Move(worker.Staged, worker.Destination, overwrite: true);
+            afterWorkerInstalled?.Invoke();
             File.Move(host.Staged, host.Destination, overwrite: true);
         }
         finally

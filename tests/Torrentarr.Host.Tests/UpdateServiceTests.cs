@@ -261,6 +261,24 @@ public class UpdateServiceTests
     }
 
     [Fact]
+    public async Task UnixUpdateChild_WaitAfterInstallingWorker()
+    {
+        var fixture = Environment.GetEnvironmentVariable("TORRENTARR_NATIVE_UPDATER_FIXTURE");
+        if (string.IsNullOrEmpty(fixture) || OperatingSystem.IsWindows()) return;
+
+        await UpdateService.ApplyUnixUpdateAsync(Path.Combine(fixture, "torrentarr"), fixture,
+            Path.Combine(fixture, "update-download"), Path.Combine(fixture, "torrentarr-worker"), () =>
+            {
+                var ready = Path.Combine(fixture, "updater-ready");
+                File.WriteAllText(ready + ".tmp", Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                File.Move(ready + ".tmp", ready);
+                // The smoke script kills this child at the real rename boundary.
+                Thread.Sleep(TimeSpan.FromSeconds(60));
+                throw new TimeoutException("The updater fixture was not interrupted.");
+            });
+    }
+
+    [Fact]
     public async Task UnixUpdate_ReplacesRunningWorkerByRename()
     {
         if (!OperatingSystem.IsLinux()) return;

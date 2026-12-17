@@ -84,6 +84,7 @@ jobs:
       env:
         RUNNER_OS_NAME: ${{ runner.os }}
         RUNNER_ARCH_NAME: ${{ runner.arch }}
+        TORRENTARR_UPDATER_TEST_ASSEMBLY: ${{ runner.os == 'macOS' && format('{0}/tests/Torrentarr.Host.Tests/bin/Release/net10.0/Torrentarr.Host.Tests.dll', github.workspace) || '' }}
       run: |
         case "$RUNNER_OS_NAME/$RUNNER_ARCH_NAME" in
           Linux/X64) RUNNER_RID=linux-x64 ;;

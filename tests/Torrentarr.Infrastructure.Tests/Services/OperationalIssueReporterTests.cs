@@ -159,7 +159,8 @@ public sealed class OperationalIssueReporterTests
     private sealed class IssueClock(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;
-        public void Advance() => now = now.AddSeconds(10);
+        public void Advance() => Shift(10);
+        public void Shift(int seconds) => now = now.AddSeconds(seconds);
     }
 
     [Fact]
@@ -233,6 +234,46 @@ public sealed class OperationalIssueReporterTests
             reporter.Pending.Should().BeEmpty();
         }
         finally { File.Delete(path); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PendingIssueOrderingUsesEvidenceTimeDuringDatabaseOutage(bool verifiedRecovery)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var clock = new IssueClock(new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero));
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, new(), clock);
+        var issue = new OperationalIssueReport("test.health", "automation", "Newer failure", "Work held", "Retry");
+        await reporter.ReportAsync(issue);
+        var originalAt = clock.GetUtcNow().UtcDateTime;
+        if (verifiedRecovery)
+        {
+            clock.Advance();
+            var verificationStarted = clock.GetUtcNow().UtcDateTime;
+            clock.Advance();
+            await reporter.ResolveVerifiedAsync(issue, verificationStarted, "Deferred recovery");
+            clock.Shift(-5); // Failure occurred after verification started, before its result was queued.
+        }
+        else
+            clock.Shift(-10);
+        var delayedAt = clock.GetUtcNow().UtcDateTime;
+        await reporter.ReportAsync(issue with { Title = "Delayed failure" });
+
+        await db.Database.EnsureCreatedAsync();
+        await reporter.FlushAsync(default);
+
+        var active = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        active.Title.Should().Be(verifiedRecovery ? "Delayed failure" : "Newer failure");
+        active.LastObserved.Should().Be(verifiedRecovery ? delayedAt : originalAt);
+        active.ResolvedAt.Should().BeNull();
+        reporter.Pending.Should().BeEmpty();
     }
 
     [Fact]

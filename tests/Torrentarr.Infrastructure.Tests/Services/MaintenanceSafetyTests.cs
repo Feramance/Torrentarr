@@ -2351,6 +2351,43 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Fact]
+    public async Task CancelOrphanApplyAfterFirstQuarantinePreservesTheNextFileAndCommittedJournal()
+    {
+        var owned = AddTorrent();
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        var first = Path.Combine(_root, "orphan-a.mkv");
+        var second = Path.Combine(_root, "orphan-b.mkv");
+        File.WriteAllText(first, "first");
+        File.WriteAllText(second, "second");
+        var plan = await Preview(MaintenanceOperation.OrphanScan);
+        plan.Actions.Select(action => action.Path).Should().Equal(first, second);
+
+        var fileReads = 0;
+        _client.Setup(c => c.GetTorrentFilesAsync(owned.Hash, It.IsAny<CancellationToken>()))
+            .Returns((string _, CancellationToken ct) =>
+            {
+                if (++fileReads == 1) return Task.FromResult(_files[owned.Hash]);
+                var running = _maintenance.GetStatus().CurrentRuns.Should().ContainSingle().Subject;
+                _maintenance.Cancel(running.RunId).Should().BeTrue();
+                return Task.FromCanceled<List<TorrentFileRecord>>(ct);
+            });
+
+        var run = await Apply(plan);
+        run.Result.Should().Be("cancelled");
+        run.Applied.Should().Be(1);
+        fileReads.Should().Be(2);
+        File.Exists(first).Should().BeFalse();
+        File.ReadAllText(second).Should().Be("second");
+        File.ReadAllText(Path.Combine(_root, "movie.mkv")).Should().Be("data");
+        var entry = _deletion.InspectRecycleEntries("one").Should().ContainSingle().Subject;
+        entry.Source.Should().Be(first);
+        entry.State.Should().Be("committed");
+        File.ReadAllText(entry.Destination).Should().Be("first");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Fact]
     public async Task LargeInventory_RefreshReenumeratesEveryOwner()
     {
         for (var i = 0; i < 1000; i++)
