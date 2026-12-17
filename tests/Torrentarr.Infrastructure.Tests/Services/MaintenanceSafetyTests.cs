@@ -3586,6 +3586,76 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RemovalWaitsForFreshTrackerGraceAfterAnOutage(bool recycle)
+    {
+        var torrent = AddTorrent();
+        torrent.IsPrivate = true;
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        ClientConfig.Trackers = [new()
+        {
+            Uri = "https://owned-fixture.invalid",
+            Protection = new()
+            {
+                Enabled = true,
+                CompletionMode = "ratio",
+                MinimumRatio = 1,
+                AllowClientRatioClearance = true,
+                AccountingGraceMinutes = 2
+            }
+        }];
+        List<TorrentTracker> healthy = [new() { Url = "https://owned-fixture.invalid/announce", Status = 2 }];
+        List<TorrentTracker> offline = [new() { Url = healthy[0].Url, Status = 4, Msg = "Fixture tracker offline" }];
+        var observed = healthy;
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => observed);
+        var original = Path.Combine(_root, "movie.mkv");
+        void Observe(int seconds, List<TorrentTracker> trackers)
+        {
+            _hnrClock.Now = _hnrClock.Now.AddSeconds(seconds);
+            observed = trackers;
+            _seeding.GetProtectionDecisions(torrent, observed, observe: true);
+        }
+        async Task<SafeDeletionResult> Remove() =>
+            await _deletion.RemoveMaintenanceTorrentAsync("one", torrent.Hash, true, await _inventory.BuildAsync());
+        async Task AssertHeld()
+        {
+            var result = await Remove();
+            result.Success.Should().BeFalse(result.Error);
+            result.RemovalDecision!.Blockers.Should().Contain(b => b.Code.StartsWith("hnr.", StringComparison.Ordinal));
+            File.ReadAllText(original).Should().Be("data");
+            _deletion.InspectRecycleEntries("one").Should().BeEmpty();
+            _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+
+        Observe(0, healthy);
+        Observe(120, healthy);
+        (await _seeding.CanDeleteTorrentAsync(torrent, "fixture before outage")).Should().BeTrue();
+        Observe(1, offline);
+        await AssertHeld();
+        Observe(1, healthy);
+        await AssertHeld();
+        Observe(119, healthy);
+        await AssertHeld();
+        Observe(1, healthy);
+
+        var accepted = await Remove();
+        accepted.Success.Should().BeTrue(accepted.Error);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.Is<List<string>>(hashes => hashes.SequenceEqual(new[] { torrent.Hash })),
+            !recycle, It.IsAny<CancellationToken>()), Times.Once);
+        if (!recycle)
+        {
+            File.ReadAllText(original).Should().Be("data", "the native client's content removal is mocked");
+            _deletion.InspectRecycleEntries("one").Should().BeEmpty();
+            return;
+        }
+        File.Exists(original).Should().BeFalse();
+        var entry = _deletion.InspectRecycleEntries("one").Should().ContainSingle().Subject;
+        entry.State.Should().Be("committed");
+        File.ReadAllText(entry.Destination).Should().Be("data");
+    }
+
+    [Theory]
     [InlineData(MaintenanceOperation.ErrorRecovery, 1)]
     [InlineData(MaintenanceOperation.UnregisteredCleanup, 0)]
     public async Task UnregisteredGraceDoesNotDelayOrdinaryErrorRecovery(MaintenanceOperation operation, int expected)
