@@ -115,6 +115,10 @@ A verified library link can remove only a tag recorded as applied by Torrentarr,
 when `RemoveClearedTag` is enabled. Incomplete coverage preserves tags and shows
 the reason in maintenance diagnostics. This tool performs tag changes only.
 
+Before enabling automatic tagging, verify that each path mapping points to the
+same underlying files the torrent client sees. A valid path and identical file
+contents alone do not prove that the configured bind mount points to the right source.
+
 ## Automatic tracker recovery
 
 `TrackerRecoveryEnabled = true` on each torrent client enables automatic retries for

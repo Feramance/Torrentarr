@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Text;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -993,6 +994,163 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         if (seasonOnly) body.Value<int>("seasonNumber").Should().Be(1);
         (await db.Episodes.Where(e => e.Searched).Select(e => e.ArrId).ToListAsync()).Should().BeEquivalentTo(new[] { 1, 2 });
         _automaticSearches.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData(502, true)]
+    [InlineData(400, false)]
+    public async Task Search_HoldSurvivesFreshExecutorWithoutBlockingDisjointCandidate(int status, bool held)
+    {
+        const string instance = "Sonarr-test";
+        _version = "v3";
+        _failSearchWrites = true;
+        _searchWriteError = status;
+        _commandResponseJson = """{"id":42}""";
+        using var scratch = new SearchHoldFixture();
+        var config = new TorrentarrConfig();
+        config.Settings.SearchLoopDelay = 1;
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv" };
+        arr.Search.SearchBySeries = "episode";
+        config.ArrInstances[instance] = arr;
+        SearchCandidate Candidate(int id) => new() { ArrId = id, Type = "Episode", Title = $"Fixture {id}", SeriesId = 7, SeasonNumber = 1, Reason = "Missing" };
+        SearchExecutor Executor(TorrentarrDbContext db)
+        {
+            var coordinator = new DatabaseRestartCoordinator();
+            return new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+                new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
+        }
+        await using (var original = scratch.Open())
+        {
+            await original.Database.EnsureCreatedAsync();
+            original.Episodes.AddRange(new EpisodeFilesModel { ArrInstance = instance, ArrId = 1, ArrSeriesId = 7, SeriesTitle = "Fixture" },
+                new EpisodeFilesModel { ArrInstance = instance, ArrId = 2, ArrSeriesId = 7, SeriesTitle = "Fixture" });
+            await original.SaveChangesAsync();
+            var failed = await Executor(original).ExecuteSearchesAsync(instance, [Candidate(1)]);
+            failed.SearchesTriggered.Should().Be(0);
+            failed.SearchedIds.Should().BeEmpty();
+            (await SonarrSearchHolds.ListAsync(original)).Should().HaveCount(held ? 1 : 0);
+        }
+
+        _failSearchWrites = false;
+        await using var reopened = scratch.Open();
+        var result = await Executor(reopened).ExecuteSearchesAsync(instance, [Candidate(1), Candidate(2)]);
+        result.SearchedIds.Should().Equal(held ? new[] { 2 } : new[] { 1, 2 });
+        result.Errors.Should().BeEmpty();
+        result.LoopCompleted.Should().BeTrue("the proactive year cursor must not be pinned by an already held scope");
+        var posted = _requests.Where(r => r.Method == "POST").Select(r => (int)JObject.Parse(r.Body)["episodeIds"]![0]!).ToArray();
+        posted.Should().Equal(held ? new[] { 1, 2 } : new[] { 1, 1, 2 });
+        if (held)
+        {
+            var hold = (await SonarrSearchHolds.ListAsync(reopened)).Should().ContainSingle().Subject;
+            (await SonarrSearchHolds.ReleaseOfflineAsync(reopened, Guid.NewGuid())).Should().BeFalse();
+            (await SonarrSearchHolds.ReleaseOfflineAsync(reopened, hold.Id)).Should().BeTrue();
+            _requests.Count(r => r.Method == "POST").Should().Be(2);
+            (await Executor(reopened).ExecuteSearchesAsync(instance, [Candidate(1)])).SearchedIds.Should().Equal(1);
+        }
+        (await SonarrSearchHolds.ListAsync(reopened)).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Search_DiscoveryFailureBeforeDispatchDoesNotLeaveDurableHold()
+    {
+        _discoveryStatus = 503;
+        using var scratch = new SearchHoldFixture();
+        await using var db = scratch.Open();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        const string instance = "Sonarr-test";
+        config.ArrInstances[instance] = new() { Type = "sonarr", URI = _url, APIKey = _key };
+        config.ArrInstances[instance].Search.SearchBySeries = "episode";
+        var coordinator = new DatabaseRestartCoordinator();
+        var executor = new NoCapacityProbe(config, db, coordinator);
+
+        var result = await executor.ExecuteSearchesAsync(instance, [new SearchCandidate { ArrId = 1, Type = "Episode" }]);
+        result.SearchesTriggered.Should().Be(0);
+        result.Errors.Should().ContainSingle();
+        _requests.Should().NotContain(r => r.Method == "POST");
+        (await SonarrSearchHolds.ListAsync(db)).Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task Search_AcceptedReplacementCannotReplayUntilDurableQueueProgress()
+    {
+        const string instance = "Sonarr-test";
+        _version = "v3";
+        _commandResponseJson = """{"id":42}""";
+        using var scratch = new SearchHoldFixture();
+        var config = new TorrentarrConfig();
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv" };
+        arr.Search.SearchBySeries = "episode";
+        config.ArrInstances[instance] = arr;
+        SearchExecutor Executor(TorrentarrDbContext db)
+        {
+            var coordinator = new DatabaseRestartCoordinator();
+            return new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+                new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
+        }
+        var saveFailure = new FailedRetryProgressSave();
+        await using (var original = scratch.Open(saveFailure))
+        {
+            await original.Database.EnsureCreatedAsync();
+            original.SonarrSearchRetries.Add(new()
+            {
+                ArrInstance = instance,
+                DownloadId = "ABC",
+                Server = ArrActivityTracking.ServerKey(arr),
+                OwnerCategory = arr.Category,
+                CandidatesJson = """[{"ArrId":1,"SeriesId":7,"Reason":"Retry","Type":"Episode"}]"""
+            });
+            await original.SaveChangesAsync();
+
+            // The replacement references authoritative Sonarr metadata but no local episode row.
+            (await original.Episodes.CountAsync()).Should().Be(0);
+            await SonarrRetryQueue.ExecuteAsync(original, Executor(original), instance, NullLogger.Instance, default, arr);
+            saveFailure.Failed.Should().BeTrue();
+            _requests.Should().ContainSingle(r => r.Method == "POST");
+            (await SonarrSearchHolds.ListAsync(original)).Should().ContainSingle();
+        }
+
+        await using var reopened = scratch.Open();
+        await SonarrRetryQueue.ExecuteAsync(reopened, Executor(reopened), instance, NullLogger.Instance, default, arr);
+        _requests.Should().ContainSingle(r => r.Method == "POST");
+        (await reopened.SonarrSearchRetries.CountAsync()).Should().Be(1);
+        var hold = (await SonarrSearchHolds.ListAsync(reopened)).Should().ContainSingle().Subject;
+        (await SonarrSearchHolds.ReleaseOfflineAsync(reopened, hold.Id)).Should().BeTrue();
+        await SonarrRetryQueue.ExecuteAsync(reopened, Executor(reopened), instance, NullLogger.Instance, default, arr);
+        _requests.Count(r => r.Method == "POST").Should().Be(2);
+        (await SonarrSearchHolds.ListAsync(reopened)).Should().BeEmpty();
+        (await reopened.SonarrSearchRetries.CountAsync()).Should().Be(0);
+    }
+
+    private sealed class FailedRetryProgressSave : SaveChangesInterceptor
+    {
+        public bool Failed { get; private set; }
+        public override ValueTask<InterceptionResult<int>> SavingChangesAsync(DbContextEventData eventData,
+            InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (!Failed && eventData.Context!.ChangeTracker.Entries<SonarrSearchRetry>().Any(e => e.State == EntityState.Deleted))
+            {
+                Failed = true;
+                throw new IOException("Fixture failure before replacement queue progress was saved.");
+            }
+            return base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
+    private sealed class NoCapacityProbe(TorrentarrConfig config, TorrentarrDbContext db, DatabaseRestartCoordinator coordinator)
+        : SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator)
+    {
+        public override Task<int> GetActiveCommandCountAsync(string instanceName, CancellationToken cancellationToken = default)
+            => Task.FromResult(0);
+    }
+
+    private sealed class SearchHoldFixture : IDisposable
+    {
+        private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("sonarr-search-hold-");
+        public TorrentarrDbContext Open(params IInterceptor[] interceptors) => new(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite($"Data Source={Path.Combine(_root.FullName, "state.db")};Pooling=False").AddInterceptors(interceptors).Options);
+        public void Dispose() => _root.Delete(true);
     }
 
     [Fact]

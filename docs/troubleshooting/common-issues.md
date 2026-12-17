@@ -342,6 +342,31 @@ The #1 reason Torrentarr doesn't process torrents is **mismatched categories**.
 
 ---
 
+### Sonarr search holds
+
+If Sonarr might have accepted a search but Torrentarr cannot confirm it, Torrentarr keeps a
+search hold across restarts. A held series, season, or episode scope suppresses an overlapping
+automatic search. Separate non-overlapping plans can run on a later pass. Matching episode
+IDs in Sonarr history do not establish which process submitted the command.
+
+1. Stop the Host and **all** its Workers. With the same data directory, list holds with
+   `Torrentarr.Host --sonarr-search-holds`.
+2. Check Sonarr command history and wait for any active command covering that scope.
+3. Only if you deliberately want to permit an automatic retry, run
+   `Torrentarr.Host --sonarr-search-holds --release HOLD_ID` against the same data directory.
+   This releases just that hold and sends no command. Restart the Host to resume ordinary
+   scheduling.
+
+If acceptance is unknown and a duplicate search would be undesirable, leave the hold in
+place. The recovery command does not cancel a command already accepted by Sonarr.
+
+Holds are scoped to the unchanged, normalized Sonarr URL. Review existing holds before changing
+an endpoint URL or migrating servers; Torrentarr cannot know that two different URLs lead to the
+same server. If 64 unresolved searches accumulate for an endpoint, new automatic searches for that
+endpoint stop until the holds are reviewed.
+
+---
+
 ### Overseerr/Ombi Requests Not Processing
 
 #### Symptom: User requests aren't being searched

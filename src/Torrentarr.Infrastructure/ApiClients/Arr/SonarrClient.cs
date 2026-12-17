@@ -110,7 +110,16 @@ public partial class SonarrClient : IArrActivityClient
 
     private async Task<bool> SubmitSearchAsync(object command, CancellationToken ct)
     {
-        var request = await CreateRequestAsync("command", Method.Post, ct);
+        RestRequest request;
+        try { request = await CreateRequestAsync("command", Method.Post, ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw new MutationNotDispatchedException("Sonarr search was cancelled during discovery, before dispatch.");
+        }
+        catch (Exception ex) when (ex is ArrApiException or HttpRequestException or JsonException or OperationCanceledException)
+        {
+            throw new SonarrSearchPreflightException(FailureDiagnostics.FromException(ex, "Sonarr", "search API discovery"));
+        }
         AddApiKeyHeader(request);
         request.AddJsonBody(command);
 
@@ -679,4 +688,9 @@ internal sealed class SonarrSearchSubmissionUnknownException(FailureDiagnosis? d
     public string Remediation => Diagnosis.HttpStatus is >= 300 and < 400
         ? "Configure Torrentarr with the final Sonarr URL. The search redirect was not followed."
         : "Verify Sonarr command history before starting a manual search. The POST was not replayed within this submission.";
+}
+
+internal sealed class SonarrSearchPreflightException(FailureDiagnosis diagnosis) : IOException(diagnosis.Summary), IFailureDiagnostic
+{
+    public FailureDiagnosis Diagnosis { get; } = diagnosis;
 }

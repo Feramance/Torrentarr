@@ -3,6 +3,7 @@ using Torrentarr.Core.Services;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Database.Models;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -239,6 +240,8 @@ public class SearchExecutor : ISearchExecutor
                 { Yield(); drained = false; submissionStopped = true; break; }
 
                 var commandAccepted = false;
+                SonarrSearchHolds.Admission? sonarrAdmission = null;
+                var sonarrMayHaveDispatched = false;
                 try
                 {
                     // Recheck capacity after sleeping, before changing any external profile.
@@ -271,6 +274,26 @@ public class SearchExecutor : ISearchExecutor
                         if (!OutOfBudget(TimeSpan.Zero)) return true;
                         Yield(); drained = false; submissionStopped = true;
                         return false;
+                    }
+                    if (isSonarr && _db.Database.IsSqlite())
+                    {
+                        sonarrAdmission = await SonarrSearchHolds.ClaimAsync(_db, instanceName, arrConfig, plan, cancellationToken);
+                        if (sonarrAdmission.Claim == null)
+                        {
+                            _logger.LogDebug("Sonarr search deferred for {Instance}: {Reason}", instanceName, sonarrAdmission.Reason);
+                            if (sonarrAdmission.Saturated)
+                            {
+                                drained = false;
+                                submissionStopped = true;
+                                result.Errors.Add(sonarrAdmission.Reason);
+                                break;
+                            }
+                            // Preserve replacement rows, but allow a proactive search-by-year cursor
+                            // to move past this held item and visit disjoint work in other years.
+                            if (Replacement(plan)) drained = false;
+                            await history.RecordAsync(plan, "submission held", cycle, cancellationToken);
+                            continue;
+                        }
                     }
                     if (!isRadarr && !await PrepareAsync())
                     {
@@ -332,9 +355,25 @@ public class SearchExecutor : ISearchExecutor
                                 return !skipBeforePost;
                             }
                         : null);
+                        sonarrMayHaveDispatched = sonarrAdmission?.Claim != null;
                         triggered = isSonarr
                             ? await TriggerSonarrSearchAsync(instanceName, arrConfig, plan, cancellationToken)
                             : await TriggerSearchForCandidateAsync(instanceName, arrConfig, candidate, false, cancellationToken);
+                        if (!triggered) sonarrMayHaveDispatched = false;
+                    }
+                    catch (SonarrSearchPreflightException ex)
+                    {
+                        recordSubmissionTiming = false;
+                        sonarrMayHaveDispatched = false;
+                        FailureObservation.Record(ex.Diagnosis);
+                        triggered = false;
+                    }
+                    catch (MutationNotDispatchedException) when (isSonarr)
+                    {
+                        recordSubmissionTiming = false;
+                        sonarrMayHaveDispatched = false;
+                        cancellationToken.ThrowIfCancellationRequested();
+                        throw;
                     }
                     catch (RadarrSearchSubmissionUnknownException ex) when (ex.PreviouslyHeld)
                     {
@@ -363,6 +402,10 @@ public class SearchExecutor : ISearchExecutor
                             result.SearchedIds.Add(covered.ArrId);
                         }
                         if (finishSearchClaim != null) await finishSearchClaim();
+                        if (sonarrAdmission?.Claim != null && Replacement(plan))
+                            SonarrSearchHolds.RetryCompletion.Defer(sonarrAdmission);
+                        else
+                            sonarrMayHaveDispatched = false;
                         if (_issues != null)
                         {
                             await _issues.ResolveAsync(SearchIssue(instanceName, "submission", candidate.ArrId.ToString()), cancellationToken);
@@ -401,11 +444,23 @@ public class SearchExecutor : ISearchExecutor
                         if (ex is RadarrSearchSubmissionUnknownException)
                             issue = issue with { Remediation = "Verify Radarr command history before starting a manual search. Torrentarr holds this automatic search until acceptance can be confirmed." };
                         else if (ex is SonarrSearchSubmissionUnknownException sonarrFailure)
-                            issue = issue with { Remediation = sonarrFailure.Remediation };
+                            issue = issue with
+                            {
+                                Remediation = sonarrAdmission?.Claim is { } held
+                                    ? $"{sonarrFailure.Remediation} Review hold {held.Id:D}; see the Sonarr search holds recovery instructions."
+                                    : sonarrFailure.Remediation
+                            };
                         await _issues.ReportAsync(issue, cancellationToken);
                     }
                     if (previouslyHeld) continue;
                     break;
+                }
+                finally
+                {
+                    if (sonarrAdmission?.Claim != null && !sonarrMayHaveDispatched)
+                    {
+                        await SonarrSearchHolds.TryReleaseAsync(_db, sonarrAdmission, _logger);
+                    }
                 }
             }
             finally { gate.Release(); }
@@ -595,13 +650,13 @@ public class SearchExecutor : ISearchExecutor
     internal virtual async Task<bool> TriggerSonarrSearchAsync(string instanceName, ArrInstanceConfig config,
         SonarrSearchPlan plan, CancellationToken ct)
     {
-        if (plan.Command == "SeasonSearch")
-            return await ((SonarrClient)GetOrCreateClient(instanceName, config))
-                .SearchSeasonAsync(plan.Trigger.SeriesId!.Value, plan.Trigger.SeasonNumber!.Value, ct);
-        if (plan.Command == "EpisodeSearch" && plan.Covered.Count > 1)
-            return await ((SonarrClient)GetOrCreateClient(instanceName, config))
-                .SearchEpisodeAsync(plan.Covered.Select(c => c.ArrId).ToList(), ct);
-        return await TriggerSearchForCandidateAsync(instanceName, config, plan.Trigger, plan.Command == "SeriesSearch", ct);
+        var client = (SonarrClient)GetOrCreateClient(instanceName, config);
+        return await (plan.Command switch
+        {
+            "SeasonSearch" => client.SearchSeasonAsync(plan.Trigger.SeriesId!.Value, plan.Trigger.SeasonNumber!.Value, ct),
+            "SeriesSearch" => client.SearchSeriesAsync(plan.Trigger.SeriesId!.Value, ct),
+            _ => client.SearchEpisodeAsync(plan.Covered.Select(c => c.ArrId).ToList(), ct)
+        });
     }
 
     protected virtual object GetOrCreateClient(string instanceName, ArrInstanceConfig arrConfig)
@@ -679,12 +734,6 @@ public class SearchExecutor : ISearchExecutor
                 case RadarrClient radarrClient:
                     return await RadarrSearchReceipt.SubmitAsync(_db, instanceName, arrConfig, radarrClient, candidate.ArrId, cancellationToken);
 
-                case SonarrClient sonarrClient:
-                    // §2.11: SearchBySeries — use SeriesSearch when useSeriesSearch=true and SeriesId is available
-                    if (useSeriesSearch && candidate.SeriesId.HasValue)
-                        return await sonarrClient.SearchSeriesAsync(candidate.SeriesId.Value, cancellationToken);
-                    return await sonarrClient.SearchEpisodeAsync(new List<int> { candidate.ArrId }, cancellationToken);
-
                 case LidarrClient lidarrClient:
                     return await lidarrClient.SearchAlbumAsync(new List<int> { candidate.ArrId }, cancellationToken);
 
@@ -698,7 +747,7 @@ public class SearchExecutor : ISearchExecutor
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-        catch (Exception ex) when (ex is RadarrSearchSubmissionUnknownException or SonarrSearchSubmissionUnknownException) { throw; }
+        catch (RadarrSearchSubmissionUnknownException) { throw; }
         catch (Exception ex)
         {
             FailureObservation.Record(FailureDiagnostics.FromException(ex, "Arr", "search submission"));
