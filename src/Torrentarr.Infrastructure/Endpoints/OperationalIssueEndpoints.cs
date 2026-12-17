@@ -35,9 +35,13 @@ public static class OperationalIssueEndpoints
         {
             var report = update.Report;
             var through = update.ObservedAt;
+            var verified = update.VerificationStartedAt.HasValue;
+            var verificationStarted = update.VerificationStartedAt.GetValueOrDefault();
             var arr = report.ArrInstance.ToUpperInvariant();
             var client = report.ClientInstance.ToUpperInvariant();
-            query = query.Where(i => i.LastObserved > through || i.Code != report.Code || i.ArrInstance.ToUpper() != arr
+            // Mirror both timestamp guards used when the pending resolution is persisted.
+            query = query.Where(i => i.LastObserved > through || (verified && i.LastObserved >= verificationStarted)
+                || i.Code != report.Code || i.ArrInstance.ToUpper() != arr
                 || i.ClientInstance.ToUpper() != client || i.SubjectType != report.SubjectType || i.SubjectId != report.SubjectId);
         }
         return query;

@@ -368,6 +368,51 @@ public sealed class OperationalIssueEndpointTests
         summary.GetProperty("activeGroups").GetInt32().Should().Be(1);
     }
 
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
+    public async Task PendingRecoveryOnlyHidesIssuesItCanResolve(string prefix)
+    {
+        using var factory = new IssueFactory();
+        var now = factory.Clock.GetUtcNow().UtcDateTime;
+        var started = now.AddMinutes(-4);
+        var finished = now.AddMinutes(-3);
+        var scenarios = new (string Code, DateTime Observed, DateTime Completed, DateTime? Started)[]
+        {
+            ("verified-older", started.AddSeconds(-1), finished, started),
+            ("verified-equal-start", started, finished, started),
+            ("verified-newer", started.AddSeconds(1), finished, started),
+            ("verified-backwards-clock", started.AddSeconds(-1), started.AddSeconds(-2), started),
+            ("unverified-equal-completion", finished, finished, null)
+        };
+        var reporter = new Mock<IOperationalIssueReporter>();
+        reporter.SetupGet(r => r.Pending).Returns(scenarios.Select(test => new PendingOperationalIssue(
+            new OperationalIssueReport(test.Code, "automation", "Visibility fixture", "Impact", "Retry"),
+            true, test.Completed, VerificationStartedAt: test.Started)).ToArray());
+        using var host = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+            services.AddSingleton(reporter.Object)));
+        using var client = host.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "test-api-token");
+        using (var scope = host.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            db.OperationalIssues.AddRange(scenarios.Select(test => new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+            {
+                Code = test.Code, Category = "automation", Title = "Visibility fixture",
+                FirstObserved = now.AddMinutes(-10), LastObserved = test.Observed
+            }));
+            await db.SaveChangesAsync();
+        }
+
+        string[] Codes(JsonElement rows) => rows.EnumerateArray().Select(i => i.GetProperty("code").GetString()!).ToArray();
+        var issues = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?q=Visibility%20fixture");
+        Codes(issues.GetProperty("items")).Should().BeEquivalentTo(
+            ["verified-equal-start", "verified-newer", "verified-backwards-clock"]);
+        var summary = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues/summary");
+        Codes(summary.GetProperty("counts")).Where(code => scenarios.Any(test => test.Code == code)).Should().BeEquivalentTo(
+            ["verified-equal-start", "verified-newer", "verified-backwards-clock"]);
+    }
+
     [Fact]
     public async Task DatabaseOutageReturnsUnavailableAndPendingReports_NotHealthyEmptyHistory()
     {
