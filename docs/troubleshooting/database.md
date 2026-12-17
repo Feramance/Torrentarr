@@ -354,6 +354,13 @@ copy, so SQLite opens it without sidecars from the old database.
     deletes them for you. Close the other app and retry, or use a fresh path.
     The active source database and its companion files cannot be destinations.
 
+    If the backup process is forcibly stopped, it can leave an unpublished
+    `<destination>.<32 hexadecimal characters>.tmp` file beside the previous
+    backup. Retry the backup normally; the retry does not use this file. After
+    stopping scheduled backups and confirming no backup command is running,
+    remove only the identified temporary file from the interrupted run. Never
+    restore from that file or remove the published backup or SQLite companion files.
+
 === "Method 1: WAL Checkpoint"
     ```bash
     # Stop Torrentarr first
