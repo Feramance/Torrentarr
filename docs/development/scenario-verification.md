@@ -234,6 +234,32 @@ Stop the scratch Host and remove only the explicitly named fixtures
 `docker network rm "$test_network"`). The executed run verified zero containers
 and networks remaining for its label; the pinned public images may remain cached.
 
+### B02: packaged mid-copy interruption diagnostic
+
+On a native test runner, point at the self-contained Host built for that OS
+and architecture. This opt-in diagnostic creates its own SQLite database and
+starts and terminates only its disposable backup process.
+
+```bash
+TORRENTARR_PACKAGED_HOST="$published_host" TORRENTARR_RUN_BACKUP_INTERRUPT_DIAGNOSTIC=1 \
+  dotnet test tests/Torrentarr.Infrastructure.Tests/ -c Release \
+  --filter 'FullyQualifiedName~PackagedHostBackupPreservesSourceAndPreviousSnapshotAfterMidCopyKill'
+```
+
+```powershell
+$env:TORRENTARR_PACKAGED_HOST = $publishedHostExe
+$env:TORRENTARR_RUN_BACKUP_INTERRUPT_DIAGNOSTIC = '1'
+dotnet test tests/Torrentarr.Infrastructure.Tests/ -c Release --filter 'FullyQualifiedName~PackagedHostBackupPreservesSourceAndPreviousSnapshotAfterMidCopyKill'
+```
+
+Only a nonempty incomplete stage that remains after the kill proves the
+interruption. A missed window reports **skipped** after checking the source and
+the intact snapshot, not passed or a product failure. An invalid snapshot or
+changed source fails the diagnostic. A passing run also retries against the
+same destination with the abandoned stage still present and verifies the new
+snapshot. Fixture data and stages are removed afterward. This does not model
+power loss and is not required CI.
+
 ## Completion checklist
 
 ### Additional Linux fixture checks

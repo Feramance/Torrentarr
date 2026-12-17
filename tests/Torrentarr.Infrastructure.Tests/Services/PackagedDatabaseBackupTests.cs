@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -12,6 +13,129 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class PackagedDatabaseBackupTests
 {
+    [SkippableFact]
+    public async Task PackagedHostBackupPreservesSourceAndPreviousSnapshotAfterMidCopyKill()
+    {
+        Skip.If(Environment.GetEnvironmentVariable("TORRENTARR_RUN_BACKUP_INTERRUPT_DIAGNOSTIC") != "1",
+            "Set TORRENTARR_RUN_BACKUP_INTERRUPT_DIAGNOSTIC=1 to opt in to the timing-dependent packaged diagnostic.");
+        var binary = Environment.GetEnvironmentVariable("TORRENTARR_PACKAGED_HOST");
+        Skip.If(string.IsNullOrEmpty(binary), "Set TORRENTARR_PACKAGED_HOST to the published Host executable.");
+        Assert.True(File.Exists(binary), "Published Host executable was not found.");
+
+        var root = Directory.CreateTempSubdirectory("torrentarr-packaged-backup-kill-");
+        var source = Path.Combine(root.FullName, "torrentarr.db");
+        var backup = Path.Combine(root.FullName, "backup.db");
+        var extraction = Path.Combine(root.FullName, "extract");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var ct = timeout.Token;
+        try
+        {
+            await ExecuteAsync(source, SqliteOpenMode.ReadWriteCreate,
+                "CREATE TABLE payload(bytes BLOB NOT NULL); INSERT INTO payload VALUES (X'01');");
+            await BackupAsync();
+            await AssertPayloadAsync(backup, 1, 1);
+            var oldBackup = await DigestAsync(backup);
+
+            // SQLite must write enough pages for a partial stage to be observable before publication.
+            await ExecuteAsync(source, SqliteOpenMode.ReadWrite, """
+                WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<256)
+                INSERT INTO payload SELECT zeroblob(1048576) FROM n;
+                """);
+            var sourceSize = new FileInfo(source).Length;
+            var sourceDigest = await DigestAsync(source);
+            string? stage = null;
+            var killed = false;
+            using (var child = Start(binary!, root.FullName, extraction, "--backup-database", backup))
+            {
+                try
+                {
+                    var output = child.StandardOutput.ReadToEndAsync(ct);
+                    var error = child.StandardError.ReadToEndAsync(ct);
+                    while (!child.HasExited && stage == null)
+                    {
+                        foreach (var file in root.EnumerateFiles("backup.db.*.tmp"))
+                        {
+                            try { if (file.Length > 0 && file.Length < sourceSize) stage = file.FullName; }
+                            catch (FileNotFoundException) { } // The child may have just published the stage.
+                        }
+                        if (stage == null) await Task.Delay(1, ct);
+                    }
+                    if (stage != null && !child.HasExited)
+                    {
+                        try { child.Kill(); killed = true; }
+                        catch (Exception ex) when (child.HasExited &&
+                            ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+                        { }
+                    }
+                    await child.WaitForExitAsync(ct);
+                    var logs = await output + await error;
+                    if (!killed) Assert.True(child.ExitCode == 0, logs);
+                    killed &= child.ExitCode != 0;
+                }
+                finally { await StopAsync(child); }
+            }
+
+            Assert.Equal(sourceDigest, await DigestAsync(source));
+            await AssertPayloadAsync(source, 257, 268435457);
+            var backupDigest = await DigestAsync(backup);
+            var partialBytes = stage != null && File.Exists(stage) ? new FileInfo(stage).Length : 0;
+            if (!killed || partialBytes <= 0 || partialBytes >= sourceSize)
+            {
+                if (killed && oldBackup.SequenceEqual(backupDigest)) await AssertPayloadAsync(backup, 1, 1);
+                else await AssertPayloadAsync(backup, 257, 268435457);
+                Skip.If(true, "The timing window was missed; source and snapshot passed integrity checks, but a mid-copy kill was not proven.");
+            }
+
+            Assert.Equal(oldBackup, backupDigest);
+            await AssertPayloadAsync(backup, 1, 1);
+            await BackupAsync(); // The interrupted stage remains present, as it would after a process kill.
+            await AssertPayloadAsync(backup, 257, 268435457);
+            Assert.Equal(sourceDigest, await DigestAsync(source));
+            Assert.Equal(stage, Assert.Single(root.GetFiles("backup.db.*.tmp")).FullName);
+        }
+        finally
+        {
+            if (OperatingSystem.IsWindows()) await DeleteAfterProcessExitAsync(root.FullName);
+            else root.Delete(recursive: true);
+        }
+
+        async Task BackupAsync()
+        {
+            using var child = Start(binary!, root.FullName, extraction, "--backup-database", backup);
+            try
+            {
+                var output = child.StandardOutput.ReadToEndAsync(ct);
+                var error = child.StandardError.ReadToEndAsync(ct);
+                await child.WaitForExitAsync(ct);
+                Assert.True(child.ExitCode == 0, await output + await error);
+            }
+            finally { await StopAsync(child); }
+        }
+
+        async Task AssertPayloadAsync(string path, long rows, long bytes)
+        {
+            Assert.Equal("ok", await ExecuteAsync(path, SqliteOpenMode.ReadOnly, "PRAGMA integrity_check"));
+            Assert.Equal(rows, await ExecuteAsync(path, SqliteOpenMode.ReadOnly, "SELECT COUNT(*) FROM payload"));
+            Assert.Equal(bytes, await ExecuteAsync(path, SqliteOpenMode.ReadOnly, "SELECT SUM(length(bytes)) FROM payload"));
+        }
+
+        async Task<object?> ExecuteAsync(string path, SqliteOpenMode mode, string sql)
+        {
+            await using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = path, Mode = mode, Pooling = false }.ToString());
+            await db.OpenAsync(ct);
+            await using var command = db.CreateCommand();
+            command.CommandText = sql;
+            return await command.ExecuteScalarAsync(ct);
+        }
+
+        async Task<byte[]> DigestAsync(string path)
+        {
+            await using var file = File.OpenRead(path);
+            return await SHA256.HashDataAsync(file, ct);
+        }
+    }
+
     [SkippableFact]
     public async Task PackagedHostBacksUpAndReopensTheLiveCatalog()
     {
@@ -41,12 +165,12 @@ public sealed class PackagedDatabaseBackupTests
             }
 
             var sourcePort = Configure(source);
-            using (var host = Start(source))
+            using (var host = Start(binary!, source, extraction))
             {
                 try
                 {
                     await AssertCatalogAsync(host, sourcePort);
-                    using var command = Start(source, "--backup-database", backup);
+                    using var command = Start(binary!, source, extraction, "--backup-database", backup);
                     var output = command.StandardError.ReadToEndAsync(ct);
                     var stdout = command.StandardOutput.ReadToEndAsync(ct);
                     try
@@ -64,7 +188,7 @@ public sealed class PackagedDatabaseBackupTests
             await AssertDatabaseAsync(backup);
             File.Copy(backup, restoredDb);
             var restoredPort = Configure(restored);
-            using (var host = Start(restored))
+            using (var host = Start(binary!, restored, extraction))
             {
                 try
                 {
@@ -85,34 +209,13 @@ public sealed class PackagedDatabaseBackupTests
             try
             {
                 if (OperatingSystem.IsWindows())
-                    await DeleteExtractedBundleAsync(extraction);
+                    await DeleteAfterProcessExitAsync(extraction);
                 root.Delete(recursive: true);
             }
             catch (Exception cleanupFailure) when (testFailure is not null)
             {
                 throw new AggregateException("The backup test and its fixture cleanup both failed.", testFailure, cleanupFailure);
             }
-        }
-
-        Process Start(string directory, params string[] arguments)
-        {
-            var start = new ProcessStartInfo(binary!)
-            {
-                WorkingDirectory = directory,
-                UseShellExecute = false,
-                RedirectStandardOutput = arguments.Length > 0,
-                RedirectStandardError = arguments.Length > 0
-            };
-            foreach (var key in start.Environment.Keys.Where(key =>
-                         key.StartsWith("TORRENTARR_", StringComparison.OrdinalIgnoreCase) ||
-                         key.StartsWith("QBITRR_", StringComparison.OrdinalIgnoreCase)).ToArray())
-                start.Environment.Remove(key);
-
-            start.Environment["TORRENTARR_CONFIG"] = Path.Combine(directory, "config.toml");
-            start.Environment["TORRENTARR_OVERRIDES_DATA_PATH"] = directory;
-            start.Environment["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = extraction;
-            foreach (var argument in arguments) start.ArgumentList.Add(argument);
-            return Process.Start(start) ?? throw new InvalidOperationException("Failed to start packaged Host.");
         }
 
         static int Configure(string directory)
@@ -175,31 +278,52 @@ public sealed class PackagedDatabaseBackupTests
             command.CommandText = "SELECT title FROM moviesfilesmodel WHERE arrid = 42;";
             Assert.Equal(sentinel, await command.ExecuteScalarAsync(ct));
         }
+    }
 
-        static async Task DeleteExtractedBundleAsync(string path)
+    private static Process Start(string binary, string directory, string extraction, params string[] arguments)
+    {
+        var start = new ProcessStartInfo(binary)
         {
-            // Windows can briefly retain a lock on a DLL after the child has exited.
-            for (var attempt = 0; ; attempt++)
+            WorkingDirectory = directory,
+            UseShellExecute = false,
+            RedirectStandardOutput = arguments.Length > 0,
+            RedirectStandardError = arguments.Length > 0
+        };
+        foreach (var key in start.Environment.Keys.Where(key =>
+                     key.StartsWith("TORRENTARR_", StringComparison.OrdinalIgnoreCase) ||
+                     key.StartsWith("QBITRR_", StringComparison.OrdinalIgnoreCase)).ToArray())
+            start.Environment.Remove(key);
+
+        start.Environment["TORRENTARR_CONFIG"] = Path.Combine(directory, "config.toml");
+        start.Environment["TORRENTARR_OVERRIDES_DATA_PATH"] = directory;
+        start.Environment["DOTNET_BUNDLE_EXTRACT_BASE_DIR"] = extraction;
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        return Process.Start(start) ?? throw new InvalidOperationException("Failed to start packaged Host.");
+    }
+
+    private static async Task DeleteAfterProcessExitAsync(string path)
+    {
+        // Windows can briefly retain a lock on a DLL after the child has exited.
+        for (var attempt = 0; ; attempt++)
+        {
+            try
             {
-                try
-                {
-                    if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
-                    return;
-                }
-                catch (Exception ex) when (attempt < 20 && ex.HResult is
-                    unchecked((int)0x80070005) or // Access denied
-                    unchecked((int)0x80070020) or // Sharing violation
-                    unchecked((int)0x80070021))   // Lock violation
-                {
-                    await Task.Delay(250);
-                }
+                if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
+                return;
+            }
+            catch (Exception ex) when (attempt < 20 && ex.HResult is
+                unchecked((int)0x80070005) or // Access denied
+                unchecked((int)0x80070020) or // Sharing violation
+                unchecked((int)0x80070021))   // Lock violation
+            {
+                await Task.Delay(250);
             }
         }
+    }
 
-        static async Task StopAsync(Process process)
-        {
-            if (!process.HasExited) process.Kill(entireProcessTree: true);
-            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
-        }
+    private static async Task StopAsync(Process process)
+    {
+        if (!process.HasExited) process.Kill(entireProcessTree: true);
+        await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
     }
 }
