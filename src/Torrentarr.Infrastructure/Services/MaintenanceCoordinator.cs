@@ -1363,7 +1363,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     {
         var tag = cfg.Maintenance.AutomaticManagement.TrackerErrorTag;
         if (string.IsNullOrWhiteSpace(tag) || tag.Split(',').Any(TorrentInfo.IsReservedAutomationTag)) yield break;
-        foreach (var item in items.Where(i => !TorrentTags.Has(i.Torrent.Tags, tag) && i.Trackers.Count > 0 && i.Trackers.All(t => t.Status == 0 || !string.IsNullOrWhiteSpace(t.Msg))))
+        foreach (var item in items.Where(i => !TorrentTags.Has(i.Torrent.Tags, tag) && OnlyTrackerIssues(i.Trackers)))
             yield return TagAction(id, item, tag, "No tracker currently reports a healthy state.", client.Capabilities.Tags ? null : "Client does not support tags.");
         if (cfg.Maintenance.AutomaticManagement.RemoveClearedTrackerErrorTag)
             foreach (var item in items.Where(i => MaintenanceRecovery.HealthyTracker(i.Trackers)))
@@ -1381,6 +1381,20 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     BlockedReason = client.Capabilities.Tags ? null : "Client does not support tags."
                 };
             }
+    }
+
+    private static bool OnlyTrackerIssues(IEnumerable<TorrentTracker> trackers)
+    {
+        var hasError = false;
+        foreach (var tracker in trackers)
+        {
+            if (tracker.Tier < 0 || tracker.Status == 0) continue;
+            if (!TorrentTracker.IsFailureStatus(tracker.Status)
+                && (tracker.Status != 2 || string.IsNullOrWhiteSpace(tracker.Msg)))
+                return false;
+            hasError = true;
+        }
+        return hasError;
     }
 
     private static MaintenanceAction TagAction(string id, TorrentInventoryItem item, string tag, string reason, string? blocked) => new()

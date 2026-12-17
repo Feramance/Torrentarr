@@ -4149,7 +4149,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         ClientConfig.Maintenance.Operations[operation.ToString()] = new() { Enabled = true, ExecutionMode = "manual" };
         ClientConfig.Maintenance.CategoryMappings = [new() { ClientPath = "/downloads", Category = "seed" }];
         ClientConfig.Maintenance.AutomaticManagement.PrivateTag = "private";
-        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://tracker.example", Status = 0, Msg = "offline" }]);
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://tracker.example", Status = 4, Msg = "offline" }]);
         _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         _client.Setup(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "seed", It.IsAny<CancellationToken>())).ReturnsAsync(true);
         _client.Setup(c => c.SetAutomaticManagementAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>())).ReturnsAsync(true);
@@ -4182,6 +4182,38 @@ public sealed class MaintenanceSafetyTests : IDisposable
         (await Apply(plan)).Applied.Should().Be(1);
         _client.Verify(c => c.AddTagsAsync(It.Is<List<string>>(hashes => hashes.SequenceEqual(new[] { "eligible" })),
             It.Is<List<string>>(tags => tags.SequenceEqual(new[] { "private" })), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(-1, false, false)]
+    [InlineData(0, false, false)]
+    [InlineData(1, false, false)]
+    [InlineData(1, true, false)]
+    [InlineData(3, false, false)]
+    [InlineData(3, true, false)]
+    [InlineData(2, false, false)]
+    [InlineData(2, true, true)]
+    [InlineData(4, false, true)]
+    [InlineData(5, false, true)]
+    [InlineData(6, false, true)]
+    public async Task TrackerErrorTaggingRequiresActualFailedTracker(int status, bool warning, bool expected)
+    {
+        var torrent = AddTorrent();
+        ClientConfig.Maintenance.AutomaticManagement.TrackerErrorTag = "issue";
+        ClientConfig.Maintenance.Operations[nameof(MaintenanceOperation.TrackerErrorTagging)] = new() { Enabled = true };
+        var trackers = new List<TorrentTracker> { new() { Tier = -1, Status = 0, Url = "** [DHT] **" } };
+        if (status == 4) trackers.Add(new() { Tier = -1, Status = 2, Url = "** [PeX] **" });
+        if (status >= 0)
+            trackers.Add(new() { Tier = 0, Status = status, Msg = warning ? "Tracker warning" : "" });
+        if (status is 1 or 2 && !warning)
+            trackers.Add(new() { Tier = 1, Status = 4, Msg = "unreachable" });
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
+
+        var plan = await Preview(MaintenanceOperation.TrackerErrorTagging);
+        if (expected)
+            plan.Actions.Should().ContainSingle(x => x.Kind == MaintenanceActionKind.AddTag && x.TorrentHash == torrent.Hash);
+        else
+            plan.Actions.Should().BeEmpty();
     }
 
     [Fact]
