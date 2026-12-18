@@ -25,8 +25,7 @@ public static class OtherArrSearchReceipt
         var endpoint = RadarrSearchReceipt.CanonicalEndpoint(config.URI);
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint)));
         var key = $"{Prefix}{hash}|{command}|{mediaId}";
-        var claim = new Hold(Guid.NewGuid(), instance, command, mediaId, SubmittedAt: DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
-            ReplacementAction: replacementAction);
+        var claim = new Hold(Guid.NewGuid(), instance, command, mediaId, ReplacementAction: replacementAction);
         var data = JsonSerializer.Serialize(claim);
         var owns = await SqliteWriteRetry.RunAsync(db, "claim Arr search", token =>
             db.Database.ExecuteSqlInterpolatedAsync(
@@ -44,6 +43,27 @@ public static class OtherArrSearchReceipt
             ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.RemoveAcceptedSearchReceiptAsync(db, key, existing!));
             return true;
         }
+
+        // A recovered acceptance is already proof. Only a new submission needs the
+        // profile that would govern a fresh Arr command.
+        bool prepared;
+        try { prepared = await ArrActivityTracking.PrepareNewSearchAsync(); }
+        catch
+        {
+            await MaintenancePersistence.FinishClaimAsync(db, key, data, null);
+            throw;
+        }
+        if (!prepared)
+        {
+            await MaintenancePersistence.FinishClaimAsync(db, key, data, null);
+            return false;
+        }
+
+        claim = claim with { SubmittedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
+        var timedData = JsonSerializer.Serialize(claim);
+        if (!await MaintenancePersistence.FinishClaimAsync(db, key, data, timedData))
+            throw new OtherArrSearchHeldException(claim.Id, previouslyHeld: true);
+        data = timedData;
 
         RestResponse response;
         try { response = await submit(); }

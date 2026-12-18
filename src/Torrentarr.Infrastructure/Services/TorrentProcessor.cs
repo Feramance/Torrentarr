@@ -1514,8 +1514,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         else
         {
             if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return false;
-            deleted = await TorrentStateCommands.DeleteRecordAsync(_dbContext, client, _config.GetTorrentClient(current.ClientInstanceId),
-                current, intent == TorrentRemovalIntent.StalledDownload ? TorrentStateCommands.Remove : TorrentStateCommands.Delete, ct);
+            deleted = await TorrentStateCommands.DeleteRecordAsync(_dbContext, client, _config,
+                current, intent == TorrentRemovalIntent.StalledDownload ? TorrentStateCommands.Remove : TorrentStateCommands.Delete, ct, _sharedFilters);
             if (!deleted) await Block("Torrent record removal was deferred or rejected by the client.");
         }
         if (deleted)

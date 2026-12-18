@@ -752,7 +752,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         {
             (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
             (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object,
-                _config.TorrentClients["fixture"], _torrent, default)).Should().BeTrue();
+                _config, _torrent, default)).Should().BeTrue();
             _config.Settings.Tagless = true;
             restarted.TorrentLibrary.Add(new()
             { Hash = _torrent.Hash, Category = "media", ArrInstance = "Arr", QbitInstance = "fixture", TorrentAddedOn = _torrent.AddedOn });
@@ -762,13 +762,20 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             await processor.ProcessTorrentsAsync("media");
             (await restarted.TorrentLibrary.AsNoTracking().SingleAsync()).Imported.Should().BeTrue();
 
+            if (outcome == "excluded-media")
+            {
+                arr.Torrent.FileNameExclusionRegex = [];
+                (await Service(restarted).TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.PayloadChanged);
+                (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object,
+                    _config, _torrent, default)).Should().BeFalse();
+            }
             if (outcome == "new-media-confirmed")
             {
                 _files[1].Priority = 1;
                 (await Service(restarted).TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.PayloadChanged);
                 (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
                 (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object,
-                    _config.TorrentClients["fixture"], _torrent, default)).Should().BeFalse();
+                    _config, _torrent, default)).Should().BeFalse();
             }
             if (outcome is not ("source-present" or "new-media-confirmed" or "excluded-media" or "sidecar"))
             {
@@ -780,7 +787,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
                 _torrent.State = "uploading";
                 (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
                 (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object,
-                    _config.TorrentClients["fixture"], _torrent, default)).Should().BeFalse();
+                    _config, _torrent, default)).Should().BeFalse();
                 _queueClear = false;
                 Advance();
                 (await Service(restarted).TriggerImportAsync(_torrent, "media")).Deferred.Should().BeTrue();
@@ -824,7 +831,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             previouslyConfirmed && !unavailable ? ImportRescueOutcome.PayloadChanged : ImportRescueOutcome.Pending);
         if (previouslyConfirmed)
             (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object,
-                _config.TorrentClients["fixture"], _torrent, default)).Should().BeFalse();
+                _config, _torrent, default)).Should().BeFalse();
         Saved().Should().Be(before);
         _posts.Should().ContainSingle();
     }
@@ -851,6 +858,84 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         _posts.Should().ContainSingle();
     }
 
+    [Theory]
+    [InlineData("local")]
+    [InlineData("shared")]
+    [InlineData("shared-owned-priority")]
+    public async Task CurrentFilterPolicyRechecksPreviouslyExcludedMediaBeforeConfirmationOrRemoval(string policy)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        AddEpisode("excluded.mkv", [2], 1000);
+        var arr = _config.ArrInstances["Arr"];
+        var filterPath = Path.Combine(_root, "reviewed.txt");
+        using var shared = new SharedFileFilterService(_config, Mock.Of<IOperationalIssueReporter>(),
+            NullLogger<SharedFileFilterService>.Instance);
+        if (policy == "local")
+            arr.Torrent.FileNameExclusionRegex = ["excluded"];
+        else
+        {
+            _config.Settings.SharedFileFilters = [new() { Name = "reviewed", Source = "reviewed.txt" }];
+            arr.Torrent.SharedFileFilters = ["reviewed"];
+            await File.WriteAllTextAsync(filterPath, "excluded");
+            await shared.RefreshAsync(default, _root);
+        }
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db,
+            sharedFilters: shared, clock: _clock);
+        (await service.TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        if (policy == "shared-owned-priority")
+        {
+            (await SharedFileFilterPriorities.ReconcileAsync(_db, _client.Object, _torrent, arr.Torrent, _files, [_files[1]], default))
+                .Should().BeTrue();
+            _files[1].Priority = 0;
+        }
+        _history = [ImportEvent(1, "episode.mkv")];
+        _queueClear = true;
+        Advance(61);
+        (await service.TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
+        Task<bool> CanRemove(SharedFileFilterService? provider) => ArrImportService.ConfirmedImportStillAllowsRemovalAsync(
+            _db, _client.Object, _config, _torrent, default, provider);
+        (await CanRemove(shared)).Should().BeTrue();
+        if (policy != "local") (await CanRemove(null)).Should().BeFalse("unavailable shared policy cannot validate an exclusion");
+        if (policy == "shared")
+        {
+            _files[1].Priority = 0;
+            (await CanRemove(null)).Should().BeTrue("the user deselected this file and no unplanned media is selected");
+            _files[1].Priority = 1;
+        }
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        if (policy == "local") arr.Torrent.FileNameExclusionRegex = [];
+        else
+        {
+            await File.WriteAllTextAsync(filterPath, "unrelated");
+            await shared.RefreshAsync(default, _root);
+        }
+        (await service.TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.PayloadChanged);
+        (await service.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        (await CanRemove(shared)).Should().BeFalse();
+        _posts.Should().ContainSingle();
+        Receipt().Files.Should().ContainSingle().Which.OwnedPath.Should().EndWith("/episode.mkv");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FinalRemovalDoesNotTrustReceiptFromOldOrAmbiguousArrOwner(bool competingOwner)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        _history = [ImportEvent(1, "episode.mkv")];
+        _queueClear = true;
+        Advance(61);
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
+        Task<bool> CanRemove() => ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default);
+        (await CanRemove()).Should().BeTrue();
+        if (competingOwner)
+            _config.ArrInstances["Competing"] = new() { Category = "media", Type = "sonarr", URI = _listener.Prefixes.Single() };
+        else _config.ArrInstances["Arr"].URI = _listener.Prefixes.Single() + "replacement/";
+        (await CanRemove()).Should().BeFalse();
+        _posts.Should().ContainSingle();
+    }
+
     [Fact]
     public async Task FinalRemovalProofRequiresUnchangedReceiptAfterFileRead()
     {
@@ -871,7 +956,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             });
 
         (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object,
-            _config.TorrentClients["fixture"], _torrent, default)).Should().BeFalse();
+            _config, _torrent, default)).Should().BeFalse();
     }
 
     [Theory]
@@ -910,7 +995,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         await processor.ProcessTorrentsAsync("media");
 
         (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object,
-            _config.TorrentClients["fixture"], _torrent, default)).Should().Be(!changed);
+            _config, _torrent, default)).Should().Be(!changed);
         (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).Imported.Should().Be(!changed);
         _posts.Should().ContainSingle();
     }

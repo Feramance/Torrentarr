@@ -135,19 +135,35 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
     }
 
     [Theory]
-    [InlineData("lidarr", "Album")]
-    [InlineData("readarr", "Book")]
-    public async Task ProactiveProgressRollbackRecoversPersistedFlagsInSameContextWithoutReplay(string provider, string media)
+    [InlineData("lidarr", "Album", "/api/v1/artist/9", "foreignArtistId")]
+    [InlineData("readarr", "Book", "/api/v1/author/9", "foreignAuthorId")]
+    public async Task AcceptedProactiveProgressRecoversWithoutPreparingProfilesAgain(
+        string provider, string media, string ownerPath, string foreignId)
     {
-        await WithCommandServerAsync(provider, async (config, _, countPosts, ct) =>
+        var profileReads = 0;
+        await WithCommandServerAsync(provider, async (config, arr, countPosts, ct) =>
         {
             await using var db = OpenDatabase();
             await db.Database.EnsureCreatedAsync(ct);
             await AddCandidateAsync(db, provider, ct);
-            await BlockReceiptCleanupAsync(db, ct);
+            if (provider == "lidarr") db.Artists.Add(new() { ArrInstance = "library", ArrId = 9 });
+            else db.Authors.Add(new() { ArrInstance = "library", ArrId = 9 });
+            await db.SaveChangesAsync(ct);
             var clock = new ReceiptClock();
-            var executor = NewExecutor(db, config, clock);
-            SearchCandidate candidate = new() { ArrId = 8, Type = media, Reason = "Missing" };
+            var timing = new SearchSubmissionTiming();
+            var executor = NewExecutor(db, config, clock, timing);
+            SearchCandidate candidate = new() { ArrId = 8, Type = media, Reason = "Missing", ArtistId = 9, AuthorId = 9 };
+            arr.Search.QualityProfileMappings["Normal"] = "Temporary";
+            arr.Search.UseTempForMissing = true;
+            var rejected = await executor.ExecuteSearchesAsync("library", [candidate], ct);
+            Assert.Contains(rejected.Errors, error => error.Contains("temporary profile preparation failed"));
+            Assert.Equal(2, Volatile.Read(ref profileReads));
+            Assert.Equal(0, countPosts());
+            Assert.Empty(await db.MaintenanceState.AsNoTracking().ToListAsync(ct));
+            Assert.Equal(TimeSpan.Zero, timing.RemainingDelay("library", clock.Now, TimeSpan.FromSeconds(1)));
+
+            arr.Search.UseTempForMissing = false;
+            await BlockReceiptCleanupAsync(db, ct);
             var failed = await executor.ExecuteSearchesAsync("library", [candidate], ct);
             Assert.False(failed.LoopCompleted);
             Assert.Empty(failed.SearchedIds);
@@ -155,16 +171,34 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
             Assert.Single(await db.MaintenanceState.AsNoTracking().ToListAsync(ct));
 
             await db.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_receipt_cleanup", ct);
+            arr.Search.UseTempForMissing = true;
             clock.Now += TimeSpan.FromMinutes(1);
             var recovered = await executor.ExecuteSearchesAsync("library", [candidate], ct);
             Assert.Equal(8, Assert.Single(recovered.SearchedIds));
             Assert.True(await IsPersistedAsSearchedAsync());
             Assert.Empty(await db.MaintenanceState.AsNoTracking().ToListAsync(ct));
             Assert.Equal(1, countPosts());
+            Assert.Equal(2, Volatile.Read(ref profileReads));
+            Assert.Equal(TimeSpan.Zero, timing.RemainingDelay("library", clock.Now, TimeSpan.FromSeconds(1)));
 
             Task<bool> IsPersistedAsSearchedAsync() => provider == "lidarr"
                 ? db.Albums.AsNoTracking().Select(row => row.Searched && row.Upgrade).SingleAsync(ct)
                 : db.Books.AsNoTracking().Select(row => row.Searched && row.Upgrade).SingleAsync(ct);
+        }, request =>
+        {
+            Assert.Equal("GET", request.HttpMethod);
+            Interlocked.Increment(ref profileReads);
+            return request.Url!.AbsolutePath switch
+            {
+                var path when path == ownerPath => JsonSerializer.Serialize(new Dictionary<string, object>
+                {
+                    ["id"] = 9,
+                    ["qualityProfileId"] = 1,
+                    [foreignId] = "fixture-owner"
+                }),
+                "/api/v1/qualityprofile" => "[]",
+                _ => throw new InvalidOperationException(request.Url.AbsolutePath)
+            };
         });
     }
 
@@ -200,16 +234,17 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
         await db.SaveChangesAsync(ct);
     }
 
-    private static SearchExecutor NewExecutor(TorrentarrDbContext db, TorrentarrConfig config, ReceiptClock clock)
+    private static SearchExecutor NewExecutor(TorrentarrDbContext db, TorrentarrConfig config, ReceiptClock clock, SearchSubmissionTiming? timing = null)
     {
         var coordinator = new DatabaseRestartCoordinator();
         return new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator)
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator, null, timing ?? new())
         { Clock = clock };
     }
 
     private static async Task WithCommandServerAsync(string provider,
-        Func<TorrentarrConfig, ArrInstanceConfig, Func<int>, CancellationToken, Task> test)
+        Func<TorrentarrConfig, ArrInstanceConfig, Func<int>, CancellationToken, Task> test,
+        Func<HttpListenerRequest, string>? profileResponse = null)
     {
         using var listener = LoopbackHttpListener.Start(out var port);
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -223,9 +258,11 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
             while (!deadline.IsCancellationRequested)
             {
                 var ctx = await listener.GetContextAsync().WaitAsync(deadline.Token);
-                Assert.Equal(provider == "radarr" ? "/api/v3/command" : "/api/v1/command", ctx.Request.Url!.AbsolutePath);
+                var commandPath = provider == "radarr" ? "/api/v3/command" : "/api/v1/command";
                 var payload = "[]";
-                if (ctx.Request.HttpMethod == "POST")
+                if (ctx.Request.Url!.AbsolutePath != commandPath)
+                    payload = (profileResponse ?? throw new InvalidOperationException(ctx.Request.Url.AbsolutePath))(ctx.Request);
+                else if (ctx.Request.HttpMethod == "POST")
                 {
                     payload = JsonSerializer.Serialize(new { id = Interlocked.Increment(ref count) });
                     ctx.Response.StatusCode = 201;

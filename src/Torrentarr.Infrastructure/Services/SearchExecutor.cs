@@ -168,7 +168,7 @@ public class SearchExecutor : ISearchExecutor
             candidatesList.Count, instanceName, searchLimit, searchLoopDelay);
 
         var isSonarr = arrConfig.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase);
-        var isRadarr = arrConfig.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase);
+        var preparesInsideReceipt = arrConfig.Type.ToLowerInvariant() is "radarr" or "lidarr" or "readarr";
         var usePacing = arrConfig.Search.ActiveDownloadCeiling > 0 || arrConfig.Search.RecentGrabCooldownMinutes > 0
             || arrConfig.Search.QuietHoursEnabled || SearchLibraryGates.Enabled(arrConfig.Search)
             || arrConfig.Search.UnsuccessfulSearchRestMinutes > 0;
@@ -335,7 +335,7 @@ public class SearchExecutor : ISearchExecutor
                             continue;
                         }
                     }
-                    if (!isRadarr && !await PrepareAsync())
+                    if (!preparesInsideReceipt && !await PrepareAsync())
                     {
                         if (result.BudgetExhausted) break;
                         continue;
@@ -390,7 +390,7 @@ public class SearchExecutor : ISearchExecutor
                         using var activity = ArrActivityTracking.Begin(_db, _logger, instanceName, arrConfig, "search",
                             receipt: (id, at) => (commandId, submittedAt) = (id, at),
                             searchCompletion: finish => finishSearchClaim = finish,
-                            searchPreparation: isRadarr ? async () =>
+                            searchPreparation: preparesInsideReceipt ? async () =>
                             {
                                 skipBeforePost = !await PrepareAsync();
                                 return !skipBeforePost;

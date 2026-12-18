@@ -52,7 +52,6 @@ internal sealed class ImportPlanReceipt
     public bool AwaitingInitialPayloadProof { get; set; }
     public string State { get; set; } = "blocked";
     public List<ImportPlanFile> Files { get; set; } = [];
-    public string[] PolicyExcludedMedia { get; set; } = [];
     internal static string Key(TorrentInfo torrent) => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "import-plan");
     internal static ImportPlanReceipt Parse(string json)
     {
@@ -63,7 +62,7 @@ internal sealed class ImportPlanReceipt
             || value.Type is not ("radarr" or "sonarr" or "lidarr" or "readarr")
             || value.State is not ("blocked" or "pending" or "partial" or "confirmed")
             || string.IsNullOrWhiteSpace(value.ContentPath) || string.IsNullOrWhiteSpace(value.SavePath)
-            || value.PolicyExcludedMedia == null || value.Files == null || value.Files.Any(file => file == null
+            || value.Files == null || value.Files.Any(file => file == null
                 || file.State is not ("blocked" or "ready" or "pending" or "failed" or "confirmed")
                 || file.MediaIds == null || file.ExistingScores == null || file.Source == null || file.Path == null
                 || file.Fingerprint == null || file.OwnedPath == null || file.Reason == null
@@ -218,10 +217,6 @@ public partial class ArrImportService
                     HistoryNotBefore = Math.Max(old.HistoryNotBefore, reviewedAt + 1),
                     Reason = "Previously observed import source could not be verified in the current torrent."
                 }));
-            var planned = next.Files.Select(file => file.OwnedPath).ToHashSet(StringComparer.Ordinal);
-            next.PolicyExcludedMedia = files.Where(file => file.Priority > 0 && IsImportMedia(file.Name, next.Type))
-                .Select(file => ClientPathKey(torrent.SavePath.TrimEnd('/', '\\') + "/" + file.Name))
-                .Where(path => !planned.Contains(path)).ToArray();
             // The invalidation second cannot prove which payload Arr imported. Keep the
             // candidate eligible but do not claim or dispatch it until the fence opens.
             var ready = prepared.Where(item => item.Decision.State == "ready" && item.Decision.HistoryNotBefore <= reviewedAt).ToArray();
@@ -446,11 +441,13 @@ public partial class ArrImportService
         }, item => item["id"]?.Value<int>() ?? throw new IOException("Queue identity is missing."), ct);
 
     private static bool IsSelectedImportMedia(TorrentFileRecord file, string name, TorrentConfig policy,
-        string type, SharedFileFilterService.View? filters)
+        string type, SharedFileFilterService.View? filters) =>
+        file.Priority > 0 && IsImportMedia(name, type) && IsAllowedByImportFilters(name, policy, filters);
+
+    private static bool IsAllowedByImportFilters(string name, TorrentConfig policy, SharedFileFilterService.View? filters)
     {
         var options = policy.CaseSensitiveMatches ? RegexOptions.None : RegexOptions.IgnoreCase;
-        if (file.Priority == 0 || FileFilterMatcher.LocalReason(name, policy, options) != null || filters?.Match(name) != null) return false;
-        return IsImportMedia(name, type);
+        return FileFilterMatcher.LocalReason(name, policy, options) == null && filters?.Match(name) == null;
     }
 
     private static bool IsImportMedia(string name, string type)
@@ -706,17 +703,21 @@ public partial class ArrImportService
 
     private Task<ImportPayloadProof> ReadImportPayloadProofAsync(TorrentInfo torrent, ImportPlanReceipt receipt,
         CancellationToken ct, IReadOnlySet<ImportPlanFile>? provenMoves = null, List<string>? newSelection = null) =>
-        _config.GetTorrentClient(torrent.ClientInstanceId) is { Disabled: false } settings
-            && _qbitManager.GetClient(torrent.ClientInstanceId) is { } client
-                ? ReadImportPayloadProofAsync(client, settings, torrent, receipt, ct, provenMoves, newSelection)
-                : Task.FromResult(ImportPayloadProof.Unavailable);
+        _qbitManager.GetClient(torrent.ClientInstanceId) is { } client
+            ? ReadImportPayloadProofAsync(_dbContext, client, _config, _sharedFilters, torrent, receipt, ct, provenMoves, newSelection)
+            : Task.FromResult(ImportPayloadProof.Unavailable);
 
-    private static async Task<ImportPayloadProof> ReadImportPayloadProofAsync(ITorrentClient client,
-        TorrentClientInstanceConfig settings, TorrentInfo expected, ImportPlanReceipt receipt,
+    private static async Task<ImportPayloadProof> ReadImportPayloadProofAsync(TorrentarrDbContext db, ITorrentClient client,
+        TorrentarrConfig config, SharedFileFilterService? sharedFilters, TorrentInfo expected, ImportPlanReceipt receipt,
         CancellationToken ct, IReadOnlySet<ImportPlanFile>? provenMoves = null, List<string>? newSelection = null)
     {
+        var category = CategoryOwnershipHelper.ResolveOwningCategory(config, expected.Category, expected.ClientInstanceId);
+        if (category == null || CategoryOwnershipHelper.FindArrSectionForCategory(config, category) != receipt.Instance
+            || !config.ArrInstances.TryGetValue(receipt.Instance, out var arr) || receipt.Type != arr.Type.ToLowerInvariant()
+            || receipt.Server != ArrActivityTracking.ServerKey(arr)) return ImportPayloadProof.Unavailable;
+        var settings = config.GetTorrentClient(expected.ClientInstanceId);
         var files = provenMoves == null ? receipt.Files : receipt.Files.Where(file => file.State is "pending" or "confirmed").ToList();
-        if (settings.Disabled || files.Count == 0 || files.Any(file => string.IsNullOrEmpty(file.OwnedPath)
+        if (settings is not { Disabled: false } || files.Count == 0 || files.Any(file => string.IsNullOrEmpty(file.OwnedPath)
             || string.IsNullOrEmpty(file.PayloadStamp))) return ImportPayloadProof.Unavailable;
         bool IsExpected(TorrentInfo? torrent) => torrent != null && HashMatches(torrent.Hash, expected.Hash)
             && torrent.AddedOn == expected.AddedOn && !torrent.IsAutomationExcluded()
@@ -745,11 +746,30 @@ public partial class ArrImportService
         }
 
         var planned = receipt.Files.Select(file => file.OwnedPath).ToHashSet(StringComparer.Ordinal);
-        planned.UnionWith(receipt.PolicyExcludedMedia);
-        var added = ownedFiles.Where(pair => pair.Value.File.Priority > 0
-            && !planned.Contains(pair.Key) && IsImportMedia(pair.Value.File.Name, receipt.Type)).Select(pair => pair.Key).ToArray();
+        var added = new List<string>();
+        SharedFileFilterService.View? filters = null;
+        HashSet<(int Index, string Name)>? heldPriorities = null;
+        foreach (var (path, (_, file)) in ownedFiles)
+        {
+            ct.ThrowIfCancellationRequested();
+            var name = file.Name.Replace('\\', '/');
+            if (planned.Contains(path) || !IsImportMedia(name, receipt.Type)) continue;
+            // Do not mistake priorities lowered by Torrentarr for a user's deselection.
+            if (file.Priority <= 0)
+            {
+                heldPriorities ??= SharedFileFilterPriorities.Read(db, expected).Entries
+                    .Where(entry => entry.Priority > 0).Select(entry => (entry.Index, entry.Name)).ToHashSet();
+                if (!heldPriorities.Contains((file.Index, file.Name))) continue;
+            }
+            if (arr.Torrent.SharedFileFilters.Count > 0)
+            {
+                filters ??= sharedFilters?.Capture(arr.Torrent);
+                if (filters?.Available != true) return ImportPayloadProof.Unavailable;
+            }
+            if (IsAllowedByImportFilters(name, arr.Torrent, filters)) added.Add(path);
+        }
         // Keep per-file command claims separate from newly selected media.
-        var changed = newSelection == null && added.Length > 0;
+        var changed = newSelection == null && added.Count > 0;
         newSelection?.AddRange(added);
 
         var paths = new PathMappingService();
@@ -877,8 +897,9 @@ public partial class ArrImportService
     };
 
     internal static async Task<bool> ConfirmedImportStillAllowsRemovalAsync(TorrentarrDbContext db, ITorrentClient client,
-        TorrentClientInstanceConfig? settings, TorrentInfo torrent, CancellationToken ct)
+        TorrentarrConfig config, TorrentInfo torrent, CancellationToken ct, SharedFileFilterService? sharedFilters = null)
     {
+        using var configuration = config.BeginOperation();
         try
         {
             var key = ImportPlanReceipt.Key(torrent);
@@ -888,16 +909,17 @@ public partial class ArrImportService
             var receipt = ImportPlanReceipt.Parse(json);
             if (receipt.Files.Any(file => file.State == "pending")) return false;
             if (receipt.AddedOn != torrent.AddedOn || receipt.State != "confirmed") return true;
-            return settings != null && receipt.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+            return receipt.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
                 && HashMatches(receipt.Hash, torrent.Hash)
                 && ClientPathKey(receipt.ContentPath) == ClientPathKey(torrent.ContentPath)
                 && ClientPathKey(receipt.SavePath) == ClientPathKey(torrent.SavePath)
-                && await ReadImportPayloadProofAsync(client, settings, torrent, receipt, ct) == ImportPayloadProof.Matches
+                && await ReadImportPayloadProofAsync(db, client, config, sharedFilters, torrent, receipt, ct) == ImportPayloadProof.Matches
+                && config.IsOperationCurrent()
                 && json == await saved.SingleOrDefaultAsync(ct);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return false; }
         catch (Exception ex) when (ex is JsonException or InvalidDataException or IOException or UnauthorizedAccessException
-            or HttpRequestException or TimeoutException or ArgumentException or NotSupportedException or System.Data.Common.DbException)
+            or HttpRequestException or TimeoutException or ArgumentException or FormatException or NotSupportedException or System.Data.Common.DbException)
         { return false; }
     }
 

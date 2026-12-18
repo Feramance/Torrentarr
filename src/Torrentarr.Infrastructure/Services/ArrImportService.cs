@@ -79,6 +79,7 @@ public partial class ArrImportService : IArrImportService
     public async Task<bool> IsImportedAsync(TorrentInfo torrent, string category, DateTimeOffset historySince,
         CancellationToken cancellationToken = default)
     {
+        using var configuration = _config.BeginOperation();
         using var failureObservation = FailureObservation.Begin();
         cancellationToken.ThrowIfCancellationRequested();
         var section = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
@@ -119,7 +120,8 @@ public partial class ArrImportService : IArrImportService
             if (!imported) return false;
             if (receipt == null)
                 return await ConfirmsUnscopedImportAsync(torrent, arr, type, matching, cancellationToken);
-            if (await ReadImportPayloadProofAsync(torrent, receipt, cancellationToken) != ImportPayloadProof.Matches) return false;
+            if (await ReadImportPayloadProofAsync(torrent, receipt, cancellationToken) != ImportPayloadProof.Matches
+                || !_config.IsOperationCurrent()) return false;
             if (receipt.State == "confirmed") return await ImportReceiptIsCurrentAsync(key, previous!, cancellationToken);
 
             // A download-level history event cannot clear a partially imported pack.

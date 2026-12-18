@@ -165,9 +165,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
         using var commandScope = _scopes?.CreateScope();
         var commandDb = commandScope?.ServiceProvider.GetService<TorrentarrDbContext>();
+        var sharedFilters = commandScope?.ServiceProvider.GetService<SharedFileFilterService>();
         Task<bool> ImportPayloadStillMatchesAsync(TorrentInfo torrent) => commandDb == null
             ? Task.FromResult(true)
-            : ArrImportService.ConfirmedImportStillAllowsRemovalAsync(commandDb, client, cfg, torrent, ct);
+            : ArrImportService.ConfirmedImportStillAllowsRemovalAsync(commandDb, client, _config, torrent, ct, sharedFilters);
         const string importPayloadChanged = "Fresh payload evidence no longer confirms the saved import.";
         var command = commandDb == null ? null : TorrentStateCommands.TryDispatch(commandDb, expected,
             intent == TorrentRemovalIntent.StalledDownload ? TorrentStateCommands.Remove : TorrentStateCommands.Delete);

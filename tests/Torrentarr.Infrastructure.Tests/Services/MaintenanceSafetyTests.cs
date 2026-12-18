@@ -634,13 +634,15 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _files[torrent.Hash][0].Progress = 1;
         _files[torrent.Hash][0].Priority = 1;
         _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var arr = new ArrInstanceConfig { Category = "movies", Type = "radarr", URI = "http://127.0.0.1:8080/" };
+        _config.ArrInstances["radarr-fixture"] = arr;
         var receipt = new ImportPlanReceipt
         {
             Hash = torrent.Hash,
             Client = torrent.ClientInstanceId,
-            Instance = "movies",
+            Instance = "radarr-fixture",
             Type = "radarr",
-            Server = new string('A', 64),
+            Server = ArrActivityTracking.ServerKey(arr),
             AddedOn = torrent.AddedOn,
             ContentPath = torrent.ContentPath,
             SavePath = torrent.SavePath,
