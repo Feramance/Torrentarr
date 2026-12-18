@@ -250,7 +250,7 @@ public class QBitCategoryWorkerManager : BackgroundService
                     due = scans.TakeDue(intervals, _config.GetComponentRevision(string.Empty));
                     if (due.Count > 0) await processor.ProcessTorrentsAsync(category, due, cycle.Token);
 
-                    ClientDownloadPaths.Clean(_config, pathTracker);
+                    ClientDownloadPaths.PruneCache(_config, pathTracker);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {

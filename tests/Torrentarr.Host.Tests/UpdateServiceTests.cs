@@ -150,6 +150,38 @@ public class UpdateServiceTests
         finally { directory.Delete(recursive: true); }
     }
 
+    [Theory]
+    [InlineData("matched")]
+    [InlineData("short")]
+    [InlineData("wrong-digest")]
+    public async Task ReleaseDownloadChecksSizeAndDigestBeforeReturningPair(string outcome)
+    {
+        static string Digest(string value) => "sha256:" + Convert.ToHexString(
+            System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value)));
+        var assets = new UpdateService.ReleaseAssets("stable", "https://example.test/host", "host.zip", 5,
+            "https://example.test/worker", "worker", outcome == "short" ? 9 : 7,
+            Digest("/host"), Digest(outcome == "wrong-digest" ? "another" : "/worker"));
+        assets.CanVerify.Should().BeTrue();
+        (assets with { WorkerDigest = null }).CanVerify.Should().BeFalse();
+        (assets with { WorkerDigest = "sha256:not-a-valid-hash" }).CanVerify.Should().BeFalse();
+        using var http = new HttpClient(new DownloadHandler(_ => { }));
+        var directory = Directory.CreateTempSubdirectory("torrentarr-update-integrity-");
+        try
+        {
+            var download = () => UpdateService.DownloadReleaseAssetsAsync(http, assets, directory.FullName);
+            if (outcome != "matched")
+            {
+                var error = await FluentActions.Awaiting(download).Should().ThrowAsync<IOException>();
+                error.Which.Message.Should().Contain(outcome == "short" ? "length" : "digest");
+                return;
+            }
+            var (host, worker) = await download();
+            (await File.ReadAllTextAsync(host)).Should().Be("/host");
+            (await File.ReadAllTextAsync(worker)).Should().Be("/worker");
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
     private sealed class DownloadHandler(Action<Uri> observe, Func<Uri, HttpStatusCode>? status = null) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
@@ -434,6 +466,59 @@ public class UpdateServiceTests
             await process.WaitForExitAsync();
             Directory.Delete(dir, true);
         }
+    }
+
+    [Theory]
+    [InlineData(0, false, false)]
+    [InlineData(42, true, false)]
+    [InlineData(42, false, true)]
+    public void ConfirmReadinessRequiresInitializedCurrentWorkers(long revision, bool restart, bool ready)
+    {
+        var worker = new Torrentarr.Core.Interfaces.ProcessStatus
+        {
+            IsAlive = true,
+            LastHeartbeat = DateTime.UtcNow,
+            ConfigRevision = revision,
+            RestartRequested = restart
+        };
+        UpdateService.AreWorkersReady([worker]).Should().Be(ready);
+        UpdateService.AreWorkersReady([]).Should().BeTrue("a Host with no configured workers can confirm its own startup");
+    }
+
+    [Fact]
+    public async Task CompleteInstallRetainsOldPairUntilMatchingStartupConfirmation()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Directory.CreateTempSubdirectory("torrentarr-update-pending-ready-");
+        try
+        {
+            var host = Path.Combine(root.FullName, "host");
+            var worker = Path.Combine(root.FullName, "worker");
+            var extracted = root.CreateSubdirectory("extracted").FullName;
+            await File.WriteAllTextAsync(host, "previous host");
+            await File.WriteAllTextAsync(worker, "previous worker");
+            await File.WriteAllTextAsync(Path.Combine(extracted, "torrentarr-linux-x64"), "new host");
+            await File.WriteAllTextAsync(Path.Combine(extracted, "torrentarr-workers-linux-x64"), "new worker");
+            await UpdateService.ApplyUnixUpdateAsync(host, root.FullName, extracted, worker, requireReady: true);
+
+            var pending = UpdateService.RecoverUpdateOnStartup(host, worker)!;
+            pending.Should().NotBeNull();
+            (await File.ReadAllTextAsync(host + ".bak-" + pending.Suffix)).Should().Be("previous host");
+            (await File.ReadAllTextAsync(worker + ".bak-" + pending.Suffix)).Should().Be("previous worker");
+            FluentActions.Invoking(() => UpdateService.EnsureNoPendingUpdate(host)).Should().Throw<IOException>();
+            UpdateService.ConfirmInstalledUpdate(pending with { Suffix = Guid.NewGuid().ToString("N") }).Should().BeFalse();
+            var another = () => UpdateService.ApplyUnixUpdateAsync(host, root.FullName, extracted, worker, requireReady: true);
+            await FluentActions.Awaiting(another).Should().ThrowAsync<IOException>();
+
+            UpdateService.ConfirmInstalledUpdate(pending).Should().BeTrue();
+            FluentActions.Invoking(() => UpdateService.EnsureNoPendingUpdate(host)).Should().NotThrow();
+            File.Exists(host + ".bak-" + pending.Suffix).Should().BeFalse();
+            File.Exists(worker + ".bak-" + pending.Suffix).Should().BeFalse();
+            File.Exists(host + ".update-pending").Should().BeFalse();
+            (await File.ReadAllTextAsync(host)).Should().Be("new host");
+            (await File.ReadAllTextAsync(worker)).Should().Be("new worker");
+        }
+        finally { root.Delete(recursive: true); }
     }
 
     [Fact]

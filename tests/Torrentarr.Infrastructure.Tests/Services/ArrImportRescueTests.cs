@@ -690,6 +690,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     public async Task ParkingRetainsPayloadAndResumesOnlyTheQueueStepAfterRestart(bool blocklist)
     {
         EnableParking();
+        _queue[0]!["downloadClient"] = "Client alias not mapped by Torrentarr";
         _queueDeleteStatus = 403;
         await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist, replace: true);
         _torrent.Category.Should().Be("parked");

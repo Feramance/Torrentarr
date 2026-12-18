@@ -83,6 +83,10 @@ public class ArrSyncService
 
         try
         {
+            // Sync still runs when no missing search is in progress, so a stopped request
+            // policy cannot leave stale priorities and counts in a dormant catalog.
+            if (!arrConfig.Search.SearchMissing || ConfiguredRequestProviders(arrConfig) == (false, false))
+                await ClearRequestFlagsAsync(instanceName, arrConfig, ct);
             if (_imports != null)
             {
                 await _imports.ReconcileImportRescuesAsync(arrConfig.Category, ct);
@@ -707,8 +711,9 @@ public class ArrSyncService
 
         if (!arrConfig.Search.SearchMissing)
         {
-            _logger.LogInformation("Request marking skipped for {Instance}: SearchMissing is disabled", instanceName);
-            return; // qBitrr run_request_search requires search_missing
+            _logger.LogInformation("Request marking disabled for {Instance}: SearchMissing is disabled", instanceName);
+            await ClearRequestFlagsAsync(instanceName, arrConfig, ct);
+            return;
         }
 
         if (arrConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)
@@ -720,21 +725,16 @@ public class ArrSyncService
 
         var ombi = arrConfig.Search.Ombi;
         var overseerr = arrConfig.Search.Overseerr;
-        bool useOmbi = ombi?.SearchOmbiRequests == true
-            && !string.IsNullOrEmpty(ombi.OmbiURI) && ombi.OmbiURI != "CHANGE_ME"
-            && !string.IsNullOrEmpty(ombi.OmbiAPIKey) && ombi.OmbiAPIKey != "CHANGE_ME";
-        bool useOverseerr = overseerr?.SearchOverseerrRequests == true
-            && !string.IsNullOrEmpty(overseerr.OverseerrURI) && overseerr.OverseerrURI != "CHANGE_ME"
-            && !string.IsNullOrEmpty(overseerr.OverseerrAPIKey) && overseerr.OverseerrAPIKey != "CHANGE_ME";
-
+        var (useOmbi, useOverseerr) = ConfiguredRequestProviders(arrConfig);
         if (!useOmbi && !useOverseerr)
         {
-            _logger.LogInformation("Request marking skipped for {Instance}: no enabled, configured request provider", instanceName);
+            _logger.LogInformation("Request marking disabled for {Instance}: clearing saved request priority", instanceName);
+            await ClearRequestFlagsAsync(instanceName, arrConfig, ct);
             return;
         }
 
         var requestTmdbIds = new HashSet<int>();
-        var requestTvdbIds = new HashSet<int>();
+        var requestTvSeasons = new HashSet<(int TvdbId, int Season)>();
         var ombiEpisodes = new HashSet<(int TvdbId, int Season, int Episode)>();
 
         var ombiHttp = requestHttp ?? (ombi?.SkipTLSVerify == true ? _skipTlsHttpClient : _sharedHttpClient);
@@ -792,7 +792,7 @@ public class ArrSyncService
                 var fetched = await new OverseerrRequestFetcher(_logger, requestHttp)
                     .FetchAsync(overseerr!, mediaType, ct);
                 requestTmdbIds.UnionWith(fetched.TmdbIds);
-                requestTvdbIds.UnionWith(fetched.TvdbIds);
+                requestTvSeasons.UnionWith(fetched.TvSeasons);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
@@ -831,7 +831,7 @@ public class ArrSyncService
                 foreach (var ep in allEps)
                 {
                     ep.IsRequest = seriesTvdbIds.TryGetValue(ep.SeriesId, out var tvdbId)
-                        && (requestTvdbIds.Contains(tvdbId) || ombiEpisodes.Contains((tvdbId, ep.SeasonNumber, ep.EpisodeNumber)));
+                        && (requestTvSeasons.Contains((tvdbId, ep.SeasonNumber)) || ombiEpisodes.Contains((tvdbId, ep.SeasonNumber, ep.EpisodeNumber)));
                     if (ep.IsRequest) markedSeriesIds.Add(ep.SeriesId);
                     _logger.LogInformation("Request marking evaluated for {Title} S{Season}E{Episode} [id={ArrId}]: requested={Requested}; awaiting database save", ep.SeriesTitle, ep.SeasonNumber, ep.EpisodeNumber, ep.ArrId, ep.IsRequest);
                 }
@@ -844,6 +844,31 @@ public class ArrSyncService
         {
             _logger.LogError(ex, "ArrSyncService: failed to update IsRequest flags for {Name}", instanceName);
         }
+    }
+
+    private static (bool Ombi, bool Seerr) ConfiguredRequestProviders(ArrInstanceConfig config)
+    {
+        static bool Configured(string? value) => !string.IsNullOrWhiteSpace(value) && value != "CHANGE_ME";
+        var ombi = config.Search.Ombi;
+        var seerr = config.Search.Overseerr;
+        return (ombi?.SearchOmbiRequests == true && Configured(ombi.OmbiURI) && Configured(ombi.OmbiAPIKey),
+            seerr?.SearchOverseerrRequests == true && Configured(seerr.OverseerrURI) && Configured(seerr.OverseerrAPIKey));
+    }
+
+    private async Task ClearRequestFlagsAsync(string instance, ArrInstanceConfig config, CancellationToken ct)
+    {
+        if (config.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var item in await _db.Movies.Where(item => item.ArrInstance == instance && item.IsRequest).ToListAsync(ct))
+                item.IsRequest = false;
+        }
+        else if (config.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var item in await _db.Episodes.Where(item => item.ArrInstance == instance && item.IsRequest).ToListAsync(ct))
+                item.IsRequest = false;
+        }
+        else return;
+        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
     }
 
     private static IEnumerable<JObject> OmbiItems(JObject parent, string name) =>

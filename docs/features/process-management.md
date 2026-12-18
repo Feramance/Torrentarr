@@ -1,6 +1,8 @@
 # Process Management
 
-Torrentarr runs Arr automation as **in-process worker tasks** inside `Torrentarr.Host`. Each Arr instance gets a search task and a torrent task (the WebUI still shows `{name}-search` / `{name}-torrent` rows). Tasks are isolated from each other with their own loops and restart limits so a stuck torrent loop does not block search. This is the .NET equivalent of qBitrr’s multiprocessing design — Host does **not** spawn `Torrentarr.Workers` as OS processes.
+Torrentarr Host supervises a **separate `Torrentarr.Workers` process for each
+managed Arr instance**. Each Worker runs its own search and torrent loops.
+The WebUI and Host-owned jobs remain separate from those processes.
 
 ## Overview
 
@@ -21,27 +23,25 @@ Torrentarr's process management provides:
 ```
 Torrentarr.Host
 ├── Web UI (Kestrel, always online)
-├── Per-Arr ArrWorkerManager tasks
-│   ├── Radarr search task + torrent task
-│   ├── Sonarr search task + torrent task
-│   ├── Lidarr search task + torrent task
-│   └── Readarr search task + torrent task
+├── WorkerProcessSupervisor
+│   ├── Radarr Worker process (search and torrent loops)
+│   ├── Sonarr Worker process (search and torrent loops)
+│   ├── Lidarr Worker process (search and torrent loops)
+│   └── Readarr Worker process (search and torrent loops)
 ├── QBit-only category tasks
 ├── Free space / failed / recheck orchestrator
 └── Auto-update background service
 ```
 
-### Why in-process tasks?
+### Process and storage boundaries
 
-**Benefits:**
-- ✅ **Isolation of loops**: Search is not blocked behind torrent processing
-- ✅ **WebUI stays up**: Host does not die if a worker task faults
-- ✅ **Shared WAL database**: SQLite retry replaces qBitrr’s cross-process `db_lock`
-- ✅ **Crash recovery**: Individual instance tasks restart without recycling the Host
-
-**Trade-offs vs qBitrr pathos forks:**
-- ⚠️ Not a separate OS process per Arr instance (intentional architecture)
-- ⚠️ `Torrentarr.Workers` exists for a standalone entry point but is unused by Host
+- Search and torrent loops run within their Arr Worker. A failed Worker does
+  not stop the Host or the WebUI.
+- The supervisor uses process identity and heartbeats to restart failed Workers.
+  An isolated missing heartbeat read is not by itself proof of a failed Worker.
+- Host and Workers share the SQLite WAL database and the Host's published
+  configuration. Stop the Host and its Workers before offline database repair.
+- The separate WebUI-only mode does not start Arr Workers.
 
 ---
 

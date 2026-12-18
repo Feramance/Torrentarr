@@ -16,6 +16,7 @@ internal sealed class FfprobeAutoUpdateService(
             return;
 
         try { await mediaValidation.UpdateFFprobeAsync(stoppingToken); }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
         catch (Exception ex) { logger.LogWarning(ex, "FFprobe auto-update failed"); }
     }
 }

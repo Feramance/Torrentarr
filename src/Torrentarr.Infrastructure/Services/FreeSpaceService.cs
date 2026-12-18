@@ -22,7 +22,7 @@ public class FreeSpaceService(
 
     protected virtual string IdentifyStorage(string path)
     {
-        if (!Directory.Exists(path)) throw new IOException("Monitor directory is unavailable.");
+        if ((File.GetAttributes(path) & FileAttributes.Directory) == 0) throw new IOException("Monitor path is not a directory.");
         using (var entries = Directory.EnumerateFileSystemEntries(path).GetEnumerator()) entries.MoveNext();
         return StorageIdentity(path);
     }
@@ -97,9 +97,8 @@ public class FreeSpaceService(
             {
                 try
                 {
-                    var identity = IdentifyStorage(monitor.Path);
-                    if (!measured.TryGetValue(identity, out var shared)) measured[identity] = shared = ReadSpace(monitor.Path);
-                    result.Add(new(id, monitor, shared, null));
+                    if (!measured.TryGetValue(monitor.Path, out var space)) measured[monitor.Path] = space = ReadSpace(monitor.Path);
+                    result.Add(new(id, monitor, space, null));
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
                 {
@@ -149,19 +148,29 @@ public class FreeSpaceService(
             var prefix = own.Where(m => StorageConfigMigration.Contains(m.Config.Path, local))
                 .OrderByDescending(m => m.Config.Path.Length).FirstOrDefault();
             if (prefix is { Space: null }) return prefix;
-            try
+            // Find the actual nearest directory for a not-yet-created save path.
+            // Permission or other probe failures never prove a directory is absent.
+            var probe = local;
+            while (probe != null)
             {
-                var identity = IdentifyStorage(local);
-                if (prefix?.Space?.Identity == identity) return prefix;
-                var sameDisk = own.FirstOrDefault(m => m.Space?.Identity == identity);
-                if (sameDisk != null) return sameDisk;
-                // Downloads consume shared storage even when their client monitors a different disk.
-                return monitors.FirstOrDefault(m => m.Space?.Identity == identity);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-            {
-                // A not-yet-created save directory inherits its configured monitor's filesystem.
-                if (prefix != null) return prefix;
+                try
+                {
+                    var identity = IdentifyStorage(probe);
+                    if (prefix?.Space?.Identity == identity) return prefix;
+                    var sameDisk = own.FirstOrDefault(m => m.Space?.Identity == identity);
+                    if (sameDisk != null) return sameDisk;
+                    return monitors.FirstOrDefault(m => m.Space?.Identity == identity);
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    var parent = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(probe));
+                    probe = parent != null && StorageConfigMigration.Contains(prefix?.Config.Path ?? local, parent)
+                        ? parent : null;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+                {
+                    break;
+                }
             }
         }
         if (own.Count > 0) logger.LogWarning("FreeSpace: [{Client}] No monitor matches torrent {Hash} save path {Path}", item.InstanceName, item.Torrent.Hash, item.Torrent.SavePath);
@@ -234,8 +243,10 @@ public class FreeSpaceService(
         foreach (var group in groups.Where(group => due == null || due.Contains(group.Key)))
         {
             var rows = group.ToList();
-            var items = assignments.Where(a => a.Monitor != null && Key(a.Monitor) == group.Key).Select(a => a.Item).ToList();
-            var available = rows[0].Space?.FreeBytes ?? 0;
+            var itemMonitors = assignments.Where(a => a.Monitor != null && Key(a.Monitor) == group.Key)
+                .ToDictionary(a => a.Item, a => a.Monitor!);
+            var items = itemMonitors.Keys;
+            var available = rows.Min(m => m.Space?.FreeBytes ?? 0);
             var reserve = rows.Max(m => FreeSpaceThreshold.Parse(m.Config.Limit));
             logger.LogInformation("FreeSpace: storage {Storage}, available={Available}, reserve={Reserve}, inventoryComplete={Complete}", group.Key, available, reserve, inventory.Complete);
             // Saturate subtraction so very large torrent inventories cannot overflow into free space.
@@ -486,7 +497,20 @@ public class FreeSpaceService(
                             async Task ResumeAsync()
                             {
                                 if (await FindEligibleResumeAsync() is not { } fresh) return;
-                                if (!reserved && remaining <= needed)
+                                // A long inventory or another writer can make the allocation sample stale.
+                                // Only tighten the current budget; extra space is considered on the next pass.
+                                var monitor = itemMonitors[item];
+                                var sample = ReadSpace(monitor.Config.Path);
+                                if (sample.Identity != monitor.Space?.Identity
+                                    || Match(fresh, monitors)?.Space?.Identity != sample.Identity)
+                                    throw new IOException("Storage identity changed while allocating free space.");
+                                if (sample.FreeBytes < available)
+                                {
+                                    var decrease = available - sample.FreeBytes;
+                                    remaining = decrease > remaining ? -1 : remaining - decrease;
+                                    available = sample.FreeBytes;
+                                }
+                                if (remaining < 0 || !reserved && remaining <= needed)
                                 {
                                     capacityBlocked = true;
                                     return;

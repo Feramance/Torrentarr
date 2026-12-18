@@ -257,7 +257,7 @@ public partial class ArrImportService
         }
         while (true)
         {
-            var (matches, liveTorrent, _) = await ReadOwnedQueueAsync(queue, current, removed: false, ct);
+            var (matches, liveTorrent, _) = await ReadOwnedQueueAsync(queue, current, removed: false, ct, allowClientRoute: false);
             if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, liveTorrent!)) return;
             if (receipt.QueueEvidence == null || matches.Any(row =>
                 !receipt.QueueEvidence.TryGetValue(row.Id, out var savedRow) || savedRow != QueueRowEvidence(row)))

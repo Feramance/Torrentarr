@@ -1,12 +1,6 @@
 import { AuthCard, AuthFormError } from "./components/AuthCard";
 import React, { useCallback, useEffect, useState, type JSX } from "react";
-import {
-  getMeta,
-  getSession,
-  logout,
-  setCookieSessionMode,
-} from "./api/client";
-import type { MetaResponse } from "./api/types";
+import { getAuthSession, logout } from "./api/client";
 import { LoginPage } from "./pages/LoginPage";
 
 class ErrorBoundary extends React.Component<
@@ -51,7 +45,9 @@ interface AuthInfo {
   setupRequired: boolean;
 }
 
-function authInfoFromMeta(meta: MetaResponse): AuthInfo {
+function authInfoFromSession(
+  meta: Awaited<ReturnType<typeof getAuthSession>>,
+): AuthInfo {
   return {
     authRequired: Boolean(meta.auth_required),
     localAuthEnabled: Boolean(meta.local_auth_enabled),
@@ -63,11 +59,7 @@ function authInfoFromMeta(meta: MetaResponse): AuthInfo {
 function AuthGate({
   children,
 }: {
-  children: (
-    authRequired: boolean,
-    onSignOut: () => void,
-    initialMeta: MetaResponse | null,
-  ) => React.ReactNode;
+  children: (authRequired: boolean, onSignOut: () => void) => React.ReactNode;
 }): JSX.Element {
   const [authState, setAuthState] = useState<AuthState>("loading");
   const [authInfo, setAuthInfo] = useState<AuthInfo>({
@@ -79,22 +71,16 @@ function AuthGate({
   const [authBootstrapError, setAuthBootstrapError] = useState<string | null>(
     null,
   );
-  const [initialMeta, setInitialMeta] = useState<MetaResponse | null>(null);
 
   const checkAuth = useCallback(async () => {
     setAuthBootstrapError(null);
     setAuthState("loading");
-    setInitialMeta(null);
 
     try {
-      const meta = await getMeta();
-      setInitialMeta(meta);
-      const info = authInfoFromMeta(meta);
+      const session = await getAuthSession();
+      const info = authInfoFromSession(session);
       setAuthInfo(info);
-      setCookieSessionMode(
-        info.authRequired && (info.localAuthEnabled || info.oidcEnabled),
-      );
-      const authenticated = !info.authRequired || (await getSession());
+      const authenticated = !info.authRequired || session.authenticated;
       setAuthState(authenticated ? "authenticated" : "unauthenticated");
     } catch (error) {
       const detail =
@@ -117,7 +103,6 @@ function AuthGate({
   const handleSignOut = useCallback(async () => {
     try {
       await logout();
-      setInitialMeta(null);
       setAuthState("unauthenticated");
     } catch (error) {
       setAuthBootstrapError(
@@ -166,7 +151,7 @@ function AuthGate({
     );
   }
 
-  return <>{children(authInfo.authRequired, handleSignOut, initialMeta)}</>;
+  return <>{children(authInfo.authRequired, handleSignOut)}</>;
 }
 
 export { AuthGate, ErrorBoundary };

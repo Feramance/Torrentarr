@@ -244,7 +244,10 @@ public class SearchExecutorTests
     public async Task BudgetYield_PreservesRemainingDelayAcrossExecutorScopesAndInstances()
     {
         var config = CreateConfigWithRadarr(searchLoopDelay: 300);
-        config.ArrInstances["Other"] = config.ArrInstances["Radarr-test"];
+        var other = CreateConfigWithRadarr(searchLoopDelay: 300).ArrInstances["Radarr-test"];
+        other.URI = "http://localhost:7879";
+        other.Category = "other-movies";
+        config.ArrInstances["Other"] = other;
         var timing = new SearchSubmissionTiming();
         var clock = new ManualClock();
         var first = CreateTestService(config, timing: timing); first.Clock = clock;

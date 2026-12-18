@@ -1,5 +1,9 @@
 # WebUI Configuration
 
+Host and standalone WebUI cannot share a data directory at the same time: both publish
+configuration and initialize the SQLite schema. Use the Host's built-in UI or give the
+standalone instance a separate data directory.
+
 Configure Torrentarr's modern React-based web interface for monitoring and managing your Torrentarr instance.
 
 ---
@@ -135,6 +139,12 @@ sudo netstat -tulpn | grep 6969
 # Change to alternative
 Port = 6970
 ```
+
+When a live listener change fails to bind, Torrentarr keeps serving the previous
+address for the current process. The failed address is still saved in the
+configuration. Correct the saved address before restarting Torrentarr, or free
+the occupied port first. A change to the bind IP on the same port requires a
+restart.
 
 ---
 

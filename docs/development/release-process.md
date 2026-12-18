@@ -69,7 +69,9 @@ Docker images are published to Docker Hub and GHCR for `linux/amd64` and
 | `nightly` | The separate nightly workflow |
 
 GitHub Releases contain standalone Host and Worker binaries for Linux x64/ARM64,
-Windows x64, and macOS x64/ARM64. Torrentarr does not publish to PyPI.
+Windows x64, and macOS x64/ARM64. Install the matching Host and Worker pair. The separate
+`Torrentarr.WebUI` is a source-built WebUI-only mode, not a GitHub Release asset;
+it does not supervise Arr workers or apply Host binaries. Torrentarr does not publish to PyPI.
 
 The weekly workflow runs Monday at 06:00 UTC and can also be dispatched manually.
 It merges eligible green Dependabot PRs and dispatches a build release when the

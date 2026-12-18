@@ -16,6 +16,7 @@ using Microsoft.OpenApi;
 using Serilog;
 using Serilog.Core;
 using Serilog.Events;
+using System.Reflection;
 using System.Security.Claims;
 using System.Security.Cryptography;
 
@@ -31,6 +32,22 @@ catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
 {
     Console.Error.WriteLine($"Unable to create the Torrentarr log directory: {ex.Message}");
     return 1;
+}
+
+// Host and standalone each publish worker configuration and migrate SQLite; only one can own this data directory.
+using var ownership = AcquireDataOwnership();
+if (ownership == null && ConfigurationLoader.TestConfigPathOverride == null) return 1;
+
+static IDisposable? AcquireDataOwnership()
+{
+    // TestServer fixtures can intentionally open multiple in-process applications on one temporary directory.
+    if (ConfigurationLoader.TestConfigPathOverride != null) return null;
+    try { return HostConfigOwnership.Acquire(ConfigurationLoader.GetDefaultConfigPath()); }
+    catch (ConfigurationBusyException ex)
+    {
+        Console.Error.WriteLine(ex.Message);
+        return null;
+    }
 }
 
 // Mutable level switch — lets /web/loglevel change the level at runtime
@@ -100,8 +117,6 @@ builder.Services.AddDbContext<TorrentarrDbContext>(options =>
     options.UseSqlite($"Data Source={dbPath}");
 });
 
-if (File.Exists(ConfigurationLoader.GetDefaultConfigPath() + ".rename.json"))
-    HostConfigOwnership.RequireStandaloneOwnership(ConfigurationLoader.GetDefaultConfigPath());
 await InstanceRenamePersistence.RecoverAsync(ConfigurationLoader.GetDefaultConfigPath(), dbPath);
 
 // Add Configuration Loader — load once and use for both DI and OIDC registration
@@ -123,7 +138,6 @@ catch (Exception ex)
 }
 if (string.IsNullOrEmpty(configForDI.WebUI.Token))
 {
-    using var ownership = HostConfigOwnership.Acquire(configLoader.ConfigPath);
     var tokenBytes = new byte[32];
     RandomNumberGenerator.Fill(tokenBytes);
     configForDI.WebUI.Token = Convert.ToBase64String(tokenBytes);
@@ -168,7 +182,8 @@ builder.Services.AddSingleton<IOperationalIssueReporter>(sp => sp.GetRequiredSer
 builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueReporter>());
 builder.Services.AddSingleton<SharedFileFilterService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<SharedFileFilterService>());
-builder.Services.AddHostedService<OperationalIssueMonitor>();
+builder.Services.AddSingleton<OperationalIssueMonitor>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueMonitor>());
 builder.Services.AddSingleton<ITorrentClientFactory, QBittorrentTorrentClientFactory>();
 builder.Services.AddSingleton<QBittorrentConnectionManager>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<QBittorrentConnectionManager>());
@@ -316,10 +331,10 @@ app.UseWebUIAccessControl();
 app.UseConfigPublication(ConfigurationLoader.GetDefaultConfigPath());
 
 app.MapOperationalIssueEndpoints("/web");
-app.MapTorrentTagMigrationEndpoints("/web", standalone: true);
+app.MapTorrentTagMigrationEndpoints("/web");
 app.MapConfigurationRenameEndpoints("/web");
 app.MapOperationalIssueEndpoints("/api");
-app.MapTorrentTagMigrationEndpoints("/api", standalone: true);
+app.MapTorrentTagMigrationEndpoints("/api");
 app.MapConfigurationRenameEndpoints("/api");
 app.MapIssueAlertTest("/web");
 
@@ -429,32 +444,20 @@ app.MapGet("/web/loglevel", (LoggingLevelSwitch ls) =>
 });
 
 // Status endpoint
-app.MapGet("/web/status", async (TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry, CancellationToken ct) =>
-{
-    await registry.EnsureAllConnectedAsync(config.GetAllTorrentClients(), ct);
-    var movieCount = await db.Movies.CountAsync();
-    var episodeCount = await db.Episodes.CountAsync();
-    var torrentCount = await db.TorrentLibrary.CountAsync();
-
-    return Results.Ok(new
+app.MapGet("/web/status", async (TorrentarrDbContext db, TorrentarrConfig config, QBittorrentConnectionManager manager, CancellationToken ct) =>
+    Results.Ok(new
     {
-        qbitInstances = await TorrentClientApiBuilder.StatusAsync(config, registry, ct),
-        arrs = config.ArrInstances.Select(kvp => new
-        {
-            category = kvp.Value.Category,
-            name = kvp.Key,
-            type = kvp.Value.Type,
-            alive = true
-        }).ToList(),
+        qbitInstances = TorrentClientApiBuilder.Status(config, manager),
+        arrs = TorrentClientApiBuilder.ArrStatus(config).ToList(),
+        workerSupervisionSupported = false,
         ready = true,
         stats = new
         {
-            movieCount,
-            episodeCount,
-            torrentCount
+            movieCount = await db.Movies.CountAsync(ct),
+            episodeCount = await db.Episodes.CountAsync(ct),
+            torrentCount = await db.TorrentLibrary.CountAsync(ct)
         }
-    });
-});
+    }));
 
 // Movies endpoint - get all movies with pagination
 app.MapGet("/web/movies", async (TorrentarrDbContext db, int? page, int? pageSize) =>
@@ -729,7 +732,7 @@ Delegate saveConfig = async (HttpContext ctx, TorrentarrConfig config, Configura
                 changes.Where(p => p.Value is Newtonsoft.Json.Linq.JArray).Select(p => p.Key)) is { } migrationError)
             return Results.BadRequest(new { error = migrationError });
         if (renames?.HasValues == true)
-            return ConfigurationRenameEndpoints.Queue(loader, config, updatedConfig, renames, scopes, jobs, ctx.Request.PathBase + (ctx.Request.Path.StartsWithSegments("/api") ? "/api" : "/web"), standalone: true);
+            return ConfigurationRenameEndpoints.Queue(loader, config, updatedConfig, renames, scopes, jobs, ctx.Request.PathBase + (ctx.Request.Path.StartsWithSegments("/api") ? "/api" : "/web"));
         var applied = false;
         await InstanceRenamePersistence.SaveAsync(config, updatedConfig, null,
             loader, db, reloader.ConfigPath, publish: () =>
@@ -1055,27 +1058,8 @@ app.MapGet("/web/logs/{name}/stream", async (string name, HttpContext ctx) =>
 app.MapGet("/web/config/schema", () => Results.Ok(ConfigSchemaBuilder.Build()));
 app.MapGet("/api/config/schema", () => Results.Ok(ConfigSchemaBuilder.Build()));
 
-app.MapGet("/web/torrent-clients", async (ITorrentClientRegistry registry, TorrentarrConfig cfg) =>
-{
-    var clients = new List<object>();
-    foreach (var (id, clientCfg) in cfg.GetAllTorrentClients())
-    {
-        var client = registry.GetClient(id);
-        string? version = null;
-        if (client != null) { try { version = await client.GetVersionAsync(); } catch { } }
-        clients.Add(new
-        {
-            id,
-            QbitInstance = id,
-            type = clientCfg.Type,
-            connected = client != null && !string.IsNullOrWhiteSpace(version),
-            version,
-            capabilities = client?.Capabilities ?? TorrentClientCapabilities.None,
-            managedCategories = clientCfg.ManagedCategories
-        });
-    }
-    return Results.Ok(clients);
-});
+app.MapGet("/web/torrent-clients", (QBittorrentConnectionManager manager, TorrentarrConfig cfg) =>
+    Results.Ok(TorrentClientApiBuilder.Clients(cfg, manager).ToList()));
 foreach (var prefix in new[] { "/web", "/api" })
 {
     app.MapPost(prefix + "/torrent-clients/{id}/reconnect", async (string id, TorrentarrConfig cfg,
@@ -1092,8 +1076,8 @@ foreach (var prefix in new[] { "/web", "/api" })
             : Results.Json(new { id, connected = false, error }, statusCode: StatusCodes.Status503ServiceUnavailable);
     });
 }
-app.MapTorrentMaintenanceEndpoints("/web", standalone: true);
-app.MapTorrentMaintenanceEndpoints("/api", standalone: true);
+app.MapTorrentMaintenanceEndpoints("/web");
+app.MapTorrentMaintenanceEndpoints("/api");
 
 app.MapQbitOverviewEndpoints();
 
@@ -1273,21 +1257,11 @@ app.MapPost("/web/arr/test-connection", async (HttpContext ctx, TorrentarrConfig
 
         var uri = body.Uri;
         var apiKey = body.ApiKey;
-        var skipTls = body.SkipTlsVerify ?? false;
-
-        // When instanceKey is provided, load URI and APIKey from config (e.g. when API key is redacted in UI)
-        if (!string.IsNullOrEmpty(body.InstanceKey))
-        {
-            if (string.IsNullOrEmpty(body.ArrType))
-                return Results.BadRequest(new { success = false, message = "Missing required field: arrType" });
-
-            if (!config.ArrInstances.TryGetValue(body.InstanceKey, out var arrCfg))
-                return Results.Ok(new { success = false, message = "Instance not found or missing URI/APIKey in config" });
-
-            uri = body.Uri ?? arrCfg.URI;
-            apiKey = arrCfg.APIKey;
-            skipTls = body.SkipTlsVerify ?? arrCfg.SkipTLSVerify;
-        }
+        var skipTlsVerify = body.SkipTlsVerify;
+        if (ArrConnectionTestCredentials.Resolve(config, body.InstanceKey, body.ArrType,
+                ref uri, ref apiKey, ref skipTlsVerify) is { } credentialError)
+            return Results.Ok(new { success = false, message = credentialError });
+        var skipTls = skipTlsVerify ?? false;
 
         if (string.IsNullOrEmpty(body.ArrType) || string.IsNullOrEmpty(uri) || string.IsNullOrEmpty(apiKey))
             return Results.Ok(new { success = false, message = "Missing required fields: arrType, uri, or apiKey" });
@@ -1306,22 +1280,22 @@ app.MapPost("/web/arr/test-connection", async (HttpContext ctx, TorrentarrConfig
         switch (arrType)
         {
             case "radarr":
-                var radarr = new RadarrClient(uri, apiKey, skipTls);
+                var radarr = new RadarrClient(uri, apiKey, skipTls, followRedirects: false);
                 getSystemInfo = () => radarr.GetSystemInfoAsync();
                 getProfiles = () => radarr.GetQualityProfilesAsync();
                 break;
             case "sonarr":
-                var sonarr = new SonarrClient(uri, apiKey, skipTls);
+                var sonarr = new SonarrClient(uri, apiKey, skipTls, followRedirects: false);
                 getSystemInfo = () => sonarr.GetSystemInfoAsync();
                 getProfiles = () => sonarr.GetQualityProfilesAsync();
                 break;
             case "lidarr":
-                var lidarr = new LidarrClient(uri, apiKey, skipTls);
+                var lidarr = new LidarrClient(uri, apiKey, skipTls, followRedirects: false);
                 getSystemInfo = () => lidarr.GetSystemInfoAsync();
                 getProfiles = () => lidarr.GetQualityProfilesAsync();
                 break;
             case "readarr":
-                var readarr = new ReadarrClient(uri, apiKey, skipTls);
+                var readarr = new ReadarrClient(uri, apiKey, skipTls, followRedirects: false);
                 getSystemInfo = () => readarr.GetSystemInfoAsync();
                 getProfiles = () => readarr.GetQualityProfilesAsync();
                 break;
@@ -1511,7 +1485,8 @@ app.MapGet("/web/meta", (TorrentarrConfig cfg) =>
 {
     return Results.Ok(new
     {
-        current_version = "1.0.0",
+        current_version = typeof(Program).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion
+            ?? typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "0.0.0",
         latest_version = (string?)null,
         update_available = false,
         changelog = (string?)null,

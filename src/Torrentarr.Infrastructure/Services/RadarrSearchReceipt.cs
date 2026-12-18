@@ -3,6 +3,7 @@ using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Http;
@@ -51,12 +52,45 @@ public static class RadarrSearchReceipt
         return matches is [var match] && !match.Confirmed && await MaintenancePersistence.FinishClaimAsync(db, match.Key, match.Data, null);
     }
 
+    internal static string CanonicalEndpoint(string endpoint)
+    {
+        var raw = endpoint.TrimEnd('/');
+        return Uri.TryCreate(raw, UriKind.Absolute, out var uri)
+            ? uri.GetComponents(UriComponents.AbsoluteUri, UriFormat.UriEscaped).TrimEnd('/') : raw;
+    }
+
+    private static IEnumerable<KeyValuePair<string, ArrInstanceConfig>> EndpointSections(TorrentarrConfig config, ArrInstanceConfig arr)
+    {
+        if (!arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(arr.URI)) return [];
+        var endpoint = CanonicalEndpoint(arr.URI);
+        return config.ArrInstances.Where(pair => pair.Value.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
+            && !string.IsNullOrWhiteSpace(pair.Value.URI) && CanonicalEndpoint(pair.Value.URI) == endpoint);
+    }
+
+    internal static string[] ManagedAliases(TorrentarrConfig config, ArrInstanceConfig arr) =>
+        EndpointSections(config, arr).Where(pair => pair.Value.Managed)
+            .OrderBy(pair => pair.Value.ProcessingOnly).ThenBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(pair => pair.Key).ToArray();
+
+    internal static string[] ProfileAliases(TorrentarrConfig config, ArrInstanceConfig arr) =>
+        EndpointSections(config, arr).Select(pair => pair.Key).ToArray();
+
+    internal static OperationalIssueReport AliasIssue(string instance, string primary) => new(
+        "radarr.shared-endpoint", "automation", "Radarr search and profile writes held for an alias",
+        $"Only the primary managed section ({DiagnosticText.Safe(primary)}) may write searches and profiles to this Radarr endpoint.",
+        "Catalog reads remain available. Reconcile any saved profiles or prior command holds under their owning section before changing which section is primary.",
+        ArrInstance: instance, Target: "config");
+
+    internal static Task<bool> HasAliasProfileAsync(TorrentarrDbContext db, string instance, string[] aliases,
+        int[] movieIds, CancellationToken ct) =>
+        aliases.Length < 2 || movieIds.Length == 0 ? Task.FromResult(false)
+            : db.Movies.AnyAsync(movie => movie.ArrInstance != instance && aliases.Contains(movie.ArrInstance)
+                && movie.OriginalProfileId != null && movieIds.Contains(movie.ArrId), ct);
+
     internal static async Task<bool> SubmitAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig config,
         RadarrClient client, int movieId, CancellationToken ct)
     {
-        var rawUri = config.URI.TrimEnd('/');
-        var canonicalUri = Uri.TryCreate(rawUri, UriKind.Absolute, out var uri)
-            ? uri.GetComponents(UriComponents.AbsoluteUri, UriFormat.UriEscaped).TrimEnd('/') : rawUri;
+        var canonicalUri = CanonicalEndpoint(config.URI);
         var canonicalHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonicalUri)));
         var key = MaintenancePersistence.Key(instance, $"V2-{canonicalHash}:{movieId}", Kind);
         async Task<string?> ReadAsync() => await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
@@ -84,6 +118,17 @@ public static class RadarrSearchReceipt
         }
         if (stored == null)
         {
+            // A previously managed alias may still own the external command; do not migrate
+            // that receipt to a different catalog/profile owner or start another command.
+            var scope = instance.ToUpperInvariant() + "|";
+            var currentSuffix = $"|V2-{canonicalHash}:{movieId}|{Kind}";
+            var rawLegacySuffix = $"|{ArrActivityTracking.ServerKey(config)}:{movieId}|{Kind}";
+            var canonicalLegacySuffix = $"|{canonicalHash}:{movieId}|{Kind}";
+            if (await db.MaintenanceState.AsNoTracking().AnyAsync(row => !row.Key.StartsWith(scope)
+                && (row.Key.EndsWith(currentSuffix) || row.Key.EndsWith(rawLegacySuffix)
+                    || row.Key.EndsWith(canonicalLegacySuffix)), ct))
+                throw new RadarrSearchSubmissionUnknownException(previouslyHeld: true);
+
             var candidate = JsonConvert.SerializeObject(new Claim(RadarrClient.NewSearchReceipt()));
             ownsNewClaim = await SqliteWriteRetry.RunAsync(db, "claim Radarr search",
                 token => db.Database.ExecuteSqlInterpolatedAsync(

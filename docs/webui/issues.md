@@ -15,7 +15,18 @@ Replacement-search details are saved before blocklisting. After a restart or unc
 
 Maintenance execution failures are reported once for the selected set of clients. An aggregate failure does not identify which client failed. Open **Maintenance → Recent Runs** for action errors; a successful retry with the same client selection closes the issue. An unrelated successful run does not clear it.
 
+When Torrentarr automatically rechecks maintenance file or tracker-list evidence, the issue shows whether the check is running, waiting to retry, or blocked because the client could not be inspected. Retry times show when another check becomes eligible, not a completion estimate. A recovered issue shows verification only when the background check confirmed it. Some Arr or tracker errors show an observed upstream blocker without claiming an automatic retry is running or scheduled. This status doesn't modify torrents or override protection.
+
+Expand an issue and select **Load repair history** to see completed checks and
+verified resolutions. These entries are kept for up to 30 days and survive
+restart or a recurrence of the same issue. An interrupted or unverified check
+is never recorded as a successful repair.
+
 **Issue history unavailable** means SQLite could not be read, not that the application is healthy. Each process retains up to 100 pending issue updates and retries persistence. Pending worker reports are also carried in worker heartbeats. A crash during a database outage can lose pending history. Safety checks do not depend on issue reporting succeeding.
+
+The Issues page does not query torrent clients for names or categories. It shows
+the last known local details when available and keeps the issue visible when
+those details are unknown.
 
 Routine activity, intentional pauses, disabled features, and a full search-command queue are not issues. Existing logs retain full exception details. The Issues view contains plain-language descriptions without credentials or raw upstream responses. Issue reporting does not send external notifications or perform repairs.
 

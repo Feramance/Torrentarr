@@ -33,21 +33,15 @@ public class DatabaseRestartWatchdogService : BackgroundService
             var restartRequest = _coordinator.GetRestartRequest();
             try
             {
-                var statuses = await _arrWorkers.GetProcessStatusAsync();
                 if (restartRequest.Requested)
                 {
+                    var statuses = await _arrWorkers.GetProcessStatusAsync();
                     _logger.LogCritical("Database restart signal detected — restarting all workers for coordinated recovery");
                     foreach (var status in statuses.Values)
                         await _arrWorkers.RestartProcessAsync(status.Name);
                     await _qbitCategoryWorkers.RestartAllCategoriesAsync();
                     _coordinator.ClearRestartRequest(restartRequest.Version);
                 }
-                else
-                {
-                    foreach (var status in statuses.Values.Where(s => s.RestartRequested))
-                        await _arrWorkers.RestartProcessAsync(status.Name);
-                }
-
             }
             catch (Exception ex)
             {

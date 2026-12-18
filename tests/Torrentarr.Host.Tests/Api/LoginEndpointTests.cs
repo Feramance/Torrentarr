@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace Torrentarr.Host.Tests.Api;
@@ -44,6 +45,44 @@ public class LoginEndpointTests : IClassFixture<LocalAuthWebApplicationFactory>
         response.Headers.Should().Contain(h => h.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase));
         var body = await response.Content.ReadFromJsonAsync<JsonElement>();
         body.GetProperty("success").GetBoolean().Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task LocalLoginAndCachedMetaDoNotWaitForReleaseFetch()
+    {
+        await using var factory = new LocalAuthWebApplicationFactory();
+        factory.SetConfigEnv();
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        var updater = factory.Services.GetRequiredService<UpdateService>();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<Newtonsoft.Json.Linq.JObject?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        updater.ReleaseFetcher = (_, _, token) =>
+        {
+            entered.TrySetResult();
+            return release.Task.WaitAsync(token);
+        };
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        try
+        {
+            using var meta = await client.GetAsync("/web/meta", timeout.Token);
+            meta.EnsureSuccessStatusCode();
+            await entered.Task.WaitAsync(timeout.Token);
+            var anonymous = await client.GetFromJsonAsync<JsonElement>("/web/session", timeout.Token);
+            anonymous.GetProperty("auth_required").GetBoolean().Should().BeTrue();
+            anonymous.GetProperty("local_auth_enabled").GetBoolean().Should().BeTrue();
+            anonymous.GetProperty("authenticated").GetBoolean().Should().BeFalse();
+            using var login = await client.PostAsJsonAsync("/web/login", new
+            {
+                username = LocalAuthWebApplicationFactory.TestUsername,
+                password = LocalAuthWebApplicationFactory.TestPassword
+            }, timeout.Token);
+            login.EnsureSuccessStatusCode();
+            var session = await client.GetFromJsonAsync<JsonElement>("/web/session", timeout.Token);
+            session.GetProperty("cookieAuthenticated").GetBoolean().Should().BeTrue();
+            session.GetProperty("csrfToken").GetString().Should().NotBeNullOrWhiteSpace();
+            release.Task.IsCompleted.Should().BeFalse();
+        }
+        finally { release.TrySetResult(new Newtonsoft.Json.Linq.JObject { ["tag_name"] = "v7.1.0-1" }); }
     }
 
     [Fact]

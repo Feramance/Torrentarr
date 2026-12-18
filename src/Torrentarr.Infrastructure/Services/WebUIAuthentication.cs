@@ -288,13 +288,24 @@ public static class WebUIAuthentication
 
     public static void MapWebUIAuthentication(this IEndpointRouteBuilder app)
     {
-        app.MapGet("/web/session", (HttpContext context, IAntiforgery antiforgery) =>
+        app.MapGet("/web/session", (HttpContext context, IAntiforgery antiforgery, TorrentarrConfig config) =>
         {
             var authenticated = context.User.Identity?.IsAuthenticated == true;
-            var csrfToken = authenticated && context.User.Identity?.AuthenticationType != "Bearer"
-                ? antiforgery.GetAndStoreTokens(context).RequestToken : null;
+            var cookieAuthenticated = authenticated && context.User.Identity?.AuthenticationType != "Bearer";
+            var csrfToken = cookieAuthenticated ? antiforgery.GetAndStoreTokens(context).RequestToken : null;
+            var web = config.WebUI;
             context.Response.Headers.CacheControl = "no-store";
-            return Results.Ok(new { authenticated, csrfToken });
+            return Results.Ok(new
+            {
+                authenticated,
+                cookieAuthenticated,
+                csrfToken,
+                auth_required = !web.AuthDisabled,
+                local_auth_enabled = web.LocalAuthEnabled,
+                oidc_enabled = web.OIDCEnabled,
+                setup_required = !web.AuthDisabled && web.LocalAuthEnabled && string.IsNullOrEmpty(web.PasswordHash),
+                url_base = UrlBaseHelper.NormalizeUrlBase(web.UrlBase)
+            });
         });
 
         app.MapGet("/web/token", ApiTokenResponse);

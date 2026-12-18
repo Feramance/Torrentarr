@@ -1053,13 +1053,69 @@ public sealed class FreeSpaceReviewTests : IDisposable
         (resume ? result.Resumed : result.Paused).Should().Be(accepted ? 1 : 0);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FreeSpace_RefreshesBudgetAndIdentityBeforeDispatch(bool remounted)
+    {
+        var torrent = new TorrentInfo { Hash = "waiting", State = "stoppedDL", Category = "movies", AmountLeft = 40 };
+        var client = Client("one", true, torrent);
+        var readings = 0;
+        var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, new(), read: _ =>
+        {
+            var first = ++readings == 1;
+            return new(!first && remounted ? "other-disk" : "diagnostic-disk", 1000, first || remounted ? 100 : 30);
+        });
+
+        (await service.ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(0);
+        client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Never);
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
+        readings.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task FreeSpace_UsesLowestAvailableSampleFromSharedMonitorPaths()
+    {
+        var torrent = new TorrentInfo { Hash = "waiting", State = "stoppedDL", Category = "movies", AmountLeft = 40 };
+        Client("roomy", true);
+        var client = Client("limited", true, torrent);
+        var constrained = Path.Combine(Path.GetTempPath(), "fixture-constrained");
+        _config.TorrentClients["limited"].FreeSpace[0].Path = constrained;
+        torrent.SavePath = constrained;
+        var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, new(),
+            read: path => new("diagnostic-disk", 1000, path == constrained ? 30 : 100));
+
+        (await service.ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(0);
+        client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FreeSpace_OnlyFallsBackToParentForConfirmedMissingSavePaths(bool denied)
+    {
+        var torrent = new TorrentInfo { Hash = "waiting", State = "stoppedDL", Category = "movies", AmountLeft = 40 };
+        var client = Client("one", true, torrent);
+        torrent.SavePath = Path.Combine(Path.GetTempPath(), "fixture-probe");
+        var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, new(), identify: path =>
+        {
+            if (path == torrent.SavePath)
+                throw denied ? new UnauthorizedAccessException("fixture denied") : new DirectoryNotFoundException("fixture absent");
+            return "diagnostic-disk";
+        });
+
+        (await service.ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(denied ? 0 : 1);
+        client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), denied ? Times.Never() : Times.Once());
+    }
+
     private sealed class DiagnosticService(ILogger<FreeSpaceService> logger, TorrentarrConfig config,
         ITorrentClientRegistry registry, TorrentarrDbContext db, FreeSpaceObservations observations,
-        Torrentarr.Core.Services.ISeedingService? seeding = null)
+        Torrentarr.Core.Services.ISeedingService? seeding = null, Func<string, FreeSpaceService.StorageSpace>? read = null,
+        Func<string, string>? identify = null)
         : FreeSpaceService(logger, config, registry, db, observations, seeding: seeding)
     {
-        protected override string IdentifyStorage(string path) => "diagnostic-disk";
-        protected override StorageSpace ReadSpace(string path) => new("diagnostic-disk", 1000, 100);
+        protected override string IdentifyStorage(string path) => identify?.Invoke(path) ?? "diagnostic-disk";
+        protected override StorageSpace ReadSpace(string path) => read?.Invoke(path) ?? new("diagnostic-disk", 1000, 100);
     }
 
     private sealed class DiagnosticLogger : ILogger<FreeSpaceService>

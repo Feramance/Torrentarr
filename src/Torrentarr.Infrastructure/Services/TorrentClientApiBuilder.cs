@@ -6,29 +6,71 @@ namespace Torrentarr.Infrastructure.Services;
 
 public static class TorrentClientApiBuilder
 {
-    public static async Task<Dictionary<string, object>> StatusAsync(TorrentarrConfig config, ITorrentClientRegistry registry, CancellationToken ct = default)
+    public static Dictionary<string, object> Status(TorrentarrConfig config, QBittorrentConnectionManager manager)
     {
-        var instances = new Dictionary<string, object>();
-        foreach (var (id, cfg) in config.GetAllTorrentClients())
+        var observations = manager.GetConnectionInfo();
+        return config.GetAllTorrentClients().ToDictionary(pair => pair.Key, pair =>
         {
-            var client = registry.GetClient(id);
-            var alive = !cfg.Disabled && !string.IsNullOrWhiteSpace(cfg.Host) && cfg.Host != "CHANGE_ME" && client != null;
-            string? version = null;
-            if (alive)
+            var cfg = pair.Value;
+            var configured = !string.IsNullOrWhiteSpace(cfg.Host) && cfg.Host != "CHANGE_ME";
+            var observation = observations.GetValueOrDefault(pair.Key);
+            var alive = configured && !cfg.Disabled && observation?.ObservedAt != null;
+            return (object)new
             {
-                try
-                {
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    timeout.CancelAfter(TimeSpan.FromSeconds(5));
-                    version = await client!.GetVersionAsync(timeout.Token);
-                    alive = !string.IsNullOrWhiteSpace(version);
-                }
-                catch (Exception) when (!ct.IsCancellationRequested) { alive = false; }
-            }
-            instances[id] = new { alive, host = cfg.Host, port = cfg.Port, version, scanIntervalSeconds = cfg.TorrentScanIntervalSeconds };
-        }
-        return instances;
+                configured,
+                alive,
+                health = cfg.Disabled ? "disabled" : !configured ? "unconfigured" : alive ? "observed" : "unknown",
+                host = cfg.Host,
+                port = cfg.Port,
+                version = alive ? observation?.Version : null,
+                observedAt = alive ? observation?.ObservedAt : null,
+                scanIntervalSeconds = cfg.TorrentScanIntervalSeconds
+            };
+        }, StringComparer.OrdinalIgnoreCase);
     }
+
+    public static IEnumerable<object> Clients(TorrentarrConfig config, QBittorrentConnectionManager manager)
+    {
+        var observations = manager.GetConnectionInfo();
+        return config.GetAllTorrentClients().Select(pair =>
+        {
+            var observation = observations.GetValueOrDefault(pair.Key);
+            var configured = !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME";
+            var connected = configured && !pair.Value.Disabled && observation?.ObservedAt != null;
+            return new
+            {
+                id = pair.Key,
+                QbitInstance = pair.Key,
+                type = pair.Value.Type,
+                configured,
+                connected,
+                health = pair.Value.Disabled ? "disabled" : !configured ? "unconfigured" : connected ? "observed" : "unknown",
+                version = connected ? observation?.Version : null,
+                observedAt = connected ? observation?.ObservedAt : null,
+                capabilities = observation?.Capabilities ?? TorrentClientCapabilities.None,
+                managedCategories = pair.Value.ManagedCategories
+            };
+        });
+    }
+
+    public static IEnumerable<object> ArrStatus(TorrentarrConfig config, IReadOnlyDictionary<string, ProcessStatus>? workers = null)
+        => config.ArrInstances.Select(pair =>
+        {
+            var configured = !string.IsNullOrWhiteSpace(pair.Value.URI) && pair.Value.URI != "CHANGE_ME";
+            var worker = workers?.GetValueOrDefault(pair.Key);
+            return new
+            {
+                category = pair.Value.Category,
+                name = pair.Key,
+                type = pair.Value.Type,
+                configured,
+                alive = worker is { IsAlive: true, LastHeartbeat: not null },
+                observedAt = worker?.LastHeartbeat,
+                health = !configured ? "unconfigured" : !pair.Value.Managed ? "unmanaged" : workers == null ? "unknown"
+                    : worker is { Status: "Stopped" or "Backoff" } ? "stopped"
+                    : worker?.LastHeartbeat == null ? "unknown" : worker.IsAlive ? "observed" : "unhealthy"
+            };
+        });
 
     public static async Task<List<object>> CategoriesAsync(TorrentarrConfig config, ITorrentClientRegistry registry, bool extendedPolicy = false, CancellationToken ct = default, TorrentStatisticsSnapshots? snapshots = null)
     {

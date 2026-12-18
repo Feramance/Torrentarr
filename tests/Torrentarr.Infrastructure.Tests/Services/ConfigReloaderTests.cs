@@ -296,7 +296,7 @@ public sealed class ConfigReloaderTests : IDisposable
         var revision = reloader.Revision;
         using var process = Process.GetCurrentProcess();
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Moq.Mock.Of<IMediaValidationService>(), _ => throw new InvalidOperationException(), reloader);
+            _ => throw new InvalidOperationException(), reloader);
         var processes = (Dictionary<string, Process>)typeof(WorkerProcessSupervisor)
             .GetField("_processes", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(supervisor)!;
         processes["Radarr"] = process;
@@ -334,7 +334,7 @@ public sealed class ConfigReloaderTests : IDisposable
         host.Apply(config).Should().BeTrue();
         var launches = new List<ProcessStartInfo>();
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), name =>
+            name =>
             {
                 var info = new ProcessStartInfo("/bin/sh")
                 { ArgumentList = { "-c", "read command", "--status-path", Path.Combine(_tempDir, name + ".json") }, UseShellExecute = false, RedirectStandardInput = true };

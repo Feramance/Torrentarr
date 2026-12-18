@@ -367,7 +367,6 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         throw;
                     }
                     movedPaths.Add((source, destination));
-                    RemoveEmptyParents(Path.GetDirectoryName(source), cfg);
                 }
                 ct.ThrowIfCancellationRequested();
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport);
@@ -1213,19 +1212,6 @@ public sealed class SafeDeletionService : ISafeDeletionService
         {
             var safeName = Sanitize(Path.GetFileName(name));
             await File.WriteAllBytesAsync(Path.Combine(root, $"{Sanitize(instanceId)}-{hash}-{safeName}"), bytes, ct);
-        }
-    }
-
-    private void RemoveEmptyParents(string? directory, TorrentClientInstanceConfig cfg)
-    {
-        while (!string.IsNullOrWhiteSpace(directory) && IsConfiguredRoot(directory, cfg))
-        {
-            if (cfg.Maintenance.PathMappings.Any(m => Path.GetFullPath(m.LocalPath).Equals(
-                    Path.GetFullPath(directory), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))) break;
-            if (!Directory.Exists(directory) || Directory.EnumerateFileSystemEntries(directory).Any()) break;
-            var parent = Directory.GetParent(directory)?.FullName;
-            ConfigMutationGuard.AdmitAction(() => Directory.Delete(directory));
-            directory = parent;
         }
     }
 

@@ -201,7 +201,7 @@ try
     // TestServer clones share a fixture config; the existing test override never applies in production.
     using var ownership = ConfigurationLoader.TestConfigPathOverride != null
         ? null : HostConfigOwnership.Acquire(ConfigurationLoader.GetDefaultConfigPath());
-    UpdateService.RecoverUpdateOnStartup();
+    var pendingUpdate = UpdateService.RecoverUpdateOnStartup();
     await InstanceRenamePersistence.RecoverAsync(ConfigurationLoader.GetDefaultConfigPath(), dbPath);
 
     // Load configuration
@@ -342,6 +342,7 @@ try
     // §6.10 / §1.8: update check + auto-update
     builder.Services.AddSingleton<UpdateService>();
     builder.Services.AddHostedService<AutoUpdateBackgroundService>();
+    builder.Services.AddHostedService<FfprobeAutoUpdateService>();
 
     builder.Services.AddSingleton<IPasswordHasher, BCryptPasswordHasher>();
     builder.Services.AddSingleton<OperationalIssueReporter>();
@@ -349,7 +350,8 @@ try
     builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueReporter>());
     builder.Services.AddSingleton<SharedFileFilterService>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<SharedFileFilterService>());
-    builder.Services.AddHostedService<OperationalIssueMonitor>();
+    builder.Services.AddSingleton<OperationalIssueMonitor>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueMonitor>());
     builder.Services.AddHostedService<IssueAlertDispatcher>();
     builder.Services.AddHttpClient();
     builder.Services.AddHttpClient("ArrOpen").ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
@@ -529,7 +531,7 @@ try
 
     app.UseWebUIAccessControl();
 
-    app.UseConfigPublication(ConfigurationLoader.GetDefaultConfigPath(), host: true);
+    app.UseConfigPublication(ConfigurationLoader.GetDefaultConfigPath());
 
     static bool MetaForceAllowed(HttpContext ctx, TorrentarrConfig cfg)
     {
@@ -585,30 +587,8 @@ try
 
     foreach (var prefix in new[] { "/api", "/web" })
     {
-        app.MapGet(prefix + "/torrent-clients", async (ITorrentClientRegistry registry, TorrentarrConfig cfg) =>
-        {
-            var clients = new List<object>();
-            foreach (var (id, clientCfg) in cfg.GetAllTorrentClients())
-            {
-                var client = registry.GetClient(id);
-                string? version = null;
-                if (client != null)
-                {
-                    try { version = await client.GetVersionAsync(); } catch { /* reflected by connection state */ }
-                }
-                clients.Add(new
-                {
-                    id,
-                    QbitInstance = id,
-                    type = clientCfg.Type,
-                    connected = client != null && !string.IsNullOrWhiteSpace(version),
-                    version,
-                    capabilities = client?.Capabilities ?? TorrentClientCapabilities.None,
-                    managedCategories = clientCfg.ManagedCategories
-                });
-            }
-            return Results.Ok(clients);
-        });
+        app.MapGet(prefix + "/torrent-clients", (QBittorrentConnectionManager manager, TorrentarrConfig cfg) =>
+            Results.Ok(TorrentClientApiBuilder.Clients(cfg, manager).ToList()));
         app.MapTorrentMaintenanceEndpoints(prefix);
         app.MapPost(prefix + "/torrent-clients/{id}/reconnect", async (string id, TorrentarrConfig cfg,
             QBittorrentConnectionManager manager, WorkerProcessSupervisor workers, CancellationToken ct) =>
@@ -644,32 +624,25 @@ try
 
     // Web Meta — fetches latest release from GitHub and compares with current version
     // §6.10: GET /web/meta — version info + update state + auth flags (MetaResponse-compatible)
-    app.MapGet("/web/meta", async (HttpContext ctx, UpdateService updater, TorrentarrConfig cfg, int? force) =>
+    app.MapGet("/web/meta", async (HttpContext ctx, UpdateService updater, TorrentarrConfig cfg, IHostApplicationLifetime lifetime, int? force) =>
     {
         var forceRefresh = force.GetValueOrDefault() != 0;
         if (forceRefresh && !MetaForceAllowed(ctx, cfg))
             return Results.Json(new { error = "rate_limited", message = "Too many force refresh requests" }, statusCode: 429);
-        await updater.CheckForUpdateAsync(forceRefresh: forceRefresh);
+        if (forceRefresh) await updater.CheckForUpdateAsync(forceRefresh: true, ctx.RequestAborted);
+        else updater.QueueUpdateCheck(lifetime.ApplicationStopping);
         return Results.Ok(updater.BuildMetaResponse(cfg.WebUI));
     });
 
     // Web Status — matches TypeScript StatusResponse (no extra webui field)
-    app.MapGet("/web/status", async (TorrentarrConfig cfg, ITorrentClientRegistry registry, CancellationToken ct) =>
-    {
-        var qbitInstances = await TorrentClientApiBuilder.StatusAsync(cfg, registry, ct);
-        return Results.Ok(new
+    app.MapGet("/web/status", async (TorrentarrConfig cfg, QBittorrentConnectionManager manager, IProcessOrchestrator workers) =>
+        Results.Ok(new
         {
-            qbitInstances,
-            arrs = cfg.ArrInstances.Select(kvp => new
-            {
-                category = kvp.Value.Category,
-                name = kvp.Key,
-                type = kvp.Value.Type,
-                alive = kvp.Value.URI != "CHANGE_ME"
-            }).ToList(),
+            qbitInstances = TorrentClientApiBuilder.Status(cfg, manager),
+            arrs = TorrentClientApiBuilder.ArrStatus(cfg, await workers.GetProcessStatusAsync()).ToList(),
+            workerSupervisionSupported = true,
             ready = true
-        });
-    });
+        }));
 
     // Web Qbit Categories — full QbitCategory shape
     // Only returns categories that are configured to be monitored:
@@ -1299,31 +1272,24 @@ try
 
     // ==================== /api/* endpoints (Bearer token protected via middleware) ====================
 
-    app.MapGet("/api/meta", async (HttpContext ctx, UpdateService updater, TorrentarrConfig cfg, int? force) =>
+    app.MapGet("/api/meta", async (HttpContext ctx, UpdateService updater, TorrentarrConfig cfg, IHostApplicationLifetime lifetime, int? force) =>
     {
         var forceRefresh = force.GetValueOrDefault() != 0;
         if (forceRefresh && !MetaForceAllowed(ctx, cfg))
             return Results.Json(new { error = "rate_limited", message = "Too many force refresh requests" }, statusCode: 429);
-        await updater.CheckForUpdateAsync(forceRefresh: forceRefresh);
+        if (forceRefresh) await updater.CheckForUpdateAsync(forceRefresh: true, ctx.RequestAborted);
+        else updater.QueueUpdateCheck(lifetime.ApplicationStopping);
         return Results.Ok(updater.BuildMetaResponse());
     });
 
-    app.MapGet("/api/status", async (TorrentarrConfig cfg, ITorrentClientRegistry registry, CancellationToken ct) =>
-    {
-        var qbitInstances = await TorrentClientApiBuilder.StatusAsync(cfg, registry, ct);
-        return Results.Ok(new
+    app.MapGet("/api/status", async (TorrentarrConfig cfg, QBittorrentConnectionManager manager, IProcessOrchestrator workers) =>
+        Results.Ok(new
         {
-            qbitInstances,
-            arrs = cfg.ArrInstances.Select(kvp => new
-            {
-                category = kvp.Value.Category,
-                name = kvp.Key,
-                type = kvp.Value.Type,
-                alive = kvp.Value.URI != "CHANGE_ME"
-            }).ToList(),
+            qbitInstances = TorrentClientApiBuilder.Status(cfg, manager),
+            arrs = TorrentClientApiBuilder.ArrStatus(cfg, await workers.GetProcessStatusAsync()).ToList(),
+            workerSupervisionSupported = true,
             ready = true
-        });
-    });
+        }));
 
     app.MapGet("/api/processes", async (ProcessStateManager stateMgr, TorrentarrConfig cfg, WorkerProcessSupervisor workers, TorrentarrDbContext db) =>
     {
@@ -1737,6 +1703,9 @@ try
     Log.Information("Torrentarr WebUI starting on http://localhost:{Port}", config.WebUI.Port);
     Log.Information("Access the WebUI at: http://localhost:{Port}", config.WebUI.Port);
 
+    if (pendingUpdate != null)
+        app.Lifetime.ApplicationStarted.Register(() => _ = app.Services.GetRequiredService<UpdateService>()
+            .ConfirmAfterStartupAsync(pendingUpdate, app.Services.GetRequiredService<WorkerProcessSupervisor>(), app.Lifetime.ApplicationStopping));
     await app.RunAsync();
 }
 catch (Exception ex)
@@ -1804,21 +1773,11 @@ static async Task<IResult> HandleTestConnection(TestConnectionRequest req, Torre
     {
         var uri = req.Uri;
         var apiKey = req.ApiKey;
-        var skipTls = req.SkipTlsVerify ?? false;
-
-        // When instanceKey is provided, load URI and APIKey from config (e.g. when API key is redacted in UI)
-        if (!string.IsNullOrEmpty(req.InstanceKey))
-        {
-            if (string.IsNullOrEmpty(req.ArrType))
-                return Results.BadRequest(new { success = false, message = "Missing required field: arrType" });
-
-            if (!cfg.ArrInstances.TryGetValue(req.InstanceKey, out var arrCfg))
-                return Results.Ok(new { success = false, message = "Instance not found or missing URI/APIKey in config" });
-
-            uri = req.Uri ?? arrCfg.URI;
-            apiKey = arrCfg.APIKey;
-            skipTls = req.SkipTlsVerify ?? arrCfg.SkipTLSVerify;
-        }
+        var skipTlsVerify = req.SkipTlsVerify;
+        if (ArrConnectionTestCredentials.Resolve(cfg, req.InstanceKey, req.ArrType,
+                ref uri, ref apiKey, ref skipTlsVerify) is { } credentialError)
+            return Results.Ok(new { success = false, message = credentialError });
+        var skipTls = skipTlsVerify ?? false;
 
         if (string.IsNullOrEmpty(req.ArrType) || string.IsNullOrEmpty(uri) || string.IsNullOrEmpty(apiKey))
             return Results.Ok(new { success = false, message = "Missing required fields: arrType, uri, or apiKey" });
@@ -1839,22 +1798,22 @@ static async Task<IResult> HandleTestConnection(TestConnectionRequest req, Torre
         switch (arrType)
         {
             case "radarr":
-                var radarr = new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(uri, apiKey, skipTls);
+                var radarr = new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(uri, apiKey, skipTls, followRedirects: false);
                 getSystemInfo = () => radarr.GetSystemInfoAsync();
                 getProfiles = () => radarr.GetQualityProfilesAsync();
                 break;
             case "sonarr":
-                var sonarr = new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(uri, apiKey, skipTls);
+                var sonarr = new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(uri, apiKey, skipTls, followRedirects: false);
                 getSystemInfo = () => sonarr.GetSystemInfoAsync();
                 getProfiles = () => sonarr.GetQualityProfilesAsync();
                 break;
             case "lidarr":
-                var lidarr = new Torrentarr.Infrastructure.ApiClients.Arr.LidarrClient(uri, apiKey, skipTls);
+                var lidarr = new Torrentarr.Infrastructure.ApiClients.Arr.LidarrClient(uri, apiKey, skipTls, followRedirects: false);
                 getSystemInfo = () => lidarr.GetSystemInfoAsync();
                 getProfiles = () => lidarr.GetQualityProfilesAsync();
                 break;
             case "readarr":
-                var readarr = new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(uri, apiKey, skipTls);
+                var readarr = new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(uri, apiKey, skipTls, followRedirects: false);
                 getSystemInfo = () => readarr.GetSystemInfoAsync();
                 getProfiles = () => readarr.GetQualityProfilesAsync();
                 break;

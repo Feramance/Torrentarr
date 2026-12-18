@@ -81,6 +81,15 @@ export interface ArrInfo {
   name: string;
   type: ArrType;
   alive?: boolean;
+  configured?: boolean;
+  health?:
+    | "unconfigured"
+    | "unmanaged"
+    | "unknown"
+    | "stopped"
+    | "observed"
+    | "unhealthy";
+  observedAt?: string | null;
 }
 
 export interface ArrListResponse {
@@ -103,6 +112,9 @@ export interface QbitInstance {
   host: string;
   port: number;
   version: string | null;
+  configured?: boolean;
+  health?: "disabled" | "unconfigured" | "observed" | "unknown";
+  observedAt?: string | null;
 }
 
 export interface TorrentDistribution {
@@ -153,6 +165,9 @@ export interface LogSearchMatch {
   file: string;
   line: number;
   text: string;
+  start_bytes?: number;
+  end_bytes?: number;
+  inode?: number;
   context_before?: string[];
   context_after?: string[];
 }
@@ -296,6 +311,7 @@ export interface ConfigSchemaResponse {
 export interface StatusResponse {
   qbitInstances: { [instanceName: string]: QbitInstance }; // Multi-instance info
   arrs: ArrInfo[];
+  workerSupervisionSupported?: boolean;
   ready?: boolean;
 }
 
@@ -828,6 +844,8 @@ export interface LogTailPayload {
   start_bytes?: number;
   start_inode?: number;
   start_line?: number;
+  older_bytes?: number | null;
+  line_start_bytes?: number[] | null;
   content: string;
   next_bytes: number;
   size: number;
@@ -861,6 +879,12 @@ export interface LiveConfigurationEvent {
     theme: string;
     viewDensity: string;
     liveArr: boolean;
+  };
+  listener?: {
+    savedHost: string;
+    savedPort: number;
+    proof: string;
+    error?: string | null;
   };
 }
 
@@ -919,6 +943,20 @@ export interface IssueEvidence {
     | null;
 }
 
+export interface OperationalRepairProgress {
+  state: "checking" | "waiting" | "blocked" | "upstream" | "verified";
+  lastAttemptAt?: string | null;
+  nextAttemptAt?: string | null;
+  verifiedAt?: string | null;
+}
+
+export interface OperationalRepairHistoryEntry {
+  startedAt: string;
+  finishedAt: string;
+  outcome: "verified" | "blocked" | "not-verified";
+  detail?: string | null;
+}
+
 export interface OperationalIssue {
   id: number;
   code: string;
@@ -930,6 +968,8 @@ export interface OperationalIssue {
   subjectName?: string | null;
   subjectCategory?: string | null;
   relatedLogStream?: string | null;
+  repairProgress?: OperationalRepairProgress | null;
+  repairHistory?: OperationalRepairHistoryEntry[] | null;
   evidence?: IssueEvidence | null;
   severity: "warning" | "error";
   title: string;

@@ -18,12 +18,12 @@ public partial class SonarrClient : IArrActivityClient
     private readonly string _baseUrl;
     private readonly bool _skipTlsVerify;
 
-    public SonarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false)
+    public SonarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false, bool followRedirects = true)
     {
         _apiKey = apiKey;
         _baseUrl = baseUrl;
         _skipTlsVerify = skipTlsVerify;
-        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify));
+        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify, followRedirects: followRedirects));
     }
 
     /// <summary>

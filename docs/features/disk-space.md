@@ -2,7 +2,7 @@
 
 Free-space monitors belong to each torrent client. One manager reserves capacity
 across clients sharing the same local filesystem, using the largest configured
-reserve for that filesystem. Downloads are considered oldest first. Completed seeders
+reserve for that filesystem. Eligible managed downloads are normally considered oldest first; pending commands and deadline-priority protection work may take precedence. Completed seeders
 are preserved; low space does not authorize deleting protected content.
 
 Checks follow the fastest client scan interval on each shared filesystem. Allowed
@@ -46,9 +46,12 @@ ownership cannot justify optimistic free-space decisions.
 
 ## How it works
 
-For each filesystem the manager budgets current free bytes, the largest reserve,
-and unfinished downloads on reachable clients. It pauses applicable downloads
-when capacity is insufficient. An enabled free-space monitor can resume otherwise
+For each filesystem the manager uses the lowest reported free-space sample among
+its monitor paths, the largest reserve, and unfinished downloads on reachable
+clients. Before resuming, it verifies the torrent still belongs to that
+filesystem and checks for lower free space again. It cannot infer an independent
+quota that the operating system does not report for the configured path.
+It pauses applicable downloads when capacity is insufficient. An enabled free-space monitor can resume otherwise
 eligible incomplete downloads when they fit above the reserve, even if they were
 paused manually. To keep a torrent paused, add the ignored tag
 (`torrentarr-ignored`) or turn off the client's free-space monitor. This manager
@@ -56,7 +59,7 @@ does not resume completed seeders or override a tracker safety hold.
 
 A failed pause rolls back a newly created marker; tagless clients store pause
 markers in SQLite per client/hash. Manual pauses are not tagged as app-owned
-pauses. Unresolved pressure is reported; files are not deleted to satisfy the
+pauses. Reported committed bytes include reachable downloads that consume capacity and pending state changes that can still consume it. A pause acknowledgement alone does not release capacity. Unresolved pressure is reported; files are not deleted to satisfy the
 reserve.
 
 ## Migration

@@ -24,7 +24,7 @@ internal static class TorrentStateCommands
     internal const string ProtectedRecycle = "protected-recycle";
     internal const string Park = "failed-category-move";
     internal const string AutomaticManagement = "automatic-management";
-    internal const string WorkerOwnerVariable = "TORRENTARR_INTERNAL_WORKER_DISPATCH_OWNER";
+    internal const string WorkerOwnerVariable = WorkerHeartbeat.LaunchOwnerVariable;
     private static readonly string? WorkerOwner = Guid.TryParseExact(
         Environment.GetEnvironmentVariable(WorkerOwnerVariable), "N", out var owner) ? owner.ToString("N") : null;
 

@@ -152,6 +152,19 @@ startup checks the installed Host and Worker. It normally restores the previous
 Worker when the previous Host is still installed, or keeps the new pair when
 both replacements completed.
 
+Automatic binary installation requires matching lengths and SHA-256 digests for
+both release assets from GitHub. If a release has no verification metadata,
+download and verify the matching binaries manually. After a successful
+replacement, the updater keeps the previous pair and blocks further automatic
+updates until the new Host starts and each configured Arr Worker reports a
+healthy heartbeat with a configuration revision applied and no restart pending.
+An early startup heartbeat is not enough. If an unavailable client or Arr
+keeps a Worker from applying any configuration revision, the previous pair
+remains available for recovery. A Host with no configured Arr workers only
+needs to finish its own startup. Retention gives you recovery files if the new pair fails to
+start; it does not automatically boot the previous binaries after a startup
+failure.
+
 On Windows, the update helper waits for the old Host and Workers to exit
 before replacing either file. Let the helper finish before restarting the
 Host. If Windows PowerShell cannot compile the helper's file replacement

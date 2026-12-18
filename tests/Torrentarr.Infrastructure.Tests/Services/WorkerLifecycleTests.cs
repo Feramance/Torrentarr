@@ -21,7 +21,7 @@ public class WorkerLifecycleTests
     public async Task StoppedWorker_RetainsStructuredLastObservation()
     {
         var config = Config();
-        using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance, Mock.Of<IMediaValidationService>());
+        using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance);
         var observations = (Dictionary<string, WorkerHeartbeat>)typeof(WorkerProcessSupervisor)
             .GetField("_lastObservations", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(supervisor)!;
         var heartbeat = new WorkerHeartbeat { Instance = "Radarr", SearchesTriggered = 0, ItemsSearched = 12, CategoryCount = 40, DownloadingCount = 3, ObservedAt = DateTimeOffset.UtcNow };
@@ -64,7 +64,7 @@ public class WorkerLifecycleTests
         config.Settings.ProcessRestartDelay = 0;
         config.Settings.MaxProcessRestarts = 2;
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), _ => { Interlocked.Increment(ref attempts); throw new IOException("launch failed"); });
+            _ => { Interlocked.Increment(ref attempts); throw new IOException("launch failed"); });
         var orchestrator = (IProcessOrchestrator)supervisor;
         await orchestrator.StartAsync();
         await WaitUntil(() => Volatile.Read(ref attempts) == 3);
@@ -111,7 +111,7 @@ public class WorkerLifecycleTests
             var ownerPath = Path.Combine(root.FullName, "owner");
             var exitPath = Path.Combine(root.FullName, "exit");
             using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-                Mock.Of<IMediaValidationService>(), _ => new ProcessStartInfo("/bin/sh")
+                _ => new ProcessStartInfo("/bin/sh")
                 {
                     ArgumentList = { "-c", $"printf '%s' \"${TorrentStateCommands.WorkerOwnerVariable}\" > \"$1\"; while [ ! -f \"$2\" ]; do sleep 0.02; done; exit 1", "fixture", ownerPath, exitPath },
                     UseShellExecute = false
@@ -187,7 +187,7 @@ public class WorkerLifecycleTests
         {
             var ownerPath = Path.Combine(root.FullName, "owner");
             using var supervisor = new WorkerProcessSupervisor(Config(), NullLogger<WorkerProcessSupervisor>.Instance,
-                Mock.Of<IMediaValidationService>(), _ => new ProcessStartInfo("/bin/sh")
+                _ => new ProcessStartInfo("/bin/sh")
                 {
                     ArgumentList = { "-c", $$"""printf '%s' "${{TorrentStateCommands.WorkerOwnerVariable}}" > "$1"; read command""", "fixture", ownerPath },
                     UseShellExecute = false,
@@ -243,7 +243,7 @@ public class WorkerLifecycleTests
             throw new IOException("Synthetic delayed receipt recovery");
         });
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), _ => new ProcessStartInfo("/bin/sh")
+            _ => new ProcessStartInfo("/bin/sh")
             {
                 ArgumentList = { "-c", Interlocked.Increment(ref launches) == 1 ? "exit 1" : "read command" },
                 UseShellExecute = false,
@@ -271,7 +271,7 @@ public class WorkerLifecycleTests
         var config = Config();
         config.Apply(config, 2);
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), _ => new ProcessStartInfo("/bin/sh")
+            _ => new ProcessStartInfo("/bin/sh")
             { ArgumentList = { "-c", "read command" }, UseShellExecute = false, RedirectStandardInput = true });
         var orchestrator = (IProcessOrchestrator)supervisor;
         await orchestrator.StartAsync();
@@ -294,7 +294,7 @@ public class WorkerLifecycleTests
         config.Apply(config, 2);
         config.Settings.ProcessRestartDelay = 60;
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), _ => { Interlocked.Increment(ref attempts); throw new IOException("launch failed"); });
+            _ => { Interlocked.Increment(ref attempts); throw new IOException("launch failed"); });
         var orchestrator = (IProcessOrchestrator)supervisor;
         try
         {
@@ -314,7 +314,7 @@ public class WorkerLifecycleTests
         config.Settings.AutoRestartProcesses = false;
         config.Apply(config, 2);
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), _ => { Interlocked.Increment(ref attempts); throw new IOException("launch failed"); });
+            _ => { Interlocked.Increment(ref attempts); throw new IOException("launch failed"); });
         var orchestrator = (IProcessOrchestrator)supervisor;
         try
         {
@@ -335,7 +335,7 @@ public class WorkerLifecycleTests
         var config = Config();
         config.Settings.AutoRestartProcesses = false;
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), _ => { Interlocked.Increment(ref attempts); throw new IOException("launch failed"); });
+            _ => { Interlocked.Increment(ref attempts); throw new IOException("launch failed"); });
         var orchestrator = (IProcessOrchestrator)supervisor;
         try
         {
@@ -355,7 +355,7 @@ public class WorkerLifecycleTests
         config.Settings.ProcessRestartDelay = 1;
         config.Settings.MaxProcessRestarts = 1;
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), _ =>
+            _ =>
             {
                 if (Interlocked.Increment(ref attempts) <= 2) throw new IOException("launch failed");
                 return new ProcessStartInfo("/bin/sh") { ArgumentList = { "-c", "read command" }, UseShellExecute = false, RedirectStandardInput = true };
@@ -379,7 +379,7 @@ public class WorkerLifecycleTests
         var children = new List<int>();
         var config = Config();
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), _ => new ProcessStartInfo("/bin/sh")
+            _ => new ProcessStartInfo("/bin/sh")
             {
                 ArgumentList = { "-c", "read command" },
                 UseShellExecute = false,
@@ -408,7 +408,7 @@ public class WorkerLifecycleTests
         var config = Config();
         config.Settings.AutoRestartProcesses = false;
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), _ => new ProcessStartInfo("/bin/true")
+            _ => new ProcessStartInfo("/bin/true")
             {
                 UseShellExecute = false,
                 RedirectStandardInput = true
@@ -435,7 +435,7 @@ public class WorkerLifecycleTests
         var config = Config();
         config.Settings.ProcessRestartDelay = 1;
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), _ => { Interlocked.Increment(ref attempts); throw new IOException("launch failed"); });
+            _ => { Interlocked.Increment(ref attempts); throw new IOException("launch failed"); });
         var orchestrator = (IProcessOrchestrator)supervisor;
         await orchestrator.StartAsync();
         if (removeInstance)
@@ -457,7 +457,7 @@ public class WorkerLifecycleTests
         config.Settings.ProcessRestartDelay = 0;
         config.Settings.MaxProcessRestarts = 2;
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), _ =>
+            _ =>
             {
                 Interlocked.Increment(ref attempts);
                 return new ProcessStartInfo("/bin/false") { UseShellExecute = false, RedirectStandardInput = true };
@@ -479,7 +479,7 @@ public class WorkerLifecycleTests
         var config = Config();
         config.Apply(config, 2);
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), _ => new ProcessStartInfo("/bin/sh")
+            _ => new ProcessStartInfo("/bin/sh")
             { ArgumentList = { "-c", "read command" }, UseShellExecute = false, RedirectStandardInput = true });
         var orchestrator = (IProcessOrchestrator)supervisor;
         var status = Path.GetTempFileName();
@@ -510,7 +510,7 @@ public class WorkerLifecycleTests
         var config = Config(); config.Settings.AutoRestartProcesses = false;
         var evidence = Path.GetTempFileName(); var status = Path.GetTempFileName();
         using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
-            Mock.Of<IMediaValidationService>(), _ => new ProcessStartInfo("/bin/sh")
+            _ => new ProcessStartInfo("/bin/sh")
             {
                 ArgumentList = { "-c", "read command; printf '%s' \"$command\" > \"$1\"", "worker", evidence },
                 UseShellExecute = false,
@@ -531,6 +531,73 @@ public class WorkerLifecycleTests
             (await supervisor.GetProcessStatusAsync())["Radarr"].IsAlive.Should().BeFalse();
         }
         finally { await orchestrator.StopAsync(); File.Delete(evidence); File.Delete(status); }
+    }
+
+    [SkippableFact]
+    public async Task MissingHeartbeatUsesLastObservationThenExpiresWithoutNewEvidence()
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses Unix child processes.");
+        var config = Config(); config.Settings.AutoRestartProcesses = false;
+        using var root = new DisposableHeartbeatDirectory();
+        var status = Path.Combine(root.Directory.FullName, "status.json");
+        var clock = new HeartbeatClock();
+        using var supervisor = new WorkerProcessSupervisor(config, NullLogger<WorkerProcessSupervisor>.Instance,
+            _ => new ProcessStartInfo("/bin/sh")
+            {
+                ArgumentList = { "-c", "read command", "--status-path", status },
+                UseShellExecute = false,
+                RedirectStandardInput = true
+            })
+        { Clock = clock };
+        var orchestrator = (IProcessOrchestrator)supervisor;
+        try
+        {
+            await orchestrator.StartAsync();
+            var pid = (await supervisor.GetProcessStatusAsync())["Radarr"].ProcessId!.Value;
+            var owners = (Dictionary<Process, string>)typeof(WorkerProcessSupervisor)
+                .GetField("_dispatchOwners", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(supervisor)!;
+            var report = new WorkerHeartbeat
+            {
+                Instance = "Radarr",
+                Pid = pid,
+                LaunchOwner = owners.Single().Value,
+                Heartbeat = DateTimeOffset.UtcNow.AddHours(-1),
+                LoadedConfigRevision = 12,
+                ItemsSearched = 3
+            };
+            var json = System.Text.Json.JsonSerializer.Serialize(report, WorkerHeartbeat.JsonOptions);
+            await File.WriteAllTextAsync(status, json);
+            (await supervisor.GetProcessStatusAsync())["Radarr"].ItemsSearched.Should().Be(3,
+                "a valid launch identity is independent of the worker clock moving backwards");
+
+            File.Delete(status);
+            clock.Elapsed = TimeSpan.FromSeconds(10);
+            await supervisor.MonitorWorkersAsync();
+            var unavailable = (await supervisor.GetProcessStatusAsync())["Radarr"];
+            unavailable.IsAlive.Should().BeTrue();
+            unavailable.ProcessId.Should().Be(pid);
+            unavailable.ItemsSearched.Should().Be(3);
+
+            // Restoring identical evidence must not reset the timeout.
+            await File.WriteAllTextAsync(status, json);
+            clock.Elapsed = TimeSpan.FromSeconds(16);
+            await supervisor.MonitorWorkersAsync();
+            (await supervisor.GetProcessStatusAsync())["Radarr"].IsAlive.Should().BeFalse();
+        }
+        finally { await orchestrator.StopAsync(); }
+    }
+
+    private sealed class HeartbeatClock : TimeProvider
+    {
+        public TimeSpan Elapsed { get; set; }
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Elapsed.Ticks;
+    }
+
+    private sealed class DisposableHeartbeatDirectory : IDisposable
+    {
+        internal DirectoryInfo Directory { get; } = System.IO.Directory.CreateTempSubdirectory("torrentarr-worker-heartbeat-");
+        public void Dispose() => Directory.Delete(recursive: true);
     }
 
     private static TorrentarrConfig Config()

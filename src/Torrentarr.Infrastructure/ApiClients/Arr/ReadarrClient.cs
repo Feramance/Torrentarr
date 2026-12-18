@@ -12,10 +12,10 @@ public partial class ReadarrClient : IArrActivityClient
     private readonly RestClient _client;
     private readonly string _apiKey;
 
-    public ReadarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false)
+    public ReadarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false, bool followRedirects = true)
     {
         _apiKey = apiKey;
-        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify));
+        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify, followRedirects: followRedirects));
     }
 
     public async Task<List<ReadarrAuthor>> GetAuthorsAsync(CancellationToken ct = default)

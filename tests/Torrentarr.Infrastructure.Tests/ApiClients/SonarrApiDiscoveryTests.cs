@@ -85,25 +85,37 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         config.ArrInstances[type] = new() { Category = "media", Type = type, URI = _url, APIKey = _key };
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, config,
-            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), db);
         var added = DateTimeOffset.Parse("2026-11-04T12:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
-        _historyJson = JsonConvert.SerializeObject(new[] { new { id = 99, downloadId = "HASH", eventType, date = added.AddSeconds(1) } });
+        config.QBitInstances["qBit"] = new() { Host = "fixture" };
+        var torrent = new TorrentInfo
+        {
+            Hash = "hash",
+            ClientInstanceId = "qBit",
+            AddedOn = added.ToUnixTimeSeconds(),
+            Category = "media",
+            ContentPath = "/downloads/current"
+        };
+        var client = new Moq.Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var registry = new Moq.Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
+        _historyJson = JsonConvert.SerializeObject(new[] { new { id = 99, downloadId = "HASH", eventType, date = added.AddSeconds(1), data = new { droppedPath = torrent.ContentPath } } });
 
         _queuePage = page => page == 1
             ? """{"page":1,"pageSize":1,"totalRecords":2,"records":[{"id":1,"downloadId":"OTHER"}]}"""
             : """{"page":2,"pageSize":1,"totalRecords":2,"records":[{"id":2,"downloadId":"HASH"}]}""";
-        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added)).Should().BeFalse();
+        (await service.IsImportedAsync(torrent, "media", added)).Should().BeFalse();
         _requests.Should().Contain(request => request.Path.Contains("page=2"));
 
         _queuePage = page => page == 1
             ? """{"page":1,"pageSize":1,"totalRecords":2,"records":[{"id":1,"downloadId":"OTHER"}]}"""
             : """{"page":2,"pageSize":1,"totalRecords":2,"records":[]}""";
-        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added)).Should().BeFalse();
+        (await service.IsImportedAsync(torrent, "media", added)).Should().BeFalse();
 
         _queuePage = _ => """{"page":1,"pageSize":1,"totalRecords":0,"records":[]}""";
-        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added)).Should().BeTrue();
-        (await service.IsImportedAsync(new() { Hash = "hash" }, "media", added.AddSeconds(2))).Should().BeFalse();
+        (await service.IsImportedAsync(torrent, "media", added)).Should().BeTrue();
+        (await service.IsImportedAsync(torrent, "media", added.AddSeconds(2))).Should().BeFalse();
     }
 
     [Theory]

@@ -5539,8 +5539,12 @@ section.maintenance-workspace {
   align-items: center;
   gap: 0.65rem;
 }
-.issue-group > details > summary time {
+.issue-group > details > summary > time {
   margin-left: auto;
+  font-size: 0.85em;
+}
+.issue-repair-status {
+  flex-basis: 100%;
   font-size: 0.85em;
 }
 .issue-details {

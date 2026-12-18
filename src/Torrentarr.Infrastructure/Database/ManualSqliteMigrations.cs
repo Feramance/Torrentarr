@@ -42,6 +42,15 @@ public static class ManualSqliteMigrations
         AddColumnIfMissing(db, "torrentarr_operational_issues", "EvidenceJson", "TEXT");
         AddColumnIfMissing(db, "torrentarr_operational_issues", "DismissedAt", "TEXT");
         db.Database.ExecuteSqlRaw("UPDATE torrentarr_operational_issues SET Category = 'system' WHERE Code = 'shared-file-filter' AND Category = 'configuration'");
+        CreateTableIfMissing(db, "torrentarr_operational_repair_attempts", """
+            CREATE TABLE IF NOT EXISTS torrentarr_operational_repair_attempts (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT, IssueId INTEGER NOT NULL,
+                StartedAt TEXT NOT NULL, FinishedAt TEXT NOT NULL, Outcome TEXT NOT NULL, Detail TEXT,
+                FOREIGN KEY(IssueId) REFERENCES torrentarr_operational_issues(Id) ON DELETE CASCADE
+            );
+            """);
+        db.Database.ExecuteSqlRaw("CREATE UNIQUE INDEX IF NOT EXISTS IX_torrentarr_operational_repair_attempts_IssueId_StartedAt_Outcome ON torrentarr_operational_repair_attempts(IssueId, StartedAt, Outcome)");
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_operational_repair_attempts_FinishedAt ON torrentarr_operational_repair_attempts(FinishedAt)");
         ApplyIssueAlertTriggers(db);
         CreateTableIfMissing(db, "torrentarr_retirement_upload", """
             CREATE TABLE IF NOT EXISTS torrentarr_retirement_upload (

@@ -14,6 +14,8 @@ namespace Torrentarr.Infrastructure.Services;
 public partial class ArrImportService
 {
     private const string MissingQueueOutputPath = "An Arr queue row for this hash has no verifiable full output path.";
+    internal const string VerifiedQueueRoute = "The Arr queue row was matched to its reported download client and hash.";
+    internal const string VerifiedQueueAbsence = "The Arr queue no longer contains this download.";
     private sealed record StalledQueueAction(string Arr, string Server, string Category, long AddedOn,
         string ClientEndpoint, string Client, string Hash, string TorrentCategory, int[] Rows, SearchCandidate[] Candidates, bool Replace, string Stage,
         string? ContentPath = null, bool RequireStall = true, int? InFlightRow = null, int[]? ConfirmedRows = null, Dictionary<int, string>? QueueEvidence = null, string? ActionId = null);
@@ -113,7 +115,7 @@ public partial class ArrImportService
                     throw new IOException("An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.");
                 var confirmed = action.ConfirmedRows ?? [];
                 if (rows.Any(row => !action.QueueEvidence.TryGetValue(row.Id, out var savedRow)
-                        || savedRow != QueueRowEvidence(row) || confirmed.Contains(row.Id))
+                        || !MatchesQueueRowEvidence(row, savedRow) || confirmed.Contains(row.Id))
                     || action.Rows.Except(confirmed).Except(rows.Select(row => row.Id)).Any())
                     throw new IOException("The verified Arr queue rows changed before blocklisting could be confirmed.");
                 if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
@@ -272,8 +274,7 @@ public partial class ArrImportService
                     }
                     if (!_config.IsOperationCurrent()) return;
                     await _issues.ResolveVerifiedAsync(StalledQueueIssue(subject, arr.Category), started,
-                        stillQueued ? "The Arr queue row was matched to its reported download client and hash."
-                            : "The Arr queue no longer contains this download.", ct);
+                        stillQueued ? VerifiedQueueRoute : VerifiedQueueAbsence, ct);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
@@ -295,10 +296,16 @@ public partial class ArrImportService
             && (TorrentProcessor.HasExplicitStalledState(torrent) || TorrentProcessor.AvailabilityIndicatesStall(torrent, arr));
     }
 
-    private static string QueueRowEvidence(ParkingQueueRow row) =>
+    private static string QueueCandidateEvidence(ParkingQueueRow row) =>
         string.Join("|", row.Candidates.Select(candidate => $"{candidate.Type}:{candidate.ArrId}:{candidate.SeriesId}:{candidate.AuthorId}")
-            .Distinct().Order(StringComparer.Ordinal))
-        + (row.VerifiedClientId is { } id && string.IsNullOrWhiteSpace(row.OutputPath) ? $"|download-client:{id}" : "");
+            .Distinct().Order(StringComparer.Ordinal));
+
+    private static string QueueRowEvidence(ParkingQueueRow row) =>
+        QueueCandidateEvidence(row) + (row.VerifiedClientId is { } id ? $"|download-client:{id}" : "");
+
+    // Older receipts carry candidate evidence only. They still need a separately verified exact path.
+    private static bool MatchesQueueRowEvidence(ParkingQueueRow row, string saved) =>
+        QueueRowEvidence(row) == saved || QueuePayloadPath(row.OutputPath) != null && QueueCandidateEvidence(row) == saved;
 
     private static string? QueuePayloadPath(string? path)
     {

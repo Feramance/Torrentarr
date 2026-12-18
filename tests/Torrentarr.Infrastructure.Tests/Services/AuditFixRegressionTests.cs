@@ -1,3 +1,6 @@
+using Moq;
+using Torrentarr.Core.Models;
+using Torrentarr.Core.Interfaces;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -458,20 +461,54 @@ public sealed class AuditFixRegressionTests
         var config = new TorrentarrConfig();
         config.ArrInstances.Clear(); config.ArrInstances["Arr"] = Config("radarr", stub.Url);
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, config, Moq.Mock.Of<Torrentarr.Core.Interfaces.ITorrentClientRegistry>(), db);
         config.ArrInstances["Arr"].Category = "movies";
         var submitted = DateTimeOffset.UtcNow;
         var added = submitted.AddHours(-1);
-        (await service.IsImportedAsync(new() { Hash = "TARGET" }, "movies", submitted)).Should().BeFalse();
+        config.QBitInstances["qBit"] = new() { Host = "fixture" };
+        var torrent = new TorrentInfo
+        {
+            Hash = "TARGET",
+            ClientInstanceId = "qBit",
+            AddedOn = added.ToUnixTimeSeconds(),
+            Category = "movies",
+            ContentPath = "/downloads/current"
+        };
+        var client = new Moq.Mock<ITorrentClient>();
+        var sibling = new Moq.Mock<ITorrentClient>();
+        var registry = new Moq.Mock<ITorrentClientRegistry>();
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
+        (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeFalse();
         stub.ImportHistoryDate = submitted.AddMinutes(-1);
-        (await service.IsImportedAsync(new() { Hash = "TARGET" }, "movies", submitted)).Should().BeFalse();
-        (await service.IsImportedAsync(new() { Hash = "TARGET" }, "movies", added)).Should().BeTrue();
+        (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeFalse();
+        (await service.IsImportedAsync(torrent, "movies", added)).Should().BeTrue();
         stub.ImportHistoryDate = submitted.AddSeconds(1);
         (await service.IsImportedAsync(new() { Hash = "OTHER" }, "movies", submitted)).Should().BeFalse();
         stub.QueuedDownloadId = "target";
-        (await service.IsImportedAsync(new() { Hash = "TARGET" }, "movies", submitted)).Should().BeFalse();
+        (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeFalse();
         stub.QueuedDownloadId = "OTHER";
-        (await service.IsImportedAsync(new() { Hash = "TARGET" }, "movies", submitted)).Should().BeTrue();
+        (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeTrue();
+
+        config.QBitInstances["other"] = new() { Host = "fixture" };
+        (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeFalse("unavailable clients cannot establish ownership");
+        registry.Setup(r => r.GetClient("other")).Returns(sibling.Object);
+        sibling.Setup(c => c.GetTorrentAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new TorrentInfo
+            {
+                Hash = torrent.Hash,
+                ClientInstanceId = "other",
+                AddedOn = torrent.AddedOn,
+                Category = torrent.Category,
+                ContentPath = "/different/client/payload"
+            });
+        (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeFalse("same-hash sibling history cannot confirm this payload");
+        sibling.Setup(c => c.GetTorrentAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>())).ReturnsAsync((TorrentInfo?)null);
+        (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeTrue();
+        stub.ImportDroppedPath = "/different/client/payload";
+        (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeFalse("departed sibling evidence still names another payload");
+        stub.ImportDroppedPath = "";
+        (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeFalse("hash-only history is not attributable");
     }
 
     [Fact]
@@ -617,6 +654,7 @@ public sealed class AuditFixRegressionTests
         public bool ChangeOnSecondRead;
         private int _profileReads;
         public DateTimeOffset? ImportHistoryDate;
+        public string ImportDroppedPath = "/downloads/current";
         public string? QueuedDownloadId;
         public ArrStub(string type)
         {
@@ -674,7 +712,7 @@ public sealed class AuditFixRegressionTests
                     }
                     if (path.EndsWith("/history/since"))
                         body = ImportHistoryDate is { } date
-                            ? JsonSerializer.Serialize(new[] { new { id = 1, downloadId = "TARGET", eventType = "downloadFolderImported", date } })
+                            ? JsonSerializer.Serialize(new[] { new { id = 1, downloadId = "TARGET", eventType = "downloadFolderImported", date, data = new { droppedPath = ImportDroppedPath } } })
                             : "[]";
                     if (path.EndsWith("/queue"))
                     {

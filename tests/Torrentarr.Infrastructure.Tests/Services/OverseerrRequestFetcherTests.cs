@@ -28,7 +28,7 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
                 if (path.EndsWith("/api/v1/request", StringComparison.Ordinal))
                 {
                     return Json("""
-                        {"results":[{"type":"tv","is4k":false,"media":{"tmdbId":99,"tvdbId":123}}]}
+                        {"results":[{"type":"tv","is4k":false,"seasons":[{"seasonNumber":1}],"media":{"tmdbId":99,"tvdbId":123}}]}
                         """);
                 }
                 if (path.EndsWith("/api/v1/tv/99", StringComparison.Ordinal))
@@ -50,7 +50,7 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
 
         var result = await fetcher.FetchAsync(cfg, "tv", CancellationToken.None);
 
-        result.TvdbIds.Should().BeEmpty();
+        result.TvSeasons.Should().BeEmpty();
         handler.Paths.Should().Contain("/api/v1/tv/99");
     }
 
@@ -103,7 +103,7 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
                     {
                         return Json("""{"results":[{"type":"movie","is4k":false,"media":{"tmdbId":100}}]}""");
                     }
-                    return Json("""{"results":[{"type":"tv","is4k":false,"media":{"tmdbId":100,"tvdbId":5}}]}""");
+                    return Json("""{"results":[{"type":"tv","is4k":false,"seasons":[{"seasonNumber":1}],"media":{"tmdbId":100,"tvdbId":5}}]}""");
                 }
                 if (path.EndsWith("/api/v1/movie/100", StringComparison.Ordinal))
                     return Json("""{"releaseDate":"2020-01-01"}""");
@@ -126,7 +126,7 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
         moviePhase = false;
         handler.Paths.Clear();
         var tv = await fetcher.FetchAsync(cfg, "tv", CancellationToken.None);
-        tv.TvdbIds.Should().BeEmpty();
+        tv.TvSeasons.Should().BeEmpty();
         handler.Paths.Should().Contain("/api/v1/tv/100");
     }
 
@@ -185,11 +185,11 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
                     return uri.Query.Contains("skip=0")
                         ? Json("""
                             {"pageInfo":{"pages":2,"pageSize":1,"results":2,"page":1},
-                             "results":[{"type":"tv","is4k":false,"media":{"tmdbId":10,"tvdbId":100}}]}
+                             "results":[{"type":"tv","is4k":false,"seasons":[{"seasonNumber":1}],"media":{"tmdbId":10,"tvdbId":100}}]}
                             """)
                         : Json("""
                             {"pageInfo":{"pages":2,"pageSize":1,"results":2,"page":2},
-                             "results":[{"type":"tv","status":2,"is4k":true,"media":{"tmdbId":20,"status":5,"status4k":3}}]}
+                             "results":[{"type":"tv","status":2,"is4k":true,"seasons":[{"seasonNumber":2,"status":2},{"seasonNumber":3,"status":3}],"media":{"tmdbId":20,"status":5,"status4k":3}}]}
                             """);
                 }
                 uri.AbsolutePath.Should().Be("/proxy/api/v1/tv/20");
@@ -206,7 +206,7 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
                 ApprovedOnly = approvedOnly
             }, "tv", CancellationToken.None);
 
-        result.TvdbIds.Should().Equal(200);
+        result.TvSeasons.Should().Equal((200, 2));
         handler.Paths.Should().Equal("/proxy/api/v1/request", "/proxy/api/v1/request", "/proxy/api/v1/tv/20");
     }
 

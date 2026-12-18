@@ -51,28 +51,9 @@ public class ImportPathTracker : IImportPathTracker
         }
     }
 
-    public void RemoveEmptyPathsUnder(string completedFolderRoot)
+    public void PruneMissingPathsUnder(string root)
     {
-        if (string.IsNullOrWhiteSpace(completedFolderRoot) || !Directory.Exists(completedFolderRoot)) return;
-        foreach (var path in Directory.EnumerateDirectories(completedFolderRoot, "*", SearchOption.AllDirectories).OrderByDescending(p => p.Length))
-        {
-            try
-            {
-                if (Directory.Exists(path) && !Directory.EnumerateFileSystemEntries(path).Any()) Directory.Delete(path);
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-        }
-        Prune(completedFolderRoot);
-    }
-
-    public void ClearIfFolderEmpty(string completedFolderRoot)
-    {
-        if (!string.IsNullOrWhiteSpace(completedFolderRoot)) Prune(completedFolderRoot);
-    }
-
-    private void Prune(string root)
-    {
+        if (string.IsNullOrWhiteSpace(root)) return;
         var prefix = PathKey(Path.TrimEndingDirectorySeparator(root)) + Path.DirectorySeparatorChar;
         lock (_gate)
         {

@@ -86,11 +86,30 @@ function splitLogLines(content: string): string[] {
   return lines;
 }
 
-function trimRingBuffer(lines: string[]): string[] {
-  if (lines.length <= RING_BUFFER_MAX_LINES) {
-    return lines;
-  }
-  return lines.slice(lines.length - RING_BUFFER_MAX_LINES);
+function payloadLines(payload: LogTailPayload): string[] {
+  return payload.line_start_bytes
+    ? payload.content.split("\n").slice(0, payload.line_start_bytes.length)
+    : splitLogLines(payload.content);
+}
+
+function olderCursor(payload: LogTailPayload) {
+  return payload.older_bytes ?? payload.start_bytes ?? 0;
+}
+
+function readMatch(match: LogSearchMatch) {
+  return getLogTailJson(match.file, {
+    lines: 200,
+    aroundLine: match.line,
+    ...(match.start_bytes != null &&
+      match.end_bytes != null &&
+      match.inode != null && {
+        match: {
+          start: match.start_bytes,
+          end: match.end_bytes,
+          inode: match.inode,
+        },
+      }),
+  });
 }
 
 export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
@@ -161,6 +180,7 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
   const followStreamRef = useRef<string | null>("all");
   const linesRef = useRef<string[]>([]);
   const headBytesRef = useRef(0);
+  const lineStartsRef = useRef<(number | undefined)[]>([]);
   const windowEpoch = useRef(0);
   const polling = useRef(false);
   const nextBytesRef = useRef(0);
@@ -252,27 +272,32 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
     (payload: LogTailPayload, mode: "replace" | "append") => {
       nextBytesRef.current = payload.next_bytes;
       inodeRef.current = payload.inode;
-      const incoming = splitLogLines(payload.content);
+      const incoming = payloadLines(payload);
+      const starts = payload.line_start_bytes ?? incoming.map(() => undefined);
       if (mode === "replace" || payload.rotated) {
-        headBytesRef.current = payload.start_bytes ?? 0;
-        linesRef.current = trimRingBuffer(incoming);
+        linesRef.current = incoming.slice(-RING_BUFFER_MAX_LINES);
+        lineStartsRef.current = starts.slice(-RING_BUFFER_MAX_LINES);
+        headBytesRef.current = olderCursor(payload);
         setLines(linesRef.current);
         setOffsetFromEnd(0);
-        setHasMoreAbove((payload.start_bytes ?? 0) > 0);
+        setHasMoreAbove(headBytesRef.current > 0);
         return;
       }
-      if (incoming.length === 0) {
-        return;
-      }
+      if (incoming.length === 0) return;
       const combined = [...linesRef.current, ...incoming];
-      const dropped = combined.slice(
-        0,
-        Math.max(0, combined.length - RING_BUFFER_MAX_LINES),
-      );
-      headBytesRef.current += new TextEncoder().encode(
-        dropped.map((line) => line + "\n").join(""),
-      ).length;
-      linesRef.current = trimRingBuffer(combined);
+      const offsets = [...lineStartsRef.current, ...starts];
+      const drop = Math.max(0, combined.length - RING_BUFFER_MAX_LINES);
+      if (drop > 0) {
+        // Older servers omit byte anchors. Use the original estimate for compatibility only.
+        headBytesRef.current =
+          offsets[drop] ??
+          headBytesRef.current +
+            new TextEncoder().encode(combined.slice(0, drop).join("\n") + "\n")
+              .length;
+        setHasMoreAbove(headBytesRef.current > 0);
+      }
+      linesRef.current = combined.slice(drop);
+      lineStartsRef.current = offsets.slice(drop);
       setLines(linesRef.current);
     },
     [],
@@ -394,16 +419,13 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
         const pending = pendingMatchRef.current;
         if (pending && pending.file === selected) {
           pendingMatchRef.current = null;
-          const around = await getLogTailJson(selected, {
-            lines: 200,
-            aroundLine: pending.line,
-          });
+          const around = await readMatch(pending);
           if (selectedRef.current !== selected || windowEpoch.current !== epoch)
             return;
           applyPayload(around, "replace");
           setOffsetFromEnd(1);
           setFollow(false);
-          setHasMoreAbove((around.start_bytes ?? 0) > 0);
+          setHasMoreAbove(olderCursor(around) > 0);
           setPendingScrollLine(
             pending.line -
               (around.start_line ?? Math.max(1, pending.line - 100)) +
@@ -420,7 +442,7 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
             return;
           applyPayload(payload, "replace");
           setOffsetFromEnd(0);
-          setHasMoreAbove((payload.start_bytes ?? 0) > 0);
+          setHasMoreAbove(olderCursor(payload) > 0);
           setPendingScrollLine(null);
           setTailReady(epoch);
         }
@@ -461,17 +483,22 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
         applyPayload(payload, "replace");
         return;
       }
-      headBytesRef.current = payload.start_bytes ?? 0;
-      const older = splitLogLines(payload.content);
-      setHasMoreAbove(headBytesRef.current > 0);
+      const previousHead = headBytesRef.current;
+      headBytesRef.current = olderCursor(payload);
+      const older = payloadLines(payload);
+      setHasMoreAbove(
+        headBytesRef.current > 0 && headBytesRef.current < previousHead,
+      );
       setPendingScrollLine(null);
-      if (older.length === 0) {
-        setHasMoreAbove(false);
-      } else {
+      if (older.length > 0) {
         linesRef.current = [...older, ...linesRef.current].slice(
           0,
           RING_BUFFER_MAX_LINES,
         );
+        lineStartsRef.current = [
+          ...(payload.line_start_bytes ?? older.map(() => undefined)),
+          ...lineStartsRef.current,
+        ].slice(0, RING_BUFFER_MAX_LINES);
         setLines(linesRef.current);
         setOffsetFromEnd(nextOffset);
         // Pause live while browsing history
@@ -642,6 +669,7 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
       setForcePoll(false);
       setTailReady(0);
       linesRef.current = [];
+      lineStartsRef.current = [];
       setLines([]);
       setSearchMatches([]);
       setSearchError("");
@@ -806,16 +834,13 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
           setSelected(match.file);
           return;
         }
-        const payload = await getLogTailJson(selected, {
-          lines: 200,
-          aroundLine: match.line,
-        });
+        const payload = await readMatch(match);
         if (selectedRef.current !== selected || windowEpoch.current !== epoch)
           return;
         applyPayload(payload, "replace");
         setOffsetFromEnd(1);
         setFollow(false);
-        setHasMoreAbove((payload.start_bytes ?? 0) > 0);
+        setHasMoreAbove(olderCursor(payload) > 0);
         setPendingScrollLine(
           match.line -
             (payload.start_line ?? Math.max(1, match.line - 100)) +
@@ -1093,16 +1118,17 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
         )}
         {(related?.runId ? displayedMatches.length > 0 : showSearchPanel) && (
           <div className="logs-search-results">
+            {!related && searchTruncated && (
+              <div className="hint logs-search-truncated">
+                Search was limited. Narrow the search or download the file to
+                inspect all entries.
+              </div>
+            )}
             {displayedMatches.length === 0 ? (
               !searching &&
               !searchError && <EmptyState title="No search results" />
             ) : (
               <>
-                {!related && searchTruncated && (
-                  <div className="hint logs-search-truncated">
-                    Results truncated — refine your query for more precision.
-                  </div>
-                )}
                 <ul className="logs-search-list">
                   {displayedMatches.map((match) => (
                     <li

@@ -26,8 +26,7 @@ public static class ConfigurationRenameEndpoints
     }
 
     public static IResult Queue(ConfigurationLoader loader, TorrentarrConfig current, TorrentarrConfig updated,
-        JObject renames, IServiceScopeFactory scopes, BackgroundOperation<ConfigurationRenameResult> jobs, string prefix,
-        bool standalone = false)
+        JObject renames, IServiceScopeFactory scopes, BackgroundOperation<ConfigurationRenameResult> jobs, string prefix)
     {
         var baseline = JObject.FromObject(current);
         var candidate = JObject.FromObject(updated);
@@ -35,7 +34,6 @@ public static class ConfigurationRenameEndpoints
         var renameMap = renames.Properties().ToDictionary(p => p.Name, p => p.Value.ToString());
         var job = jobs.Submit(key, ct => ConfigMutationGuard.RunQueuedRenameAsync(loader.ConfigPath, async () =>
         {
-            using var ownership = standalone ? HostConfigOwnership.Acquire(loader.ConfigPath) : null;
             await using var scope = scopes.CreateAsyncScope();
             var services = scope.ServiceProvider;
             var reloader = services.GetRequiredService<IConfigReloader>();

@@ -146,6 +146,7 @@ public sealed class ReauditRegressionTests
     [InlineData("stale-path", false)]
     [InlineData("missing-path", false)]
     [InlineData("named-pathless-copy", true)]
+    [InlineData("named-path-enriched", true)]
     [InlineData("named-same-path-copy", true)]
     [InlineData("named-other-client", false)]
     [InlineData("named-duplicate-endpoint", false)]
@@ -215,6 +216,7 @@ public sealed class ReauditRegressionTests
         }
 
         if (scenario is "row-changed" or "row-refreshed") stub.QueueId = 2;
+        if (scenario == "named-path-enriched") stub.QueueOutputPath = torrent.ContentPath;
         if (scenario == "named-client-reassigned") stub.QueueClientHost = "other.example";
         if (scenario == "recovered") torrent.State = "uploading";
         if (scenario == "stopped-after-prepare") torrent.State = "stoppedDL";

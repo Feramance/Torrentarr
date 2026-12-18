@@ -59,10 +59,10 @@ public sealed class SharedStorageTests : IDisposable
         Dictionary<string, FreeSpaceService.StorageSpace> disks) : FreeSpaceService(NullLogger<FreeSpaceService>.Instance, config, registry, db)
     {
         protected override string IdentifyStorage(string path) => disks.TryGetValue(path, out var space) ? space.Identity : throw new IOException("offline");
-        public int Samples { get; private set; }
+        public List<string> SampledPaths { get; } = [];
         protected override StorageSpace ReadSpace(string path)
         {
-            Samples++;
+            SampledPaths.Add(path);
             return disks.TryGetValue(path, out var space) ? space : throw new IOException("offline");
         }
     }
@@ -70,15 +70,20 @@ public sealed class SharedStorageTests : IDisposable
         .ProcessAsync(new HashSet<string> { "movies" });
 
     [Theory]
-    [InlineData(40, 0)]
-    [InlineData(60, 1)]
-    public async Task TwoClientsShareOneBudget_WithoutDoubleReservation(long bytes, int pauses)
+    [InlineData(40, 0, false)]
+    [InlineData(40, 0, true)]
+    [InlineData(60, 1, false)]
+    [InlineData(60, 1, true)]
+    public async Task TwoClientsShareOneBudget_WithoutDoubleReservation(long bytes, int pauses, bool sameMonitorPath)
     {
         var first = Client("one", "shared", bytes);
         var second = Client("two", "shared", bytes);
+        if (sameMonitorPath) _config.TorrentClients["two"].FreeSpace[0].Path = Root("one");
         var service = new FixtureService(_config, _registry.Object, _db, _disks);
         (await service.ProcessAsync(new HashSet<string> { "movies" })).Paused.Should().Be(pauses);
-        service.Samples.Should().Be(1);
+        // Capacity reports are path-specific even when the paths share an allocation budget.
+        var expectedSamples = sameMonitorPath ? new[] { Root("one") } : new[] { Root("one"), Root("two") };
+        service.SampledPaths.Should().BeEquivalentTo(expectedSamples);
         first.Verify(c => c.PauseTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         second.Verify(c => c.PauseTorrentAsync("two", It.IsAny<CancellationToken>()), Times.Exactly(pauses));
         foreach (var client in new[] { first, second })

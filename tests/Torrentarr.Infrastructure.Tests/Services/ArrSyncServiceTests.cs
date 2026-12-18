@@ -197,6 +197,56 @@ public sealed class ArrSyncServiceTests : IDisposable
         (await _db.Movies.SingleAsync()).IsRequest.Should().BeFalse();
     }
 
+    [Fact]
+    public async Task SeerrRequestMarksOnlySelectedSeasonsAndClearsWhenProviderIsDisabled()
+    {
+        var arr = MakeInstance("sonarr");
+        arr.Search.SearchMissing = true;
+        arr.Search.Overseerr = new OverseerrConfig
+        {
+            SearchOverseerrRequests = true,
+            OverseerrURI = "http://seerr.test",
+            OverseerrAPIKey = "fixture",
+            ApprovedOnly = true
+        };
+        var svc = CreateService(new TorrentarrConfig { ArrInstances = new() { ["Sonarr"] = arr } });
+        _db.Series.Add(new SeriesFilesModel { EntryId = 1, ArrId = 1, ArrInstance = "Sonarr", TvdbId = 123 });
+        foreach (var (name, id, season) in new[] { ("Sonarr", 1, 1), ("Sonarr", 2, 2), ("Sonarr", 3, 3), ("Sibling", 1, 2) })
+            _db.Episodes.Add(new EpisodeFilesModel
+            {
+                ArrInstance = name,
+                ArrId = id,
+                SeriesId = 1,
+                ArrSeriesId = 1,
+                SeasonNumber = season,
+                EpisodeNumber = 1,
+                IsRequest = true
+            });
+        await _db.SaveChangesAsync();
+
+        var missingScope = false;
+        using var http = new HttpClient(new OverseerrRequestFetcherTests.StubHandler
+        {
+            OnSend = req => OverseerrRequestFetcherTests.Json(req.RequestUri!.AbsolutePath.EndsWith("/request")
+                ? missingScope
+                    ? """{"results":[{"type":"tv","status":2,"media":{"tmdbId":12345,"tvdbId":123}}]}"""
+                    : """{"results":[{"type":"tv","status":2,"seasons":[{"seasonNumber":2,"status":2},{"seasonNumber":3,"status":3}],"media":{"tmdbId":12345,"tvdbId":123}}]}"""
+                : """{"firstAirDate":"2020-01-01"}""")
+        });
+        async Task<int[]> Marked() => await _db.Episodes.AsNoTracking().Where(e => e.ArrInstance == "Sonarr" && e.IsRequest)
+            .Select(e => e.SeasonNumber).ToArrayAsync();
+
+        await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
+        (await Marked()).Should().Equal(2);
+        missingScope = true;
+        await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
+        (await Marked()).Should().Equal(2);
+        arr.Search.Overseerr.SearchOverseerrRequests = false;
+        await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
+        (await Marked()).Should().BeEmpty();
+        (await _db.Episodes.AsNoTracking().SingleAsync(e => e.ArrInstance == "Sibling")).IsRequest.Should().BeTrue();
+    }
+
     [Theory]
     [InlineData(true, "1")]
     [InlineData(false, "1,2")]
