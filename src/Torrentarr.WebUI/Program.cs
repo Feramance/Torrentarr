@@ -177,12 +177,14 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<BackgroundOperatio
 builder.Services.AddSingleton(configLoader);
 
 builder.Services.AddSingleton<IPasswordHasher, BCryptPasswordHasher>();
+builder.Services.AddSingleton<ITorrentCacheService, TorrentCacheService>();
 builder.Services.AddSingleton<OperationalIssueReporter>();
 builder.Services.AddSingleton<IOperationalIssueReporter>(sp => sp.GetRequiredService<OperationalIssueReporter>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueReporter>());
 builder.Services.AddSingleton<SharedFileFilterService>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<SharedFileFilterService>());
 builder.Services.AddSingleton<OperationalIssueMonitor>();
+builder.Services.AddSingleton<StandaloneIssueSubjectLookup>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueMonitor>());
 builder.Services.AddSingleton<ITorrentClientFactory, QBittorrentTorrentClientFactory>();
 builder.Services.AddSingleton<QBittorrentConnectionManager>();

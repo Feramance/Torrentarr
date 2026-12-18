@@ -29,11 +29,56 @@ public sealed class OperationalIssueEndpointTests
     private sealed class IssueFactory : TorrentarrWebApplicationFactory
     {
         public IssueClock Clock { get; } = new();
+        public ITorrentClientRegistry? Registry { get; init; }
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             base.ConfigureWebHost(builder);
-            builder.ConfigureServices(services => services.AddSingleton<TimeProvider>(Clock));
+            builder.ConfigureServices(services =>
+            {
+                services.AddSingleton<TimeProvider>(Clock);
+                if (Registry != null) services.AddSingleton<ITorrentClientRegistry>(Registry);
+            });
         }
+    }
+
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
+    public async Task ReadsRedactedWorkerSubjectMetadataWithoutClientRequests(string prefix)
+    {
+        var registry = new Mock<ITorrentClientRegistry>();
+        var remote = new Mock<ITorrentClient>(MockBehavior.Strict);
+        registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns(remote.Object);
+        using var factory = new IssueFactory { Registry = registry.Object };
+        using var http = factory.CreateClientWithApiToken();
+        var workerCache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
+        const string hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const string first = "first";
+        const string second = "second";
+        workerCache.SetName(first, hash, "Fixture first password=secret-value");
+        workerCache.SetCategory(first, hash, "fixture-alpha");
+        workerCache.SetName(second, hash, "Fixture second");
+        workerCache.SetCategory(second, hash, "");
+        var cfg = factory.Services.GetRequiredService<TorrentarrConfig>();
+        var report = new OperationalIssueReport("fixture.subject", "automation", "Fixture subject", "", "",
+            ClientInstance: first, SubjectType: "torrent", SubjectId: hash);
+        using var worker = new OperationalIssueReporter(factory.Services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, cfg, factory.Clock, workerCache);
+        await worker.ReportAsync(report);
+        await worker.ReportAsync(report with { ClientInstance = second });
+        await worker.ReportAsync(report with { ClientInstance = "" });
+        factory.Clock.Advance();
+
+        var data = await http.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state=active&q=Fixture%20subject");
+        var byClient = data.GetProperty("items").EnumerateArray().ToDictionary(
+            group => group.GetProperty("clientInstance").GetString()!, group => group.GetProperty("examples")[0]);
+        byClient[first].GetProperty("subjectName").GetString().Should().StartWith("Fixture first").And.NotContain("secret-value");
+        byClient[first].GetProperty("subjectCategory").GetString().Should().Be("fixture-alpha");
+        byClient[second].GetProperty("subjectName").GetString().Should().Be("Fixture second");
+        byClient[second].GetProperty("subjectCategory").GetString().Should().Be("");
+        byClient[""].GetProperty("subjectName").ValueKind.Should().Be(JsonValueKind.Null);
+        factory.Services.GetRequiredService<ITorrentCacheService>().GetName(first, hash).Should().BeNull();
+        remote.VerifyNoOtherCalls();
     }
 
     [Theory]

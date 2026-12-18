@@ -111,18 +111,12 @@ public partial class ArrImportService : IArrImportService
             var since = DateTimeOffset.FromUnixTimeSeconds(evidence.SubmittedAt);
             var history = await ArrActivityCollector.ReadAsync(arr,
                 $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", cancellationToken);
-            var source = receipt == null ? QueuePayloadPath(torrent.ContentPath) : null;
-            var mappedSource = receipt == null && _config.GetTorrentClient(torrent.ClientInstanceId) is { } settings
-                ? QueuePayloadPath(new PathMappingService().Resolve(torrent.ContentPath, settings.Maintenance.PathMappings).LocalPath)
-                : null;
-            var imported = history.Any(item => ArrActivityCollector.PositiveImport(item, evidence)
-                && (receipt != null || QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()) is { } dropped
-                    && (dropped == source || dropped == mappedSource)))
-                && await IsImportQueueClearAsync(arr, type, torrent.Hash, cancellationToken);
+            var matching = history.Where(item => ArrActivityCollector.PositiveImport(item, evidence)).ToArray();
+            var imported = matching.Length > 0 && await IsImportQueueClearAsync(arr, type, torrent.Hash, cancellationToken);
             await ObserveAsync("history", category, torrent.Hash, true, cancellationToken);
             if (!imported) return false;
             if (receipt == null)
-                return await IsUniqueExternalImportOwnerAsync(torrent, cancellationToken);
+                return await ConfirmsUnscopedImportAsync(torrent, arr, type, matching, cancellationToken);
             if (receipt.State == "confirmed") return true;
 
             // A download-level history event cannot clear a partially imported pack.
@@ -143,6 +137,52 @@ public partial class ArrImportService : IArrImportService
             _logger.LogWarning("Could not verify Arr import history for {Category} and {Hash}", category, torrent.Hash);
             return false;
         }
+    }
+
+    private async Task<bool> ConfirmsUnscopedImportAsync(TorrentInfo torrent, ArrInstanceConfig arr, string type,
+        IEnumerable<JToken> history, CancellationToken ct)
+    {
+        var root = QueuePayloadPath(torrent.ContentPath);
+        var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
+        if (root == null || settings == null) return false;
+        var dropped = history.Select(item => QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()))
+            .OfType<string>().ToHashSet(StringComparer.Ordinal);
+        if (dropped.Count == 0 || !await IsUniqueExternalImportOwnerAsync(torrent, ct)) return false;
+
+        var mapper = new PathMappingService();
+        string? Mapped(string path) => QueuePayloadPath(mapper.Resolve(path, settings.Maintenance.PathMappings).LocalPath);
+        if (dropped.Contains(root) || Mapped(torrent.ContentPath) is { } mappedRoot && dropped.Contains(mappedRoot))
+            return true; // Keep exact, attributable content-root evidence compatible.
+
+        if (QueuePayloadPath(torrent.SavePath) is not { } save || _qbitManager.GetClient(torrent.ClientInstanceId) is not { } client)
+            return false;
+        var filters = _sharedFilters?.Capture(arr.Torrent);
+        if (arr.Torrent.SharedFileFilters.Count > 0 && filters?.Available != true) return false;
+        var files = await client.GetTorrentFilesAsync(torrent.Hash, ct);
+        if (files.Count is 0 or > 10000) return false;
+
+        var windowsPaths = !save.StartsWith('/') || save.StartsWith("//", StringComparison.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var selected = 0;
+        foreach (var file in files)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!windowsPaths && file.Name.Contains('\\')) return false;
+            var name = windowsPaths ? file.Name.Replace('\\', '/') : file.Name;
+            if (name.Contains(':') || name.Split('/').Any(part => part is "" or "." or "..") || file.Priority < 0)
+                return false;
+            if (!IsSelectedImportMedia(file, name, arr.Torrent, type, filters)) continue;
+            var raw = save.TrimEnd('/') + "/" + name;
+            if (QueuePayloadPath(raw) is not { } owned || !owned.StartsWith(root + "/", StringComparison.Ordinal)
+                || file.Progress != 1 || !seen.Add(owned))
+                return false;
+            var mapped = Mapped(raw);
+            if (mapped != null && mapped != owned && !seen.Add(mapped)) return false;
+            if (!dropped.Contains(owned) && (mapped == null || !dropped.Contains(mapped))) return false;
+            selected++;
+        }
+        // A single imported file cannot confirm a pack whose other selected media have no history.
+        return selected > 0 && await IsUniqueExternalImportOwnerAsync(torrent, ct);
     }
 
     // Arr's fallback history does not identify a client or incarnation. Never infer ownership

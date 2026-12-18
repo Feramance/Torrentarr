@@ -49,7 +49,17 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     {
         while (!ct.IsCancellationRequested)
         {
-            try { await InspectAsync(ct); }
+            try
+            {
+                await InspectAsync(ct);
+                using var scope = scopes.CreateScope();
+                if (scope.ServiceProvider.GetService<StandaloneIssueSubjectLookup>() is { } subjectLookup
+                    && scope.ServiceProvider.GetService<TorrentarrDbContext>() is { } db)
+                {
+                    using var operation = config.BeginOperation();
+                    await subjectLookup.WarmAsync(db, ct);
+                }
+            }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex) { logger.LogWarning("Operational observations unavailable ({ErrorType}); existing issues retained", ex.GetType().Name); }
             try { await Task.Delay(TimeSpan.FromSeconds(15), ct); } catch (OperationCanceledException) { break; }

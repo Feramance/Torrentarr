@@ -512,6 +512,71 @@ public sealed class AuditFixRegressionTests
     }
 
     [Fact]
+    public async Task ExternalDirectoryImportMatchesExactSelectedClientAndMappedPaths()
+    {
+        using var stub = new ArrStub("radarr");
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Arr"] = Config("radarr", stub.Url);
+        config.ArrInstances["Arr"].Category = "movies";
+        var mapped = Path.Combine(Path.GetTempPath(), "torrentarr-import-fixture");
+        config.QBitInstances["qBit"] = new() { Host = "fixture" };
+        config.QBitInstances["qBit"].Maintenance.PathMappings = [new() { ClientPath = "/downloads", LocalPath = mapped }];
+        var added = DateTimeOffset.UtcNow.AddMinutes(-2);
+        var torrent = new TorrentInfo
+        {
+            Hash = "TARGET",
+            ClientInstanceId = "qBit",
+            AddedOn = added.ToUnixTimeSeconds(),
+            Category = "movies",
+            SavePath = "/downloads",
+            ContentPath = "/downloads/Fixture"
+        };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
+        var first = new TorrentFileRecord { Name = "Fixture/selected.mkv", Priority = 1, Progress = 1 };
+        var unselected = new TorrentFileRecord { Name = "Fixture/other.mkv", Priority = 0, Progress = 1 };
+        var files = new List<TorrentFileRecord> { first, unselected, new() { Name = "Fixture/notes.txt", Priority = 1, Progress = 1 } };
+        client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => files);
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
+        stub.ImportHistoryDate = added.AddSeconds(1);
+        Task<bool> IsImported() => service.IsImportedAsync(torrent, "movies", added);
+
+        stub.ImportDroppedPath = "/downloads/Fixture/selected.mkv";
+        (await IsImported()).Should().BeTrue();
+        stub.ImportDroppedPath = Path.Combine(mapped, "Fixture", "selected.mkv");
+        (await IsImported()).Should().BeTrue();
+
+        stub.ImportDroppedPath = "/downloads/Fixture/other.mkv";
+        (await IsImported()).Should().BeFalse("unselected file history cannot confirm the selected payload");
+        stub.ImportDroppedPath = "/downloads/Fixture/unknown.mkv";
+        (await IsImported()).Should().BeFalse("an unrelated file below the content root is not attributable");
+        stub.ImportDroppedPath = "/downloads/Fixture/selected.mkv";
+        unselected.Priority = 1;
+        (await IsImported()).Should().BeFalse("one event cannot claim the entire selected pack");
+        unselected.Priority = 0;
+        var sibling = new Mock<ITorrentClient>();
+        sibling.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new TorrentInfo
+            {
+                Hash = torrent.Hash,
+                ClientInstanceId = "other",
+                AddedOn = torrent.AddedOn,
+                Category = torrent.Category,
+                ContentPath = "/different/Fixture"
+            });
+        config.QBitInstances["other"] = new() { Host = "fixture" };
+        registry.Setup(r => r.GetClient("other")).Returns(sibling.Object);
+        (await IsImported()).Should().BeFalse("an independent same-hash client still makes unscoped evidence ambiguous");
+        config.QBitInstances.Remove("other");
+        files.Clear();
+        (await IsImported()).Should().BeFalse("missing file inventory does not imply completion");
+    }
+
+    [Fact]
     public async Task OwnerReconciliationRepairsFreeSpaceRowsAndClearsOnlyOldOwnerState()
     {
         var config = new TorrentarrConfig(); config.ArrInstances.Clear();

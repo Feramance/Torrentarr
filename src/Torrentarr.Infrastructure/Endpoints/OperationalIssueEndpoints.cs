@@ -91,6 +91,8 @@ public static class OperationalIssueEndpoints
     private static async Task DescribeSubjectsAsync(List<OperationalIssue> items, IServiceProvider services, CancellationToken ct)
     {
         var cache = services.GetService(typeof(ITorrentCacheService)) as ITorrentCacheService;
+        var automation = services.GetService<TorrentAutomationService>();
+        var standalone = services.GetService<StandaloneIssueSubjectLookup>();
         var db = services.GetRequiredService<TorrentarrDbContext>();
         var config = services.GetRequiredService<TorrentarrConfig>();
         var monitor = services.GetService<OperationalIssueMonitor>();
@@ -116,8 +118,15 @@ public static class OperationalIssueEndpoints
             }
             if (client.Length > 0)
             {
-                item.SubjectName = cache?.GetName(client, item.SubjectId) is { } name ? DiagnosticText.Safe(name) : null;
-                item.SubjectCategory = cache?.GetCategory(client, item.SubjectId) is { } category ? DiagnosticText.Safe(category) : null;
+                var observed = item.Evidence?.TorrentSubject;
+                if (observed?.Matches(client, item.SubjectId) != true) observed = null;
+                var lookup = automation?.ObservedSubject(client, item.SubjectId) ?? standalone?.Get(client, item.SubjectId);
+                var cachedName = cache?.GetName(client, item.SubjectId) ?? lookup?.Name;
+                var cachedCategory = cache?.GetCategory(client, item.SubjectId) ?? lookup?.Category;
+                var name = item.ResolvedAt.HasValue ? observed?.Name ?? cachedName : cachedName ?? observed?.Name;
+                var category = item.ResolvedAt.HasValue ? observed?.Category ?? cachedCategory : cachedCategory ?? observed?.Category;
+                item.SubjectName = name == null ? null : DiagnosticText.Safe(name);
+                item.SubjectCategory = category == null ? null : DiagnosticText.Safe(category);
             }
             if (item.SubjectCategory == null && config.ArrInstances.TryGetValue(item.ArrInstance, out var arr))
                 item.SubjectCategory = DiagnosticText.Safe(arr.Category);

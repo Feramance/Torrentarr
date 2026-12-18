@@ -24,9 +24,11 @@ is never recorded as a successful repair.
 
 **Issue history unavailable** means SQLite could not be read, not that the application is healthy. Each process retains up to 100 pending issue updates and retries persistence. Pending worker reports are also carried in worker heartbeats. A crash during a database outage can lose pending history. Safety checks do not depend on issue reporting succeeding.
 
-The Issues page does not query torrent clients for names or categories. It shows
-the last known local details when available and keeps the issue visible when
-those details are unknown.
+Loading the Issues page never queries torrent clients for names or categories.
+It uses existing Host inventory observations and redacted details recorded by
+workers for that client and torrent. A standalone WebUI can look up an older
+open issue in the background when it identifies a connected client and exact
+torrent hash. Issues stay visible if those details are unavailable.
 
 A stalled-queue issue can list the Arr instances that were last verified to
 report the same download client and hash. An absent instance may not have been
