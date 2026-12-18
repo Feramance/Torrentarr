@@ -68,6 +68,61 @@ public class UpdateServiceTests
         service.AssetsForChannel("stable")!.WorkerUrl.Should().EndWith("/2.0.0/worker");
     }
 
+    [Theory]
+    [InlineData("missing-host")]
+    [InlineData("wrong-worker-platform")]
+    [InlineData("missing-worker-url")]
+    [InlineData("blank-host-url")]
+    public void MetadataOnlyOffersACompletePlatformPairAndRecoversAfterRefresh(string scenario)
+    {
+        var config = new TorrentarrConfig();
+        var service = new UpdateService(NullLogger<UpdateService>.Instance, config);
+        var platform = OperatingSystem.IsWindows() ? System.Runtime.InteropServices.OSPlatform.Windows
+            : OperatingSystem.IsMacOS() ? System.Runtime.InteropServices.OSPlatform.OSX : System.Runtime.InteropServices.OSPlatform.Linux;
+        var pattern = UpdateService.GetAssetPattern(platform, System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture);
+        var workerPattern = pattern.Replace("macos-", "osx-");
+        var wrongWorkerPattern = workerPattern.EndsWith("-arm64")
+            ? workerPattern.Replace("-arm64", "-x64") : workerPattern.Replace("-x64", "-arm64");
+
+        config.Settings.AutoUpdateChannel = "latest";
+        service.ApplyReleaseMetadata(Release("1.0.0"), "0.0.0", pattern, "latest", allowBinary: true);
+        service.AssetsForChannel("latest").Should().NotBeNull();
+
+        config.Settings.AutoUpdateChannel = "stable";
+        service.ApplyReleaseMetadata(Release("2.0.0", scenario), "0.0.0", pattern, "stable", allowBinary: true);
+        var incomplete = System.Text.Json.JsonSerializer.SerializeToElement(service.BuildMetaResponse());
+        incomplete.GetProperty("latest_version").GetString().Should().Be("2.0.0");
+        incomplete.GetProperty("update_available").GetBoolean().Should().BeTrue();
+        incomplete.GetProperty("binary_download_url").GetString().Should().BeNull();
+        incomplete.GetProperty("worker_download_url").GetString().Should().BeNull();
+        incomplete.GetProperty("binary_download_error").GetString().Should().Contain(pattern);
+        service.AssetsForChannel("latest").Should().BeNull();
+        service.AssetsForChannel("stable").Should().BeNull();
+
+        service.ApplyReleaseMetadata(Release("2.0.0"), "0.0.0", pattern, "stable", allowBinary: true);
+        var recovered = System.Text.Json.JsonSerializer.SerializeToElement(service.BuildMetaResponse());
+        recovered.GetProperty("binary_download_url").GetString().Should().Be("https://example.test/2.0.0/host");
+        recovered.GetProperty("worker_download_url").GetString().Should().Be("https://example.test/2.0.0/worker");
+        recovered.GetProperty("binary_download_error").GetString().Should().BeNull();
+
+        Newtonsoft.Json.Linq.JObject Release(string version, string? failure = null)
+        {
+            var assets = new Newtonsoft.Json.Linq.JArray();
+            if (failure != "missing-host")
+                assets.Add(new Newtonsoft.Json.Linq.JObject
+                {
+                    ["name"] = "torrentarr-" + pattern,
+                    ["browser_download_url"] = failure == "blank-host-url" ? " " : $"https://example.test/{version}/host"
+                });
+            assets.Add(new Newtonsoft.Json.Linq.JObject
+            {
+                ["name"] = "torrentarr-workers-" + (failure == "wrong-worker-platform" ? wrongWorkerPattern : workerPattern),
+                ["browser_download_url"] = failure == "missing-worker-url" ? null : $"https://example.test/{version}/worker"
+            });
+            return new() { ["tag_name"] = version, ["assets"] = assets };
+        }
+    }
+
     [Fact]
     public async Task FailedWorkerDownloadDoesNotReturnAnInstallablePairAndCanRetry()
     {

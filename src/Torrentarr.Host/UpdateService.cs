@@ -822,11 +822,13 @@ public class UpdateService
             && name.StartsWith("torrentarr-workers-", StringComparison.OrdinalIgnoreCase)
             && name.Contains(GetWorkerAssetPattern(), StringComparison.OrdinalIgnoreCase));
 
-        _releaseAssets = asset != null && workerAsset != null
-            ? new ReleaseAssets(channel, asset["browser_download_url"]?.ToObject<string>(), asset["name"]?.ToObject<string>(),
-                asset["size"]?.ToObject<long?>(), workerAsset["browser_download_url"]?.ToObject<string>(), workerAsset["name"]?.ToObject<string>())
+        var hostUrl = asset?["browser_download_url"]?.ToObject<string>();
+        var workerUrl = workerAsset?["browser_download_url"]?.ToObject<string>();
+        _releaseAssets = !string.IsNullOrWhiteSpace(hostUrl) && !string.IsNullOrWhiteSpace(workerUrl)
+            ? new ReleaseAssets(channel, hostUrl, asset?["name"]?.ToObject<string>(),
+                asset?["size"]?.ToObject<long?>(), workerUrl, workerAsset?["name"]?.ToObject<string>())
             : null;
-        _binaryDownloadError = _releaseAssets == null ? $"No asset found for platform: {assetPattern}" : null;
+        _binaryDownloadError = _releaseAssets == null ? $"No complete Host and Worker download found for platform: {assetPattern}" : null;
     }
 
     private static string GetAssetPattern() => GetAssetPattern(
