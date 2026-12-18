@@ -489,6 +489,39 @@ public sealed class AuditFixRegressionTests
         (await db.Movies.SingleAsync(m => m.ArrId == 43)).Searched.Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MissingCurrentOrTemporaryProfilePreventsSearchWithoutCreatingIntent(bool missingCurrent)
+    {
+        using var stub = new ArrStub("radarr")
+        {
+            ProfilesResponse = missingCurrent ? """[{"id":99,"name":"Any"}]""" : """[{"id":7,"name":"HD"}]"""
+        };
+        var config = new TorrentarrConfig();
+        config.ArrInstances.Clear();
+        config.ArrInstances["Arr"] = Config("radarr", stub.Url);
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        db.Movies.Add(new() { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 7 });
+        await db.SaveChangesAsync();
+
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        var executor = new CapacityExecutor(config, db, switcher, () => 0);
+        var result = await executor.ExecuteSearchesAsync("Arr", [new SearchCandidate { ArrId = 42, Type = "Movie", Reason = "Missing" }]);
+        result.SearchesTriggered.Should().Be(0);
+        result.Errors.Should().ContainSingle().Which.Should().Contain("temporary profile preparation failed");
+        stub.ProfileAndSearchRequests.Should().BeEmpty();
+
+        db.ChangeTracker.Clear();
+        var movie = await db.Movies.SingleAsync();
+        movie.QualityProfileId.Should().Be(7);
+        movie.OriginalProfileId.Should().BeNull();
+        movie.LastProfileSwitchTime.Should().BeNull();
+        movie.Searched.Should().BeFalse();
+    }
+
     [Fact]
     public async Task ManualChangeBetweenInspectionAndPutIsPreserved()
     {
@@ -521,6 +554,7 @@ public sealed class AuditFixRegressionTests
         public string Url { get; }
         public int Profile = 7;
         public int Puts;
+        public string ProfilesResponse = """[{"id":7,"name":"HD"},{"id":99,"name":"Any"}]""";
         public List<string> ProfileAndSearchRequests { get; } = [];
         public bool RejectPut;
         public bool ApplyWithFailedReceipt;
@@ -544,7 +578,7 @@ public sealed class AuditFixRegressionTests
                     var path = context.Request.Url!.AbsolutePath;
                     var itemId = int.TryParse(path.AsSpan(path.LastIndexOf('/') + 1), out var id) ? id : 42;
                     if (context.Request.HttpMethod == "GET" && path.EndsWith("/movie/42") && ++_profileReads == 2 && ChangeOnSecondRead) Profile = 11;
-                    var body = path == "/api" ? """{"current":"v3"}""" : path.EndsWith("qualityprofile") ? """[{"id":7,"name":"HD"},{"id":99,"name":"Any"}]"""
+                    var body = path == "/api" ? """{"current":"v3"}""" : path.EndsWith("qualityprofile") ? ProfilesResponse
                         : path.EndsWith("system/status") ? """{"version":"4.0.0"}"""
                         : $"{{\"id\":{itemId},\"qualityProfileId\":{Profile},\"title\":\"Item\",\"tags\":[3],\"metadataProfileId\":1}}";
                     if (type == "lidarr" && path.EndsWith("/artist"))

@@ -34,7 +34,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     public string? LastConnectionFailure { get; private set; }
     public TorrentClientConnectionFailureKind LastConnectionFailureKind { get; private set; }
 
-    /// <summary>Set when <see cref="LoginAsync"/> returns false; includes HTTP status and cookie names.</summary>
+    /// <summary>Set when <see cref="LoginAsync"/> returns false; excludes response bodies and cookie values.</summary>
     public string? LastLoginFailure { get; private set; }
 
     public QBittorrentClient(string host, int port, string username, string password, bool skipTlsVerify = false, string instanceId = "qBit", string? apiKey = null)
@@ -180,11 +180,10 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             return true;
         }
 
-        var cookieNames = cookies.Count == 0 ? "(none)" : string.Join(", ", cookies.Select(c => c.Name));
-        var body = string.IsNullOrWhiteSpace(response.Content) ? "(empty)" : TruncateForLog(response.Content.Trim());
-        LastLoginFailure =
-            $"HTTP {(int)response.StatusCode} {response.StatusCode}; body={body}; cookies=[{cookieNames}]; {failureReason}";
-        LastConnectionFailureKind = string.Equals(response.Content?.Trim(), "Fails.", StringComparison.OrdinalIgnoreCase)
+        LastLoginFailure = $"HTTP {(int)response.StatusCode} {response.StatusCode}; {failureReason}";
+        LastConnectionFailureKind = response.StatusCode == HttpStatusCode.Unauthorized
+            || (response.StatusCode == HttpStatusCode.OK
+                && string.Equals(response.Content?.Trim(), "Fails.", StringComparison.OrdinalIgnoreCase))
             ? TorrentClientConnectionFailureKind.AuthenticationRejected
             : TorrentClientConnectionFailureKind.Transient;
         var transport = response.ErrorException == null ? response.ResponseStatus.ToString() : DiagnosticText.Error(response.ErrorException);
@@ -247,9 +246,6 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
         return cookies;
     }
-
-    private static string TruncateForLog(string value, int max = 80)
-        => value.Length <= max ? value : value[..max] + "…";
 
     /// <summary>
     /// Get application version

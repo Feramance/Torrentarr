@@ -47,6 +47,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     private Func<int, string>? _queuePage;
     private int _seriesProfile = 1;
     private string _commandsJson = "[]";
+    private Func<int, int, string>? _commandInventory;
     private string _historyJson = "[]";
     private string? _commandResponseJson;
     private bool _limitAfterFirstSearch;
@@ -554,6 +555,71 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         _invalidInventoryAfterTwoSearches = false;
         (await executor.ExecuteSearchesAsync("Sonarr-test", [candidates[2]])).SearchedIds.Should().Equal(3);
         reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "search.capacity"), It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+    }
+
+    [Theory]
+    [InlineData("v3")]
+    [InlineData("v5")]
+    public async Task ProactiveSearch_RechecksArrCapacityAtAdmissionAndResumesPriority(string version)
+    {
+        _version = version;
+        const string belowLimit = """
+            [{"id":90,"name":"SeriesSearch","status":"queued"},
+             {"id":91,"name":"EpisodeSearch","status":"completed"},
+             {"id":93,"name":"RefreshSeries","status":"started"}]
+            """;
+        const string atLimit = """
+            [{"id":90,"name":"SeriesSearch","status":"queued"},
+             {"id":91,"name":"EpisodeSearch","status":"completed"},
+             {"id":92,"name":"SeasonSearch","status":"started"},
+             {"id":93,"name":"RefreshSeries","status":"started"}]
+            """;
+        // Demand changes after the first observation, then drains for the next cycle.
+        _commandInventory = (reads, posts) => reads == 2 || posts > 0 ? atLimit : belowLimit;
+        _commandResponseJson = "{\"id\":42}";
+        var config = new TorrentarrConfig();
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv" };
+        arr.Search.SearchBySeries = "episode";
+        arr.Search.SearchLimit = 2;
+        config.Settings.SearchLoopDelay = 1;
+        config.ArrInstances["Sonarr-test"] = arr;
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        db.Episodes.AddRange(Enumerable.Range(1, 2).Select(id => new EpisodeFilesModel
+        { ArrId = id, ArrInstance = "Sonarr-test", ArrSeriesId = 7, Monitored = true }));
+        await db.SaveChangesAsync();
+
+        var coordinator = new DatabaseRestartCoordinator();
+        var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator);
+        var candidates = new[]
+        {
+            new SearchCandidate { ArrId = 1, SeriesId = 7, Type = "Episode", Priority = 5 },
+            new SearchCandidate { ArrId = 2, SeriesId = 7, Type = "Episode", Priority = 1 }
+        };
+
+        var held = await executor.ExecuteSearchesAsync("Sonarr-test", candidates);
+        held.CapacityUnavailable.Should().BeFalse();
+        held.LoopCompleted.Should().BeFalse();
+        held.SearchesTriggered.Should().Be(0);
+        _requests.Should().OnlyContain(r => r.Method == "GET");
+        _requests.Count(r => r.Path.EndsWith("/command", StringComparison.Ordinal)).Should().Be(2);
+        (await db.Episodes.AsNoTracking().ToListAsync()).Should().OnlyContain(e => !e.Searched);
+        (await db.ArrActivityOperations.CountAsync()).Should().Be(0);
+
+        var resumed = await executor.ExecuteSearchesAsync("Sonarr-test", candidates);
+        resumed.SearchesTriggered.Should().Be(1);
+        resumed.SearchedIds.Should().Equal(2);
+        var post = _requests.Should().ContainSingle(r => r.Method != "GET").Subject;
+        post.Method.Should().Be("POST");
+        _requests.Where(r => r.Path.EndsWith("/command", StringComparison.Ordinal))
+            .Should().OnlyContain(r => r.Path == $"/sonarr/api/{version}/command");
+        var command = JObject.Parse(post.Body);
+        command.Value<string>("name").Should().Be("EpisodeSearch");
+        command["episodeIds"]!.Values<int>().Should().Equal(2);
+        (await db.Episodes.AsNoTracking().SingleAsync(e => e.ArrId == 1)).Searched.Should().BeFalse();
+        (await db.ArrActivityOperations.SingleAsync()).CommandId.Should().Be(42);
     }
 
     [Theory]
@@ -1322,7 +1388,10 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                     seasons = new[] { new { seasonNumber = 0, monitored = _specialsSeasonMonitored }, new { seasonNumber = 1, monitored = true }, new { seasonNumber = 2, monitored = true } }
                 }))
                 : relative.EndsWith("/command") && ctx.Request.HttpMethod == "GET"
-                    ? _invalidInventoryAfterTwoSearches && _requests.Count(r => r.Method == "POST") >= 2 ? "{}"
+                    ? _commandInventory != null ? _commandInventory(
+                        _requests.Count(r => r.Method == "GET" && r.Path.EndsWith("/command", StringComparison.Ordinal)),
+                        _requests.Count(r => r.Method == "POST"))
+                    : _invalidInventoryAfterTwoSearches && _requests.Count(r => r.Method == "POST") >= 2 ? "{}"
                     : _limitAfterFirstSearch && _requests.Any(r => r.Method == "POST")
                         ? """[{"name":"SeasonSearch","status":"started"}]""" : _commandsJson
                 : relative.Contains("/episodefile?") || relative.EndsWith("/qualityprofile") ? "[]" : "{}";
