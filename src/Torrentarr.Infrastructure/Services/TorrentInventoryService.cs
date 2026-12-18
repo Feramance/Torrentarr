@@ -119,7 +119,9 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                                     if (code != null)
                                     {
                                         item.LocalFilesComplete = false;
-                                        expectedMissing = code == "missing-file" && (file.Priority == 0 || file.Progress < 1 && !file.IsSeed);
+                                        expectedMissing = code == "missing-file" && (file.Priority == 0
+                                            || file.Progress < 1 && !file.IsSeed
+                                                && !torrent.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase));
                                         if (!expectedMissing)
                                         {
                                             item.RecycleFilesComplete = false;

@@ -1,6 +1,7 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
@@ -12,6 +13,7 @@ namespace Torrentarr.Infrastructure.Services;
 
 public partial class ArrImportService
 {
+    private const string MissingQueueOutputPath = "An Arr queue row for this hash has no verifiable full output path.";
     private sealed record StalledQueueAction(string Arr, string Server, string Category, long AddedOn,
         string ClientEndpoint, string Client, string Hash, string TorrentCategory, int[] Rows, SearchCandidate[] Candidates, bool Replace, string Stage,
         string? ContentPath = null, bool RequireStall = true, int? InFlightRow = null, int[]? ConfirmedRows = null, Dictionary<int, string>? QueueEvidence = null, string? ActionId = null);
@@ -232,10 +234,16 @@ public partial class ArrImportService
                 .ToListAsync(ct);
             if (holds.Count == 0) return;
             using var queue = OpenParkingQueue(arr);
-            var queued = (await queue.Read(ct)).Select(row => row.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (queued.Any(string.IsNullOrWhiteSpace)) return;
-            foreach (var hold in holds.Where(i => !queued.Contains(i.SubjectId)))
+            var snapshot = await queue.Read(ct);
+            var queued = snapshot.Select(row => row.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var named = snapshot.Where(row => !string.IsNullOrWhiteSpace(row.DownloadClient))
+                .Select(row => row.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var hold in holds)
             {
+                var stillQueued = queued.Contains(hold.SubjectId);
+                if (stillQueued
+                    ? !named.Contains(hold.SubjectId) || hold.Evidence?.Detail?.Contains(MissingQueueOutputPath, StringComparison.Ordinal) != true
+                    : queued.Any(string.IsNullOrWhiteSpace)) continue;
                 if (!_config.IsOperationCurrent() || ct.IsCancellationRequested) return;
                 if (_config.GetTorrentClient(hold.ClientInstance)?.Disabled != false
                     || _qbitManager.GetClient(hold.ClientInstance) is not { } client)
@@ -256,9 +264,16 @@ public partial class ArrImportService
                         if (action == null || action.InFlightRow.HasValue || action.Stage is not ("done" or "prepared")
                             || action.Stage == "prepared" && action.ConfirmedRows is { Length: > 0 }) continue;
                     }
+                    if (stillQueued)
+                    {
+                        if (current == null) continue;
+                        var (matches, _, otherRows) = await ReadOwnedQueueAsync(queue, current, removed: false, ct);
+                        if (otherRows || !matches.Any(row => row.VerifiedClientId.HasValue)) continue;
+                    }
                     if (!_config.IsOperationCurrent()) return;
                     await _issues.ResolveVerifiedAsync(StalledQueueIssue(subject, arr.Category), started,
-                        "The Arr queue no longer contains this download.", ct);
+                        stillQueued ? "The Arr queue row was matched to its reported download client and hash."
+                            : "The Arr queue no longer contains this download.", ct);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
@@ -282,7 +297,8 @@ public partial class ArrImportService
 
     private static string QueueRowEvidence(ParkingQueueRow row) =>
         string.Join("|", row.Candidates.Select(candidate => $"{candidate.Type}:{candidate.ArrId}:{candidate.SeriesId}:{candidate.AuthorId}")
-            .Distinct().Order(StringComparer.Ordinal));
+            .Distinct().Order(StringComparer.Ordinal))
+        + (row.VerifiedClientId is { } id && string.IsNullOrWhiteSpace(row.OutputPath) ? $"|download-client:{id}" : "");
 
     private static string? QueuePayloadPath(string? path)
     {
@@ -301,22 +317,32 @@ public partial class ArrImportService
             : [.. confirmed, rows[0].Id];
 
     private async Task<ParkingQueueRow[]> ReadOwnedQueueRowsAsync(ParkingQueue queue, TorrentInfo expected,
-        bool removed, CancellationToken ct) => (await ReadOwnedQueueAsync(queue, expected, removed, ct)).Rows;
+        bool removed, CancellationToken ct) => (await ReadOwnedQueueAsync(queue, expected, removed, ct, allowClientRoute: false)).Rows;
 
     private async Task<(ParkingQueueRow[] Rows, TorrentInfo? Current, bool OtherRows)> ReadOwnedQueueAsync(
-        ParkingQueue queue, TorrentInfo expected, bool removed, CancellationToken ct)
+        ParkingQueue queue, TorrentInfo expected, bool removed, CancellationToken ct, bool allowClientRoute = true)
     {
         var path = QueuePayloadPath(expected.ContentPath) ?? throw new IOException("The torrent has no verifiable full content path.");
         var queueRows = (await queue.Read(ct)).Where(row => HashMatches(row.Hash, expected.Hash)).ToArray();
-        if (queueRows.Any(row => QueuePayloadPath(row.OutputPath) == null))
-            throw new IOException("An Arr queue row for this hash has no verifiable full output path.");
+        var routes = allowClientRoute && queueRows.Any(row => !string.IsNullOrWhiteSpace(row.DownloadClient))
+            ? await ReadQueueClientRoutesAsync(queue.Adapter, ct) : new Dictionary<string, (string Instance, int Id)>();
+        if (allowClientRoute && queueRows.Any(row => !string.IsNullOrWhiteSpace(row.DownloadClient)
+            && !routes.ContainsKey(row.DownloadClient)))
+            throw new IOException("An Arr queue row reports an unverified download client.");
+        var relevant = queueRows.Where(row => !routes.TryGetValue(row.DownloadClient ?? "", out var route)
+                || route.Instance.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase))
+            .Select(row => routes.TryGetValue(row.DownloadClient ?? "", out var route) ? row with { VerifiedClientId = route.Id } : row).ToArray();
+        if (relevant.Any(row => QueuePayloadPath(row.OutputPath) == null
+            && !(row.VerifiedClientId.HasValue && string.IsNullOrWhiteSpace(row.OutputPath))))
+            throw new IOException(MissingQueueOutputPath);
+        var needsPathProof = relevant.Any(row => !row.VerifiedClientId.HasValue);
 
         TorrentInfo? current = null;
         var foundOwner = false;
         foreach (var (id, settings) in _config.GetAllTorrentClients())
         {
             var owner = id.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase);
-            if (!owner && (string.IsNullOrWhiteSpace(settings.Host) || settings.Host == "CHANGE_ME")) continue;
+            if (!owner && (!needsPathProof || string.IsNullOrWhiteSpace(settings.Host) || settings.Host == "CHANGE_ME")) continue;
             var client = settings.Disabled ? null : _qbitManager.GetClient(id);
             if (client == null) throw new IOException("A relevant torrent client inventory is unavailable.");
             var copy = await client.GetTorrentAsync(expected.Hash, ct);
@@ -336,11 +362,54 @@ public partial class ArrImportService
             if (current != null) current.ClientInstanceId = id;
         }
         if (!foundOwner) throw new IOException("No configured client owns the torrent.");
-        var owned = queueRows.Where(row => QueuePayloadPath(row.OutputPath) == path).ToArray();
-        var otherRows = owned.Length != queueRows.Length;
-        if (queue.Adapter is SonarrClient && otherRows)
+        var owned = relevant.Where(row => QueuePayloadPath(row.OutputPath) == path
+            || row.VerifiedClientId.HasValue && string.IsNullOrWhiteSpace(row.OutputPath)).ToArray();
+        var otherRows = owned.Length != relevant.Length;
+        // Sonarr may remove every episode row for a tracked download in one request.
+        if (queue.Adapter is SonarrClient && owned.Length > 0 && owned.Length != queueRows.Length)
             throw new IOException("A Sonarr queue row for this download has a different output path.");
         return (owned, current, otherRows);
+    }
+
+    private async Task<Dictionary<string, (string Instance, int Id)>> ReadQueueClientRoutesAsync(IArrActivityClient adapter, CancellationToken ct)
+    {
+        var routes = new Dictionary<string, (string Instance, int Id)>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            var clients = await adapter.ReadActivityAsync("downloadclient", ct);
+            foreach (var group in clients.OfType<JObject>().Where(entry => entry.Value<string>("name") is { Length: > 0 })
+                .GroupBy(entry => entry.Value<string>("name")!, StringComparer.OrdinalIgnoreCase))
+            {
+                if (group.Count() != 1) continue;
+                var entry = group.Single();
+                if (!string.Equals(entry.Value<string>("implementation"), "QBittorrent", StringComparison.OrdinalIgnoreCase)
+                    || entry.Value<int?>("id") is not > 0 || entry["fields"] is not JArray fields) continue;
+                JToken? Field(string name) => fields.OfType<JObject>().SingleOrDefault(f => f.Value<string>("name") == name)?["value"];
+                var host = Field("host")?.Value<string>();
+                if (string.IsNullOrWhiteSpace(host) || Field("port")?.Value<int?>() is not (>= 1 and <= 65535)
+                    || Field("useSsl")?.Type != JTokenType.Boolean) continue;
+                var port = Field("port")!.Value<int>();
+                var scheme = Field("useSsl")!.Value<bool>() ? "https" : "http";
+                var urlBase = (Field("urlBase")?.Value<string>() ?? "").Trim('/');
+                var matches = _config.GetAllTorrentClients().Where(pair =>
+                {
+                    if (!pair.Value.Type.Equals("qbittorrent", StringComparison.OrdinalIgnoreCase)) return false;
+                    var configured = pair.Value.Host.Contains("://", StringComparison.Ordinal)
+                        ? pair.Value.Host : $"http://{pair.Value.Host}";
+                    return Uri.TryCreate($"{configured}:{pair.Value.Port}", UriKind.Absolute, out var uri)
+                        && uri.Scheme == scheme && uri.Port == port && string.IsNullOrEmpty(uri.UserInfo)
+                        && uri.IdnHost.Equals(host.Trim('[', ']'), StringComparison.OrdinalIgnoreCase)
+                        && uri.AbsolutePath.Trim('/') == urlBase && uri.Query.Length == 0 && uri.Fragment.Length == 0;
+                }).Take(2).ToArray();
+                if (matches.Length == 1) routes[group.Key] = (matches[0].Key, entry.Value<int>("id"));
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug("Arr download-client mapping unavailable ({ErrorType}); named rows remain unverified", ex.GetType().Name);
+            routes.Clear();
+        }
+        return routes;
     }
 
     private void VerifyQueueBlocklistState(TorrentInfo expected, ArrInstanceConfig arr, TorrentInfo current, bool requireStall)

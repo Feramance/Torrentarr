@@ -560,6 +560,9 @@ public class LidarrQueueItem
 
     [JsonProperty("outputPath")]
     public string? OutputPath { get; set; }
+
+    [JsonProperty("downloadClient")]
+    public string? DownloadClient { get; set; }
 }
 
 /// <summary>

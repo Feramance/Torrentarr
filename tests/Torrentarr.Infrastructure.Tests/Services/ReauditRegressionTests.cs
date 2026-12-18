@@ -31,9 +31,11 @@ public sealed class ReauditRegressionTests
     private static ArrInstanceConfig Config(string type, string url) => new() { Type = type, URI = url, APIKey = "test", Category = "media", ReSearch = true };
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task BackgroundSyncRetiresMissingPathHoldOnlyAfterQueueAndClientVerification(bool uncertain)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task BackgroundSyncRetiresMissingPathHoldOnlyAfterQueueAndClientVerification(bool uncertain, bool named)
     {
         using var stub = new ArrStub { QueueOutputPath = "" };
         var config = new TorrentarrConfig();
@@ -55,8 +57,9 @@ public sealed class ReauditRegressionTests
             ContentPath = "/downloads/current"
         };
         var client = new Mock<ITorrentClient>();
-        client.SetupSequence(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new IOException()).ReturnsAsync(torrent);
+        var reads = 0;
+        client.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>()))
+            .Returns(() => ++reads == 1 ? Task.FromException<TorrentInfo?>(new IOException()) : Task.FromResult<TorrentInfo?>(torrent));
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
         ArrImportService Imports() => new(NullLogger<ArrImportService>.Instance, config, registry.Object, db, issues: reporter);
@@ -64,7 +67,13 @@ public sealed class ReauditRegressionTests
         var restarted = Imports();
         await restarted.ReconcileImportRescuesAsync("media");
         (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull();
-        stub.SuccessfulRows.Add(1);
+        if (named)
+        {
+            stub.QueueDownloadClient = "qBit";
+            stub.QueueClientHost = "fixture";
+            torrent.State = "stoppedDL";
+        }
+        else stub.SuccessfulRows.Add(1);
         await restarted.ReconcileImportRescuesAsync("media");
         (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull();
         if (uncertain)
@@ -136,6 +145,12 @@ public sealed class ReauditRegressionTests
     [InlineData("readded-after-dispatch", false)]
     [InlineData("stale-path", false)]
     [InlineData("missing-path", false)]
+    [InlineData("named-pathless-copy", true)]
+    [InlineData("named-same-path-copy", true)]
+    [InlineData("named-other-client", false)]
+    [InlineData("named-duplicate-endpoint", false)]
+    [InlineData("named-unmapped-path-present", false)]
+    [InlineData("named-client-reassigned", false)]
     [InlineData("distinct-copy", true)]
     public async Task StalledBlocklistRequiresVerifiedClientAndQueueRow(string scenario, bool shouldBlocklist)
     {
@@ -165,11 +180,11 @@ public sealed class ReauditRegressionTests
         owner.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(() => current);
         var other = new Mock<ITorrentClient>();
         other.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>()))
-            .ReturnsAsync(scenario is "duplicate" or "distinct-copy" ? new TorrentInfo
+            .ReturnsAsync(scenario is "duplicate" or "distinct-copy" or "named-pathless-copy" or "named-same-path-copy" ? new TorrentInfo
             {
                 Hash = "ABC",
                 State = "uploading",
-                ContentPath = scenario == "duplicate" ? torrent.ContentPath : "/other/copy"
+                ContentPath = scenario == "distinct-copy" ? "/other/copy" : torrent.ContentPath
             } : null);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("owner")).Returns(owner.Object);
@@ -180,6 +195,18 @@ public sealed class ReauditRegressionTests
             await original.Database.EnsureCreatedAsync();
             if (scenario == "stale-path") stub.QueueOutputPath = "/old/torrent";
             if (scenario == "missing-path") stub.QueueOutputPath = "";
+            if (scenario.StartsWith("named-", StringComparison.Ordinal))
+            {
+                if (scenario is not ("named-same-path-copy" or "named-unmapped-path-present")) stub.QueueOutputPath = "";
+                stub.QueueDownloadClient = "qBit";
+                stub.QueueClientHost = scenario switch
+                {
+                    "named-other-client" => "other.example",
+                    "named-unmapped-path-present" => "unmapped.example",
+                    _ => "owner.example"
+                };
+                if (scenario == "named-duplicate-endpoint") cfg.TorrentClients["other"].Host = "http://owner.example";
+            }
             var service = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, original);
             await service.PrepareStalledBlocklistAsync(torrent, "media");
             if (scenario is "after-dispatch" or "readded-after-dispatch" or "row-changed")
@@ -188,6 +215,7 @@ public sealed class ReauditRegressionTests
         }
 
         if (scenario is "row-changed" or "row-refreshed") stub.QueueId = 2;
+        if (scenario == "named-client-reassigned") stub.QueueClientHost = "other.example";
         if (scenario == "recovered") torrent.State = "uploading";
         if (scenario == "stopped-after-prepare") torrent.State = "stoppedDL";
         if (scenario == "tagged-after-prepare") torrent.Tags = TorrentTags.FreeSpacePaused;
@@ -969,6 +997,8 @@ public sealed class ReauditRegressionTests
         public int Deletes, Puts, Searches;
         public int QueueId = 1;
         public string QueueOutputPath = "/downloads/current";
+        public string? QueueDownloadClient;
+        public string? QueueClientHost;
         public string LastDelete = "";
         public ArrStub()
         {
@@ -981,6 +1011,17 @@ public sealed class ReauditRegressionTests
                     HttpListenerContext context; try { context = await _listener.GetContextAsync(); } catch { break; }
                     var path = context.Request.Url!.AbsolutePath; var method = context.Request.HttpMethod; var body = "[]";
                     if (path.EndsWith("/api")) body = "{\"current\":\"v3\"}";
+                    else if (path.EndsWith("/downloadclient") && QueueClientHost != null)
+                        body = System.Text.Json.JsonSerializer.Serialize(new[] { new
+                        {
+                            id = 19, name = "qBit", implementation = "QBittorrent",
+                            fields = new[]
+                            {
+                                new { name = "host", value = (object)QueueClientHost },
+                                new { name = "port", value = (object)new TorrentClientInstanceConfig().Port },
+                                new { name = "useSsl", value = (object)false }
+                            }
+                        } });
                     else if (RejectCatalog && path.EndsWith("/movie")) context.Response.StatusCode = 502;
                     else if (path.EndsWith("/system/status")) body = """{"version":"4.0.0","appName":"Sonarr"}""";
                     else if (path.EndsWith("/queue"))
@@ -990,6 +1031,7 @@ public sealed class ReauditRegressionTests
                             {
                                 id,
                                 downloadId = "ABC",
+                                downloadClient = QueueDownloadClient,
                                 outputPath = id == ExtraQueueId ? ExtraOutputPath ?? QueueOutputPath : QueueOutputPath,
                                 movieId = id == ExtraQueueId && ExtraOutputPath != null ? 43 : 42,
                                 albumId = 42,

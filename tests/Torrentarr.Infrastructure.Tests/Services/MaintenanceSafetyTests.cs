@@ -1505,6 +1505,20 @@ public sealed class MaintenanceSafetyTests : IDisposable
 
     [Theory]
     [InlineData(0, false)]
+    [InlineData(1, true)]
+    public async Task ClientMissingFilesStateDistinguishesSelectedPayloadFromExcludedFiles(int priority, bool report)
+    {
+        var torrent = AddTorrent();
+        torrent.State = "missingFiles";
+        _files[torrent.Hash].Add(new() { Name = "missing.mkv", Size = 1, Priority = priority, Progress = 0 });
+        var inventory = await _inventory.BuildAsync();
+        inventory.Diagnostics.Any(d => d.Code == "missing-file").Should().Be(report);
+        inventory.Torrents.Single().RecycleFilesComplete.Should().Be(!report);
+        inventory.LocalPathReferences.Should().ContainKey(Path.Combine(_root, "missing.mkv"));
+    }
+
+    [Theory]
+    [InlineData(0, false)]
     [InlineData(0, true)]
     [InlineData(1, false)]
     [InlineData(1, true)]

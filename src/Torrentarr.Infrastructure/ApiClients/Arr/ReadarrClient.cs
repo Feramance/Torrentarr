@@ -385,6 +385,9 @@ public class ReadarrQueueItem
 
     [JsonProperty("outputPath")]
     public string? OutputPath { get; set; }
+
+    [JsonProperty("downloadClient")]
+    public string? DownloadClient { get; set; }
 }
 
 public class ReadarrBookFile
