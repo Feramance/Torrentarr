@@ -237,7 +237,7 @@ SearchLimit = 5
 # Order searches by episode air year
 SearchByYear = true
 
-# Reverse search order (true = oldest first, false = newest first)
+# Search year order (false = oldest first, true = newest first)
 SearchInReverse = false
 
 # Delay between searches in seconds
