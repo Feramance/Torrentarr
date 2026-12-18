@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
 using Torrentarr.Core.Configuration;
@@ -14,7 +16,7 @@ public static class RadarrSearchReceipt
     private const string MarkerPrefix = "Torrentarr/";
     public sealed record Hold(Guid Id, string Instance, int MovieId);
 
-    private sealed record Claim(string Marker, int? AcceptedId = null);
+    private sealed record Claim(string Marker, int? AcceptedId = null, long? SubmittedAt = null);
 
     private static async Task<List<(Hold Hold, string Key, string Data, bool Confirmed)>> ReadHoldsAsync(TorrentarrDbContext db)
     {
@@ -52,12 +54,34 @@ public static class RadarrSearchReceipt
     internal static async Task<bool> SubmitAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig config,
         RadarrClient client, int movieId, CancellationToken ct)
     {
-        var key = MaintenancePersistence.Key(instance, $"{ArrActivityTracking.ServerKey(config)}:{movieId}", Kind);
+        var rawUri = config.URI.TrimEnd('/');
+        var canonicalUri = Uri.TryCreate(rawUri, UriKind.Absolute, out var uri)
+            ? uri.GetComponents(UriComponents.AbsoluteUri, UriFormat.UriEscaped).TrimEnd('/') : rawUri;
+        var canonicalHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonicalUri)));
+        var key = MaintenancePersistence.Key(instance, $"V2-{canonicalHash}:{movieId}", Kind);
         async Task<string?> ReadAsync() => await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
             .Select(row => row.Data).SingleOrDefaultAsync(ct);
 
         var stored = await ReadAsync();
         var ownsNewClaim = false;
+        if (stored == null)
+        {
+            // Previous keys stored only a case-sensitive URL hash; an unknown hash can't prove a distinct endpoint.
+            var scope = instance.ToUpperInvariant() + "|";
+            var suffix = $":{movieId}|{Kind}";
+            var legacy = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(scope)
+                && !row.Key.StartsWith(scope + "V2-") && row.Key.EndsWith(suffix))
+                .Select(row => new { row.Key, row.Data }).Take(2).ToListAsync(ct);
+            if (legacy is [var prior] && (prior.Key == MaintenancePersistence.Key(instance,
+                    $"{ArrActivityTracking.ServerKey(config)}:{movieId}", Kind)
+                || prior.Key == MaintenancePersistence.Key(instance, $"{canonicalHash}:{movieId}", Kind)))
+            {
+                key = prior.Key;
+                stored = prior.Data;
+            }
+            else if (legacy.Count != 0)
+                throw new RadarrSearchSubmissionUnknownException(previouslyHeld: true);
+        }
         if (stored == null)
         {
             var candidate = JsonConvert.SerializeObject(new Claim(RadarrClient.NewSearchReceipt()));
@@ -76,9 +100,11 @@ public static class RadarrSearchReceipt
         void FinishAfterProgress(string expected) =>
             ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.FinishClaimAsync(db, key, expected, null));
 
+        if (!ownsNewClaim) ArrActivityTracking.RecordSearchRecovery();
+
         if (claim.AcceptedId is { } knownId)
         {
-            await ArrActivityTracking.RecordObservedCommandAsync(knownId, ct);
+            await ArrActivityTracking.RecordObservedCommandAsync(knownId, claim.SubmittedAt, ct);
             FinishAfterProgress(stored!);
             return true;
         }
@@ -97,14 +123,21 @@ public static class RadarrSearchReceipt
                 await MaintenancePersistence.FinishClaimAsync(db, key, stored!, null);
                 return false;
             }
+
+            var timedClaim = claim with { SubmittedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
+            var timedData = JsonConvert.SerializeObject(timedClaim);
+            if (!await MaintenancePersistence.FinishClaimAsync(db, key, stored!, timedData))
+                throw new RadarrSearchSubmissionUnknownException(previouslyHeld: true);
+            claim = timedClaim;
+            stored = timedData;
         }
 
         try
         {
             var accepted = await client.SearchMovieAsync(movieId, claim.Marker, reconcileOnly: !ownsNewClaim,
-                accepted: async id =>
+                accepted: async (id, queuedAt) =>
                 {
-                    var next = JsonConvert.SerializeObject(claim with { AcceptedId = id });
+                    var next = JsonConvert.SerializeObject(claim with { AcceptedId = id, SubmittedAt = claim.SubmittedAt ?? queuedAt });
                     try
                     {
                         // A sibling may have recorded the same acceptance; do not overwrite newer evidence.
@@ -115,6 +148,8 @@ public static class RadarrSearchReceipt
                     {
                         throw new RadarrSearchSubmissionUnknownException(previouslyHeld: !ownsNewClaim);
                     }
+                    await ArrActivityTracking.RecordObservedCommandAsync(id, claim.SubmittedAt ?? queuedAt,
+                        ConfigMutationGuard.DispatchedActionToken(ct));
                     FinishAfterProgress(next);
                 }, ct);
             if (!accepted && ownsNewClaim) await MaintenancePersistence.FinishClaimAsync(db, key, stored!, null);

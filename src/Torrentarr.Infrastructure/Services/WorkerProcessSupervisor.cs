@@ -30,7 +30,8 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     private readonly ConcurrentQueue<(string Instance, string Owner, long ExitedAt)> _deferredReceiptRecovery = new();
     private readonly Func<string, ProcessStartInfo> _startInfo;
     private volatile bool _stopping;
-    private CancellationToken _hostStoppingToken;
+    private readonly Dictionary<Process, string> _dispatchOwners = new();
+    private readonly HashSet<Task> _recoveryTasks = new();
     private readonly object _gate = new();
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly HashSet<string> _reportedWorkers = new(StringComparer.OrdinalIgnoreCase);
@@ -58,7 +59,6 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _hostStoppingToken = stoppingToken;
         await EnsureFFprobeUpdatedAsync(stoppingToken);
         stoppingToken.ThrowIfCancellationRequested();
         StartWorkers();
@@ -81,9 +81,9 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                     await MonitorWorkersAsync(stoppingToken);
                     await StopRemovedWorkersAsync(stoppingToken);
                     // One bounded retry per monitor pass, off the worker lifecycle path.
-                    if (!_stopping && receiptRecovery.IsCompleted && _deferredReceiptRecovery.TryDequeue(out var deferred))
-                        receiptRecovery = Task.Run(() => RecoverExitedWorkerCommandsAsync(
-                            deferred.Instance, deferred.Owner, deferred.ExitedAt, stoppingToken));
+                    lock (_gate)
+                        if (!_stopping && receiptRecovery.IsCompleted && _deferredReceiptRecovery.TryDequeue(out var deferred))
+                            receiptRecovery = TrackRecovery(deferred.Instance, deferred.Owner, deferred.ExitedAt);
                     nextMonitor = DateTimeOffset.UtcNow.AddSeconds(5);
                 }
                 else if (_reloader?.GetStatus()?.State == "pending")
@@ -110,6 +110,11 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     {
         await StopWorkersAsync(cancellationToken);
         await base.StopAsync(cancellationToken);
+        Task[] inFlight;
+        lock (_gate) inFlight = _recoveryTasks.ToArray();
+        await Task.WhenAll(inFlight).WaitAsync(cancellationToken);
+        while (_deferredReceiptRecovery.TryDequeue(out var deferred))
+            await RecoverExitedWorkerCommandsAsync(deferred.Instance, deferred.Owner, deferred.ExitedAt, cancellationToken, deferBusy: false);
     }
 
     private void StartWorkers()
@@ -182,7 +187,12 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 await process.WaitForExitAsync(CancellationToken.None);
             }
         }
-        finally { process.Dispose(); }
+        finally
+        {
+            // Confirm the owner before disposing; the Exited callback may still be queued.
+            if (process.HasExited) ConfirmExit(instanceName, process, DateTime.UtcNow.Ticks);
+            process.Dispose();
+        }
         return true;
     }
 
@@ -469,6 +479,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 if (!existing.HasExited) return;
                 _processes.Remove(instanceName);
                 _processRevisions.Remove(existing);
+                ConfirmExit(instanceName, existing, DateTime.UtcNow.Ticks);
                 existing.Dispose();
             }
             Process? process = null;
@@ -489,14 +500,11 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 startInfo.Environment[TorrentStateCommands.WorkerOwnerVariable] = dispatchOwner;
                 process = Process.Start(startInfo) ?? throw new InvalidOperationException("Process.Start returned no process");
                 var child = process;
+                _dispatchOwners[process] = dispatchOwner;
                 process.Exited += (_, _) =>
                 {
-                    var exitObservedAt = DateTime.UtcNow.Ticks;
-                    _ = Task.Run(async () =>
-                    {
-                        WorkerExited(instanceName, child);
-                        await RecoverExitedWorkerCommandsAsync(instanceName, dispatchOwner, exitObservedAt, _hostStoppingToken);
-                    });
+                    var exitedAt = DateTime.UtcNow.Ticks;
+                    _ = Task.Run(() => WorkerExited(instanceName, child, exitedAt));
                 };
                 _reportedWorkers.Remove(instanceName);
                 _lastFailures.Remove(instanceName);
@@ -518,7 +526,11 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                         process.WaitForExit();
                     }
                     catch (Exception cleanupError) { _logger.LogWarning(cleanupError, "Unable to terminate failed worker launch for {Instance}", instanceName); }
-                    finally { process.Dispose(); }
+                    finally
+                    {
+                        if (process.HasExited) ConfirmExit(instanceName, process, DateTime.UtcNow.Ticks);
+                        process.Dispose();
+                    }
                 }
                 _lastFailures[instanceName] = (null, DiagnosticText.Error(ex));
                 _logger.LogError("Unable to start worker for {Instance}: {Error}", instanceName, _lastFailures[instanceName].Error);
@@ -527,7 +539,26 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         }
     }
 
-    private async Task RecoverExitedWorkerCommandsAsync(string instance, string owner, long exitObservedAt, CancellationToken ct)
+    private void ConfirmExit(string instance, Process process, long exitedAt)
+    {
+        lock (_gate)
+            if (_dispatchOwners.Remove(process, out var owner))
+                TrackRecovery(instance, owner, exitedAt);
+    }
+
+    private Task TrackRecovery(string instance, string owner, long exitedAt)
+    {
+        var task = Task.Run(() => RecoverExitedWorkerCommandsAsync(instance, owner, exitedAt, CancellationToken.None));
+        _recoveryTasks.Add(task);
+        _ = task.ContinueWith(completed =>
+        {
+            lock (_gate) _recoveryTasks.Remove(completed);
+        }, TaskScheduler.Default);
+        return task;
+    }
+
+    private async Task RecoverExitedWorkerCommandsAsync(string instance, string owner, long exitObservedAt, CancellationToken ct,
+        bool deferBusy = true)
     {
         if (_scopes == null || ct.IsCancellationRequested) return;
         try
@@ -538,7 +569,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 token => TorrentStateCommands.MarkExitedWorkerCommandsUncertainAsync(db, owner, exitObservedAt, token),
                 ct, _logger, instance: instance);
         }
-        catch (SqliteWriteBusyException) when (!ct.IsCancellationRequested)
+        catch (SqliteWriteBusyException) when (deferBusy && !ct.IsCancellationRequested)
         {
             // A reversible worker stop pauses retries, but must not discard confirmed exits.
             _deferredReceiptRecovery.Enqueue((instance, owner, exitObservedAt));
@@ -550,11 +581,12 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         }
     }
 
-    private void WorkerExited(string name, Process process)
+    private void WorkerExited(string name, Process process, long exitedAt)
     {
         lock (_gate)
         {
             name = _processes.FirstOrDefault(p => ReferenceEquals(p.Value, process)).Key ?? name;
+            ConfirmExit(name, process, exitedAt);
             if (!_processes.TryGetValue(name, out var current) || !ReferenceEquals(current, process)) return;
             _processes.Remove(name);
             _processRevisions.Remove(process);

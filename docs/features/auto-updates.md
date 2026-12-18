@@ -158,11 +158,20 @@ Host. If Windows PowerShell cannot compile the helper's file replacement
 command, the update fails before changing either executable. Install the
 matching release files manually if your system policy forbids this operation.
 
-If startup cannot verify the pair, it stops without launching a Worker. Keep
-the update journal and backup copies, and restore both executables from the
-same verified release. Do not mix the files or delete the recovery records
-just to make startup proceed. Recovery does not apply to a self-update that
-was started by an older release without a journal.
+If startup cannot verify the pair, it stops without launching a Worker. Stop
+the Host, Workers and any update helper or automatic restart. Preserve the
+`<host-executable>.update-pending` journal and all staged and backup files.
+First check that the configured Worker path matches the installation that
+started the update; fixing a path mismatch may let automatic recovery run.
+
+If the journal itself is invalid and automatic recovery is not possible,
+manually install and verify both executables from the same trusted release,
+including the executable at any configured Worker override. Only after
+verifying the matching pair, move the invalid journal out of its active path
+and keep it with the saved recovery files before restarting. Do not mix
+release files or remove recovery evidence to bypass verification. Recovery
+does not apply to a self-update that was started by an older release without a
+journal.
 
 ### No binary for this platform
 

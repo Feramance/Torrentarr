@@ -375,8 +375,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 var freshOwnership = await CollectOwnershipAsync();
                 if (!freshOwnership.IsComplete)
                     throw new IOException("Unable to verify file ownership after recycling preparation.");
-                if (movedPaths.Any(move => freshOwnership.LocalPathReferences.TryGetValue(Path.GetFullPath(move.Source), out var owners)
-                    && owners.Any(IsOtherOwner)))
+                var aliases = OperatingSystem.IsMacOS()
+                    ? freshOwnership.LocalPathReferences.Where(reference => reference.Value.Any(IsOtherOwner))
+                        .Select(reference => OrphanOwnershipKey(reference.Key)).ToHashSet(OrphanOwnershipComparer)
+                    : null;
+                if (movedPaths.Any(move =>
+                    aliases?.Contains(OrphanOwnershipKey(Path.GetFullPath(move.Source)))
+                    ?? (freshOwnership.LocalPathReferences.TryGetValue(Path.GetFullPath(move.Source), out var owners)
+                        && owners.Any(IsOtherOwner))))
                     throw new IOException("Cannot complete recycling because another torrent now owns a staged source path.");
                 ownershipVerifiedAfterStaging = true;
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport);
@@ -524,7 +530,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 var destination = BuildRecycleDestination(source, clientInstanceId, expected.Category, cfg);
                 if (FreeSpaceService.StorageIdentity(Path.GetDirectoryName(source)!, distinguishMounts: true)
                     != FreeSpaceService.StorageIdentity(Path.GetDirectoryName(destination)!, distinguishMounts: true))
-                    throw new IOException("Protected record-first recycling requires a same-mount destination.");
+                    return new(false, true, 0,
+                        "Protected recycling deferred: source and recycle destination must be on the same mount. The torrent record and payload were not changed.",
+                        Deferred: true);
                 entry = Ledger.Prepare(clientInstanceId, source, destination, hash);
 
                 var before = await inspectOwnership();
@@ -819,7 +827,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
         return false;
     }
 
-    public Task<SafeDeletionResult> DeleteOrphanFileAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default)
+    private static bool ReviewedOrphanStillMatches(string path, string? reviewed, bool directory)
+    {
+        if (!RecycleFileIdentity.IsSupported) return true;
+        try { return reviewed != null && reviewed == RecycleFileIdentity.ReadOrphan(path, directory); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    public Task<SafeDeletionResult> DeleteOrphanFileAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default, string? reviewedIdentity = null)
     {
         using var configuration = _config.BeginOperation();
         var cfg = _config.GetTorrentClient(clientInstanceId);
@@ -841,11 +856,19 @@ public sealed class SafeDeletionService : ISafeDeletionService
             || GetRecoveryPaths().Any(p => _paths.IsSafeDescendant(full, p)))
             return Task.FromResult(new SafeDeletionResult(false, true, 0, "File ownership is incomplete or the file is protected."));
         ct.ThrowIfCancellationRequested();
-        ConfigMutationGuard.AdmitAction(() => File.Delete(full), ct);
+        var deleted = false;
+        ConfigMutationGuard.AdmitAction(() =>
+        {
+            if (!ReviewedOrphanStillMatches(full, reviewedIdentity, directory: false)) return;
+            File.Delete(full);
+            deleted = true;
+        }, ct);
+        if (!deleted)
+            return Task.FromResult(new SafeDeletionResult(false, true, 0, "The reviewed orphan path changed; preview again.", Deferred: true));
         return Task.FromResult(new SafeDeletionResult(true, false, 0));
     }
 
-    public Task<SafeDeletionResult> DeleteEmptyOrphanDirectoryAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default)
+    public Task<SafeDeletionResult> DeleteEmptyOrphanDirectoryAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default, string? reviewedIdentity = null)
     {
         using var configuration = _config.BeginOperation();
         var cfg = _config.GetTorrentClient(clientInstanceId);
@@ -863,7 +886,15 @@ public sealed class SafeDeletionService : ISafeDeletionService
             || Directory.EnumerateFileSystemEntries(full).Any())
             return Task.FromResult(new SafeDeletionResult(false, true, 0, "Folder is protected, no longer orphaned, or not empty."));
         ct.ThrowIfCancellationRequested();
-        ConfigMutationGuard.AdmitAction(() => Directory.Delete(full, recursive: false), ct);
+        var deleted = false;
+        ConfigMutationGuard.AdmitAction(() =>
+        {
+            if (!ReviewedOrphanStillMatches(full, reviewedIdentity, directory: true)) return;
+            Directory.Delete(full, recursive: false);
+            deleted = true;
+        }, ct);
+        if (!deleted)
+            return Task.FromResult(new SafeDeletionResult(false, true, 0, "The reviewed orphan path changed; preview again.", Deferred: true));
         return Task.FromResult(new SafeDeletionResult(true, true, 0));
     }
 
@@ -996,7 +1027,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         Ledger.Write(entry with { State = "committed", RecycledAt = DateTimeOffset.UtcNow });
     }
 
-    public Task<long> PurgeRecycleEntryAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files, CancellationToken ct = default)
+    public Task<long> PurgeRecycleEntryAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files, CancellationToken ct = default, Action<long>? fileDeleted = null)
     {
         using var configuration = _config.BeginOperation();
         var cfg = _config.GetTorrentClient(clientInstanceId) ?? throw new InvalidOperationException("Unknown client.");
@@ -1012,15 +1043,17 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (!current.TryGetValue(file.Path, out var fresh) || fresh.Bytes != file.Bytes || fresh.LastWriteTicks != file.LastWriteTicks)
                 throw new IOException("Recycle file changed after preview; check again.");
             if (_paths.ValidateLocalPath(file.Path, ClientRecycleDirectory(cfg, clientInstanceId) ?? ResolveRecycleRoot(cfg), true) != null) throw new IOException("Recycle path changed before deletion.");
-            var info = new FileInfo(file.Path);
-            if (info.Length != file.Bytes || info.LastWriteTimeUtc.Ticks != file.LastWriteTicks) throw new IOException("Recycle file changed before deletion.");
             ConfigMutationGuard.AdmitAction(() =>
             {
                 if (file.ReviewedIdentity != RecycleFileIdentity.Read(file.Path))
                     throw new IOException("Recycle file identity changed after preview; check again.");
+                var info = new FileInfo(file.Path);
+                if (info.Length != file.Bytes || info.LastWriteTimeUtc.Ticks != file.LastWriteTicks)
+                    throw new IOException("Recycle file changed before deletion.");
                 File.Delete(file.Path);
             }, ct);
             bytes += file.Bytes;
+            fileDeleted?.Invoke(file.Bytes);
         }
         if ((!File.Exists(entry.Destination) && !Directory.Exists(entry.Destination)) || InspectRecycleFiles(entry).Count == 0)
         {

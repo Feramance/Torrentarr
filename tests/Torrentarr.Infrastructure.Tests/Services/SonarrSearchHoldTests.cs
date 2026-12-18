@@ -61,5 +61,78 @@ public sealed class SonarrSearchHoldTests : IDisposable
         (await SonarrSearchHolds.ListAsync(reopened)).Should().ContainSingle();
     }
 
+    [Fact]
+    public async Task FailedSafeReleaseIsRetriedAtAdmissionWithoutClearingAnAmbiguousHold()
+    {
+        var retries = new SonarrSearchHolds.ReleaseRetries();
+        var rejected = Plan("SeriesSearch", 1, null, 20);
+        Guid ambiguousId;
+        Guid rejectedId;
+        await using (var first = Open())
+        {
+            await first.Database.EnsureCreatedAsync();
+            var ambiguous = await SonarrSearchHolds.ClaimAsync(first, "one", Server, Plan("SeriesSearch", 2, null, 21), default);
+            ambiguousId = ambiguous.Claim!.Id;
+            var admitted = await SonarrSearchHolds.ClaimAsync(first, "one", Server, rejected, default);
+            rejectedId = admitted.Claim!.Id;
+            await first.Database.ExecuteSqlRawAsync("""
+                CREATE TRIGGER fail_hold_cleanup BEFORE UPDATE ON torrentarr_maintenance_state
+                BEGIN SELECT RAISE(ABORT, 'simulated failed hold cleanup'); END;
+                """);
+
+            // Existing caller only requests this cleanup after definitive rejection or recorded progress.
+            await SonarrSearchHolds.TryReleaseAsync(first, admitted, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, retries);
+            (await SonarrSearchHolds.ListAsync(first)).Select(hold => hold.Id).Should().BeEquivalentTo(new[] { ambiguousId, rejectedId });
+            await first.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_hold_cleanup");
+        }
+
+        await using var reopened = Open();
+        (await SonarrSearchHolds.ClaimAsync(reopened, "one", Server, rejected, default)).Claim.Should().BeNull(
+            "without the worker's proof, even this hold must remain closed");
+        var fresh = await SonarrSearchHolds.ClaimAsync(reopened, "one", Server, rejected, default, retries);
+        fresh.Claim.Should().NotBeNull();
+        fresh.Claim!.Id.Should().NotBe(rejectedId);
+        (await SonarrSearchHolds.ListAsync(reopened)).Select(hold => hold.Id).Should().BeEquivalentTo(new[] { ambiguousId, fresh.Claim.Id });
+        (await SonarrSearchHolds.ClaimAsync(reopened, "one", Server, Plan("EpisodeSearch", 2, 1, 21), default, retries))
+            .Claim.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("SeriesSearch")]
+    [InlineData("SeasonSearch")]
+    public async Task LargeBroadHoldsUseBoundedProofAndCannotMissAnOverlap(string command)
+    {
+        var covered = Enumerable.Range(1, 10001).Select(episode => new SearchCandidate
+        { SeriesId = 1, SeasonNumber = 2, ArrId = episode }).ToList();
+        var broad = new SonarrSearchPlan(covered[0], command, covered, covered.Count, covered.Count);
+        Guid original;
+        await using (var first = Open())
+        {
+            await first.Database.EnsureCreatedAsync();
+            var ordinary = await SonarrSearchHolds.ClaimAsync(first, "one", Server,
+                broad with { Covered = covered.GetRange(0, 10000) }, default);
+            ordinary.Claim!.Scope.EndpointWide.Should().BeFalse();
+            ordinary.Claim.Scope.KnownIds.Should().HaveCount(10000);
+            (await SonarrSearchHolds.ReleaseOfflineAsync(first, ordinary.Claim.Id)).Should().BeTrue();
+            var admitted = await SonarrSearchHolds.ClaimAsync(first, "one", Server, broad, default);
+            admitted.Claim!.Scope.EndpointWide.Should().BeTrue();
+            var row = await first.MaintenanceState.AsNoTracking().SingleAsync();
+            row.Data.Length.Should().BeLessThan(512);
+            original = admitted.Claim.Id;
+        }
+
+        await using var reopened = Open();
+        // Contradictory series/season metadata for the last covered ID must not permit a different command.
+        (await SonarrSearchHolds.ClaimAsync(reopened, "one", Server, Plan("EpisodeSearch", 10, 4, 10001), default))
+            .Claim.Should().BeNull();
+        (await SonarrSearchHolds.ClaimAsync(reopened, "one", Server, Plan("EpisodeSearch", null, null, 20000), default))
+            .Claim.Should().BeNull();
+        (await SonarrSearchHolds.ReleaseOfflineAsync(reopened, original)).Should().BeTrue();
+        (await SonarrSearchHolds.ClaimAsync(reopened, "one", Server, Plan("EpisodeSearch", 10, 4, 10001), default))
+            .Claim.Should().NotBeNull();
+        await Assert.ThrowsAsync<InvalidDataException>(() => SonarrSearchHolds.ClaimAsync(reopened, "one", Server,
+            broad with { Command = "EpisodeSearch" }, default));
+    }
+
     public void Dispose() => _root.Delete(true);
 }

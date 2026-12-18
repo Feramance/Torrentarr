@@ -89,6 +89,7 @@ if (firstArg is "--sonarr-search-holds" or "--radarr-search-holds")
                 "SeasonSearch" => $"series {hold.Series} season {hold.Season}",
                 _ => $"episodes {string.Join(",", hold.Episodes)}"
             };
+            if (hold.EndpointWide) scope += " (blocks all searches on this endpoint)";
             Console.WriteLine($"{hold.Id:D} {hold.Created:O} {DiagnosticText.Safe(hold.Instance)} {scope}");
         }
         return 0;
@@ -320,6 +321,7 @@ try
     builder.Services.AddScoped<ITorrentProcessor, TorrentProcessor>();
     builder.Services.AddScoped<IArrMediaService, ArrMediaService>();
     builder.Services.AddSingleton<SearchSubmissionTiming>();
+    builder.Services.AddSingleton<SonarrSearchHolds.ReleaseRetries>();
     builder.Services.AddScoped<ISearchExecutor, SearchExecutor>();
     builder.Services.AddScoped<QualityProfileSwitcherService>();
     builder.Services.AddSingleton<ITorrentCacheService, TorrentCacheService>();

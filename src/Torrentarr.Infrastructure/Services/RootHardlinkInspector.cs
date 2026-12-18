@@ -94,13 +94,20 @@ internal static class RootHardlinkInspector
         return path == root || path.StartsWith(prefix, StringComparison.Ordinal);
     }
 
-    internal static bool AreSameDirectory(string first, string second)
+    internal static string ReadBackupIdentity(string path, bool directory)
     {
-        using var firstDirectory = OpenPath(first, directory: true, identityOnly: true);
-        using var secondDirectory = OpenPath(second, directory: true, identityOnly: true);
-        var a = Read(firstDirectory, "");
-        var b = Read(secondDirectory, "");
-        return (a.DeviceMajor, a.DeviceMinor, a.Inode) == (b.DeviceMajor, b.DeviceMinor, b.Inode);
+        using var handle = OpenPath(path, directory, identityOnly: true);
+        // Linux x64 and arm64 native stat start with dev_t and ino_t. This small
+        // identity check does not need statx, which some containers deny.
+        if (RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64)
+        {
+            if (Fstat(handle, out var identity) != 0 || identity.Inode == 0)
+                throw new IOException("Filesystem did not provide complete backup identity.");
+            return FormattableString.Invariant($"{identity.Device}:{identity.Inode}");
+        }
+
+        var value = Read(handle, "");
+        return FormattableString.Invariant($"{value.DeviceMajor}:{value.DeviceMinor}:{value.Inode}");
     }
 
     internal static string ReadOrphanIdentity(string path, bool directory, bool includeFileChangeTime = true)
@@ -198,6 +205,16 @@ internal static class RootHardlinkInspector
         public static bool operator ==(Metadata left, Metadata right) => left.Equals(right);
         public static bool operator !=(Metadata left, Metadata right) => !left.Equals(right);
     }
+
+    [StructLayout(LayoutKind.Explicit, Size = 256)]
+    private struct BackupStat
+    {
+        [FieldOffset(0)] public ulong Device;
+        [FieldOffset(8)] public ulong Inode;
+    }
+
+    [DllImport("libc", EntryPoint = "fstat", SetLastError = true)]
+    private static extern int Fstat(SafeFileHandle handle, out BackupStat identity);
 
     [StructLayout(LayoutKind.Explicit, Size = 256)]
     private struct Filesystem { [FieldOffset(0)] public long Type; }

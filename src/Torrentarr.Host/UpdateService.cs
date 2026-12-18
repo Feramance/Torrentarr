@@ -389,7 +389,7 @@ public class UpdateService
             }
             catch (Exception ex)
             {
-                var recoveryPending = currentExe != null && File.Exists(JournalPath(currentExe));
+                var recoveryPending = ex is not PendingUpdateCleanupException && currentExe != null && File.Exists(JournalPath(currentExe));
                 if (helperStarted || unixActivated || recoveryPending)
                     lifetime.StopApplication();
                 else if (workersStopped && !helperStarted && _workers != null)
@@ -477,6 +477,7 @@ public class UpdateService
         }
     }
 
+    private sealed class PendingUpdateCleanupException() : IOException("The previous binary update still needs recovery cleanup. Close any process using its files and restart Torrentarr.");
     private sealed record UpdateJournal(string Suffix, string WorkerPath, string OldHost, string NewHost, string? OldWorker, string NewWorker);
     private static string JournalPath(string host) => host + ".update-pending";
     private static string UpdateLockPath(string host) => host + ".update-lock";
@@ -524,7 +525,7 @@ public class UpdateService
         var worker = targets[0];
         var host = targets[1];
         using var gate = LockUpdate(currentExe);
-        RecoverUpdate(currentExe, worker.Destination);
+        FinishPreviousUpdate(currentExe, worker.Destination);
         if (!File.Exists(host.Destination))
             throw new IOException("The installed Host executable is unavailable.");
         StageUpdate(targets, unix: true);
@@ -560,25 +561,35 @@ public class UpdateService
         {
             worker = Path.Combine(Path.GetDirectoryName(host)!, "torrentarr-workers-" + GetWorkerAssetPattern() + (windows ? ".exe" : ""));
         }
-        if (RecoverUpdate(host, Path.GetFullPath(worker)) is bool updated && windows)
-        {
-            // A stopped helper cannot report its result. Do not overwrite any result it did write.
-            var status = resultPath ?? UpdateResultPath;
-            try
-            {
-                using var output = new FileStream(status, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-                System.Text.Json.JsonSerializer.Serialize(output, new UpdateApplyState
-                {
-                    LastResult = updated ? "success" : "error",
-                    LastError = updated ? null : "The update was interrupted; the previous binaries were retained.",
-                    CompletedAt = DateTime.UtcNow
-                });
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-        }
+        RecoverUpdate(host, Path.GetFullPath(worker), windows ? resultPath ?? UpdateResultPath : null);
     }
 
-    internal static bool? RecoverUpdate(string host, string worker)
+    private static void FinishPreviousUpdate(string host, string worker, string? resultPath = null)
+    {
+        RecoverUpdate(host, worker, resultPath);
+        if (File.Exists(JournalPath(host))) throw new PendingUpdateCleanupException();
+    }
+
+    private static void PublishRecoveryResult(string status, bool updated)
+    {
+        if (File.Exists(status))
+        {
+            try
+            {
+                var existing = System.Text.Json.JsonSerializer.Deserialize<UpdateApplyState>(File.ReadAllText(status));
+                if (existing is { LastResult: "success" or "error", CompletedAt: not null }) return;
+            }
+            catch (System.Text.Json.JsonException) { }
+        }
+        ConfigMutationGuard.WriteAtomic(status, System.Text.Json.JsonSerializer.Serialize(new UpdateApplyState
+        {
+            LastResult = updated ? "success" : "error",
+            LastError = updated ? null : "The update was interrupted; the previous binaries were retained.",
+            CompletedAt = DateTime.UtcNow
+        }));
+    }
+
+    internal static bool? RecoverUpdate(string host, string worker, string? resultPath = null)
     {
         var pending = JournalPath(host);
         if (!File.Exists(pending)) return null;
@@ -604,13 +615,22 @@ public class UpdateService
         }
         else if (!updated && !(hostDigest == journal.OldHost && workerDigest == journal.OldWorker))
             throw new IOException("The installed Host/Worker pair could not be verified; recovery copies were preserved.");
-        // Once the pair is verified, a restart can repeat cleanup safely.
-        foreach (var destination in new[] { host, worker })
+        // A verified pair can start while result publication or cleanup is retried on a later startup.
+        try
         {
-            File.Delete(destination + ".new-" + journal.Suffix);
-            File.Delete(destination + ".bak-" + journal.Suffix);
+            if (resultPath != null) PublishRecoveryResult(resultPath, updated);
+            foreach (var destination in new[] { host, worker })
+            {
+                File.Delete(destination + ".new-" + journal.Suffix);
+                File.Delete(destination + ".bak-" + journal.Suffix);
+            }
+            if (resultPath != null) File.Delete(resultPath + ".new-" + journal.Suffix);
+            File.Delete(pending);
         }
-        File.Delete(pending);
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine("The binary pair is verified, but update cleanup remains pending: " + ex.Message);
+        }
         return updated;
     }
 
@@ -642,7 +662,7 @@ public class UpdateService
     {
         var targets = ResolveUpdateTargets(currentExe, currentDir, extractDir, configuredWorker);
         using var gate = LockUpdate(currentExe);
-        RecoverUpdate(currentExe, targets[0].Destination);
+        FinishPreviousUpdate(currentExe, targets[0].Destination, resultPath);
         StageUpdate(targets, unix: false);
         try
         {
@@ -663,8 +683,8 @@ public class UpdateService
         string resultPath, List<UpdateTarget> targets, UpdateJournal journal)
     {
         static string Quote(string value) => "'" + value.Replace("'", "''", StringComparison.Ordinal) + "'";
-        var targetObjects = string.Join(",\n", targets.Select(t =>
-            $"@{{Destination={Quote(t.Destination)};Staged={Quote(t.Staged)}}}"));
+        var targetObjects = string.Join(",\n", targets.Select((t, i) =>
+            $"@{{Destination={Quote(t.Destination)};Staged={Quote(t.Staged)};Digest={Quote(i == 0 ? journal.NewWorker : journal.NewHost)}}}"));
         var pending = JournalPath(currentExe);
         return $$"""
             $ErrorActionPreference = 'Stop'
@@ -688,9 +708,24 @@ public class UpdateService
                         if ($sameHost) { $process.WaitForExit() }
                     } finally { $process.Dispose() }
                 }
-                $gate = [IO.File]::Open({{Quote(UpdateLockPath(currentExe))}}, 'Open', 'ReadWrite', 'None')
+                $wait = [Diagnostics.Stopwatch]::StartNew()
+                while (-not $gate) {
+                    try {
+                        $gate = [IO.File]::Open({{Quote(UpdateLockPath(currentExe))}}, 'Open', 'ReadWrite', 'None')
+                    } catch {
+                        $errorCause = $_.Exception.GetBaseException()
+                        $win32Code = $errorCause.HResult -band 0xffff
+                        if ($errorCause -isnot [IO.IOException] -or $win32Code -notin 32, 33 -or $wait.ElapsedMilliseconds -ge 5000) { throw }
+                        Start-Sleep -Milliseconds 100
+                    }
+                }
                 if (-not [IO.File]::Exists($pending) -or [IO.File]::ReadAllText($pending) -cne $journal) { return }
                 $claimed = $true
+                foreach ($target in $targets) {
+                    if ((Get-FileHash -LiteralPath $target.Staged -Algorithm SHA256).Hash -cne $target.Digest) {
+                        throw 'A staged executable no longer matches the verified update.'
+                    }
+                }
                 Add-Type -Namespace Torrentarr -Name UpdateFiles -MemberDefinition @'
             [System.Runtime.InteropServices.DllImport("kernel32.dll", EntryPoint = "MoveFileExW",
                 CharSet = System.Runtime.InteropServices.CharSet.Unicode, ExactSpelling = true, SetLastError = true)]

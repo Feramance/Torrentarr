@@ -470,11 +470,18 @@ OSError: [Errno 5] Input/output error
 
 1. **Free Disk Space**: Delete old logs, torrents, or unused files
 2. **Fix Permissions**: Ensure Torrentarr can read/write database
-3. **Move Database**: Stop the Host and all workers. Follow the
-   [offline backup and restore procedure](#database-backup-restore) to move
-   the complete data directory to healthy storage, including any matching
-   SQLite sidecars and recovery journals. Point the deployment at the new
-   data location before restarting; leave the original intact until verified.
+3. **Move Database**: Stop the Host and all workers. Before moving data, look
+   beside the active config for a rename journal (for example,
+   `config.toml.rename.json`). It records the original absolute database path.
+   If a rename was interrupted, first let the Host recover with the original
+   config and database paths and check that recovery clears the journal. If
+   recovery cannot run there, keep the original files together and resolve
+   recovery before relocating them; do not edit or discard the journal to
+   force startup on a different path. After recovery, stop the Host and
+   workers again and follow the [offline backup and restore procedure](#database-backup-restore).
+   Move the complete data directory, including matching SQLite sidecars, and
+   point the deployment at the new location. Leave the original intact until
+   verified.
 
 ---
 
@@ -689,17 +696,22 @@ processes using the database stopped.
     `config.toml` when you need to roll back configuration as well.
 
 === "SQLite Backup Command"
+    Use the active database path from your deployment, not an example path.
+    The database is in the configured data directory, which can differ from
+    the config directory when `TORRENTARR_OVERRIDES_DATA_PATH` is set.
+    The command below refuses a missing source instead of creating one.
+
     ```bash
-    # Hot backup (no stop required, but slower)
-    sqlite3 ~/config/torrentarr.db << EOF
-    .backup /backups/torrentarr-$(date +%Y%m%d).db
-    EOF
+    # Replace with the active torrentarr.db path; the backup directory must exist.
+    db=/absolute/path/to/active/torrentarr.db
+    test -f "$db" && sqlite3 -readonly "$db" ".backup '$HOME/backups/torrentarr-$(date +%Y%m%d).db'"
     ```
 
 === "Dump to SQL"
     ```bash
-    # Human-readable backup
-    sqlite3 ~/config/torrentarr.db .dump > ~/backups/torrentarr-$(date +%Y%m%d).sql
+    # Replace with the active torrentarr.db path; the backup directory must exist.
+    db=/absolute/path/to/active/torrentarr.db
+    test -f "$db" && sqlite3 -readonly "$db" .dump > "$HOME/backups/torrentarr-$(date +%Y%m%d).sql"
     ```
 
 ### Restore from Backup
@@ -981,8 +993,8 @@ sqlite3 ~/config/torrentarr.db "PRAGMA wal_checkpoint(TRUNCATE);"
 # Vacuum database
 sqlite3 ~/config/torrentarr.db "VACUUM;"
 
-# Backup database
-sqlite3 ~/config/torrentarr.db ".backup '$HOME/backups/torrentarr-$(date +%Y%m%d).db'"
+# Back up the active database (run with the same environment as the Host).
+Torrentarr.Host --backup-database
 
 # Reset all searches
 sqlite3 ~/config/torrentarr.db "UPDATE moviesfilesmodel SET Searched = 0;"

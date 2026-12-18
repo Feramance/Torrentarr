@@ -83,12 +83,11 @@ public partial class RadarrClient : IArrActivityClient
     internal static string NewSearchReceipt() => $"Torrentarr/{Guid.NewGuid():N}";
 
     internal async Task<bool> SearchMovieAsync(int movieId, string receipt, bool reconcileOnly,
-        Func<int, Task>? accepted, CancellationToken ct)
+        Func<int, long?, Task>? accepted, CancellationToken ct)
     {
-        async Task<bool> ConfirmAsync(int commandId)
+        async Task<bool> ConfirmAsync(int commandId, long? queuedAt = null)
         {
-            if (accepted != null) await accepted(commandId);
-            await ArrActivityTracking.RecordObservedCommandAsync(commandId, ConfigMutationGuard.DispatchedActionToken(ct));
+            if (accepted != null) await accepted(commandId, queuedAt);
             return true;
         }
 
@@ -104,7 +103,11 @@ public partial class RadarrClient : IArrActivityClient
             if (response.IsSuccessful)
             {
                 var commandId = 0;
-                try { int.TryParse(JObject.Parse(response.Content ?? "{}")["id"]?.Value<string>(), out commandId); }
+                try
+                {
+                    if (JObject.Parse(response.Content ?? "{}")["id"] is JValue { Type: JTokenType.Integer or JTokenType.String } id)
+                        int.TryParse(id.Value?.ToString(), out commandId);
+                }
                 catch (JsonException) { }
                 return await ConfirmAsync(commandId);
             }
@@ -114,7 +117,7 @@ public partial class RadarrClient : IArrActivityClient
             ct.ThrowIfCancellationRequested();
         }
 
-        var matchId = 0;
+        CommandStatus? found = null;
         using var reconciliation = CancellationTokenSource.CreateLinkedTokenSource(ct);
         reconciliation.CancelAfter(TimeSpan.FromSeconds(5));
         try
@@ -125,14 +128,14 @@ public partial class RadarrClient : IArrActivityClient
                 && string.Equals(match.Name, "MoviesSearch", StringComparison.OrdinalIgnoreCase)
                 && match.Body is JObject body && body["movieIds"] is JArray { Count: 1 } ids
                 && ids[0]?.Type == JTokenType.Integer && ids[0]!.Value<int>() == movieId)
-                matchId = match.Id;
+                found = match;
         }
         catch (Exception) when (!ct.IsCancellationRequested)
         {
             // Unreadable inventory cannot prove whether Radarr accepted the search.
         }
         ct.ThrowIfCancellationRequested();
-        if (matchId > 0) return await ConfirmAsync(matchId);
+        if (found != null) return await ConfirmAsync(found.Id, found.Queued?.ToUnixTimeSeconds());
         throw new RadarrSearchSubmissionUnknownException(reconcileOnly);
     }
 
@@ -731,6 +734,9 @@ public class CommandStatus
 
     [JsonProperty("status")]
     public string Status { get; set; } = "";
+
+    [JsonProperty("queued")]
+    public DateTimeOffset? Queued { get; set; }
 
     [JsonProperty("clientUserAgent")]
     public string? ClientUserAgent { get; set; }

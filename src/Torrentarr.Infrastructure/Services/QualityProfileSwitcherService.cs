@@ -127,7 +127,12 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         var rows = await query.ToListAsync(ct);
         if (ids != null && rows.Count != ids.Count) throw new InvalidOperationException("Profile owner is absent from the catalog.");
         List<QualityProfile>? available = null;
-        var restored = new List<(int ProfileId, int EntryId)>();
+        var missingNames = new List<(int ProfileId, int EntryId)>();
+        void QueueNameRefresh(object row, int profile, List<EpisodeFilesModel> episodes)
+        {
+            if (row is MoviesFilesModel movie) missingNames.Add((profile, movie.EntryId));
+            else missingNames.AddRange(episodes.Select(episode => (profile, episode.EntryId)));
+        }
         var ok = true;
         foreach (var row in rows)
         {
@@ -164,20 +169,21 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         switchedAt.CurrentValue = null;
                         await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
                         if (catalogRebased && temporary.CurrentValue is { } restoredId)
-                        {
-                            if (row is MoviesFilesModel movie) restored.Add((restoredId, movie.EntryId));
-                            else restored.AddRange(confirmedEpisodes.Select(episode => (restoredId, episode.EntryId)));
-                        }
+                            QueueNameRefresh(row, restoredId, confirmedEpisodes);
                         if (issues != null) await issues.ResolveAsync(Issue(instance, "prepare", id.ToString()), ct);
                     }
                     else if (observed == original.CurrentValue)
                     {
                         if (!temporary.CurrentValue.HasValue || !await RetryAsync(() => update(id, temporary.CurrentValue.Value, observed), config, ct))
                             throw new IOException("Arr did not confirm temporary profile preparation.");
-                        catalogRebased = await RecordConfirmedProfileAsync(row, observed, temporary.CurrentValue.Value,
-                            available?.FirstOrDefault(p => p.Id == temporary.CurrentValue.Value)?.Name, confirmedEpisodes, ct);
+                        var targetId = temporary.CurrentValue.Value;
+                        var name = available?.FirstOrDefault(p => p.Id == targetId)?.Name;
+                        catalogRebased = await RecordConfirmedProfileAsync(row, observed, targetId, name, confirmedEpisodes, ct);
                         if (catalogRebased)
+                        {
                             await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
+                            if (name == null) QueueNameRefresh(row, targetId, confirmedEpisodes);
+                        }
                     }
                 }
                 else if (ids != null)
@@ -226,20 +232,20 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             }
         }
         if (ok && issues != null) await issues.ResolveAsync(Issue(instance, ids == null ? "restore" : "prepare", ids == null ? "" : string.Join(",", ids.Order())), ct);
-        if (restored.Count > 0) await RefreshRestoredNamesAsync<T>(instance, restored, profiles, ct);
+        if (missingNames.Count > 0) await RefreshProfileNamesAsync<T>(instance, missingNames, available, profiles, ct);
         return ok;
     }
 
-    private async Task RefreshRestoredNamesAsync<T>(string instance, List<(int ProfileId, int EntryId)> restored,
-        Func<CancellationToken, Task<List<QualityProfile>>> profiles, CancellationToken ct)
+    private async Task RefreshProfileNamesAsync<T>(string instance, List<(int ProfileId, int EntryId)> missingNames,
+        List<QualityProfile>? available, Func<CancellationToken, Task<List<QualityProfile>>> profiles, CancellationToken ct)
     {
-        // Recovery and cached IDs are already durable. Names are display metadata, not a condition of restore.
+        // The switch intent and cached IDs are already durable. Names are optional display metadata.
         using var lookup = CancellationTokenSource.CreateLinkedTokenSource(ct);
         lookup.CancelAfter(TimeSpan.FromSeconds(5));
         try
         {
-            var available = await profiles(lookup.Token);
-            foreach (var group in restored.GroupBy(row => row.ProfileId))
+            available ??= await profiles(lookup.Token);
+            foreach (var group in missingNames.GroupBy(row => row.ProfileId))
             {
                 var name = available.FirstOrDefault(profile => profile.Id == group.Key)?.Name;
                 if (string.IsNullOrWhiteSpace(name)) continue;
@@ -257,7 +263,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            logger.LogDebug(ex, "Unable to resolve restored profile names for {Instance}", instance);
+            logger.LogDebug(ex, "Unable to resolve quality profile names for {Instance}", instance);
         }
     }
 

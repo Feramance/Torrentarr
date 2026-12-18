@@ -1303,7 +1303,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         ClientConfig.Maintenance.RecycleBin.Enabled = recycling;
         var path = Path.Combine(_root, native);
         File.WriteAllText(path, "data");
-        File.Exists(Path.Combine(_root, alias)).Should().BeTrue("the fixture must exercise a real filesystem alias");
+        Skip.IfNot(File.Exists(Path.Combine(_root, alias)), "Requires a fixture volume that aliases these names.");
         var plan = await Preview(MaintenanceOperation.OrphanScan);
         plan.Actions.Should().ContainSingle();
 
@@ -1362,13 +1362,70 @@ public sealed class MaintenanceSafetyTests : IDisposable
         ClientConfig.Maintenance.RecycleBin.Enabled = false;
         AddTorrent(filename: "MOVIE.mkv");
         var path = Path.Combine(_root, "movie.mkv");
-        File.Exists(path).Should().BeFalse("the fixture must exercise two distinct files on a case-sensitive filesystem");
+        Skip.If(File.Exists(path), "Requires a case-sensitive fixture volume.");
         File.WriteAllText(path, "different");
         var plan = await Preview(MaintenanceOperation.OrphanScan);
         plan.Actions.Should().ContainSingle().Which.Path.Should().Be(path);
         (await Apply(plan)).Applied.Should().Be(1);
         File.Exists(path).Should().BeFalse();
         File.ReadAllText(Path.Combine(_root, "MOVIE.mkv")).Should().Be("data");
+    }
+
+    [Fact]
+    public async Task OrphanPreview_KeepsFileWithReferencedDescendantButNotSamePrefixSibling()
+    {
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        var path = Path.Combine(_root, "reviewed");
+        var sibling = Path.Combine(_root, "reviewed-extra");
+        File.WriteAllText(path, "keep");
+        File.WriteAllText(sibling, "unowned");
+        var inventory = new TorrentInventory();
+        inventory.InspectedClients.Add("one");
+        inventory.LocalPathReferences[Path.Combine(path, "child.mkv")] = [];
+        var source = new Mock<ITorrentInventoryService>();
+        source.Setup(s => s.CollectAsync(It.IsAny<IReadOnlyDictionary<string, InventoryRequirements>>(),
+            It.IsAny<CancellationToken>(), It.IsAny<string?>())).ReturnsAsync(inventory);
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, source.Object, new PathMappingService(),
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance,
+            _services.GetRequiredService<IServiceScopeFactory>());
+
+        var plan = await maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.OrphanScan] });
+        plan.Actions.Should().ContainSingle().Which.Path.Should().Be(sibling);
+        File.ReadAllText(path).Should().Be("keep");
+    }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PermanentOrphanDeletion_RequiresTheReviewedObject(bool directory)
+    {
+        Skip.IfNot(RecycleFileIdentity.IsSupported, "Requires native orphan identity.");
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        var path = Path.Combine(_root, "reviewed");
+        var other = Path.Combine(_root, "independent");
+        if (directory)
+        {
+            Directory.CreateDirectory(path);
+            Directory.CreateDirectory(other);
+        }
+        else
+        {
+            File.WriteAllText(path, "keep");
+            File.WriteAllText(other, "also keep");
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(-1));
+        }
+        var inventory = await _inventory.BuildAsync();
+        Task<SafeDeletionResult> Delete(string? identity) => directory
+            ? _deletion.DeleteEmptyOrphanDirectoryAsync("one", path, inventory, reviewedIdentity: identity)
+            : _deletion.DeleteOrphanFileAsync("one", path, inventory, reviewedIdentity: identity);
+        (await Delete(RecycleFileIdentity.ReadOrphan(other, directory))).Deferred.Should().BeTrue();
+        (directory ? Directory.Exists(path) : File.Exists(path)).Should().BeTrue();
+        (await Delete(RecycleFileIdentity.ReadOrphan(path, directory))).Success.Should().BeTrue();
+        (directory ? Directory.Exists(path) : File.Exists(path)).Should().BeFalse();
+        (directory ? Directory.Exists(other) : File.Exists(other)).Should().BeTrue();
     }
 
     [Fact]
@@ -2796,6 +2853,31 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
     }
 
+    [SkippableFact]
+    public async Task RetentionPurge_AccountsForCompletedFileBeforeLaterValidationFailure()
+    {
+        Skip.IfNot(RecycleFileIdentity.IsSupported, "Requires native recycle file identity.");
+        var path = Path.Combine(_root, ".recycle", "one", "folder");
+        Directory.CreateDirectory(path);
+        var first = Path.Combine(path, "first");
+        var second = Path.Combine(path, "second");
+        File.WriteAllText(first, "one");
+        File.WriteAllText(second, "two");
+        var key = RecycleLedger.Key("one", path);
+        MaintenancePersistence.Write(_db, key, new RecycleEntry(key, "one", "original", path, DateTimeOffset.UtcNow.AddDays(-40), "committed"));
+        ClientConfig.Maintenance.RecycleBin.MaxFilesDeletedPerRun = 2;
+        var reviewed = (await Preview(MaintenanceOperation.RecycleRetention)).Actions.Should().ContainSingle().Subject
+            .ReviewedRecycleFiles.OrderBy(file => file.Path, StringComparer.Ordinal).ToArray();
+        reviewed[1] = reviewed[1] with { Bytes = 2 };
+        var completed = new List<long>();
+        await FluentActions.Awaiting(() => _deletion.PurgeRecycleEntryAsync("one", key, reviewed, fileDeleted: completed.Add))
+            .Should().ThrowAsync<IOException>();
+        completed.Should().Equal(3);
+        File.Exists(first).Should().BeFalse();
+        File.ReadAllText(second).Should().Be("two");
+        _deletion.InspectRecycleEntries("one").Should().ContainSingle().Which.State.Should().Be("committed");
+    }
+
     [Theory]
     [InlineData("preparing")]
     [InlineData("needs-recovery")]
@@ -4059,6 +4141,28 @@ public sealed class MaintenanceSafetyTests : IDisposable
         }
         _maintenance.GetHistory().Should().BeEmpty();
         _client.VerifyNoOtherCalls();
+    }
+
+    [Fact]
+    public void NextScheduledRunDoesNotOfferMinutesBeforeSavedClaim()
+    {
+        ClientConfig.Maintenance.Enabled = true;
+        ClientConfig.Maintenance.AutomaticManagement.PrivateTag = "schedule-fixture";
+        ClientConfig.Maintenance.Operations["PrivateTagging"] = new()
+        {
+            Enabled = true,
+            ExecutionMode = "automatic",
+            Schedule = "* * * * *"
+        };
+        var claim = DateTimeOffset.UtcNow.AddMinutes(10);
+        claim = new DateTimeOffset(claim.Year, claim.Month, claim.Day, claim.Hour, claim.Minute, 0, TimeSpan.Zero);
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", "PrivateTagging", "scheduled-minute"),
+            new ScanCursor { Position = claim.ToString("O") });
+
+        var status = _maintenance.GetStatus();
+        status.Operations.Should().ContainSingle(o => o.ClientInstanceId == "one" && o.Operation == MaintenanceOperation.PrivateTagging)
+            .Which.NextRun.Should().Be(claim.AddMinutes(1).ToString("O"));
+        status.NextScheduledRun["one"].Should().Be(claim.AddMinutes(1).ToString("O"));
     }
 
     [Fact]

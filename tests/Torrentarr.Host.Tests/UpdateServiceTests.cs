@@ -243,6 +243,8 @@ public class UpdateServiceTests
     [InlineData("worker-replaced")]
     [InlineData("completed")]
     [InlineData("startup-won")]
+    [InlineData("lock-contended")]
+    [InlineData("truncated-staging")]
     public async Task WindowsUpdate_RealHelperAndStartupUseTheSameJournal(string outcome)
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -263,6 +265,18 @@ public class UpdateServiceTests
             // Fixtures are not executable; suppress relaunch but leave all real swaps and journal operations intact.
             script = System.Text.RegularExpressions.Regex.Replace(script, @"(?m)^[ \t]*if \(\$claimed\) \{ Start-Process [^\r\n]*", "");
             if (outcome == "startup-won") UpdateService.RecoverUpdateOnStartup(host, worker, result);
+            if (outcome == "truncated-staging")
+                File.WriteAllText(Directory.GetFiles(dir.FullName, "custom worker.exe.new-*").Single(), "short");
+            using var busyGate = outcome == "lock-contended"
+                ? new FileStream(host + ".update-lock", FileMode.Open, FileAccess.Read, FileShare.None)
+                : null;
+            if (busyGate != null)
+            {
+                const string wait = "$wait = [Diagnostics.Stopwatch]::StartNew()";
+                script.Should().Contain(wait);
+                var signal = checkpoint.Replace("'", "''", StringComparison.Ordinal);
+                script = script.Replace(wait, $"[IO.File]::WriteAllText('{signal}', 'ready'); " + wait, StringComparison.Ordinal);
+            }
             if (outcome == "worker-replaced")
             {
                 const string swap = "[Torrentarr.UpdateFiles]::Install($target.Staged, $target.Destination)";
@@ -281,6 +295,14 @@ public class UpdateServiceTests
             try
             {
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                if (busyGate != null)
+                {
+                    while (!File.Exists(checkpoint) && !helper.HasExited)
+                        await Task.Delay(20, deadline.Token);
+                    File.Exists(checkpoint).Should().BeTrue();
+                    await Task.Delay(300, deadline.Token);
+                    busyGate.Dispose();
+                }
                 if (outcome == "worker-replaced")
                 {
                     while (!File.Exists(checkpoint) && !helper.HasExited)
@@ -318,13 +340,20 @@ public class UpdateServiceTests
                     }
                 }
             }
+            if (outcome == "truncated-staging")
+            {
+                File.ReadAllText(host).Should().Be("old host");
+                File.ReadAllText(worker).Should().Be("old worker");
+                File.ReadAllText(result).Should().Contain("A staged executable no longer matches");
+            }
             UpdateService.RecoverUpdateOnStartup(host, worker, result);
             UpdateService.RecoverUpdateOnStartup(host, worker, result);
             using var status = System.Text.Json.JsonDocument.Parse(File.ReadAllText(result));
+            var installed = outcome is "completed" or "lock-contended";
             status.RootElement.GetProperty("LastResult").GetString()
-                .Should().Be(outcome == "completed" ? "success" : "error", status.RootElement.ToString());
-            File.ReadAllText(host).Should().Be(outcome == "completed" ? "new host" : "old host");
-            File.ReadAllText(worker).Should().Be(outcome == "completed" ? "new worker" : "old worker");
+                .Should().Be(installed ? "success" : "error", status.RootElement.ToString());
+            File.ReadAllText(host).Should().Be(installed ? "new host" : "old host");
+            File.ReadAllText(worker).Should().Be(installed ? "new worker" : "old worker");
             File.Exists(host + ".update-pending").Should().BeFalse();
             Directory.GetFiles(dir.FullName, "*.bak-*").Should().BeEmpty();
             Directory.GetFiles(dir.FullName, "*.new-*").Should().BeEmpty();
@@ -419,14 +448,20 @@ public class UpdateServiceTests
         try
         {
             File.WriteAllText(worker, "old worker");
-            Directory.CreateDirectory(host); // Force replacement to fail after staging both downloads.
+            File.WriteAllText(host, "old host");
             File.WriteAllText(Path.Combine(extracted, "torrentarr-linux-x64"), "new host");
             File.WriteAllText(Path.Combine(extracted, "torrentarr-workers-linux-x64"), "new worker");
-            await FluentActions.Awaiting(() => UpdateService.ApplyUnixUpdateAsync(host, dir, extracted, worker)).Should().ThrowAsync<IOException>();
+            await FluentActions.Awaiting(() => UpdateService.ApplyUnixUpdateAsync(host, dir, extracted, worker, () =>
+            {
+                File.ReadAllText(worker).Should().Be("new worker");
+                File.ReadAllText(host).Should().Be("old host");
+                File.Exists(host + ".update-pending").Should().BeTrue();
+                throw new IOException("Fixture interruption after Worker replacement");
+            })).Should().ThrowAsync<IOException>().WithMessage("Fixture interruption after Worker replacement");
             File.ReadAllText(worker).Should().Be("old worker");
             Directory.GetFiles(dir, "*.bak-*").Should().BeEmpty();
-            Directory.Delete(host);
-            File.WriteAllText(host, "old host");
+            File.ReadAllText(host).Should().Be("old host");
+            File.Exists(host + ".update-pending").Should().BeFalse();
             await UpdateService.ApplyUnixUpdateAsync(host, dir, extracted, worker);
             File.ReadAllText(worker).Should().Be("new worker");
             File.ReadAllText(host).Should().Be("new host");
@@ -484,6 +519,53 @@ public class UpdateServiceTests
                 File.ReadAllText(worker).Should().Be(workerBytes);
             }
             File.ReadAllText(host).Should().Be(hostBytes);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void VerifiedPairStartsAndRetainsJournalUntilFinalizationSucceeds(bool resultBlocked)
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-update-finalize-");
+        try
+        {
+            var extract = dir.CreateSubdirectory("download");
+            var host = Path.Combine(dir.FullName, "fixture.exe");
+            var worker = Path.Combine(dir.FullName, "worker.exe");
+            var result = Path.Combine(dir.FullName, "result.json");
+            var pending = host + ".update-pending";
+            File.WriteAllText(host, "old host");
+            File.WriteAllText(worker, "old worker");
+            File.WriteAllText(Path.Combine(extract.FullName, "torrentarr-windows-x64.exe"), "new host");
+            File.WriteAllText(Path.Combine(extract.FullName, "torrentarr-workers-windows-x64.exe"), "new worker");
+            void Prepare() => UpdateService.PrepareWindowsUpdateScript(host, dir.FullName, extract.FullName,
+                int.MaxValue, 0, result, configuredWorker: worker);
+            Prepare();
+            var stagedHost = Directory.GetFiles(dir.FullName, "fixture.exe.new-*").Single();
+            var stagedWorker = Directory.GetFiles(dir.FullName, "worker.exe.new-*").Single();
+            File.Move(stagedWorker, worker, overwrite: true);
+            var barrier = resultBlocked ? result : stagedHost;
+            if (!resultBlocked) File.Delete(stagedHost);
+            Directory.CreateDirectory(barrier);
+            var helperResult = """{"LastResult":"error","LastError":"helper detail","CompletedAt":"2026-01-01T00:00:00Z"}""";
+            if (!resultBlocked) File.WriteAllText(result, helperResult);
+
+            UpdateService.RecoverUpdate(host, worker, result).Should().BeFalse();
+            File.ReadAllText(host).Should().Be("old host");
+            File.ReadAllText(worker).Should().Be("old worker");
+            File.Exists(pending).Should().BeTrue();
+            FluentActions.Invoking(Prepare).Should().Throw<IOException>().WithMessage("*cleanup*");
+            File.Exists(pending).Should().BeTrue();
+
+            Directory.Delete(barrier);
+            UpdateService.RecoverUpdate(host, worker, result).Should().BeFalse();
+            File.Exists(pending).Should().BeFalse();
+            Directory.GetFiles(dir.FullName, "*.bak-*").Should().BeEmpty();
+            Directory.GetFiles(dir.FullName, "*.new-*").Should().BeEmpty();
+            if (resultBlocked) File.ReadAllText(result).Should().Contain("The update was interrupted");
+            else File.ReadAllText(result).Should().Be(helperResult);
         }
         finally { dir.Delete(recursive: true); }
     }

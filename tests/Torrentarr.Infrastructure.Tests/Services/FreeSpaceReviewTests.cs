@@ -1151,6 +1151,38 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false, true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    public async Task SharedDisk_OlderPauseOnlyDisplacesNewerActiveDownloadWhenEligible(bool ignored, bool confirmsPause, bool resumes)
+    {
+        var older = new TorrentInfo
+        {
+            Hash = "old",
+            State = "stoppedDL",
+            Category = "movies",
+            AmountLeft = 60,
+            AddedOn = 1,
+            Tags = ignored ? TorrentTags.Ignored : ""
+        };
+        var newer = new TorrentInfo { Hash = "new", State = "downloading", Category = "movies", AmountLeft = 60, AddedOn = 2 };
+        var first = Client("old", true, older);
+        var second = Client("new", true, newer);
+        var actions = new List<string>();
+        second.Setup(c => c.PauseTorrentAsync("new", It.IsAny<CancellationToken>())).Callback(() =>
+        {
+            actions.Add("pause");
+            if (confirmsPause) newer.State = "stoppedDL";
+        }).ReturnsAsync(true);
+        first.Setup(c => c.ResumeTorrentAsync("old", It.IsAny<CancellationToken>())).Callback(() => actions.Add("resume")).ReturnsAsync(true);
+        SetLimit("10");
+        var service = new SharedDiskService(_config, _registry.Object, _db, "other-disk");
+        var pass = await service.ProcessAsync(new HashSet<string> { "movies" });
+        pass.Resumed.Should().Be(resumes ? 1 : 0);
+        actions.Should().Equal(ignored ? [] : resumes ? ["pause", "resume"] : ["pause"]);
+    }
+
+    [Theory]
     [InlineData(0, false, true)]
     [InlineData(40, false, false)]
     [InlineData(0, true, false)]

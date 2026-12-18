@@ -319,23 +319,7 @@ public static class LogFileApi
         long lastLength = 0;
         long lastFingerprint = 0;
         var discardLine = false;
-        try
-        {
-            await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            lastLength = fs.Length;
-            if (lastLength > 0)
-            {
-                fs.Position = lastLength - 1;
-                discardLine = fs.ReadByte() != '\n';
-            }
-            lastFingerprint = await CursorFingerprintAsync(fs, lastLength, ct);
-        }
-        catch
-        {
-            lastLength = 0;
-            lastFingerprint = 0;
-            discardLine = false;
-        }
+        var initialized = false;
 
         while (!ct.IsCancellationRequested)
         {
@@ -346,8 +330,19 @@ public static class LogFileApi
             {
                 await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 var length = fs.Length;
+                if (!initialized)
+                {
+                    if (length > 0)
+                    {
+                        fs.Position = length - 1;
+                        discardLine = fs.ReadByte() != '\n';
+                    }
+                    lastFingerprint = await CursorFingerprintAsync(fs, length, ct);
+                    lastLength = length;
+                    initialized = true;
+                }
                 // A rotated log can have the same size as its predecessor.
-                if (lastLength > length || (lastLength > 0
+                else if (lastLength > length || (lastLength > 0
                     && lastFingerprint != await CursorFingerprintAsync(fs, lastLength, ct)))
                 {
                     lastLength = 0;

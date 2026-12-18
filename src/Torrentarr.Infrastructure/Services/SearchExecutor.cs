@@ -22,6 +22,7 @@ public class SearchExecutor : ISearchExecutor
     private readonly IConfigReloader? _configReloader;
     private readonly ITorrentClientRegistry? _torrentClients;
 
+    private readonly SonarrSearchHolds.ReleaseRetries _sonarrReleaseRetries;
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
     // Cached per-instance Arr clients — created once, reused across calls
@@ -52,8 +53,9 @@ public class SearchExecutor : ISearchExecutor
     public SearchExecutor(ILogger<SearchExecutor> logger, TorrentarrConfig config, TorrentarrDbContext db,
         QualityProfileSwitcherService profileSwitcher, DatabaseRestartCoordinator restartCoordinator,
         IOperationalIssueReporter? issues, SearchSubmissionTiming timing, IConfigReloader? configReloader = null,
-        ITorrentClientRegistry? torrentClients = null)
+        ITorrentClientRegistry? torrentClients = null, SonarrSearchHolds.ReleaseRetries? sonarrReleaseRetries = null)
     {
+        _sonarrReleaseRetries = sonarrReleaseRetries ?? new();
         _configReloader = configReloader;
         _torrentClients = torrentClients;
         _timing = timing;
@@ -277,7 +279,7 @@ public class SearchExecutor : ISearchExecutor
                     }
                     if (isSonarr && _db.Database.IsSqlite())
                     {
-                        sonarrAdmission = await SonarrSearchHolds.ClaimAsync(_db, instanceName, arrConfig, plan, cancellationToken);
+                        sonarrAdmission = await SonarrSearchHolds.ClaimAsync(_db, instanceName, arrConfig, plan, cancellationToken, _sonarrReleaseRetries);
                         if (sonarrAdmission.Claim == null)
                         {
                             _logger.LogDebug("Sonarr search deferred for {Instance}: {Reason}", instanceName, sonarrAdmission.Reason);
@@ -354,7 +356,7 @@ public class SearchExecutor : ISearchExecutor
                                 skipBeforePost = !await PrepareAsync();
                                 return !skipBeforePost;
                             }
-                        : null);
+                        : null, searchRecovery: () => recordSubmissionTiming = false);
                         sonarrMayHaveDispatched = sonarrAdmission?.Claim != null;
                         triggered = isSonarr
                             ? await TriggerSonarrSearchAsync(instanceName, arrConfig, plan, cancellationToken)
@@ -393,15 +395,24 @@ public class SearchExecutor : ISearchExecutor
                     {
                         _logger.LogInformation("Search accepted for {Title} [id={ArrId}, reason={Reason}], covering {Count} items", candidate.Title, candidate.ArrId, candidate.Reason, plan.Covered.Count);
                         commandAccepted = true;
-                        await history.RecordAsync(plan, "submitted", cycle, cancellationToken, commandId, submittedAt);
                         result.SearchesTriggered++;
-                        foreach (var covered in plan.Covered)
+                        await using (var progress = finishSearchClaim == null ? null
+                            : await _db.Database.BeginTransactionAsync(cancellationToken))
                         {
-                            if (covered.ArrId <= 0) continue;
-                            await MarkAsSearchedAsync(instanceName, arrConfig, covered, cancellationToken);
-                            result.SearchedIds.Add(covered.ArrId);
+                            await history.RecordAsync(plan, "submitted", cycle, cancellationToken, commandId, submittedAt);
+                            foreach (var covered in plan.Covered)
+                            {
+                                if (covered.ArrId <= 0) continue;
+                                await MarkAsSearchedAsync(instanceName, arrConfig, covered, cancellationToken);
+                                if (progress == null) result.SearchedIds.Add(covered.ArrId);
+                            }
+                            if (progress != null)
+                            {
+                                await finishSearchClaim!();
+                                await progress.CommitAsync(cancellationToken);
+                                result.SearchedIds.AddRange(plan.Covered.Where(covered => covered.ArrId > 0).Select(covered => covered.ArrId));
+                            }
                         }
-                        if (finishSearchClaim != null) await finishSearchClaim();
                         if (sonarrAdmission?.Claim != null && Replacement(plan))
                             SonarrSearchHolds.RetryCompletion.Defer(sonarrAdmission);
                         else
@@ -459,7 +470,7 @@ public class SearchExecutor : ISearchExecutor
                 {
                     if (sonarrAdmission?.Claim != null && !sonarrMayHaveDispatched)
                     {
-                        await SonarrSearchHolds.TryReleaseAsync(_db, sonarrAdmission, _logger);
+                        await SonarrSearchHolds.TryReleaseAsync(_db, sonarrAdmission, _logger, _sonarrReleaseRetries);
                     }
                 }
             }
@@ -767,6 +778,15 @@ public class SearchExecutor : ISearchExecutor
             // Explicit retries may resolve identities from Arr before they exist in the local catalog.
             switch (arrConfig.Type.ToLowerInvariant())
             {
+                case "radarr" when _db.Database.CurrentTransaction != null:
+                    // Keep the accepted receipt and flags in one commit without tracking rolled-back progress.
+                    var updated = await _db.Movies.Where(m => m.ArrId == candidate.ArrId && m.ArrInstance == instanceName)
+                        .ExecuteUpdateWithRetryAsync(setters => setters.SetProperty(m => m.Searched, true)
+                            .SetProperty(m => m.Upgrade, true), _logger, cancellationToken);
+                    if (updated == 0 && candidate.Reason != "Retry")
+                        throw new IOException($"Search progress row is missing for {candidate.ArrId} on {instanceName}.");
+                    break;
+
                 case "radarr":
                     var movie = await _db.Movies
                         .FirstOrDefaultAsync(m => m.ArrId == candidate.ArrId && m.ArrInstance == instanceName, cancellationToken);

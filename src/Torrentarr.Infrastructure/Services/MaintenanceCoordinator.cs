@@ -61,11 +61,29 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     public MaintenanceStatus GetStatus()
     {
         var automation = _automation?.GetStatus();
+        var now = DateTimeOffset.UtcNow;
+        var clients = _config.GetAllTorrentClients();
+        var scheduled = clients.SelectMany(pair => Enum.GetValues<MaintenanceOperation>()
+            .Where(op => IsAutomatic(_config, pair.Value, op))
+            .Select(op => ScheduledMinuteKey(pair.Key, op))).ToArray();
+        var claims = new Dictionary<string, string>(StringComparer.Ordinal);
+        try
+        {
+            if (scheduled.Length > 0)
+            {
+                using var scope = _scopes.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+                claims = db.MaintenanceState.AsNoTracking().Where(row => scheduled.Contains(row.Key))
+                    .ToDictionary(row => row.Key, row => row.Data, StringComparer.Ordinal);
+            }
+        }
+        catch (Exception ex) when (ex is System.Data.Common.DbException or InvalidOperationException)
+        {
+            _logger.LogDebug(ex, "Unable to load maintenance schedule claims");
+        }
         lock (_stateLock)
         {
             var runs = _activeRuns.Values.Select(r => r.Run).OrderBy(r => r.StartedAt).ToList();
-            var now = DateTimeOffset.UtcNow;
-            var clients = _config.GetAllTorrentClients();
             var operations = clients.SelectMany(pair => Enum.GetValues<MaintenanceOperation>().Select(op =>
             {
                 var schedule = MaintenancePolicies.Schedule(pair.Value.Maintenance, op);
@@ -78,7 +96,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     ExecutionMode = MaintenancePolicies.Mode(pair.Value.Maintenance, op),
                     Schedule = schedule,
                     Authorized = authorized,
-                    NextRun = authorized ? CronSchedule.Next(schedule, now)?.ToString("O") : null
+                    NextRun = authorized ? NextUnclaimedRun(schedule, now, claims.GetValueOrDefault(ScheduledMinuteKey(pair.Key, op))) : null
                 };
             })).ToList();
             var nextRuns = operations.ToLookup(op => op.ClientInstanceId, op => op.NextRun, StringComparer.OrdinalIgnoreCase);
@@ -101,6 +119,25 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     id => id, id => nextRuns[id].Min(StringComparer.Ordinal), StringComparer.OrdinalIgnoreCase)
             };
         }
+    }
+
+    private static string ScheduledMinuteKey(string client, MaintenanceOperation op) =>
+        MaintenancePersistence.Key(client, op.ToString(), "scheduled-minute");
+
+    private static string? NextUnclaimedRun(string schedule, DateTimeOffset now, string? stored)
+    {
+        if (stored != null)
+        {
+            try
+            {
+                var claim = JsonConvert.DeserializeObject<ScanCursor>(stored)?.Position;
+                if (DateTimeOffset.TryParseExact(claim, "O", System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.None, out var minute) && minute > now)
+                    now = minute;
+            }
+            catch (JsonException) { return null; }
+        }
+        return CronSchedule.Next(schedule, now)?.ToString("O");
     }
 
     public async Task<MaintenancePlan> PreviewAsync(MaintenancePreviewRequest request, CancellationToken ct = default)
@@ -578,7 +615,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             {
                 due = due.Where(op =>
                 {
-                    var key = MaintenancePersistence.Key(id, op.ToString(), "scheduled-minute");
+                    var key = ScheduledMinuteKey(id, op);
                     // UTC round-trip strings preserve minute order, even after the clock moves backwards.
                     if (string.CompareOrdinal(MaintenancePersistence.Read<ScanCursor>(db, key).Position, claim) >= 0) return false;
                     MaintenancePersistence.Write(db, key, new ScanCursor { Position = claim });
@@ -677,8 +714,12 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         var files = action.ReviewedRecycleFiles;
                         if (purgedByClient.GetValueOrDefault(action.ClientInstanceId) + files.Count > cfg.Maintenance.RecycleBin.MaxFilesDeletedPerRun)
                             throw new InvalidOperationException("Per-run purge limit reached.");
-                        run.BytesReclaimed += await _deletion.PurgeRecycleEntryAsync(action.ClientInstanceId, action.Arguments["entry"], files, linked.Token);
-                        purgedByClient[action.ClientInstanceId] = purgedByClient.GetValueOrDefault(action.ClientInstanceId) + files.Count;
+                        await _deletion.PurgeRecycleEntryAsync(action.ClientInstanceId, action.Arguments["entry"], files,
+                            linked.Token, bytes =>
+                            {
+                                run.BytesReclaimed += bytes;
+                                purgedByClient[action.ClientInstanceId] = purgedByClient.GetValueOrDefault(action.ClientInstanceId) + 1;
+                            });
                         result = new(true, false, 0);
                     }
                     else
@@ -834,9 +875,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             case MaintenanceActionKind.QuarantineFile:
                 return await _deletion.QuarantineFileAsync(action.ClientInstanceId, action.Path!, ct, action.ReviewedOrphanIdentity);
             case MaintenanceActionKind.DeleteOrphanFile:
-                return await _deletion.DeleteOrphanFileAsync(action.ClientInstanceId, action.Path!, inventory, ct);
+                return await _deletion.DeleteOrphanFileAsync(action.ClientInstanceId, action.Path!, inventory, ct, action.ReviewedOrphanIdentity);
             case MaintenanceActionKind.DeleteEmptyOrphanDirectory:
-                return await _deletion.DeleteEmptyOrphanDirectoryAsync(action.ClientInstanceId, action.Path!, inventory, ct);
+                return await _deletion.DeleteEmptyOrphanDirectoryAsync(action.ClientInstanceId, action.Path!, inventory, ct, action.ReviewedOrphanIdentity);
             case MaintenanceActionKind.AddTag:
             case MaintenanceActionKind.RemoveTag:
                 var tagTorrent = inventory.Torrents.Single(t => t.Torrent.ClientInstanceId == action.ClientInstanceId && t.Torrent.Hash == action.TorrentHash).Torrent;
@@ -1004,8 +1045,15 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     {
         if (!inventory.IsComplete) yield break;
         if (result != null) { result.Examined = 0; result.Excluded = 0; result.Uninspectable = 0; }
-        var referenced = inventory.LocalPathReferences.Keys.Select(SafeDeletionService.OrphanOwnershipKey)
-            .ToHashSet(SafeDeletionService.OrphanOwnershipComparer);
+        // Preview must keep paths with exact or descendant ownership, just like fresh apply.
+        var referenced = new HashSet<string>(SafeDeletionService.OrphanOwnershipComparer);
+        foreach (var path in inventory.LocalPathReferences.Keys)
+        {
+            ct.ThrowIfCancellationRequested();
+            for (string? owner = SafeDeletionService.OrphanOwnershipKey(path); !string.IsNullOrEmpty(owner) && referenced.Add(owner);
+                 owner = Path.GetDirectoryName(owner))
+            { }
+        }
         var yielded = 0;
         var inspectedPaths = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         var plannedPaths = new HashSet<string>(inspectedPaths.Comparer);
@@ -1085,7 +1133,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                 || _paths.ValidateLocalPath(directory, root) != null || SafeDeletionService.IsAutomationStorage(directory, _config, _paths)
                 || recoveryPaths.Any(p => _paths.IsSafeDescendant(directory, p))
-                || SafeDeletionService.OrphanPathIsOwned(referenced, directory, includeDescendants: true)
+                || referenced.Contains(SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(directory)))
                 || cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, Path.GetRelativePath(root, directory), OperatingSystem.IsWindows()))
                 || Directory.EnumerateFileSystemEntries(directory).Any(p => !plannedPaths.Contains(Path.GetFullPath(p)))) continue;
             yielded++;

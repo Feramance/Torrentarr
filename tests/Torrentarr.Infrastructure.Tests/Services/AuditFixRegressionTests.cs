@@ -232,7 +232,13 @@ public sealed class AuditFixRegressionTests
         current.Upgrade.Should().BeTrue();
         await Switcher(restarted).ForceResetAllTempProfilesAsync("Arr", cfg);
         stub.Profile.Should().Be(7);
-        (await restarted.Movies.SingleAsync()).QualityProfileName.Should().BeNull();
+        // The metadata update bypasses the change tracker; assert the stored values before sync runs.
+        var restoredMovie = await restarted.Movies.AsNoTracking().SingleAsync();
+        restoredMovie.QualityProfileId.Should().Be(7);
+        restoredMovie.QualityProfileName.Should().Be("HD");
+        restoredMovie.OriginalProfileId.Should().BeNull();
+        restoredMovie.Searched.Should().BeTrue();
+        restoredMovie.Upgrade.Should().BeTrue();
         restarted.ChangeTracker.Clear();
         await Sync(restarted).SyncAsync("Arr");
         current = await restarted.Movies.SingleAsync();
@@ -293,14 +299,61 @@ public sealed class AuditFixRegressionTests
         await AssertProgress(99, true);
         await Switcher(restarted).ForceResetAllTempProfilesAsync("Arr", cfg);
         stub.Profile.Should().Be(7);
-        (await restarted.Episodes.OrderBy(e => e.ArrId).Select(e => e.QualityProfileName).ToArrayAsync())
-            .Should().Equal(null, "HD");
+        var restoredEpisodes = await restarted.Episodes.AsNoTracking().OrderBy(e => e.ArrId).ToArrayAsync();
+        restoredEpisodes.Select(e => e.QualityProfileId).Should().Equal(7, 7);
+        restoredEpisodes.Select(e => e.QualityProfileName).Should().Equal("HD", "HD");
+        restoredEpisodes[0].Searched.Should().BeTrue();
+        restoredEpisodes[0].Upgrade.Should().BeTrue();
         await AssertProgress(7, true);
         (await restarted.Episodes.OrderBy(e => e.ArrId).Select(e => e.QualityProfileName).ToArrayAsync())
             .Should().Equal("HD", "HD");
         stub.Profile = 11;
         await AssertProgress(11, false);
         stub.Puts.Should().Be(2);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ResumedProfilePreparationFillsNamesWhenAvailableWithoutRequiringMetadata(bool namesAvailable)
+    {
+        using var stub = new ArrStub("radarr");
+        if (!namesAvailable) stub.ProfilesResponse = "invalid JSON";
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        await using (var beforeRestart = new TorrentarrDbContext(options))
+        {
+            await beforeRestart.Database.EnsureCreatedAsync();
+            beforeRestart.Movies.Add(new()
+            {
+                EntryId = 1,
+                ArrId = 42,
+                ArrInstance = "Arr",
+                OriginalProfileId = 7,
+                CurrentProfileId = 99,
+                QualityProfileId = 7,
+                QualityProfileName = "HD",
+                LastProfileSwitchTime = DateTime.UtcNow,
+                Searched = true,
+                Upgrade = true
+            });
+            await beforeRestart.SaveChangesAsync();
+        }
+
+        await using var restarted = new TorrentarrDbContext(options);
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restarted, new());
+        (await switcher.SwitchToTempProfilesAsync("Arr", Config("radarr", stub.Url),
+            [new SearchCandidate { ArrId = 42, Reason = "Missing" }])).Should().BeTrue();
+        stub.Puts.Should().Be(1);
+        stub.Profile.Should().Be(99);
+        var movie = await restarted.Movies.AsNoTracking().SingleAsync();
+        movie.OriginalProfileId.Should().Be(7);
+        movie.CurrentProfileId.Should().Be(99);
+        movie.QualityProfileId.Should().Be(99);
+        movie.QualityProfileName.Should().Be(namesAvailable ? "Any" : null);
+        movie.Searched.Should().BeTrue();
+        movie.Upgrade.Should().BeTrue();
     }
 
     [Fact]

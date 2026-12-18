@@ -186,6 +186,7 @@ builder.Services.AddSingleton<DatabaseRestartCoordinator>();
 builder.Services.AddSingleton<SearchSubmissionTiming>();
 builder.Services.AddScoped<ArrSyncService>();
 builder.Services.AddScoped<QualityProfileSwitcherService>();
+builder.Services.AddSingleton<SonarrSearchHolds.ReleaseRetries>();
 builder.Services.AddScoped<ISearchExecutor, SearchExecutor>();
 builder.Services.AddScoped<IArrMediaService, ArrMediaService>();
 

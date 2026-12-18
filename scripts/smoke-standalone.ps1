@@ -59,8 +59,10 @@ SearchMissing = false
     $oldWorker = $env:TORRENTARR_WORKER_PATH
     Remove-Item Env:TORRENTARR_WORKER_PATH -ErrorAction SilentlyContinue
     $oldConfig = $env:TORRENTARR_CONFIG
+    $oldData = $env:TORRENTARR_OVERRIDES_DATA_PATH
     $oldExtract = $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR
     $env:TORRENTARR_CONFIG = $config
+    $env:TORRENTARR_OVERRIDES_DATA_PATH = $workDir
     $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR = Join-Path $workDir 'extract'
     try {
         & $app --repair-database
@@ -98,6 +100,10 @@ SearchMissing = false
         if ($health.Content -notmatch '"healthy"') { throw 'Health endpoint did not report healthy.' }
         if ((Get-FileHash -LiteralPath $worker).Hash -ne $expectedWorker -or (Test-Path -LiteralPath "$app.update-pending")) {
             throw 'Standalone Host did not recover the matching Worker.'
+        }
+        $recoveryResult = Get-Content -LiteralPath (Join-Path $workDir 'update-result.json') -Raw | ConvertFrom-Json
+        if ($recoveryResult.LastResult -ne 'error' -or $recoveryResult.LastError -notmatch 'previous binaries were retained') {
+            throw 'Standalone Host did not record the recovered rollback in the smoke data directory.'
         }
         Write-Output 'Standalone Host restored the matching Worker before startup'
         $index = (Invoke-WebRequest -Uri "$baseUrl/ui/" -UseBasicParsing).Content
@@ -137,6 +143,7 @@ SearchMissing = false
         if (Get-Process -Id $workerPid -ErrorAction SilentlyContinue) { throw 'Worker survived Host shutdown' }
     } finally {
         if ($null -ne $oldWorker) { $env:TORRENTARR_WORKER_PATH = $oldWorker } else { Remove-Item Env:TORRENTARR_WORKER_PATH -ErrorAction SilentlyContinue }
+        if ($null -ne $oldData) { $env:TORRENTARR_OVERRIDES_DATA_PATH = $oldData } else { Remove-Item Env:TORRENTARR_OVERRIDES_DATA_PATH -ErrorAction SilentlyContinue }
         if ($null -ne $oldConfig) { $env:TORRENTARR_CONFIG = $oldConfig } else { Remove-Item Env:TORRENTARR_CONFIG -ErrorAction SilentlyContinue }
         if ($null -ne $oldExtract) { $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR = $oldExtract } else { Remove-Item Env:DOTNET_BUNDLE_EXTRACT_BASE_DIR -ErrorAction SilentlyContinue }
     }

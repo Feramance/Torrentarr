@@ -251,6 +251,39 @@ public class LogFileApiTests
         finally { dir.Delete(recursive: true); }
     }
 
+    [Fact]
+    public async Task PlainStreamDoesNotReplayHistoryAfterInitialReadFailure()
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-log-stream-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            await File.WriteAllTextAsync(path, "old\n");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var context = new DefaultHttpContext();
+            var pipe = new Pipe();
+            await using var response = pipe.Writer.AsStream();
+            context.Response.Body = response;
+            using var reader = new StreamReader(pipe.Reader.AsStream());
+            Task streaming;
+            using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                streaming = LogFileApi.StreamAsync(context, dir.FullName, Path.GetFileName(path), timeout.Token);
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2 * LogFileApi.SsePollSeconds), timeout.Token);
+                await File.AppendAllTextAsync(path, "new\n", timeout.Token);
+                (await reader.ReadLineAsync(timeout.Token)).Should().Be("data: new");
+            }
+            finally
+            {
+                await timeout.CancelAsync();
+                await streaming;
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

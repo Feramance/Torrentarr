@@ -358,13 +358,20 @@ no command ran. Torrentarr never releases the hold automatically on that evidenc
 
 Confirmed command receipts cannot be released by this command; Torrentarr reconciles those
 as normal search progress. Releasing a hold does not cancel any command on Radarr.
+If an older receipt cannot be matched after editing the server URL, restore the original
+URL until that receipt is reconciled. Older receipts stored only a hash of the URL.
 
 ### Sonarr search holds
 
 If Sonarr might have accepted a search but Torrentarr cannot confirm it, Torrentarr keeps a
 search hold across restarts. A held series, season, or episode scope suppresses an overlapping
 automatic search. Separate non-overlapping plans can run on a later pass. Matching episode
-IDs in Sonarr history do not establish which process submitted the command.
+IDs in Sonarr history do not establish which process submitted the command. A series or season
+search covering more than 10,000 candidates uses a compact hold and, while unresolved, blocks
+all new automatic searches on that endpoint rather than risking a missed overlap.
+
+After a confirmed rejection, a Worker can retry a failed hold cleanup before its next search
+admission. If it exits before storing the cleanup, the hold remains and requires offline review.
 
 1. Stop the Host and **all** its Workers. With the same data directory, list holds with
    `Torrentarr.Host --sonarr-search-holds`.

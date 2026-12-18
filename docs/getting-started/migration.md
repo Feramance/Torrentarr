@@ -592,9 +592,12 @@ curl http://localhost:6969/api/qbittorrent/status
 1. Stop the current Host and all workers. Keep the current configuration,
    database, any remaining SQLite sidecars, and recovery journals together
    in a separate directory.
-2. Restore the matching pre-upgrade configuration and database into a clean
-   data directory, or into the original location after moving the current set
-   aside. See [Restore from Backup](../troubleshooting/database.md#restore-from-backup)
+2. Restore the matching pre-upgrade configuration to the config path used by
+   the older release and `torrentarr.db` to its data directory, after moving
+   the current set aside. Those locations may differ: `TORRENTARR_CONFIG`
+   selects the config, and `TORRENTARR_OVERRIDES_DATA_PATH` overrides the
+   database directory. If restoring to new locations, point the deployment at
+   both before restarting. See [Restore from Backup](../troubleshooting/database.md#restore-from-backup)
    for verification and which sidecars belong with the restored database.
 3. Start the compatible older release. For Docker, restore files on the
    mounted configuration and data storage with the container stopped, then

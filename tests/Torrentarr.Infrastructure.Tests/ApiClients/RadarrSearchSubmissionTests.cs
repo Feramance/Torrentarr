@@ -58,6 +58,29 @@ public sealed class RadarrSearchSubmissionTests
     }
 
     [Theory]
+    [InlineData("{\"id\":{}}", 0)]
+    [InlineData("{\"id\":[]}", 0)]
+    [InlineData("{\"id\":922337203685477580812345}", 0)]
+    [InlineData("{\"id\":23}", 23)]
+    [InlineData("{\"id\":\"23\"}", 23)]
+    public async Task SuccessfulResponseRetainsAcceptanceRegardlessOfCommandId(string payload, int expectedId)
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var client = new RadarrClient($"http://127.0.0.1:{port}", "fixture");
+        int? acceptedId = null;
+        var search = client.SearchMovieAsync(8, RadarrClient.NewSearchReceipt(), reconcileOnly: false,
+            (id, _) => { acceptedId = id; return Task.CompletedTask; }, safety.Token);
+        var post = await listener.GetContextAsync().WaitAsync(safety.Token);
+        var bytes = Encoding.UTF8.GetBytes(payload);
+        post.Response.ContentLength64 = bytes.Length;
+        await post.Response.OutputStream.WriteAsync(bytes, safety.Token);
+        post.Response.Close();
+        (await search).Should().BeTrue();
+        acceptedId.Should().Be(expectedId);
+    }
+
+    [Theory]
     [InlineData(201, true)]
     [InlineData(400, false)]
     public async Task DefiniteReplyDoesNotNeedReconciliation(int status, bool accepted)

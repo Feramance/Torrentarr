@@ -157,6 +157,76 @@ public class WorkerLifecycleTests
     }
 
     [SkippableFact]
+    public async Task HostShutdownWaitsForConfirmedExitAndRetriesDeferredReceiptRecovery()
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Uses Unix child processes.");
+        var database = $"Data Source=worker-{Guid.NewGuid():N};Mode=Memory;Cache=Shared;Pooling=False";
+        using var connection = new SqliteConnection(database);
+        connection.Open();
+        using var provider = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(database)).BuildServiceProvider();
+        using var data = provider.CreateScope();
+        var db = data.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        db.Database.EnsureCreated();
+        var recoveryStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseRecovery = new ManualResetEventSlim();
+        var scopes = new Mock<IServiceScopeFactory>();
+        var attempts = 0;
+        scopes.Setup(scope => scope.CreateScope()).Returns(() =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+            {
+                recoveryStarted.TrySetResult();
+                releaseRecovery.Wait(TimeSpan.FromSeconds(10));
+                throw new SqliteWriteBusyException("synthetic exhausted budget", new SqliteException("busy", 5));
+            }
+            return provider.CreateScope();
+        });
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var ownerPath = Path.Combine(root.FullName, "owner");
+            using var supervisor = new WorkerProcessSupervisor(Config(), NullLogger<WorkerProcessSupervisor>.Instance,
+                Mock.Of<IMediaValidationService>(), _ => new ProcessStartInfo("/bin/sh")
+                {
+                    ArgumentList = { "-c", $$"""printf '%s' "${{TorrentStateCommands.WorkerOwnerVariable}}" > "$1"; read command""", "fixture", ownerPath },
+                    UseShellExecute = false,
+                    RedirectStandardInput = true
+                }, scopes: scopes.Object);
+            await supervisor.StartAsync(CancellationToken.None);
+            Task shutdown = Task.CompletedTask;
+            try
+            {
+                await WaitUntil(() => File.Exists(ownerPath) && new FileInfo(ownerPath).Length > 0);
+                var owner = await File.ReadAllTextAsync(ownerPath);
+                const string dead = "fixture|dead|state-command";
+                const string other = "fixture|other|state-command";
+                db.MaintenanceState.AddRange(
+                    new() { Key = dead, Data = System.Text.Json.JsonSerializer.Serialize(new { Stage = "dispatching", Owner = owner }) },
+                    new() { Key = other, Data = """{"Stage":"dispatching","Owner":"other"}""" });
+                await db.SaveChangesAsync();
+                shutdown = supervisor.StopAsync(CancellationToken.None);
+                await recoveryStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var pending = Task.Delay(250);
+                (await Task.WhenAny(shutdown, pending)).Should().BeSameAs(pending);
+                releaseRecovery.Set();
+                await shutdown.WaitAsync(TimeSpan.FromSeconds(8));
+
+                (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == dead)).Data.Should().Contain("uncertain");
+                (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == other)).Data.Should().Contain("dispatching");
+                attempts.Should().Be(2);
+            }
+            finally
+            {
+                releaseRecovery.Set();
+                if (shutdown.IsCompletedSuccessfully) await supervisor.StopAsync(CancellationToken.None);
+                else await shutdown.WaitAsync(TimeSpan.FromSeconds(8));
+            }
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [SkippableFact]
     public async Task ExitedWorker_RestartsWhileReceiptRecoveryIsWaiting()
     {
         Skip.If(OperatingSystem.IsWindows(), "Uses Unix child processes.");

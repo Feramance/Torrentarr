@@ -9,6 +9,9 @@ internal static class RecycleFileIdentity
 
     internal static string? Read(string path) => Read(path, directory: false);
 
+    internal static string? ReadBackupIdentity(string path, bool directory)
+        => OperatingSystem.IsLinux() ? RootHardlinkInspector.ReadBackupIdentity(path, directory) : Read(path, directory);
+
     internal static string? ReadOrphan(string path, bool directory)
     {
         if (OperatingSystem.IsLinux())

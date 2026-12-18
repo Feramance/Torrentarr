@@ -241,6 +241,8 @@ public class FreeSpaceService(
             // Saturate subtraction so very large torrent inventories cannot overflow into free space.
             long remaining = available >= reserve ? available - reserve : -1;
             long committed = 0;
+            // Keep space for eligible old pauses without counting unsent resumes as committed.
+            long planned = 0;
             void Reserve(long bytes)
             {
                 bytes = Math.Max(0, bytes);
@@ -303,7 +305,7 @@ public class FreeSpaceService(
                     var download = TorrentPolicyHelper.IsFreeSpaceDownloadState(torrent.State);
                     var stopped = TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(torrent.State);
                     var needed = Math.Max(0, torrent.AmountLeft);
-                    var fits = rows[0].Space != null && remaining > needed;
+                    var fits = rows[0].Space != null && remaining > planned && remaining - planned > needed;
 
                     var retryInterval = config.GetTorrentClient(item.InstanceName)!.TorrentScanIntervalSeconds;
                     var retry = pending[item] is { } prior && download
@@ -437,7 +439,7 @@ public class FreeSpaceService(
                         if (reserved) Reserve(needed);
                         if (stopped && safe)
                         {
-                            async Task ResumeAsync()
+                            async Task<FreeSpaceTorrent?> FindEligibleResumeAsync()
                             {
                                 var fresh = await ReadCurrentAsync(item, cancellationToken, includeExcluded: true);
                                 if (fresh == null)
@@ -450,33 +452,46 @@ public class FreeSpaceService(
                                 {
                                     // A newly running torrent still consumes capacity even though we will not send a resume.
                                     Reserve(Math.Max(0, Math.Max(0, current.AmountLeft) - (reserved ? needed : 0)));
-                                    return;
+                                    return null;
                                 }
-                                if (current.IsAutomationExcluded() || current.AmountLeft != torrent.AmountLeft) return;
-                                if (!reserved && remaining <= needed)
-                                {
-                                    capacityBlocked = true;
-                                    return;
-                                }
+                                if (current.IsAutomationExcluded() || current.AmountLeft != torrent.AmountLeft) return null;
                                 if ((urgent.ContainsKey(item) || OwnsStoragePause(torrent, item.InstanceName, db))
                                     && config.GetTorrentClient(item.InstanceName) is { } clientConfig
                                     && TrackerRecovery.ExclusionReason(config, clientConfig, current,
-                                        requireTrackerRecovery: routineOwned && !marked) != null) return;
+                                        requireTrackerRecovery: routineOwned && !marked) != null) return null;
                                 if (seeding != null)
                                 {
                                     var trackers = await item.Client.GetTorrentTrackersAsync(torrent.Hash, cancellationToken);
                                     if (TrackerRecovery.ResumeCooldownActive(db, item.InstanceName, trackers, DateTimeOffset.UtcNow))
                                     {
                                         logger.LogInformation("FreeSpace: [{Client}] Resume withheld for {Hash}: tracker announce cooldown is active", item.InstanceName, torrent.Hash);
-                                        return;
+                                        return null;
                                     }
                                     if (seeding.GetProtectionDecisions(current, trackers)?.Any(d => d.NativeStopLimitRisk) == true)
                                     {
                                         logger.LogInformation("FreeSpace: [{Client}] HnR resume withheld for {Hash}: native stop limits require verification", item.InstanceName, torrent.Hash);
-                                        return;
+                                        return null;
                                     }
                                 }
-                                if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
+                                if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return null;
+                                return fresh;
+                            }
+
+                            if (!reserved)
+                            {
+                                if (await FindEligibleResumeAsync() == null) continue;
+                                planned += needed;
+                            }
+
+                            async Task ResumeAsync()
+                            {
+                                if (await FindEligibleResumeAsync() is not { } fresh) return;
+                                if (!reserved && remaining <= needed)
+                                {
+                                    capacityBlocked = true;
+                                    return;
+                                }
+                                var current = fresh.Torrent;
                                 // From admission onward another action or a lost reply may leave a running download.
                                 if (!reserved) Reserve(needed);
                                 var command = TorrentStateCommands.TryDispatch(db, current, TorrentStateCommands.Resume,
