@@ -8,14 +8,51 @@ using Torrentarr.Infrastructure.Http;
 namespace Torrentarr.Infrastructure.Services;
 
 // Radarr has finite command history, not an idempotency endpoint. Unproven absence cannot release a claim.
-internal static class RadarrSearchReceipt
+public static class RadarrSearchReceipt
 {
+    private const string Kind = "radarr-search";
+    private const string MarkerPrefix = "Torrentarr/";
+    public sealed record Hold(Guid Id, string Instance, int MovieId);
+
     private sealed record Claim(string Marker, int? AcceptedId = null);
+
+    private static async Task<List<(Hold Hold, string Key, string Data, bool Confirmed)>> ReadHoldsAsync(TorrentarrDbContext db)
+    {
+        var rows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.EndsWith("|" + Kind))
+            .Select(row => new { row.Key, row.Data }).ToListAsync();
+        var holds = new List<(Hold, string, string, bool)>();
+        foreach (var row in rows)
+        {
+            Claim? claim;
+            try { claim = JsonConvert.DeserializeObject<Claim>(row.Data); }
+            catch (JsonException) { continue; }
+            if (claim is not { Marker: { } marker }
+                || !marker.StartsWith(MarkerPrefix, StringComparison.Ordinal)
+                || !Guid.TryParseExact(marker.AsSpan(MarkerPrefix.Length), "N", out var id) || id == Guid.Empty)
+                continue;
+            var scope = row.Key.AsSpan(0, row.Key.Length - Kind.Length - 1);
+            var separator = scope.LastIndexOf('|');
+            var colon = scope.LastIndexOf(':');
+            if (separator <= 0 || colon <= separator || !int.TryParse(scope[(colon + 1)..], out var movieId) || movieId <= 0)
+                continue;
+            holds.Add((new Hold(id, row.Key[..separator], movieId), row.Key, row.Data, claim.AcceptedId.HasValue));
+        }
+        return holds;
+    }
+
+    public static async Task<Hold[]> ListOfflineAsync(TorrentarrDbContext db) =>
+        (await ReadHoldsAsync(db)).Where(row => !row.Confirmed).Select(row => row.Hold).ToArray();
+
+    public static async Task<bool> ReleaseOfflineAsync(TorrentarrDbContext db, Guid id)
+    {
+        var matches = (await ReadHoldsAsync(db)).Where(row => row.Hold.Id == id).Take(2).ToArray();
+        return matches is [var match] && !match.Confirmed && await MaintenancePersistence.FinishClaimAsync(db, match.Key, match.Data, null);
+    }
 
     internal static async Task<bool> SubmitAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig config,
         RadarrClient client, int movieId, CancellationToken ct)
     {
-        var key = MaintenancePersistence.Key(instance, $"{ArrActivityTracking.ServerKey(config)}:{movieId}", "radarr-search");
+        var key = MaintenancePersistence.Key(instance, $"{ArrActivityTracking.ServerKey(config)}:{movieId}", Kind);
         async Task<string?> ReadAsync() => await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
             .Select(row => row.Data).SingleOrDefaultAsync(ct);
 

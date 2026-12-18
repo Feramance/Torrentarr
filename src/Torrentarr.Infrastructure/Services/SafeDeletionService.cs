@@ -491,14 +491,20 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     if (inventory.LocalPathReferences.TryGetValue(source, out var references) && references.Any(Other))
                         return true;
 
-                    // Aliases can give one file two mapped names. Never dispatch with a partial alias check.
-                    const int aliasBudget = 8192;
-                    var examined = 0;
+                    // Aliases can give one file two mapped names. Bound inspection time, not the number
+                    // of references: large inventories include expected paths that don't exist on disk.
+                    var inspection = System.Diagnostics.Stopwatch.StartNew();
+                    void CheckInspectionBudget()
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        if (inspection.Elapsed > TimeSpan.FromSeconds(30))
+                            throw new IOException("Unable to verify all mapped aliases within the recycle inspection budget.");
+                    }
+
                     foreach (var (path, owners) in inventory.LocalPathReferences)
                     {
                         if (!owners.Any(Other)) continue;
-                        ct.ThrowIfCancellationRequested();
-                        if (++examined > aliasBudget) throw new IOException("Unable to verify all mapped aliases within the recycle inspection budget.");
+                        CheckInspectionBudget();
                         try
                         {
                             if ((File.GetAttributes(path) & FileAttributes.Directory) != 0)
@@ -509,6 +515,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
                         { /* Expected-but-missing inventory paths do not own an existing file. */ }
                     }
+                    CheckInspectionBudget();
                     return false;
                 }
 

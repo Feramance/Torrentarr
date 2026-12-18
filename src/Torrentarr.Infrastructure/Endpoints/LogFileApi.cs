@@ -318,15 +318,23 @@ public static class LogFileApi
         var lastPing = DateTime.UtcNow;
         long lastLength = 0;
         long lastFingerprint = 0;
+        var discardLine = false;
         try
         {
             await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             lastLength = fs.Length;
+            if (lastLength > 0)
+            {
+                fs.Position = lastLength - 1;
+                discardLine = fs.ReadByte() != '\n';
+            }
             lastFingerprint = await CursorFingerprintAsync(fs, lastLength, ct);
         }
         catch
         {
             lastLength = 0;
+            lastFingerprint = 0;
+            discardLine = false;
         }
 
         while (!ct.IsCancellationRequested)
@@ -339,23 +347,47 @@ public static class LogFileApi
                 await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 var length = fs.Length;
                 // A rotated log can have the same size as its predecessor.
-                var offset = lastLength <= length && (lastLength == 0
-                    || lastFingerprint == await CursorFingerprintAsync(fs, lastLength, ct)) ? lastLength : 0;
-                if (length > offset)
+                if (lastLength > length || (lastLength > 0
+                    && lastFingerprint != await CursorFingerprintAsync(fs, lastLength, ct)))
                 {
-                    fs.Seek(offset, SeekOrigin.Begin);
-                    using var reader = new StreamReader(fs);
-                    var chunk = await reader.ReadToEndAsync(ct);
-                    var end = fs.Position;
-                    lastFingerprint = await CursorFingerprintAsync(fs, end, ct);
-                    lastLength = end;
-                    if (!string.IsNullOrEmpty(chunk))
+                    lastLength = 0;
+                    lastFingerprint = 0;
+                    discardLine = false;
+                }
+
+                if (length > lastLength)
+                {
+                    fs.Position = lastLength;
+                    var bytes = new byte[(int)Math.Min(length - lastLength, MaxWindowBytes)];
+                    var count = await fs.ReadAtLeastAsync(bytes, bytes.Length, throwOnEndOfStream: false, ct);
+                    var lastNewline = count == 0 ? -1 : Array.LastIndexOf(bytes, (byte)'\n', count - 1, count);
+                    // shortcut: skip records beyond the log window cap rather than buffering them unboundedly.
+                    var oversized = lastNewline < 0 && count == MaxWindowBytes;
+                    var consumed = oversized ? count : lastNewline + 1;
+                    if (consumed > 0)
                     {
-                        foreach (var line in chunk.Replace("\r\n", "\n").Split('\n'))
+                        // Set the verified cursor before emitting; a concurrent truncate can invalidate this read.
+                        var boundary = lastLength + consumed;
+                        lastFingerprint = await CursorFingerprintAsync(fs, boundary, ct);
+                        lastLength = boundary;
+                        var skipFirst = discardLine;
+                        discardLine = oversized;
+                        var wroteLine = false;
+                        for (var start = 0; start <= lastNewline;)
                         {
-                            await ctx.Response.WriteAsync($"data: {line}\n\n", ct);
+                            var newline = Array.IndexOf(bytes, (byte)'\n', start, consumed - start);
+                            if (!skipFirst)
+                            {
+                                var end = newline > start && bytes[newline - 1] == '\r' ? newline - 1 : newline;
+                                var line = System.Text.Encoding.UTF8.GetString(bytes, start, end - start);
+                                await ctx.Response.WriteAsync($"data: {line}\n\n", ct);
+                                wroteLine = true;
+                            }
+                            skipFirst = false;
+                            start = newline + 1;
                         }
-                        await ctx.Response.Body.FlushAsync(ct);
+                        if (wroteLine)
+                            await ctx.Response.Body.FlushAsync(ct);
                     }
                 }
             }
@@ -367,6 +399,7 @@ public static class LogFileApi
             {
                 lastLength = 0;
                 lastFingerprint = 0;
+                discardLine = false;
             }
             catch
             {

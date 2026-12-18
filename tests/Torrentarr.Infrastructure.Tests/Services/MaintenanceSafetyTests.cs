@@ -4350,6 +4350,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("receipt-failure")]
     [InlineData("visible-after-ack")]
     [InlineData("ledger-commit-failure")]
+    [InlineData("large-inventory")]
+    [InlineData("large-inventory-alias")]
     public async Task PrivateHnrRecycleKeepsOriginalUntilConfirmedRecordRemoval(string outcome)
     {
         var torrent = AddTorrent();
@@ -4380,6 +4382,22 @@ public sealed class MaintenanceSafetyTests : IDisposable
             _seeding.GetProtectionDecisions(torrent, trackers, observe: true);
         }
         var source = Path.Combine(_root, "movie.mkv");
+        if (outcome is "large-inventory" or "large-inventory-alias")
+        {
+            var other = AddTorrent("sibling-inventory", "sibling.bin");
+            var files = _files[other.Hash];
+            for (var index = 0; index <= 8192; index++)
+            {
+                var name = $"sibling-{index}.bin";
+                File.WriteAllText(Path.Combine(_root, name), "");
+                files.Add(new() { Name = name, Size = 0 });
+            }
+            if (outcome == "large-inventory-alias")
+            {
+                await CreateFixtureHardlinkAsync(source, Path.Combine(_root, "sibling-alias.bin"));
+                files.Add(new() { Name = "sibling-alias.bin", Size = 4 });
+            }
+        }
         var originalModified = File.GetLastWriteTimeUtc(source);
         RecycleEntry? before = null;
         string? atDispatch = null;
@@ -4431,12 +4449,24 @@ public sealed class MaintenanceSafetyTests : IDisposable
             _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
             return;
         }
+        if (outcome == "large-inventory-alias")
+        {
+            result.Success.Should().BeFalse();
+            result.Error.Should().Contain("ownership changed before record-only removal");
+            File.ReadAllText(source).Should().Be("data");
+            File.ReadAllText(Path.Combine(_root, "sibling-alias.bin")).Should().Be("data");
+            ledger.Read().Should().ContainSingle().Which.State.Should().Be("restored");
+            _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+            return;
+        }
+
+        var expectedSuccess = outcome is "accepted" or "large-inventory";
         before.Should().NotBeNull().And.BeEquivalentTo(new { State = "preparing" });
         atDispatch.Should().Be("data");
-        result.Success.Should().Be(outcome == "accepted", result.Error);
-        result.BytesMoved.Should().Be(outcome is "accepted" or "ledger-commit-failure" ? 4 : 0);
+        result.Success.Should().Be(expectedSuccess, result.Error);
+        result.BytesMoved.Should().Be(expectedSuccess || outcome == "ledger-commit-failure" ? 4 : 0);
         var entry = ledger.Read().Should().ContainSingle().Subject;
-        entry.State.Should().Be(outcome == "accepted" ? "committed" : "needs-recovery");
+        entry.State.Should().Be(expectedSuccess ? "committed" : "needs-recovery");
         var commandKey = MaintenancePersistence.Key("one", torrent.Hash, "state-command");
         var command = JsonConvert.DeserializeObject<TorrentStateCommands.Receipt>(_db.MaintenanceState.AsNoTracking().Single(row => row.Key == commandKey).Data)!;
         command.Stage.Should().Be(outcome switch
@@ -4447,10 +4477,12 @@ public sealed class MaintenanceSafetyTests : IDisposable
             _ => "confirmed"
         });
         command.Kind.Should().Be(TorrentStateCommands.ProtectedRecycle);
-        if (outcome is "accepted" or "ledger-commit-failure")
+        if (expectedSuccess || outcome == "ledger-commit-failure")
         {
             File.Exists(source).Should().BeFalse();
             File.ReadAllText(entry.Destination).Should().Be("data");
+            if (outcome == "large-inventory")
+                new FileInfo(Path.Combine(_root, "sibling-8192.bin")).Length.Should().Be(0);
             if (outcome == "ledger-commit-failure") _deletion.GetRecoveryPaths().Should().Contain(entry.Destination);
         }
         else

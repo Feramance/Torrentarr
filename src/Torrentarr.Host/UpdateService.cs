@@ -549,9 +549,11 @@ public class UpdateService
         host ??= System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
         if (host == null) return;
         var windows = OperatingSystem.IsWindows();
-        if (!File.Exists(JournalPath(host)) && (!windows || !File.Exists(UpdateLockPath(host)))) return;
-        using var gate = windows
-            ? new FileStream(UpdateLockPath(host), FileMode.Open, FileAccess.Read, FileShare.None)
+        var lockPath = UpdateLockPath(host);
+        var lockExists = File.Exists(lockPath);
+        if (!lockExists && !File.Exists(JournalPath(host))) return;
+        using var gate = windows || lockExists
+            ? new FileStream(lockPath, FileMode.Open, FileAccess.Read, FileShare.None)
             : LockUpdate(host);
         worker ??= Environment.GetEnvironmentVariable("TORRENTARR_WORKER_PATH");
         if (string.IsNullOrWhiteSpace(worker))

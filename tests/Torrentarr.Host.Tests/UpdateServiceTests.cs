@@ -333,6 +333,31 @@ public class UpdateServiceTests
     }
 
     [Fact]
+    public void UnixStartup_RejectsHeldInstallGateBeforeJournalPublication()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var dir = Directory.CreateTempSubdirectory("torrentarr-update-gate-");
+        try
+        {
+            var host = Path.Combine(dir.FullName, "torrentarr");
+            var gatePath = host + ".update-lock";
+            UpdateService.RecoverUpdateOnStartup(host);
+            File.Exists(gatePath).Should().BeFalse("ordinary startup does not need a writable install directory");
+
+            using (new FileStream(gatePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            {
+                File.Exists(host + ".update-pending").Should().BeFalse();
+                FluentActions.Invoking(() => UpdateService.RecoverUpdateOnStartup(host)).Should().Throw<IOException>();
+            }
+
+            File.SetUnixFileMode(gatePath, UnixFileMode.UserRead);
+            UpdateService.RecoverUpdateOnStartup(host);
+            File.GetUnixFileMode(gatePath).Should().Be(UnixFileMode.UserRead);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task UnixUpdateChild_WaitAfterInstallingWorker()
     {
         var fixture = Environment.GetEnvironmentVariable("TORRENTARR_NATIVE_UPDATER_FIXTURE");

@@ -342,6 +342,23 @@ The #1 reason Torrentarr doesn't process torrents is **mismatched categories**.
 
 ---
 
+### Radarr search holds
+
+An interrupted search can leave a hold even if Torrentarr stopped before sending the
+command. Because Radarr command history is finite, missing history does not prove that
+no command ran. Torrentarr never releases the hold automatically on that evidence.
+
+1. Stop every Host and Worker using that data directory. Then list unconfirmed
+   holds with `Torrentarr.Host --radarr-search-holds`.
+2. Check Radarr command history for the listed instance and movie. Leave the hold in
+   place if acceptance is unclear and a duplicate search would be undesirable.
+3. Only to deliberately allow a future automatic retry, run
+   `Torrentarr.Host --radarr-search-holds --release HOLD_ID` in the same data directory
+   and restart the Host. This removes one hold without sending a command.
+
+Confirmed command receipts cannot be released by this command; Torrentarr reconciles those
+as normal search progress. Releasing a hold does not cancel any command on Radarr.
+
 ### Sonarr search holds
 
 If Sonarr might have accepted a search but Torrentarr cannot confirm it, Torrentarr keeps a

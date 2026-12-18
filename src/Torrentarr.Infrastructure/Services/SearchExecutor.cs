@@ -442,7 +442,7 @@ public class SearchExecutor : ISearchExecutor
                             .WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; commandAccepted={commandAccepted}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; {DiagnosticText.Error(ex)}")
                             .WithFailure(ex, "Arr", "search");
                         if (ex is RadarrSearchSubmissionUnknownException)
-                            issue = issue with { Remediation = "Verify Radarr command history before starting a manual search. Torrentarr holds this automatic search until acceptance can be confirmed." };
+                            issue = issue with { Remediation = "Verify Radarr command history. See the offline Radarr search holds instructions before allowing a retry." };
                         else if (ex is SonarrSearchSubmissionUnknownException sonarrFailure)
                             issue = issue with
                             {

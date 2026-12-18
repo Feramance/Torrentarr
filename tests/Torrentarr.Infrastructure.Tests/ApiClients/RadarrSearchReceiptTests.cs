@@ -111,6 +111,62 @@ public sealed class RadarrSearchReceiptTests : IDisposable
     }
 
     [Fact]
+    public async Task OfflineRearmOfRestartedPreSendHoldSendsNoCommandAndPreservesOtherReceipts()
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var config = new ArrInstanceConfig { URI = $"http://127.0.0.1:{port}", Type = "radarr" };
+        var client = new RadarrClient(config.URI, "fixture");
+        var keyScope = ArrActivityTracking.ServerKey(config);
+        var preSend = Guid.NewGuid();
+        var confirmed = Guid.NewGuid();
+        var duplicated = Guid.NewGuid();
+        string Key(int id) => MaintenancePersistence.Key("first", $"{keyScope}:{id}", "radarr-search");
+        await using (var setup = OpenDatabase())
+        {
+            await setup.Database.EnsureCreatedAsync();
+            MaintenancePersistence.Write(setup, Key(8), new { Marker = $"Torrentarr/{preSend:N}" });
+            MaintenancePersistence.Write(setup, Key(9), new { Marker = $"Torrentarr/{confirmed:N}", AcceptedId = 0 });
+            MaintenancePersistence.Write(setup, Key(10), new { Marker = $"Torrentarr/{duplicated:N}" });
+            MaintenancePersistence.Write(setup, Key(11), new { Marker = $"Torrentarr/{duplicated:N}", AcceptedId = 42 });
+            await setup.SaveChangesAsync();
+        }
+
+        // Restart with the exact persisted state of an interruption before POST.
+        await using (var offline = OpenDatabase())
+        {
+            (await RadarrSearchReceipt.ListOfflineAsync(offline)).Should().ContainEquivalentOf(
+                new RadarrSearchReceipt.Hold(preSend, "FIRST", 8));
+            (await RadarrSearchReceipt.ListOfflineAsync(offline)).Should().NotContain(row => row.Id == confirmed);
+            (await RadarrSearchReceipt.ReleaseOfflineAsync(offline, confirmed)).Should().BeFalse();
+            (await RadarrSearchReceipt.ReleaseOfflineAsync(offline, duplicated)).Should().BeFalse();
+            (await RadarrSearchReceipt.ReleaseOfflineAsync(offline, preSend)).Should().BeTrue();
+            (await RadarrSearchReceipt.ReleaseOfflineAsync(offline, preSend)).Should().BeFalse();
+            (await offline.MaintenanceState.Select(row => row.Key).ToListAsync()).Should()
+                .BeEquivalentTo(new[] { Key(9), Key(10), Key(11) });
+        }
+
+        await using var restarted = OpenDatabase();
+        var receive = listener.GetContextAsync();
+        receive.IsCompleted.Should().BeFalse("offline rearm has no client and must not send anything");
+        var submission = RadarrSearchReceipt.SubmitAsync(restarted, "first", config, client, 8, safety.Token);
+        var post = await receive.WaitAsync(safety.Token);
+        post.Request.HttpMethod.Should().Be("POST");
+        post.Request.Headers["UserAgent"].Should().StartWith("Torrentarr/").And.NotBe($"Torrentarr/{preSend:N}");
+        post.Response.StatusCode = 200;
+        var body = Encoding.UTF8.GetBytes("""{"id":123}""");
+        post.Response.ContentLength64 = body.Length;
+        await post.Response.OutputStream.WriteAsync(body, safety.Token);
+        post.Response.Close();
+        (await submission).Should().BeTrue();
+        // Confirmed progress while the receipt persists must not send any subsequent HTTP request.
+        (await RadarrSearchReceipt.SubmitAsync(restarted, "first", config, client, 8, safety.Token)).Should().BeTrue();
+        var restartedKey = Key(8);
+        JObject.Parse((await restarted.MaintenanceState.SingleAsync(row => row.Key == restartedKey)).Data)
+            ["AcceptedId"]!.Value<int>().Should().Be(123);
+    }
+
+    [Fact]
     public async Task VerifiedConfigurationRefusalBeforePostReleasesOnlyItsClaim()
     {
         await using var db = OpenDatabase();

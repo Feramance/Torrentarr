@@ -39,13 +39,15 @@ if (firstArg == "--backup-database")
         logging.CreateLogger("Torrentarr.Backup")) ? 0 : 1;
 }
 
-if (firstArg == "--sonarr-search-holds")
+if (firstArg is "--sonarr-search-holds" or "--radarr-search-holds")
 {
+    var radarr = firstArg == "--radarr-search-holds";
+    var source = radarr ? "Radarr" : "Sonarr";
     var release = Guid.Empty;
     if (cmdArgs.Count != 1 && (cmdArgs.Count != 3 || cmdArgs[1] != "--release" ||
         !Guid.TryParse(cmdArgs[2], out release) || release == Guid.Empty))
     {
-        Console.Error.WriteLine("Usage: Torrentarr.Host --sonarr-search-holds [--release HOLD_ID]");
+        Console.Error.WriteLine($"Usage: Torrentarr.Host {firstArg} [--release HOLD_ID]");
         return 2;
     }
     try
@@ -64,12 +66,19 @@ if (firstArg == "--sonarr-search-holds")
             .UseSqlite(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = path, Mode = mode }.ToString()).Options);
         if (release != Guid.Empty)
         {
-            if (!await SonarrSearchHolds.ReleaseOfflineAsync(db, release))
+            if (!(radarr ? await RadarrSearchReceipt.ReleaseOfflineAsync(db, release)
+                         : await SonarrSearchHolds.ReleaseOfflineAsync(db, release)))
             {
-                Console.Error.WriteLine("No unique matching Sonarr search hold found; nothing changed.");
+                Console.Error.WriteLine($"No unique matching {source} search hold found; nothing changed.");
                 return 1;
             }
             Console.WriteLine("Hold released. No search was sent.");
+            return 0;
+        }
+        if (radarr)
+        {
+            foreach (var hold in await RadarrSearchReceipt.ListOfflineAsync(db))
+                Console.WriteLine($"{hold.Id:D} {DiagnosticText.Safe(hold.Instance)} movie {hold.MovieId}");
             return 0;
         }
         foreach (var hold in await SonarrSearchHolds.ListAsync(db))
@@ -86,7 +95,7 @@ if (firstArg == "--sonarr-search-holds")
     }
     catch (Exception ex)
     {
-        Console.Error.WriteLine($"Sonarr search holds unavailable: {DiagnosticText.Error(ex)}");
+        Console.Error.WriteLine($"{source} search holds unavailable: {DiagnosticText.Error(ex)}");
         return 1;
     }
 }
@@ -127,6 +136,7 @@ if (firstArg is "--help" or "-h" or "--version" or "-v" or "--source" or "-s" or
         Console.WriteLine("  --gen-config, -gc    Generate default configuration.");
         Console.WriteLine("  --repair-database    Checkpoint the database WAL and check integrity.");
         Console.WriteLine("  --backup-database [destination]  Back up the database.");
+        Console.WriteLine("  --radarr-search-holds [--release HOLD_ID]  List or release an unresolved Radarr search offline.");
         Console.WriteLine("  --sonarr-search-holds [--release HOLD_ID]  List or release an unresolved Sonarr search offline.");
         return 0;
     }
