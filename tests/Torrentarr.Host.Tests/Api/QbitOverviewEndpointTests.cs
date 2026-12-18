@@ -10,6 +10,8 @@ using Moq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
+using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
 
@@ -75,6 +77,103 @@ public sealed class QbitOverviewEndpointTests
         Error(recovered.GetProperty("observation")).Should().BeNull();
         factory.Registry.Verify(r => r.EnsureAllConnectedAsync(
             It.IsAny<IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task HeldClientRefreshDoesNotBlockIndependentOverviewIssueOrCatalogReads()
+    {
+        using var factory = new OverviewFactory();
+        using var http = factory.CreateClientWithApiToken();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = deadline.Token;
+        var cfg = factory.Services.GetRequiredService<TorrentarrConfig>();
+        foreach (var id in new[] { "switching", "healthy", "cold" })
+            cfg.TorrentClients[id] = new() { Host = "fixture", ManagedCategories = ["movies"] };
+        cfg.TorrentClients["disabled"] = new() { Host = "fixture", Disabled = true, ManagedCategories = ["movies"] };
+        cfg.TorrentClients["placeholder"] = new() { Host = "CHANGE_ME", ManagedCategories = ["movies"] };
+        cfg.ArrInstances["radarr"] = new() { Type = "radarr", Category = "movies" };
+
+        using (var scope = factory.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            await CatalogTestDataSeeder.SeedRadarrMoviesAsync(db);
+            var observed = DateTime.UtcNow.AddMinutes(-2);
+            db.OperationalIssues.Add(new OperationalIssue
+            {
+                Code = "fixture.independent",
+                Category = "service",
+                SubjectId = "fixture",
+                Title = "Independent fixture issue",
+                FirstObserved = observed,
+                LastObserved = observed
+            });
+            await db.SaveChangesAsync(ct);
+        }
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var switchingMock = new Mock<ITorrentClient>();
+        switchingMock.SetupSequence(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TorrentInfo { Hash = "previous", Category = "movies" }])
+            .Returns(async () =>
+            {
+                entered.SetResult();
+                await release.Task.WaitAsync(ct);
+                throw new IOException("Fixture inventory could not be refreshed.");
+            });
+        ITorrentClient switching = switchingMock.Object;
+        factory.Registry.Setup(r => r.GetClient("switching")).Returns(() => switching);
+        factory.Registry.Setup(r => r.GetClient("healthy")).Returns(Client());
+
+        static string Page(string id) => "/web/qbit/overview/torrents?instance=" + id + "&category=movies";
+        static JsonElement Observation(JsonElement response) => response.GetProperty("observation");
+        static string? ObservedAt(JsonElement observation) => observation.GetProperty("observedAt").GetString();
+        static string? Error(JsonElement observation) => observation.GetProperty("error").GetString();
+        Task<JsonElement> Get(string path) => http.GetFromJsonAsync<JsonElement>(path, ct);
+
+        var initial = await Get(Page("switching"));
+        var previousObservedAt = ObservedAt(Observation(initial));
+        previousObservedAt.Should().NotBeNull();
+        initial.GetProperty("torrents")[0].GetProperty("hash").GetString().Should().Be("previous");
+        cfg.TorrentClients["switching"].TorrentScanIntervalSeconds++; // Admit a refresh without waiting for the normal cadence.
+        var refresh = Get(Page("switching"));
+        string? healthyObservedAt;
+        try
+        {
+            await entered.Task.WaitAsync(ct);
+            var fresh = await Get(Page("healthy"));
+            healthyObservedAt = ObservedAt(Observation(fresh));
+            healthyObservedAt.Should().NotBeNull();
+            Error(Observation(fresh)).Should().BeNull();
+            fresh.GetProperty("total").GetInt32().Should().Be(0);
+            var cold = await Get(Page("cold"));
+            ObservedAt(Observation(cold)).Should().BeNull();
+            Error(Observation(cold)).Should().NotBeNull();
+            foreach (var id in new[] { "disabled", "placeholder" })
+            {
+                using var excluded = await http.GetAsync(Page(id), ct);
+                excluded.StatusCode.Should().Be(HttpStatusCode.NotFound);
+            }
+            var issue = await Get("/api/issues");
+            issue.GetProperty("available").GetBoolean().Should().BeTrue();
+            issue.GetProperty("items").GetRawText().Should().Contain("Independent fixture issue");
+            var catalog = await Get("/api/radarr/movies/movies");
+            catalog.GetProperty("total").GetInt32().Should().BeGreaterThan(0);
+            refresh.IsCompleted.Should().BeFalse();
+        }
+        finally { release.TrySetResult(); }
+
+        var stale = await refresh;
+        ObservedAt(Observation(stale)).Should().Be(previousObservedAt);
+        Error(Observation(stale)).Should().NotBeNull();
+        stale.GetProperty("torrents")[0].GetProperty("hash").GetString().Should().Be("previous");
+
+        switching = Client(new TorrentInfo { Hash = "recovered", Category = "movies" });
+        var recovered = await Get(Page("switching"));
+        Error(Observation(recovered)).Should().BeNull();
+        recovered.GetProperty("torrents").EnumerateArray().Should().ContainSingle()
+            .Which.GetProperty("hash").GetString().Should().Be("recovered");
+        ObservedAt(Observation(await Get(Page("healthy")))).Should().Be(healthyObservedAt);
     }
 
     [Fact]
