@@ -49,22 +49,22 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                     var r = new RadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
                     return await ProcessAsync<MoviesFilesModel>(instance, config, candidates?.Select(c => c.ArrId).ToHashSet(), cutoff,
                         async id => (await r.GetMovieAsync(id, ct))?.QualityProfileId,
-                        id => r.GetQualityProfilesAsync(ct), (id, profile, expected) => r.UpdateMovieQualityProfileAsync(id, profile, ct, expected), ct);
+                        r.GetQualityProfilesAsync, (id, profile, expected) => r.UpdateMovieQualityProfileAsync(id, profile, ct, expected), ct);
                 case "sonarr":
                     var s = new SonarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
                     return await ProcessAsync<SeriesFilesModel>(instance, config, candidates?.Where(c => c.SeriesId.HasValue).Select(c => c.SeriesId!.Value).ToHashSet(), cutoff,
                         async id => (await s.GetSeriesAsync(id, ct))?.QualityProfileId,
-                        id => s.GetQualityProfilesAsync(ct), (id, profile, expected) => s.UpdateSeriesQualityProfileAsync(id, profile, ct, expected), ct);
+                        s.GetQualityProfilesAsync, (id, profile, expected) => s.UpdateSeriesQualityProfileAsync(id, profile, ct, expected), ct);
                 case "lidarr":
                     var l = new LidarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
                     return await ProcessAsync<ArtistFilesModel>(instance, config, candidates?.Where(c => c.ArtistId.HasValue).Select(c => c.ArtistId!.Value).ToHashSet(), cutoff,
                         async id => (await l.GetArtistAsync(id, ct))?.QualityProfileId,
-                        id => l.GetQualityProfilesAsync(ct), (id, profile, expected) => UpdateLidarrAsync(l, instance, id, expected, profile, ct), ct);
+                        l.GetQualityProfilesAsync, (id, profile, expected) => UpdateLidarrAsync(l, instance, id, expected, profile, ct), ct);
                 case "readarr":
                     var b = new ReadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
                     return await ProcessAsync<AuthorFilesModel>(instance, config, candidates?.Where(c => c.AuthorId.HasValue).Select(c => c.AuthorId!.Value).ToHashSet(), cutoff,
                         async id => (await b.GetAuthorAsync(id, ct))?.QualityProfileId,
-                        id => b.GetQualityProfilesAsync(ct), (id, profile, expected) => b.UpdateAuthorQualityProfileAsync(id, profile, ct, expected), ct);
+                        b.GetQualityProfilesAsync, (id, profile, expected) => b.UpdateAuthorQualityProfileAsync(id, profile, ct, expected), ct);
                 default: return false;
             }
         }
@@ -118,7 +118,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
 
     // All four catalog owners use the same mapped recovery columns and failure rules.
     private async Task<bool> ProcessAsync<T>(string instance, ArrInstanceConfig config, HashSet<int>? ids, DateTime? cutoff,
-        Func<int, Task<int?>> read, Func<int, Task<List<QualityProfile>>> profiles, Func<int, int, int, Task<bool>> update, CancellationToken ct) where T : class
+        Func<int, Task<int?>> read, Func<CancellationToken, Task<List<QualityProfile>>> profiles, Func<int, int, int, Task<bool>> update, CancellationToken ct) where T : class
     {
         var query = db.Set<T>().Where(e => EF.Property<string>(e, "ArrInstance") == instance);
         if (ids != null) query = query.Where(e => ids.Contains(EF.Property<int>(e, "ArrId")));
@@ -127,6 +127,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         var rows = await query.ToListAsync(ct);
         if (ids != null && rows.Count != ids.Count) throw new InvalidOperationException("Profile owner is absent from the catalog.");
         List<QualityProfile>? available = null;
+        var restored = new List<(int ProfileId, int EntryId)>();
         var ok = true;
         foreach (var row in rows)
         {
@@ -156,12 +157,17 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                             if (!await RetryAsync(() => update(id, original.CurrentValue.Value, observed), config, ct))
                                 throw new IOException("Arr did not confirm profile restoration.");
                             catalogRebased = await RecordConfirmedProfileAsync(row, observed, original.CurrentValue.Value,
-                                available?.FirstOrDefault(p => p.Id == original.CurrentValue.Value)?.Name, confirmedEpisodes, ct);
+                                null, confirmedEpisodes, ct);
                         }
                         temporary.CurrentValue = original.CurrentValue;
                         original.CurrentValue = null;
                         switchedAt.CurrentValue = null;
                         await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
+                        if (catalogRebased && temporary.CurrentValue is { } restoredId)
+                        {
+                            if (row is MoviesFilesModel movie) restored.Add((restoredId, movie.EntryId));
+                            else restored.AddRange(confirmedEpisodes.Select(episode => (restoredId, episode.EntryId)));
+                        }
                         if (issues != null) await issues.ResolveAsync(Issue(instance, "prepare", id.ToString()), ct);
                     }
                     else if (observed == original.CurrentValue)
@@ -176,7 +182,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                 }
                 else if (ids != null)
                 {
-                    available ??= await profiles(id);
+                    available ??= await profiles(ct);
                     var currentName = available.FirstOrDefault(p => p.Id == observed)?.Name
                         ?? throw new IOException("Current quality profile is absent from Arr profiles.");
                     if (!config.Search.QualityProfileMappings.TryGetValue(currentName, out var targetName))
@@ -220,7 +226,39 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             }
         }
         if (ok && issues != null) await issues.ResolveAsync(Issue(instance, ids == null ? "restore" : "prepare", ids == null ? "" : string.Join(",", ids.Order())), ct);
+        if (restored.Count > 0) await RefreshRestoredNamesAsync<T>(instance, restored, profiles, ct);
         return ok;
+    }
+
+    private async Task RefreshRestoredNamesAsync<T>(string instance, List<(int ProfileId, int EntryId)> restored,
+        Func<CancellationToken, Task<List<QualityProfile>>> profiles, CancellationToken ct)
+    {
+        // Recovery and cached IDs are already durable. Names are display metadata, not a condition of restore.
+        using var lookup = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        lookup.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            var available = await profiles(lookup.Token);
+            foreach (var group in restored.GroupBy(row => row.ProfileId))
+            {
+                var name = available.FirstOrDefault(profile => profile.Id == group.Key)?.Name;
+                if (string.IsNullOrWhiteSpace(name)) continue;
+                var profileId = group.Key;
+                var entries = group.Select(row => row.EntryId).ToArray();
+                if (typeof(T) == typeof(MoviesFilesModel))
+                    await db.Movies.Where(row => row.ArrInstance == instance && entries.Contains(row.EntryId)
+                        && row.QualityProfileId == profileId && row.QualityProfileName == null)
+                        .ExecuteUpdateAsync(set => set.SetProperty(row => row.QualityProfileName, name), lookup.Token);
+                else
+                    await db.Episodes.Where(row => row.ArrInstance == instance && entries.Contains(row.EntryId)
+                        && row.QualityProfileId == profileId && row.QualityProfileName == null)
+                        .ExecuteUpdateAsync(set => set.SetProperty(row => row.QualityProfileName, name), lookup.Token);
+            }
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            logger.LogDebug(ex, "Unable to resolve restored profile names for {Instance}", instance);
+        }
     }
 
     // Keep cached profile IDs in step with an acknowledged write, without resetting search progress.
