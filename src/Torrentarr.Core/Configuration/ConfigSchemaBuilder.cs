@@ -300,6 +300,7 @@ public static class ConfigSchemaBuilder
         Field("DeadlineStart", "select", "Deadline starts at", "added", options: ["added", "completed"]),
         Field("AdditionalSeedHours", "number", "Extra seed-time margin (hours)", 6, minimum: 0, maximum: 876000),
         Field("AccountingGraceMinutes", "number", "Accounting grace (minutes)", 60, minimum: 0, maximum: 52560000),
+        Field("RequireActiveSeedingDuringGrace", "checkbox", "Require active seeding during accounting grace", false),
         Field("RecoveryReserveHours", "number", "Recovery reserve (hours)", 6, minimum: 0, maximum: 876000)
     ];
 

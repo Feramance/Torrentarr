@@ -1365,6 +1365,24 @@ export const CONFIG_SCHEMA = {
         "path": [
           "CategorySeeding",
           "Protection",
+          "RequireActiveSeedingDuringGrace"
+        ],
+        "key": "CategorySeeding.Protection.RequireActiveSeedingDuringGrace",
+        "label": "Require active seeding during accounting grace",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Require active seeding during accounting grace. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false
+      },
+      {
+        "section": "qBit",
+        "path": [
+          "CategorySeeding",
+          "Protection",
           "RecoveryReserveHours"
         ],
         "key": "CategorySeeding.Protection.RecoveryReserveHours",
@@ -1662,6 +1680,23 @@ export const CONFIG_SCHEMA = {
             "requiresRestart": false,
             "minimum": 0,
             "maximum": 52560000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "RequireActiveSeedingDuringGrace"
+            ],
+            "key": "Protection.RequireActiveSeedingDuringGrace",
+            "label": "Require active seeding during accounting grace",
+            "kind": "checkbox",
+            "default": null,
+            "comments": "Require active seeding during accounting grace. Off disables this behavior; operation enablement and authorization still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false
           },
           {
             "section": "TorrentClient",
@@ -5409,6 +5444,24 @@ export const CONFIG_SCHEMA = {
         "path": [
           "CategorySeeding",
           "Protection",
+          "RequireActiveSeedingDuringGrace"
+        ],
+        "key": "CategorySeeding.Protection.RequireActiveSeedingDuringGrace",
+        "label": "Require active seeding during accounting grace",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Require active seeding during accounting grace. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "CategorySeeding",
+          "Protection",
           "RecoveryReserveHours"
         ],
         "key": "CategorySeeding.Protection.RecoveryReserveHours",
@@ -5706,6 +5759,23 @@ export const CONFIG_SCHEMA = {
             "requiresRestart": false,
             "minimum": 0,
             "maximum": 52560000
+          },
+          {
+            "section": "TorrentClient",
+            "path": [
+              "Protection",
+              "RequireActiveSeedingDuringGrace"
+            ],
+            "key": "Protection.RequireActiveSeedingDuringGrace",
+            "label": "Require active seeding during accounting grace",
+            "kind": "checkbox",
+            "default": null,
+            "comments": "Require active seeding during accounting grace. Off disables this behavior; operation enablement and authorization still apply.",
+            "required": false,
+            "secure": false,
+            "uiExpose": true,
+            "applyLive": true,
+            "requiresRestart": false
           },
           {
             "section": "TorrentClient",
@@ -10844,6 +10914,22 @@ export const CONFIG_SCHEMA = {
         "requiresRestart": false,
         "minimum": 0,
         "maximum": 52560000
+      },
+      {
+        "section": "TrackerProtection",
+        "path": [
+          "RequireActiveSeedingDuringGrace"
+        ],
+        "key": "RequireActiveSeedingDuringGrace",
+        "label": "Require active seeding during accounting grace",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Require active seeding during accounting grace. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false
       },
       {
         "section": "TrackerProtection",

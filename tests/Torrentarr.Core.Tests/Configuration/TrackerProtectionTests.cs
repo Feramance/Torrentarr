@@ -69,6 +69,27 @@ public class TrackerProtectionTests
     }
 
     [Fact]
+    public void ActiveSeedingGraceCannotClearWhilePaused()
+    {
+        var overridePolicy = new ProtectionOverrideConfig
+        {
+            CompletionMode = "time",
+            RequireActiveSeedingDuringGrace = true
+        };
+        var policy = ProtectionOverrideConfig.Merge(overridePolicy, new() { AccountingGraceMinutes = 60 })!.Resolve();
+        var torrent = Torrent();
+        var observation = Observation(60, torrent);
+        TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, Now, true).State.Should().Be("eligible");
+
+        torrent.State = "pausedUP";
+        TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, Now, true).State.Should().Be("protected");
+        TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, Now, true, checkingRequirements: true)
+            .State.Should().Be("protected");
+        TrackerProtectionEvaluator.Evaluate(torrent, policy with { RequireActiveSeedingDuringGrace = false },
+            observation, Now, true).State.Should().Be("eligible");
+    }
+
+    [Fact]
     public void GraceBoundaryAndTrackerHealthAreRequired()
     {
         var policy = new TrackerProtectionConfig { CompletionMode = "time", FulfillmentHours = 168 };

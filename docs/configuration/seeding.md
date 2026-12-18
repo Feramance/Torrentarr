@@ -78,15 +78,17 @@ No tracker brand has a built-in policy.
 
 ### Upgrading from named presets
 
-Back up `config.toml` before upgrading. Old `Protection.Policy` preset values
-(including `onlyencodes` and `torrentleech-power`) now prevent that configuration
-from loading, rather than silently weakening protection. Edit every applicable
-tracker or category rule: remove `Policy` (the neutral `custom` value also
-works), check the tracker’s current requirements, and explicitly set its completion
-mode, minimum time/ratio, download threshold, and optional deadline. Add independent
-rules for any separately reported domains; previous hostname aliases are not
-applied automatically. Torrentarr starts conservative observations under the
-new explicit definition rather than trusting previously recorded preset credit.
+Torrentarr converts recognized legacy protection presets already present in
+`config.toml` to explicit rules and keeps the original as `config.toml.bak`.
+The migration applies even if the file already declares the current schema
+version. It does not configure new trackers or add hostname aliases. Review
+the explicit settings against your provider's current requirements. Unknown
+preset values still fail validation rather than weakening a protection rule.
+
+Seeding observations restart for the converted rule without reusing the old
+preset's seeding credit. Previously observed download thresholds remain in
+effect. Time-only presets that required active seeding through accounting
+grace keep that requirement as an explicit setting.
 
 ### Protection controls
 

@@ -59,6 +59,30 @@ public class UnifiedProtectionTests
     }
 
     [Fact]
+    public void NamedProtectionMigrationKeepsStricterExplicitRequirementsAndExistingCustomRules()
+    {
+        var table = TomlSerializer.Deserialize<TomlTable>("""
+            [qBit.CategorySeeding.Protection]
+            Policy = "onlyencodes"
+            MinimumSeedHours = 72.0
+            DownloadThresholdPercent = 5.0
+            [[Trackers]]
+            URI = "example.invalid"
+            Protection = { Policy = "custom", MinimumSeedHours = 44.0 }
+            """)!;
+        UnifiedProtectionMigration.Migrate(table, oldSchema: false).Should().BeTrue();
+        var migrated = (TomlTable)((TomlTable)((TomlTable)table["qBit"])["CategorySeeding"])["Protection"];
+        migrated["MinimumSeedHours"].Should().Be(72.0);
+        migrated["DownloadThresholdPercent"].Should().Be(5.0);
+        migrated["FulfillmentHours"].Should().Be(168.0);
+        migrated["RequireActiveSeedingDuringGrace"].Should().Be(true);
+        var custom = (TomlTable)((TomlTableArray)table["Trackers"])[0]["Protection"];
+        custom["MinimumSeedHours"].Should().Be(44.0);
+        custom.ContainsKey("RequireActiveSeedingDuringGrace").Should().BeFalse();
+        UnifiedProtectionMigration.Migrate(table, oldSchema: false).Should().BeFalse();
+    }
+
+    [Fact]
     public void RecheckCannotEraseThresholdObligation()
     {
         var torrent = new TorrentInfo { AddedOn = 1, Progress = .01, Ratio = 100 };

@@ -634,9 +634,11 @@ export function FieldGroup({
       ((pathSegments.includes("Operations") &&
         pathSegments.at(-1) === "Enabled") ||
         (pathSegments.includes("Protection") &&
-          ["Enabled", "AllowClientRatioClearance"].includes(
-            pathSegments.at(-1) ?? "",
-          )))
+          [
+            "Enabled",
+            "AllowClientRatioClearance",
+            "RequireActiveSeedingDuringGrace",
+          ].includes(pathSegments.at(-1) ?? "")))
     ) {
       return (
         <label key={key} className={fieldClassName} data-field-path={dataPath}>

@@ -101,27 +101,53 @@ public sealed class TrackerScopeTests : IDisposable
     }
 
     [Theory]
-    [InlineData("onlyencodes", true)]
-    [InlineData("torrentleech-power", false)]
-    public void LegacyPresetsBlockActivationWithoutRewritingTheUsersConfig(string preset, bool scoped)
+    [InlineData("onlyencodes", true, "time", 48, true)]
+    [InlineData("onlyencodes", false, "time", 48, true)]
+    [InlineData("torrentleech-power", true, "or", 192, false)]
+    [InlineData("torrentleech-power", false, "or", 192, false)]
+    public void LegacyPresetsBecomeExplicitAndBackUpTheOriginal(string preset, bool scoped,
+        string mode, double hours, bool activeGrace)
     {
         var version = ConfigurationLoader.ExpectedConfigVersion;
-        var protection = $"Protection = {{ Policy = '{preset}', MinimumSeedHours = 36.0, CompletionMode = 'time' }}";
         var section = scoped ? "[[Trackers]]\nClientIds = ['qBit']" : "[[qBit.Trackers]]";
-        const string passkey = "fake-announce-passkey-for-regression";
-        var original = $"[Settings]\nConfigVersion = '{version}'\n[qBit]\nHost = 'localhost'\n{section}\nURI = 'https://tracker.example/{passkey}/announce'\n{protection}\n";
+        var original = $"[Settings]\nConfigVersion = '{version}'\n[qBit]\nHost = 'localhost'\n{section}\nURI = 'tracker.example'\nProtection = {{ Policy = '{preset}', MinimumSeedHours = 36.0, AllowClientRatioClearance = true, AccountingGraceMinutes = 75, FulfillmentHours = 200.0 }}\n";
         File.WriteAllText(ConfigPath, original);
         var loader = new ConfigurationLoader(ConfigPath);
 
-        var activate = () => loader.Load();
-        activate.Should().Throw<Exception>().WithMessage("*presets are no longer supported*")
-            .Which.Message.Should().Contain("Remove Protection.Policy").And.NotContain(passkey);
+        var readOnly = TrackerRules.All(loader.Load(persistMigrations: false)).Single().Protection!.Resolve();
+        readOnly.CompletionMode.Should().Be(mode);
         File.ReadAllText(ConfigPath).Should().Be(original);
+        File.Exists(ConfigPath + ".bak").Should().BeFalse();
 
-        File.WriteAllText(ConfigPath, original.Replace($"Policy = '{preset}', ", "", StringComparison.Ordinal));
-        var configured = TrackerRules.All(loader.Load()).Single().Protection!.Resolve();
-        configured.CompletionMode.Should().Be("time");
-        configured.MinimumSeedHours.Should().Be(36);
+        var migrated = loader.Load().Trackers.Single();
+        migrated.ClientIds.Should().Equal("qBit");
+        var policy = migrated.Protection!.Resolve();
+        policy.Policy.Should().Be("custom");
+        policy.CompletionMode.Should().Be(mode);
+        policy.MinimumSeedHours.Should().Be(hours);
+        policy.DownloadThresholdPercent.Should().Be(10);
+        policy.FulfillmentHours.Should().Be(200);
+        policy.AccountingGraceMinutes.Should().Be(75);
+        policy.RequireActiveSeedingDuringGrace.Should().Be(activeGrace);
+        policy.AllowClientRatioClearance.Should().Be(!activeGrace);
+        File.ReadAllText(ConfigPath + ".bak").Should().Be(original);
+
+        var persisted = File.ReadAllText(ConfigPath);
+        persisted.Should().NotContain(preset);
+        TrackerRules.All(loader.Load()).Single().Protection!.Resolve().Should().Be(policy);
+        File.ReadAllText(ConfigPath).Should().Be(persisted);
+        File.ReadAllText(ConfigPath + ".bak").Should().Be(original);
+    }
+
+    [Fact]
+    public void UnknownProtectionPolicyStillFailsWithoutRewritingConfig()
+    {
+        var original = $"[Settings]\nConfigVersion = '{ConfigurationLoader.ExpectedConfigVersion}'\n[qBit]\nHost = 'localhost'\n[[Trackers]]\nClientIds = ['qBit']\nURI = 'tracker.example'\nProtection = {{ Policy = 'unrecognized' }}\n";
+        File.WriteAllText(ConfigPath, original);
+        var activate = () => new ConfigurationLoader(ConfigPath).Load();
+        activate.Should().Throw<Exception>().WithMessage("*presets are no longer supported*");
+        File.ReadAllText(ConfigPath).Should().Be(original);
+        File.Exists(ConfigPath + ".bak").Should().BeFalse();
     }
 
     [Fact]

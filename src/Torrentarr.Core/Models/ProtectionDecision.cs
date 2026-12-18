@@ -119,7 +119,8 @@ public static class TrackerProtectionEvaluator
         result.State = "protected";
         result.Reason = partial ? "Partial download cannot clear through elapsed seeding time." : "Mandatory observed seeding or accounting requirements remain unmet.";
         if (!hasObligation) { result.State = "eligible"; result.Reason = "Download threshold has not been reached."; }
-        else if (meets && healthy && (checkingRequirements || continuous && observation.EligibleSince is { } since && confirmedAt >= since.AddMinutes(policy.AccountingGraceMinutes)))
+        else if (meets && healthy && (!policy.RequireActiveSeedingDuringGrace || IsActivelySeeding(torrent, now))
+            && (checkingRequirements || continuous && observation.EligibleSince is { } since && confirmedAt >= since.AddMinutes(policy.AccountingGraceMinutes)))
         { result.State = "eligible"; result.Reason = "Configured requirements and accounting grace met using conservative local observations."; }
         else if (!healthy)
         {
