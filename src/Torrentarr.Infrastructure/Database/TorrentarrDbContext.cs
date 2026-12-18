@@ -40,6 +40,7 @@ public class TorrentarrDbContext : DbContext
     public DbSet<TransferSample> TransferSamples { get; set; }
 
     public DbSet<OperationalIssue> OperationalIssues { get; set; }
+    public DbSet<OperationalRepairAttempt> OperationalRepairAttempts { get; set; }
     public DbSet<IssueAlertEvent> IssueAlertEvents { get; set; }
     public DbSet<RetirementUploadObservation> RetirementUploads { get; set; }
 
@@ -69,6 +70,9 @@ public class TorrentarrDbContext : DbContext
         modelBuilder.Entity<OperationalIssue>().Property(i => i.ClientInstance).UseCollation("NOCASE");
         modelBuilder.Entity<OperationalIssue>().HasIndex(i => new { i.Code, i.ArrInstance, i.ClientInstance, i.SubjectType, i.SubjectId }).IsUnique();
         modelBuilder.Entity<OperationalIssue>().HasIndex(i => new { i.ResolvedAt, i.Category, i.LastObserved });
+        modelBuilder.Entity<OperationalRepairAttempt>().HasIndex(i => new { i.IssueId, i.StartedAt, i.Outcome }).IsUnique();
+        modelBuilder.Entity<OperationalRepairAttempt>().HasIndex(i => i.FinishedAt);
+        modelBuilder.Entity<OperationalRepairAttempt>().HasOne<OperationalIssue>().WithMany().HasForeignKey(i => i.IssueId);
 
         // Configure table names to match qBitrr (lowercase)
         modelBuilder.Entity<MoviesFilesModel>().ToTable("moviesfilesmodel");

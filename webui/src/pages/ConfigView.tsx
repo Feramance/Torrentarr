@@ -1512,12 +1512,14 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                           (originalConfig?.TorrentClient ??
                             {}) as ConfigDocument,
                         ).some((key) => key.toLowerCase() === id);
+                      const observed = Object.entries(
+                        clientStatuses ?? {},
+                      ).find(([key]) => key.toLowerCase() === id)?.[1];
                       const online =
-                        original && original.Disabled !== true && !shadowed
-                          ? Object.entries(clientStatuses ?? {}).find(
-                              ([key]) => key.toLowerCase() === id,
-                            )?.[1].alive
-                          : undefined;
+                        observed?.health === "unknown" ||
+                        observed?.health === "unconfigured"
+                          ? undefined
+                          : observed?.alive;
                       const liveLabel = !original
                         ? "Pending save"
                         : shadowed

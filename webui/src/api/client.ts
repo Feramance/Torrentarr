@@ -908,13 +908,45 @@ export async function testArrConnection(
   });
 }
 
+interface WebSession {
+  authenticated: boolean;
+  cookieAuthenticated: boolean;
+  csrfToken: string | null;
+  auth_required: boolean;
+  local_auth_enabled: boolean;
+  oidc_enabled: boolean;
+  setup_required: boolean;
+  url_base: string;
+}
+
+function readSession(): Promise<WebSession> {
+  return fetchJson<WebSession>("/web/session", { cache: "no-store" });
+}
+
 export async function getSession(): Promise<boolean> {
-  const session = await fetchJson<{
-    authenticated: boolean;
-    csrfToken: string | null;
-  }>("/web/session", { cache: "no-store" });
+  const session = await readSession();
   csrfToken = session.csrfToken;
   return session.authenticated;
+}
+
+export async function getAuthSession(): Promise<WebSession> {
+  let session = await readSession();
+  const useCookie =
+    session.auth_required &&
+    (session.local_auth_enabled || session.oidc_enabled);
+  setUrlBaseFromMeta(session.url_base);
+  setCookieSessionMode(useCookie);
+  // A legacy stored bearer token can mask a valid browser cookie on the first read.
+  if (useCookie && session.authenticated && !session.cookieAuthenticated) {
+    session = await readSession();
+  }
+  csrfToken = session.csrfToken;
+  return {
+    ...session,
+    authenticated: useCookie
+      ? session.cookieAuthenticated
+      : session.authenticated,
+  };
 }
 
 export interface SetPasswordRequest {
@@ -1064,6 +1096,7 @@ export interface GetLogTailJsonOptions {
   sinceBytes?: number;
   inode?: number;
   aroundLine?: number;
+  match?: { start: number; end: number; inode: number };
 }
 
 /** Fetch log content as JSON (initial tail, older window, or byte-offset delta). */
@@ -1090,6 +1123,11 @@ export async function getLogTailJson(
   if (options.aroundLine != null && options.aroundLine > 0) {
     params.set("around_line", String(options.aroundLine));
   }
+  if (options.match) {
+    params.set("around_byte", String(options.match.start));
+    params.set("match_end", String(options.match.end));
+    params.set("match_inode", String(options.match.inode));
+  }
   return fetchJson<LogTailPayload>(`${base}?${params.toString()}`);
 }
 
@@ -1110,6 +1148,22 @@ export async function refreshUrlBaseFromMeta(): Promise<MetaResponse> {
 }
 export function getQbitOverviewPath(instance?: string): string {
   return `/web/qbit/overview${instance ? `?instance=${encodeURIComponent(instance)}` : ""}`;
+}
+
+/** Verify the candidate serves the process identified by the configuration stream. */
+export async function verifyListenerProof(
+  url: URL,
+  expected: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const response = await fetch(url, {
+    mode: "cors",
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  return response.ok && (await response.text()) === expected;
 }
 
 /** Uses the normal authentication path, including API tokens, for the live stream. */

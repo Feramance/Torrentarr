@@ -11,10 +11,10 @@ public partial class LidarrClient : IArrActivityClient
     private readonly RestClient _client;
     private readonly string _apiKey;
 
-    public LidarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false)
+    public LidarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false, bool followRedirects = true)
     {
         _apiKey = apiKey;
-        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify));
+        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify, followRedirects: followRedirects));
     }
 
     /// <summary>
@@ -560,6 +560,9 @@ public class LidarrQueueItem
 
     [JsonProperty("outputPath")]
     public string? OutputPath { get; set; }
+
+    [JsonProperty("downloadClient")]
+    public string? DownloadClient { get; set; }
 }
 
 /// <summary>

@@ -5,6 +5,10 @@ using System.ComponentModel.DataAnnotations.Schema;
 
 namespace Torrentarr.Infrastructure.Database.Models;
 
+public sealed record OperationalRepairProgress(string State, DateTimeOffset? LastAttemptAt = null,
+    DateTimeOffset? NextAttemptAt = null, DateTimeOffset? VerifiedAt = null);
+public sealed record OperationalRepairHistoryEntry(DateTimeOffset StartedAt, DateTimeOffset FinishedAt, string Outcome, string? Detail);
+
 [Table("torrentarr_operational_issues")]
 public sealed class OperationalIssue
 {
@@ -18,6 +22,8 @@ public sealed class OperationalIssue
     [NotMapped] public string? SubjectName { get; set; }
     [NotMapped] public string? SubjectCategory { get; set; }
     [NotMapped] public string? RelatedLogStream { get; set; }
+    [NotMapped] public OperationalRepairProgress? RepairProgress { get; set; }
+    [NotMapped] public IReadOnlyList<OperationalRepairHistoryEntry>? RepairHistory { get; set; }
     public string Severity { get; set; } = "error";
     public string Title { get; set; } = "";
     public string Impact { get; set; } = "";

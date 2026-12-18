@@ -34,7 +34,7 @@ public sealed class OverseerrRequestFetcher
     public sealed class Result
     {
         public HashSet<int> TmdbIds { get; } = new();
-        public HashSet<int> TvdbIds { get; } = new();
+        public HashSet<(int TvdbId, int Season)> TvSeasons { get; } = new();
     }
 
     public async Task<Result> FetchAsync(OverseerrConfig overseerr, string mediaType, CancellationToken ct)
@@ -106,10 +106,22 @@ public sealed class OverseerrRequestFetcher
 
                 if (mediaType == "movie")
                     result.TmdbIds.Add(tmdbId.Value);
-                else if (tvdbId is > 0)
-                    result.TvdbIds.Add(tvdbId.Value);
-                else if (details.TvdbId is > 0)
-                    result.TvdbIds.Add(details.TvdbId.Value);
+                else if ((tvdbId is > 0 ? tvdbId : details.TvdbId) is int seriesId && seriesId > 0)
+                {
+                    if (entry["seasons"] is not JArray seasons)
+                        throw new JsonException("TV request lacks an authoritative season list.");
+                    foreach (var season in seasons)
+                    {
+                        if (season is not JObject || season["seasonNumber"] is not { Type: JTokenType.Integer } number
+                            || number.Value<int>() < 0)
+                            throw new JsonException("TV request contains an invalid season number.");
+                        var seasonStatus = season["status"]?.ToObject<int?>();
+                        if (seasonStatus.HasValue && seasonStatus != ApprovedRequest
+                            && (overseerr.ApprovedOnly || seasonStatus != PendingRequest))
+                            continue;
+                        result.TvSeasons.Add((seriesId, number.Value<int>()));
+                    }
+                }
             }
 
             if (!hasMore)

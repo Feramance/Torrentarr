@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 
 interface PackageManifest {
@@ -216,12 +217,34 @@ describe("supported Node prerequisites", () => {
         versionCheck,
         `${scriptName} must validate the Node version`,
       ).not.toBeNull();
-      expect(versionCheck![1]).toContain(
-        "process.exit((major === 22 && (minor > 22 || (minor === 22 && patch >= 2))) || (major === 24 && (minor > 15 || (minor === 15 && patch >= 0))) || major >= 26 ? 0 : 1)",
-      );
-      expect(script.indexOf(versionCheck![0])).toBeLessThan(
-        script.indexOf("npm install"),
-      );
+      const install = /^(?:[ \t]*call )?[ \t]*npm ci[ \t]*$/m.exec(script);
+      expect(
+        install,
+        `${scriptName} must install cleanly from the lockfile`,
+      ).not.toBeNull();
+      expect(versionCheck!.index).toBeLessThan(install!.index);
+      expect(script).not.toMatch(/\bnpm install\b|node_modules/);
+      for (const version of [
+        "20.0.0",
+        "22.22.1",
+        "22.22.2",
+        "23.99.0",
+        "24.14.9",
+        "24.15.0",
+        "25.0.0",
+        "26.0.0",
+      ]) {
+        const exits: number[] = [];
+        runInNewContext(versionCheck![1], {
+          process: {
+            versions: { node: version },
+            exit: (code: number) => exits.push(code),
+          },
+        });
+        expect(exits, `${scriptName} with Node ${version}`).toEqual([
+          isNodeVersionSupported(version, packageManifest.engines.node) ? 0 : 1,
+        ]);
+      }
       expect(script.replaceAll("^(", "(").replaceAll("^)", ")")).toContain(
         supportedRangeDescription,
       );

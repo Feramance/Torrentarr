@@ -22,6 +22,37 @@ public sealed class RadarrSearchReceiptTests : IDisposable
     private TorrentarrDbContext OpenDatabase() => new(new DbContextOptionsBuilder<TorrentarrDbContext>()
         .UseSqlite($"Data Source={Path.Combine(_scratch.FullName, "state.db")};Pooling=False").Options);
 
+    [Fact]
+    public async Task ManagedAliasCannotSearchOrRestoreProfilesThroughSharedRadarrEndpoint()
+    {
+        await using var db = OpenDatabase();
+        using var listener = LoopbackHttpListener.Start(out var port);
+        var config = new TorrentarrConfig();
+        var primary = new ArrInstanceConfig { Type = "radarr", URI = $"http://LOCALHOST:{port}/radarr/", Category = "movies" };
+        var secondary = new ArrInstanceConfig
+        {
+            Type = "radarr",
+            URI = $"http://localhost:{port}/radarr",
+            Category = "movies-4k",
+            Search = new SearchConfig { ForceResetTempProfiles = true }
+        };
+        config.ArrInstances["radarr-a"] = primary;
+        config.ArrInstances["radarr-b"] = secondary;
+        RadarrSearchReceipt.ManagedAliases(config, secondary).Should().Equal("radarr-a", "radarr-b");
+
+        var restart = new DatabaseRestartCoordinator();
+        var profiles = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart, runtimeConfig: config);
+        var search = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db, profiles, restart);
+        var result = await search.ExecuteSearchesAsync("radarr-b", [new SearchCandidate { ArrId = 8, Type = "Movie", Reason = "Missing" }]);
+        result.SearchesTriggered.Should().Be(0);
+        result.Errors.Should().ContainSingle(text => text.Contains("radarr-a"));
+        await profiles.ForceResetAllTempProfilesAsync("radarr-b", secondary);
+        listener.GetContextAsync().IsCompleted.Should().BeFalse("secondary alias is held before any HTTP request");
+
+        secondary.URI += "4k";
+        RadarrSearchReceipt.ManagedAliases(config, secondary).Should().Equal("radarr-b");
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -54,12 +85,6 @@ public sealed class RadarrSearchReceiptTests : IDisposable
             });
             await ReplyAsync("GET", 200, _ => "null");
             await ReplyAsync("GET", 200, _ => "[]");
-            // A sibling instance has its own search policy and does not inherit the held receipt.
-            await ReplyAsync("POST", 400, request =>
-            {
-                request.Headers["UserAgent"].Should().NotBe(receipt);
-                return "{}";
-            });
             await ReplyAsync("GET", 200, _ => JsonConvert.SerializeObject(new[]
             {
                 new { id = 12, name = "MoviesSearch", clientUserAgent = receipt, body = new { movieIds = new[] { 8 } } }
@@ -86,7 +111,8 @@ public sealed class RadarrSearchReceiptTests : IDisposable
             .Should().ThrowAsync<RadarrSearchSubmissionUnknownException>();
         hold.Which.PreviouslyHeld.Should().BeTrue();
         hold.Which.Message.Should().Contain("Verify Radarr command history");
-        (await RadarrSearchReceipt.SubmitAsync(restarted, "sibling", config, replacementClient, 8, safety.Token)).Should().BeFalse();
+        await FluentActions.Awaiting(() => RadarrSearchReceipt.SubmitAsync(restarted, "sibling", config, replacementClient, 8, safety.Token))
+            .Should().ThrowAsync<RadarrSearchSubmissionUnknownException>();
         Func<Task>? finish = null;
         var acceptedId = 0;
         long? observedSubmission = null;

@@ -178,15 +178,16 @@ public class StandaloneRadarrEndpointTests
     }
 
     [Fact]
-    public async Task StandaloneStoredCredentials_KeepEditedUri()
+    public async Task StandaloneStoredCredentials_RejectEditedIdentity()
     {
         await using var factory = new StandaloneFactory();
         using var client = factory.CreateClient();
         var config = factory.Services.GetRequiredService<TorrentarrConfig>();
-        config.ArrInstances["Radarr-original"] = new() { URI = "http://127.0.0.1:1", APIKey = "stored-secret" };
-        var response = await client.PostAsJsonAsync("/web/arr/test-connection", new { arrType = "radarr", instanceKey = "Radarr-original", uri = "ftp://edited" });
+        config.ArrInstances["Radarr-original"] = new() { Type = "radarr", URI = "http://127.0.0.1:1", APIKey = "fixture-secret" };
+        var response = await client.PostAsJsonAsync("/web/arr/test-connection", new { arrType = "radarr", instanceKey = "Radarr-original", uri = "http://127.0.0.1:2" });
         var result = await response.Content.ReadFromJsonAsync<JsonElement>();
-        result.GetProperty("message").GetString().Should().Be("URI must use http or https scheme");
+        result.GetProperty("success").GetBoolean().Should().BeFalse();
+        result.GetProperty("message").GetString().Should().Be("Enter the API key again to test changed connection settings.");
     }
 
     [Fact]
@@ -474,7 +475,7 @@ public class StandaloneRadarrEndpointTests
     }
 
     [Fact]
-    public async Task StandaloneTorrentClientList_DoesNotReportUnhealthyRegisteredClientAsConnected()
+    public async Task StandaloneTorrentClientList_ReflectsLastProbeWithoutDoingNetworkWork()
     {
         await using var factory = new StandaloneFactory();
         var adapter = new Mock<ITorrentClient>();
@@ -499,12 +500,21 @@ public class StandaloneRadarrEndpointTests
             .ThrowsAsync(new HttpRequestException("health probe failed"));
         var response = await client.GetFromJsonAsync<JsonElement>("/web/torrent-clients");
         var entry = response.EnumerateArray().Single(item => item.GetProperty("id").GetString() == "one");
+        entry.GetProperty("connected").GetBoolean().Should().BeTrue();
+        entry.GetProperty("version").GetString().Should().Be("fixture-version");
+        adapter.Verify(c => c.GetVersionAsync(It.IsAny<CancellationToken>()), Times.Once);
+
+        (await manager.EnsureAllConnectedAsync(config.GetAllTorrentClients())).Should().Be(0);
+        response = await client.GetFromJsonAsync<JsonElement>("/web/torrent-clients");
+        entry = response.EnumerateArray().Single(item => item.GetProperty("id").GetString() == "one");
         entry.GetProperty("connected").GetBoolean().Should().BeFalse();
+        entry.GetProperty("health").GetString().Should().Be("unknown");
         entry.GetProperty("version").ValueKind.Should().Be(JsonValueKind.Null);
+        adapter.Verify(c => c.GetVersionAsync(It.IsAny<CancellationToken>()), Times.Exactly(2));
     }
 
     [Fact]
-    public async Task StandaloneStatus_ConnectsClientsBeforeFirstStatusResponse()
+    public async Task StandaloneStatus_SeparatesConfigurationFromObservedHealthWithoutProbing()
     {
         await using var factory = new StandaloneFactory();
         var adapter = new Mock<ITorrentClient>();
@@ -522,11 +532,50 @@ public class StandaloneRadarrEndpointTests
         var config = configured.Services.GetRequiredService<TorrentarrConfig>();
         config.QBitInstances.Clear();
         config.TorrentClients["one"] = new() { Host = "fixture" };
+        var unknown = await client.GetFromJsonAsync<JsonElement>("/web/status");
+        var unknownClient = unknown.GetProperty("qbitInstances").GetProperty("one");
+        unknownClient.GetProperty("configured").GetBoolean().Should().BeTrue();
+        unknownClient.GetProperty("health").GetString().Should().Be("unknown");
+        unknownClient.GetProperty("observedAt").ValueKind.Should().Be(JsonValueKind.Null);
+        unknown.GetProperty("workerSupervisionSupported").GetBoolean().Should().BeFalse();
+        adapter.Verify(c => c.LoginAsync(It.IsAny<CancellationToken>()), Times.Never);
+        var manager = configured.Services.GetRequiredService<QBittorrentConnectionManager>();
+        (await manager.InitializeAsync("one", config.TorrentClients["one"])).Should().BeTrue();
+
         var status = await client.GetFromJsonAsync<JsonElement>("/web/status");
         var instance = status.GetProperty("qbitInstances").GetProperty("one");
         instance.GetProperty("alive").GetBoolean().Should().BeTrue();
         instance.GetProperty("version").GetString().Should().Be("fixture-version");
+        instance.GetProperty("health").GetString().Should().Be("observed");
+        instance.GetProperty("observedAt").GetDateTimeOffset().Should().BeBefore(DateTimeOffset.UtcNow);
+        status.GetProperty("arrs").EnumerateArray().Should().OnlyContain(arr => !arr.GetProperty("alive").GetBoolean());
+        var meta = await client.GetFromJsonAsync<JsonElement>("/web/meta");
+        var assembly = typeof(Standalone::Program).Assembly;
+        var version = (System.Reflection.AssemblyInformationalVersionAttribute)assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false).Single();
+        meta.GetProperty("current_version").GetString().Should().Be(version.InformationalVersion);
+        meta.GetProperty("auto_update_supported").GetBoolean().Should().BeFalse();
         adapter.Verify(c => c.LoginAsync(It.IsAny<CancellationToken>()), Times.Once);
+        adapter.Verify(c => c.GetVersionAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task HostStatus_ReportsWorkerSupportWithoutClaimingConfiguredDependenciesAreAlive()
+    {
+        await using var host = new AuthEnabledWebApplicationFactory();
+        using var client = host.CreateClientWithApiToken();
+        var config = host.Services.GetRequiredService<TorrentarrConfig>();
+        config.ArrInstances["read-only"] = new() { Type = "radarr", URI = "http://127.0.0.1:1", Managed = false };
+        foreach (var route in new[] { "/web/status", "/api/status" })
+        {
+            var status = await client.GetFromJsonAsync<JsonElement>(route);
+            status.GetProperty("workerSupervisionSupported").GetBoolean().Should().BeTrue();
+            var arr = status.GetProperty("arrs").EnumerateArray().Single(item => item.GetProperty("name").GetString() == "read-only");
+            arr.GetProperty("configured").GetBoolean().Should().BeTrue();
+            arr.GetProperty("alive").GetBoolean().Should().BeFalse();
+            arr.GetProperty("health").GetString().Should().Be("unmanaged");
+            arr.GetProperty("observedAt").ValueKind.Should().Be(JsonValueKind.Null);
+        }
     }
 
     [Theory]

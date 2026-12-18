@@ -371,7 +371,7 @@ ApprovedOnly = true
 ```
 
 !!! warning "Overseerr vs. Ombi"
-    If both `SearchOverseerrRequests` and `SearchOmbiRequests` are enabled, **Ombi will be ignored**. Choose one or the other.
+    When both `SearchOverseerrRequests` and `SearchOmbiRequests` are enabled, Torrentarr combines the verified requests from both providers.
 
 ---
 

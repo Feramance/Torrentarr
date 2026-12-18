@@ -304,7 +304,16 @@ describe("log viewer parity", () => {
       query: "fixture-archive",
       truncated: false,
       files_searched: [current, archive],
-      matches: [{ file: archive, line: 150, text: "fixture-archive" }],
+      matches: [
+        {
+          file: archive,
+          line: 150,
+          text: "fixture-archive",
+          start_bytes: 10_000_000,
+          end_bytes: 10_000_018,
+          inode: 42,
+        },
+      ],
     });
     view();
     await waitFor(() => expect(Stream.instances).toHaveLength(1));
@@ -335,6 +344,7 @@ describe("log viewer parity", () => {
       expect(api.getLogTailJson).toHaveBeenLastCalledWith(archive, {
         lines: 200,
         aroundLine: 150,
+        match: { start: 10_000_000, end: 10_000_018, inode: 42 },
       });
       expect(screen.getByTestId("lazy-log")).toHaveTextContent(
         "selected archive",
@@ -366,6 +376,36 @@ describe("log viewer parity", () => {
     );
     expect(screen.getByTestId("lazy-log")).toHaveTextContent("replacement");
     expect(screen.getByTestId("lazy-log")).not.toHaveTextContent("appended");
+  });
+  it("keeps older history reachable when an empty byte window advances the cursor", async () => {
+    vi.mocked(api.getLogTailJson).mockImplementation(async (_name, options) => {
+      if (options?.beforeBytes === 50)
+        return {
+          ...payload,
+          content: "",
+          older_bytes: 25,
+          line_start_bytes: [],
+        };
+      if (options?.beforeBytes === 25)
+        return {
+          ...payload,
+          content: "[now] INFO : early café",
+          older_bytes: 0,
+          line_start_bytes: [0],
+        };
+      return { ...payload, older_bytes: 50, line_start_bytes: [50, 75] };
+    });
+    view();
+    await screen.findByTestId("lazy-log");
+    fireEvent.click(screen.getByRole("button", { name: /Load older/ }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Load older/ })).toBeEnabled(),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Load older/ }));
+    await waitFor(() => {
+      expect(screen.getByTestId("lazy-log")).toHaveTextContent("early café");
+      expect(screen.queryByRole("button", { name: /Load older/ })).toBeNull();
+    });
   });
   it("loads older windows and searches rotated files", async () => {
     view();

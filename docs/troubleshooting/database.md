@@ -13,7 +13,7 @@ Torrentarr uses a **single consolidated SQLite database** to maintain persistent
 | `torrentarr.db-shm` | Shared memory index for WAL mode | Same directory |
 
 !!! success "Database (qBitrr compatible)"
-    Torrentarr uses a **single `torrentarr.db` file**. All data is isolated using the `ArrInstance` field in each table.
+    `torrentarr.db` is operational state, not just an Arr catalog cache. Imports and search receipts, pause ownership, tracker protection history, issues and maintenance/recycle records may not be reconstructable from Arr or the client. Preserve the database, sidecars and recovery journals before a restore.
 
 !!! info "Database Modes"
     Torrentarr uses SQLite's **WAL (Write-Ahead Logging)** mode for better concurrency and crash resilience. WAL mode creates `-wal` and `-shm` temporary files alongside the main database.
@@ -326,7 +326,8 @@ sqlite3.OperationalError: disk I/O error
 Scheduled maintenance checkpoints the write-ahead log (WAL) and checks database integrity.
 If a catalog request detects corruption, it returns HTTP 503. Recovery is an offline operation.
 
-Before recovery, stop the Torrentarr Host and all workers. Copy `torrentarr.db` and
+Before recovery, stop the Torrentarr Host, all workers and any standalone WebUI using
+the data directory. Copy `torrentarr.db` and
 any matching `torrentarr.db-wal` and `torrentarr.db-shm` files together to a separate
 directory. Keep that copy intact. Verify that `PRAGMA integrity_check` returns `ok`
 on a backup or recovered copy before installing it. Move the original database
@@ -716,7 +717,8 @@ processes using the database stopped.
 
 ### Restore from Backup
 
-1. Stop the Host and all workers. Use a clean data directory, or move the
+1. Stop the Host, all workers and any standalone WebUI using the data directory.
+   Use a clean data directory, or move the
    current database and all remaining SQLite sidecars aside together. For a
    rollback, preserve the current configuration and recovery journals with
    that set.
@@ -1036,11 +1038,7 @@ If database issues persist after following this guide:
    - Database size: `ls -lh ~/config/*.db*`
    - Recent errors: `tail -n 100 ~/config/logs/Main.log`
 
-2. **Try Emergency Recovery**:
-   - Stop Torrentarr
-   - Backup database
-   - Delete database (forces rebuild)
-   - Restart Torrentarr
+2. **Try Emergency Recovery**: Stop the Host, all Workers and any standalone WebUI using the data directory. Follow [offline recovery](#2-database-corruption) and [restore from backup](#restore-from-backup); preserve the original database, sidecars and recovery journals until verified.
 
 3. **Get Support**:
    - [GitHub Issues](https://github.com/Drapersniper/Torrentarr/issues) - Report database bugs

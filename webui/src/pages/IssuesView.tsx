@@ -18,6 +18,7 @@ import type {
   IssuesResponse,
   OperationalIssue,
   OperationalIssueGroup,
+  OperationalRepairProgress,
 } from "../api/types";
 import { PersistentDetails } from "../components/PersistentDetails";
 import { issueGuidance } from "./issueGuidance";
@@ -158,6 +159,9 @@ function IssueTechnicalDetails({
     evidence?.detail,
     evidence?.failure && JSON.stringify(evidence.failure),
     operations?.join(", "),
+    evidence?.affectedArrInstances?.length
+      ? `Last verified affected Arr instances: ${evidence.affectedArrInstances.join(", ")}`
+      : undefined,
     ...Array.from(filesByTorrent, ([torrent, files]) =>
       [
         torrent,
@@ -196,6 +200,12 @@ function IssueTechnicalDetails({
       {!!operations?.length && (
         <p>
           <strong>Affected operations</strong> {operations.join(", ")}
+        </p>
+      )}
+      {!!evidence?.affectedArrInstances?.length && (
+        <p>
+          <strong>Last verified affected Arr instances</strong>{" "}
+          {evidence.affectedArrInstances.join(", ")}
         </p>
       )}
       {(!!evidence?.affectedFiles || !!evidence?.affectedTorrents) && (
@@ -348,6 +358,100 @@ function IssueAcknowledgment({
   );
 }
 
+const repairLabels = {
+  checking: "Automatic recheck in progress",
+  waiting: "Waiting to retry the automatic recheck",
+  blocked: "Automatic recheck blocked: client inspection unavailable",
+  upstream: "Last check blocked upstream; no retry time confirmed",
+  verified: "Recovery verified by an automatic recheck",
+};
+
+function RepairStatus({
+  progress,
+  context,
+}: {
+  progress: OperationalRepairProgress;
+  context?: string;
+}) {
+  return (
+    <span className="muted issue-repair-status">
+      {context}
+      {repairLabels[progress.state]}
+      {progress.lastAttemptAt && (
+        <>
+          {" · Last attempt: "}
+          <time dateTime={progress.lastAttemptAt}>
+            {new Date(progress.lastAttemptAt).toLocaleString()}
+          </time>
+        </>
+      )}
+      {progress.nextAttemptAt && (
+        <>
+          {" · Next check eligible: "}
+          <time dateTime={progress.nextAttemptAt}>
+            {new Date(progress.nextAttemptAt).toLocaleString()}
+          </time>
+        </>
+      )}
+      {progress.verifiedAt && (
+        <>
+          {" · "}
+          <time dateTime={progress.verifiedAt}>
+            {new Date(progress.verifiedAt).toLocaleString()}
+          </time>
+        </>
+      )}
+    </span>
+  );
+}
+
+function GroupRepairStatus({ group }: { group: OperationalIssueGroup }) {
+  for (const state of [
+    "checking",
+    "blocked",
+    "waiting",
+    "upstream",
+    "verified",
+  ] as const) {
+    const sample = group.examples.find(
+      (item) => item.repairProgress?.state === state,
+    );
+    if (sample?.repairProgress) {
+      return (
+        <RepairStatus
+          progress={sample.repairProgress}
+          context={group.affected > 1 ? "One affected item: " : undefined}
+        />
+      );
+    }
+  }
+  return null;
+}
+
+function IssueItemRepairStatus({
+  item,
+  examples,
+}: {
+  item: OperationalIssue;
+  examples: OperationalIssue[];
+}) {
+  const sample = examples.find((example) => example.id === item.id);
+  const progress = (sample ?? item).repairProgress;
+  if (!progress) return null;
+  return (
+    <p>
+      <RepairStatus
+        progress={progress}
+        context={
+          !sample && progress.state !== "verified"
+            ? "At last detail refresh: "
+            : undefined
+        }
+      />
+    </p>
+  );
+}
+
 function IssueDetails({
   group,
   state,
@@ -433,6 +537,12 @@ function IssueDetails({
     group.lastObserved,
     group.affected,
     group.hasResolvedItems,
+    group.examples.map((item) => [
+      item.id,
+      item.repairProgress?.state,
+      item.repairProgress?.lastAttemptAt,
+      item.evidence?.affectedArrInstances,
+    ]),
   ]);
   const previousSnapshot = useRef(snapshot);
   useEffect(() => {
@@ -654,6 +764,33 @@ function IssueDetails({
                   ? `Resolved ${new Date(item.resolvedAt).toLocaleString()} · ${item.resolution ?? "Recovered"}`
                   : `First observed ${new Date(item.firstObserved).toLocaleString()} · Last observed ${new Date(item.lastObserved).toLocaleString()}`}
               </p>
+              <IssueItemRepairStatus
+                item={item}
+                examples={showingResolved ? [] : group.examples}
+              />
+              {item.repairHistory && item.repairHistory.length > 0 && (
+                <details>
+                  <summary>Repair history</summary>
+                  <ol>
+                    {item.repairHistory.map((check) => (
+                      <li
+                        key={JSON.stringify([check.startedAt, check.outcome])}
+                      >
+                        <time dateTime={check.finishedAt}>
+                          {new Date(check.finishedAt).toLocaleString()}
+                        </time>
+                        {" · "}
+                        {check.outcome === "verified"
+                          ? "Recovery verified"
+                          : check.outcome === "blocked"
+                            ? "Check blocked"
+                            : "Recovery not verified"}
+                        {check.detail && ` · ${check.detail}`}
+                      </li>
+                    ))}
+                  </ol>
+                </details>
+              )}
               <IssueTechnicalDetails item={item} summary={description} />
               <div className="actions issue-actions">
                 {item.relatedLogStream && (
@@ -678,6 +815,16 @@ function IssueDetails({
             </li>
           ))}
         </ul>
+        {!loaded && items.length > 0 && (
+          <button
+            type="button"
+            className="btn small ghost"
+            disabled={loading}
+            onClick={() => void load(state, 0)}
+          >
+            Load repair history
+          </button>
+        )}
         <div className="actions issue-pagination">
           {!loaded && items.length < total && (
             <button
@@ -1080,6 +1227,7 @@ export function IssuesView({
                   <time dateTime={group.lastObserved}>
                     {new Date(group.lastObserved).toLocaleString()}
                   </time>
+                  <GroupRepairStatus group={group} />
                 </summary>
                 <IssueDetails
                   key={JSON.stringify([state, severity, instance, search])}

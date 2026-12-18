@@ -1,3 +1,4 @@
+using System.Net;
 using System.Collections.Concurrent;
 using System.Text.Json;
 using Microsoft.Extensions.Logging;
@@ -16,22 +17,75 @@ public sealed class LiveWebConfiguration
 {
     private readonly ConcurrentDictionary<Guid, Func<Task>> _streams = new();
     private readonly SemaphoreSlim _updates = new(1, 1);
-    private readonly IConfigurationRoot _listener = new ConfigurationBuilder().AddInMemoryCollection().Build();
+    private const string ListenerProofPath = "/web/listener-proof";
+    private readonly ListenerSource _endpoints = new();
+    private readonly IConfigurationRoot _listener;
+    private volatile ListenerState _active;
+    private volatile ListenerState? _candidate;
+    private volatile string? _bindError;
+
+    private sealed record ListenerState(string Slot, string Host, int Port, string Proof)
+    {
+        public IPAddress Address => IPAddress.Parse(Host);
+        public string Url => new UriBuilder("http", Host, Port).Uri.GetLeftPart(UriPartial.Authority);
+        public bool Accepts(IPAddress? address, int port) => port == Port && address != null
+            && (Address.Equals(IPAddress.Any) || Address.Equals(IPAddress.IPv6Any) || Address.Equals(address));
+    }
+
+    private sealed class ListenerSource : ConfigurationProvider, IConfigurationSource
+    {
+        public IConfigurationProvider Build(IConfigurationBuilder builder) => this;
+
+        public void SetEndpoints(ListenerState primary, ListenerState? candidate = null)
+        {
+            var endpoints = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase)
+            {
+                [$"Endpoints:{primary.Slot}:Url"] = primary.Url
+            };
+            if (candidate != null) endpoints[$"Endpoints:{candidate.Slot}:Url"] = candidate.Url;
+            Data = endpoints;
+            OnReload();
+        }
+    }
 
     public LiveWebConfiguration(IWebHostBuilder builder, WebUIConfig config)
     {
-        UpdateListener(config);
+        _active = new("A", config.Host, config.Port, Guid.NewGuid().ToString("N"));
+        _endpoints.SetEndpoints(_active);
+        _listener = new ConfigurationBuilder().Add(_endpoints).Build();
         builder.UseSetting(WebHostDefaults.ServerUrlsKey, "");
         builder.UseSetting("http_ports", "");
         builder.UseSetting("https_ports", "");
         builder.ConfigureKestrel(options => options.Configure(_listener, reloadOnChange: true));
     }
 
-    private void UpdateListener(WebUIConfig config)
+    private static async Task<bool> WaitForBindAsync(ListenerState candidate, string urlBase, CancellationToken stoppingToken)
     {
-        var host = System.Net.IPAddress.Parse(config.Host);
-        _listener["Endpoints:Http:Url"] = $"http://{(host.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? $"[{host}]" : host.ToString())}:{config.Port}";
-        _listener.Reload();
+        var address = candidate.Address;
+        if (address.Equals(IPAddress.Any)) address = IPAddress.Loopback;
+        else if (address.Equals(IPAddress.IPv6Any)) address = IPAddress.IPv6Loopback;
+        if (!IPAddress.IsLoopback(address) && !System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces()
+                .SelectMany(network => network.GetIPProperties().UnicastAddresses).Any(local => local.Address.Equals(address)))
+            return false;
+
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        lifetime.CancelAfter(TimeSpan.FromSeconds(5));
+        using var http = new HttpClient(new HttpClientHandler { UseProxy = false, AllowAutoRedirect = false })
+        { Timeout = TimeSpan.FromSeconds(1) };
+        var probe = new UriBuilder("http", address.ToString(), candidate.Port, urlBase + ListenerProofPath).Uri;
+        try
+        {
+            while (true)
+            {
+                try
+                {
+                    if (await http.GetStringAsync(probe, lifetime.Token) == candidate.Proof) return true;
+                }
+                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException && !lifetime.IsCancellationRequested) { }
+                await Task.Delay(150, lifetime.Token);
+            }
+        }
+        catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested) { return false; }
     }
 
     public void Attach(WebApplication app, TorrentarrConfig config)
@@ -48,15 +102,59 @@ public sealed class LiveWebConfiguration
                 await _updates.WaitAsync(app.Lifetime.ApplicationStopping);
                 try
                 {
-                    // Flush the destination to connected browsers before replacing the listener.
+                    var web = config.WebUI;
+                    var active = _active;
+                    _bindError = null;
+                    if (active.Host != web.Host || active.Port != web.Port)
+                    {
+                        if (active.Port == web.Port)
+                        {
+                            _bindError = "Changing the bind address on the same port requires restarting Torrentarr.";
+                        }
+                        else
+                        {
+                            var candidate = new ListenerState(active.Slot == "A" ? "B" : "A", web.Host, web.Port, Guid.NewGuid().ToString("N"));
+                            _candidate = candidate;
+                            try
+                            {
+                                // Leave the known listener in place until the other socket serves this process.
+                                _endpoints.SetEndpoints(active, candidate);
+                                if (await WaitForBindAsync(candidate, UrlBaseHelper.NormalizeUrlBase(web.UrlBase), app.Lifetime.ApplicationStopping))
+                                    _active = candidate;
+                                else
+                                    _bindError = "The saved WebUI listener could not bind. Torrentarr kept its previous address for this session. Correct the saved address before restarting.";
+                                await Task.WhenAll(_streams.Values.Select(send => send()));
+                            }
+                            finally
+                            {
+                                _candidate = null;
+                                _endpoints.SetEndpoints(_active);
+                            }
+                            return;
+                        }
+                    }
                     await Task.WhenAll(_streams.Values.Select(send => send()));
-                    UpdateListener(config.WebUI);
                 }
                 finally { _updates.Release(); }
             }
             catch (OperationCanceledException) { }
             catch (Exception ex) { app.Logger.LogWarning(ex, "Live WebUI listener update failed"); }
         }
+        app.MapGet(ListenerProofPath, (HttpContext context) =>
+        {
+            var local = context.Connection.LocalIpAddress;
+            var port = context.Connection.LocalPort;
+            var candidate = _candidate;
+            var active = _active;
+            // Do not publish a candidate's proof on the previously active socket.
+            var proof = candidate != null && candidate.Accepts(local, port) ? candidate.Proof
+                : active.Accepts(local, port) ? active.Proof : null;
+            context.Response.Headers.CacheControl = "no-store";
+            // Only a process/address marker is public. Do not send browser credentials with the probe.
+            context.Response.Headers.AccessControlAllowOrigin = "*";
+            return proof == null ? Results.NotFound() : Results.Text(proof);
+        });
+
         app.MapGet("/web/config/events", async (HttpContext context) =>
         {
             context.Response.ContentType = "text/event-stream";
@@ -76,18 +174,26 @@ public sealed class LiveWebConfiguration
                     try
                     {
                         var web = config.WebUI;
+                        var active = _active;
                         var json = JsonSerializer.Serialize(new
                         {
                             application = reloader.GetStatus(),
                             webui = new
                             {
-                                host = web.Host,
-                                port = web.Port,
+                                host = active.Host,
+                                port = active.Port,
                                 urlBase = UrlBaseHelper.NormalizeUrlBase(web.UrlBase),
                                 behindHttpsProxy = web.BehindHttpsProxy,
                                 theme = web.Theme,
                                 viewDensity = web.ViewDensity,
                                 liveArr = web.LiveArr
+                            },
+                            listener = new
+                            {
+                                savedHost = web.Host,
+                                savedPort = web.Port,
+                                proof = active.Proof,
+                                error = _bindError
                             }
                         }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
                         if (json == last) return;

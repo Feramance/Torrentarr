@@ -11,7 +11,7 @@ using Torrentarr.Infrastructure.Database.Models;
 namespace Torrentarr.Infrastructure.Services;
 
 public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogger<OperationalIssueReporter> logger,
-    TorrentarrConfig config, TimeProvider? clock = null) : BackgroundService, IOperationalIssueReporter
+    TorrentarrConfig config, TimeProvider? clock = null, ITorrentCacheService? cache = null) : BackgroundService, IOperationalIssueReporter
 {
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
     private readonly Dictionary<string, PendingOperationalIssue> _pending = new();
@@ -43,7 +43,17 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
 
     private void Enqueue(PendingOperationalIssue update)
     {
-        var evidence = update.Report.Evidence;
+        var report = update.Report;
+        var evidence = report.Evidence;
+        TorrentSubjectDisplay? subject = null;
+        if (!update.Resolved && report is { SubjectType: "torrent", ClientInstance.Length: > 0, SubjectId.Length: > 0 })
+        {
+            var name = cache?.GetName(report.ClientInstance, report.SubjectId) ?? evidence?.Removal?.Name;
+            var category = cache?.GetCategory(report.ClientInstance, report.SubjectId) ?? evidence?.Removal?.Category;
+            if (name != null || category != null)
+                subject = new(report.ClientInstance, report.SubjectId, SafeOptional(name), SafeOptional(category));
+        }
+        if (subject != null) evidence ??= new();
         update = update with
         {
             Report = update.Report with
@@ -54,6 +64,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                 Evidence = evidence == null ? null : evidence with
                 {
                     Detail = SafeOptional(evidence.Detail),
+                    TorrentSubject = subject,
                     Failure = evidence.Failure is { } failure ? failure with
                     {
                         Dependency = DiagnosticText.Safe(failure.Dependency),
@@ -86,6 +97,17 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                 return;
             if (update.VerificationStartedAt is { } started && previous is { Resolved: false } && previous.ObservedAt >= started)
                 return;
+            if (!update.Resolved && previous is { Resolved: false }
+                && previous.Report.Evidence?.TorrentSubject is { } known
+                && known.Matches(update.Report.ClientInstance, update.Report.SubjectId)
+                && update.Report.Evidence?.TorrentSubject == null)
+                update = update with
+                {
+                    Report = update.Report with
+                    {
+                        Evidence = (update.Report.Evidence ?? new()) with { TorrentSubject = known }
+                    }
+                };
             update = update with
             {
                 FirstObserved = previous?.FirstObserved ?? (update.Resolved ? null : update.ObservedAt),
@@ -120,21 +142,66 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                     var verificationStarted = update.VerificationStartedAt;
                     var lastObserved = verificationStarted ?? at;
                     var evidenceJson = r.Evidence == null ? null : JsonSerializer.Serialize(r.Evidence);
+                    var attributionScope = r.Code == "import.stalled-blocklist" && !update.Resolved
+                        ? ArrImportService.QueueAttributionScope(config) : null;
                     if (db.Database.IsRelational())
                     {
                         if (update.Resolved)
                         {
+                            await using var transaction = verificationStarted.HasValue
+                                ? await db.Database.BeginTransactionAsync(ct) : null;
                             // A failure and recovery during the same outage still belong in resolved history.
+                            var inserted = 0;
                             if (update.FirstObserved.HasValue)
-                                await db.Database.ExecuteSqlInterpolatedAsync($"INSERT OR IGNORE INTO torrentarr_operational_issues (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, ResolvedAt, Resolution, Occurrences) VALUES ({r.Code}, {r.Category}, {r.ArrInstance}, {r.ClientInstance}, {r.SubjectType}, {r.SubjectId}, {r.Severity}, {r.Title}, {r.Impact}, {r.Remediation}, {evidenceJson}, {r.Target}, {update.FirstObserved.Value}, {lastObserved}, {at}, {update.Resolution ?? "Verified recovery"}, 1)", ct);
+                                inserted = await db.Database.ExecuteSqlInterpolatedAsync($"INSERT OR IGNORE INTO torrentarr_operational_issues (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, ResolvedAt, Resolution, Occurrences) VALUES ({r.Code}, {r.Category}, {r.ArrInstance}, {r.ClientInstance}, {r.SubjectType}, {r.SubjectId}, {r.Severity}, {r.Title}, {r.Impact}, {r.Remediation}, {evidenceJson}, {r.Target}, {update.FirstObserved.Value}, {lastObserved}, {at}, {update.Resolution ?? "Verified recovery"}, 1)", ct);
                             var hasActive = update.FirstObserved.HasValue || await db.OperationalIssues.AsNoTracking().AnyAsync(i =>
                                 i.ResolvedAt == null && i.Code == r.Code && i.ArrInstance == r.ArrInstance && i.ClientInstance == r.ClientInstance
                                 && i.SubjectType == r.SubjectType && i.SubjectId == r.SubjectId, ct);
-                            if (hasActive)
-                                await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_operational_issues SET ResolvedAt={at}, Resolution={update.Resolution ?? "Verified recovery"}, LastObserved={lastObserved} WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE AND ClientInstance={r.ClientInstance} COLLATE NOCASE AND SubjectType={r.SubjectType} AND SubjectId={r.SubjectId} AND (ResolvedAt IS NULL OR {update.FirstObserved.HasValue}) AND LastObserved <= {at} AND ({verificationStarted} IS NULL OR LastObserved < {verificationStarted})", ct);
+                            var updated = hasActive
+                                ? await db.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_operational_issues SET ResolvedAt={at}, Resolution={update.Resolution ?? "Verified recovery"}, LastObserved={lastObserved} WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE AND ClientInstance={r.ClientInstance} COLLATE NOCASE AND SubjectType={r.SubjectType} AND SubjectId={r.SubjectId} AND (ResolvedAt IS NULL OR {update.FirstObserved.HasValue}) AND LastObserved <= {at} AND ({verificationStarted} IS NULL OR LastObserved < {verificationStarted})", ct)
+                                : 0;
+                            if (verificationStarted is { } started && (inserted > 0 || updated > 0))
+                                await db.Database.ExecuteSqlInterpolatedAsync($"""
+                                    INSERT OR IGNORE INTO torrentarr_operational_repair_attempts (IssueId, StartedAt, FinishedAt, Outcome, Detail)
+                                    SELECT Id, {started}, {(at < started ? started : at)}, 'verified', {SafeOptional(update.Resolution)}
+                                    FROM torrentarr_operational_issues
+                                    WHERE Code={r.Code} AND ArrInstance={r.ArrInstance} COLLATE NOCASE
+                                        AND ClientInstance={r.ClientInstance} COLLATE NOCASE AND SubjectType={r.SubjectType} AND SubjectId={r.SubjectId}
+                                    """, ct);
+                            if (transaction != null) await transaction.CommitAsync(ct);
                         }
                         else
-                            await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_operational_issues (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, Occurrences) VALUES ({r.Code}, {r.Category}, {r.ArrInstance}, {r.ClientInstance}, {r.SubjectType}, {r.SubjectId}, {r.Severity}, {r.Title}, {r.Impact}, {r.Remediation}, {evidenceJson}, {r.Target}, {update.FirstObserved ?? at}, {at}, 1) ON CONFLICT(Code, ArrInstance, ClientInstance, SubjectType, SubjectId) DO UPDATE SET FirstObserved=CASE WHEN ResolvedAt IS NULL THEN FirstObserved ELSE excluded.FirstObserved END, LastObserved=excluded.LastObserved, DismissedAt=CASE WHEN ResolvedAt IS NULL AND excluded.Severity = 'warning' THEN DismissedAt ELSE NULL END, ResolvedAt=NULL, Resolution=NULL, Occurrences=Occurrences+1, Severity=excluded.Severity, Title=excluded.Title, Impact=excluded.Impact, Remediation=excluded.Remediation, EvidenceJson=excluded.EvidenceJson, Target=excluded.Target WHERE LastObserved <= excluded.LastObserved", ct);
+                            await db.Database.ExecuteSqlInterpolatedAsync($$"""
+                                INSERT INTO torrentarr_operational_issues
+                                    (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, Occurrences)
+                                VALUES ({{r.Code}}, {{r.Category}}, {{r.ArrInstance}}, {{r.ClientInstance}}, {{r.SubjectType}}, {{r.SubjectId}},
+                                    {{r.Severity}}, {{r.Title}}, {{r.Impact}}, {{r.Remediation}}, {{evidenceJson}}, {{r.Target}},
+                                    {{update.FirstObserved ?? at}}, {{at}}, 1)
+                                ON CONFLICT(Code, ArrInstance, ClientInstance, SubjectType, SubjectId) DO UPDATE SET
+                                    FirstObserved=CASE WHEN ResolvedAt IS NULL THEN FirstObserved ELSE excluded.FirstObserved END,
+                                    LastObserved=excluded.LastObserved,
+                                    DismissedAt=CASE WHEN ResolvedAt IS NULL AND excluded.Severity = 'warning' THEN DismissedAt ELSE NULL END,
+                                    ResolvedAt=NULL, Resolution=NULL, Occurrences=Occurrences+1, Severity=excluded.Severity,
+                                    Title=excluded.Title, Impact=excluded.Impact, Remediation=excluded.Remediation,
+                                    EvidenceJson=NULLIF(json_patch(COALESCE(
+                                        CASE WHEN ResolvedAt IS NULL AND Code='import.stalled-blocklist' AND json_valid(EvidenceJson)
+                                            AND json_extract(EvidenceJson, '$.AffectedArrScope')={{attributionScope}}
+                                        THEN json_set(COALESCE(excluded.EvidenceJson, '{}'),
+                                            '$.AffectedArrInstances', json_extract(EvidenceJson, '$.AffectedArrInstances'),
+                                            '$.AffectedArrCheckedAt', json_extract(EvidenceJson, '$.AffectedArrCheckedAt'),
+                                            '$.AffectedArrScanOffset', json_extract(EvidenceJson, '$.AffectedArrScanOffset'),
+                                            '$.AffectedArrScope', json_extract(EvidenceJson, '$.AffectedArrScope'))
+                                        ELSE excluded.EvidenceJson END, '{}'),
+                                        CASE WHEN ResolvedAt IS NULL AND SubjectType='torrent' AND ClientInstance != ''
+                                            AND json_valid(EvidenceJson)
+                                            AND json_extract(EvidenceJson, '$.TorrentSubject.ClientInstance')=ClientInstance COLLATE NOCASE
+                                            AND json_extract(EvidenceJson, '$.TorrentSubject.Hash')=SubjectId COLLATE NOCASE
+                                            AND json_extract(excluded.EvidenceJson, '$.TorrentSubject') IS NULL
+                                        THEN json_object('TorrentSubject', json_extract(EvidenceJson, '$.TorrentSubject'))
+                                        ELSE '{}' END), '{}'),
+                                    Target=excluded.Target
+                                WHERE LastObserved <= excluded.LastObserved
+                                """, ct);
                     }
                     else
                     {
@@ -164,9 +231,29 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                         {
                             if (item.ResolvedAt != null) item.FirstObserved = update.FirstObserved ?? at;
                             if (!update.Resolved && (item.ResolvedAt != null || r.Severity != "warning")) item.DismissedAt = null;
+                            var wasActive = item.ResolvedAt == null;
                             item.LastObserved = lastObserved; item.ResolvedAt = update.Resolved ? at : null;
                             item.Resolution = update.Resolved ? update.Resolution ?? "Verified recovery" : null;
-                            if (!update.Resolved) { item.Occurrences++; item.Title = r.Title; item.Impact = r.Impact; item.Remediation = r.Remediation; item.EvidenceJson = evidenceJson; item.Severity = r.Severity; item.Target = r.Target; }
+                            if (!update.Resolved)
+                            {
+                                var updatedEvidence = r.Evidence;
+                                if (item.Code == "import.stalled-blocklist" && wasActive
+                                    && item.Evidence is { AffectedArrCheckedAt: not null } current
+                                    && current.AffectedArrScope == attributionScope)
+                                    updatedEvidence = (updatedEvidence ?? new()) with
+                                    {
+                                        AffectedArrInstances = current.AffectedArrInstances,
+                                        AffectedArrCheckedAt = current.AffectedArrCheckedAt,
+                                        AffectedArrScanOffset = current.AffectedArrScanOffset,
+                                        AffectedArrScope = current.AffectedArrScope
+                                    };
+                                if (wasActive && item.SubjectType == "torrent" && updatedEvidence?.TorrentSubject == null
+                                    && item.Evidence?.TorrentSubject is { } subject && subject.Matches(r.ClientInstance, r.SubjectId))
+                                    updatedEvidence = (updatedEvidence ?? new()) with { TorrentSubject = subject };
+                                evidenceJson = updatedEvidence == null ? null : JsonSerializer.Serialize(updatedEvidence);
+                                item.Occurrences++; item.Title = r.Title; item.Impact = r.Impact; item.Remediation = r.Remediation;
+                                item.EvidenceJson = evidenceJson; item.Severity = r.Severity; item.Target = r.Target;
+                            }
                             await db.SaveChangesAsync(ct);
                         }
                     }
@@ -199,6 +286,8 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
         if (now >= _nextCleanup)
         {
             var cutoff = now.AddDays(-30);
+            if (db.Database.IsRelational())
+                await db.OperationalRepairAttempts.Where(i => i.FinishedAt < cutoff).ExecuteDeleteAsync(ct);
             db.OperationalIssues.RemoveRange(await db.OperationalIssues.Where(i => i.ResolvedAt < cutoff).ToListAsync(ct));
         }
         await db.SaveChangesAsync(ct);

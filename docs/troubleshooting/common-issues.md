@@ -344,6 +344,14 @@ The #1 reason Torrentarr doesn't process torrents is **mismatched categories**.
 
 ### Radarr search holds
 
+Different Torrentarr sections on one Radarr endpoint can still read their
+catalogs, but only one can submit searches and change profiles. Torrentarr
+uses the first managed search-enabled section by name (or the first managed
+section if all are processing-only). Resolve old profile recovery and search
+holds with their owning section managed on its own before transferring
+control. An old section's matching unresolved receipt can hold the movie
+under its replacement as well; do not delete the database to bypass it.
+
 An interrupted search can leave a hold even if Torrentarr stopped before sending the
 command. Because Radarr command history is finite, missing history does not prove that
 no command ran. Torrentarr never releases the hold automatically on that evidence.

@@ -12,13 +12,18 @@ The initial view loads the last **2,000 lines**. The line count explicitly means
 that bound does not truncate the file on disk.
 
 - **Load older logs** prepends an earlier window, subject to the viewer limit.
+  If a byte window contains only part of an oversized record, keep loading older
+  logs to reach records before it.
 - **Live** receives new entries using a server event stream, with delta polling as
   a fallback. It pauses when the page is inactive or you load earlier lines.
   Scrolling up stops automatic scrolling, and **Jump to latest** returns to the tail.
 - Level buttons apply to the loaded window, new events, and **Search file** results.
   The viewer's find control searches the visible loaded window.
 - **Search file** searches on the server; include rotated files for older entries
-  from the selected date. Search results are bounded and indicate truncation.
+  from the selected date. Search results are bounded and indicate truncation. Selecting a
+  result uses its byte position, including in Unicode logs. If a log was replaced,
+  run the search again. Search scans at most 80 MiB and skips records longer
+  than 64 KiB with a truncation notice; downloads keep the original text.
 - **Download** returns the complete selected file, including entries outside the
   loaded window. Download individual rotated files for previous days. Live updates skip individual records
   larger than the read window and continue with later records. The skipped text

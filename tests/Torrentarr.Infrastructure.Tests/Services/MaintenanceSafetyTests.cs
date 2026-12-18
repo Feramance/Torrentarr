@@ -1505,6 +1505,20 @@ public sealed class MaintenanceSafetyTests : IDisposable
 
     [Theory]
     [InlineData(0, false)]
+    [InlineData(1, true)]
+    public async Task ClientMissingFilesStateDistinguishesSelectedPayloadFromExcludedFiles(int priority, bool report)
+    {
+        var torrent = AddTorrent();
+        torrent.State = "missingFiles";
+        _files[torrent.Hash].Add(new() { Name = "missing.mkv", Size = 1, Priority = priority, Progress = 0 });
+        var inventory = await _inventory.BuildAsync();
+        inventory.Diagnostics.Any(d => d.Code == "missing-file").Should().Be(report);
+        inventory.Torrents.Single().RecycleFilesComplete.Should().Be(!report);
+        inventory.LocalPathReferences.Should().ContainKey(Path.Combine(_root, "missing.mkv"));
+    }
+
+    [Theory]
+    [InlineData(0, false)]
     [InlineData(0, true)]
     [InlineData(1, false)]
     [InlineData(1, true)]
@@ -2121,6 +2135,21 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Fact]
+    public async Task Recycling_PreservesSourceDirectoriesForReviewedOrphanCleanup()
+    {
+        var relative = Path.Combine("library", "season", "movie.mkv");
+        var source = Path.Combine(_root, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(source)!);
+        var torrent = AddTorrent(filename: relative.Replace(Path.DirectorySeparatorChar, '/'));
+
+        var result = await _deletion.RemoveMaintenanceTorrentAsync("one", torrent.Hash, true, await _inventory.BuildAsync());
+
+        result.Success.Should().BeTrue();
+        File.Exists(source).Should().BeFalse();
+        Directory.Exists(Path.GetDirectoryName(source)).Should().BeTrue();
+    }
+
+    [Fact]
     public async Task Recycling_DoesNotMoveFilesUntilPauseIsConfirmed()
     {
         var torrent = AddTorrent();
@@ -2504,6 +2533,28 @@ public sealed class MaintenanceSafetyTests : IDisposable
         (await MaintenanceRecovery.RequestWithResultAsync(_db, _client.Object, other, "ErrorRecovery", cfg, default)).Deferred.Should().BeTrue();
         other.ClientInstanceId = "two";
         (await MaintenanceRecovery.RequestWithResultAsync(_db, _client.Object, other, "ErrorRecovery", cfg, default)).Success.Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task OrphanApply_BoundsFreshOwnershipScansAndAllowsANewPreviewToContinue()
+    {
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.Orphans.MaxFilesPerRun = 20;
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        for (var i = 0; i < 17; i++)
+            File.WriteAllText(Path.Combine(_root, $"orphan-{i:D2}"), "fixture");
+        var plan = await Preview(MaintenanceOperation.OrphanScan);
+        plan.Actions.Should().HaveCount(17);
+
+        var first = await Apply(plan);
+
+        first.Applied.Should().Be(16);
+        first.Skipped.Should().Be(1);
+        first.SkippedReasons.Should().ContainSingle(reason => reason.Contains("Ownership inspection budget reached"));
+        Directory.EnumerateFiles(_root, "orphan-*").Should().ContainSingle();
+        (await Apply(await Preview(MaintenanceOperation.OrphanScan))).Applied.Should().Be(1);
+        Directory.EnumerateFiles(_root, "orphan-*").Should().BeEmpty();
     }
 
     [Fact]
@@ -4187,6 +4238,99 @@ public sealed class MaintenanceSafetyTests : IDisposable
         status.Operations.Should().ContainSingle(o => o.ClientInstanceId == "one" && o.Operation == MaintenanceOperation.PrivateTagging)
             .Which.NextRun.Should().Be(claim.AddMinutes(1).ToString("O"));
         status.NextScheduledRun["one"].Should().Be(claim.AddMinutes(1).ToString("O"));
+    }
+
+    [Fact]
+    public async Task ScheduledAdmissionIsFairAcrossOccurrencesAndReportsCapacitySkips()
+    {
+        foreach (var id in new[] { "slow", "peer", "overflow" })
+            _config.TorrentClients[id] = new()
+            {
+                Host = id,
+                Maintenance = new()
+                {
+                    Enabled = true,
+                    Operations = new()
+                    {
+                        ["PrivateTagging"] = new() { Enabled = true, ExecutionMode = "automatic", Schedule = "* * * * *" }
+                    },
+                    AutomaticManagement = new() { PrivateTag = "schedule-fixture" }
+                }
+            };
+        ClientConfig.Maintenance.Enabled = false;
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite($"Data Source={Path.Combine(_root, "scheduled.db")};Pooling=False").Options;
+        using (var seed = new TorrentarrDbContext(options)) seed.Database.EnsureCreated();
+        using var services = new ServiceCollection()
+            .AddScoped(_ => new TorrentarrDbContext(options)).AddSingleton(Mock.Of<ISeedingService>()).BuildServiceProvider();
+        var enteredSlow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var enteredPeer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSlow = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failPeer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var source = new Mock<ITorrentInventoryService>();
+        var attempts = new System.Collections.Concurrent.ConcurrentDictionary<string, int>();
+        source.Setup(s => s.CollectAsync(It.IsAny<IReadOnlyDictionary<string, InventoryRequirements>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>()))
+            .Returns(async (IReadOnlyDictionary<string, InventoryRequirements> jobs, CancellationToken ct, string? _) =>
+            {
+                var id = jobs.Keys.Single();
+                var attempt = attempts.AddOrUpdate(id, 1, (_, old) => old + 1);
+                if (id == "slow")
+                {
+                    enteredSlow.TrySetResult();
+                    await releaseSlow.Task.WaitAsync(ct);
+                }
+                if (id == "peer" && attempt == 1)
+                {
+                    enteredPeer.TrySetResult();
+                    await failPeer.Task.WaitAsync(ct);
+                    throw new IOException("fixture peer failed");
+                }
+                var inventory = new TorrentInventory();
+                inventory.InspectedClients.Add(id);
+                return inventory;
+            });
+        using var scheduled = new MaintenanceCoordinator(_config, _registry.Object, source.Object, new PathMappingService(),
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var minute = new DateTimeOffset(2026, 12, 16, 3, 15, 0, TimeSpan.Zero);
+        var firstOccurrence = scheduled.RunDueAsync(minute, deadline.Token);
+        try
+        {
+            await Task.WhenAll(enteredSlow.Task, enteredPeer.Task).WaitAsync(deadline.Token);
+            scheduled.GetHistory().Should().ContainSingle(run => run.ClientInstanceIds.Contains("overflow") && run.Result == "skipped"
+                && run.SkippedReasons.Any(reason => reason.Contains("capacity")));
+            failPeer.SetResult();
+            while (!scheduled.GetHistory().Any(run => run.ClientInstanceIds.Contains("peer") && run.Result == "failed"))
+                await Task.Delay(20, deadline.Token);
+            attempts["slow"].Should().Be(1);
+            attempts["peer"].Should().Be(1);
+
+            // Replaying the admitted/skipped minute in another coordinator must never run the claim again.
+            using var restarted = new MaintenanceCoordinator(_config, _registry.Object, source.Object, new PathMappingService(),
+                Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+            await restarted.RunDueAsync(minute, deadline.Token);
+            attempts["slow"].Should().Be(1);
+            attempts["peer"].Should().Be(1);
+            attempts.Should().NotContainKey("overflow");
+
+            releaseSlow.TrySetResult();
+            await firstOccurrence.WaitAsync(deadline.Token);
+            await scheduled.RunDueAsync(minute.AddMinutes(1), deadline.Token);
+            attempts["overflow"].Should().Be(1);
+            attempts["slow"].Should().Be(2);
+            attempts["peer"].Should().Be(1);
+
+            await scheduled.RunDueAsync(minute.AddMinutes(2), deadline.Token);
+            attempts["overflow"].Should().Be(2);
+            attempts["peer"].Should().Be(2);
+            attempts["slow"].Should().Be(2);
+        }
+        finally
+        {
+            failPeer.TrySetResult();
+            releaseSlow.TrySetResult();
+            await firstOccurrence.WaitAsync(TimeSpan.FromSeconds(5));
+        }
     }
 
     [Fact]

@@ -833,7 +833,7 @@ class ArrWorkerService : BackgroundService
         if (!_instanceConfig.SearchOnly)
         {
             var pathTracker = scope.ServiceProvider.GetRequiredService<IImportPathTracker>();
-            ClientDownloadPaths.Clean(_config, pathTracker);
+            ClientDownloadPaths.PruneCache(_config, pathTracker);
         }
 
     }
@@ -1189,6 +1189,7 @@ sealed class WorkerRuntimeMetrics
             PendingIssues = PendingIssues(),
             Instance = instance,
             Pid = Environment.ProcessId,
+            LaunchOwner = Environment.GetEnvironmentVariable(WorkerHeartbeat.LaunchOwnerVariable),
             Heartbeat = DateTimeOffset.UtcNow,
             RestartRequested = restartRequested,
             ConfigRevision = revision,

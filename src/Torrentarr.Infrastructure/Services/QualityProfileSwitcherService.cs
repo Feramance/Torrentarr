@@ -46,6 +46,20 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             switch (config.Type.ToLowerInvariant())
             {
                 case "radarr":
+                    var aliases = runtimeConfig == null ? [] : RadarrSearchReceipt.ManagedAliases(runtimeConfig, config);
+                    if (aliases.Length > 0 && !instance.Equals(aliases[0], StringComparison.OrdinalIgnoreCase))
+                    {
+                        var issue = RadarrSearchReceipt.AliasIssue(instance, aliases[0]);
+                        logger.LogWarning("{Impact}", issue.Impact);
+                        if (issues != null) await issues.ReportAsync(issue, ct);
+                        return false;
+                    }
+                    var profileAliases = runtimeConfig == null ? [] : RadarrSearchReceipt.ProfileAliases(runtimeConfig, config);
+                    var ids = candidates?.Select(candidate => candidate.ArrId).Distinct().ToArray()
+                        ?? (profileAliases.Length < 2 ? [] : await db.Movies.Where(movie => movie.ArrInstance == instance
+                            && movie.OriginalProfileId != null).Select(movie => movie.ArrId).ToArrayAsync(ct));
+                    if (await RadarrSearchReceipt.HasAliasProfileAsync(db, instance, profileAliases, ids, ct))
+                        throw new IOException("A Radarr alias still owns a saved temporary profile for this movie.");
                     var r = new RadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
                     return await ProcessAsync<MoviesFilesModel>(instance, config, candidates?.Select(c => c.ArrId).ToHashSet(), cutoff,
                         async id => (await r.GetMovieAsync(id, ct))?.QualityProfileId,

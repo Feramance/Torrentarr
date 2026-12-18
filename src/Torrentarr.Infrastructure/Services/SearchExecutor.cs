@@ -92,6 +92,21 @@ public class SearchExecutor : ISearchExecutor
             return result;
         }
 
+        var radarrAliases = RadarrSearchReceipt.ManagedAliases(_config, arrConfig);
+        if (radarrAliases.Length > 0)
+        {
+            var issue = RadarrSearchReceipt.AliasIssue(instanceName, radarrAliases[0]);
+            if (!instanceName.Equals(radarrAliases[0], StringComparison.OrdinalIgnoreCase))
+            {
+                result.Errors.Add(issue.Impact);
+                _logger.LogWarning("{Impact}", issue.Impact);
+                if (_issues != null) await _issues.ReportAsync(issue, cancellationToken);
+                return result;
+            }
+            if (_issues != null) await _issues.ResolveAsync(issue, cancellationToken);
+        }
+
+        var radarrProfileAliases = RadarrSearchReceipt.ProfileAliases(_config, arrConfig);
         var searchLoopDelay = _config.Settings.SearchLoopDelay > 0
             ? _config.Settings.SearchLoopDelay
             : 30;
@@ -204,6 +219,15 @@ public class SearchExecutor : ISearchExecutor
             using var failureObservation = FailureObservation.Begin();
             var cycle = Guid.NewGuid().ToString("N");
             var candidate = plan.Trigger;
+            if (await RadarrSearchReceipt.HasAliasProfileAsync(_db, instanceName, radarrProfileAliases, [candidate.ArrId], cancellationToken))
+            {
+                var message = "A Radarr alias still owns a saved temporary profile for this movie.";
+                result.Errors.Add(message);
+                await history.RecordAsync(plan, "profile ownership held", cycle, cancellationToken);
+                drained = false;
+                submissionStopped = true;
+                continue;
+            }
             using var historySubject = WorkerHistory.ForSubject(candidate.Type, candidate.ArrId.ToString(), candidate.Title, candidate.Reason, cycle);
             using var candidateScope = _logger.BeginScope(new Dictionary<string, object>
             { ["MediaId"] = candidate.ArrId, ["Operation"] = "SearchSubmission", ["CycleId"] = cycle });

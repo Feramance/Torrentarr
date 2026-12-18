@@ -15,10 +15,10 @@ public partial class RadarrClient : IArrActivityClient
     private readonly RestClient _client;
     private readonly string _apiKey;
 
-    public RadarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false)
+    public RadarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false, bool followRedirects = true)
     {
         _apiKey = apiKey;
-        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify));
+        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify, followRedirects: followRedirects));
     }
 
     /// <summary>

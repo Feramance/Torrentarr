@@ -17,6 +17,72 @@ public class MediaValidationServiceTests : IDisposable
 
     public void Dispose() => Directory.Delete(_probeDirectory, recursive: true);
 
+    [Theory]
+    [InlineData("accepted")]
+    [InlineData("missing")]
+    [InlineData("duplicate")]
+    [InlineData("invalid-version")]
+    [InlineData("cancelled")]
+    public async Task ProbeArchiveKeepsInstalledBinaryUntilVerificationSucceeds(string outcome)
+    {
+        var root = Directory.CreateTempSubdirectory("torrentarr-ffprobe-stage-");
+        try
+        {
+            var name = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
+            var destination = Path.Combine(root.FullName, name);
+            await File.WriteAllTextAsync(destination, "previous");
+            using var zip = new MemoryStream();
+            using (var archive = new System.IO.Compression.ZipArchive(zip, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+            {
+                foreach (var file in outcome == "duplicate" ? new[] { name, "second/" + name }
+                    : new[] { outcome == "missing" ? "README.txt" : name })
+                {
+                    using var writer = new StreamWriter(archive.CreateEntry(file).Open());
+                    writer.Write("candidate");
+                }
+            }
+            zip.Position = 0;
+            using var read = new System.IO.Compression.ZipArchive(zip);
+            using var cancelled = new CancellationTokenSource();
+            var checks = 0;
+            async Task Verify(string staged, CancellationToken token)
+            {
+                checks++;
+                (await File.ReadAllTextAsync(destination, token)).Should().Be("previous");
+                (await File.ReadAllTextAsync(staged, token)).Should().Be("candidate");
+                if (outcome == "invalid-version") throw new IOException("invalid staged probe");
+                if (outcome == "cancelled") await cancelled.CancelAsync();
+            }
+            var install = () => MediaValidationService.InstallProbeArchiveAsync(read, destination, Verify, cancelled.Token);
+            if (outcome == "accepted") await install();
+            else if (outcome == "cancelled") await Assert.ThrowsAnyAsync<OperationCanceledException>(install);
+            else await Assert.ThrowsAnyAsync<Exception>(install);
+            checks.Should().Be(outcome is "missing" or "duplicate" ? 0 : 1);
+            (await File.ReadAllTextAsync(destination)).Should().Be(outcome == "accepted" ? "candidate" : "previous");
+            root.GetFiles().Select(file => file.Name).Should().Equal(name);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StagedProbeMustReportItsVersion(bool accepted)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Skip.If(true, "Uses a temporary POSIX fixture executable.");
+            return;
+        }
+        var staged = Path.Combine(_probeDirectory, "staged-probe");
+        var output = accepted ? "ffprobe version fixture" : "not ffprobe";
+        await File.WriteAllTextAsync(staged, $"#!/bin/sh\n[ \"$1\" = '-version' ] || exit 1\nprintf '%s\\n' '{output}'\n");
+        File.SetUnixFileMode(staged, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var verify = () => MediaValidationService.VerifyProbeAsync(staged, default);
+        if (accepted) await verify();
+        else await Assert.ThrowsAsync<IOException>(verify);
+    }
+
     [Fact]
     public async Task ValidateFileAsync_MissingFFprobe_TreatsFileAsValid()
     {

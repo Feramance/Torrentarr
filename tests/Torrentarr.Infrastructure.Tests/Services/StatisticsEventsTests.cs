@@ -3,7 +3,6 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
-using Moq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
@@ -26,7 +25,7 @@ public class StatisticsEventsTests
             var services = new ServiceCollection();
             services.AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connectionString));
             services.AddSingleton<ProcessStateManager>();
-            if (withSupervisor) services.AddSingleton(new WorkerProcessSupervisor(new TorrentarrConfig(), NullLogger<WorkerProcessSupervisor>.Instance, Mock.Of<IMediaValidationService>()));
+            if (withSupervisor) services.AddSingleton(new WorkerProcessSupervisor(new TorrentarrConfig(), NullLogger<WorkerProcessSupervisor>.Instance));
             using var provider = services.BuildServiceProvider();
             await using var writer = new SqliteConnection(connectionString);
             await writer.OpenAsync();

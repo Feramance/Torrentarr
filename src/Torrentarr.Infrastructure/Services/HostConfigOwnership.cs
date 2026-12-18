@@ -9,11 +9,7 @@ public static class HostConfigOwnership
         var path = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(configPath), ".torrentarr-host.lock");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-        catch (IOException) { throw new ConfigurationBusyException("A Host already manages this data directory. Use its WebUI to change configuration."); }
+        catch (IOException) { throw new ConfigurationBusyException("A Torrentarr process already manages this data directory. Use its WebUI or select a different data directory."); }
     }
 
-    public static void RequireStandaloneOwnership(string configPath)
-    {
-        using var probe = Acquire(configPath);
-    }
 }

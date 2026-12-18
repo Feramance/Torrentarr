@@ -213,6 +213,86 @@ public class LogFileApiTests
     }
 
     [Fact]
+    public async Task SearchCursorFindsCompleteUtf8MatchPastAnOversizedRecordAndRejectsRotation()
+    {
+        const string filename = "all.log";
+        using var scratch = new TempLogDirectory();
+        var path = Path.Combine(scratch.Directory.FullName, filename);
+        await File.WriteAllTextAsync(path, "old\r\n" + new string('é', 5 * 1024 * 1024) + "\nmatch café\r\nnext\n");
+        var result = (IValueHttpResult)LogFileApi.Search(scratch.Directory.FullName, filename, "match café", null, null, null, null, null);
+        using var response = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(result.Value));
+        response.RootElement.GetProperty("truncated").GetBoolean().Should().BeTrue("the oversized record was deliberately skipped");
+        var match = response.RootElement.GetProperty("matches").EnumerateArray().Should().ContainSingle().Subject;
+        var start = match.GetProperty("start_bytes").GetInt64();
+        var end = match.GetProperty("end_bytes").GetInt64();
+        var inode = match.GetProperty("inode").GetInt64();
+        var line = match.GetProperty("line").GetInt64();
+        line.Should().Be(3);
+        start.Should().Be(5 + 10L * 1024 * 1024 + 1);
+        var context = new DefaultHttpContext();
+        context.Request.QueryString = new($"?lines=4&around_line={line}&around_byte={start}&match_end={end}&match_inode={inode}");
+        await File.AppendAllTextAsync(path, "newer\n");
+        var payload = await LogFileApi.ReadWindowAsync(path, context.Request, default);
+        payload.content.Should().Be("match café\r\nnext\nnewer");
+        payload.start_line.Should().Be(3);
+        payload.line_start_bytes![0].Should().Be(start);
+        await File.WriteAllTextAsync(path, "replacement\n");
+        var stale = await LogFileApi.TailFromRequestAsync(scratch.Directory.FullName, filename, context.Request, default);
+        ((IStatusCodeHttpResult)stale).StatusCode.Should().Be(409);
+    }
+
+    [Fact]
+    public async Task HistoryEmptyByteWindowsAdvanceUntilEarlierRecordsAreReachable()
+    {
+        using var scratch = new TempLogDirectory();
+        var path = Path.Combine(scratch.Directory.FullName, "all.log");
+        await File.WriteAllTextAsync(path, "early café\r\n");
+        await using (var file = new FileStream(path, FileMode.Open))
+            file.SetLength(file.Length + 19 * 1024 * 1024);
+        await File.AppendAllTextAsync(path, "\nlatest\n");
+        var context = new DefaultHttpContext();
+        context.Request.QueryString = new("?lines=2");
+        var initial = await LogFileApi.ReadWindowAsync(path, context.Request, default);
+        initial.content.Should().Be("latest");
+        var before = initial.older_bytes!.Value;
+        for (var skip = 0; skip < 2; skip++)
+        {
+            context.Request.QueryString = new($"?lines=2&before_bytes={before}&since_bytes={initial.next_bytes}&inode={initial.inode}");
+            var empty = await LogFileApi.ReadWindowAsync(path, context.Request, default);
+            empty.content.Should().BeEmpty();
+            empty.older_bytes.Should().BeLessThan(before).And.BeGreaterThan(0);
+            before = empty.older_bytes!.Value;
+        }
+        context.Request.QueryString = new($"?lines=2&before_bytes={before}&since_bytes={initial.next_bytes}&inode={initial.inode}");
+        var older = await LogFileApi.ReadWindowAsync(path, context.Request, default);
+        older.content.Should().Be("early café\r");
+        older.older_bytes.Should().Be(0);
+    }
+
+    [Fact]
+    public void SearchBudgetUsesBytesRatherThanUtf16Characters()
+    {
+        using var scratch = new TempLogDirectory();
+        var path = Path.Combine(scratch.Directory.FullName, "all.log");
+        using (var writer = new StreamWriter(path, append: false, new System.Text.UTF8Encoding(false)))
+        {
+            var line = new string('é', 8191) + "\r\n";
+            for (var i = 0; i < 80 * 64; i++) writer.Write(line); // exactly 80 MiB of UTF-8 bytes
+            writer.Write("outside budget match\n");
+        }
+        var result = (IValueHttpResult)LogFileApi.Search(scratch.Directory.FullName, "all.log", "outside budget match", null, null, null, null, null);
+        using var response = System.Text.Json.JsonDocument.Parse(System.Text.Json.JsonSerializer.Serialize(result.Value));
+        response.RootElement.GetProperty("truncated").GetBoolean().Should().BeTrue();
+        response.RootElement.GetProperty("matches").GetArrayLength().Should().Be(0);
+    }
+
+    private sealed class TempLogDirectory : IDisposable
+    {
+        internal DirectoryInfo Directory { get; } = System.IO.Directory.CreateTempSubdirectory("torrentarr-byte-search-");
+        public void Dispose() => Directory.Delete(recursive: true);
+    }
+
+    [Fact]
     public async Task SearchWindow_HasAccurateUtf8HistoryBoundary_AndRejectsRotatedHistory()
     {
         var path = Path.GetTempFileName();

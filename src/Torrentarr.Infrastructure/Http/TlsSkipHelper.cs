@@ -10,11 +10,12 @@ namespace Torrentarr.Infrastructure.Http;
 /// </summary>
 public static class TlsSkipHelper
 {
-    public static RestClientOptions CreateRestOptions(string baseUrl, bool skipTlsVerify, TimeSpan? timeout = null)
+    public static RestClientOptions CreateRestOptions(string baseUrl, bool skipTlsVerify, TimeSpan? timeout = null, bool followRedirects = true)
     {
         var options = new RestClientOptions(baseUrl.TrimEnd('/'))
         {
-            Timeout = timeout ?? TimeSpan.FromSeconds(30)
+            Timeout = timeout ?? TimeSpan.FromSeconds(30),
+            FollowRedirects = followRedirects
         };
         if (skipTlsVerify)
             options.RemoteCertificateValidationCallback = static (_, _, _, _) => true;

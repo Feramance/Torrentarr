@@ -243,8 +243,14 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         _queueClear = true;
         _history = [ImportEvent(1, "other.mkv")];
         (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
-        (await Service().IsImportedAsync(new() { Hash = _torrent.Hash, ClientInstanceId = "other" },
-            "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        (await Service().IsImportedAsync(new()
+        {
+            Hash = _torrent.Hash,
+            ClientInstanceId = "other",
+            AddedOn = _torrent.AddedOn,
+            ContentPath = "/different/client/payload"
+        },
+            "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
         Receipt().State.Should().Be("blocked");
 
         _history = [ImportEvent(1, "episode.mkv")];

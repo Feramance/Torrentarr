@@ -29,11 +29,99 @@ public sealed class OperationalIssueEndpointTests
     private sealed class IssueFactory : TorrentarrWebApplicationFactory
     {
         public IssueClock Clock { get; } = new();
+        public ITorrentClientRegistry? Registry { get; init; }
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             base.ConfigureWebHost(builder);
-            builder.ConfigureServices(services => services.AddSingleton<TimeProvider>(Clock));
+            builder.ConfigureServices(services =>
+            {
+                services.AddSingleton<TimeProvider>(Clock);
+                if (Registry != null) services.AddSingleton<ITorrentClientRegistry>(Registry);
+            });
         }
+    }
+
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
+    public async Task ReadsRedactedWorkerSubjectMetadataWithoutClientRequests(string prefix)
+    {
+        var registry = new Mock<ITorrentClientRegistry>();
+        var remote = new Mock<ITorrentClient>(MockBehavior.Strict);
+        registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns(remote.Object);
+        using var factory = new IssueFactory { Registry = registry.Object };
+        using var http = factory.CreateClientWithApiToken();
+        var workerCache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
+        const string hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const string first = "first";
+        const string second = "second";
+        workerCache.SetName(first, hash, "Fixture first password=secret-value");
+        workerCache.SetCategory(first, hash, "fixture-alpha");
+        workerCache.SetName(second, hash, "Fixture second");
+        workerCache.SetCategory(second, hash, "");
+        var cfg = factory.Services.GetRequiredService<TorrentarrConfig>();
+        var report = new OperationalIssueReport("fixture.subject", "automation", "Fixture subject", "", "",
+            ClientInstance: first, SubjectType: "torrent", SubjectId: hash);
+        using var worker = new OperationalIssueReporter(factory.Services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, cfg, factory.Clock, workerCache);
+        await worker.ReportAsync(report);
+        await worker.ReportAsync(report with { ClientInstance = second });
+        await worker.ReportAsync(report with { ClientInstance = "" });
+        factory.Clock.Advance();
+
+        var data = await http.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state=active&q=Fixture%20subject");
+        var byClient = data.GetProperty("items").EnumerateArray().ToDictionary(
+            group => group.GetProperty("clientInstance").GetString()!, group => group.GetProperty("examples")[0]);
+        byClient[first].GetProperty("subjectName").GetString().Should().StartWith("Fixture first").And.NotContain("secret-value");
+        byClient[first].GetProperty("subjectCategory").GetString().Should().Be("fixture-alpha");
+        byClient[second].GetProperty("subjectName").GetString().Should().Be("Fixture second");
+        byClient[second].GetProperty("subjectCategory").GetString().Should().Be("");
+        byClient[""].GetProperty("subjectName").ValueKind.Should().Be(JsonValueKind.Null);
+        factory.Services.GetRequiredService<ITorrentCacheService>().GetName(first, hash).Should().BeNull();
+        remote.VerifyNoOtherCalls();
+    }
+
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
+    public async Task RepairProgressUsesObservedBlockersAndVerifiedRecoveryOnly(string prefix)
+    {
+        using var factory = new IssueFactory();
+        using var client = factory.CreateClientWithApiToken();
+        var reporter = factory.Services.GetRequiredService<IOperationalIssueReporter>();
+        var upstream = new OperationalIssueReport("repair.fixture", "automation", "Repair fixture", "", "",
+            ArrInstance: "Sonarr-fixture", Evidence: new(Failure: FailureDiagnostics.Create("Arr", "read queue", "rate-limit")));
+        var maintenance = new OperationalIssueReport("maintenance.preview.file-list-failed", "automation", "Preview fixture", "", "",
+            ClientInstance: "qBit-fixture", SubjectType: "preview");
+        await reporter.ReportAsync(upstream);
+        await reporter.ReportAsync(maintenance);
+        factory.Clock.Advance();
+
+        async Task<JsonElement> Sample(string state, string code) =>
+            (await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state={state}")).GetProperty("items").EnumerateArray()
+            .Single(item => item.GetProperty("code").GetString() == code).GetProperty("examples")[0];
+        var blocked = (await Sample("active", upstream.Code)).GetProperty("repairProgress");
+        blocked.GetProperty("state").GetString().Should().Be("upstream");
+        blocked.GetProperty("nextAttemptAt").ValueKind.Should().Be(JsonValueKind.Null);
+        (await Sample("active", maintenance.Code)).GetProperty("repairProgress").ValueKind.Should().Be(JsonValueKind.Null);
+
+        await reporter.ResolveVerifiedAsync(maintenance, DateTime.UtcNow.AddSeconds(1), "Verified by background maintenance inspection");
+        var recovered = await Sample("resolved", maintenance.Code);
+        var repair = recovered.GetProperty("repairProgress");
+        repair.GetProperty("state").GetString().Should().Be("verified");
+        repair.GetProperty("verifiedAt").GetDateTimeOffset().Should().BeCloseTo(DateTimeOffset.UtcNow, TimeSpan.FromMinutes(1));
+        var id = recovered.GetProperty("id").GetInt64();
+        var detail = await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues/{id}?state=resolved");
+        detail.GetProperty("items")[0].GetProperty("repairProgress").GetProperty("state").GetString().Should().Be("verified");
+        detail.GetProperty("items")[0].GetProperty("repairHistory")[0].GetProperty("outcome").GetString().Should().Be("verified");
+
+        factory.Clock.Advance(1);
+        await reporter.ReportAsync(maintenance);
+        factory.Clock.Advance();
+        var recurrent = (await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues/{id}?state=active")).GetProperty("items")[0];
+        recurrent.GetProperty("resolvedAt").ValueKind.Should().Be(JsonValueKind.Null);
+        recurrent.GetProperty("repairProgress").ValueKind.Should().Be(JsonValueKind.Null);
+        recurrent.GetProperty("repairHistory")[0].GetProperty("outcome").GetString().Should().Be("verified");
     }
 
     [Theory]
@@ -284,7 +372,7 @@ public sealed class OperationalIssueEndpointTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task TorrentMetadataLookupSupportsExistingIssuesAndUnavailableClients(bool fail)
+    public async Task ColdIssueMetadataNeverReadsTheRemoteClient(bool fail)
     {
         var torrentClient = new Moq.Mock<Torrentarr.Core.Interfaces.ITorrentClient>();
         if (fail) torrentClient.Setup(c => c.GetTorrentsAsync(null, null, Moq.It.IsAny<CancellationToken>())).ThrowsAsync(new HttpRequestException("unavailable"));
@@ -303,9 +391,37 @@ public sealed class OperationalIssueEndpointTests
         var response = await client.GetFromJsonAsync<JsonElement>("/web/issues");
         response.GetProperty("available").GetBoolean().Should().BeTrue();
         var example = response.GetProperty("items")[0].GetProperty("examples")[0];
-        example.GetProperty("subjectName").GetString().Should().Be(fail ? null : "Anime episode");
-        example.GetProperty("subjectCategory").GetString().Should().Be(fail ? null : "autobrr");
-        torrentClient.Verify(c => c.GetTorrentsAsync(null, null, Moq.It.IsAny<CancellationToken>()), Moq.Times.Once);
+        example.GetProperty("subjectName").ValueKind.Should().Be(JsonValueKind.Null);
+        example.GetProperty("subjectCategory").ValueKind.Should().Be(JsonValueKind.Null);
+        torrentClient.Verify(c => c.GetTorrentsAsync(null, null, Moq.It.IsAny<CancellationToken>()), Moq.Times.Never);
+    }
+
+    [Fact]
+    public async Task GroupedPageReturnsOnlyItsFiveExamplesAndItsOwnResolvedHistory()
+    {
+        using var factory = new IssueFactory();
+        using var client = factory.CreateClientWithApiToken();
+        var reporter = factory.Services.GetRequiredService<IOperationalIssueReporter>();
+        var first = new OperationalIssueReport("sample-first", "automation", "First", "", "", SubjectType: "service");
+        var second = first with { Code = "sample-second", Title = "Second" };
+        for (var i = 1; i <= 7; i++)
+        {
+            await reporter.ReportAsync(first with { SubjectId = "first-" + i });
+            await reporter.ReportAsync(second with { SubjectId = "second-" + i });
+        }
+        await reporter.ResolveAsync(first with { SubjectId = "first-1" });
+        factory.Clock.Advance();
+        var response = await client.GetFromJsonAsync<JsonElement>("/web/issues");
+        var groups = response.GetProperty("items").EnumerateArray().ToArray();
+        groups.Should().HaveCount(2);
+        foreach (var group in groups)
+        {
+            var isFirst = group.GetProperty("code").GetString() == first.Code;
+            group.GetProperty("affected").GetInt32().Should().Be(isFirst ? 6 : 7);
+            group.GetProperty("hasResolvedItems").GetBoolean().Should().Be(isFirst);
+            var examples = group.GetProperty("examples").EnumerateArray().ToArray();
+            examples.Should().HaveCount(5).And.OnlyContain(i => i.GetProperty("subjectId").GetString()!.StartsWith(isFirst ? "first-" : "second-"));
+        }
     }
 
     [Theory]
@@ -429,8 +545,34 @@ public sealed class OperationalIssueEndpointTests
         factory.Clock.Advance();
         var response = await client.GetFromJsonAsync<JsonElement>("/web/issues");
         response.GetProperty("available").GetBoolean().Should().BeFalse(); response.GetProperty("pending").GetArrayLength().Should().Be(1);
+        foreach (var filter in new[] { "severity=warning", "q=other%20issue", "category=automation", "instance=other" })
+        {
+            var filtered = await client.GetFromJsonAsync<JsonElement>("/web/issues?" + filter);
+            filtered.GetProperty("pending").GetArrayLength().Should().Be(0);
+        }
+        var matching = await client.GetFromJsonAsync<JsonElement>("/web/issues?severity=error&q=needs%20review&category=system");
+        matching.GetProperty("pending").GetArrayLength().Should().Be(1);
         var summary = await client.GetFromJsonAsync<JsonElement>("/web/issues/summary");
         summary.GetProperty("activeGroups").ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
+    [Fact]
+    public async Task IssueDetailsExposeVerifiedArrInstancesForTheSpecificTorrentClient()
+    {
+        using var factory = new IssueFactory();
+        using var client = factory.CreateClientWithApiToken();
+        var reporter = factory.Services.GetRequiredService<IOperationalIssueReporter>();
+        await reporter.ReportAsync(new("import.stalled-blocklist", "automation", "Stalled queue hold", "", "",
+            ArrInstance: "Radarr-One", ClientInstance: "qBit-A", SubjectType: "torrent", SubjectId: "ABC",
+            Evidence: new(AffectedArrInstances: ["Radarr-One", "Sonarr-One"])));
+        factory.Clock.Advance();
+        var page = await client.GetFromJsonAsync<JsonElement>("/web/issues");
+        var id = page.GetProperty("items")[0].GetProperty("id").GetInt64();
+        var detail = await client.GetFromJsonAsync<JsonElement>($"/web/issues/{id}");
+        var item = detail.GetProperty("items")[0];
+        item.GetProperty("clientInstance").GetString().Should().Be("qBit-A");
+        item.GetProperty("evidence").GetProperty("affectedArrInstances").EnumerateArray()
+            .Select(arr => arr.GetString()).Should().Equal("Radarr-One", "Sonarr-One");
     }
 
     [Fact]

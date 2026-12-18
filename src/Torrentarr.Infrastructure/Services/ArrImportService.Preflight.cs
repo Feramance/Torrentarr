@@ -359,6 +359,18 @@ public partial class ArrImportService
         return new JArray(records.Where(item => string.Equals(item["downloadId"]?.Value<string>(), hash, StringComparison.OrdinalIgnoreCase)));
     }
 
+    private static bool IsSelectedImportMedia(TorrentFileRecord file, string name, TorrentConfig policy,
+        string type, SharedFileFilterService.View? filters)
+    {
+        var options = policy.CaseSensitiveMatches ? RegexOptions.None : RegexOptions.IgnoreCase;
+        if (file.Priority == 0 || FileFilterMatcher.LocalReason(name, policy, options) != null || filters?.Match(name) != null) return false;
+        var suffix = Path.GetExtension(name).ToLowerInvariant();
+        var media = type is "radarr" or "sonarr" ? new[] { ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".vob", ".ogm", ".strm" }
+            : type == "lidarr" ? new[] { ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".wma", ".aiff", ".alac", ".ape", ".dsf", ".dff", ".wv" }
+            : ArrSectionHelper.ReadarrAllowlist;
+        return suffix is not (".!qb" or ".parts") && media.Contains(suffix);
+    }
+
     private async Task<List<PreparedImport>> PrepareImportFilesAsync(TorrentInfo torrent, ArrInstanceConfig arr, IArrImportClient client,
         JArray queue, IReadOnlyList<TorrentFileRecord> inventory, JArray preview, CancellationToken ct)
     {
@@ -385,13 +397,7 @@ public partial class ArrImportService
             var name = file.Name.Replace('\\', '/');
             if (name.StartsWith('/') || name.Contains(':') || name.Split('/').Any(part => part is "." or ".."))
                 throw new IOException("Torrent file path escapes its download root.");
-            var options = arr.Torrent.CaseSensitiveMatches ? RegexOptions.None : RegexOptions.IgnoreCase;
-            if (file.Priority == 0 || FileFilterMatcher.LocalReason(name, arr.Torrent, options) != null || filters?.Match(name) != null) continue;
-            var suffix = Path.GetExtension(name).ToLowerInvariant();
-            var media = type is "radarr" or "sonarr" ? new[] { ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".vob", ".ogm", ".strm" }
-                : type == "lidarr" ? new[] { ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".wma", ".aiff", ".alac", ".ape", ".dsf", ".dff", ".wv" }
-                : ArrSectionHelper.ReadarrAllowlist;
-            if (suffix is ".!qb" or ".parts" || !media.Contains(suffix)) continue;
+            if (!IsSelectedImportMedia(file, name, arr.Torrent, type, filters)) continue;
             var ownedPath = torrent.SavePath.TrimEnd('/', '\\') + "/" + name;
             var local = settings.Maintenance.PathMappings.Count > 0 ? paths.Resolve(ownedPath, settings.Maintenance.PathMappings)
                 : new PathMappingResult(ownedPath, LocalRoot: torrent.SavePath);

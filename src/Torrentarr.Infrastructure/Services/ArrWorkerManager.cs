@@ -702,7 +702,7 @@ public class ArrWorkerManager : BackgroundService
             await UpdateTorrentCountsAsync(instanceName, arrCfg, clientIds, ct);
 
             var pathTracker = scope.ServiceProvider.GetRequiredService<IImportPathTracker>();
-            ClientDownloadPaths.Clean(_config, pathTracker);
+            ClientDownloadPaths.PruneCache(_config, pathTracker);
         }
         catch (ConfigurationBusyException)
         {

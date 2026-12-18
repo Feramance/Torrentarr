@@ -199,6 +199,15 @@ ReSearchStalled = false
   client removal before blocklisting. Arr `ReSearch` controls replacement searches.
 - Cleanup still requires minimum age, applicable removal rules, and verified HnR
   clearance. A recovered torrent that was already blocklisted may need manual import.
+- If Arr reports the download client, Torrentarr matches the queue row by that
+  client and hash, even before Arr reports an output path. The reported client
+  must map to exactly one configured endpoint. Arr rows without a client name
+  still need unambiguous output-path evidence. This match alone neither removes
+  files nor overrides any pause, stall, or seeding rule.
+- When Arr and its download client use different mount paths, a client-specific
+  Arr Remote Path Mapping can provide that evidence. Torrentarr verifies the
+  translated full path against fresh client inventories. A basename match,
+  a conflicting mapping, or incomplete inventory is not proof.
 
 ## Slow Torrent Handling
 

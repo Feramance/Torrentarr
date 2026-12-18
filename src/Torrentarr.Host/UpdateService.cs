@@ -33,7 +33,15 @@ public class UpdateService
     private string? _changelog;
     private string? _changelogUrl;
     internal sealed record ReleaseAssets(string Channel, string? HostUrl, string? HostName, long? HostSize,
-        string? WorkerUrl, string? WorkerName);
+        string? WorkerUrl, string? WorkerName, long? WorkerSize = null, string? HostDigest = null, string? WorkerDigest = null)
+    {
+        internal bool CanVerify => HostSize is > 0 && WorkerSize is > 0
+            && IsSha256(HostDigest) && IsSha256(WorkerDigest);
+
+        private static bool IsSha256(string? digest) => digest is { Length: 71 }
+            && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
+            && digest.Skip("sha256:".Length).All(Uri.IsHexDigit);
+    }
     private volatile ReleaseAssets? _releaseAssets;
     private string? _checkedChannel;
     private string? _binaryDownloadError;
@@ -42,6 +50,7 @@ public class UpdateService
 
     private string? _checkError;
     private readonly SemaphoreSlim _checkLock = new(1, 1);
+    private int _queuedCheck;
     internal Func<HttpClient, string, CancellationToken, Task<JObject?>>? ReleaseFetcher { get; set; }
 
     private const string RepoOwner = "Feramance";
@@ -105,6 +114,32 @@ public class UpdateService
         else if (ApplyState.LastResult == "error") await _issues.ReportAsync(Issue("apply"), ct);
     }
 
+    internal void QueueUpdateCheck(CancellationToken stoppingToken)
+    {
+        if (stoppingToken.IsCancellationRequested || CheckIsFresh(AutoUpdateChannel)
+            || Interlocked.CompareExchange(ref _queuedCheck, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            try { await CheckForUpdateAsync(ct: stoppingToken); }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+            catch (Exception ex) { _logger.LogWarning(ex, "Unable to refresh GitHub release information"); }
+            finally { Interlocked.Exchange(ref _queuedCheck, 0); }
+        });
+    }
+
+    private bool CheckIsFresh(string channel) => _checkedChannel == channel && _lastChecked != DateTime.MinValue
+        && DateTime.UtcNow - _lastChecked < TimeSpan.FromHours(1);
+
+    private void ClearReleaseMetadata()
+    {
+        _releaseAssets = null;
+        _latestVersion = null;
+        _updateAvailable = false;
+        _changelog = null;
+        _changelogUrl = null;
+        _binaryDownloadError = null;
+    }
+
     /// <summary>
     /// Fetches the latest GitHub release and caches the result for one hour.
     /// Set <paramref name="forceRefresh"/> to bypass the cache.
@@ -116,16 +151,7 @@ public class UpdateService
         try
         {
             var channel = AutoUpdateChannel;
-            if (!forceRefresh && _checkedChannel == channel && _lastChecked != DateTime.MinValue &&
-                (DateTime.UtcNow - _lastChecked).TotalHours < 1)
-                return;
-
-            _releaseAssets = null;
-            _latestVersion = null;
-            _updateAvailable = false;
-            _changelog = null;
-            _changelogUrl = null;
-            _binaryDownloadError = null;
+            if (!forceRefresh && CheckIsFresh(channel)) return;
             var currentVersion = GetCurrentVersion();
             var assetPattern = GetAssetPattern();
 
@@ -158,6 +184,7 @@ public class UpdateService
                     : await fetch(http, channel, ct);
                 if (release == null)
                 {
+                    ClearReleaseMetadata();
                     if (_issues != null) await _issues.ReportAsync(Issue("check"), ct);
                     _checkError = "GitHub API returned no matching release";
                     return;
@@ -168,6 +195,7 @@ public class UpdateService
             }
             catch (Exception ex)
             {
+                ClearReleaseMetadata();
                 if (_issues != null) await _issues.ReportAsync(Issue("check"), ct);
                 _checkError = ex.Message;
                 _logger.LogWarning(ex, "UpdateService: GitHub check failed");
@@ -303,6 +331,14 @@ public class UpdateService
             return Task.CompletedTask;
         }
 
+        if (!assets.CanVerify)
+        {
+            ApplyState.LastResult = "error";
+            ApplyState.LastError = "This release does not provide both binary sizes and SHA-256 digests. Install it manually if you trust the release.";
+            ApplyState.CompletedAt = DateTime.UtcNow;
+            return Task.CompletedTask;
+        }
+
         if (Interlocked.CompareExchange(ref _applyClaim, 1, 0) != 0)
             return Task.CompletedTask;
 
@@ -321,6 +357,7 @@ public class UpdateService
             {
                 currentExe = System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName
                     ?? throw new InvalidOperationException("Cannot determine current executable path");
+                EnsureNoPendingUpdate(currentExe);
                 var currentDir = Path.GetDirectoryName(currentExe)!;
                 tempDir = Path.Combine(Path.GetTempPath(), $"torrentarr-update-{Guid.NewGuid():N}");
                 Directory.CreateDirectory(tempDir);
@@ -375,10 +412,9 @@ public class UpdateService
                         workersStopped = true;
                         await ((Torrentarr.Core.Interfaces.IProcessOrchestrator)_workers).StopAsync(CancellationToken.None);
                     }
-                    await ApplyUnixUpdateAsync(currentExe, currentDir, extractDir);
+                    await ApplyUnixUpdateAsync(currentExe, currentDir, extractDir, requireReady: true);
                     unixActivated = true;
-                    ApplyState.LastResult = "success";
-                    ApplyState.CompletedAt = DateTime.UtcNow;
+                    ApplyState.LastResult = "pending";
                 }
                 ApplyState.LastError = null;
 
@@ -422,16 +458,35 @@ public class UpdateService
     {
         var host = Path.Combine(directory, assets.HostName ?? "update.zip");
         var worker = Path.Combine(directory, assets.WorkerName ?? "worker-update");
-        await DownloadAsync(assets.HostUrl!, host);
-        await DownloadAsync(assets.WorkerUrl!, worker);
+        await DownloadAsync(assets.HostUrl!, host, assets.HostSize, assets.HostDigest);
+        await DownloadAsync(assets.WorkerUrl!, worker, assets.WorkerSize, assets.WorkerDigest);
         return (host, worker);
 
-        async Task DownloadAsync(string url, string path)
+        async Task DownloadAsync(string url, string path, long? expectedBytes, string? expectedDigest)
         {
             using var response = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
             response.EnsureSuccessStatusCode();
-            await using var output = File.Create(path);
-            await response.Content.CopyToAsync(output, ct);
+            if (expectedBytes is { } size && response.Content.Headers.ContentLength is { } advertised && size != advertised)
+                throw new IOException("The binary download length does not match the release metadata.");
+            await using var input = await response.Content.ReadAsStreamAsync(ct);
+            await using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+            using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+            var buffer = new byte[81920];
+            long total = 0;
+            int read;
+            while ((read = await input.ReadAsync(buffer, ct)) != 0)
+            {
+                total += read;
+                if (expectedBytes.HasValue && total > expectedBytes.Value)
+                    throw new IOException("The binary download exceeded its release size.");
+                hash.AppendData(buffer.AsSpan(0, read));
+                await output.WriteAsync(buffer.AsMemory(0, read), ct);
+            }
+            if (expectedBytes.HasValue && total != expectedBytes.Value)
+                throw new IOException("The binary download length does not match the release metadata.");
+            if (expectedDigest != null && !string.Equals(expectedDigest,
+                    "sha256:" + Convert.ToHexString(hash.GetHashAndReset()), StringComparison.OrdinalIgnoreCase))
+                throw new IOException("The binary download digest does not match the release metadata.");
         }
     }
 
@@ -478,7 +533,8 @@ public class UpdateService
     }
 
     private sealed class PendingUpdateCleanupException() : IOException("The previous binary update still needs recovery cleanup. Close any process using its files and restart Torrentarr.");
-    private sealed record UpdateJournal(string Suffix, string WorkerPath, string OldHost, string NewHost, string? OldWorker, string NewWorker);
+    private sealed record UpdateJournal(string Suffix, string WorkerPath, string OldHost, string NewHost, string? OldWorker, string NewWorker, bool RequireReady = false);
+    internal sealed record PendingReadiness(string Host, string Worker, string Suffix, string? ResultPath);
     private static string JournalPath(string host) => host + ".update-pending";
     private static string UpdateLockPath(string host) => host + ".update-lock";
     private static FileStream LockUpdate(string host) =>
@@ -490,14 +546,14 @@ public class UpdateService
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
     }
 
-    private static UpdateJournal DescribeUpdate(UpdateTarget host, UpdateTarget worker)
+    private static UpdateJournal DescribeUpdate(UpdateTarget host, UpdateTarget worker, bool requireReady)
     {
         var journal = new UpdateJournal(host.Staged[(host.Destination.Length + 5)..],
             Path.GetFullPath(worker.Destination),
             DigestIfPresent(host.Backup) ?? throw new IOException("The installed Host executable is unavailable."),
             DigestIfPresent(host.Staged) ?? throw new IOException("The staged Host executable is unavailable."),
             DigestIfPresent(worker.Backup),
-            DigestIfPresent(worker.Staged) ?? throw new IOException("The staged Worker executable is unavailable."));
+            DigestIfPresent(worker.Staged) ?? throw new IOException("The staged Worker executable is unavailable."), requireReady);
         if (journal.OldHost == journal.NewHost && journal.OldWorker != journal.NewWorker)
             throw new IOException("Cannot change the Worker without a distinct Host binary.");
         return journal;
@@ -519,7 +575,7 @@ public class UpdateService
     }
 
     internal static Task ApplyUnixUpdateAsync(string currentExe, string currentDir, string extractDir,
-        string? configuredWorker = null, Action? afterWorkerInstalled = null)
+        string? configuredWorker = null, Action? afterWorkerInstalled = null, bool requireReady = false)
     {
         var targets = ResolveUpdateTargets(currentExe, currentDir, extractDir, configuredWorker);
         var worker = targets[0];
@@ -532,7 +588,7 @@ public class UpdateService
         var pending = JournalPath(currentExe);
         try
         {
-            WriteUpdateJournal(pending, DescribeUpdate(host, worker));
+            WriteUpdateJournal(pending, DescribeUpdate(host, worker, requireReady));
             File.Move(worker.Staged, worker.Destination, overwrite: true);
             afterWorkerInstalled?.Invoke();
             File.Move(host.Staged, host.Destination, overwrite: true);
@@ -545,14 +601,14 @@ public class UpdateService
         return Task.CompletedTask;
     }
 
-    internal static void RecoverUpdateOnStartup(string? host = null, string? worker = null, string? resultPath = null)
+    internal static PendingReadiness? RecoverUpdateOnStartup(string? host = null, string? worker = null, string? resultPath = null)
     {
         host ??= System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
-        if (host == null) return;
+        if (host == null) return null;
         var windows = OperatingSystem.IsWindows();
         var lockPath = UpdateLockPath(host);
         var lockExists = File.Exists(lockPath);
-        if (!lockExists && !File.Exists(JournalPath(host))) return;
+        if (!lockExists && !File.Exists(JournalPath(host))) return null;
         using var gate = windows || lockExists
             ? new FileStream(lockPath, FileMode.Open, FileAccess.Read, FileShare.None)
             : LockUpdate(host);
@@ -561,13 +617,66 @@ public class UpdateService
         {
             worker = Path.Combine(Path.GetDirectoryName(host)!, "torrentarr-workers-" + GetWorkerAssetPattern() + (windows ? ".exe" : ""));
         }
-        RecoverUpdate(host, Path.GetFullPath(worker), windows ? resultPath ?? UpdateResultPath : null);
+        worker = Path.GetFullPath(worker);
+        resultPath = windows ? resultPath ?? UpdateResultPath : null;
+        var pending = JournalPath(host);
+        return RecoverUpdate(host, worker, resultPath) == true && File.Exists(pending)
+            && ReadJournal(pending) is { RequireReady: true } journal
+            ? new(host, worker, journal.Suffix, resultPath) : null;
+    }
+
+    internal static bool ConfirmInstalledUpdate(PendingReadiness candidate)
+    {
+        using var gate = new FileStream(UpdateLockPath(candidate.Host), FileMode.Open, FileAccess.Read, FileShare.None);
+        var pending = JournalPath(candidate.Host);
+        return File.Exists(pending) && ReadJournal(pending)?.Suffix == candidate.Suffix
+            && RecoverUpdate(candidate.Host, candidate.Worker, candidate.ResultPath, candidate.Suffix) == true
+            && !File.Exists(pending);
+    }
+
+    internal async Task ConfirmAfterStartupAsync(PendingReadiness candidate, WorkerProcessSupervisor workers, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                var status = await workers.GetProcessStatusAsync();
+                if (AreWorkersReady(status.Values))
+                {
+                    if (ConfirmInstalledUpdate(candidate))
+                    {
+                        ApplyState.LastResult = "success";
+                        ApplyState.CompletedAt = DateTime.UtcNow;
+                        await ObserveApplyResultAsync(ct);
+                    }
+                    return;
+                }
+                await Task.Delay(TimeSpan.FromSeconds(2), ct);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) { _logger.LogWarning(ex, "Unable to confirm startup of the updated binary pair; recovery copies were retained"); }
+    }
+
+    private static UpdateJournal? ReadJournal(string path)
+    {
+        using var input = File.OpenRead(path);
+        return System.Text.Json.JsonSerializer.Deserialize<UpdateJournal>(input);
+    }
+
+    internal static bool AreWorkersReady(IEnumerable<Torrentarr.Core.Interfaces.ProcessStatus> statuses) =>
+        statuses.All(worker => worker.IsAlive && worker.LastHeartbeat.HasValue
+            && worker.ConfigRevision > 0 && !worker.RestartRequested);
+
+    internal static void EnsureNoPendingUpdate(string host)
+    {
+        if (File.Exists(JournalPath(host))) throw new PendingUpdateCleanupException();
     }
 
     private static void FinishPreviousUpdate(string host, string worker, string? resultPath = null)
     {
         RecoverUpdate(host, worker, resultPath);
-        if (File.Exists(JournalPath(host))) throw new PendingUpdateCleanupException();
+        EnsureNoPendingUpdate(host);
     }
 
     private static void PublishRecoveryResult(string status, bool updated)
@@ -589,13 +698,11 @@ public class UpdateService
         }));
     }
 
-    internal static bool? RecoverUpdate(string host, string worker, string? resultPath = null)
+    internal static bool? RecoverUpdate(string host, string worker, string? resultPath = null, string? confirmedSuffix = null)
     {
         var pending = JournalPath(host);
         if (!File.Exists(pending)) return null;
-        UpdateJournal? journal;
-        using (var input = File.OpenRead(pending))
-            journal = System.Text.Json.JsonSerializer.Deserialize<UpdateJournal>(input);
+        var journal = ReadJournal(pending);
         var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
         if (journal == null || !Guid.TryParseExact(journal.Suffix, "N", out _) ||
             !string.Equals(journal.WorkerPath, Path.GetFullPath(worker), comparison) ||
@@ -615,7 +722,8 @@ public class UpdateService
         }
         else if (!updated && !(hostDigest == journal.OldHost && workerDigest == journal.OldWorker))
             throw new IOException("The installed Host/Worker pair could not be verified; recovery copies were preserved.");
-        // A verified pair can start while result publication or cleanup is retried on a later startup.
+        // The installed bytes can match even when a new instance cannot start. Keep the known-good pair until readiness.
+        if (updated && journal.RequireReady && journal.Suffix != confirmedSuffix) return true;
         try
         {
             if (resultPath != null) PublishRecoveryResult(resultPath, updated);
@@ -638,7 +746,7 @@ public class UpdateService
     {
         using var host = System.Diagnostics.Process.GetCurrentProcess();
         var script = PrepareWindowsUpdateScript(currentExe, currentDir, extractDir, host.Id,
-            host.StartTime.ToUniversalTime().Ticks, UpdateResultPath, cleanupDirectory: Path.GetDirectoryName(extractDir)!);
+            host.StartTime.ToUniversalTime().Ticks, UpdateResultPath, cleanupDirectory: Path.GetDirectoryName(extractDir)!, requireReady: true);
         try
         {
             var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
@@ -658,7 +766,7 @@ public class UpdateService
     }
 
     internal static string PrepareWindowsUpdateScript(string currentExe, string currentDir, string extractDir, int pid, long startedAt,
-        string resultPath, string? configuredWorker = null, string? cleanupDirectory = null)
+        string resultPath, string? configuredWorker = null, string? cleanupDirectory = null, bool requireReady = false)
     {
         var targets = ResolveUpdateTargets(currentExe, currentDir, extractDir, configuredWorker);
         using var gate = LockUpdate(currentExe);
@@ -666,7 +774,7 @@ public class UpdateService
         StageUpdate(targets, unix: false);
         try
         {
-            var journal = DescribeUpdate(targets[1], targets[0]);
+            var journal = DescribeUpdate(targets[1], targets[0], requireReady);
             var script = BuildWindowsUpdateScript(currentExe, cleanupDirectory ?? extractDir, pid, startedAt, resultPath, targets, journal);
             File.Delete(resultPath);
             WriteUpdateJournal(JournalPath(currentExe), journal);
@@ -741,7 +849,7 @@ public class UpdateService
                 foreach ($target in $targets) {
                     [Torrentarr.UpdateFiles]::Install($target.Staged, $target.Destination)
                 }
-                $result.LastResult = 'success'
+                $result.LastResult = {{Quote(journal.RequireReady ? "pending" : "success")}}
             } catch {
                 $result.LastError = $_.Exception.Message
             } finally {
@@ -863,7 +971,8 @@ public class UpdateService
         var workerUrl = workerAsset?["browser_download_url"]?.ToObject<string>();
         _releaseAssets = !string.IsNullOrWhiteSpace(hostUrl) && !string.IsNullOrWhiteSpace(workerUrl)
             ? new ReleaseAssets(channel, hostUrl, asset?["name"]?.ToObject<string>(),
-                asset?["size"]?.ToObject<long?>(), workerUrl, workerAsset?["name"]?.ToObject<string>())
+                asset?["size"]?.ToObject<long?>(), workerUrl, workerAsset?["name"]?.ToObject<string>(),
+                workerAsset?["size"]?.ToObject<long?>(), asset?["digest"]?.ToObject<string>(), workerAsset?["digest"]?.ToObject<string>())
             : null;
         _binaryDownloadError = _releaseAssets == null ? $"No complete Host and Worker download found for platform: {assetPattern}" : null;
     }

@@ -6,11 +6,15 @@ import { watchConfiguration } from "../api/client";
 import { resetUrlBaseCacheForTests } from "../api/urlBase";
 import type { LiveConfigurationEvent } from "../api/types";
 
-vi.mock("../api/client", () => ({
-  getConfig: vi.fn(async () => ({ WebUI: {} })),
-  updateConfig: vi.fn(),
-  watchConfiguration: vi.fn(),
-}));
+vi.mock("../api/client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api/client")>();
+  return {
+    ...actual,
+    getConfig: vi.fn(async () => ({ WebUI: {} })),
+    updateConfig: vi.fn(),
+    watchConfiguration: vi.fn(),
+  };
+});
 let receive: (event: LiveConfigurationEvent) => void;
 const replace = vi.fn();
 const initial: LiveConfigurationEvent = {
@@ -25,9 +29,18 @@ const initial: LiveConfigurationEvent = {
     liveArr: false,
   },
 };
+const proof = "confirmed-listener";
+const confirmed: LiveConfigurationEvent = {
+  ...initial,
+  webui: { ...initial.webui, port: 6970 },
+  listener: { savedHost: "0.0.0.0", savedPort: 6970, proof },
+};
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response()));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => new Response(proof)),
+  );
   localStorage.clear();
   vi.stubGlobal("location", {
     href: "http://localhost:6969/old/ui?filter=active#logs",
@@ -81,18 +94,14 @@ it("combines listener and prefix changes into one document navigation", async ()
   await mount();
   act(() =>
     receive({
-      ...initial,
-      webui: {
-        ...initial.webui,
-        host: "127.0.0.1",
-        port: 6970,
-        urlBase: "/new",
-      },
+      ...confirmed,
+      webui: { ...confirmed.webui, host: "127.0.0.1", urlBase: "/new" },
+      listener: { ...confirmed.listener!, savedHost: "127.0.0.1" },
     }),
   );
   await waitFor(() =>
     expect(replace).toHaveBeenCalledExactlyOnceWith(
-      "http://127.0.0.1:6970/new/ui?filter=active#logs",
+      "http://127.0.0.1:6970/new/ui",
     ),
   );
 });
@@ -115,9 +124,9 @@ it("applies the midnight palette without navigating", async () => {
   expect(replace).not.toHaveBeenCalled();
 });
 
-it("keeps the current document until the replacement listener responds", async () => {
+it("keeps the current document when an unrelated server responds until identity is proven", async () => {
   await mount();
-  vi.mocked(fetch).mockRejectedValueOnce(new TypeError("connection refused"));
+  vi.mocked(fetch).mockResolvedValueOnce(new Response("unrelated web server"));
   let ready!: (response: Response) => void;
   vi.mocked(fetch).mockImplementationOnce(
     () =>
@@ -125,21 +134,22 @@ it("keeps the current document until the replacement listener responds", async (
         ready = resolve;
       }),
   );
-  act(() => receive({ ...initial, webui: { ...initial.webui, port: 6970 } }));
+  act(() => receive(confirmed));
   expect(replace).not.toHaveBeenCalled();
   await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
   expect(replace).not.toHaveBeenCalled();
   expect(fetch).toHaveBeenLastCalledWith(
-    new URL("http://localhost:6970/old/health"),
+    new URL("http://localhost:6970/old/web/listener-proof"),
     expect.objectContaining({
-      mode: "no-cors",
+      mode: "cors",
+      redirect: "error",
       credentials: "omit",
       cache: "no-store",
     }),
   );
-  await act(async () => ready(new Response()));
+  await act(async () => ready(new Response(proof)));
   expect(replace).toHaveBeenCalledExactlyOnceWith(
-    "http://localhost:6970/old/ui?filter=active#logs",
+    "http://localhost:6970/old/ui",
   );
 });
 
@@ -155,19 +165,19 @@ it("discards superseded listener probes and follows the latest prefix", async ()
         probes.push({ signal: options!.signal!, ready: resolve });
       }),
   );
-  act(() => receive({ ...initial, webui: { ...initial.webui, port: 6970 } }));
+  act(() => receive(confirmed));
   act(() =>
     receive({
-      ...initial,
-      webui: { ...initial.webui, port: 6970, urlBase: "/new" },
+      ...confirmed,
+      webui: { ...confirmed.webui, urlBase: "/new" },
     }),
   );
   expect(probes[0].signal.aborted).toBe(true);
-  await act(async () => probes[0].ready(new Response()));
+  await act(async () => probes[0].ready(new Response(proof)));
   expect(replace).not.toHaveBeenCalled();
-  await act(async () => probes[1].ready(new Response()));
+  await act(async () => probes[1].ready(new Response(proof)));
   expect(replace).toHaveBeenCalledExactlyOnceWith(
-    "http://localhost:6970/new/ui?filter=active#logs",
+    "http://localhost:6970/new/ui",
   );
 });
 
@@ -180,11 +190,11 @@ it("cancels navigation when the provider unmounts", async () => {
         ready = resolve;
       }),
   );
-  act(() => receive({ ...initial, webui: { ...initial.webui, port: 6970 } }));
+  act(() => receive(confirmed));
   const signal = vi.mocked(fetch).mock.calls[0][1]!.signal!;
   view.unmount();
   expect(signal.aborted).toBe(true);
-  await act(async () => ready(new Response()));
+  await act(async () => ready(new Response(proof)));
   expect(replace).not.toHaveBeenCalled();
 });
 
@@ -192,17 +202,40 @@ it("probes and navigates to an IPv6 listener", async () => {
   await mount();
   act(() =>
     receive({
-      ...initial,
-      webui: { ...initial.webui, host: "::1", port: 6970 },
+      ...confirmed,
+      webui: { ...confirmed.webui, host: "::1" },
+      listener: { ...confirmed.listener!, savedHost: "::1" },
     }),
   );
   await waitFor(() =>
-    expect(replace).toHaveBeenCalledExactlyOnceWith(
-      "http://[::1]:6970/old/ui?filter=active#logs",
-    ),
+    expect(replace).toHaveBeenCalledExactlyOnceWith("http://[::1]:6970/old/ui"),
   );
   expect(fetch).toHaveBeenCalledWith(
-    new URL("http://[::1]:6970/old/health"),
+    new URL("http://[::1]:6970/old/web/listener-proof"),
     expect.anything(),
   );
+});
+
+it("does not probe or navigate to a saved address that failed to bind", async () => {
+  await mount();
+  act(() =>
+    receive({
+      ...initial,
+      listener: {
+        savedHost: "0.0.0.0",
+        savedPort: 6970,
+        proof: "previous-listener",
+        error: "The saved WebUI listener could not bind.",
+      },
+    }),
+  );
+  expect(fetch).not.toHaveBeenCalled();
+  expect(replace).not.toHaveBeenCalled();
+});
+
+it("does not navigate on a different active address event without a proof", async () => {
+  await mount();
+  act(() => receive({ ...confirmed, listener: undefined }));
+  expect(fetch).not.toHaveBeenCalled();
+  expect(replace).not.toHaveBeenCalled();
 });
