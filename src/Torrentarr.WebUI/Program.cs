@@ -23,8 +23,15 @@ using System.Security.Cryptography;
 var basePath = ConfigurationLoader.GetDataDirectoryPath();
 var logsPath = Path.Combine(basePath, "logs");
 var dbPath = Path.Combine(basePath, "torrentarr.db");
-Directory.CreateDirectory(basePath);
-Directory.CreateDirectory(logsPath);
+try
+{
+    Directory.CreateDirectory(logsPath);
+}
+catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+{
+    Console.Error.WriteLine($"Unable to create the Torrentarr log directory: {ex.Message}");
+    return 1;
+}
 
 // Mutable level switch — lets /web/loglevel change the level at runtime
 var levelSwitch = new LoggingLevelSwitch(LogEventLevel.Information);
@@ -1562,6 +1569,7 @@ static bool IsSensitiveDottedKey(string dottedKey)
 }
 
 app.Run();
+return 0;
 
 public record LogLevelRequest(string Level);
 public record ArrTestConnectionRequest(string ArrType, string? Uri, string? ApiKey, string? InstanceKey = null, bool? SkipTlsVerify = null);

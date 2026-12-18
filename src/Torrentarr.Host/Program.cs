@@ -159,8 +159,6 @@ if (firstArg is "--help" or "-h" or "--version" or "-v" or "--source" or "-s" or
 var basePath = ConfigurationLoader.GetDataDirectoryPath();
 var logsPath = Path.Combine(basePath, "logs");
 var dbPath = Path.Combine(basePath, "torrentarr.db");
-Directory.CreateDirectory(basePath);
-Directory.CreateDirectory(logsPath);
 
 // Config web: placeholder for redacted secrets; must be in scope before any handler that uses it
 const string REDACTED_PLACEHOLDER = "[redacted]";
@@ -186,6 +184,7 @@ Log.Logger = new LoggerConfiguration()
 
 try
 {
+    Directory.CreateDirectory(logsPath);
     Log.Information("Torrentarr starting...");
 
     // TestServer clones share a fixture config; the existing test override never applies in production.

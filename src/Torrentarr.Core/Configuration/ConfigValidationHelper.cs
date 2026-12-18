@@ -98,10 +98,18 @@ public static class ConfigValidationHelper
             "AllowInsecureExposure must be true when AuthDisabled is true and Host is 0.0.0.0 or ::");
     }
 
-    public static (bool Ok, string? Error) ValidateTorrentClients(TorrentarrConfig config)
+    internal static string? DuplicateTorrentClientIdError(TorrentarrConfig config)
     {
         var duplicate = config.QBitInstances.Keys.Intersect(config.TorrentClients.Keys, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
-        if (duplicate != null) return (false, $"Torrent client instance '{duplicate}' is declared in both legacy and canonical sections.");
+        if (duplicate != null) return $"Torrent client instance '{duplicate}' is declared in both legacy and canonical sections.";
+        var sameSection = config.QBitInstances.Keys.Concat(config.TorrentClients.Keys)
+            .GroupBy(id => id, StringComparer.OrdinalIgnoreCase).FirstOrDefault(group => group.Skip(1).Any());
+        return sameSection == null ? null : $"Torrent client instance '{sameSection.Key}' is declared more than once (IDs are case-insensitive).";
+    }
+
+    public static (bool Ok, string? Error) ValidateTorrentClients(TorrentarrConfig config)
+    {
+        if (DuplicateTorrentClientIdError(config) is { } duplicate) return (false, duplicate);
         foreach (var (id, client) in config.GetAllTorrentClients())
         {
             if (client.CategorySeeding.MinimumReportedSeeders < 0 || client.CategorySeeding.MinimumUploadInactivitySeconds < 0

@@ -470,20 +470,11 @@ OSError: [Errno 5] Input/output error
 
 1. **Free Disk Space**: Delete old logs, torrents, or unused files
 2. **Fix Permissions**: Ensure Torrentarr can read/write database
-3. **Move Database**: Relocate to healthier storage
-   ```bash
-   # Stop Torrentarr
-   docker stop torrentarr
-
-   # Move database
-   mv ~/config/torrentarr.db /new/path/torrentarr.db
-
-   # Update config.toml
-   # (No explicit DB path in config; just move entire config folder)
-
-   # Restart
-   docker start torrentarr
-   ```
+3. **Move Database**: Stop the Host and all workers. Follow the
+   [offline backup and restore procedure](#database-backup-restore) to move
+   the complete data directory to healthy storage, including any matching
+   SQLite sidecars and recovery journals. Point the deployment at the new
+   data location before restarting; leave the original intact until verified.
 
 ---
 
@@ -530,16 +521,10 @@ sqlite3.IntegrityError: UNIQUE constraint failed: moviesfilesmodel.EntryId
     ```
 
 === "Rebuild Database"
-    ```bash
-    # Stop Torrentarr
-    docker stop torrentarr
-
-    # Backup
-    mv ~/config/torrentarr.db ~/config/torrentarr.db.backup
-
-    # Restart (rebuilds from Arr APIs)
-    docker start torrentarr
-    ```
+    Stop the Host and all workers. Preserve the current database, any SQLite
+    sidecars, and recovery journals together, as described in
+    [Restore from Backup](#restore-from-backup). Start against a clean data
+    directory only if rebuilding is intended.
 
 ---
 
@@ -573,16 +558,10 @@ sqlite3.OperationalError: no such table: moviesfilesmodel
     - `albumfilesmodel`, `trackfilesmodel`, `artistfilesmodel`, `albumqueuemodel`
 
 === "Recreate Database"
-    ```bash
-    # Stop Torrentarr
-    docker stop torrentarr
-
-    # Backup old database
-    mv ~/config/torrentarr.db ~/config/torrentarr.db.old
-
-    # Restart (creates new database with current schema)
-    docker start torrentarr
-    ```
+    Stop the Host and all workers. Preserve the current database, any SQLite
+    sidecars, and recovery journals together, as described in
+    [Restore from Backup](#restore-from-backup). Start against a clean data
+    directory only if rebuilding is intended.
 
 ---
 
@@ -702,23 +681,12 @@ processes using the database stopped.
 
 ### Manual Backups
 
-=== "Simple Copy"
-    ```bash
-    # Stop Torrentarr
-    docker stop torrentarr
-
-    # Backup consolidated database (v5.8.0+)
-    cp ~/config/torrentarr.db ~/backups/torrentarr-$(date +%Y%m%d).db
-
-    # Also backup WAL and SHM files for consistency
-    cp ~/config/torrentarr.db* ~/backups/
-
-    # Restart
-    docker start torrentarr
-    ```
-
-    !!! tip "Single File Backup"
-        With the consolidated database, you only need to backup **one file** (`torrentarr.db`) instead of multiple per-instance databases!
+=== "Offline File Copy"
+    Stop the Host and all workers. In a new backup directory, keep
+    `torrentarr.db` with any matching `torrentarr.db-wal`, `torrentarr.db-shm`,
+    or `torrentarr.db-journal` files, using their original filenames.
+    A graceful stop does not guarantee these files are gone. Save the matching
+    `config.toml` when you need to roll back configuration as well.
 
 === "SQLite Backup Command"
     ```bash
@@ -736,19 +704,16 @@ processes using the database stopped.
 
 ### Restore from Backup
 
-```bash
-# Stop Torrentarr
-docker stop torrentarr
-
-# Restore database
-cp ~/backups/torrentarr-20231127.db ~/config/torrentarr.db
-
-# Verify integrity
-sqlite3 ~/config/torrentarr.db "PRAGMA integrity_check;"
-
-# Restart
-docker start torrentarr
-```
+1. Stop the Host and all workers. Use a clean data directory, or move the
+   current database and all remaining SQLite sidecars aside together. For a
+   rollback, preserve the current configuration and recovery journals with
+   that set.
+2. Install a verified backup as `torrentarr.db`. A copy made by the backup CLI
+   or SQLite's `.backup` is standalone. For an offline file copy, restore its
+   own matching sidecars under the original filenames. Never reuse sidecars
+   from the database you are replacing.
+3. Run `PRAGMA integrity_check;` on the restored database before starting
+   Torrentarr. After startup, verify the expected configuration and data.
 
 ---
 
@@ -918,22 +883,10 @@ EOF
 !!! danger "Downgrade Risk"
     Downgrading Torrentarr may fail if newer version added database fields.
 
-**Safe Downgrade**:
-
-```bash
-# Backup database
-cp ~/config/torrentarr.db ~/backups/torrentarr-before-downgrade.db
-
-# Delete database (force rebuild)
-rm ~/config/torrentarr.db
-
-# Downgrade Torrentarr
-docker pull feramance/torrentarr:5.2.0
-docker stop torrentarr && docker rm torrentarr
-
-# Start old version (rebuilds database)
-docker run -d --name torrentarr feramance/torrentarr:5.2.0 ...
-```
+Restore the matching pre-upgrade configuration and database rather than
+deleting the current database or starting an older binary against a newer
+schema. Follow the [rollback procedure](../getting-started/migration.md#rollback-procedure)
+and keep the current state intact until the older installation is verified.
 
 ---
 
@@ -949,7 +902,7 @@ Torrentarr uses SQLite's Write-Ahead Logging (WAL) mode for:
 
 **WAL Files**:
 
-- `torrentarr.db-wal`: Write-ahead log (uncommitted changes)
+- `torrentarr.db-wal`: Write-ahead log (may contain committed changes not yet in the main file)
 - `torrentarr.db-shm`: Shared memory index for WAL
 
 **Checkpoint Modes**:
@@ -1029,7 +982,7 @@ sqlite3 ~/config/torrentarr.db "PRAGMA wal_checkpoint(TRUNCATE);"
 sqlite3 ~/config/torrentarr.db "VACUUM;"
 
 # Backup database
-cp ~/config/torrentarr.db ~/backups/torrentarr-$(date +%Y%m%d).db
+sqlite3 ~/config/torrentarr.db ".backup '$HOME/backups/torrentarr-$(date +%Y%m%d).db'"
 
 # Reset all searches
 sqlite3 ~/config/torrentarr.db "UPDATE moviesfilesmodel SET Searched = 0;"
