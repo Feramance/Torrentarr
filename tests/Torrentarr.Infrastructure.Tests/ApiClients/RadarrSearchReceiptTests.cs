@@ -356,7 +356,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
                 var payload = key switch
                 {
                     "GET /api/v3/command" => "[]",
-                    "GET /api/v3/movie/8" => """{"id":8,"qualityProfileId":1}""",
+                    "GET /api/v3/movie/8" => """{"id":8,"tmdbId":8,"qualityProfileId":1}""",
                     "GET /api/v3/qualityprofile" => profileFails ? "[]" : """[{"id":1,"name":"Normal"},{"id":2,"name":"Temporary"}]""",
                     "PUT /api/v3/movie/8" => """{"id":8,"qualityProfileId":2}""",
                     "POST /api/v3/command" => """{"id":12}""",
@@ -389,7 +389,10 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         if (held)
         {
             observed.Should().OnlyContain(call => call == "GET /api/v3/command");
-            result.Errors.Should().ContainSingle().Which.Should().Contain("Verify Radarr command history");
+            result.Errors.Should().BeEmpty();
+            result.HeldSubmissions.Should().Be(1);
+            result.LoopCompleted.Should().BeTrue("the held movie must not pin the proactive year");
+            result.SearchedIds.Should().BeEmpty();
             (await db.MaintenanceState.AnyAsync(row => row.Key == claimKey)).Should().BeTrue();
         }
         else

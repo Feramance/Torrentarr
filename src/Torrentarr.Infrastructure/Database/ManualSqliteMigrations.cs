@@ -59,6 +59,9 @@ public static class ManualSqliteMigrations
                 PRIMARY KEY (Client, Hash)
             );
             """);
+        AddColumnIfMissing(db, "moviesfilesmodel", "ProfileRecoveryBinding", "TEXT");
+        AddColumnIfMissing(db, "seriesfilesmodel", "ProfileRecoveryBinding", "TEXT");
+        AddColumnIfMissing(db, "artistfilesmodel", "ProfileRecoveryBinding", "TEXT");
         AddColumnIfMissing(db, "seriesfilesmodel", "tvdbid", "INTEGER NOT NULL DEFAULT 0");
 
         AddColumnIfMissing(db, "moviesfilesmodel", "InCinemas", "TEXT");
@@ -253,6 +256,7 @@ public static class ManualSqliteMigrations
         CreateIndexIfMissing(db, "idx_arrinstance_artists", "artistfilesmodel", "arrinstance");
         CreateIndexIfMissing(db, "idx_arrinstance_tracks", "trackfilesmodel", "arrinstance");
         CreateIndexIfMissing(db, "idx_arrinstance_books", "bookfilesmodel", "arrinstance");
+        AddColumnIfMissing(db, "authorfilesmodel", "ProfileRecoveryBinding", "TEXT");
         CreateIndexIfMissing(db, "idx_arrinstance_authors", "authorfilesmodel", "arrinstance");
         CreateIndexIfMissing(db, "idx_arrinstance_moviequeue", "moviequeuemodel", "arrinstance");
         CreateIndexIfMissing(db, "idx_arrinstance_episodequeue", "episodequeuemodel", "arrinstance");
@@ -391,6 +395,8 @@ public static class ManualSqliteMigrations
             db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries ADD COLUMN Server TEXT");
         if (!columns.Contains("OwnerCategory"))
             db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries ADD COLUMN OwnerCategory TEXT");
+        if (!columns.Contains("RetryAfterUnixSeconds"))
+            db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries ADD COLUMN RetryAfterUnixSeconds INTEGER");
         if (addScope) RecoverReplacementRetryScope(db);
         transaction.Commit();
     }

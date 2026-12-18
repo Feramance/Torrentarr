@@ -1,5 +1,6 @@
 using System.Net;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using RestSharp;
 using Torrentarr.Infrastructure.Http;
 using Torrentarr.Core.Configuration;
@@ -24,8 +25,26 @@ internal static class ArrClientResponse
             Timeout = client.Options.Timeout,
             RemoteCertificateValidationCallback = client.Options.RemoteCertificateValidationCallback
         });
-        return await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
+        var response = await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
             () => HttpRetryHelper.StartMutation(submission, request, ct), ct: ct);
+        if (request.Resource.EndsWith("/command", StringComparison.Ordinal) && IsCandidateRejection(response))
+            Torrentarr.Infrastructure.Services.ArrActivityTracking.RecordCandidateRejection();
+        return response;
+    }
+
+    // An ordinary proxy/endpoint 400 is not proof this media item alone was rejected.
+    internal static bool IsCandidateRejection(RestResponse response)
+    {
+        if ((int)response.StatusCode is not (400 or 422) || string.IsNullOrEmpty(response.Content))
+            return false;
+        try
+        {
+            var errors = JArray.Parse(response.Content);
+            return errors.Count > 0 && errors.All(error => error is JObject validation
+                && validation.GetValue("propertyName", StringComparison.OrdinalIgnoreCase)?.ToString().ToLowerInvariant()
+                    is "movieids" or "episodeids" or "seriesid" or "seasonnumber" or "albumids" or "authorid" or "bookids");
+        }
+        catch (JsonException) { return false; }
     }
 
     internal static void EnsureSuccess(RestResponse response, string operation)

@@ -149,6 +149,7 @@ public sealed class AuditFixRegressionTests
             {
                 var artist = await db.Artists.SingleAsync(a => a.ArrId == 42);
                 artist.OriginalProfileId = 7;
+                artist.ProfileRecoveryBinding = QualityProfileSwitcherService.BindingPrefix(cfg) + "artist-42";
                 artist.CurrentProfileId = 99;
                 stub.Profile = 99;
             }
@@ -334,6 +335,7 @@ public sealed class AuditFixRegressionTests
                 ArrId = 42,
                 ArrInstance = "Arr",
                 OriginalProfileId = 7,
+                ProfileRecoveryBinding = QualityProfileSwitcherService.BindingPrefix(Config("radarr", stub.Url)) + "42",
                 CurrentProfileId = 99,
                 QualityProfileId = 7,
                 QualityProfileName = "HD",
@@ -357,6 +359,70 @@ public sealed class AuditFixRegressionTests
         movie.QualityProfileName.Should().Be(namesAvailable ? "Any" : null);
         movie.Searched.Should().BeTrue();
         movie.Upgrade.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("original", 1)]
+    [InlineData("disabled startup", 1)]
+    [InlineData("endpoint changed", 0)]
+    [InlineData("media replaced", 0)]
+    [InlineData("media changed before put", 0)]
+    [InlineData("legacy", 0)]
+    [InlineData("manual profile edit", 0)]
+    public async Task DisabledProfileSwitchingOnlyRestoresVerifiedIntent(string scenario, int restorePuts)
+    {
+        using var stub = new ArrStub("radarr");
+        using var replacement = new ArrStub("radarr");
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        var cfg = Config("radarr", stub.Url);
+        var candidates = new[] { new SearchCandidate { ArrId = 42, Reason = "Missing" } };
+        await using (var before = new TorrentarrDbContext(options))
+        {
+            await before.Database.EnsureCreatedAsync();
+            before.Movies.Add(new() { ArrId = 42, ArrInstance = "Arr" });
+            await before.SaveChangesAsync();
+            var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, before, new());
+            (await service.SwitchToTempProfilesAsync("Arr", cfg, candidates)).Should().BeTrue();
+            stub.Puts.Should().Be(1);
+            var row = await before.Movies.SingleAsync();
+            row.ProfileRecoveryBinding.Should().Be(QualityProfileSwitcherService.BindingPrefix(cfg) + "42");
+            if (scenario == "legacy")
+            {
+                row.ProfileRecoveryBinding = null;
+                await before.SaveChangesAsync();
+            }
+        }
+
+        cfg.Search.UseTempForMissing = false;
+        cfg.Search.ForceResetTempProfiles = false;
+        cfg.Search.TempProfileResetTimeoutMinutes = 0;
+        if (scenario == "endpoint changed")
+        {
+            cfg.URI = replacement.Url;
+            replacement.Profile = 99;
+        }
+        if (scenario == "media replaced") stub.MediaOverride = 777;
+        if (scenario == "media changed before put") stub.ChangeMediaOnNextSecondRead();
+        if (scenario == "manual profile edit") stub.Profile = 11;
+
+        await using var after = new TorrentarrDbContext(options);
+        var restarted = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, after, new());
+        (await restarted.SwitchToTempProfilesAsync("Arr", cfg, candidates)).Should().BeTrue();
+        stub.Puts.Should().Be(1);
+        if (scenario == "disabled startup") await restarted.ForceResetAllTempProfilesAsync("Arr", cfg);
+        else await restarted.RestoreTimedOutProfilesAsync("Arr", cfg);
+        stub.Puts.Should().Be(1 + restorePuts);
+        replacement.Puts.Should().Be(0);
+        var final = await after.Movies.AsNoTracking().SingleAsync();
+        if (restorePuts == 1)
+        {
+            final.OriginalProfileId.Should().BeNull();
+            final.ProfileRecoveryBinding.Should().BeNull();
+            stub.Profile.Should().Be(7);
+        }
+        else final.OriginalProfileId.Should().Be(7);
     }
 
     [Fact]
@@ -719,6 +785,9 @@ public sealed class AuditFixRegressionTests
         public bool ChangeOnSecondRead;
         private int _profileReads;
         public DateTimeOffset? ImportHistoryDate;
+        public int? MediaOverride;
+        private int? _changeMediaAt;
+        public void ChangeMediaOnNextSecondRead() => _changeMediaAt = _profileReads + 2;
         public string ImportDroppedPath = "/downloads/current";
         public string? QueuedDownloadId;
         public ArrStub(string type)
@@ -734,9 +803,10 @@ public sealed class AuditFixRegressionTests
                     var path = context.Request.Url!.AbsolutePath;
                     var itemId = int.TryParse(path.AsSpan(path.LastIndexOf('/') + 1), out var id) ? id : 42;
                     if (context.Request.HttpMethod == "GET" && path.EndsWith("/movie/42") && ++_profileReads == 2 && ChangeOnSecondRead) Profile = 11;
+                    if (_profileReads == _changeMediaAt) MediaOverride = 777;
                     var body = path == "/api" ? """{"current":"v3"}""" : path.EndsWith("qualityprofile") ? ProfilesResponse
                         : path.EndsWith("system/status") ? """{"version":"4.0.0"}"""
-                        : $"{{\"id\":{itemId},\"qualityProfileId\":{Profile},\"title\":\"Item\",\"tags\":[3],\"metadataProfileId\":1}}";
+                        : $"{{\"id\":{itemId},\"tmdbId\":{MediaOverride ?? itemId},\"tvdbId\":{itemId},\"foreignArtistId\":\"artist-{itemId}\",\"foreignAuthorId\":\"author-{itemId}\",\"qualityProfileId\":{Profile},\"title\":\"Item\",\"tags\":[3],\"metadataProfileId\":1}}";
                     if (type == "lidarr" && path.EndsWith("/artist"))
                         body = JsonSerializer.Serialize(new[] {
                             new { id = 42, artistName = "Fixture", monitored = true, qualityProfileId = Profile },

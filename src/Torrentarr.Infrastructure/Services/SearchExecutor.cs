@@ -316,6 +316,7 @@ public class SearchExecutor : ISearchExecutor
                             }
                             // Preserve replacement rows, but allow a proactive search-by-year cursor
                             // to move past this held item and visit disjoint work in other years.
+                            result.HeldSubmissions++;
                             if (Replacement(plan)) drained = false;
                             await history.RecordAsync(plan, "submission held", cycle, cancellationToken);
                             continue;
@@ -365,6 +366,7 @@ public class SearchExecutor : ISearchExecutor
 
                     RequireCurrentConfiguration();
                     bool triggered;
+                    var candidateRejected = false;
                     int? commandId = null;
                     long? submittedAt = null;
                     Func<Task>? finishSearchClaim = null;
@@ -380,7 +382,7 @@ public class SearchExecutor : ISearchExecutor
                                 skipBeforePost = !await PrepareAsync();
                                 return !skipBeforePost;
                             }
-                        : null, searchRecovery: () => recordSubmissionTiming = false);
+                        : null, searchRecovery: () => recordSubmissionTiming = false, candidateRejection: () => candidateRejected = true);
                         sonarrMayHaveDispatched = sonarrAdmission?.Claim != null;
                         triggered = isSonarr
                             ? await TriggerSonarrSearchAsync(instanceName, arrConfig, plan, cancellationToken)
@@ -401,7 +403,7 @@ public class SearchExecutor : ISearchExecutor
                         cancellationToken.ThrowIfCancellationRequested();
                         throw;
                     }
-                    catch (RadarrSearchSubmissionUnknownException ex) when (ex.PreviouslyHeld)
+                    catch (Exception ex) when (PreviouslyHeld(ex))
                     {
                         recordSubmissionTiming = false;
                         throw;
@@ -432,19 +434,21 @@ public class SearchExecutor : ISearchExecutor
                             }
                             if (progress != null)
                             {
-                                await finishSearchClaim!();
+                                if (!Replacement(plan)) await finishSearchClaim!();
                                 await progress.CommitAsync(cancellationToken);
                                 result.SearchedIds.AddRange(plan.Covered.Where(covered => covered.ArrId > 0).Select(covered => covered.ArrId));
                             }
                         }
+                        if (finishSearchClaim != null && Replacement(plan))
+                            SonarrSearchHolds.RetryCompletion.Defer(finishSearchClaim);
                         if (sonarrAdmission?.Claim != null && Replacement(plan))
                             SonarrSearchHolds.RetryCompletion.Defer(sonarrAdmission);
                         else
                             sonarrMayHaveDispatched = false;
                         if (_issues != null)
                         {
-                            await _issues.ResolveAsync(SearchIssue(instanceName, "submission", candidate.ArrId.ToString()), cancellationToken);
-                            await _issues.ResolveAsync(SearchIssue(instanceName, "progress", candidate.ArrId.ToString()), cancellationToken);
+                            await _issues.ResolveAsync(SearchIssue(instanceName, "submission", SearchSubject(plan)), cancellationToken);
+                            await _issues.ResolveAsync(SearchIssue(instanceName, "progress", SearchSubject(plan)), cancellationToken);
                         }
                     }
                     else
@@ -453,31 +457,48 @@ public class SearchExecutor : ISearchExecutor
                         drained = false;
                         result.Errors.Add(FailureObservation.Current?.Summary ?? "Search submission could not be confirmed.");
                         await history.RecordAsync(plan, "submission rejected", cycle, cancellationToken);
-                        if (_issues != null) await _issues.ReportAsync(SearchIssue(instanceName, "submission", candidate.ArrId.ToString()).WithFailure(FailureObservation.Current ?? FailureDiagnostics.Create("Arr", "search submission", "unknown")).WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; search API returned false; see structured dependency evidence when available."), cancellationToken);
+                        if (_issues != null) await _issues.ReportAsync(SearchIssue(instanceName, "submission", SearchSubject(plan)).WithFailure(FailureObservation.Current ?? FailureDiagnostics.Create("Arr", "search submission", "unknown")).WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; search API returned false; see structured dependency evidence when available."), cancellationToken);
+                        result.CandidateRejected = candidateRejected;
                         _logger.LogInformation("SearchExecutor: search not triggered for {Title}", candidate.Title);
+                        break;
                     }
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
                 catch (ConfigurationBusyException) { throw; }
                 catch (Exception ex)
                 {
-                    var previouslyHeld = ex is RadarrSearchSubmissionUnknownException { PreviouslyHeld: true };
+                    var previouslyHeld = PreviouslyHeld(ex);
                     if (!previouslyHeld)
                     {
                         submissionStopped = true;
                         drained = false;
+                        result.Errors.Add($"Failed to search {candidate.Title}: {DiagnosticText.Error(ex)}");
                     }
-                    _logger.LogError(ex, "SearchExecutor: error searching {Title}", candidate.Title);
-                    result.Errors.Add($"Failed to search {candidate.Title}: {DiagnosticText.Error(ex)}");
+                    else
+                    {
+                        result.HeldSubmissions++;
+                        if (Replacement(plan)) drained = false;
+                    }
+                    if (previouslyHeld)
+                        _logger.LogDebug("SearchExecutor: prior search remains held for {Title}", candidate.Title);
+                    else
+                        _logger.LogError(ex, "SearchExecutor: error searching {Title}", candidate.Title);
                     if (!commandAccepted)
-                        await history.RecordAsync(plan, "submission uncertain", cycle, cancellationToken);
+                        await history.RecordAsync(plan, previouslyHeld ? "submission held" : "submission uncertain", cycle, cancellationToken);
                     if (_issues != null)
                     {
-                        var issue = SearchIssue(instanceName, commandAccepted ? "progress" : "submission", candidate.ArrId.ToString())
+                        var issue = SearchIssue(instanceName, commandAccepted ? "progress" : "submission", SearchSubject(plan))
                             .WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; commandAccepted={commandAccepted}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; {DiagnosticText.Error(ex)}")
                             .WithFailure(ex, "Arr", "search");
                         if (ex is RadarrSearchSubmissionUnknownException)
                             issue = issue with { Remediation = "Verify Radarr command history. See the offline Radarr search holds instructions before allowing a retry." };
+                        else if (ex is OtherArrSearchHeldException heldSearch)
+                            issue = issue with
+                            {
+                                Remediation = heldSearch.Id != Guid.Empty
+                                    ? $"Verify the command in Arr before releasing hold {heldSearch.Id:D}. Stop all Torrentarr processes and use --other-arr-search-holds."
+                                    : "The saved hold could not be read. Preserve the database and verify the command before any manual search."
+                            };
                         else if (ex is SonarrSearchSubmissionUnknownException sonarrFailure)
                             issue = issue with
                             {
@@ -504,8 +525,8 @@ public class SearchExecutor : ISearchExecutor
         result.ItemsSearched = result.SearchedIds.Count;
         result.LoopCompleted = drained;
         result.OnlyRetryResolutionFailed = !drained && !submissionStopped;
-        _logger.LogInformation("Search cycle completed: {Commands} searches accepted, {Items} items searched, {Errors} errors, drained={Drained}",
-            result.SearchesTriggered, result.ItemsSearched, result.Errors.Count, result.LoopCompleted);
+        _logger.LogInformation("Search cycle completed: {Commands} searches accepted, {Items} items searched, {Errors} errors, {Held} previously held, drained={Drained}",
+            result.SearchesTriggered, result.ItemsSearched, result.Errors.Count, result.HeldSubmissions, result.LoopCompleted);
         return result;
     }
 
@@ -514,6 +535,20 @@ public class SearchExecutor : ISearchExecutor
         var ordered = candidates.OrderBy(candidate => candidate.Priority).ThenByDescending(candidate => candidate.IsTodaysRelease);
         return (settings.SearchInReverse ? ordered.ThenByDescending(candidate => candidate.Year ?? 0)
             : ordered.ThenBy(candidate => candidate.Year ?? 0)).ToList();
+    }
+
+    private static bool PreviouslyHeld(Exception ex) => ex is RadarrSearchSubmissionUnknownException { PreviouslyHeld: true }
+        or OtherArrSearchHeldException { PreviouslyHeld: true };
+
+    internal static string SearchSubject(SonarrSearchPlan plan)
+    {
+        var subject = plan.Command switch
+        {
+            "SeriesSearch" => $"series:{plan.Trigger.SeriesId}",
+            "SeasonSearch" => $"season:{plan.Trigger.SeriesId}:{plan.Trigger.SeasonNumber}",
+            _ => plan.Trigger.ArrId.ToString()
+        };
+        return SonarrSearchHolds.RetryCompletion.Subject is { } retry ? $"replacement:{retry}:{subject}" : subject;
     }
 
     private static bool Replacement(SonarrSearchPlan plan) =>
@@ -770,19 +805,22 @@ public class SearchExecutor : ISearchExecutor
                     return await RadarrSearchReceipt.SubmitAsync(_db, instanceName, arrConfig, radarrClient, candidate.ArrId, cancellationToken);
 
                 case LidarrClient lidarrClient:
-                    return await lidarrClient.SearchAlbumAsync(new List<int> { candidate.ArrId }, cancellationToken);
+                    return await OtherArrSearchReceipt.SubmitAsync(_db, instanceName, arrConfig, "AlbumSearch", candidate.ArrId,
+                        () => lidarrClient.SubmitAlbumSearchAsync([candidate.ArrId], cancellationToken), cancellationToken);
 
                 case ReadarrClient readarrClient when candidate.Type.Equals("Author", StringComparison.OrdinalIgnoreCase):
-                    return await readarrClient.SearchAuthorAsync(candidate.AuthorId ?? candidate.ArrId, cancellationToken);
+                    return await OtherArrSearchReceipt.SubmitAsync(_db, instanceName, arrConfig, "AuthorSearch", candidate.AuthorId ?? candidate.ArrId,
+                        () => readarrClient.SubmitAuthorSearchAsync(candidate.AuthorId ?? candidate.ArrId, cancellationToken), cancellationToken);
                 case ReadarrClient readarrClient:
-                    return await readarrClient.SearchBookAsync(new List<int> { candidate.ArrId }, cancellationToken);
+                    return await OtherArrSearchReceipt.SubmitAsync(_db, instanceName, arrConfig, "BookSearch", candidate.ArrId,
+                        () => readarrClient.SubmitBookSearchAsync([candidate.ArrId], cancellationToken), cancellationToken);
 
                 default:
                     return false;
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-        catch (RadarrSearchSubmissionUnknownException) { throw; }
+        catch (Exception ex) when (ex is ConfigurationBusyException or RadarrSearchSubmissionUnknownException or OtherArrSearchHeldException) { throw; }
         catch (Exception ex)
         {
             FailureObservation.Record(FailureDiagnostics.FromException(ex, "Arr", "search submission"));

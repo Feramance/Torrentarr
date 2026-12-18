@@ -91,7 +91,8 @@ public class SearchExecutorTests
         ], clock.Now.AddMinutes(2), default);
 
         result.SearchedIds.Should().Equal(2);
-        result.Errors.Should().ContainSingle().Which.Should().Contain("Verify Radarr command history");
+        result.Errors.Should().BeEmpty();
+        result.HeldSubmissions.Should().Be(1);
         result.BudgetExhausted.Should().BeFalse();
         result.LoopCompleted.Should().BeTrue();
         clock.Delays.Should().BeEmpty();
@@ -675,6 +676,57 @@ public class SearchExecutorTests
 
         result.SearchedIds.Should().ContainInOrder(1, 2);
         service.TriggeredCandidates.Select(c => c.Type).Should().OnlyContain(t => t == "Book");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HeldRadarrSearchAllowsProactiveTraversalButKeepsReplacement(bool replacement)
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        const string instance = "Radarr-held";
+        var config = new TorrentarrConfig();
+        var arr = new ArrInstanceConfig { Type = "radarr", URI = "http://localhost:7878", Category = "movies" };
+        config.ArrInstances[instance] = arr;
+        if (replacement)
+        {
+            db.SonarrSearchRetries.Add(new()
+            {
+                ArrInstance = instance,
+                DownloadId = "ABC",
+                ActionId = "prior",
+                Server = ArrActivityTracking.ServerKey(arr),
+                OwnerCategory = arr.Category,
+                CandidatesJson = """[{"ArrId":8,"Type":"Movie","Reason":"Retry"}]"""
+            });
+            await db.SaveChangesAsync();
+        }
+        var executor = new HoldingRadarrExecutor(config, db, new DatabaseRestartCoordinator());
+        if (replacement)
+        {
+            await SonarrRetryQueue.ExecuteAsync(db, executor, instance, NullLogger.Instance, default, arr);
+            (await db.SonarrSearchRetries.SingleAsync()).CandidatesJson.Should().Contain("8");
+        }
+        else
+        {
+            var held = await executor.ExecuteSearchesAsync(instance, [new() { ArrId = 8, Type = "Movie", Reason = "Missing" }]);
+            held.LoopCompleted.Should().BeTrue("the year cursor may advance past already-held work");
+            held.Errors.Should().BeEmpty();
+            held.HeldSubmissions.Should().Be(1);
+            held.ItemsSearched.Should().Be(0);
+        }
+    }
+
+    private sealed class HoldingRadarrExecutor(TorrentarrConfig config, TorrentarrDbContext db, DatabaseRestartCoordinator coordinator)
+        : SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator)
+    {
+        public override Task<int> GetActiveCommandCountAsync(string instance, CancellationToken ct = default)
+            => Task.FromResult(0);
+
+        protected override Task<bool> TriggerSearchForCandidateAsync(string instance, ArrInstanceConfig arr, SearchCandidate candidate,
+            bool useSeriesSearch, CancellationToken ct) => throw new Torrentarr.Infrastructure.ApiClients.Arr.RadarrSearchSubmissionUnknownException(previouslyHeld: true);
     }
 
     [Fact]

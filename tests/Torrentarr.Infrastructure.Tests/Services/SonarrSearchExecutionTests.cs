@@ -162,6 +162,65 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         remaining.Should().ContainSingle(c => c.ArrId == 2);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReplacementRejectionDefersOnlyItsActionButGlobalFailureStops(bool rejected)
+    {
+        foreach (var action in new[] { "a", "b" })
+            _db.SonarrSearchRetries.Add(new()
+            {
+                ArrInstance = "Sonarr-test",
+                DownloadId = "ABC",
+                ActionId = action,
+                Server = ArrActivityTracking.ServerKey(_arr),
+                OwnerCategory = _arr.Category,
+                CandidatesJson = action == "a" ? """[{"ArrId":1,"Reason":"Retry"}]""" : """[{"ArrId":2,"Reason":"Retry"}]""",
+                ConsecutiveFailures = 2
+            });
+        await _db.SaveChangesAsync();
+
+        var executor = new Mock<ISearchExecutor>();
+        List<int> attempts = [];
+        executor.Setup(e => e.ExecuteSearchesAsync("Sonarr-test", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string _, IEnumerable<SearchCandidate> candidates, CancellationToken _) =>
+            {
+                var id = candidates.Single().ArrId;
+                attempts.Add(id);
+                return id == 1
+                    ? new SearchResult { CandidateRejected = rejected, Errors = ["command refused"] }
+                    : new SearchResult { LoopCompleted = true };
+            });
+        var issues = new Mock<IOperationalIssueReporter>();
+        await SonarrRetryQueue.ExecuteAsync(_db, executor.Object, "Sonarr-test", NullLogger.Instance, default, _arr, issues.Object);
+
+        if (!rejected)
+        {
+            attempts.Should().Equal(1);
+            _db.SonarrSearchRetries.Should().HaveCount(2).And.OnlyContain(row => row.RetryAfterUnixSeconds == null);
+            return;
+        }
+
+        attempts.Should().Equal(1, 2);
+        var due = (await _db.SonarrSearchRetries.SingleAsync()).RetryAfterUnixSeconds;
+        due.Should().BeGreaterThan(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        issues.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement" && issue.SubjectId == "ABC/a"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement" && issue.SubjectId == "ABC/b"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.SubjectId == "ABC/a"), It.IsAny<CancellationToken>()), Times.Never);
+        await SonarrRetryQueue.ExecuteAsync(_db, executor.Object, "Sonarr-test", NullLogger.Instance, default, _arr, issues.Object);
+        attempts.Should().Equal(1, 2);
+    }
+
+    [Fact]
+    public void SyntheticSeasonIssuesHaveDistinctSeriesAndSeasonScopes()
+    {
+        static SonarrSearchPlan Season(int series, int season) =>
+            new(new SearchCandidate { SeriesId = series, SeasonNumber = season }, "SeasonSearch", [], 0, 0);
+        SearchExecutor.SearchSubject(Season(7, 1)).Should().Be("season:7:1");
+        SearchExecutor.SearchSubject(Season(7, 2)).Should().Be("season:7:2");
+        SearchExecutor.SearchSubject(Season(8, 1)).Should().Be("season:8:1");
+    }
+
     [Fact]
     public async Task RetryDeadline_IsForwardedAndPartialResultsRemainDurable()
     {

@@ -112,7 +112,7 @@ public partial class ArrImportService : IArrImportService
             var history = await ArrActivityCollector.ReadAsync(arr,
                 $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", cancellationToken);
             var matching = history.Where(item => ArrActivityCollector.PositiveImport(item, evidence)).ToArray();
-            var imported = matching.Length > 0 && await IsImportQueueClearAsync(arr, type, torrent.Hash, cancellationToken);
+            var imported = matching.Length > 0 && await IsImportQueueClearAsync(arr, torrent, cancellationToken);
             await ObserveAsync("history", category, torrent.Hash, true, cancellationToken);
             if (!imported) return false;
             if (receipt == null)
@@ -212,26 +212,10 @@ public partial class ArrImportService : IArrImportService
         return found;
     }
 
-    private static async Task<bool> IsImportQueueClearAsync(ArrInstanceConfig arr, string type, string hash, CancellationToken ct)
+    private async Task<bool> IsImportQueueClearAsync(ArrInstanceConfig arr, TorrentInfo torrent, CancellationToken ct)
     {
-        bool Matches(string? downloadId) => string.Equals(downloadId, hash, StringComparison.OrdinalIgnoreCase);
-        switch (type)
-        {
-            case "radarr":
-                using (var client = new RadarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify))
-                    return !(await client.GetAllQueueAsync(ct)).Any(q => Matches(q.DownloadId));
-            case "sonarr":
-                using (var client = new SonarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify))
-                    return !(await client.GetAllQueueAsync(ct)).Any(q => Matches(q.DownloadId));
-            case "lidarr":
-                using (var client = new LidarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify))
-                    return !(await client.GetAllQueueAsync(ct)).Any(q => Matches(q.DownloadId));
-            case "readarr":
-                using (var client = new ReadarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify))
-                    return !(await client.GetAllQueueAsync(ct)).Any(q => Matches(q.DownloadId));
-            default:
-                return false;
-        }
+        using var client = ArrImportClient.Create(arr);
+        return (await ReadOwnedImportQueueAsync(client, torrent, ct)).Count == 0;
     }
 
     public async Task MarkAsImportedAsync(string instanceId, string hash, IEnumerable<string> tags, CancellationToken cancellationToken = default)

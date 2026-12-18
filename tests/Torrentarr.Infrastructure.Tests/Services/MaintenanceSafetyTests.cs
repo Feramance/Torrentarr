@@ -525,6 +525,58 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
+    [InlineData(null, false)]
+    [InlineData(1L, false)]
+    [InlineData(2L, true)]
+    public async Task CompletionCleanupRequiresImportEvidenceForThisAddition(long? recordedAddedOn, bool remove)
+    {
+        var torrent = AddTorrent();
+        torrent.AddedOn = 2;
+        torrent.State = "uploading";
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = false, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", Imported = true, TorrentAddedOn = recordedAddedOn });
+        await _db.SaveChangesAsync();
+
+        var result = await _seeding.RemoveCompletedTorrentsAsync("movies");
+
+        result.Errors.Should().BeEmpty();
+        result.TorrentsRemoved.Should().Be(remove ? 1 : 0);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()),
+            remove ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(60, false)]
+    [InlineData(120, true)]
+    public async Task NativeSlowCleanupChecksEtaAfterProtectionRead(int renewedEta, bool remove)
+    {
+        var torrent = AddTorrent();
+        torrent.State = "downloading";
+        torrent.Progress = .5;
+        torrent.AmountLeft = 2;
+        torrent.LastActivity = 2;
+        torrent.Eta = 120;
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        int reads = 0;
+        var snapshot = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!;
+        snapshot.ClientInstanceId = torrent.ClientInstanceId;
+        _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (++reads >= 2) torrent.Eta = renewedEta;
+                return _torrents;
+            });
+
+        var result = await _deletion.RemoveSlowTorrentAsync(snapshot, 60);
+
+        result.Success.Should().Be(remove, result.Error);
+        if (!remove) result.Error.Should().Contain("no longer confirms slow-download removal");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()),
+            remove ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
     [InlineData(null)]
     [InlineData("parking")]
     [InlineData("rescue")]
@@ -533,7 +585,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var torrent = AddTorrent();
         torrent.State = "uploading";
         ClientConfig.CategorySeeding.Protection = new() { Enabled = false, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
-        _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", Imported = true });
+        _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", Imported = true, TorrentAddedOn = torrent.AddedOn });
         await _db.SaveChangesAsync();
 
         if (claim == "parking")

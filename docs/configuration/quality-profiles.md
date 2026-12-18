@@ -251,6 +251,8 @@ UseTempForMissing = true
 
 Enable temporary quality profile switching for missing media.
 
+Turning this off stops new temporary switches. At the next profile maintenance check, Torrentarr still attempts to restore recorded changes, even when the timeout is disabled. Restoration requires the same configured Arr endpoint and media identity, and will not overwrite a different profile selected outside Torrentarr. Older records without this identity, or records for an endpoint or media item that no longer matches, are kept for manual reconciliation.
+
 **When enabled:**
 
 1. Torrentarr detects missing album/movie/episode

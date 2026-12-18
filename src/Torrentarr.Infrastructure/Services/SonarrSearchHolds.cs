@@ -125,11 +125,26 @@ public static class SonarrSearchHolds
         private readonly RetryCompletion? _previous = Current.Value;
         private readonly List<Admission> _accepted = [];
 
-        internal RetryCompletion() => Current.Value = this;
+        private readonly List<Func<Task>> _receipts = [];
+        private readonly string? _subject;
+
+        internal RetryCompletion(string? subject = null)
+        {
+            _subject = subject;
+            Current.Value = this;
+        }
+
+        internal static string? Subject => Current.Value?._subject;
+        internal static void Defer(Func<Task> receipt) => Current.Value?._receipts.Add(receipt);
         internal static void Defer(Admission admission) => Current.Value?._accepted.Add(admission);
         internal async Task ReleaseRecordedAsync(TorrentarrDbContext db, ILogger logger)
         {
             foreach (var admission in _accepted) await TryReleaseAsync(db, admission, logger);
+            foreach (var receipt in _receipts)
+            {
+                try { await receipt(); }
+                catch (Exception ex) { logger.LogWarning(ex, "Saved replacement; accepted search receipt cleanup is pending"); }
+            }
         }
         public void Dispose() => Current.Value = _previous;
     }

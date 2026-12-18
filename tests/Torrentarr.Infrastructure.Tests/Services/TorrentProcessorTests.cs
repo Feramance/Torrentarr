@@ -440,6 +440,27 @@ public sealed class TorrentProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task LegacyImportedFlagIsNotReboundWhenAdditionIsFirstObserved()
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.Tagless = true;
+        config.ArrInstances["Radarr-Movies"] = new() { Category = "movies" };
+        var torrent = new TorrentInfo { Hash = "once", Category = "movies", ClientInstanceId = "qBit", AddedOn = 42, State = "checkingDL" };
+        _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "qBit", Category = "movies", ArrInstance = "Radarr-Movies", Imported = true });
+        await _db.SaveChangesAsync();
+        var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
+        RegisterTestClient(manager, "qBit", new StubQBittorrentClient(torrent));
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new());
+
+        await processor.ProcessTorrentAsync(torrent.Hash);
+
+        var stored = await _db.TorrentLibrary.AsNoTracking().SingleAsync();
+        stored.TorrentAddedOn.Should().Be(42);
+        stored.Imported.Should().BeFalse();
+    }
+
+    [Fact]
     public async Task SuccessfulSharedFilterRefreshAllowsSlowDownloadChecks()
     {
         var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
@@ -1909,7 +1930,7 @@ public sealed class TorrentProcessorTests : IDisposable
         for (var i = 0; i < 2; i++)
         {
             var task = (Task<bool>)method.Invoke(processor,
-                [client, torrent, true, CancellationToken.None, null, TorrentRemovalIntent.RejectedByAllowlist, null, false])!;
+                [client, torrent, true, CancellationToken.None, null, TorrentRemovalIntent.RejectedByAllowlist, null, false, null])!;
             (await task).Should().BeFalse();
         }
         deletion.Verify(x => x.RemoveTorrentForIntentAsync("qBit", torrent.Hash, true,
@@ -1949,7 +1970,7 @@ public sealed class TorrentProcessorTests : IDisposable
         var method = typeof(TorrentProcessor).GetMethod("DeleteTorrentFromClientAsync",
             BindingFlags.NonPublic | BindingFlags.Instance)!;
         var task = (Task<bool>)method.Invoke(processor,
-            [client, torrent, true, CancellationToken.None, null, TorrentRemovalIntent.StalledDownload, null, false])!;
+            [client, torrent, true, CancellationToken.None, null, TorrentRemovalIntent.StalledDownload, null, false, null])!;
         (await task).Should().BeTrue();
         deletion.VerifyAll();
     }

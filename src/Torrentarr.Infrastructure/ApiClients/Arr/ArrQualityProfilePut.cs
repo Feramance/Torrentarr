@@ -19,7 +19,7 @@ internal static class ArrQualityProfilePut
         string apiKey,
         string resourcePath,
         int qualityProfileId,
-        CancellationToken ct, int? expectedProfileId = null, bool singleSubmission = false)
+        CancellationToken ct, int? expectedProfileId = null, bool singleSubmission = false, Func<JObject, bool>? matchesMedia = null)
     {
         var get = new RestRequest(resourcePath, Method.Get);
         get.AddHeader("X-Api-Key", apiKey);
@@ -39,6 +39,7 @@ internal static class ArrQualityProfilePut
 
         // Recheck the same raw payload we will PUT, so a newly observed manual change is preserved.
         if (expectedProfileId.HasValue && resource.Value<int?>("qualityProfileId") != expectedProfileId) return false;
+        if (matchesMedia != null && !matchesMedia(resource)) return false;
         ApplyQualityProfileId(resource, qualityProfileId);
 
         var put = new RestRequest(resourcePath, Method.Put);

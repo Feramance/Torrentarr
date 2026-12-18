@@ -387,7 +387,8 @@ class ArrWorkerService : BackgroundService
         initialization.CancelAfter(WorkerLoopProgress.CycleTimeout);
         try
         {
-            await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), initialization.Token);
+            if (!_instanceConfig.SearchOnly)
+                await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), initialization.Token);
             await InitializeAsync(initialization.Token);
             _initialized = true;
         }
@@ -485,7 +486,7 @@ class ArrWorkerService : BackgroundService
             _runtimeMetrics.Torrent = new("Running", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Torrent.LastSuccess);
             try
             {
-                if (!await _connectivityService.IsConnectedAsync(cycle.Token))
+                if (!_instanceConfig.SearchOnly && !await _connectivityService.IsConnectedAsync(cycle.Token))
                 {
                     outcome = "waiting for connectivity";
                     await SleepLoopAsync("Torrent", "Waiting for connectivity", TimeSpan.FromSeconds(_config.Settings.NoInternetSleepTimer), cancellationToken);
@@ -495,6 +496,17 @@ class ArrWorkerService : BackgroundService
                 RequireCurrentConfiguration();
                 cycle.Token.ThrowIfCancellationRequested();
                 Interlocked.Exchange(ref _runtimeMetrics.TorrentRevision, _config.Revision);
+                if (_instanceConfig.SearchOnly)
+                {
+                    // RSS sync and refresh-download commands use the configured Arr only.
+                    await RunPeriodicCommandsAsync(cycle.Token);
+                    processing.Dispose();
+                    _consecutiveErrors = 0;
+                    outcome = "search only";
+                    scans.Reset();
+                    await SleepLoopAsync("Torrent", "Search only", PeriodicCommandDelay(scans.Delay), cancellationToken);
+                    continue;
+                }
                 await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), cycle.Token);
                 connectionRevision = _qbitManager.ConnectionRevision;
                 if (!_initialized || _initializedRevision != _config.GetComponentRevision(_context.InstanceName))
@@ -600,13 +612,14 @@ class ArrWorkerService : BackgroundService
             _runtimeMetrics.Search = new("Running", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Search.LastSuccess);
             try
             {
-                if (!_initialized)
+                if (!_instanceConfig.SearchOnly && !_initialized)
                 {
                     outcome = "initializing";
                     await SleepLoopAsync("Search", "Initializing", TimeSpan.FromSeconds(2), cancellationToken);
                     continue;
                 }
-                if (!await _connectivityService.IsConnectedAsync(cycle.Token))
+                // The local Arr and per-operation capacity checks decide search-only work.
+                if (!_instanceConfig.SearchOnly && !await _connectivityService.IsConnectedAsync(cycle.Token))
                 {
                     outcome = "waiting for connectivity";
                     await SleepLoopAsync("Search", "Waiting for connectivity", TimeSpan.FromSeconds(_config.Settings.NoInternetSleepTimer), cancellationToken);
@@ -846,7 +859,7 @@ class ArrWorkerService : BackgroundService
         using var scope = _serviceProvider.CreateScope();
         var syncService = scope.ServiceProvider.GetRequiredService<ArrSyncService>();
         var arrMediaService = scope.ServiceProvider.GetRequiredService<IArrMediaService>();
-        if (_instanceConfig.Search.UseTempForMissing && _instanceConfig.Search.TempProfileResetTimeoutMinutes > 0)
+        if (!_instanceConfig.Search.UseTempForMissing || _instanceConfig.Search.TempProfileResetTimeoutMinutes > 0)
         {
             try
             {
@@ -1024,8 +1037,9 @@ class ArrWorkerService : BackgroundService
 
     private async Task InitializeAsync(CancellationToken cancellationToken)
     {
-        _qbitSetupComplete = await EnsureQBitSetupAsync(cancellationToken);
-        if (_instanceConfig.Search.UseTempForMissing && _instanceConfig.Search.ForceResetTempProfiles)
+        if (!_instanceConfig.SearchOnly)
+            _qbitSetupComplete = await EnsureQBitSetupAsync(cancellationToken);
+        if (!_instanceConfig.Search.UseTempForMissing || _instanceConfig.Search.ForceResetTempProfiles)
         {
             using var scope = _serviceProvider.CreateScope();
             try

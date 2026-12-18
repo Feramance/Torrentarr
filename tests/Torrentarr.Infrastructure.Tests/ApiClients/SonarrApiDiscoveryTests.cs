@@ -243,9 +243,11 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Worker_RestoresExpiredProfilesWithoutScheduledSearch(bool processingOnly)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task Worker_RestoresExpiredOrDisabledProfilesWithoutScheduledSearch(bool processingOnly, bool disabled)
     {
         _seriesProfile = 2;
         _queueJson = """{"records":[]}""";
@@ -260,8 +262,8 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             ReSearch = true
         };
         arr.Search.SearchMissing = false;
-        arr.Search.UseTempForMissing = true;
-        arr.Search.TempProfileResetTimeoutMinutes = 1;
+        arr.Search.UseTempForMissing = !disabled;
+        arr.Search.TempProfileResetTimeoutMinutes = disabled ? 0 : 1;
         cfg.ArrInstances["Sonarr-test"] = arr;
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
@@ -270,6 +272,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             ArrInstance = "Sonarr-test",
             ArrId = 7,
             OriginalProfileId = 9,
+            ProfileRecoveryBinding = QualityProfileSwitcherService.BindingPrefix(arr) + "7",
             CurrentProfileId = 2,
             LastProfileSwitchTime = DateTime.UtcNow.AddMinutes(-2)
         });
@@ -1388,6 +1391,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                 : relative.EndsWith("/series/1") || relative.EndsWith("/series/7") ? JsonConvert.SerializeObject(new
                 {
                     id = relative.EndsWith("/series/1") ? 1 : 7,
+                    tvdbId = relative.EndsWith("/series/1") ? 1 : 7,
                     qualityProfileId = _seriesProfile,
                     tags = new[] { 7 },
                     seasons = new[] { new { seasonNumber = 0, monitored = _specialsSeasonMonitored }, new { seasonNumber = 1, monitored = true }, new { seasonNumber = 2, monitored = true } }

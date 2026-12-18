@@ -1040,7 +1040,8 @@ public class SeedingService : ISeedingService
                     continue;
                 }
 
-                var imported = entry?.Imported == true && entry.AutoDeletePendingAddedOn == null;
+                var imported = entry?.Imported == true && entry.AutoDeletePendingAddedOn == null
+                    && torrent.AddedOn > 0 && entry.TorrentAddedOn == torrent.AddedOn;
                 var current = (await client.GetTorrentsAsync(cancellationToken: cancellationToken))
                     .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
                 if (current != null) current.ClientInstanceId = instanceName;

@@ -87,7 +87,7 @@ public class ArrSyncService
             // policy cannot leave stale priorities and counts in a dormant catalog.
             if (!arrConfig.Search.SearchMissing || ConfiguredRequestProviders(arrConfig) == (false, false))
                 await ClearRequestFlagsAsync(instanceName, arrConfig, ct);
-            if (_imports != null)
+            if (!arrConfig.SearchOnly && _imports != null)
             {
                 await _imports.ReconcileImportRescuesAsync(arrConfig.Category, ct);
                 await _imports.ReconcileFailedTorrentMovesAsync(arrConfig.Category, ct);

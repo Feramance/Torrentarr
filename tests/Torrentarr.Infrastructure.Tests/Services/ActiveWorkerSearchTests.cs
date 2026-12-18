@@ -15,6 +15,78 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public class ActiveWorkerSearchTests
 {
     [Fact]
+    public async Task SearchOnlyWorkerReadsLocalArrAndSearchesWithoutConnectivityGate()
+    {
+        var socket = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        socket.Start();
+        var port = ((System.Net.IPEndPoint)socket.LocalEndpoint).Port;
+        socket.Stop();
+        using var listener = new System.Net.HttpListener();
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            Type = "radarr",
+            URI = $"http://127.0.0.1:{port}",
+            Category = "movies",
+            SearchOnly = true,
+            RssSyncTimer = 0,
+            RefreshDownloadsTimer = 0,
+            Search = new() { SearchMissing = true }
+        };
+        listener.Prefixes.Add(instance.URI + "/");
+        listener.Start();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var reads = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var server = Respond();
+        using var harness = new Harness(instance, skipSync: false);
+        var config = harness.Provider.GetRequiredService<TorrentarrConfig>();
+        config.QBitInstances.Clear();
+        var probe = new Mock<IConnectivityService>();
+        probe.Setup(p => p.IsConnectedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        var searched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                searched.TrySetResult();
+                return new SearchResult { LoopCompleted = false };
+            });
+        using var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
+        using var worker = new ArrWorkerService(NullLogger<ArrWorkerService>.Instance, config, instance,
+            new WorkerContext { InstanceName = "Radarr" }, harness.Provider, manager, probe.Object, new SearchYearCursor(), harness.Metrics);
+        try
+        {
+            await worker.StartAsync(deadline.Token);
+            await searched.Task.WaitAsync(deadline.Token);
+            reads.Should().Contain("/api/v3/movie").And.Contain("/api/v3/qualityprofile");
+            manager.GetAllClients().Should().BeEmpty();
+            probe.Verify(p => p.IsConnectedAsync(It.IsAny<CancellationToken>()), Times.Never);
+            Mock.Get(harness.Provider.GetRequiredService<ITorrentProcessor>()).VerifyNoOtherCalls();
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+            deadline.Cancel();
+            await server;
+        }
+
+        async Task Respond()
+        {
+            try
+            {
+                while (!deadline.IsCancellationRequested)
+                {
+                    var request = await listener.GetContextAsync().WaitAsync(deadline.Token);
+                    var path = request.Request.Url!.AbsolutePath;
+                    reads.Add(path);
+                    request.Response.ContentType = "application/json";
+                    request.Response.Close(System.Text.Encoding.UTF8.GetBytes(path == "/api/v3/queue" ? """{"totalRecords":0}""" : "[]"), true);
+                }
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+        }
+    }
+
+    [Fact]
     public async Task UnavailableTorrentCycle_WaitsWithoutAdvancingLastSuccess()
     {
         var instance = new ArrInstanceConfig { Managed = true, URI = "http://fixture", Category = "movies", RssSyncTimer = 0, RefreshDownloadsTimer = 0 };

@@ -349,10 +349,11 @@ public partial class SonarrClient : IArrActivityClient
     /// <summary>
     /// Update series quality profile, preserving unmapped fields via a raw JSON round-trip.
     /// </summary>
-    public async Task<bool> UpdateSeriesQualityProfileAsync(int seriesId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null)
+    public async Task<bool> UpdateSeriesQualityProfileAsync(int seriesId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null, string? expectedMedia = null)
     {
         var request = await CreateRequestAsync($"series/{seriesId}", Method.Get, ct);
-        return await ArrQualityProfilePut.UpdateAsync(_client, _apiKey, request.Resource, qualityProfileId, ct, expectedProfileId);
+        return await ArrQualityProfilePut.UpdateAsync(_client, _apiKey, request.Resource, qualityProfileId, ct, expectedProfileId, singleSubmission: expectedMedia != null, matchesMedia: expectedMedia == null ? null : resource => resource.Value<int?>("id") == seriesId
+            && resource.Value<int?>("tvdbId")?.ToString(System.Globalization.CultureInfo.InvariantCulture) == expectedMedia);
     }
 
     /// <summary>

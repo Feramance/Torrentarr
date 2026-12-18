@@ -17,8 +17,18 @@ internal static class FreeSpacePauseGuard
 
     internal static bool IsOwnedOrMarked(TorrentarrDbContext db, TorrentInfo torrent, PauseOwnership? claim = null) =>
         TorrentTags.Has(torrent.Tags, TorrentTags.FreeSpacePaused) || (claim ?? Read(db, torrent)).Owned
-        || db.TorrentLibrary.AsNoTracking().Any(row => row.QbitInstance == torrent.ClientInstanceId
-            && row.Hash == torrent.Hash && row.FreeSpacePaused);
+        || IsTaglessMarked(db, torrent);
+
+    internal static bool IsTaglessMarked(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        var marked = db.TorrentLibrary.AsNoTracking().Any(row => row.QbitInstance == torrent.ClientInstanceId
+            && row.Hash == torrent.Hash && row.FreeSpacePaused
+            && (torrent.AddedOn <= 0 || !row.TorrentAddedOn.HasValue || row.TorrentAddedOn <= 0
+                || row.TorrentAddedOn == torrent.AddedOn));
+        if (!marked || torrent.AddedOn <= 0) return marked;
+        var claim = MaintenancePersistence.Read<PauseOwnership>(db, Key(torrent));
+        return claim.AddedOn <= 0 || claim.AddedOn == torrent.AddedOn;
+    }
 
     // The full stall window starts when the client confirms the download is active again.
     internal static bool StallObservationIsCurrent(TorrentInfo inspected, PauseOwnership claim, int scanInterval, int stalledDelay) =>

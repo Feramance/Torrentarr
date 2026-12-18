@@ -1,0 +1,118 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using RestSharp;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
+
+namespace Torrentarr.Infrastructure.Services;
+
+// Lidarr and Readarr don't have a verified exact command-recovery marker. Only the
+// direct positive command ID is proof; an unmatched, interrupted POST stays held.
+public static class OtherArrSearchReceipt
+{
+    private const string Prefix = "OTHER-ARR-SEARCH|";
+    public sealed record Hold(Guid Id, string Instance, string Command, int MediaId, int? AcceptedId = null, long? SubmittedAt = null);
+
+    internal static async Task<bool> SubmitAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig config,
+        string command, int mediaId, Func<Task<RestResponse>> submit, CancellationToken ct)
+    {
+        if (mediaId <= 0) return false;
+        var endpoint = RadarrSearchReceipt.CanonicalEndpoint(config.URI);
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint)));
+        var key = $"{Prefix}{hash}|{command}|{mediaId}";
+        var claim = new Hold(Guid.NewGuid(), instance, command, mediaId, SubmittedAt: DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var data = JsonSerializer.Serialize(claim);
+        var owns = await SqliteWriteRetry.RunAsync(db, "claim Arr search", token =>
+            db.Database.ExecuteSqlInterpolatedAsync(
+                $"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {data}) ON CONFLICT(Key) DO NOTHING", token), ct) == 1;
+        if (!owns)
+        {
+            ArrActivityTracking.RecordSearchRecovery();
+            var existing = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
+                .Select(row => row.Data).SingleOrDefaultAsync(ct);
+            var prior = Read(existing);
+            if (prior?.AcceptedId is not > 0 || prior.Command != command || prior.MediaId != mediaId
+                || !StringComparer.OrdinalIgnoreCase.Equals(prior.Instance, instance))
+                throw new OtherArrSearchHeldException(prior?.Id ?? Guid.Empty, previouslyHeld: true);
+            await ArrActivityTracking.RecordObservedCommandAsync(prior.AcceptedId.Value, prior.SubmittedAt, ct);
+            ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.FinishClaimAsync(db, key, existing!, null));
+            return true;
+        }
+
+        RestResponse response;
+        try { response = await submit(); }
+        catch (MutationNotDispatchedException)
+        {
+            await MaintenancePersistence.FinishClaimAsync(db, key, data, null);
+            throw;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            throw new OtherArrSearchHeldException(claim.Id);
+        }
+
+        if ((int)response.StatusCode is 400 or 401 or 403 or 404 or 422)
+        {
+            await MaintenancePersistence.FinishClaimAsync(db, key, data, null);
+            return false;
+        }
+
+        var commandId = ReadCommandId(response.Content);
+        if (!response.IsSuccessful || commandId <= 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw new OtherArrSearchHeldException(claim.Id);
+        }
+
+        var accepted = JsonSerializer.Serialize(claim with { AcceptedId = commandId });
+        if (!await MaintenancePersistence.FinishClaimAsync(db, key, data, accepted))
+            throw new OtherArrSearchHeldException(claim.Id);
+        await ArrActivityTracking.RecordObservedCommandAsync(commandId, claim.SubmittedAt, ConfigMutationGuard.DispatchedActionToken(ct));
+        ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.FinishClaimAsync(db, key, accepted, null));
+        return true;
+    }
+
+    private static int ReadCommandId(string? content)
+    {
+        try
+        {
+            using var json = JsonDocument.Parse(content ?? "");
+            return json.RootElement.ValueKind == JsonValueKind.Object
+                && json.RootElement.TryGetProperty("id", out var id)
+                && id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out var value) ? value : 0;
+        }
+        catch (JsonException) { return 0; }
+    }
+
+    private static Hold? Read(string? data)
+    {
+        try { return data == null ? null : JsonSerializer.Deserialize<Hold>(data); }
+        catch (JsonException) { return null; }
+    }
+
+    public static async Task<Hold[]> ListOfflineAsync(TorrentarrDbContext db) =>
+        (await ReadOfflineAsync(db)).Select(row => row.Hold).ToArray();
+
+    public static async Task<bool> ReleaseOfflineAsync(TorrentarrDbContext db, Guid id)
+    {
+        var matches = (await ReadOfflineAsync(db)).Where(row => row.Hold.Id == id).Take(2).ToArray();
+        return matches is [var match] && await MaintenancePersistence.FinishClaimAsync(db, match.Key, match.Data, null);
+    }
+
+    private static async Task<(string Key, string Data, Hold Hold)[]> ReadOfflineAsync(TorrentarrDbContext db) =>
+        (await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(Prefix))
+            .Select(row => new { row.Key, row.Data }).ToListAsync())
+        .Select(row => (row.Key, row.Data, Hold: Read(row.Data)))
+        .Where(row => row.Hold is { AcceptedId: null } hold && hold.Id != Guid.Empty)
+        .Select(row => (row.Key, row.Data, row.Hold!)).ToArray();
+}
+
+internal sealed class OtherArrSearchHeldException(Guid id, bool previouslyHeld = false) : IOException(
+    "The Arr search may have been accepted. Automatic replay is held until the command is verified.")
+{
+    internal Guid Id { get; } = id;
+    internal bool PreviouslyHeld { get; } = previouslyHeld;
+}
