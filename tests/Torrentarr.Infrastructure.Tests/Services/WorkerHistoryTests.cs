@@ -3,6 +3,7 @@ using System.Text.Json;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json.Linq;
@@ -34,6 +35,71 @@ public sealed class WorkerHistoryTests : IDisposable
     private IDisposable Begin(string instance = "Radarr-one", string loop = "search") =>
         WorkerHistory.Begin(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, instance, loop, _arr);
     public void Dispose() { _services.Dispose(); _connection.Dispose(); }
+
+    [Fact]
+    public async Task WorkerHistoryRetriesRealSqliteContentionWithoutRepeatingTheArrRequest()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-worker-history-");
+        try
+        {
+            var connectionString = $"Data Source={Path.Combine(directory.FullName, "state.db")};Pooling=False";
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connectionString).Options;
+            using var lidarr = new TorrentarrDbContext(options);
+            lidarr.Database.EnsureCreated();
+            using var writer = lidarr.Database.BeginTransaction();
+            lidarr.WorkerHistory.Add(new() { Instance = "Lidarr", Type = "search", Outcome = "submitted" });
+            await lidarr.SaveChangesAsync();
+
+            var contention = new ReleaseOnBusy(() => writer.Commit());
+            using var services = new ServiceCollection()
+                .AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connectionString).AddInterceptors(contention))
+                .BuildServiceProvider();
+            var log = new ActivityLogger<WorkerHistoryTests>();
+            var calls = 0;
+            using (WorkerHistory.Begin(services.GetRequiredService<IServiceScopeFactory>(), log, "Radarr", "search", _arr))
+            {
+                var response = await WorkerHistory.ExecuteAsync(new RestRequest("/api/v3/command", Method.Post)
+                    .AddJsonBody(new { name = "MoviesSearch", movieIds = new[] { 42 } }), () =>
+                    {
+                        calls++;
+                        return Task.FromResult(new RestResponse
+                        {
+                            IsSuccessStatusCode = true,
+                            StatusCode = HttpStatusCode.Accepted,
+                            Content = """{"id":42}""",
+                            ResponseStatus = ResponseStatus.Completed
+                        });
+                    });
+                response.IsSuccessful.Should().BeTrue();
+            }
+
+            calls.Should().Be(1);
+            contention.Errors.Should().Be(1);
+            log.Messages.Should().ContainSingle(m => m.Contains("SQLite write recovered after contention")
+                && m.Contains("operation=save worker history") && m.Contains("instance=Radarr")
+                && m.Contains("attempts=2") && m.Contains("sqlite=5/"));
+            using var verify = new TorrentarrDbContext(options);
+            var rows = await verify.WorkerHistory.OrderBy(x => x.Id).ToListAsync();
+            rows.Select(x => x.Instance).Should().Equal("Lidarr", "Radarr");
+            rows[1].CommandId.Should().Be(42);
+            rows[1].Outcome.Should().Be("submitted");
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    private sealed class ReleaseOnBusy(Action release) : DbCommandInterceptor
+    {
+        internal int Errors { get; private set; }
+
+        public override Task CommandFailedAsync(System.Data.Common.DbCommand command, CommandErrorEventData eventData,
+            CancellationToken cancellationToken = default)
+        {
+            if (eventData.Exception is SqliteException { SqliteErrorCode: 5 }
+                && command.CommandText.Contains("INSERT INTO \"torrentarr_worker_history\"", StringComparison.Ordinal)
+                && Errors++ == 0) release();
+            return Task.CompletedTask;
+        }
+    }
 
     [Fact]
     public async Task RecordingFollowsAsyncWorkerIdentityAndKeepsLoopsIndependent()
@@ -161,6 +227,20 @@ public sealed class WorkerHistoryTests : IDisposable
         details["failure"]!["RetryAt"].Should().NotBeNull();
         entry.Details.Should().NotContain("secret");
         observation.Failure!.Cause.Should().Be("rate-limit");
+    }
+
+    [Fact]
+    public async Task RevisionCancelledReadDoesNotRecordDependencyFailure()
+    {
+        using var observation = FailureObservation.Begin();
+        using var cycle = new CancellationTokenSource();
+        using var dispatch = ConfigMutationGuard.PreserveDispatchedActions(cycle.Token, default);
+        await WorkerHistory.ExecuteAsync(new RestRequest("/api/v3/queue", Method.Get), () =>
+        {
+            cycle.Cancel();
+            return Task.FromResult(new RestResponse { ResponseStatus = ResponseStatus.Aborted });
+        }, ct: cycle.Token);
+        observation.Failure.Should().BeNull();
     }
 
     [Fact]

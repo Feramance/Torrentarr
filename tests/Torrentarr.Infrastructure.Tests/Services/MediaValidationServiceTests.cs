@@ -17,6 +17,72 @@ public class MediaValidationServiceTests : IDisposable
 
     public void Dispose() => Directory.Delete(_probeDirectory, recursive: true);
 
+    [Theory]
+    [InlineData("accepted")]
+    [InlineData("missing")]
+    [InlineData("duplicate")]
+    [InlineData("invalid-version")]
+    [InlineData("cancelled")]
+    public async Task ProbeArchiveKeepsInstalledBinaryUntilVerificationSucceeds(string outcome)
+    {
+        var root = Directory.CreateTempSubdirectory("torrentarr-ffprobe-stage-");
+        try
+        {
+            var name = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
+            var destination = Path.Combine(root.FullName, name);
+            await File.WriteAllTextAsync(destination, "previous");
+            using var zip = new MemoryStream();
+            using (var archive = new System.IO.Compression.ZipArchive(zip, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+            {
+                foreach (var file in outcome == "duplicate" ? new[] { name, "second/" + name }
+                    : new[] { outcome == "missing" ? "README.txt" : name })
+                {
+                    using var writer = new StreamWriter(archive.CreateEntry(file).Open());
+                    writer.Write("candidate");
+                }
+            }
+            zip.Position = 0;
+            using var read = new System.IO.Compression.ZipArchive(zip);
+            using var cancelled = new CancellationTokenSource();
+            var checks = 0;
+            async Task Verify(string staged, CancellationToken token)
+            {
+                checks++;
+                (await File.ReadAllTextAsync(destination, token)).Should().Be("previous");
+                (await File.ReadAllTextAsync(staged, token)).Should().Be("candidate");
+                if (outcome == "invalid-version") throw new IOException("invalid staged probe");
+                if (outcome == "cancelled") await cancelled.CancelAsync();
+            }
+            var install = () => MediaValidationService.InstallProbeArchiveAsync(read, destination, Verify, cancelled.Token);
+            if (outcome == "accepted") await install();
+            else if (outcome == "cancelled") await Assert.ThrowsAnyAsync<OperationCanceledException>(install);
+            else await Assert.ThrowsAnyAsync<Exception>(install);
+            checks.Should().Be(outcome is "missing" or "duplicate" ? 0 : 1);
+            (await File.ReadAllTextAsync(destination)).Should().Be(outcome == "accepted" ? "candidate" : "previous");
+            root.GetFiles().Select(file => file.Name).Should().Equal(name);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [SkippableTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StagedProbeMustReportItsVersion(bool accepted)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Skip.If(true, "Uses a temporary POSIX fixture executable.");
+            return;
+        }
+        var staged = Path.Combine(_probeDirectory, "staged-probe");
+        var output = accepted ? "ffprobe version fixture" : "not ffprobe";
+        await File.WriteAllTextAsync(staged, $"#!/bin/sh\n[ \"$1\" = '-version' ] || exit 1\nprintf '%s\\n' '{output}'\n");
+        File.SetUnixFileMode(staged, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var verify = () => MediaValidationService.VerifyProbeAsync(staged, default);
+        if (accepted) await verify();
+        else await Assert.ThrowsAsync<IOException>(verify);
+    }
+
     [Fact]
     public async Task ValidateFileAsync_MissingFFprobe_TreatsFileAsValid()
     {
@@ -104,6 +170,39 @@ public class MediaValidationServiceTests : IDisposable
         var result = await CreateService().ValidateFileAsync(media);
         result.IsValid.Should().BeFalse();
         result.Failure!.Cause.Should().Be(cause);
+    }
+
+    [SkippableFact]
+    public async Task InstalledProbeReadsGeneratedAudioAndRejectsADifferentCorruptFile()
+    {
+        var executable = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
+        var installed = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(directory => Path.Combine(directory, executable)).FirstOrDefault(File.Exists);
+        Skip.If(OperatingSystem.IsWindows() || installed == null, "Needs a host ffprobe on PATH and POSIX symlink support");
+
+        File.CreateSymbolicLink(Path.Combine(_probeDirectory, executable), Path.GetFullPath(installed!));
+        var audio = Path.Combine(_probeDirectory, "silence.wav");
+        const int sampleRate = 8000, bytes = sampleRate * 2;
+        using (var wave = new BinaryWriter(File.Create(audio)))
+        {
+            wave.Write("RIFF"u8); wave.Write(36 + bytes); wave.Write("WAVEfmt "u8);
+            wave.Write(16); wave.Write((short)1); wave.Write((short)1);
+            wave.Write(sampleRate); wave.Write(sampleRate * 2); wave.Write((short)2); wave.Write((short)16);
+            wave.Write("data"u8); wave.Write(bytes); wave.Write(new byte[bytes]);
+        }
+        var corrupt = Path.Combine(_probeDirectory, "corrupt.wav");
+        await File.WriteAllTextAsync(corrupt, "not audio");
+        var service = CreateService();
+
+        var valid = await service.ValidateFileAsync(audio);
+        valid.IsValid.Should().BeTrue();
+        valid.IsMediaFile.Should().BeTrue();
+        valid.Format.Should().Be("wav");
+        valid.Duration.Should().Be(TimeSpan.FromSeconds(1));
+        valid.Codec.Should().Be("pcm_s16le");
+        var rejected = await service.ValidateFileAsync(corrupt);
+        rejected.IsValid.Should().BeFalse();
+        rejected.Failure!.Cause.Should().Be("media-rejected");
     }
 
     [Fact]

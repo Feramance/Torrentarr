@@ -11,6 +11,5 @@ public interface IImportPathTracker
     void Clear();
     void InvalidateTorrent(string instanceId, string hash);
     void MarkScanned(string instanceId, string normalizedPath, string hash, DateTimeOffset? submittedAt = null);
-    void RemoveEmptyPathsUnder(string completedFolderRoot);
-    void ClearIfFolderEmpty(string completedFolderRoot);
+    void PruneMissingPathsUnder(string root);
 }

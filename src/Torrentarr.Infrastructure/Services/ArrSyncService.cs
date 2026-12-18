@@ -32,6 +32,7 @@ public class ArrSyncService
     private readonly ISafeDeletionService? _deletion;
     private readonly IOperationalIssueReporter? _issues;
     private readonly IArrImportService? _imports;
+    private readonly LidarrProfileTransitions? _lidarrTransitions;
 
     public ArrSyncService(ILogger<ArrSyncService> logger, TorrentarrConfig config,
         TorrentarrDbContext db, DatabaseRestartCoordinator restartCoordinator)
@@ -42,7 +43,8 @@ public class ArrSyncService
         TorrentarrConfig config,
         TorrentarrDbContext db,
         DatabaseRestartCoordinator restartCoordinator,
-        ITorrentClientRegistry? torrents, ISafeDeletionService? deletion, IOperationalIssueReporter? issues = null, IArrImportService? imports = null)
+        ITorrentClientRegistry? torrents, ISafeDeletionService? deletion, IOperationalIssueReporter? issues = null, IArrImportService? imports = null,
+        LidarrProfileTransitions? lidarrTransitions = null)
     {
         _logger = logger;
         _config = config;
@@ -52,6 +54,7 @@ public class ArrSyncService
         _deletion = deletion;
         _issues = issues;
         _imports = imports;
+        _lidarrTransitions = lidarrTransitions;
     }
 
     public async Task SyncAsync(string instanceName, CancellationToken ct = default)
@@ -80,6 +83,10 @@ public class ArrSyncService
 
         try
         {
+            // Sync still runs when no missing search is in progress, so a stopped request
+            // policy cannot leave stale priorities and counts in a dormant catalog.
+            if (!arrConfig.Search.SearchMissing || ConfiguredRequestProviders(arrConfig) == (false, false))
+                await ClearRequestFlagsAsync(instanceName, arrConfig, ct);
             if (_imports != null)
             {
                 await _imports.ReconcileImportRescuesAsync(arrConfig.Category, ct);
@@ -697,135 +704,179 @@ public class ArrSyncService
 
     internal async Task MarkRequestsAsync(string instanceName, HttpClient? requestHttp, CancellationToken ct)
     {
+        using var configuration = _config.BeginOperation();
         using var logScope = _logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instanceName });
-        _logger.LogInformation("Evaluating request marking for {Instance}", instanceName);
-        if (!_config.ArrInstances.TryGetValue(instanceName, out var arrConfig))
-            return;
+        if (!_config.ArrInstances.TryGetValue(instanceName, out var arr)) return;
+        var isMovie = arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase);
+        if (!isMovie && !arr.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase)) return;
 
-        if (!arrConfig.Search.SearchMissing)
+        var (useOmbi, useSeerr) = ConfiguredRequestProviders(arr);
+        if (!arr.Search.SearchMissing || !useOmbi && !useSeerr)
         {
-            _logger.LogInformation("Request marking skipped for {Instance}: SearchMissing is disabled", instanceName);
-            return; // qBitrr run_request_search requires search_missing
-        }
-
-        if (arrConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)
-            || arrConfig.Type.Equals("readarr", StringComparison.OrdinalIgnoreCase))
-        {
-            _logger.LogInformation("Request marking skipped for {Instance}: providers do not support {Type}", instanceName, arrConfig.Type);
-            return; // Ombi/Overseerr do not support Lidarr/Readarr
-        }
-
-        var ombi = arrConfig.Search.Ombi;
-        var overseerr = arrConfig.Search.Overseerr;
-        bool useOmbi = ombi?.SearchOmbiRequests == true
-            && !string.IsNullOrEmpty(ombi.OmbiURI) && ombi.OmbiURI != "CHANGE_ME"
-            && !string.IsNullOrEmpty(ombi.OmbiAPIKey) && ombi.OmbiAPIKey != "CHANGE_ME";
-        bool useOverseerr = overseerr?.SearchOverseerrRequests == true
-            && !string.IsNullOrEmpty(overseerr.OverseerrURI) && overseerr.OverseerrURI != "CHANGE_ME"
-            && !string.IsNullOrEmpty(overseerr.OverseerrAPIKey) && overseerr.OverseerrAPIKey != "CHANGE_ME";
-
-        if (!useOmbi && !useOverseerr)
-        {
-            _logger.LogInformation("Request marking skipped for {Instance}: no enabled, configured request provider", instanceName);
+            await ClearRequestFlagsAsync(instanceName, arr, ct);
             return;
         }
 
-        var requestTmdbIds = new HashSet<int>();
-        var requestTvdbIds = new HashSet<int>();
+        var ombi = arr.Search.Ombi!;
+        var seerr = arr.Search.Overseerr!;
+        var ombiId = useOmbi ? RequestProviderEvidence.Identity(arr, "ombi", ombi.OmbiURI, ombi.OmbiAPIKey,
+            ombi.ApprovedOnly, ombi.SkipTLSVerify) : null;
+        var seerrId = useSeerr ? RequestProviderEvidence.Identity(arr, "seerr", seerr.OverseerrURI, seerr.OverseerrAPIKey,
+            seerr.ApprovedOnly, seerr.SkipTLSVerify, seerr.Is4K) : null;
 
-        var ombiHttp = requestHttp ?? (ombi?.SkipTLSVerify == true ? _skipTlsHttpClient : _sharedHttpClient);
-
-        if (useOmbi)
+        async Task<RequestProviderEvidence.Source?> PollAsync(string provider, string? identity,
+            Func<Task<HashSet<RequestProviderEvidence.Item>>> read)
         {
+            if (identity == null) return null;
             try
             {
-                var isMovie = arrConfig.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase);
-                var endpoint = isMovie ? "/api/v1/Request/movie" : "/api/v1/Request/tvlite";
-                using var req = new HttpRequestMessage(HttpMethod.Get, $"{ombi!.OmbiURI.TrimEnd('/')}{endpoint}");
-                req.Headers.Add("ApiKey", ombi.OmbiAPIKey);
-                using var resp = await ombiHttp.SendAsync(req, ct);
-                resp.EnsureSuccessStatusCode();
-                var requests = JArray.Parse(await resp.Content.ReadAsStringAsync(ct));
-                var ids = isMovie ? requestTmdbIds : requestTvdbIds;
-                foreach (var entry in requests)
-                {
-                    if (entry is not JObject request)
-                        throw new Newtonsoft.Json.JsonException("Ombi response contains an invalid request.");
-                    var eligible = isMovie
-                        ? IsEligibleOmbiRequest(request, ombi.ApprovedOnly)
-                        : (request["childRequests"] as JArray)?.OfType<JObject>()
-                            .Any(child => IsEligibleOmbiRequest(child, ombi.ApprovedOnly)) == true;
-                    var id = request[isMovie ? "theMovieDbId" : "tvDbId"]?.ToObject<int?>() ?? 0;
-                    if (eligible && id > 0)
-                        ids.Add(id);
-                }
+                var items = await read();
+                if (items.Count > 100_000) throw new InvalidDataException("Request snapshot exceeds the supported size.");
+                return new(identity, items);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "ArrSyncService: failed to fetch Ombi requests for {Name}", instanceName);
-                return;
+                _logger.LogWarning(ex, "Unable to verify {Provider} requests for {Instance}; keeping matching prior evidence", provider, instanceName);
+                return null;
             }
         }
 
-        if (useOverseerr)
+        var ombiNow = await PollAsync("Ombi", ombiId, () => FetchOmbiRequestsAsync(ombi, isMovie,
+            requestHttp ?? (ombi.SkipTLSVerify ? _skipTlsHttpClient : _sharedHttpClient), ct));
+        var seerrNow = await PollAsync("Seerr", seerrId, async () =>
         {
-            try
-            {
-                var mediaType = arrConfig.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase) ? "movie" : "tv";
-                var fetched = await new OverseerrRequestFetcher(_logger, requestHttp)
-                    .FetchAsync(overseerr!, mediaType, ct);
-                requestTmdbIds.UnionWith(fetched.TmdbIds);
-                requestTvdbIds.UnionWith(fetched.TvdbIds);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                _logger.LogWarning(ex, "ArrSyncService: failed to fetch Seerr requests for {Name}", instanceName);
-                return;
-            }
-        }
+            var fetched = await new OverseerrRequestFetcher(_logger, requestHttp).FetchAsync(seerr, isMovie ? "movie" : "tv", ct);
+            return isMovie
+                ? fetched.TmdbIds.Select(id => new RequestProviderEvidence.Item(id)).ToHashSet()
+                : fetched.TvSeasons.Select(key => new RequestProviderEvidence.Item(key.TvdbId, key.Season)).ToHashSet();
+        });
 
         ct.ThrowIfCancellationRequested();
-        // ── Update DB ───────────────────────────────────────────────────────
-        try
+        if (!_config.IsOperationCurrent()) return;
+        var row = await _db.MaintenanceState.FindAsync([RequestProviderEvidence.Key(instanceName)], ct);
+        RequestProviderEvidence? previous = null;
+        if (row != null)
         {
-            if (arrConfig.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase))
+            try
             {
-                var allMovies = await _db.Movies
-                    .Where(m => m.ArrInstance == instanceName)
-                    .ToListAsync(ct);
-                foreach (var movie in allMovies)
-                {
-                    movie.IsRequest = requestTmdbIds.Contains(movie.TmdbId);
-                    _logger.LogInformation("Request marking evaluated for {Title} [id={ArrId}]: requested={Requested}; awaiting database save", movie.Title, movie.ArrId, movie.IsRequest);
-                }
-                await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
-                _logger.LogInformation("ArrSyncService: marked {Count} movies as requests for {Name}",
-                    requestTmdbIds.Count, instanceName);
+                previous = Newtonsoft.Json.JsonConvert.DeserializeObject<RequestProviderEvidence>(row.Data);
+                if (previous is { Policy: null } || previous?.Ombi is { Items: null } || previous?.Seerr is { Items: null })
+                    previous = null;
             }
-            else if (arrConfig.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase))
+            catch (Newtonsoft.Json.JsonException)
             {
-                var requestSeriesIds = await _db.Series
-                    .Where(s => s.ArrInstance == instanceName && requestTvdbIds.Contains(s.TvdbId))
-                    .Select(s => s.EntryId)
-                    .ToHashSetAsync(ct);
-                var allEps = await _db.Episodes
-                    .Where(e => e.ArrInstance == instanceName)
-                    .ToListAsync(ct);
-                foreach (var ep in allEps)
-                {
-                    ep.IsRequest = requestSeriesIds.Contains(ep.SeriesId);
-                    _logger.LogInformation("Request marking evaluated for {Title} S{Season}E{Episode} [id={ArrId}]: requested={Requested}; awaiting database save", ep.SeriesTitle, ep.SeasonNumber, ep.EpisodeNumber, ep.ArrId, ep.IsRequest);
-                }
-                await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
-                _logger.LogInformation("ArrSyncService: marked episodes for {Count} requested series for {Name}",
-                    requestSeriesIds.Count, instanceName);
+                _logger.LogWarning("Saved request evidence is unreadable for {Instance}; treating previous flags as unqualified", instanceName);
             }
         }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
+        var policy = RequestProviderEvidence.PolicyKey(ombiId, seerrId);
+        var ombiVerified = ombiNow ?? (previous?.Ombi?.Identity == ombiId ? previous?.Ombi : null);
+        var seerrVerified = seerrNow ?? (previous?.Seerr?.Identity == seerrId ? previous?.Seerr : null);
+        // Old aggregate flags cannot be split. Hold them during an incomplete first
+        // poll only while the observed policy stays unchanged; never attribute them.
+        var legacyPending = (previous == null || previous.LegacyPending && previous.Policy == policy)
+            && (useOmbi && ombiVerified == null || useSeerr && seerrVerified == null);
+        var evidence = new RequestProviderEvidence(policy, legacyPending, ombiVerified, seerrVerified);
+        var data = Newtonsoft.Json.JsonConvert.SerializeObject(evidence);
+        if (row == null) _db.MaintenanceState.Add(new() { Key = RequestProviderEvidence.Key(instanceName), Data = data });
+        else if (row.Data != data) row.Data = data;
+        if (!legacyPending)
         {
-            _logger.LogError(ex, "ArrSyncService: failed to update IsRequest flags for {Name}", instanceName);
+            var items = ombiVerified?.Items.ToHashSet() ?? [];
+            if (seerrVerified != null) items.UnionWith(seerrVerified.Items);
+            await ProjectRequestFlagsAsync(instanceName, arr, items, ct);
+        }
+        using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+    }
+
+    private static async Task<HashSet<RequestProviderEvidence.Item>> FetchOmbiRequestsAsync(OmbiConfig ombi,
+        bool isMovie, HttpClient ombiHttp, CancellationToken ct)
+    {
+        var items = new HashSet<RequestProviderEvidence.Item>();
+        var endpoint = isMovie ? "/api/v1/Request/movie" : "/api/v1/Request/tv";
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"{ombi.OmbiURI.TrimEnd('/')}{endpoint}");
+        req.Headers.Add("ApiKey", ombi.OmbiAPIKey);
+        using var resp = await ombiHttp.SendAsync(req, ct);
+        resp.EnsureSuccessStatusCode();
+        var requests = JArray.Parse(await resp.Content.ReadAsStringAsync(ct));
+        foreach (var entry in requests)
+        {
+            if (entry is not JObject request)
+                throw new Newtonsoft.Json.JsonException("Ombi response contains an invalid request.");
+            var id = isMovie ? request["theMovieDbId"]?.ToObject<int?>() ?? 0 : OmbiIndex(request, "tvDbId");
+            if (id <= 0) continue;
+            if (isMovie)
+            {
+                if (IsEligibleOmbiRequest(request, ombi.ApprovedOnly))
+                    items.Add(new(id));
+                continue;
+            }
+
+            foreach (var child in OmbiItems(request, "childRequests").Where(child => IsEligibleOmbiRequest(child, ombi.ApprovedOnly)))
+                foreach (var season in OmbiItems(child, "seasonRequests"))
+                {
+                    var seasonNumber = OmbiIndex(season, "seasonNumber");
+                    foreach (var episode in OmbiItems(season, "episodes"))
+                    {
+                        var episodeNumber = OmbiIndex(episode, "episodeNumber");
+                        // Ombi stores selected episodes even before the approval path sets their requested bit.
+                        if (episode["available"]?.ToObject<bool?>() != true)
+                            items.Add(new(id, seasonNumber, episodeNumber));
+                    }
+                }
+        }
+        return items;
+    }
+
+    private static (bool Ombi, bool Seerr) ConfiguredRequestProviders(ArrInstanceConfig config)
+    {
+        static bool Configured(string? value) => !string.IsNullOrWhiteSpace(value) && value != "CHANGE_ME";
+        var ombi = config.Search.Ombi;
+        var seerr = config.Search.Overseerr;
+        return (ombi?.SearchOmbiRequests == true && Configured(ombi.OmbiURI) && Configured(ombi.OmbiAPIKey),
+            seerr?.SearchOverseerrRequests == true && Configured(seerr.OverseerrURI) && Configured(seerr.OverseerrAPIKey));
+    }
+
+    private async Task ClearRequestFlagsAsync(string instance, ArrInstanceConfig config, CancellationToken ct)
+    {
+        if (!config.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
+            && !config.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase)) return;
+        var snapshot = await _db.MaintenanceState.FindAsync([RequestProviderEvidence.Key(instance)], ct);
+        if (snapshot != null) _db.MaintenanceState.Remove(snapshot);
+        await ProjectRequestFlagsAsync(instance, config, [], ct);
+        using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+    }
+
+    private async Task ProjectRequestFlagsAsync(string instance, ArrInstanceConfig config,
+        HashSet<RequestProviderEvidence.Item> items, CancellationToken ct)
+    {
+        if (config.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var item in await _db.Movies.Where(item => item.ArrInstance == instance
+                && (items.Count != 0 || item.IsRequest)).ToListAsync(ct))
+                item.IsRequest = items.Contains(new(item.TmdbId));
+        }
+        else
+        {
+            var series = items.Count == 0 ? new Dictionary<int, int>() : await _db.Series
+                .Where(series => series.ArrInstance == instance).ToDictionaryAsync(series => series.EntryId, series => series.TvdbId, ct);
+            foreach (var item in await _db.Episodes.Where(item => item.ArrInstance == instance
+                && (items.Count != 0 || item.IsRequest)).ToListAsync(ct))
+                item.IsRequest = series.TryGetValue(item.SeriesId, out var id)
+                    && (items.Contains(new(id, item.SeasonNumber)) || items.Contains(new(id, item.SeasonNumber, item.EpisodeNumber)));
         }
     }
+
+    private static IEnumerable<JObject> OmbiItems(JObject parent, string name) =>
+        parent[name] is JArray items && items.All(item => item is JObject)
+            ? items.Cast<JObject>()
+            : throw new Newtonsoft.Json.JsonException($"Ombi response has missing or invalid {name}.");
+
+    private static int OmbiIndex(JObject parent, string name) =>
+        parent[name] is { Type: JTokenType.Integer } index && index.Value<int>() is >= 0 and var value
+            ? value
+            : throw new Newtonsoft.Json.JsonException($"Ombi response has missing or invalid {name}.");
 
     private static bool IsEligibleOmbiRequest(JObject request, bool approvedOnly) =>
         request["denied"]?.ToObject<bool?>() != true
@@ -905,6 +956,12 @@ public class ArrSyncService
 
         // Fetch all albums at once
         var albums = await client.GetAlbumsAsync(ct: ct);
+        var revision = _config.GetComponentRevision(instanceName);
+        var receipts = _lidarrTransitions?.TakeForCatalog(instanceName, revision);
+        var observedProfiles = new Dictionary<int, (int Profile, bool Inherited)>();
+        var trustedAlbumIdentities = albums.All(a => a.Id > 0 && !string.IsNullOrWhiteSpace(a.ForeignAlbumId))
+            && albums.Select(a => a.Id).Distinct().Count() == albums.Count
+            && albums.Select(a => a.ForeignAlbumId).Distinct(StringComparer.Ordinal).Count() == albums.Count;
 
         // Build artist name lookup from what we fetched
         var artistNameById = artists.ToDictionary(a => a.Id, a => a.ArtistName);
@@ -914,7 +971,7 @@ public class ArrSyncService
             .Where(a => a.ArrInstance == instanceName)
             .ToDictionaryAsync(a => a.ForeignAlbumId, ct);
         var previousAlbums = dbAlbums.ToDictionary(pair => pair.Key, pair =>
-            (Eligibility: (pair.Value.HasFile, pair.Value.Monitored, pair.Value.QualityProfileId, pair.Value.QualityMet, pair.Value.CustomFormatMet, pair.Value.Reason), pair.Value.Searched, pair.Value.Upgrade));
+            (Eligibility: (pair.Value.HasFile, pair.Value.Monitored, pair.Value.QualityProfileId, pair.Value.QualityMet, pair.Value.CustomFormatMet, pair.Value.Reason), pair.Value.Searched, pair.Value.Upgrade, pair.Value.ArrId, pair.Value.ArtistId));
 
         var apiForeignIds = new HashSet<string>();
         // Track Lidarr album ID → EF entity for track sync
@@ -932,15 +989,16 @@ public class ArrSyncService
             var albumProfileId = album.QualityProfileId
                 ?? (artistProfileById.TryGetValue(album.ArtistId, out var ap) ? ap : 0);
 
+            observedProfiles[album.Id] = (albumProfileId, album.QualityProfileId == null && album.Artist?.Id == album.ArtistId
+                && album.Artist.QualityProfileId == albumProfileId);
             if (dbAlbums.TryGetValue(album.ForeignAlbumId, out var existing))
             {
                 existing.Title = album.Title;
                 existing.Monitored = album.Monitored;
                 existing.ReleaseDate = album.ReleaseDate;
                 existing.ArtistId = album.ArtistId;
+                existing.ArrArtistId = album.ArtistId;
                 existing.ArtistTitle = artistName;
-                existing.QualityProfileId = albumProfileId;
-                existing.QualityProfileName = profileDict.GetValueOrDefault(albumProfileId)?.Name;
                 existing.ArrId = album.Id;
                 existing.HasFile = album.Statistics?.TrackFileCount > 0;
 
@@ -957,6 +1015,7 @@ public class ArrSyncService
                     Monitored = album.Monitored,
                     ReleaseDate = album.ReleaseDate,
                     ArtistId = album.ArtistId,
+                    ArrArtistId = album.ArtistId,
                     ArtistTitle = artistName,
                     QualityProfileId = albumProfileId,
                     QualityProfileName = profileDict.GetValueOrDefault(albumProfileId)?.Name,
@@ -1034,8 +1093,23 @@ public class ArrSyncService
 
             var isAvailable = CheckAlbumAvailability(albumEntity.ReleaseDate, albumEntity.Title ?? "Unknown", _logger);
             albumEntity.Reason = DetermineReasonWithAvailability(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, isAvailable, searchConfig);
+            var observation = observedProfiles[lidarrAlbumId];
+            var acknowledged = trustedAlbumIdentities && observation.Inherited
+                && receipts?.GetValueOrDefault(albumEntity.ArtistId) is { } receipt
+                && receipt.To == artistProfileId && receipt.To == observation.Profile
+                && profileDict.ContainsKey(observation.Profile)
+                && receipt.Children.Contains((lidarrAlbumId, albumEntity.ForeignAlbumId))
+                && _config.GetLatestComponentRevision(instanceName) == revision;
             var unchanged = previousAlbums.TryGetValue(albumEntity.ForeignAlbumId, out var previous)
-                && previous.Eligibility == (albumEntity.HasFile, albumEntity.Monitored, albumEntity.QualityProfileId, albumEntity.QualityMet, albumEntity.CustomFormatMet, albumEntity.Reason);
+                && (previous.Eligibility.QualityProfileId == observation.Profile
+                    || (acknowledged && previous.ArrId == lidarrAlbumId && previous.ArtistId == albumEntity.ArtistId
+                        && previous.Eligibility.QualityProfileId == receipts![albumEntity.ArtistId].From))
+                && (previous.Eligibility.HasFile, previous.Eligibility.Monitored, previous.Eligibility.QualityMet,
+                    previous.Eligibility.CustomFormatMet, previous.Eligibility.Reason)
+                == (albumEntity.HasFile, albumEntity.Monitored, albumEntity.QualityMet, albumEntity.CustomFormatMet, albumEntity.Reason);
+            // Commit the observed profile together with search flags, not in the earlier insert save.
+            albumEntity.QualityProfileId = observation.Profile;
+            albumEntity.QualityProfileName = profileDict.GetValueOrDefault(observation.Profile)?.Name;
             (albumEntity.Searched, albumEntity.Upgrade) = SyncedSearchFlags(
                 DetermineSearched(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, searchConfig),
                 unchanged, previous.Searched, previous.Upgrade);

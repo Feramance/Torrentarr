@@ -61,19 +61,60 @@ export function clientGroups(fields: FieldDefinition[]): ConfigFieldGroup[] {
       ],
     ],
     [
-      "Torrent scope",
+      "Torrent scope and recovery",
       [
-        "TorrentScanIntervalSeconds",
-        "TrackerRecoveryEnabled",
         "ManagedCategories",
         "MatchSubcategories",
+        "TorrentScanIntervalSeconds",
+        "TrackerRecoveryEnabled",
       ],
     ],
-    ["Download location", ["DownloadPath"]],
+    ["File locations", ["DownloadPath", "Maintenance.PathMappings"]],
     ["Free-space monitors", ["FreeSpace"]],
-    ["Path mappings", ["Maintenance.PathMappings", "Storage.PathMappings"]],
-    ["Seeding and Hit & Run", ["CategorySeeding.*"]],
+    [
+      "Transfer and seeding limits",
+      [
+        "CategorySeeding.DownloadRateLimitPerTorrent",
+        "CategorySeeding.UploadRateLimitPerTorrent",
+        "CategorySeeding.MaxUploadRatio",
+        "CategorySeeding.MaxSeedingTime",
+      ],
+    ],
+    [
+      "Torrent removal safeguards",
+      [
+        "CategorySeeding.RemoveTorrent",
+        "CategorySeeding.StalledDelay",
+        "CategorySeeding.IgnoreTorrentsYoungerThan",
+        "CategorySeeding.MinimumReportedSeeders",
+        "CategorySeeding.MinimumUploadInactivitySeconds",
+      ],
+    ],
+    ["Hit & Run protection", ["CategorySeeding.Protection.*"]],
+    ["Category overrides", ["CategorySeeding.Categories"]],
+    ["Seeding", ["CategorySeeding.*"]],
     ["Manage", ["Maintenance.*", "Storage.*", "Recovery.*"]],
+  ]);
+}
+
+export function maintenanceSharedGroups(
+  fields: FieldDefinition[],
+): ConfigFieldGroup[] {
+  return groupFields(fields, [
+    ["Shared configuration", ["Maintenance.Enabled", "Maintenance.Schedule"]],
+    [
+      "Torrent scope",
+      [
+        "Maintenance.Scope",
+        "Maintenance.ExplicitCategories",
+        "Maintenance.ExcludedCategories",
+        "Maintenance.ExcludedTags",
+        "Maintenance.MinimumTorrentAgeMinutes",
+      ],
+    ],
+    ["File locations", ["Maintenance.PathMappings"]],
+    ["Recycle bin", ["Maintenance.RecycleBin.*"]],
+    ["Advanced", ["Maintenance.*"]],
   ]);
 }
 

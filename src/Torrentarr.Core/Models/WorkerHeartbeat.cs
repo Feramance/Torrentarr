@@ -15,14 +15,17 @@ public sealed record WorkerLoopProgress(string Phase, DateTimeOffset StartedAt, 
 
 public sealed record WorkerHeartbeat
 {
+    public const string LaunchOwnerVariable = "TORRENTARR_INTERNAL_WORKER_DISPATCH_OWNER";
     public static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     public IReadOnlyList<Torrentarr.Core.Services.PendingOperationalIssue> PendingIssues { get; init; } = [];
     public int Version { get; init; } = 2;
     public string Instance { get; init; } = "";
     public int Pid { get; init; }
+    public string? LaunchOwner { get; init; }
     public DateTimeOffset Heartbeat { get; init; }
     public bool RestartRequested { get; init; }
     public long ConfigRevision { get; init; }
+    public long LoadedConfigRevision { get; init; }
     public int? SearchesTriggered { get; init; }
     public int? ItemsSearched { get; init; }
     public int? DownloadingCount { get; init; }
@@ -40,8 +43,9 @@ public sealed record WorkerHeartbeat
     public WorkerLoopProgress? Torrent { get; init; }
     public WorkerLoopProgress? Search { get; init; }
 
-    public bool Matches(string name, int pid, DateTimeOffset started) =>
-        string.Equals(Instance, name, StringComparison.OrdinalIgnoreCase) && Pid == pid && Heartbeat >= started;
+    public bool Matches(string name, int pid, DateTimeOffset started, string? launchOwner = null) =>
+        string.Equals(Instance, name, StringComparison.OrdinalIgnoreCase) && Pid == pid
+        && (LaunchOwner is { Length: > 0 } ? LaunchOwner == launchOwner : Heartbeat >= started);
     public bool IsStalled(DateTimeOffset now) => Torrent?.IsStalled(now) == true || Search?.IsStalled(now) == true;
     public string DescribeProgress() => $"Torrent: {Torrent?.Phase ?? "Running"}; Search: {Search?.Phase ?? "Running"}";
 }

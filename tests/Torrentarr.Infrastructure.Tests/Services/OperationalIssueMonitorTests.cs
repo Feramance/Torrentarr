@@ -12,6 +12,68 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class OperationalIssueMonitorTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecheckProgressDistinguishesActiveBlockedWaitingAndVerified(bool inventoryThrows)
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var probe = new TaskCompletionSource<Torrentarr.Core.Models.TorrentInventory>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inventory = new Mock<ITorrentInventoryService>();
+        var report = new OperationalIssueReport("maintenance.preview.file-list-failed", "automation", "File list", "", "",
+            ClientInstance: "fixture", SubjectType: "preview");
+        inventory.Setup(m => m.CollectAsync(It.IsAny<IReadOnlyDictionary<string, Torrentarr.Core.Models.InventoryRequirements>>(),
+                It.IsAny<CancellationToken>(), It.IsAny<string?>()))
+            .Returns(() => { started.TrySetResult(); return probe.Task; });
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(inventory.Object).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        var config = new TorrentarrConfig();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, config, NullLogger<OperationalIssueMonitor>.Instance);
+        await reporter.ReportAsync(report);
+        var issue = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        monitor.RepairProgress(issue).Should().BeNull("no attempt has been observed");
+        var now = DateTime.UtcNow.AddSeconds(1);
+        var check = monitor.RecheckPreviewIssuesAsync(now, default);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        monitor.RepairProgress(issue).Should().BeEquivalentTo(new { State = "checking", NextAttemptAt = (DateTimeOffset?)null });
+        if (inventoryThrows)
+        {
+            probe.SetException(new IOException("Disposable inventory could not be read"));
+            await Assert.ThrowsAsync<IOException>(() => check);
+        }
+        else
+        {
+            probe.SetResult(new());
+            await check;
+        }
+        monitor.RepairProgress(issue)!.State.Should().Be("blocked");
+        monitor.RepairProgress(issue)!.NextAttemptAt.Should().BeOnOrAfter(new DateTimeOffset(now.AddMinutes(1)));
+
+        inventory.Setup(m => m.CollectAsync(It.IsAny<IReadOnlyDictionary<string, Torrentarr.Core.Models.InventoryRequirements>>(),
+                It.IsAny<CancellationToken>(), It.IsAny<string?>())).ReturnsAsync(new Torrentarr.Core.Models.TorrentInventory
+                {
+                    InspectedClients = { "fixture" },
+                    Diagnostics = { new() { Code = "file-list-failed", ClientInstanceId = "fixture" } }
+                });
+        await monitor.RecheckPreviewIssuesAsync(now.AddMinutes(2), default);
+        monitor.RepairProgress(issue)!.State.Should().Be("waiting");
+        inventory.Setup(m => m.CollectAsync(It.IsAny<IReadOnlyDictionary<string, Torrentarr.Core.Models.InventoryRequirements>>(),
+                It.IsAny<CancellationToken>(), It.IsAny<string?>())).ReturnsAsync(new Torrentarr.Core.Models.TorrentInventory { InspectedClients = { "fixture" } });
+        await monitor.RecheckPreviewIssuesAsync(now.AddMinutes(5), default);
+        var resolved = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        resolved.ResolvedAt.Should().NotBeNull();
+        monitor.RepairProgress(resolved)!.State.Should().Be("verified");
+        monitor.RepairProgress(issue).Should().BeNull("in-memory checking state must not survive completion");
+        var history = await db.OperationalRepairAttempts.AsNoTracking().Where(a => a.IssueId == issue.Id)
+            .OrderBy(a => a.StartedAt).Select(a => a.Outcome).ToListAsync();
+        history.Should().Equal("blocked", "not-verified", "verified");
+    }
+
     [Fact]
     public void NetworkIncidentsIncludeDisabledPoliciesButKeepIndependentTrackerRejections()
     {

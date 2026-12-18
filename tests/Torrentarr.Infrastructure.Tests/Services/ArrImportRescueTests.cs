@@ -46,6 +46,9 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     private int _movieCatalogStatus = 200;
     private int _queueReads;
     private int _previewReads;
+    private string? _caseSensitivePreviewId;
+    private bool _refreshNormalizesDownloadId;
+    private readonly ConcurrentQueue<string?> _previewIds = new();
     private bool _replaceBeforeImportConfirmation;
     private readonly ConcurrentQueue<int[]> _fileBatches = new();
     private int _commandStatus = 201;
@@ -259,6 +262,72 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         _commands.Count.Should().Be(allowed ? 1 : 0);
     }
 
+    [Theory]
+    [InlineData("radarr", false)]
+    [InlineData("sonarr", false)]
+    [InlineData("radarr", true)]
+    public async Task ImportUsesCaseSensitiveDownloadIdForBothPreviews(string type, bool hasQueueEvidence)
+    {
+        _torrent.Hash = new string('a', 40);
+        var arrId = _torrent.Hash.ToUpperInvariant();
+        _caseSensitivePreviewId = arrId;
+        _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _torrent);
+        _client.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _files);
+        if (hasQueueEvidence) _queue[0]!["downloadId"] = arrId;
+        else _queue = [];
+        _preview[0]!["downloadId"] = arrId;
+        _preview[0]!["customFormatScore"] = 750;
+
+        _config.ArrInstances["Radarr-Movies"].Type = type;
+        if (type == "sonarr")
+        {
+            _preview[0]!["series"] = new JObject { ["id"] = 10 };
+            _preview[0]!["episodes"] = new JArray(new JObject { ["id"] = 11 });
+        }
+
+        var result = await Service().TriggerImportAsync(_torrent, "movies");
+
+        result.Success.Should().BeTrue(result.Message);
+        _previewIds.Should().Equal(hasQueueEvidence ? [arrId, arrId] : [_torrent.Hash, arrId, arrId]);
+        _commands.Single()["files"]![0]!["downloadId"]!.Value<string>().Should().Be(arrId);
+    }
+
+    [Fact]
+    public async Task RadarrRescueUsesTheExactDownloadIdFromTheMatchingQueueRecord()
+    {
+        var arrId = _torrent.Hash.ToUpperInvariant();
+        _caseSensitivePreviewId = arrId;
+        _queue[0]!["downloadId"] = arrId;
+        _preview[0]!["downloadId"] = arrId;
+
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+
+        _previewIds.Should().Equal(arrId);
+        _commands.Single()["files"]![0]!["downloadId"]!.Value<string>().Should().Be(arrId);
+    }
+
+    [Fact]
+    public async Task RadarrRescueDoesNotSubmitStaleDownloadIdSpelling()
+    {
+        _torrent.Hash = new string('a', 40);
+        var arrId = _torrent.Hash.ToUpperInvariant();
+        _caseSensitivePreviewId = arrId;
+        _refreshNormalizesDownloadId = true;
+        _queue[0]!["downloadId"] = arrId;
+        _preview[0]!["downloadId"] = arrId;
+        _config.ArrInstances["Radarr-Movies"].Search.ForceMinimumCustomFormat = false;
+        _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _torrent);
+        _client.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _files);
+
+        var service = Service();
+        var stale = await service.TryRescueImportAsync(_torrent, "movies");
+        _commands.Should().BeEmpty();
+        stale.Should().Be(ImportRescueOutcome.NotApplicable);
+
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        _commands.Single()["files"]![0]!["downloadId"]!.Value<string>().Should().Be(_torrent.Hash);
+    }
+
     [Fact]
     public async Task Import_RechecksTheReplacementFileAndScoreBeforeSubmitting()
     {
@@ -352,14 +421,19 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         if (imported) _history = [new JObject { ["id"] = 99, ["movieId"] = 10, ["downloadId"] = _torrent.Hash,
             ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O") }];
         if (activeCommand) _commandInventory[0]!["status"] = "started";
-        _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => readded ? [new TorrentInfo { Hash = _torrent.Hash, AddedOn = 2 }] : []);
         _config.ArrInstances["Radarr-Movies"].Torrent.RescueBlockedImports = false;
 
         AddArrSharingServer();
         await service.ReconcileImportRescuesAsync("other");
         HasPendingReceipt(_db).Should().BeTrue();
+        var components = ConfigurationDependencies.Calculate(Newtonsoft.Json.JsonConvert.SerializeObject(_config), 1);
+        _config.Apply(_config, 1, components);
+        using var operation = _config.BeginOperation("Radarr-Movies");
+        _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Callback(() => _config.Apply(_config, 2, components))
+            .ReturnsAsync(() => readded ? [new TorrentInfo { Hash = _torrent.Hash, AddedOn = 2 }] : []);
         await service.ReconcileImportRescuesAsync("movies");
+        _config.LatestRevision.Should().Be(2);
 
         _db.ChangeTracker.Clear();
         var confirmed = imported && !activeCommand && !readded;
@@ -616,6 +690,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     public async Task ParkingRetainsPayloadAndResumesOnlyTheQueueStepAfterRestart(bool blocklist)
     {
         EnableParking();
+        _queue[0]!["downloadClient"] = "Client alias not mapped by Torrentarr";
         _queueDeleteStatus = 403;
         await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist, replace: true);
         _torrent.Category.Should().Be("parked");
@@ -645,6 +720,29 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         else
             (await restartedDb.SonarrSearchRetries.CountAsync()).Should().Be(0);
         FailedTorrentReceipt.BlocksRemoval(restartedDb, _torrent).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(false, 1, 1)]
+    [InlineData(true, 0, 0)]
+    public async Task ParkingSonarrBlocklistsOneDownloadWithMultipleEpisodeRows(bool otherPath, int deletes, int retries)
+    {
+        EnableParking();
+        _config.ArrInstances["Radarr-Movies"].Type = "sonarr";
+        _queue[0]!["seriesId"] = 10;
+        _queue[0]!["episodeId"] = 42;
+        var sibling = _queue[0]!.DeepClone();
+        sibling["id"] = 8;
+        sibling["episodeId"] = 43;
+        if (otherPath) sibling["outputPath"] = "/another-client/Movie";
+        _queue.Add(sibling);
+
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+
+        _torrent.Category.Should().Be(otherPath ? "movies" : "parked");
+        _queueDeletes.Should().HaveCount(deletes);
+        (await _db.SonarrSearchRetries.CountAsync()).Should().Be(retries);
+        _client.Verify(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Theory]
@@ -764,7 +862,12 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                 switch (context.Request.Url!.AbsolutePath)
                 {
                     case "/api/v3/queue":
-                        Interlocked.Increment(ref _queueReads);
+                        if (Interlocked.Increment(ref _queueReads) == 2 && _refreshNormalizesDownloadId)
+                        {
+                            _caseSensitivePreviewId = _torrent.Hash;
+                            _queue[0]!["downloadId"] = _torrent.Hash;
+                            _preview[0]!["downloadId"] = _torrent.Hash;
+                        }
                         response = new JObject { ["page"] = 1, ["pageSize"] = 100, ["totalRecords"] = _queue.Count, ["records"] = _queue.DeepClone() }; break;
                     case "/api/v3/queue/7" when context.Request.HttpMethod == "DELETE":
                         _queueDeletes.Enqueue((context.Request.QueryString["removeFromClient"],
@@ -776,6 +879,18 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                     case "/api/v3/movie":
                         context.Response.StatusCode = _movieCatalogStatus;
                         response = _emptyMovieCatalog ? new JArray() : new JArray(MovieEvidence());
+                        break;
+                    case "/api":
+                        response = new JObject { ["current"] = "v3" };
+                        break;
+                    case "/api/v3/system/status":
+                        response = new JObject { ["version"] = "4.0.20.3014" };
+                        break;
+                    case "/api/v3/series/10":
+                        response = new JObject { ["id"] = 10, ["qualityProfileId"] = 2 };
+                        break;
+                    case "/api/v3/episode/11":
+                        response = new JObject { ["id"] = 11, ["seriesId"] = 10, ["episodeFileId"] = 0, ["hasFile"] = false };
                         break;
                     case "/api/v3/movie/10":
                         response = MovieEvidence();
@@ -799,7 +914,10 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                             _movieFileId = 6756;
                             _installedScore = 1000;
                         }
-                        response = _preview.DeepClone();
+                        var downloadId = context.Request.QueryString["downloadId"];
+                        _previewIds.Enqueue(downloadId);
+                        response = _caseSensitivePreviewId != null && _caseSensitivePreviewId != downloadId
+                            ? new JArray() : _preview.DeepClone();
                         break;
                     case "/api/v3/history/since": response = _history.DeepClone(); break;
                     case "/api/v3/command" when context.Request.HttpMethod == "GET": response = _commandInventory.DeepClone(); break;

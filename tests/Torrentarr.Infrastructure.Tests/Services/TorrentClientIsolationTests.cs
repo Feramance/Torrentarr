@@ -172,7 +172,7 @@ public sealed class TorrentClientIsolationTests
         var tracker = new ImportPathTracker();
         tracker.MarkScanned("one", Path.Combine(root, "one", "missing"), "abc");
         tracker.MarkScanned("two", Path.Combine(root, "two", "missing"), "abc");
-        tracker.ClearIfFolderEmpty(Path.Combine(root, "one"));
+        tracker.PruneMissingPathsUnder(Path.Combine(root, "one"));
         tracker.IsHashAlreadyScanned("one", "abc").Should().BeFalse();
         tracker.IsHashAlreadyScanned("two", "abc").Should().BeTrue();
     }

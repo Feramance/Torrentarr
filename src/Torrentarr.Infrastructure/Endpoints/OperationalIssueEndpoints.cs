@@ -35,9 +35,13 @@ public static class OperationalIssueEndpoints
         {
             var report = update.Report;
             var through = update.ObservedAt;
+            var verified = update.VerificationStartedAt.HasValue;
+            var verificationStarted = update.VerificationStartedAt.GetValueOrDefault();
             var arr = report.ArrInstance.ToUpperInvariant();
             var client = report.ClientInstance.ToUpperInvariant();
-            query = query.Where(i => i.LastObserved > through || i.Code != report.Code || i.ArrInstance.ToUpper() != arr
+            // Mirror both timestamp guards used when the pending resolution is persisted.
+            query = query.Where(i => i.LastObserved > through || (verified && i.LastObserved >= verificationStarted)
+                || i.Code != report.Code || i.ArrInstance.ToUpper() != arr
                 || i.ClientInstance.ToUpper() != client || i.SubjectType != report.SubjectType || i.SubjectId != report.SubjectId);
         }
         return query;
@@ -77,59 +81,56 @@ public static class OperationalIssueEndpoints
         return query;
     }
 
+    private static bool MatchesFilters(OperationalIssueReport report, string? category, string? severity, string? instance, string? q) =>
+        (category == null || report.Category == category) && (severity == null || report.Severity == severity)
+        && (string.IsNullOrWhiteSpace(instance) || report.ArrInstance == instance || report.ClientInstance == instance)
+        && (string.IsNullOrWhiteSpace(q) || report.Title.Contains(q, StringComparison.Ordinal)
+            || report.Impact.Contains(q, StringComparison.Ordinal) || report.SubjectId.Contains(q, StringComparison.Ordinal)
+            || report.Evidence != null && System.Text.Json.JsonSerializer.Serialize(report.Evidence).Contains(q, StringComparison.Ordinal));
+
     private static async Task DescribeSubjectsAsync(List<OperationalIssue> items, IServiceProvider services, CancellationToken ct)
     {
         var cache = services.GetService(typeof(ITorrentCacheService)) as ITorrentCacheService;
-        var registry = services.GetService(typeof(ITorrentClientRegistry)) as ITorrentClientRegistry;
+        var automation = services.GetService<TorrentAutomationService>();
+        var standalone = services.GetService<StandaloneIssueSubjectLookup>();
         var db = services.GetRequiredService<TorrentarrDbContext>();
         var config = services.GetRequiredService<TorrentarrConfig>();
+        var monitor = services.GetService<OperationalIssueMonitor>();
+        if (monitor != null)
+            foreach (var item in items) item.RepairProgress = monitor.RepairProgress(item);
         foreach (var item in items.Where(i => i.ArrInstance.Length > 0))
             item.RelatedLogStream = "worker-" + ServiceLogSink.SafeName(item.ArrInstance);
-        var clients = new Dictionary<long, string>();
-        foreach (var item in items.Where(i => i.SubjectType == "torrent"))
+        var torrents = items.Where(i => i.SubjectType == "torrent").ToArray();
+        var hashes = torrents.Where(i => i.ClientInstance.Length == 0 && i.ArrInstance.Length > 0)
+            .Select(i => i.SubjectId.ToUpperInvariant()).Distinct().ToArray();
+        var matches = hashes.Length == 0 ? [] : await db.TorrentLibrary.AsNoTracking()
+            .Where(t => hashes.Contains(t.Hash.ToUpper()))
+            .Select(t => new { Hash = t.Hash.ToUpper(), Arr = t.ArrInstance.ToUpper(), t.QbitInstance }).Distinct().ToListAsync(ct);
+        var associations = matches.ToLookup(t => (t.Hash, t.Arr), t => t.QbitInstance);
+        // A diagnostic read must remain available when its subject client is offline.
+        foreach (var item in torrents)
         {
             var client = item.ClientInstance;
             if (client.Length == 0 && item.ArrInstance.Length > 0)
             {
-                var hash = item.SubjectId.ToUpperInvariant();
-                var arr = item.ArrInstance.ToUpperInvariant();
-                var matches = await db.TorrentLibrary.AsNoTracking()
-                    .Where(t => t.Hash.ToUpper() == hash && t.ArrInstance.ToUpper() == arr)
-                    .Select(t => t.QbitInstance).Distinct().ToListAsync(ct);
-                if (matches.Count == 1) client = matches[0];
+                var candidates = associations[(item.SubjectId.ToUpperInvariant(), item.ArrInstance.ToUpperInvariant())].Take(2).ToArray();
+                if (candidates.Length == 1) client = candidates[0];
             }
-            clients[item.Id] = client;
-        }
-        foreach (var group in items.Where(i => i.SubjectType == "torrent").GroupBy(i => clients[i.Id]))
-        {
-            foreach (var item in group)
+            if (client.Length > 0)
             {
-                item.SubjectName = cache?.GetName(group.Key, item.SubjectId) is { } name ? DiagnosticText.Safe(name) : null;
-                item.SubjectCategory = cache?.GetCategory(group.Key, item.SubjectId) is { } category ? DiagnosticText.Safe(category) : null;
+                var observed = item.Evidence?.TorrentSubject;
+                if (observed?.Matches(client, item.SubjectId) != true) observed = null;
+                var lookup = automation?.ObservedSubject(client, item.SubjectId) ?? standalone?.Get(client, item.SubjectId);
+                var cachedName = cache?.GetName(client, item.SubjectId) ?? lookup?.Name;
+                var cachedCategory = cache?.GetCategory(client, item.SubjectId) ?? lookup?.Category;
+                var name = item.ResolvedAt.HasValue ? observed?.Name ?? cachedName : cachedName ?? observed?.Name;
+                var category = item.ResolvedAt.HasValue ? observed?.Category ?? cachedCategory : cachedCategory ?? observed?.Category;
+                item.SubjectName = name == null ? null : DiagnosticText.Safe(name);
+                item.SubjectCategory = category == null ? null : DiagnosticText.Safe(category);
             }
-            if (group.Key.Length > 0 && group.Any(i => i.SubjectName == null || i.SubjectCategory == null) && registry?.GetClient(group.Key) is { } client)
-            {
-                try
-                {
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    timeout.CancelAfter(TimeSpan.FromSeconds(3));
-                    var torrents = await client.GetTorrentsAsync(cancellationToken: timeout.Token);
-                    foreach (var item in group)
-                    {
-                        var torrent = torrents.Find(t => string.Equals(t.Hash, item.SubjectId, StringComparison.OrdinalIgnoreCase));
-                        if (torrent == null) continue;
-                        item.SubjectName = DiagnosticText.Safe(torrent.Name);
-                        item.SubjectCategory = DiagnosticText.Safe(torrent.Category);
-                        cache?.SetName(group.Key, item.SubjectId, item.SubjectName);
-                        cache?.SetCategory(group.Key, item.SubjectId, item.SubjectCategory);
-                    }
-                }
-                catch (Exception) when (!ct.IsCancellationRequested) { /* Issue history remains available when client metadata is unavailable. */ }
-            }
-        }
-        foreach (var item in items.Where(i => i.SubjectType == "torrent" && i.SubjectCategory == null))
-            if (config.ArrInstances.TryGetValue(item.ArrInstance, out var arr))
+            if (item.SubjectCategory == null && config.ArrInstances.TryGetValue(item.ArrInstance, out var arr))
                 item.SubjectCategory = DiagnosticText.Safe(arr.Category);
+        }
     }
 
     public static void MapOperationalIssueEndpoints(this WebApplication app, string prefix)
@@ -174,7 +175,8 @@ public static class OperationalIssueEndpoints
                 return Results.BadRequest(new { error = "Invalid issue filter." });
             var updates = Pending(reporter, services.GetService<WorkerProcessSupervisor>());
             var cutoff = VisibilityCutoff(services);
-            var pending = state is null or "active" ? updates.Where(p => IsVisible(p, cutoff)).ToList() : [];
+            var pending = state is null or "active" ? updates.Where(p => IsVisible(p, cutoff)
+                && MatchesFilters(p.Report, category, severity, instance, q)).ToList() : [];
             var currentPage = Math.Max(0, page ?? 0);
             var pageSize = Math.Clamp(page_size ?? 50, 1, 100);
             try
@@ -207,17 +209,19 @@ public static class OperationalIssueEndpoints
                         lastObserved = g.Max(i => i.LastObserved),
                         resolvedAt = g.Max(i => i.ResolvedAt),
                         affected = g.Count(),
-                        occurrences = g.Sum(i => i.Occurrences)
+                        occurrences = g.Sum(i => i.Occurrences),
+                        hasResolvedItems = state != "resolved" && resolved.Any(i => i.Category == g.Key.Category
+                            && i.Code == g.Key.Code && i.ArrInstance == g.Key.ArrInstance && i.ClientInstance == g.Key.ClientInstance),
+                        examples = g.OrderByDescending(i => i.LastObserved).ThenBy(i => i.Id).Take(5).ToList()
                     });
                 var total = await grouped.CountAsync(ct);
                 var groups = await grouped.OrderBy(g => g.severity == "error" ? 0 : 1).ThenByDescending(g => g.lastObserved)
-                    .Skip((int)Math.Min((long)currentPage * pageSize, int.MaxValue)).Take(pageSize).ToListAsync(ct);
+                    .Skip(Pagination.Offset(currentPage, pageSize)).Take(pageSize).ToListAsync(ct);
                 var items = new List<object>();
                 var subjects = new List<OperationalIssue>();
                 foreach (var group in groups)
                 {
-                    var examples = await query.Where(i => i.Category == group.Category && i.Code == group.Code && i.ArrInstance == group.ArrInstance && i.ClientInstance == group.ClientInstance)
-                        .OrderByDescending(i => i.LastObserved).ThenBy(i => i.Id).Take(5).ToListAsync(ct);
+                    var examples = group.examples;
                     subjects.AddRange(examples);
                     items.Add(new
                     {
@@ -237,9 +241,7 @@ public static class OperationalIssueEndpoints
                         group.resolvedAt,
                         group.affected,
                         group.occurrences,
-                        hasResolvedItems = state != "resolved" && await resolved.AnyAsync(i =>
-                            i.Category == group.Category && i.Code == group.Code && i.ArrInstance == group.ArrInstance
-                            && i.ClientInstance == group.ClientInstance, ct),
+                        group.hasResolvedItems,
                         examples
                     });
                 }
@@ -271,8 +273,20 @@ public static class OperationalIssueEndpoints
                 }).Where(i => i.Category == issue.Category && i.Code == issue.Code && i.ArrInstance == issue.ArrInstance && i.ClientInstance == issue.ClientInstance);
                 query = ApplyFilters(query, category, severity, instance, q);
                 var current = Math.Max(0, page ?? 0); var size = Math.Clamp(page_size ?? 50, 1, 100);
-                var items = await query.OrderBy(i => i.ResolvedAt != null).ThenByDescending(i => i.LastObserved).ThenBy(i => i.Id).Skip((int)Math.Min((long)current * size, int.MaxValue)).Take(size).ToListAsync(ct);
+                var items = await query.OrderBy(i => i.ResolvedAt != null).ThenByDescending(i => i.LastObserved).ThenBy(i => i.Id).Skip(Pagination.Offset(current, size)).Take(size).ToListAsync(ct);
                 await DescribeSubjectsAsync(items, services, ct);
+                var ids = items.Select(i => i.Id).ToArray();
+                if (ids.Length > 0)
+                {
+                    var repairs = await db.OperationalRepairAttempts.AsNoTracking().Where(a => ids.Contains(a.IssueId))
+                        .GroupBy(a => a.IssueId).Select(g => g.OrderByDescending(a => a.FinishedAt).ThenByDescending(a => a.Id).Take(12).ToList())
+                        .ToListAsync(ct);
+                    var byIssue = repairs.SelectMany(group => group).ToLookup(a => a.IssueId);
+                    foreach (var item in items)
+                        item.RepairHistory = byIssue[item.Id].OrderByDescending(a => a.FinishedAt).ThenByDescending(a => a.Id)
+                            .Select(a => new OperationalRepairHistoryEntry(new DateTimeOffset(a.StartedAt, TimeSpan.Zero),
+                                new DateTimeOffset(a.FinishedAt, TimeSpan.Zero), a.Outcome, a.Detail)).ToArray();
+                }
                 return Results.Ok(new { available = true, total = await query.CountAsync(ct), items, page = current, pageSize = size });
             }
             catch (Exception) when (!ct.IsCancellationRequested) { return Results.Json(new { available = false, error = "Issue history unavailable." }, statusCode: 503); }

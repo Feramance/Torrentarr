@@ -53,6 +53,20 @@ public static class ArrCatalogEndpoints
             : query.Where(m => m.Reason == reasonFilter);
     }
 
+    public static IQueryable<AlbumFilesModel> FilterLidarrAlbums(IQueryable<AlbumFilesModel> query,
+        bool? monitored, bool? hasFile, bool? qualityMet, bool? isRequest)
+    {
+        if (monitored.HasValue)
+            query = query.Where(a => a.Monitored == monitored.Value);
+        if (hasFile.HasValue)
+            query = query.Where(a => a.HasFile == hasFile.Value);
+        if (qualityMet.HasValue)
+            query = query.Where(a => a.QualityMet == qualityMet.Value);
+        if (isRequest.HasValue)
+            query = query.Where(a => a.IsRequest == isRequest.Value);
+        return query;
+    }
+
     private static void MapSonarrSeries(WebApplication app, string pattern)
     {
         app.MapGet(pattern, async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, CatalogRollupService rollups, int? page, int? page_size, string? q, int? missing, string? reason) =>
@@ -60,7 +74,7 @@ public static class ArrCatalogEndpoints
             var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
             var currentPage = page ?? 0;
             var currentPageSize = page_size ?? 50;
-            var skip = currentPage * currentPageSize;
+            var skip = Pagination.Offset(currentPage, currentPageSize);
 
             var query = db.Series.Where(s => keys.Contains(s.ArrInstance));
 
@@ -195,7 +209,7 @@ public static class ArrCatalogEndpoints
             var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
             var currentPage = page ?? 0;
             var currentPageSize = page_size ?? 50;
-            var skip = currentPage * currentPageSize;
+            var skip = Pagination.Offset(currentPage, currentPageSize);
 
             var query = db.Movies.Where(m => keys.Contains(m.ArrInstance));
             if (!string.IsNullOrEmpty(q))
@@ -310,13 +324,14 @@ public static class ArrCatalogEndpoints
             var total = await query.CountAsync();
             var artists = await query
                 .OrderBy(a => a.Title)
-                .Skip(currentPage * pageSize)
+                .Skip(Pagination.Offset(currentPage, pageSize))
                 .Take(pageSize)
                 .ToListAsync();
 
             if (total == 0 && albumTotal > 0 && (missingOnly || reasonFilter is not null || !string.IsNullOrWhiteSpace(q)))
             {
-                var albumFallback = db.Albums.Where(al => keys.Contains(al.ArrInstance));
+                var albumFallback = db.Albums.Where(al => keys.Contains(al.ArrInstance)
+                    && !db.Artists.Any(a => keys.Contains(a.ArrInstance) && a.ArrId == al.ArtistId));
                 if (!string.IsNullOrWhiteSpace(q))
                     albumFallback = albumFallback.Where(al => al.ArtistTitle != null && al.ArtistTitle.Contains(q));
                 if (missingOnly)
@@ -345,7 +360,7 @@ public static class ArrCatalogEndpoints
                 total = grouped.Count;
                 artists = grouped
                     .OrderBy(g => g.Title)
-                    .Skip(currentPage * pageSize)
+                    .Skip(Pagination.Offset(currentPage, pageSize))
                     .Take(pageSize)
                     .Select(g => new ArtistFilesModel
                     {
@@ -454,14 +469,36 @@ public static class ArrCatalogEndpoints
             var artist = await db.Artists
                 .FirstOrDefaultAsync(a => keys.Contains(a.ArrInstance) && a.ArrId == artistId);
             if (artist is null)
-                return Results.NotFound(new { error = "Artist not found" });
+            {
+                var lidarr = cfg.ArrInstances.Where(kvp =>
+                    string.Equals(kvp.Value.Type, "lidarr", StringComparison.OrdinalIgnoreCase)
+                    && (string.Equals(kvp.Key, category, StringComparison.OrdinalIgnoreCase)
+                        || CategoryPathHelper.CategoryEquals(kvp.Value.Category, category)))
+                    .ToDictionary();
+                if (lidarr.Count == 0)
+                    return Results.NotFound(new { error = "Artist not found" });
+                keys = ArrCatalogIdentity.QueryKeys(lidarr, category);
+            }
 
-            var (albumCounts, _, trackCounts) = await rollups.GetLidarrRollupsAsync(keys);
             var albums = await db.Albums
-                .Where(al => keys.Contains(al.ArrInstance) && al.ArtistId == artist.ArrId)
+                .Where(al => keys.Contains(al.ArrInstance) && al.ArtistId == artistId)
                 .OrderBy(al => al.Title)
                 .ToListAsync();
+            if (artist is null)
+            {
+                if (albums.Count == 0)
+                    return Results.NotFound(new { error = "Artist not found" });
 
+                // The filtered list can link directly to an artist represented only by cached albums.
+                artist = new ArtistFilesModel
+                {
+                    ArrId = artistId,
+                    Title = albums.Select(al => al.ArtistTitle).Min(StringComparer.Ordinal) ?? "",
+                    Monitored = albums.Any(al => al.Monitored)
+                };
+            }
+
+            var (albumCounts, _, trackCounts) = await rollups.GetLidarrRollupsAsync(keys);
             var albumIds = albums.Select(a => a.EntryId).ToList();
             var tracks = await db.Tracks
                 .Where(t => keys.Contains(t.ArrInstance) && albumIds.Contains(t.AlbumId))
@@ -582,7 +619,7 @@ public static class ArrCatalogEndpoints
             var total = await query.CountAsync();
             var authors = await query
                 .OrderBy(a => a.Title)
-                .Skip(currentPage * pageSize)
+                .Skip(Pagination.Offset(currentPage, pageSize))
                 .Take(pageSize)
                 .ToListAsync();
 

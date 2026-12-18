@@ -6,6 +6,7 @@ using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -43,7 +44,8 @@ internal sealed record FailedTorrentReceipt(long AddedOn, string Server, string 
 
 public partial class ArrImportService
 {
-    private sealed record ParkingQueueRow(int Id, string? Hash, string? OutputPath, SearchCandidate[] Candidates);
+    private sealed record ParkingQueueRow(int Id, string? Hash, string? OutputPath, SearchCandidate[] Candidates,
+        string? DownloadClient, int? VerifiedClientId = null, bool CrossMounted = false);
     private sealed record ParkingQueue(IArrActivityClient Adapter, Func<CancellationToken, Task<ParkingQueueRow[]>> Read,
         Func<int, bool, CancellationToken, Task<bool>> Remove) : IDisposable
     {
@@ -59,8 +61,7 @@ public partial class ArrImportService
         var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr) || !FailedTorrentRouting.Enabled(arr)) return;
         var issue = ParkingIssue(instance, expected.ClientInstanceId, expected.Hash);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        using var timeout = _config.BeginCycle(ct, TimeSpan.FromSeconds(20));
         var token = timeout.Token;
         try
         {
@@ -128,7 +129,7 @@ public partial class ArrImportService
                 await claim.CommitAsync(token);
             }
             if (receipt.Stage != "moving") throw new IOException("The category no longer agrees with the saved move.");
-            if (_config.Revision != _config.LatestRevision) return;
+            if (!_config.IsOperationCurrent()) return;
             // Re-read after recording the intent. A manually managed torrent retains its storage path on category change.
             current = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
             if (!SameParkingPayload(expected, current) || current!.Category != receipt.Source
@@ -136,8 +137,23 @@ public partial class ArrImportService
                 throw new IOException("The torrent changed before the category update.");
             if (_seedingService == null || !await _seedingService.HnrAllowsDeleteAsync(current!, "failed torrent parking", token))
                 throw new IOException("HnR clearance changed before the category update; preserving the source category.");
-            if (!await client.SetCategoryAsync([expected.Hash], destination, token))
-                throw new IOException("The client did not confirm the category update.");
+            if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
+            var command = TorrentStateCommands.TryDispatch(_dbContext, current!, TorrentStateCommands.Park, destination);
+            if (command == null) return;
+            using var failure = FailureObservation.Begin();
+            bool accepted;
+            try
+            {
+                accepted = await client.SetCategoryAsync([expected.Hash], destination, token);
+            }
+            catch
+            {
+                TorrentStateCommands.RecordOutcome(_dbContext, command, "uncertain");
+                throw;
+            }
+            TorrentStateCommands.RecordOutcome(_dbContext, command, accepted ? "awaiting-observation"
+                : TorrentStateCommands.IsDefinitiveRejection(failure.Failure) ? "rejected" : "uncertain");
+            if (!accepted) throw new IOException("The client did not confirm the category update.");
             await FinishParkingAsync(instance, arr, expected.ClientInstanceId, expected.Hash, receipt, queue, token);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -169,11 +185,10 @@ public partial class ArrImportService
             ORDER BY CASE WHEN Key > {cursor.Position} THEN 0 ELSE 1 END, Key
             LIMIT 50
             """).AsNoTracking().ToListAsync(ct);
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        budget.CancelAfter(TimeSpan.FromSeconds(30));
+        using var budget = _config.BeginCycle(ct, TimeSpan.FromSeconds(30));
         foreach (var row in rows)
         {
-            if (budget.IsCancellationRequested || _config.Revision != _config.LatestRevision) break;
+            if (budget.IsCancellationRequested || !_config.IsOperationCurrent()) break;
             cursor.Position = row.Key;
             var separator = row.Key.IndexOf('|');
             if (separator <= 0 || row.Key.Length <= separator + 16) continue;
@@ -183,10 +198,11 @@ public partial class ArrImportService
             try
             {
                 var receipt = FailedTorrentReceipt.Parse(row.Data);
+                var observedAt = DateTime.UtcNow.Ticks;
                 var current = await ReadParkingTorrentAsync(clientId, hash, budget.Token);
                 if (current?.IsAutomationExcluded() == true || receipt.Stage == "moving" && current?.Category == receipt.Source) continue;
-                if (current == null || !FreeSpacePauseGuard.TryEnter(_dbContext, current, out var pauseLease)) continue;
-                using var locked = pauseLease;
+                if (current == null) continue;
+                TorrentStateCommands.Reconcile(_dbContext, current, observedAt, TorrentStateCommands.Park);
                 using var queue = OpenParkingQueue(arr);
                 await FinishParkingAsync(instance, arr, clientId, hash, receipt, queue, budget.Token);
             }
@@ -213,8 +229,10 @@ public partial class ArrImportService
             SavePath = receipt.SavePath,
             ContentPath = receipt.ContentPath
         };
+        var observedAt = DateTime.UtcNow.Ticks;
         var current = await ReadParkingTorrentAsync(clientId, hash, ct);
         if (current != null && (current.IsAutomationExcluded() || FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current))) return;
+        if (current != null) TorrentStateCommands.Reconcile(_dbContext, current, observedAt, TorrentStateCommands.Park);
         var settings = _config.GetTorrentClient(clientId);
         if (!SameParkingPayload(expected, current) || current!.Category != receipt.Destination
             || settings == null || ParkingClientIdentity(settings) != receipt.ClientHost
@@ -239,7 +257,7 @@ public partial class ArrImportService
         }
         while (true)
         {
-            var (matches, liveTorrent, _) = await ReadOwnedQueueAsync(queue, current, removed: false, ct);
+            var (matches, liveTorrent, _) = await ReadOwnedQueueAsync(queue, current, removed: false, ct, allowClientRoute: false);
             if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, liveTorrent!)) return;
             if (receipt.QueueEvidence == null || matches.Any(row =>
                 !receipt.QueueEvidence.TryGetValue(row.Id, out var savedRow) || savedRow != QueueRowEvidence(row)))
@@ -255,7 +273,7 @@ public partial class ArrImportService
                 break;
             }
             var rowId = matches[0].Id;
-            if (_config.Revision != _config.LatestRevision) return;
+            if (!_config.IsOperationCurrent()) return;
             if (receipt.Blocklist)
             {
                 // Reserve this side effect before sending it so ambiguous responses cannot double-blocklist.
@@ -268,18 +286,27 @@ public partial class ArrImportService
                 if (!await queue.Remove(rowId, receipt.Blocklist, ct))
                     throw new IOException("Arr did not confirm the queue-only removal.");
             }
-            catch (ArrApiException ex) when (receipt.Blocklist && ex.StatusCode is
-                System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
+            catch (Exception ex) when (receipt.Blocklist && (ex is MutationNotDispatchedException
+                || ex is ArrApiException
+                {
+                    StatusCode: System.Net.HttpStatusCode.BadRequest
+                    or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden
+                }))
             {
-                await StoreParkingAsync(key, receipt with
-                { AttemptedQueueIds = receipt.AttemptedQueueIds!.Where(id => id != rowId).ToArray() }, raw, ct);
+                var released = receipt with { AttemptedQueueIds = receipt.AttemptedQueueIds!.Where(id => id != rowId).ToArray() };
+                await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw, JsonConvert.SerializeObject(released));
+                if (ex is MutationNotDispatchedException) return;
                 throw;
             }
             if (receipt.Blocklist)
             {
-                receipt = receipt with { ConfirmedQueueIds = [.. receipt.ConfirmedQueueIds ?? [], rowId] };
-                if (!await StoreParkingAsync(key, receipt, raw, ct)) return;
-                raw = JsonConvert.SerializeObject(receipt);
+                receipt = receipt with
+                {
+                    ConfirmedQueueIds = ConfirmBlocklistRows(queue, matches, receipt.ConfirmedQueueIds ?? [])
+                };
+                var confirmed = JsonConvert.SerializeObject(receipt);
+                if (!await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw, confirmed)) return;
+                raw = confirmed;
             }
             if ((await queue.Read(ct)).Any(row => HashMatches(row.Hash, hash) && row.Id == rowId))
                 throw new IOException("Arr still reports the queue row after removal.");
@@ -345,7 +372,7 @@ public partial class ArrImportService
 
     private async Task<bool> StoreParkingAsync(string key, FailedTorrentReceipt receipt, string? previous, CancellationToken ct)
     {
-        if (_config.Revision != _config.LatestRevision) return false;
+        if (!_config.IsOperationCurrent()) return false;
         var data = JsonConvert.SerializeObject(receipt);
         return await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {data})
@@ -371,7 +398,7 @@ public partial class ArrImportService
             case "radarr":
                 var r = new RadarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
                 return new(r, async ct => (await r.GetAllQueueAsync(ct)).Select(row =>
-                    new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath, ParkingCandidates("Movie", row.MovieId))).ToArray(),
+                    new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath, ParkingCandidates("Movie", row.MovieId), row.DownloadClient)).ToArray(),
                     (id, block, ct) => r.DeleteFromQueueAsync(id, false, block, ct, skipRedownload: true, throwOnFailure: true, singleAttempt: true));
             case "sonarr":
                 var s = new SonarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
@@ -380,18 +407,18 @@ public partial class ArrImportService
                         allowSeriesFallback && row.EpisodeIds.All(id => id <= 0) && row.SeriesId is > 0
                             && arr.Search.SearchBySeries.Equals("series", StringComparison.OrdinalIgnoreCase)
                             ? [new SearchCandidate { Type = "Episode", SeriesId = row.SeriesId, Reason = "Retry" }]
-                            : row.EpisodeIds.SelectMany(id => ParkingCandidates("Episode", id, row.SeriesId)).ToArray())).ToArray(),
+                            : row.EpisodeIds.SelectMany(id => ParkingCandidates("Episode", id, row.SeriesId)).ToArray(), row.DownloadClient)).ToArray(),
                     (id, block, ct) => s.DeleteFromQueueAsync(id, false, block, ct, skipRedownload: true, throwOnFailure: true, singleAttempt: true));
             case "lidarr":
                 var l = new LidarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
                 return new(l, async ct => (await l.GetAllQueueAsync(ct)).Select(row =>
-                    new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath, ParkingCandidates("Album", row.AlbumId))).ToArray(),
+                    new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath, ParkingCandidates("Album", row.AlbumId), row.DownloadClient)).ToArray(),
                     (id, block, ct) => l.DeleteFromQueueAsync(id, false, block, ct, skipRedownload: true, throwOnFailure: true, singleAttempt: true));
             case "readarr":
                 var b = new ReadarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
                 return new(b, async ct => (await b.GetAllQueueAsync(ct)).Select(row =>
                     new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath,
-                        ReadarrQueueCandidates(row.BookId, allowSeriesFallback ? row.AuthorId : null))).ToArray(),
+                        ReadarrQueueCandidates(row.BookId, allowSeriesFallback ? row.AuthorId : null), row.DownloadClient)).ToArray(),
                     (id, block, ct) => b.DeleteFromQueueAsync(id, false, block, ct, skipRedownload: true, throwOnFailure: true, singleAttempt: true));
             default: throw new IOException("This Arr adapter has no verified queue-only removal.");
         }

@@ -43,7 +43,7 @@ internal static class ArrImportClient
         if (response.ResponseStatus is ResponseStatus.Completed or ResponseStatus.Error && response.StatusCode is
             HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             throw new ImportSubmissionRejectedException(response.StatusCode);
-        await ArrActivityTracking.RecordAcceptedAsync(request, response, ct);
+        await ArrActivityTracking.RecordAcceptedAsync(request, response, ConfigMutationGuard.DispatchedActionToken(ct));
         ArrClientResponse.EnsureSuccess(response, "POST ManualImport");
         return JObject.Parse(response.Content ?? "{}")["id"]?.Value<int>() is > 0 and var id
             ? id : throw new IOException("Arr accepted an import without a command receipt.");

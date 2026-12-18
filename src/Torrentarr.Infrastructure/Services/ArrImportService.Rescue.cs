@@ -8,6 +8,7 @@ using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Database.Models;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -66,7 +67,7 @@ public partial class ArrImportService
         if (torrent.IsAutomationExcluded()) return ImportRescueOutcome.NotApplicable;
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
-        if (_config.Revision != _config.LatestRevision) return ImportRescueOutcome.Pending;
+        if (!_config.IsOperationCurrent()) return ImportRescueOutcome.Pending;
         var plan = await ReconcileImportPlanAsync(torrent, category, ct);
         if (plan.HasValue) return plan.Value;
         return await TryRescueImportCoreAsync(torrent, category, allowSubmission: true, allowMissing: false, ct);
@@ -96,12 +97,11 @@ public partial class ArrImportService
             LIMIT 100
             """).AsNoTracking().ToListAsync(ct);
         if (rows.Count == 0) return;
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        budget.CancelAfter(TimeSpan.FromSeconds(30));
+        using var budget = _config.BeginCycle(ct, TimeSpan.FromSeconds(30));
         var inventories = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
         foreach (var row in rows)
         {
-            if (_config.Revision != _config.LatestRevision) break;
+            if (!_config.IsOperationCurrent()) break;
             cursor.Position = row.Key;
             var issue = new OperationalIssueReport("import.rescue-reconciliation", "automation", "Import rescue reconciliation is blocked",
                 "Stored import rescue evidence could not be reconciled. Its claim is retained.",
@@ -136,13 +136,7 @@ public partial class ArrImportService
                     ContentPath = receipt.ContentPath,
                     SavePath = receipt.SavePath
                 };
-                var outcome = await TryRescueImportCoreAsync(missing, category, allowSubmission: false, allowMissing: true, budget.Token);
-                if (outcome == ImportRescueOutcome.Confirmed && _config.Revision == _config.LatestRevision)
-                    await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
-                        UPDATE torrentlibrary SET imported = 1, importsubmittedat = NULL
-                        WHERE hash = {hash} COLLATE NOCASE AND qbitinstance = {clientName} COLLATE NOCASE
-                            AND arrinstance = {instance} COLLATE NOCASE AND torrentaddedon = {receipt.AddedOn}
-                        """, budget.Token);
+                await TryRescueImportCoreAsync(missing, category, allowSubmission: false, allowMissing: true, budget.Token);
                 if (_issues != null) await _issues.ResolveAsync(issue, budget.Token);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { break; }
@@ -160,7 +154,7 @@ public partial class ArrImportService
     {
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
-        if (_config.Revision != _config.LatestRevision) return ImportRescueOutcome.Pending;
+        if (!_config.IsOperationCurrent()) return ImportRescueOutcome.Pending;
         var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr)) return ImportRescueOutcome.NotApplicable;
         var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
@@ -189,8 +183,7 @@ public partial class ArrImportService
         if (receipt.Stage != "pending" && (!arr.Torrent.RescueBlockedImports || !arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)))
             return ImportRescueOutcome.NotApplicable;
 
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        using var timeout = _config.BeginCycle(ct, TimeSpan.FromSeconds(15));
         var token = timeout.Token;
         try
         {
@@ -219,8 +212,19 @@ public partial class ArrImportService
                         && !await RescueImportActiveAsync(client, instance, receipt, torrent, token)
                         && await RescueTorrentUnchangedAsync(torrent, token, allowMissing))
                     {
+                        // A missing-torrent scan does not revisit confirmed receipts. Publish both records together.
+                        await using var completion = allowMissing ? await _dbContext.Database.BeginTransactionAsync(token) : null;
                         receipt.Stage = "confirmed";
                         if (!await StoreRescueAsync(key, receipt, previous, token)) return ImportRescueOutcome.Pending;
+                        if (completion != null)
+                        {
+                            await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                                UPDATE torrentlibrary SET imported = 1, importsubmittedat = NULL
+                                WHERE hash = {torrent.Hash} COLLATE NOCASE AND qbitinstance = {torrent.ClientInstanceId} COLLATE NOCASE
+                                    AND arrinstance = {instance} COLLATE NOCASE AND torrentaddedon = {receipt.AddedOn}
+                                """, token);
+                            await completion.CommitAsync(token);
+                        }
                         if (_issues != null) await _issues.ResolveAsync(issue, token);
                         _logger.LogInformation("Import rescue confirmed by Arr history for {Hash} on {Instance}", torrent.Hash, instance);
                         return ImportRescueOutcome.Confirmed;
@@ -266,12 +270,13 @@ public partial class ArrImportService
             var filters = _sharedFilters?.Capture(arr.Torrent);
             if (arr.Torrent.SharedFileFilters.Count > 0 && filters?.Available != true) return ImportRescueOutcome.Pending;
             var files = await torrentClient.GetTorrentFilesAsync(torrent.Hash, token);
-            var preview = await client.GetManualImportsAsync(torrent.Hash, token);
+            var preview = await client.GetManualImportsAsync(matching[0].DownloadId!, token);
             var prepared = PrepareRescueFile(torrent, matching[0], arr.Torrent, settings.Maintenance.PathMappings, files, preview, filters, token);
             if (prepared == null) return ImportRescueOutcome.NotApplicable;
             if (!await RescueTorrentUnchangedAsync(torrent, token)) return ImportRescueOutcome.NotApplicable;
             var freshQueue = (await client.GetAllQueueAsync(token)).Where(item => string.Equals(item.DownloadId, torrent.Hash, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (freshQueue.Length != 1 || freshQueue[0].Id != matching[0].Id || freshQueue[0].MovieId != matching[0].MovieId
+                || !string.Equals(freshQueue[0].DownloadId, matching[0].DownloadId, StringComparison.Ordinal)
                 || !SupportedRescue(freshQueue[0]) || !RescueOutputMatches(torrent, freshQueue[0].OutputPath, settings.Maintenance.PathMappings))
                 return ImportRescueOutcome.NotApplicable;
             using (var importClient = ArrImportClient.Create(arr))
@@ -284,7 +289,7 @@ public partial class ArrImportService
                 if (arr.Search.ForceMinimumCustomFormat)
                 {
                     var refreshed = PrepareRescueFile(torrent, freshQueue[0], arr.Torrent, settings.Maintenance.PathMappings,
-                        files, await client.GetManualImportsAsync(torrent.Hash, token), filters, token);
+                        files, await client.GetManualImportsAsync(freshQueue[0].DownloadId!, token), filters, token);
                     var profile = await ReadFormatProfileAsync(Read, current);
                     if (refreshed == null || !JToken.DeepEquals(prepared.File, refreshed.File)
                         || AssessCustomFormat(CustomFormatScore(refreshed.Candidate, profile), [], true, ReadMinimumFormatScore(profile))
@@ -313,10 +318,19 @@ public partial class ArrImportService
                     || !await StoreRescueAsync(key, claim, previous, token)) return ImportRescueOutcome.Pending;
                 await transaction.CommitAsync(token);
             }
-            if (_config.Revision != _config.LatestRevision) return ImportRescueOutcome.Pending;
             using var clientActivity = ArrActivityTracking.ForClient(torrent.ClientInstanceId);
             using var activity = ArrActivityTracking.Begin(_dbContext, _logger, instance, arr, "import", torrent.Hash);
-            var command = await client.ImportMatchedFileAsync(prepared.File, token);
+            CommandResponse? command;
+            try
+            {
+                if (!_config.IsOperationCurrent()) throw new MutationNotDispatchedException("Configuration changed before import rescue dispatch.");
+                command = await client.ImportMatchedFileAsync(prepared.File, token);
+            }
+            catch (MutationNotDispatchedException)
+            {
+                await MaintenancePersistence.FinishClaimAsync(_dbContext, key, JsonConvert.SerializeObject(claim), previous);
+                return ImportRescueOutcome.Pending;
+            }
             _logger.LogInformation("Import rescue submitted for {Hash} on {Instance}; command={CommandId}; confirmation is pending", torrent.Hash, instance, command?.Id);
             return ImportRescueOutcome.Pending;
         }
@@ -350,7 +364,7 @@ public partial class ArrImportService
 
     private async Task<bool> StoreRescueAsync(string key, ImportRescueReceipt receipt, string? previous, CancellationToken ct)
     {
-        if (_config.Revision != _config.LatestRevision) return false;
+        if (!_config.IsOperationCurrent()) return false;
         var data = JsonConvert.SerializeObject(receipt);
         return await _dbContext.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key,Data) VALUES ({key},{data}) ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data WHERE Data={previous ?? ""}", ct) == 1;
     }
@@ -444,7 +458,7 @@ public partial class ArrImportService
         {
             ["path"] = candidate["path"]!.DeepClone(),
             ["movieId"] = queue.MovieId,
-            ["downloadId"] = torrent.Hash,
+            ["downloadId"] = candidate["downloadId"]!.DeepClone(),
             ["quality"] = candidate["quality"]!.DeepClone(),
             ["languages"] = candidate["languages"]!.DeepClone()
         };

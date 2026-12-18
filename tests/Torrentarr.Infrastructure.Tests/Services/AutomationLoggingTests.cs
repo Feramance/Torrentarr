@@ -137,6 +137,39 @@ public class AutomationLoggingTests
     }
 
     [Fact]
+    public async Task RadarrUpgradeSelectsOnlyUnmetEligibleMoviesFromTheOwningInstance()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Arr-test"] = new()
+        {
+            Type = "radarr",
+            Category = "media",
+            Search = new() { CustomFormatUnmetSearch = true, QualityUnmetSearch = true }
+        };
+        db.Movies.AddRange(
+            new MoviesFilesModel { ArrInstance = "Arr-test", ArrId = 1, Monitored = true, HasFile = true, QualityMet = false, CustomFormatMet = false },
+            new MoviesFilesModel { ArrInstance = "Arr-test", ArrId = 2, Monitored = true, HasFile = true, QualityMet = false, CustomFormatMet = true },
+            new MoviesFilesModel { ArrInstance = "Arr-test", ArrId = 3, Monitored = true, HasFile = false, QualityMet = false, CustomFormatMet = false },
+            new MoviesFilesModel { ArrInstance = "Arr-test", ArrId = 4, Monitored = true, HasFile = true, Searched = true, QualityMet = false, CustomFormatMet = false },
+            new MoviesFilesModel { ArrInstance = "Arr-test", ArrId = 5, Monitored = true, HasFile = true, QualityMet = true, CustomFormatMet = true },
+            new MoviesFilesModel { ArrInstance = "Sibling", ArrId = 1, Monitored = true, HasFile = true, QualityMet = false, CustomFormatMet = false });
+        await db.SaveChangesAsync();
+        List<SearchCandidate> submitted = [];
+        var executor = new Mock<ISearchExecutor>();
+        executor.Setup(e => e.ExecuteSearchesAsync("Arr-test", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
+            .Callback((string _, IEnumerable<SearchCandidate> candidates, CancellationToken _) => submitted = candidates.ToList())
+            .ReturnsAsync(new SearchResult());
+        var service = new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor.Object,
+            new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new()));
+
+        await service.SearchQualityUpgradesAsync("media");
+
+        submitted.Select(candidate => (candidate.ArrId, candidate.Reason))
+            .Should().BeEquivalentTo(new[] { (1, "CustomFormat"), (2, "Quality") });
+    }
+
+    [Fact]
     public void SonarrEligibility_LogsSpecialsAndUnairedDecisions()
     {
         var logger = new ActivityLogger<ArrMediaService>(LogLevel.Debug);

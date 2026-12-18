@@ -249,7 +249,8 @@ public static class WorkerHistory
         try
         {
             var response = await execute();
-            if (!ct.IsCancellationRequested && ResponseFailure.Diagnose(response, client == null ? "Arr" : "qBittorrent", SafeOperation(request)) is { } failure)
+            var completedToken = HttpRetryHelper.IsRead(request) ? ct : ConfigMutationGuard.DispatchedActionToken(ct);
+            if (!completedToken.IsCancellationRequested && ResponseFailure.Diagnose(response, client == null ? "Arr" : "qBittorrent", SafeOperation(request)) is { } failure)
             {
                 FailureObservation.Record(failure);
                 if (Current.Value == null) Serilog.Log.Warning("Dependency failure: {Dependency}; operation={Operation}; cause={Cause}; HTTP={Status}; transport={Transport}; retryAt={RetryAt}",
@@ -258,12 +259,12 @@ public static class WorkerHistory
                     failure.Dependency, failure.Operation, failure.Cause, failure.Confidence, failure.HttpStatus, failure.TransportStatus, failure.RetryAt);
             }
             else if (response.IsSuccessful) FailureObservation.Complete(client == null ? "Arr" : "qBittorrent", SafeOperation(request));
-            await RecordResponseAsync(info, response, client ?? "", ct.IsCancellationRequested, SafeOperation(request));
+            await RecordResponseAsync(info, response, client ?? "", completedToken.IsCancellationRequested, SafeOperation(request));
             return response;
         }
         catch (Exception ex)
         {
-            var failure = ex is OperationCanceledException && ct.IsCancellationRequested ? null
+            var failure = ex is MutationNotDispatchedException || ex is OperationCanceledException && ct.IsCancellationRequested ? null
                 : FailureDiagnostics.FromException(ex, client == null ? "Arr" : "qBittorrent", SafeOperation(request));
             if (failure != null) FailureObservation.Record(failure);
             var details = info == null ? null : JObject.Parse(info.Details);
@@ -276,7 +277,7 @@ public static class WorkerHistory
                 RunId = CurrentSubject.Value?.RunId ?? "",
                 Summary = info.Summary,
                 Details = details!.ToString(Newtonsoft.Json.Formatting.None),
-                Outcome = "unknown",
+                Outcome = ex is MutationNotDispatchedException ? "skipped" : "unknown",
                 ClientInstance = client ?? ArrActivityTracking.ClientInstance
             });
             throw;

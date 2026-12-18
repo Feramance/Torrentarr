@@ -62,14 +62,9 @@ public class QBitCategoryWorkerManager : BackgroundService
         }
 
         if (_workers.IsEmpty)
-        {
             _logger.LogDebug("No qBit-only managed categories to process");
-            try { await Task.Delay(Timeout.Infinite, stoppingToken); }
-            catch (OperationCanceledException) { }
-            return;
-        }
-
-        _logger.LogInformation("Started {Count} qBit-only category worker(s)", _workers.Count);
+        else
+            _logger.LogInformation("Started {Count} qBit-only category worker(s)", _workers.Count);
         try { await Task.Delay(Timeout.Infinite, stoppingToken); }
         catch (OperationCanceledException) { }
 
@@ -225,12 +220,13 @@ public class QBitCategoryWorkerManager : BackgroundService
             var scans = new TorrentScanSchedule(Clock);
             while (!ct.IsCancellationRequested)
             {
-                using var configuration = _config.BeginOperation();
+                using var configuration = _config.BeginAutomationOperation();
+                using var cycle = _config.BeginCycle(ct);
                 var intervals = TorrentScanSchedule.Intervals(_config);
                 var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 try
                 {
-                    if (!await _connectivityService.IsConnectedAsync(ct))
+                    if (!await _connectivityService.IsConnectedAsync(cycle.Token))
                     {
                         _stateManager.Update(stateName, s => s.Status = "Waiting for connectivity...");
                         await WaitAsync(TimeSpan.FromSeconds(_config.Settings.NoInternetSleepTimer), ct);
@@ -238,28 +234,29 @@ public class QBitCategoryWorkerManager : BackgroundService
                     }
 
                     using var processing = ConfigMutationGuard.EnterProcessing();
-                    if (initializedRevision != _config.Revision)
+                    if (initializedRevision != _config.GetComponentRevision(string.Empty))
                     {
                         using var initScope = _scopeFactory.CreateScope();
                         var ensure = initScope.ServiceProvider.GetRequiredService<QBitCategoryEnsureService>();
-                        await ensure.EnsureCategoryOnAllInstancesAsync(category, ct);
-                        await EnsureTrackerTagsAsync(initScope, ct);
-                        initializedRevision = _config.Revision;
+                        await ensure.EnsureCategoryOnAllInstancesAsync(category, cycle.Token);
+                        await EnsureTrackerTagsAsync(initScope, cycle.Token);
+                        initializedRevision = _config.GetComponentRevision(string.Empty);
                     }
                     _stateManager.Update(stateName, s => s.Status = "Processing torrents...");
                     using var scope = _scopeFactory.CreateScope();
                     var processor = scope.ServiceProvider.GetRequiredService<ITorrentProcessor>();
                     var pathTracker = scope.ServiceProvider.GetRequiredService<IImportPathTracker>();
 
-                    due = scans.TakeDue(intervals, _config.Revision);
-                    if (due.Count > 0) await processor.ProcessTorrentsAsync(category, due, ct);
+                    due = scans.TakeDue(intervals, _config.GetComponentRevision(string.Empty));
+                    if (due.Count > 0) await processor.ProcessTorrentsAsync(category, due, cycle.Token);
 
-                    ClientDownloadPaths.Clean(_config, pathTracker);
+                    ClientDownloadPaths.PruneCache(_config, pathTracker);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     break;
                 }
+                catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested) { continue; }
                 catch (ConfigurationBusyException) { }
                 catch (TorrentProcessingUnavailableException ex)
                 {

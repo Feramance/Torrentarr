@@ -148,13 +148,6 @@ export function TrackerSettings({
             const name = String(item.Name || `Tracker ${position + 1}`);
             const scope = trackerScope(item);
             const protection = item.Protection as ConfigDocument | undefined;
-            const policy = protection?.Policy ?? "custom";
-            const policyLabel =
-              policy === "onlyencodes"
-                ? "OnlyEncodes"
-                : policy === "torrentleech-power"
-                  ? "TorrentLeech Power"
-                  : "Custom";
             const facts: [string, string][] = [
               [
                 scope.key === "ClientIds"
@@ -164,14 +157,13 @@ export function TrackerSettings({
               ],
             ];
             if (protection) {
-              facts.push(["Protection policy", policyLabel]);
               facts.push([
                 "Completed clearance",
                 protection.Enabled === false
                   ? "Disabled"
-                  : completionModeLabel(
-                      String(protection.CompletionMode ?? "or"),
-                    ),
+                  : protection.CompletionMode
+                    ? completionModeLabel(String(protection.CompletionMode))
+                    : "Inherited",
               ]);
             }
 
@@ -184,7 +176,7 @@ export function TrackerSettings({
                 key={position}
                 name={name}
                 subtitle={
-                  configOverviewUrl(item.URI)?.hostname ??
+                  configOverviewUrl(item.Uri ?? item.URI)?.hostname ??
                   "Tracker address not configured"
                 }
                 active={index === position}

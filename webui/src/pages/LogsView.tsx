@@ -14,7 +14,14 @@ import {
   useState,
   type JSX,
 } from "react";
-import { colourLog, logLevel, newestAggregate } from "./logPresentation";
+import {
+  colourLog,
+  datedLogStream,
+  logFileLabel,
+  logLevel,
+  newestAggregate,
+  newestStreamLog,
+} from "./logPresentation";
 import { LazyLog } from "@melloware/react-logviewer";
 import {
   getLogDelta,
@@ -79,15 +86,30 @@ function splitLogLines(content: string): string[] {
   return lines;
 }
 
-function trimRingBuffer(lines: string[]): string[] {
-  if (lines.length <= RING_BUFFER_MAX_LINES) {
-    return lines;
-  }
-  return lines.slice(lines.length - RING_BUFFER_MAX_LINES);
+function payloadLines(payload: LogTailPayload): string[] {
+  return payload.line_start_bytes
+    ? payload.content.split("\n").slice(0, payload.line_start_bytes.length)
+    : splitLogLines(payload.content);
 }
 
-function lineMatchesLevel(line: string, levels: Set<string>): boolean {
-  return levels.size === 0 || levels.has(logLevel(line) ?? "");
+function olderCursor(payload: LogTailPayload) {
+  return payload.older_bytes ?? payload.start_bytes ?? 0;
+}
+
+function readMatch(match: LogSearchMatch) {
+  return getLogTailJson(match.file, {
+    lines: 200,
+    aroundLine: match.line,
+    ...(match.start_bytes != null &&
+      match.end_bytes != null &&
+      match.inode != null && {
+        match: {
+          start: match.start_bytes,
+          end: match.end_bytes,
+          inode: match.inode,
+        },
+      }),
+  });
 }
 
 export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
@@ -117,6 +139,11 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
   const [levelFilters, setLevelFilters] = useState<Set<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState("");
   const [includeRotated, setIncludeRotated] = useState(true);
+  const [searchRequest, setSearchRequest] = useState<{
+    file: string;
+    query: string;
+  }>();
+  const levels = useMemo(() => Array.from(levelFilters), [levelFilters]);
   const [searching, setSearching] = useState(false);
   const [searchMatches, setSearchMatches] = useState<LogSearchMatch[]>([]);
   const [searchTruncated, setSearchTruncated] = useState(false);
@@ -126,35 +153,34 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
   const related = relatedLogs !== dismissedRelated ? relatedLogs : undefined;
   const [relatedResult, setRelatedResult] = useState<{
     request: NonNullable<typeof relatedLogs>;
+    levels: string[];
     matches?: LogSearchMatch[];
     truncated?: boolean;
     error?: boolean;
   }>();
-  const relatedFile = useMemo(() => {
-    if (!related) return undefined;
-    const prefix = related.stream + "-";
-    const streamFiles = files
-      .filter(
-        (file) =>
-          file.startsWith(prefix) &&
-          /^\d{8}(?:_\d{3,})?\.log$/.test(file.slice(prefix.length)),
-      )
-      .sort();
-    const day = related.startedAt?.slice(0, 10).replaceAll("-", "");
-    return (
-      streamFiles.find((file) => file === `${prefix}${day}.log`) ??
-      streamFiles.at(-1)
-    );
-  }, [related, files]);
+  const relatedFile = useMemo(
+    () =>
+      related
+        ? newestStreamLog(
+            files,
+            related.stream,
+            related.startedAt?.slice(0, 10).replaceAll("-", ""),
+          )
+        : undefined,
+    [related, files],
+  );
   const [pendingScrollLine, setPendingScrollLine] = useState<number | null>(
     null,
   );
   /** Generation of the loaded JSON tail; zero while replacing the window. */
   const [tailReady, setTailReady] = useState(0);
 
-  const followAggregateRef = useRef(true);
+  const listGeneration = useRef(0);
+  const followRef = useRef(follow);
+  const followStreamRef = useRef<string | null>("all");
   const linesRef = useRef<string[]>([]);
   const headBytesRef = useRef(0);
+  const lineStartsRef = useRef<(number | undefined)[]>([]);
   const windowEpoch = useRef(0);
   const polling = useRef(false);
   const nextBytesRef = useRef(0);
@@ -163,6 +189,7 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
   const sseFailCountRef = useRef(0);
   const selectedRef = useRef(selected);
   const liveUpdatesRef = useRef(liveUpdates);
+  const liveGeneration = useRef(0);
   const activeRef = useRef(active);
   const offsetFromEndRef = useRef(offsetFromEnd);
   const forcePollRef = useRef(forcePoll);
@@ -172,6 +199,10 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
   const { push } = useToast();
   const { theme } = useWebUI();
   const isDark = isDarkTheme(theme);
+  const fileOptions = useMemo(
+    () => files.map((file) => ({ value: file, label: logFileLabel(file) })),
+    [files],
+  );
   const selectStyles = useMemo(() => getSelectStyles(isDark), [isDark]);
   const [lazyLogEpoch, setLazyLogEpoch] = useState(0);
   const loadedSearchLabel = useId();
@@ -193,6 +224,10 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
     selectedRef.current = selected;
     windowEpoch.current++;
   }
+
+  useEffect(() => {
+    followRef.current = follow;
+  }, [follow]);
 
   useEffect(() => {
     liveUpdatesRef.current = liveUpdates;
@@ -237,59 +272,82 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
     (payload: LogTailPayload, mode: "replace" | "append") => {
       nextBytesRef.current = payload.next_bytes;
       inodeRef.current = payload.inode;
-      const incoming = splitLogLines(payload.content);
+      const incoming = payloadLines(payload);
+      const starts = payload.line_start_bytes ?? incoming.map(() => undefined);
       if (mode === "replace" || payload.rotated) {
-        headBytesRef.current = payload.start_bytes ?? 0;
-        linesRef.current = trimRingBuffer(incoming);
+        linesRef.current = incoming.slice(-RING_BUFFER_MAX_LINES);
+        lineStartsRef.current = starts.slice(-RING_BUFFER_MAX_LINES);
+        headBytesRef.current = olderCursor(payload);
         setLines(linesRef.current);
         setOffsetFromEnd(0);
-        setHasMoreAbove((payload.start_bytes ?? 0) > 0);
+        setHasMoreAbove(headBytesRef.current > 0);
         return;
       }
-      if (incoming.length === 0) {
-        return;
-      }
+      if (incoming.length === 0) return;
       const combined = [...linesRef.current, ...incoming];
-      const dropped = combined.slice(
-        0,
-        Math.max(0, combined.length - RING_BUFFER_MAX_LINES),
-      );
-      headBytesRef.current += new TextEncoder().encode(
-        dropped.map((line) => line + "\n").join(""),
-      ).length;
-      linesRef.current = trimRingBuffer(combined);
+      const offsets = [...lineStartsRef.current, ...starts];
+      const drop = Math.max(0, combined.length - RING_BUFFER_MAX_LINES);
+      if (drop > 0) {
+        // Older servers omit byte anchors. Use the original estimate for compatibility only.
+        headBytesRef.current =
+          offsets[drop] ??
+          headBytesRef.current +
+            new TextEncoder().encode(combined.slice(0, drop).join("\n") + "\n")
+              .length;
+        setHasMoreAbove(headBytesRef.current > 0);
+      }
+      linesRef.current = combined.slice(drop);
+      lineStartsRef.current = offsets.slice(drop);
       setLines(linesRef.current);
     },
     [],
   );
 
   const loadList = useCallback(async (background = false) => {
+    const generation = ++listGeneration.current;
     if (!background) setLoadingList(true);
     try {
       const data = await getLogs();
+      if (generation !== listGeneration.current) return;
       const list = (data.files ?? []).map((file) =>
         typeof file === "string" ? file : file.name,
       );
       setFiles(list);
       setListError("");
       if (list.length) {
+        const aggregate = newestAggregate(list);
+        const stream = followStreamRef.current;
+        const canFollow =
+          liveUpdatesRef.current &&
+          activeRef.current &&
+          offsetFromEndRef.current === 0 &&
+          (!background || followRef.current);
         setSelected((prev) => {
-          const aggregate = newestAggregate(list);
-          if (followAggregateRef.current && aggregate) return aggregate;
+          const latest =
+            stream === "all"
+              ? aggregate
+              : stream
+                ? newestStreamLog(list, stream)
+                : undefined;
+          if (latest && (!prev || canFollow)) return latest;
           if (prev && list.includes(prev)) {
             return prev;
           }
           return (
-            aggregate ?? list.find((file) => file === "All.log") ?? list[0]
+            latest ??
+            aggregate ??
+            list.find((file) => file === "All.log") ??
+            list[0]
           );
         });
       } else {
         setSelected("");
       }
     } catch (error) {
-      setListError(describeError(error, "Failed to refresh log list"));
+      if (generation === listGeneration.current)
+        setListError(describeError(error, "Failed to refresh log list"));
     } finally {
-      if (!background) setLoadingList(false);
+      if (generation === listGeneration.current) setLoadingList(false);
     }
   }, []);
 
@@ -302,38 +360,52 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
   }, [active, loadList]);
 
   useEffect(() => {
-    if (!active || !related || !relatedFile) return;
+    if (!active || !relatedFile) return;
+    const id = window.setTimeout(() => {
+      followStreamRef.current = null;
+      setSelected(relatedFile);
+    }, 0);
+    return () => window.clearTimeout(id);
+  }, [active, relatedFile]);
+
+  useEffect(() => {
+    if (!active || !related?.runId || !relatedFile) return;
     let current = true;
     const id = window.setTimeout(() => {
-      followAggregateRef.current = false;
-      setSelected(relatedFile);
-      if (!related.runId) return;
       void searchLogs(
         relatedFile,
-        `\\| Operation\\[${related.operation ?? "MaintenanceRun"}\\] \\| CycleId\\[${related.runId}\\](?: \\||$)`,
+        "\\| Operation\\[" +
+          (related.operation ?? "MaintenanceRun") +
+          "\\] \\| CycleId\\[" +
+          related.runId +
+          "\\](?: \\||$)",
         {
           regex: true,
           caseSensitive: true,
           includeRotated: true,
           includeDates: true,
           context: 2,
+          ...(levels.length ? { levels } : {}),
         },
       ).then(
         (result) =>
           current &&
           setRelatedResult({
             request: related,
+            levels,
             matches: result.matches,
             truncated: result.truncated,
           }),
-        () => current && setRelatedResult({ request: related, error: true }),
+        () =>
+          current &&
+          setRelatedResult({ request: related, levels, error: true }),
       );
     }, 0);
     return () => {
       current = false;
       window.clearTimeout(id);
     };
-  }, [active, related, relatedFile]);
+  }, [active, related, relatedFile, levels]);
 
   const fetchTail = useCallback(
     async (showLoading: boolean = false) => {
@@ -347,16 +419,13 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
         const pending = pendingMatchRef.current;
         if (pending && pending.file === selected) {
           pendingMatchRef.current = null;
-          const around = await getLogTailJson(selected, {
-            lines: 200,
-            aroundLine: pending.line,
-          });
+          const around = await readMatch(pending);
           if (selectedRef.current !== selected || windowEpoch.current !== epoch)
             return;
           applyPayload(around, "replace");
           setOffsetFromEnd(1);
           setFollow(false);
-          setHasMoreAbove((around.start_bytes ?? 0) > 0);
+          setHasMoreAbove(olderCursor(around) > 0);
           setPendingScrollLine(
             pending.line -
               (around.start_line ?? Math.max(1, pending.line - 100)) +
@@ -373,7 +442,7 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
             return;
           applyPayload(payload, "replace");
           setOffsetFromEnd(0);
-          setHasMoreAbove((payload.start_bytes ?? 0) > 0);
+          setHasMoreAbove(olderCursor(payload) > 0);
           setPendingScrollLine(null);
           setTailReady(epoch);
         }
@@ -414,16 +483,22 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
         applyPayload(payload, "replace");
         return;
       }
-      headBytesRef.current = payload.start_bytes ?? 0;
-      const older = splitLogLines(payload.content);
-      setHasMoreAbove(headBytesRef.current > 0);
-      if (older.length === 0) {
-        setHasMoreAbove(false);
-      } else {
+      const previousHead = headBytesRef.current;
+      headBytesRef.current = olderCursor(payload);
+      const older = payloadLines(payload);
+      setHasMoreAbove(
+        headBytesRef.current > 0 && headBytesRef.current < previousHead,
+      );
+      setPendingScrollLine(null);
+      if (older.length > 0) {
         linesRef.current = [...older, ...linesRef.current].slice(
           0,
           RING_BUFFER_MAX_LINES,
         );
+        lineStartsRef.current = [
+          ...(payload.line_start_bytes ?? older.map(() => undefined)),
+          ...lineStartsRef.current,
+        ].slice(0, RING_BUFFER_MAX_LINES);
         setLines(linesRef.current);
         setOffsetFromEnd(nextOffset);
         // Pause live while browsing history
@@ -451,6 +526,7 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
     if (!selected || !atTailWindow || polling.current) return;
     polling.current = true;
     const epoch = windowEpoch.current;
+    const generation = liveGeneration.current;
     try {
       const payload = await getLogDelta(
         selected,
@@ -458,7 +534,13 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
         inodeRef.current,
         DEFAULT_LOG_TAIL_LINES,
       );
-      if (selectedRef.current !== selected || windowEpoch.current !== epoch)
+      if (
+        selectedRef.current !== selected ||
+        windowEpoch.current !== epoch ||
+        liveGeneration.current !== generation ||
+        !liveUpdatesRef.current ||
+        !activeRef.current
+      )
         return;
       applyPayload(payload, payload.rotated ? "replace" : "append");
       setTransport("poll");
@@ -478,6 +560,7 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
     }
     const fileName = selected;
     const epoch = windowEpoch.current;
+    const generation = liveGeneration.current;
     const url = getLogStreamUrl(
       fileName,
       nextBytesRef.current,
@@ -491,7 +574,11 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
     const onPayload = (event: MessageEvent, mode: "append" | "replace") => {
       try {
         const payload = JSON.parse(String(event.data)) as LogTailPayload;
-        if (selectedRef.current !== fileName || windowEpoch.current !== epoch)
+        if (
+          eventSourceRef.current !== es ||
+          selectedRef.current !== fileName ||
+          windowEpoch.current !== epoch
+        )
           return;
         applyPayload(payload, mode);
         sseFailCountRef.current = 0;
@@ -508,7 +595,11 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
       onPayload(event as MessageEvent, "replace");
     });
     es.addEventListener("reconnect", (event) => {
-      if (selectedRef.current !== fileName || windowEpoch.current !== epoch)
+      if (
+        eventSourceRef.current !== es ||
+        selectedRef.current !== fileName ||
+        windowEpoch.current !== epoch
+      )
         return;
       try {
         const data = JSON.parse(String((event as MessageEvent).data)) as {
@@ -528,6 +619,8 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
       window.setTimeout(() => {
         if (
           selectedRef.current === fileName &&
+          windowEpoch.current === epoch &&
+          liveGeneration.current === generation &&
           liveUpdatesRef.current &&
           activeRef.current &&
           offsetFromEndRef.current === 0 &&
@@ -548,6 +641,8 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
         window.setTimeout(() => {
           if (
             selectedRef.current === fileName &&
+            windowEpoch.current === epoch &&
+            liveGeneration.current === generation &&
             liveUpdatesRef.current &&
             activeRef.current &&
             offsetFromEndRef.current === 0
@@ -574,8 +669,14 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
       setForcePoll(false);
       setTailReady(0);
       linesRef.current = [];
+      lineStartsRef.current = [];
       setLines([]);
       setSearchMatches([]);
+      setSearchError("");
+      setSearching(false);
+      setSearchRequest((request) =>
+        request?.file === selected ? request : undefined,
+      );
       setPendingScrollLine(null);
       setOffsetFromEnd(0);
       setHasMoreAbove(true);
@@ -613,7 +714,14 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
     () => {
       void loadList(true);
     },
-    liveActive && follow && followAggregateRef.current ? 15000 : null,
+    active &&
+      pageVisible &&
+      liveUpdates &&
+      atTailWindow &&
+      follow &&
+      followStreamRef.current
+      ? 15000
+      : null,
   );
 
   const handleRefreshLogs = useCallback(() => {
@@ -640,8 +748,10 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
       const distanceFromBottom =
         args.scrollHeight - args.scrollTop - args.clientHeight;
       if (distanceFromBottom > 80) {
+        followRef.current = false;
         if (follow) setFollow(false);
       } else if (distanceFromBottom <= 24) {
+        followRef.current = true;
         if (!follow) setFollow(true);
       }
     },
@@ -660,48 +770,61 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
     });
   }, []);
 
-  const filteredLines = useMemo(() => {
+  const { filteredLines, visibleScrollLine } = useMemo(() => {
     let currentLevel: string | undefined;
-    const filtered = lines.filter((line) => {
+    let visibleLineCount = 0;
+    let target: number | undefined;
+    const filteredLines = lines.filter((line, index) => {
       currentLevel = logLevel(line) ?? currentLevel;
-      return (
-        levelFilters.size === 0 ||
-        (currentLevel
-          ? levelFilters.has(currentLevel)
-          : lineMatchesLevel(line, levelFilters))
-      );
+      if (levelFilters.size > 0 && !levelFilters.has(currentLevel ?? ""))
+        return false;
+      visibleLineCount++;
+      if (index + 1 === pendingScrollLine) target = visibleLineCount;
+      return true;
     });
-    return filtered;
-  }, [lines, levelFilters]);
+    return { filteredLines, visibleScrollLine: target };
+  }, [lines, levelFilters, pendingScrollLine]);
   const filteredText = filteredLines.join("\n");
 
-  const runServerSearch = useCallback(async () => {
+  const runServerSearch = useCallback(() => {
     if (!selected || !searchQuery.trim()) return;
-    const epoch = windowEpoch.current;
-    setSearching(true);
-    setSearchError("");
     setShowSearchPanel(true);
-    try {
-      const result = await searchLogs(selected, searchQuery, {
-        includeRotated,
-        context: 2,
-        maxMatches: 200,
-      });
-      if (selectedRef.current !== selected || windowEpoch.current !== epoch)
-        return;
-      setSearchMatches(result.matches);
-      setSearchTruncated(result.truncated);
-    } catch (error) {
-      if (selectedRef.current === selected && windowEpoch.current === epoch)
-        setSearchError(describeError(error, "Search failed"));
-    } finally {
-      setSearching(false);
-    }
-  }, [selected, searchQuery, includeRotated]);
+    setSearchRequest({ file: selected, query: searchQuery.trim() });
+  }, [selected, searchQuery]);
+
+  useEffect(() => {
+    if (!active || related?.runId || searchRequest?.file !== selected) return;
+    let current = true;
+    const id = window.setTimeout(async () => {
+      setSearching(true);
+      setSearchError("");
+      setSearchMatches([]);
+      setSearchTruncated(false);
+      try {
+        const result = await searchLogs(selected, searchRequest.query, {
+          includeRotated,
+          context: 2,
+          maxMatches: 200,
+          ...(levels.length ? { levels } : {}),
+        });
+        if (!current) return;
+        setSearchMatches(result.matches);
+        setSearchTruncated(result.truncated);
+      } catch (error) {
+        if (current) setSearchError(describeError(error, "Search failed"));
+      } finally {
+        if (current) setSearching(false);
+      }
+    }, 0);
+    return () => {
+      current = false;
+      window.clearTimeout(id);
+    };
+  }, [active, related?.runId, selected, searchRequest, includeRotated, levels]);
 
   const openSearchMatch = useCallback(
     async (match: LogSearchMatch) => {
-      followAggregateRef.current = false;
+      followStreamRef.current = null;
       const epoch = ++windowEpoch.current;
       closeStream();
       setOffsetFromEnd(1);
@@ -711,16 +834,13 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
           setSelected(match.file);
           return;
         }
-        const payload = await getLogTailJson(selected, {
-          lines: 200,
-          aroundLine: match.line,
-        });
+        const payload = await readMatch(match);
         if (selectedRef.current !== selected || windowEpoch.current !== epoch)
           return;
         applyPayload(payload, "replace");
         setOffsetFromEnd(1);
         setFollow(false);
-        setHasMoreAbove((payload.start_bytes ?? 0) > 0);
+        setHasMoreAbove(olderCursor(payload) > 0);
         setPendingScrollLine(
           match.line -
             (payload.start_line ?? Math.max(1, match.line - 100)) +
@@ -740,7 +860,9 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
   );
 
   const correlation =
-    relatedResult?.request === related ? relatedResult : undefined;
+    relatedResult?.request === related && relatedResult?.levels === levels
+      ? relatedResult
+      : undefined;
   const displayedMatches = related?.runId
     ? correlation?.matches ?? []
     : searchMatches;
@@ -752,15 +874,21 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
             <label htmlFor="logs-file-select">Log file</label>
             <Select
               inputId="logs-file-select"
-              options={files.map((f) => ({ value: f, label: f }))}
-              value={selected ? { value: selected, label: selected } : null}
+              options={fileOptions}
+              value={
+                selected
+                  ? { value: selected, label: logFileLabel(selected) }
+                  : null
+              }
               onChange={(option) => {
-                followAggregateRef.current = false;
                 if (related) setDismissedRelated(related);
                 const next = option?.value || "";
-                if (next !== selected) {
-                  setSelected(next);
-                }
+                const stream = datedLogStream(next);
+                followStreamRef.current =
+                  stream && newestStreamLog(files, stream) === next
+                    ? stream
+                    : null;
+                if (next !== selected) setSelected(next);
               }}
               isDisabled={!files.length}
               styles={selectStyles}
@@ -768,18 +896,25 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
           </div>
           <div className="logs-toolbar__actions">
             <LiveSwitch
-              label="Stream logs"
+              label="Live"
               checked={liveUpdates}
-              onChange={setLiveUpdates}
+              onChange={(checked) => {
+                liveUpdatesRef.current = checked;
+                liveGeneration.current++;
+                setLiveUpdates(checked);
+                if (!checked) closeStream();
+                else if (!atTailWindow) handleJumpToLatest();
+              }}
             />
-            <label className="hint inline logs-toolbar__check">
-              <input
-                type="checkbox"
-                checked={follow}
-                onChange={(event) => setFollow(event.target.checked)}
-              />
-              <span>Follow latest</span>
-            </label>
+            {(!follow || !atTailWindow) && (
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={handleJumpToLatest}
+              >
+                Jump to latest
+              </button>
+            )}
             <button
               type="button"
               className="btn ghost"
@@ -808,19 +943,6 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
               </button>
               {showMoreMenu ? (
                 <div className="logs-toolbar__more-menu" role="menu">
-                  {!follow ? (
-                    <button
-                      type="button"
-                      className="btn small ghost"
-                      role="menuitem"
-                      onClick={() => {
-                        handleJumpToLatest();
-                        setShowMoreMenu(false);
-                      }}
-                    >
-                      Jump to latest
-                    </button>
-                  ) : null}
                   <button
                     type="button"
                     className="btn small ghost"
@@ -846,7 +968,9 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
         </div>
 
         <div className="logs-toolbar__meta hint">
-          <span>{selected || "No file"}</span>
+          <span title={selected || undefined}>
+            {selected ? logFileLabel(selected) : "No file"}
+          </span>
           <span>·</span>
           <span>
             {levelFilters.size > 0
@@ -978,7 +1102,9 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
                         : correlation.truncated
                           ? "The search reached its limit. Older records may be unavailable in these results."
                           : displayedMatches.length === 0
-                            ? "No retained logs matched this run."
+                            ? levels.length
+                              ? "No retained logs matched this run and the selected levels."
+                              : "No retained logs matched this run."
                             : `${related.operation === "SearchSubmission" ? "Search decision" : "Maintenance run"} ${related.runId}`}
             </span>
             <button
@@ -992,16 +1118,17 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
         )}
         {(related?.runId ? displayedMatches.length > 0 : showSearchPanel) && (
           <div className="logs-search-results">
+            {!related && searchTruncated && (
+              <div className="hint logs-search-truncated">
+                Search was limited. Narrow the search or download the file to
+                inspect all entries.
+              </div>
+            )}
             {displayedMatches.length === 0 ? (
               !searching &&
               !searchError && <EmptyState title="No search results" />
             ) : (
               <>
-                {!related && searchTruncated && (
-                  <div className="hint logs-search-truncated">
-                    Results truncated — refine your query for more precision.
-                  </div>
-                )}
                 <ul className="logs-search-list">
                   {displayedMatches.map((match) => (
                     <li
@@ -1012,8 +1139,11 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
                         className="logs-search-match"
                         onClick={() => void openSearchMatch(match)}
                       >
-                        <span className="logs-search-match__meta">
-                          {match.file}:{match.line}
+                        <span
+                          className="logs-search-match__meta"
+                          title={match.file}
+                        >
+                          {logFileLabel(match.file)}:{match.line}
                         </span>
                         <code className="logs-search-match__text">
                           {match.text}
@@ -1046,7 +1176,7 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
               </label>
               <LazyLog
                 text={viewerText}
-                follow={follow}
+                follow={atTailWindow && follow}
                 enableSearch
                 enableSearchNavigation
                 internacionalization={{
@@ -1055,7 +1185,7 @@ export function LogsView({ active, relatedLogs }: LogsViewProps): JSX.Element {
                 caseInsensitive
                 selectableLines
                 extraLines={1}
-                scrollToLine={pendingScrollLine ?? undefined}
+                scrollToLine={visibleScrollLine}
                 onScroll={handleScroll}
               />
             </div>

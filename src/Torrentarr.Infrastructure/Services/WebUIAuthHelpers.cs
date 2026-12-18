@@ -132,6 +132,7 @@ public static class WebUIAuthHelpers
         if (path.Equals("/web/meta", StringComparison.OrdinalIgnoreCase)) return true;
         if (path.Equals("/web/login", StringComparison.OrdinalIgnoreCase) && (method == "GET" || method == "POST")) return true;
         if (path.Equals("/web/session", StringComparison.OrdinalIgnoreCase) && method == "GET") return true;
+        if (path.Equals("/web/listener-proof", StringComparison.OrdinalIgnoreCase) && method == "GET") return true;
         if (path.Equals("/web/token", StringComparison.OrdinalIgnoreCase) && method == "GET") return true;
         if (path.Equals("/web/auth/set-password", StringComparison.OrdinalIgnoreCase) && method == "POST") return true;
         // The OIDC handler processes callbacks before this access check.

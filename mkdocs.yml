@@ -262,7 +262,6 @@ nav:
   - webui/index.md
   - Console and Statistics: webui/console-statistics.md
   - Processes View: webui/processes.md
-  - Console Statistics: webui/console-statistics.md
   - Issues View: webui/issues.md
   - Logs View: webui/logs.md
   - Arr Views: webui/arr-views.md
@@ -288,6 +287,7 @@ nav:
   - development/index.md
   - Code Style: development/code-style.md
   - Testing: development/testing.md
+  - Scenario Verification: development/scenario-verification.md
   - Release Process: development/release-process.md
   - WebUI Development: development/webui.md
   - Maintenance Verification: development/maintenance-verification.md

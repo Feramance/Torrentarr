@@ -57,6 +57,53 @@ public class ConfigurationEventAuthenticationTests(AuthEnabledWebApplicationFact
 public class ConfigurationEventPolicyTransitionTests
 {
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RotatingBearerTokenChangesApiAccessWithoutEndingLocalBrowserSession(bool standalone)
+    {
+        await using var host = standalone ? null : new TorrentarrWebApplicationFactory();
+        await using var web = standalone ? new StandaloneRadarrEndpointTests.StandaloneFactory() : null;
+        var options = new WebApplicationFactoryClientOptions { AllowAutoRedirect = false };
+        using var browser = standalone ? web!.CreateClient(options) : host!.CreateClient(options);
+        using var previous = standalone ? web!.CreateClient(options) : host!.CreateClient(options);
+        using var current = standalone ? web!.CreateClient(options) : host!.CreateClient(options);
+        var services = standalone ? web!.Services : host!.Services;
+        var config = services.GetRequiredService<TorrentarrConfig>();
+        var reloader = services.GetRequiredService<IConfigReloader>();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+
+        const string protectedRoute = "/api/config/status";
+        const string rotatedToken = "fixture-rotated-token";
+        previous.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", config.WebUI.Token);
+        current.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", rotatedToken);
+
+        var credentials = new { username = "fixture", password = "fixture-password" };
+        using var setup = await previous.PostAsJsonAsync("/web/auth/set-password", credentials, ct);
+        setup.EnsureSuccessStatusCode();
+        using var login = await browser.PostAsJsonAsync("/web/login", credentials, ct);
+        login.EnsureSuccessStatusCode();
+        (await browser.GetFromJsonAsync<JsonElement>("/web/session", ct)).GetProperty("authenticated").GetBoolean().Should().BeTrue();
+        using var beforePrevious = await previous.GetAsync(protectedRoute, ct);
+        beforePrevious.StatusCode.Should().Be(HttpStatusCode.OK);
+        using var beforeCurrent = await current.GetAsync(protectedRoute, ct);
+        beforeCurrent.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+
+        using var rotation = await previous.PostAsJsonAsync("/api/config",
+            new { changes = new Dictionary<string, object> { ["WebUI.Token"] = rotatedToken } }, ct);
+        rotation.EnsureSuccessStatusCode();
+        new ConfigurationLoader(reloader.ConfigPath).Load(persistMigrations: false).WebUI.Token.Should().Be(rotatedToken);
+
+        using var afterPrevious = await previous.GetAsync(protectedRoute, ct);
+        afterPrevious.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        using var afterCurrent = await current.GetAsync(protectedRoute, ct);
+        afterCurrent.StatusCode.Should().Be(HttpStatusCode.OK);
+        (await browser.GetFromJsonAsync<JsonElement>("/web/session", ct)).GetProperty("authenticated").GetBoolean().Should().BeTrue();
+        using var browserToken = await browser.GetAsync("/web/token", ct);
+        browserToken.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]

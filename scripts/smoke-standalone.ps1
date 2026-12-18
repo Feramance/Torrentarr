@@ -15,7 +15,7 @@ $output = Join-Path $workDir 'torrentarr.log'
 $errorOutput = Join-Path $workDir 'torrentarr.err.log'
 $process = $null
 $stub = $null
-$worker = Join-Path $workDir 'torrentarr-worker.exe'
+$worker = Join-Path $workDir 'torrentarr-workers-windows-x64.exe'
 $stubPort = Join-Path $workDir 'arr-port'
 $workerPid = $null
 
@@ -57,15 +57,31 @@ SearchMissing = false
 "@ | Set-Content -LiteralPath $config -Encoding utf8
 
     $oldWorker = $env:TORRENTARR_WORKER_PATH
-    $env:TORRENTARR_WORKER_PATH = $worker
+    Remove-Item Env:TORRENTARR_WORKER_PATH -ErrorAction SilentlyContinue
     $oldConfig = $env:TORRENTARR_CONFIG
+    $oldData = $env:TORRENTARR_OVERRIDES_DATA_PATH
     $oldExtract = $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR
     $env:TORRENTARR_CONFIG = $config
+    $env:TORRENTARR_OVERRIDES_DATA_PATH = $workDir
     $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR = Join-Path $workDir 'extract'
     try {
         & $app --repair-database
         if ($LASTEXITCODE -ne 0) { throw "Database repair failed with exit code $LASTEXITCODE" }
 
+        # Model the on-disk pair left by an interrupted Worker-first update.
+        $suffix = [guid]::NewGuid().ToString('N')
+        $expectedWorker = (Get-FileHash -LiteralPath $worker).Hash
+        Move-Item -LiteralPath $worker -Destination "$worker.bak-$suffix"
+        [IO.File]::WriteAllText($worker, 'interrupted update smoke marker')
+        [IO.File]::WriteAllText("$app.update-pending", (@{
+            Suffix = $suffix
+            WorkerPath = $worker
+            OldHost = (Get-FileHash -LiteralPath $app).Hash
+            NewHost = '0' * 64
+            OldWorker = $expectedWorker
+            NewWorker = (Get-FileHash -LiteralPath $worker).Hash
+        } | ConvertTo-Json -Compress))
+        [IO.File]::Create("$app.update-lock").Dispose()
         $process = Start-Process -FilePath $app -RedirectStandardOutput $output -RedirectStandardError $errorOutput -PassThru
         $baseUrl = "http://127.0.0.1:$Port"
         $healthy = $false
@@ -82,6 +98,14 @@ SearchMissing = false
 
         $health = Invoke-WebRequest -Uri "$baseUrl/health" -UseBasicParsing
         if ($health.Content -notmatch '"healthy"') { throw 'Health endpoint did not report healthy.' }
+        if ((Get-FileHash -LiteralPath $worker).Hash -ne $expectedWorker -or (Test-Path -LiteralPath "$app.update-pending")) {
+            throw 'Standalone Host did not recover the matching Worker.'
+        }
+        $recoveryResult = Get-Content -LiteralPath (Join-Path $workDir 'update-result.json') -Raw | ConvertFrom-Json
+        if ($recoveryResult.LastResult -ne 'error' -or $recoveryResult.LastError -notmatch 'previous binaries were retained') {
+            throw 'Standalone Host did not record the recovered rollback in the smoke data directory.'
+        }
+        Write-Output 'Standalone Host restored the matching Worker before startup'
         $index = (Invoke-WebRequest -Uri "$baseUrl/ui/" -UseBasicParsing).Content
         if ($index -notmatch '<html') { throw 'Embedded UI did not return HTML.' }
         if ($index -notmatch '<script[^>]*src="((?:\.\/|\/)assets\/[^" ]+\.js)"') { throw 'No hashed WebUI asset found.' }
@@ -119,6 +143,7 @@ SearchMissing = false
         if (Get-Process -Id $workerPid -ErrorAction SilentlyContinue) { throw 'Worker survived Host shutdown' }
     } finally {
         if ($null -ne $oldWorker) { $env:TORRENTARR_WORKER_PATH = $oldWorker } else { Remove-Item Env:TORRENTARR_WORKER_PATH -ErrorAction SilentlyContinue }
+        if ($null -ne $oldData) { $env:TORRENTARR_OVERRIDES_DATA_PATH = $oldData } else { Remove-Item Env:TORRENTARR_OVERRIDES_DATA_PATH -ErrorAction SilentlyContinue }
         if ($null -ne $oldConfig) { $env:TORRENTARR_CONFIG = $oldConfig } else { Remove-Item Env:TORRENTARR_CONFIG -ErrorAction SilentlyContinue }
         if ($null -ne $oldExtract) { $env:DOTNET_BUNDLE_EXTRACT_BASE_DIR = $oldExtract } else { Remove-Item Env:DOTNET_BUNDLE_EXTRACT_BASE_DIR -ErrorAction SilentlyContinue }
     }

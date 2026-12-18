@@ -30,6 +30,7 @@ vi.mock("../../pages/ProcessesView", () => ({
 vi.mock("../../pages/ArrCatalogView", () => ({
   ArrCatalogView: () => <input aria-label="catalog filter" />,
 }));
+vi.mock("../../pages/ConfigView", () => ({ ConfigView: () => null }));
 const empty = { ready: true, arrs: [], qbitInstances: {} };
 const offline = {
   ...empty,

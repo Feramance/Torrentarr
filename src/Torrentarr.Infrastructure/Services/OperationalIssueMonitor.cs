@@ -19,6 +19,27 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     private readonly Dictionary<string, (DateTimeOffset CompletedAt, HashSet<string> RunIds)> _maintenanceRuns = new();
     private readonly Dictionary<string, (DateTime Next, int DelayMinutes)> _previewRetries = new(StringComparer.OrdinalIgnoreCase);
 
+    private const string VerifiedResolution = "Verified by background maintenance inspection";
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, OperationalRepairProgress> _previewProgress = new();
+
+    internal OperationalRepairProgress? RepairProgress(OperationalIssue issue)
+    {
+        if (issue.ResolvedAt is { } resolved)
+            return issue.Resolution is VerifiedResolution or ArrImportService.VerifiedQueueRoute or ArrImportService.VerifiedQueueAbsence
+                ? new("verified", VerifiedAt: new DateTimeOffset(resolved, TimeSpan.Zero)) : null;
+        if (_previewProgress.TryGetValue(issue.Id, out var progress)
+            && progress.LastAttemptAt > new DateTimeOffset(issue.LastObserved, TimeSpan.Zero))
+            return progress;
+
+        // A dependency diagnosis is not evidence that a repair has been scheduled.
+        var failure = issue.Evidence?.Failure;
+        return failure is { Confidence: "observed" } &&
+            (issue.ArrInstance.Length > 0 && failure.Cause is "rate-limit" or "service" or "dns" or "connection" or "timeout"
+             || issue.Code is "automation.tracker-registration" or "automation.tracker-peer-limit"
+                 && failure.Cause is "registration" or "peer-limit")
+            ? new("upstream") : null;
+    }
+
     private List<OperationalIssueReport> _configurationIssues = [];
 
     protected override Task ExecuteAsync(CancellationToken ct)
@@ -28,7 +49,17 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     {
         while (!ct.IsCancellationRequested)
         {
-            try { await InspectAsync(ct); }
+            try
+            {
+                await InspectAsync(ct);
+                using var scope = scopes.CreateScope();
+                if (scope.ServiceProvider.GetService<StandaloneIssueSubjectLookup>() is { } subjectLookup
+                    && scope.ServiceProvider.GetService<TorrentarrDbContext>() is { } db)
+                {
+                    using var operation = config.BeginOperation();
+                    await subjectLookup.WarmAsync(db, ct);
+                }
+            }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex) { logger.LogWarning("Operational observations unavailable ({ErrorType}); existing issues retained", ex.GetType().Name); }
             try { await Task.Delay(TimeSpan.FromSeconds(15), ct); } catch (OperationCanceledException) { break; }
@@ -57,6 +88,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         var active = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && i.SubjectType == "preview"
             && (i.Code == "maintenance.preview.tracker-list-failed" || i.Code == "maintenance.preview.file-list-failed"
                 || i.Code == "maintenance.preview.missing-file")).ToListAsync(ct);
+        var activeIds = active.Select(i => i.Id).ToHashSet();
+        foreach (var id in _previewProgress.Keys)
+            if (!activeIds.Contains(id)) _previewProgress.TryRemove(id, out _);
         foreach (var id in _previewRetries.Keys.Where(id => !active.Any(i => i.ClientInstance.Equals(id, StringComparison.OrdinalIgnoreCase))).ToArray())
             _previewRetries.Remove(id);
         var group = active.Where(i => i.LastObserved < now).GroupBy(i => i.ClientInstance, StringComparer.OrdinalIgnoreCase)
@@ -73,28 +107,77 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 "maintenance.preview.file-list-failed" => InventoryRequirements.Files,
                 _ => InventoryRequirements.Files | InventoryRequirements.LocalFiles
             };
-        // Preview evidence is sampled. Re-read the client's entire inventory before declaring recovery.
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var delay = Math.Clamp(_previewRetries.GetValueOrDefault(group.Key).DelayMinutes * 2, 1, 30);
         _previewRetries[group.Key] = (now.AddMinutes(delay), delay);
+        var attempt = new DateTimeOffset(now, TimeSpan.Zero);
+        foreach (var issue in group) _previewProgress[issue.Id] = new("checking", attempt);
+        var blocked = false;
+        var unresolvedIds = new List<long>();
         try
         {
-            var result = await inventory.CollectAsync(new Dictionary<string, InventoryRequirements>(StringComparer.OrdinalIgnoreCase)
-            { [group.Key] = required }, ct);
+            var candidateHash = group.Count() == 1 ? SingleMissingTorrent(group.First()) : null;
+            TorrentInventory result;
+            try
+            {
+                result = await inventory.CollectAsync(new Dictionary<string, InventoryRequirements>(StringComparer.OrdinalIgnoreCase)
+                { [group.Key] = required }, ct, candidateHash);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
+            {
+                blocked = true;
+                unresolvedIds.AddRange(group.Select(issue => issue.Id));
+                throw;
+            }
             if (config.Revision != config.LatestRevision) return;
-            var unresolved = 0;
+            blocked = !result.InspectedClients.Contains(group.Key);
             foreach (var issue in group)
             {
-                if (!CanVerifyPreviewRecovery(issue, result)) { unresolved++; continue; }
-                await issues.ResolveVerifiedAsync(ReportFor(issue), now, "Verified by background maintenance inspection", ct);
+                if (!CanVerifyPreviewRecovery(issue, result)) { unresolvedIds.Add(issue.Id); continue; }
+                await issues.ResolveVerifiedAsync(ReportFor(issue), now, VerifiedResolution, ct);
             }
-            if (unresolved == 0) _previewRetries.Remove(group.Key);
+            if (unresolvedIds.Count == 0) _previewRetries.Remove(group.Key);
         }
         finally
         {
             if (_previewRetries.TryGetValue(group.Key, out var retry))
-                _previewRetries[group.Key] = (now.Add(System.Diagnostics.Stopwatch.GetElapsedTime(started)).AddMinutes(retry.DelayMinutes), retry.DelayMinutes);
+            {
+                var next = now.Add(System.Diagnostics.Stopwatch.GetElapsedTime(started)).AddMinutes(retry.DelayMinutes);
+                _previewRetries[group.Key] = (next, retry.DelayMinutes);
+                var waiting = new OperationalRepairProgress(blocked ? "blocked" : "waiting", attempt, new DateTimeOffset(next, TimeSpan.Zero));
+                foreach (var issue in group)
+                {
+                    if (ct.IsCancellationRequested) _previewProgress.TryRemove(issue.Id, out _);
+                    else _previewProgress[issue.Id] = waiting;
+                }
+            }
+            else
+                foreach (var issue in group) _previewProgress.TryRemove(issue.Id, out _);
+            if (!ct.IsCancellationRequested && config.Revision == config.LatestRevision && unresolvedIds.Count > 0)
+            {
+                var finished = now.Add(System.Diagnostics.Stopwatch.GetElapsedTime(started));
+                try
+                {
+                    db.OperationalRepairAttempts.AddRange(unresolvedIds.Select(id => new OperationalRepairAttempt
+                    { IssueId = id, StartedAt = now, FinishedAt = finished, Outcome = blocked ? "blocked" : "not-verified" }));
+                    await db.SaveChangesAsync(ct);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    logger.LogDebug("Repair check history unavailable ({ErrorType}); issue remains open", ex.GetType().Name);
+                }
+            }
         }
+    }
+
+    private static string? SingleMissingTorrent(OperationalIssue issue)
+    {
+        // Sampled evidence still requires a full client inspection.
+        if (issue.Code != "maintenance.preview.missing-file" || issue.Evidence is not { AffectedTorrents: 1 } evidence
+            || evidence.Files is not { Length: > 0 } files || evidence.AffectedFiles != files.Length) return null;
+        var hash = files[0].TorrentHash;
+        return !string.IsNullOrWhiteSpace(hash) && files.All(f => hash.Equals(f.TorrentHash, StringComparison.OrdinalIgnoreCase))
+            ? hash : null;
     }
 
     private static OperationalIssueReport ReportFor(OperationalIssue issue) => new(issue.Code, issue.Category, issue.Title,
@@ -259,6 +342,11 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         {
             var state = reloader.GetStatus();
             if (state.State is "error" or "applied") await Observe(new("config.apply", "system", "Configuration could not be applied", $"File={DiagnosticText.Safe(reloader.ConfigPath)}; accepted revision={state.AcceptedRevision}; state={state.State}; error={DiagnosticText.Safe(state.Error)}; components: {string.Join("; ", state.Components.Select(c => $"{c.Key}: applied={c.Value.AppliedRevision}, error={DiagnosticText.Safe(c.Value.Error)}"))}.", "Open Config and correct the indicated settings in the saved configuration file. Save and verify that all components acknowledge the accepted revision.", Target: "config"), state.State == "error", ct);
+            if (state.Components.TryGetValue("runtime", out var runtime)
+                && (runtime.Error != null || runtime.AppliedRevision >= state.AcceptedRevision))
+                await Observe(new("config.runtime", "system", "Runtime reconciliation needs attention",
+                    DiagnosticText.Safe(runtime.Error ?? "Runtime reconciliation has recovered."),
+                    "Review client connectivity and worker status. The saved configuration remains authoritative.", Target: "processes"), runtime.Error != null, ct);
         }
         var disks = services.GetService<IFreeSpaceService>() is { } storage
             ? await storage.GetFreeSpaceStatsAsync(ct)

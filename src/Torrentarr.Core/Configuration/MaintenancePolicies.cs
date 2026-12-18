@@ -34,6 +34,8 @@ public record TrackerProtectionConfig
     public double MinimumSeedHours { get; set; } = 48;
     public double MinimumRatio { get; set; } = 1;
     public bool AllowClientRatioClearance { get; set; }
+    [Newtonsoft.Json.JsonProperty(DefaultValueHandling = Newtonsoft.Json.DefaultValueHandling.Ignore)]
+    public bool RequireActiveSeedingDuringGrace { get; set; }
     public bool Enabled { get; set; } = true;
     public string CompletionMode { get; set; } = "or";
     public double DownloadThresholdPercent { get; set; } = 10;
@@ -54,6 +56,8 @@ public class ProtectionOverrideConfig
     public double? MinimumRatio { get; set; }
     [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
     public bool? AllowClientRatioClearance { get; set; }
+    [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
+    public bool? RequireActiveSeedingDuringGrace { get; set; }
     [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
     public bool? Enabled { get; set; }
     [Newtonsoft.Json.JsonProperty(NullValueHandling = Newtonsoft.Json.NullValueHandling.Ignore)]
@@ -80,6 +84,7 @@ public class ProtectionOverrideConfig
             MinimumSeedHours = MinimumSeedHours ?? defaults.MinimumSeedHours,
             MinimumRatio = MinimumRatio ?? defaults.MinimumRatio,
             AllowClientRatioClearance = AllowClientRatioClearance ?? defaults.AllowClientRatioClearance,
+            RequireActiveSeedingDuringGrace = RequireActiveSeedingDuringGrace ?? defaults.RequireActiveSeedingDuringGrace,
             Enabled = Enabled ?? defaults.Enabled,
             CompletionMode = CompletionMode ?? defaults.CompletionMode,
             DownloadThresholdPercent = DownloadThresholdPercent ?? defaults.DownloadThresholdPercent,
@@ -101,6 +106,7 @@ public class ProtectionOverrideConfig
             MinimumSeedHours = overrides.MinimumSeedHours ?? inherited.MinimumSeedHours,
             MinimumRatio = overrides.MinimumRatio ?? inherited.MinimumRatio,
             AllowClientRatioClearance = overrides.AllowClientRatioClearance ?? inherited.AllowClientRatioClearance,
+            RequireActiveSeedingDuringGrace = overrides.RequireActiveSeedingDuringGrace ?? inherited.RequireActiveSeedingDuringGrace,
             Enabled = overrides.Enabled ?? inherited.Enabled,
             CompletionMode = overrides.CompletionMode ?? inherited.CompletionMode,
             DownloadThresholdPercent = overrides.DownloadThresholdPercent ?? inherited.DownloadThresholdPercent,

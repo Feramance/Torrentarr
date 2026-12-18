@@ -7,6 +7,8 @@ namespace Torrentarr.Infrastructure.Services;
 
 internal static class RootHardlinkInspector
 {
+    private const int OpenIdentityOnly = 0x200000; // Linux O_PATH
+
     internal static HardlinkRootInspection Inspect(IReadOnlyList<string> files, IReadOnlyList<string> roots,
         IReadOnlyList<string> ignored, int budget, CancellationToken ct)
     {
@@ -92,6 +94,43 @@ internal static class RootHardlinkInspector
         return path == root || path.StartsWith(prefix, StringComparison.Ordinal);
     }
 
+    internal static string ReadBackupIdentity(string path, bool directory)
+    {
+        using var handle = OpenPath(path, directory, identityOnly: true);
+        // Linux x64 and arm64 native stat start with dev_t and ino_t. This small
+        // identity check does not need statx, which some containers deny.
+        if (RuntimeInformation.ProcessArchitecture is Architecture.X64 or Architecture.Arm64)
+        {
+            if (Fstat(handle, out var identity) != 0 || identity.Inode == 0)
+                throw new IOException("Filesystem did not provide complete backup identity.");
+            return FormattableString.Invariant($"{identity.Device}:{identity.Inode}");
+        }
+
+        var value = Read(handle, "");
+        return FormattableString.Invariant($"{value.DeviceMajor}:{value.DeviceMinor}:{value.Inode}");
+    }
+
+    internal static string ReadOrphanIdentity(string path, bool directory, bool includeFileChangeTime = true)
+    {
+        try
+        {
+            using var parent = OpenPath(Path.GetDirectoryName(path)!, directory: true, identityOnly: true);
+            using var entry = OpenAt(parent, Path.GetFileName(path), directory, identityOnly: true);
+            var parentId = Read(parent, "");
+            var entryId = Read(entry, "");
+            if (entryId.Type != (directory ? 0x4000 : 0x8000))
+                throw new IOException("Orphan path is no longer the expected file or directory type.");
+            // Removing children or another hardlink changes ctime without changing the object identity.
+            var trackChangeTime = !directory && includeFileChangeTime;
+            return FormattableString.Invariant(
+                $"{parentId.DeviceMajor}:{parentId.DeviceMinor}:{parentId.Inode}/{entryId.DeviceMajor}:{entryId.DeviceMinor}:{entryId.Inode}:{(trackChangeTime ? entryId.ChangeSeconds : 0)}:{(trackChangeTime ? entryId.ChangeNanoseconds : 0)}");
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException)
+        {
+            throw new IOException("Orphan path identity is unavailable.", ex);
+        }
+    }
+
     private static Metadata ReadFile(string path)
     {
         using var file = OpenPath(path, directory: false);
@@ -101,16 +140,16 @@ internal static class RootHardlinkInspector
         return metadata;
     }
 
-    private static SafeFileHandle OpenPath(string path, bool directory)
+    private static SafeFileHandle OpenPath(string path, bool directory, bool identityOnly = false)
     {
         if (!Path.IsPathFullyQualified(path)) throw new IOException("Inspection requires absolute local paths.");
-        var current = new SafeFileHandle((IntPtr)NativeOpenAt(-100, "/", 0x10000 | 0x80000), true);
+        var current = new SafeFileHandle((IntPtr)NativeOpenAt(-100, "/", 0x10000 | 0x80000 | (identityOnly ? OpenIdentityOnly : 0)), true);
         try
         {
             var parts = Path.GetFullPath(path).Split('/', StringSplitOptions.RemoveEmptyEntries);
             for (var i = 0; i < parts.Length; i++)
             {
-                var next = OpenAt(current, parts[i], i < parts.Length - 1 || directory);
+                var next = OpenAt(current, parts[i], i < parts.Length - 1 || directory, identityOnly);
                 current.Dispose();
                 current = next;
             }
@@ -121,10 +160,10 @@ internal static class RootHardlinkInspector
         finally { current?.Dispose(); }
     }
 
-    private static SafeFileHandle OpenAt(SafeFileHandle parent, string name, bool directory)
+    private static SafeFileHandle OpenAt(SafeFileHandle parent, string name, bool directory, bool identityOnly = false)
     {
         var handle = new SafeFileHandle((IntPtr)NativeOpenAt(parent.DangerousGetHandle().ToInt32(), name,
-            0x20000 | 0x80000 | (directory ? 0x10000 : 0x200000)), true);
+            0x20000 | 0x80000 | (directory ? 0x10000 : 0) | (identityOnly || !directory ? OpenIdentityOnly : 0)), true);
         if (!handle.IsInvalid) return handle;
         handle.Dispose();
         throw new IOException("A file or directory is missing, inaccessible, or a symbolic link.");
@@ -166,6 +205,16 @@ internal static class RootHardlinkInspector
         public static bool operator ==(Metadata left, Metadata right) => left.Equals(right);
         public static bool operator !=(Metadata left, Metadata right) => !left.Equals(right);
     }
+
+    [StructLayout(LayoutKind.Explicit, Size = 256)]
+    private struct BackupStat
+    {
+        [FieldOffset(0)] public ulong Device;
+        [FieldOffset(8)] public ulong Inode;
+    }
+
+    [DllImport("libc", EntryPoint = "fstat", SetLastError = true)]
+    private static extern int Fstat(SafeFileHandle handle, out BackupStat identity);
 
     [StructLayout(LayoutKind.Explicit, Size = 256)]
     private struct Filesystem { [FieldOffset(0)] public long Type; }

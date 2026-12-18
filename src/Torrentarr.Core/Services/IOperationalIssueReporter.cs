@@ -4,7 +4,16 @@ namespace Torrentarr.Core.Services;
 
 public sealed record IssueEvidence(string? Detail = null, string[]? Operations = null,
     int? AffectedFiles = null, int? AffectedTorrents = null, MaintenanceDiagnosticExample[]? Files = null,
-    TorrentRemovalEvidence? Removal = null, FailureDiagnosis? Failure = null, string[]? TorrentHashes = null);
+    TorrentRemovalEvidence? Removal = null, FailureDiagnosis? Failure = null, string[]? TorrentHashes = null,
+    string[]? AffectedArrInstances = null, DateTime? AffectedArrCheckedAt = null, int AffectedArrScanOffset = 0, string? AffectedArrScope = null,
+    TorrentSubjectDisplay? TorrentSubject = null);
+
+public sealed record TorrentSubjectDisplay(string ClientInstance, string Hash, string? Name, string? Category)
+{
+    public bool Matches(string client, string hash) => client.Length > 0
+        && string.Equals(ClientInstance, client, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(Hash, hash, StringComparison.OrdinalIgnoreCase);
+}
 
 public sealed record TorrentRemovalEvidence(string Name, string Category, string Intent,
     string? Context, IReadOnlyList<RemovalBlocker> Blockers);

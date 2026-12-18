@@ -98,6 +98,7 @@ public class ArrCatalogRollupEndpointTests : IClassFixture<ArrCatalogWebApplicat
         }
         await AssertPage("has_file=false", 4, 4, 5);
         await AssertPage("has_file=false&page=1", 4, 6, 7);
+        await AssertPage("has_file=false&page=2147483647", 4);
         foreach (var (reason, id) in new[] { ("Missing", 4), ("Quality", 5), ("CustomFormat", 6), ("Upgrade", 7) })
             await AssertPage($"reason={reason}", 1, id);
         await AssertPage("reason=Not%20being%20searched", 3, 1, 2);

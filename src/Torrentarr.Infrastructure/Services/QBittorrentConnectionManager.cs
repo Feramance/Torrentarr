@@ -1,9 +1,10 @@
 using Torrentarr.Core.Services;
-using System.Collections.Concurrent;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -49,17 +50,31 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     private readonly Dictionary<string, string> _connectionErrors = new(StringComparer.OrdinalIgnoreCase);
     private sealed record ConnectionSettings(string Type, string Host, int Port, string UserName, string Password, bool SkipTLSVerify, string AuthMode, string APIKey);
     private sealed record AuthenticationFailure(ConnectionSettings Settings, long Revision);
-    private readonly ConcurrentDictionary<string, DateTime> _lastConnected = new(StringComparer.OrdinalIgnoreCase);
+
+    private static ConnectionSettings SettingsFor(TorrentClientInstanceConfig config) =>
+        new(config.Type, config.Host, config.Port, config.UserName, config.Password, config.SkipTLSVerify, config.AuthMode, config.APIKey);
+
+    private bool IsDesiredConnectionCurrent(string name, ConnectionSettings settings)
+        => _config == null || _config.GetLatestTorrentClient(name) is { Disabled: false } current
+            && current.Host != "CHANGE_ME" && SettingsFor(current) == settings;
+
+    // Caller holds _clientsLock. The settings check blocks exposure of an old endpoint
+    // immediately on publication, even while a network reconciliation is outstanding.
+    private bool IsRegisteredCurrent(string name) =>
+        !_settings.TryGetValue(name, out var settings) || IsDesiredConnectionCurrent(name, settings);
+    private readonly Dictionary<string, (string Version, DateTimeOffset ObservedAt, DateTime LastConnected)> _verifiedSessions = new(StringComparer.OrdinalIgnoreCase);
     private readonly IReadOnlyDictionary<string, ITorrentClientFactory> _factories;
     private readonly TorrentarrConfig? _config;
+    private readonly IServiceScopeFactory? _scopes;
 
     public QBittorrentConnectionManager(
         ILogger<QBittorrentConnectionManager> logger,
         IEnumerable<ITorrentClientFactory>? factories = null,
-        TorrentarrConfig? config = null)
+        TorrentarrConfig? config = null, IServiceScopeFactory? scopes = null)
     {
         _logger = logger;
         _config = config;
+        _scopes = scopes;
         _factories = (factories ?? [new QBittorrentTorrentClientFactory()])
             .ToDictionary(factory => factory.Type, StringComparer.OrdinalIgnoreCase);
     }
@@ -111,7 +126,7 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
         var ct = timeout.Token;
-        var settings = new ConnectionSettings(config.Type, config.Host, config.Port, config.UserName, config.Password, config.SkipTLSVerify, config.AuthMode, config.APIKey);
+        var settings = SettingsFor(config);
         var revision = _config?.Revision ?? 0;
         using var connectionScope = _logger.BeginScope(new Dictionary<string, object> { ["Operation"] = "ClientConnection", ["ClientInstance"] = name });
         _logger.LogDebug("Client connection reconciliation: type={Type}; endpoint={Host}:{Port}; disabled={Disabled}; revision={Revision}; probeBudget=5s", config.Type, DiagnosticText.Safe(config.Host), config.Port, config.Disabled, revision);
@@ -126,8 +141,13 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
             try
             {
                 // A registered object is not proof the remote service is still available.
-                if (string.IsNullOrWhiteSpace(await existing.GetVersionAsync(ct)))
+                var verifiedVersion = await existing.GetVersionAsync(ct);
+                if (string.IsNullOrWhiteSpace(verifiedVersion))
                     throw new IOException("Torrent client returned an empty version response.");
+                lock (_clientsLock)
+                    if (_clients.GetValueOrDefault(name) == existing && IsRegisteredCurrent(name)
+                        && _verifiedSessions.TryGetValue(name, out var previous))
+                        _verifiedSessions[name] = (verifiedVersion, DateTimeOffset.UtcNow, previous.LastConnected);
                 return true;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
@@ -196,11 +216,18 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
                 throw new IOException("Torrent client returned an empty version response.");
             lock (_clientsLock)
             {
-                _clients[name] = new RegisteredTorrentClient(client, TorrentClientTagTarget.From(config));
+                if (!IsDesiredConnectionCurrent(name, settings))
+                {
+                    (client as IDisposable)?.Dispose();
+                    return false;
+                }
+                _clients[name] = new RegisteredTorrentClient(client, TorrentClientTagTarget.From(config),
+                    _scopes, () => IsDesiredConnectionCurrent(name, settings));
                 _settings[name] = settings;
                 _authenticationFailures.Remove(name);
                 _connectionErrors.Remove(name);
-                _lastConnected[name] = DateTime.UtcNow;
+                var now = DateTimeOffset.UtcNow;
+                _verifiedSessions[name] = (version, now, now.UtcDateTime);
                 Interlocked.Increment(ref _connectionRevision);
             }
             _logger.LogInformation("Connected torrent client {Name} ({Type}) {Version}", name, config.Type, version);
@@ -220,7 +247,7 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     {
         if (_clients.Remove(name, out var client)) (client as IDisposable)?.Dispose();
         _settings.Remove(name);
-        _lastConnected.TryRemove(name, out _);
+        _verifiedSessions.Remove(name);
     }
 
     public Task<int> EnsureAllConnectedAsync(IEnumerable<KeyValuePair<string, QBitConfig>> instances, CancellationToken cancellationToken = default)
@@ -229,7 +256,16 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     public Task<int> EnsureAllConnectedAsync(IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>> instances, CancellationToken cancellationToken = default)
         => ReconcileAsync(instances, ct: cancellationToken);
 
-    public async Task<int> ReconcileAsync(IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>> instances, bool connect = true, CancellationToken ct = default)
+    public Task<int> ReconcileAsync(IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>> instances, bool connect = true, CancellationToken ct = default) =>
+        ReconcileCoreAsync(instances, connect, probeExisting: true, ct);
+
+    // Configuration changes need only retire obsolete connections and connect missing
+    // endpoints. Periodic recovery remains responsible for probing existing sessions.
+    public Task<int> ReconcileConfigurationAsync(IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>> instances, CancellationToken ct = default) =>
+        ReconcileCoreAsync(instances, connect: true, probeExisting: false, ct);
+
+    private async Task<int> ReconcileCoreAsync(IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>> instances,
+        bool connect, bool probeExisting, CancellationToken ct)
     {
         var desired = instances.ToDictionary(p => p.Key, p => p.Value, StringComparer.OrdinalIgnoreCase);
         if (!await _reconcile.WaitAsync(TimeSpan.FromSeconds(5), ct))
@@ -248,35 +284,44 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
                 foreach (var name in _connectionErrors.Keys.Where(id => !desired.ContainsKey(id)).ToList())
                     _connectionErrors.Remove(name);
             }
+            if (!connect || !probeExisting)
+            {
+                // Invalidate every changed endpoint before starting any network probe.
+                lock (_clientsLock)
+                    foreach (var (name, config) in desired)
+                        RetireChangedConnection(name, config);
+            }
+            if (!connect) return 0;
+
             var count = 0;
             foreach (var (name, config) in desired)
             {
-                if (connect)
+                ct.ThrowIfCancellationRequested();
+                if (!probeExisting && IsConnected(name))
                 {
-                    if (await ConnectAsync(name, config, ct)) count++;
+                    count++;
+                    continue;
                 }
-                else
-                {
-                    var settings = new ConnectionSettings(config.Type, config.Host, config.Port, config.UserName, config.Password, config.SkipTLSVerify, config.AuthMode, config.APIKey);
-                    lock (_clientsLock)
-                    {
-                        var inactive = config.Disabled || config.Host == "CHANGE_ME";
-                        if (inactive || _settings.GetValueOrDefault(name) != settings)
-                            RemoveClient(name);
-                        // A failed login has no registered client settings. Do not clear its
-                        // rejection cache during a disconnect-only reconciliation unless the
-                        // credentials actually changed or the client was disabled.
-                        if (inactive || _authenticationFailures.TryGetValue(name, out var failure)
-                            && failure.Settings != settings)
-                            _authenticationFailures.Remove(name);
-                        if (inactive || !_authenticationFailures.ContainsKey(name))
-                            _connectionErrors.Remove(name);
-                    }
-                }
+                if (await ConnectAsync(name, config, ct)) count++;
             }
             return count;
         }
         finally { _reconcile.Release(); }
+    }
+
+    // Caller holds _clientsLock.
+    private void RetireChangedConnection(string name, TorrentClientInstanceConfig config)
+    {
+        var settings = SettingsFor(config);
+        var inactive = config.Disabled || config.Host == "CHANGE_ME";
+        if (inactive || _settings.GetValueOrDefault(name) != settings)
+            RemoveClient(name);
+        // Keep rejected credentials suppressed until the actual connection settings change.
+        if (inactive || _authenticationFailures.TryGetValue(name, out var failure)
+            && failure.Settings != settings)
+            _authenticationFailures.Remove(name);
+        if (inactive || !_authenticationFailures.ContainsKey(name))
+            _connectionErrors.Remove(name);
     }
 
     /// <summary>Connection errors for runtime diagnostics.</summary>
@@ -290,7 +335,7 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     /// </summary>
     public ITorrentClient? GetClient(string instanceName)
     {
-        lock (_clientsLock) return _clients.TryGetValue(instanceName, out var client) ? client : null;
+        lock (_clientsLock) return IsRegisteredCurrent(instanceName) && _clients.TryGetValue(instanceName, out var client) ? client : null;
     }
 
     /// <summary>
@@ -298,7 +343,8 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     /// </summary>
     public IReadOnlyDictionary<string, ITorrentClient> GetAllClients()
     {
-        lock (_clientsLock) return new Dictionary<string, ITorrentClient>(_clients, StringComparer.OrdinalIgnoreCase);
+        lock (_clientsLock) return _clients.Where(pair => IsRegisteredCurrent(pair.Key))
+            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>
@@ -306,7 +352,7 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     /// </summary>
     public bool IsConnected()
     {
-        lock (_clientsLock) return _clients.Count > 0;
+        lock (_clientsLock) return _clients.Keys.Any(IsRegisteredCurrent);
     }
 
     /// <summary>
@@ -314,34 +360,34 @@ public class QBittorrentConnectionManager : BackgroundService, ITorrentClientReg
     /// </summary>
     public bool IsConnected(string instanceName)
     {
-        lock (_clientsLock) return _clients.ContainsKey(instanceName);
+        lock (_clientsLock) return _clients.ContainsKey(instanceName) && IsRegisteredCurrent(instanceName);
     }
 
-    /// <summary>
-    /// Get connection statistics for all instances.
-    /// </summary>
     public Dictionary<string, ConnectionInfo> GetConnectionInfo()
     {
-        var info = new Dictionary<string, ConnectionInfo>();
-
-        foreach (var (name, _) in GetAllClients())
-        {
-            info[name] = new ConnectionInfo
+        lock (_clientsLock)
+            return _clients.Where(pair => IsRegisteredCurrent(pair.Key)).ToDictionary(pair => pair.Key, pair =>
             {
-                InstanceName = name,
-                IsConnected = true,
-                LastConnected = _lastConnected.TryGetValue(name, out var time) ? time : null
-            };
-        }
-
-        return info;
+                var observed = _verifiedSessions.TryGetValue(pair.Key, out var session);
+                return new ConnectionInfo
+                {
+                    InstanceName = pair.Key,
+                    IsConnected = true,
+                    Capabilities = pair.Value.Capabilities,
+                    LastConnected = observed ? session.LastConnected : null,
+                    Version = observed ? session.Version : null,
+                    ObservedAt = observed ? session.ObservedAt : null
+                };
+            }, StringComparer.OrdinalIgnoreCase);
     }
 }
-
 
 public class ConnectionInfo
 {
     public string InstanceName { get; set; } = "";
     public bool IsConnected { get; set; }
     public DateTime? LastConnected { get; set; }
+    public string? Version { get; set; }
+    public DateTimeOffset? ObservedAt { get; set; }
+    public TorrentClientCapabilities Capabilities { get; set; } = TorrentClientCapabilities.None;
 }

@@ -19,6 +19,33 @@ public class QBittorrentConnectionManagerTests
         new(NullLogger<QBittorrentConnectionManager>.Instance);
 
     [Fact]
+    public async Task ChangedEndpoint_RetiresPreviouslyAcquiredClientBeforeReconciliation()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Type = "fake", Host = "old" };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.LoginAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        client.Setup(c => c.GetVersionAsync(It.IsAny<CancellationToken>())).ReturnsAsync("5.2");
+        var factory = new Mock<ITorrentClientFactory>();
+        factory.SetupGet(f => f.Type).Returns("fake");
+        factory.Setup(f => f.Create(It.IsAny<string>(), It.IsAny<TorrentClientInstanceConfig>())).Returns(client.Object);
+        using var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance, [factory.Object], config);
+        (await manager.InitializeAsync("one", config.TorrentClients["one"])).Should().BeTrue();
+        var old = manager.GetClient("one")!;
+        var candidate = new TorrentarrConfig();
+        candidate.TorrentClients["one"] = new() { Type = "fake", Host = "new" };
+        config.Apply(candidate, 1);
+        manager.GetClient("one").Should().BeNull();
+        manager.IsConnected("one").Should().BeFalse();
+        await FluentActions.Awaiting(() => old.GetVersionAsync()).Should().ThrowAsync<ConfigurationBusyException>();
+
+        await manager.ReconcileAsync(candidate.TorrentClients, connect: false);
+        await FluentActions.Awaiting(() => old.RecheckTorrentsAsync(["abc"]))
+            .Should().ThrowAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>();
+        client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
     public async Task TransientProbeTimeout_IsBoundedAndRecoversWithoutConfigurationChange()
     {
         var client = new Mock<ITorrentClient>();

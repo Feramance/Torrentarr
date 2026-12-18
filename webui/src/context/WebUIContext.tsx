@@ -8,7 +8,12 @@ import {
   type JSX,
   type ReactNode,
 } from "react";
-import { getConfig, updateConfig, watchConfiguration } from "../api/client";
+import {
+  getConfig,
+  updateConfig,
+  verifyListenerProof,
+  watchConfiguration,
+} from "../api/client";
 import { setUrlBaseFromMeta } from "../api/urlBase";
 import {
   applyTheme,
@@ -130,28 +135,45 @@ export function WebUIProvider({
     let retry: ReturnType<typeof setTimeout> | undefined;
     let navigation: AbortController | undefined;
     let navigationRetry: ReturnType<typeof setTimeout> | undefined;
-    const navigateWhenReady = (target: URL, urlBase: string) => {
+    const navigateWhenReady = (
+      target: URL,
+      urlBase: string,
+      expected?: string,
+    ) => {
       navigation?.abort();
+      navigation = undefined;
       if (navigationRetry) clearTimeout(navigationRetry);
+      if (!expected) {
+        push("The new Torrentarr address could not be verified.", "error");
+        return;
+      }
       const pending = new AbortController();
       navigation = pending;
-      const health = new URL(urlBase + "/health", target);
+      const proofUrl = new URL(urlBase + "/web/listener-proof", target);
+      const deadline = Date.now() + 10_000;
       const probe = async () => {
         try {
-          // The destination may be on another origin and still rebinding.
-          await fetch(health, {
-            mode: "no-cors",
-            credentials: "omit",
-            cache: "no-store",
-            signal: AbortSignal.any([
-              pending.signal,
-              AbortSignal.timeout(3000),
-            ]),
-          });
-          if (!pending.signal.aborted) window.location.replace(target.href);
+          const verified = await verifyListenerProof(
+            proofUrl,
+            expected,
+            AbortSignal.any([pending.signal, AbortSignal.timeout(2000)]),
+          );
+          if (verified && !pending.signal.aborted) {
+            window.location.replace(target.href);
+            return;
+          }
         } catch {
-          if (!pending.signal.aborted)
-            navigationRetry = setTimeout(() => void probe(), 500);
+          /* A cross-origin or unavailable response is not proof of identity. */
+        }
+        if (pending.signal.aborted) return;
+        if (Date.now() < deadline)
+          navigationRetry = setTimeout(() => void probe(), 500);
+        else {
+          navigation = undefined;
+          push(
+            "The new Torrentarr address could not be verified. Open it manually if you trust it.",
+            "error",
+          );
         }
       };
       void probe();
@@ -184,6 +206,11 @@ export function WebUIProvider({
               detail: event.application,
             }),
           );
+          if (
+            event.listener?.error &&
+            event.listener.error !== previous?.listener?.error
+          )
+            push(event.listener.error, "error");
           if (previous) {
             const baseChanged = previous.webui.urlBase !== next.urlBase;
             const listenerChanged =
@@ -199,6 +226,8 @@ export function WebUIProvider({
                     : next.host;
                 target.port = String(next.port);
                 target.pathname = next.urlBase + "/ui";
+                target.search = "";
+                target.hash = "";
               } else {
                 const oldBase = previous.webui.urlBase;
                 const suffix = target.pathname.startsWith(oldBase)
@@ -207,7 +236,7 @@ export function WebUIProvider({
                 target.pathname = next.urlBase + suffix;
               }
               if (listenerChanged || navigation)
-                navigateWhenReady(target, next.urlBase);
+                navigateWhenReady(target, next.urlBase, event.listener?.proof);
               else window.location.replace(target.href);
             }
           }
@@ -226,7 +255,7 @@ export function WebUIProvider({
       navigation?.abort();
       if (navigationRetry) clearTimeout(navigationRetry);
     };
-  }, []);
+  }, [push]);
 
   // Auto-save settings to backend
   const saveSettings = useCallback(

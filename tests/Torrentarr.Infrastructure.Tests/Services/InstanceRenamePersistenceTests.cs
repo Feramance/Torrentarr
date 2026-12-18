@@ -195,8 +195,17 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         await _db.SaveChangesAsync();
         var key = MaintenancePersistence.Key("qBit-before", "abc", "import-plan");
         MaintenancePersistence.Write(_db, key, new ImportPlanReceipt { Instance = "Radarr-before", Server = "original-server" });
+        var requestEvidence = new RequestProviderEvidence("policy", false,
+            new RequestProviderEvidence.Source("ombi", [new(123)]), null);
+        MaintenancePersistence.Write(_db, RequestProviderEvidence.Key("Radarr-before"), requestEvidence);
         var renames = new JObject { ["Radarr-before"] = "Radarr-after" };
         await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+        var oldRequestKey = RequestProviderEvidence.Key("Radarr-before");
+        var newRequestKey = RequestProviderEvidence.Key("Radarr-after");
+        (await _db.MaintenanceState.AnyAsync(row => row.Key == oldRequestKey)).Should().BeFalse();
+        var migrated = await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == newRequestKey);
+        JsonSerializer.Deserialize<RequestProviderEvidence>(migrated.Data)!.Ombi!.Items.Should().ContainSingle()
+            .Which.Id.Should().Be(123);
         var plan = MaintenancePersistence.Read<ImportPlanReceipt>(_db, key);
         plan.Instance.Should().Be("Radarr-after");
         plan.Server.Should().Be("original-server");

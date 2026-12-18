@@ -21,19 +21,33 @@ Every original configuration option remains available. Common options appear fir
 
 Drafts stay available while moving between Settings and Maintenance. Switching maintenance clients or leaving both groups prompts before discarding changes. Preview plans expire at their configured TTL, execute once, and become invalid after relevant configuration changes. Preview results appear in the originating category. Open **Maintenance → Recent Runs** for history.
 
+## If a move is interrupted
+
+A qBittorrent category or save-path change does not prove that the files moved.
+After an interrupted cross-filesystem move, the destination may contain an
+incomplete file of the expected size. Do not retry over that file or delete the
+original based on the displayed progress.
+
+Keep the original and the incomplete copy separate. Once you have verified which
+copy is intact, restore the destination from it and have qBittorrent force a
+recheck. Verify completion before removing either copy, and honor the torrent's
+seeding requirements.
+
 ## Scheduling and protection
 
 Every torrent removal and deletion of referenced torrent content requires current HnR clearance. Manual execution, custom-format rejection, failed categories, import errors, and file exclusions cannot bypass it. Unmet or unknown obligations prevent those deletion actions. They do not block imports, configured pauses/resumes, tracker/category changes, or repair; those actions retain their own scope, capability, path, and ownership checks. Arr queue removal and blocklisting for failed downloads follow confirmed protected removal; Arr is not asked to remove the torrent independently. Recycle preparation rechecks clearance and restores moved content if clearance changes before client removal.
 
-Manual mode applies a reviewed preview once. Automatic mode runs on the saved schedule without requiring a restart and retains scheduling across restarts. Existing session settings migrate to Manual with their schedules preserved. Cron expressions use UTC. Missed runs are not replayed; persisted claims prevent the same scheduled minute from running twice after restart.
+Manual mode applies a reviewed preview once. Automatic mode runs on the saved schedule without requiring a restart and retains scheduling across restarts. Existing session settings migrate to Manual with their schedules preserved. Cron expressions use UTC. Missed runs are not replayed. Each client's tool only claims a scheduled UTC minute later than the one it last claimed, even after restart. After a clock correction backwards, automatic runs for that tool wait until the clock passes its last claimed minute. You can still review and apply a manual preview.
 
 The maintenance coordinator owns repair execution. Normal torrent processing and protection inspection observe repair incidents and preserve unresolved torrents. Durable request claims prevent duplicate checks across processes. Failed or unconfirmed checks do not authorize deletion. Once healthy, repaired torrents can continue file filtering and Arr imports while removal remains protected until the healthy reset. Recovery recycling requires an explicit outcome, confirmed completion, a continuously observed failure window, and all ownership and seeding safeguards.
 
 ## Recycling and retention
 
+When recycling a completed, single-file private torrent with observed seed credit, Torrentarr can remove the torrent record before moving its file on the same filesystem. This checks tracker clearance while the torrent is still seeding, since stopping it can clear the client's tracker status. If the client does not acknowledge the removal or the file or its ownership changes afterward, Torrentarr leaves the original in place for manual recovery.
+
 Recycling records durable source and destination paths and a committed recycling timestamp. Retention starts at that timestamp, rather than the media file's original modification time. Moving files on one filesystem does not reclaim disk space; permanently deleting expired recycled files does.
 
-Incomplete moves and ambiguous ownership preserve files for manual recovery. Legacy recycled content receives a full retention interval when explicitly registered. Purges revalidate reviewed file size and modification time and respect actual file-count budgets. Orphan cleanup requires a fresh ownership inventory across configured clients and excludes recycle, resume-data, database, log, and pending recovery paths.
+Incomplete moves and ambiguous ownership preserve files for manual recovery. Legacy recycled content receives a full retention interval when explicitly registered. Purges revalidate reviewed file size and modification time and respect actual file-count budgets. On Linux, macOS, and Windows they also reject files whose native identity changed or cannot be verified after preview. Orphan cleanup requires a fresh ownership inventory across configured clients and excludes recycle, resume-data, database, log, and pending recovery paths.
 
 ## Compatibility
 

@@ -6,12 +6,13 @@ using Torrentarr.Core.Services;
 
 namespace Torrentarr.Infrastructure.Services;
 
-public sealed record FreeSpaceTorrent(string InstanceName, ITorrentClient Client, TorrentInfo Torrent);
+public sealed record FreeSpaceTorrent(string InstanceName, ITorrentClient Client, TorrentInfo Torrent, long ObservationStartedAt = 0);
 
 public sealed class FreeSpaceInventory
 {
     public List<FreeSpaceTorrent> Torrents { get; } = [];
     public HashSet<string> FailedClients { get; } = new(StringComparer.OrdinalIgnoreCase);
+    internal Dictionary<string, long> ObservedClients { get; } = new(StringComparer.OrdinalIgnoreCase);
     public bool Complete => FailedClients.Count == 0;
 
     public static async Task PauseAndRollbackMarkerAsync(ITorrentClient client, string hash, Func<Task> clearMarker, CancellationToken ct)
@@ -29,13 +30,7 @@ public sealed class FreeSpaceInventory
         using var observation = FailureObservation.Begin();
         if (!await client.ResumeTorrentAsync(hash, ct))
             throw new IOException("Torrent client did not confirm free-space resume. " + observation.Failure?.Summary);
-        try { await clearMarker(); }
-        catch (Exception ex)
-        {
-            if (!await client.PauseTorrentAsync(hash, CancellationToken.None))
-                throw new IOException("Free-space marker cleanup failed and restoring the paused state was not confirmed.", ex);
-            throw;
-        }
+        await clearMarker();
     }
 
     public static async Task<FreeSpaceInventory> ReadAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
@@ -49,20 +44,25 @@ public sealed class FreeSpaceInventory
         foreach (var (id, client) in clients)
         {
             if (config.GetTorrentClient(id) is not { Disabled: false }) continue;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(10));
             try
             {
                 // One complete response avoids publishing a client's partially read categories.
-                var torrents = await client.GetTorrentsAsync(cancellationToken: ct);
+                var observedAt = DateTime.UtcNow.Ticks;
+                var torrents = await client.GetTorrentsAsync(cancellationToken: timeout.Token);
                 foreach (var torrent in torrents) torrent.QBitInstanceName = id;
-                result.Torrents.AddRange(torrents.Select(t => new FreeSpaceTorrent(id, client, t)));
+                result.Torrents.AddRange(torrents.Select(t => new FreeSpaceTorrent(id, client, t, observedAt)));
+                result.ObservedClients[id] = observedAt;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!ct.IsCancellationRequested
+                && (ex is not OperationCanceledException || timeout.IsCancellationRequested))
             {
                 result.FailedClients.Add(id);
                 logger.LogWarning(ex, "[{Instance}] FreeSpace: unable to enumerate torrents", id);
             }
         }
-        if (!result.Complete) logger.LogWarning("FreeSpace: incomplete download inventory for {Clients}; resumes withheld for all storage", string.Join(", ", result.FailedClients));
+        if (!result.Complete) logger.LogWarning("FreeSpace: incomplete download inventory for {Clients}; allocating only for reachable clients", string.Join(", ", result.FailedClients));
         return result;
     }
 

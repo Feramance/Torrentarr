@@ -5,7 +5,7 @@ namespace Torrentarr.Infrastructure.Services;
 
 public static class ClientDownloadPaths
 {
-    public static void Clean(TorrentarrConfig config, IImportPathTracker tracker)
+    public static void PruneCache(TorrentarrConfig config, IImportPathTracker tracker)
     {
         var mapper = new PathMappingService();
         var roots = config.GetAllTorrentClients().Values.Where(c => !c.Disabled && !string.IsNullOrWhiteSpace(c.DownloadPath))
@@ -16,10 +16,8 @@ public static class ClientDownloadPaths
             .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (var root in roots)
         {
-            // Existing cleanup recursively deletes empty directories; never expand it to a filesystem root.
             if (Path.TrimEndingDirectorySeparator(root) == Path.GetPathRoot(root) || mapper.ValidateLocalPath(root, root) != null) continue;
-            tracker.RemoveEmptyPathsUnder(root);
-            tracker.ClearIfFolderEmpty(root);
+            tracker.PruneMissingPathsUnder(root);
         }
     }
 }

@@ -31,6 +31,39 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
     [Theory]
     [InlineData("/web/config")]
     [InlineData("/api/config")]
+    public async Task RejectedTrackerPresetsDoNotExposeAnnouncePasskeys(string endpoint)
+    {
+        using var client = _factory.CreateClientWithApiToken();
+        var loader = _factory.Services.GetRequiredService<ConfigurationLoader>();
+        var before = File.ReadAllText(loader.ConfigPath);
+        const string passkey = "fake-announce-passkey-for-regression";
+        using var response = await client.PostAsJsonAsync(endpoint, new
+        {
+            changes = new Dictionary<string, object>
+            {
+                ["TorrentClient.preset-fixture.Host"] = "fixture",
+                ["TorrentClient.preset-fixture.Disabled"] = true,
+                ["Trackers"] = new[]
+                {
+                    new
+                    {
+                        ClientIds = new[] { "preset-fixture" },
+                        URI = $"https://tracker.example/{passkey}/announce",
+                        Protection = new { Policy = "onlyencodes" }
+                    }
+                }
+            }
+        });
+
+        response.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await response.Content.ReadAsStringAsync()).Should()
+            .Contain("tracker.example").And.Contain("Remove Protection.Policy").And.NotContain(passkey);
+        File.ReadAllText(loader.ConfigPath).Should().Be(before);
+    }
+
+    [Theory]
+    [InlineData("/web/config")]
+    [InlineData("/api/config")]
     public async Task ConfigReadsRedactTheSavedWebhookDestination(string endpoint)
     {
         using var client = _factory.CreateClientWithApiToken();
@@ -111,6 +144,10 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
                 [$"{secondArr}.Category"] = "tracker-tv",
                 [$"{firstArr}.Managed"] = false,
                 [$"{secondArr}.Managed"] = false,
+                [$"TorrentClient.{second}.Trackers"] = new[]
+                {
+                    new { Name = "Migrated", URI = "https://legacy.example", Protection = new { CompletionMode = "time", MinimumSeedHours = 36 } }
+                },
                 ["Trackers"] = new object[]
                 {
                     new
@@ -124,10 +161,17 @@ public class ConfigEndpointTests : IClassFixture<TorrentarrWebApplicationFactory
             });
             (await save.Content.ReadAsStringAsync()).Should().Contain("applied");
             save.EnsureSuccessStatusCode();
-            cfg.Trackers.Should().HaveCount(2);
+            cfg.Trackers.Should().HaveCount(3);
             using var document = JsonDocument.Parse(await client.GetStringAsync(endpoint));
             var rules = document.RootElement.GetProperty("Trackers");
-            rules.GetArrayLength().Should().Be(2);
+            rules.GetArrayLength().Should().Be(3);
+            var migratedRule = rules.EnumerateArray().Single(rule => rule.GetProperty("Name").GetString() == "Migrated");
+            migratedRule.GetProperty("ClientIds").EnumerateArray().Select(id => id.GetString()).Should().Equal(second);
+            migratedRule.GetProperty("Protection").GetProperty("MinimumSeedHours").GetDouble().Should().Be(36);
+            migratedRule.GetProperty("Protection").TryGetProperty("AllowClientRatioClearance", out _).Should().BeFalse("an inherited field must remain unset");
+            var fromDisk = loader.Load(false);
+            fromDisk.Trackers.Single(rule => rule.Name == "Migrated").ClientIds.Should().Equal(second);
+            fromDisk.GetTorrentClient(second)!.Trackers.Should().BeEmpty("legacy nested rules are normalized to the scoped list");
             rules[0].GetProperty("Protection").GetProperty("CompletionMode").GetString().Should().Be("ratio");
             rules[1].GetProperty("Protection").GetProperty("CompletionMode").GetString().Should().Be("time");
             rules[0].GetProperty("Protection").TryGetProperty("RequireLegacyClearance", out _).Should().BeFalse();

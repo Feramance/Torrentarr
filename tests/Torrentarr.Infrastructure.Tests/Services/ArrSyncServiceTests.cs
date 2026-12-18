@@ -197,6 +197,183 @@ public sealed class ArrSyncServiceTests : IDisposable
         (await _db.Movies.SingleAsync()).IsRequest.Should().BeFalse();
     }
 
+    [Fact]
+    public async Task SeerrRequestMarksOnlySelectedSeasonsAndClearsWhenProviderIsDisabled()
+    {
+        var arr = MakeInstance("sonarr");
+        arr.Search.SearchMissing = true;
+        arr.Search.Overseerr = new OverseerrConfig
+        {
+            SearchOverseerrRequests = true,
+            OverseerrURI = "http://seerr.test",
+            OverseerrAPIKey = "fixture",
+            ApprovedOnly = true
+        };
+        var svc = CreateService(new TorrentarrConfig { ArrInstances = new() { ["Sonarr"] = arr } });
+        _db.Series.Add(new SeriesFilesModel { EntryId = 1, ArrId = 1, ArrInstance = "Sonarr", TvdbId = 123 });
+        foreach (var (name, id, season) in new[] { ("Sonarr", 1, 1), ("Sonarr", 2, 2), ("Sonarr", 3, 3), ("Sibling", 1, 2) })
+            _db.Episodes.Add(new EpisodeFilesModel
+            {
+                ArrInstance = name,
+                ArrId = id,
+                SeriesId = 1,
+                ArrSeriesId = 1,
+                SeasonNumber = season,
+                EpisodeNumber = 1,
+                IsRequest = true
+            });
+        await _db.SaveChangesAsync();
+
+        var missingScope = false;
+        using var http = new HttpClient(new OverseerrRequestFetcherTests.StubHandler
+        {
+            OnSend = req => OverseerrRequestFetcherTests.Json(req.RequestUri!.AbsolutePath.EndsWith("/request")
+                ? missingScope
+                    ? """{"results":[{"type":"tv","status":2,"media":{"tmdbId":12345,"tvdbId":123}}]}"""
+                    : """{"results":[{"type":"tv","status":2,"seasons":[{"seasonNumber":2,"status":2},{"seasonNumber":3,"status":3}],"media":{"tmdbId":12345,"tvdbId":123}}]}"""
+                : """{"firstAirDate":"2020-01-01"}""")
+        });
+        async Task<int[]> Marked() => await _db.Episodes.AsNoTracking().Where(e => e.ArrInstance == "Sonarr" && e.IsRequest)
+            .Select(e => e.SeasonNumber).ToArrayAsync();
+
+        await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
+        (await Marked()).Should().Equal(2);
+        missingScope = true;
+        await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
+        (await Marked()).Should().Equal(2);
+        arr.Search.Overseerr.SearchOverseerrRequests = false;
+        await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
+        (await Marked()).Should().BeEmpty();
+        (await _db.Episodes.AsNoTracking().SingleAsync(e => e.ArrInstance == "Sibling")).IsRequest.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task DisabledProviderEvidenceRetiresWhileOtherProviderIsOfflineAcrossRestart(bool disableOmbi)
+    {
+        var arr = MakeInstance("radarr");
+        arr.Search.SearchMissing = true;
+        arr.Search.Ombi = new OmbiConfig
+        {
+            SearchOmbiRequests = true,
+            OmbiURI = "http://ombi.test",
+            OmbiAPIKey = "fixture"
+        };
+        arr.Search.Overseerr = new OverseerrConfig
+        {
+            SearchOverseerrRequests = true,
+            OverseerrURI = "http://seerr.test",
+            OverseerrAPIKey = "fixture",
+            Is4K = true
+        };
+        var config = new TorrentarrConfig { ArrInstances = new() { ["Radarr"] = arr } };
+        _db.Movies.AddRange(new[] { 1, 2, 3 }.Select(id =>
+            new MoviesFilesModel { ArrInstance = "Radarr", ArrId = id, TmdbId = id }));
+        _db.Movies.Add(new MoviesFilesModel { ArrInstance = "Sibling", ArrId = 1, TmdbId = 1, IsRequest = true });
+        await _db.SaveChangesAsync();
+
+        var offline = false;
+        var attemptedWhileOffline = new List<string>();
+        using var http = new HttpClient(new OverseerrRequestFetcherTests.StubHandler
+        {
+            OnSend = req =>
+            {
+                if (offline)
+                {
+                    attemptedWhileOffline.Add(req.RequestUri!.Host);
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.BadGateway);
+                }
+                if (req.RequestUri!.Host == "ombi.test")
+                    return OverseerrRequestFetcherTests.Json("""[{"theMovieDbId":1,"approved":true},{"theMovieDbId":3,"approved":true}]""");
+                if (req.RequestUri.AbsolutePath.EndsWith("/request"))
+                    return OverseerrRequestFetcherTests.Json("""
+                        {"results":[{"type":"movie","status":2,"is4k":true,"media":{"tmdbId":2}},
+                        {"type":"movie","status":2,"is4k":true,"media":{"tmdbId":3}}]}
+                        """);
+                return OverseerrRequestFetcherTests.Json("""{"releaseDate":"2020-01-01"}""");
+            }
+        });
+        async Task<int[]> Marked(TorrentarrDbContext db) => await db.Movies.AsNoTracking()
+            .Where(item => item.ArrInstance == "Radarr" && item.IsRequest).OrderBy(item => item.TmdbId)
+            .Select(item => item.TmdbId).ToArrayAsync();
+
+        await CreateService(config).MarkRequestsAsync("Radarr", http, CancellationToken.None);
+        (await Marked(_db)).Should().Equal(1, 2, 3);
+
+        if (disableOmbi) arr.Search.Ombi.SearchOmbiRequests = false;
+        else arr.Search.Overseerr.SearchOverseerrRequests = false;
+        offline = true;
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite($"Data Source={_dbName};Mode=Memory;Cache=Shared").Options;
+        await using var reopened = new TorrentarrDbContext(options);
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, reopened, new DatabaseRestartCoordinator())
+            .MarkRequestsAsync("Radarr", http, CancellationToken.None);
+        (await Marked(reopened)).Should().Equal(disableOmbi ? 2 : 1, 3);
+        (await reopened.Movies.AsNoTracking().SingleAsync(item => item.ArrInstance == "Sibling")).IsRequest.Should().BeTrue();
+
+        await using var restartedAgain = new TorrentarrDbContext(options);
+        await new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, restartedAgain, new DatabaseRestartCoordinator())
+            .MarkRequestsAsync("Radarr", http, CancellationToken.None);
+        (await Marked(restartedAgain)).Should().Equal(disableOmbi ? 2 : 1, 3);
+        var remaining = disableOmbi ? "seerr.test" : "ombi.test";
+        attemptedWhileOffline.Should().Equal(remaining, remaining);
+    }
+
+    [Fact]
+    public async Task LegacyAggregateIsNeverAttributedToTheProviderStillEnabledAfterPolicyChanges()
+    {
+        var arr = MakeInstance("radarr");
+        arr.Search.SearchMissing = true;
+        arr.Search.Ombi = new OmbiConfig { SearchOmbiRequests = true, OmbiURI = "http://ombi.test", OmbiAPIKey = "fixture" };
+        arr.Search.Overseerr = new OverseerrConfig
+        {
+            SearchOverseerrRequests = true,
+            OverseerrURI = "http://seerr.test",
+            OverseerrAPIKey = "fixture",
+            Is4K = true
+        };
+        var service = CreateService(new TorrentarrConfig { ArrInstances = new() { ["Radarr"] = arr } });
+        _db.Movies.Add(new MoviesFilesModel { ArrInstance = "Radarr", ArrId = 1, TmdbId = 1, IsRequest = true });
+        await _db.SaveChangesAsync();
+        using var http = new HttpClient(new OverseerrRequestFetcherTests.StubHandler
+        {
+            OnSend = _ => new HttpResponseMessage(System.Net.HttpStatusCode.BadGateway)
+        });
+
+        await service.MarkRequestsAsync("Radarr", http, CancellationToken.None);
+        (await _db.Movies.AsNoTracking().SingleAsync()).IsRequest.Should().BeTrue("first failed bootstrap cannot attribute older flags");
+        arr.Search.Overseerr.Is4K = false;
+        await service.MarkRequestsAsync("Radarr", http, CancellationToken.None);
+        (await _db.Movies.AsNoTracking().SingleAsync()).IsRequest.Should().BeFalse("the unknown aggregate must not cross a recorded policy change");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MalformedProviderEvidenceDoesNotBlockAnAuthoritativeRefresh(bool providerInitiallyOffline)
+    {
+        var arr = MakeInstance("radarr");
+        arr.Search.SearchMissing = true;
+        arr.Search.Ombi = new OmbiConfig { SearchOmbiRequests = true, OmbiURI = "http://ombi.test", OmbiAPIKey = "fixture" };
+        var service = CreateService(new TorrentarrConfig { ArrInstances = new() { ["Radarr"] = arr } });
+        _db.Movies.Add(new MoviesFilesModel { ArrInstance = "Radarr", ArrId = 1, TmdbId = 1, IsRequest = true });
+        _db.MaintenanceState.Add(new() { Key = RequestProviderEvidence.Key("Radarr"), Data = "{" });
+        await _db.SaveChangesAsync();
+        var offline = providerInitiallyOffline;
+        using var http = new HttpClient(new OverseerrRequestFetcherTests.StubHandler
+        {
+            OnSend = _ => offline ? new HttpResponseMessage(System.Net.HttpStatusCode.BadGateway)
+                : OverseerrRequestFetcherTests.Json("[]")
+        });
+
+        await service.MarkRequestsAsync("Radarr", http, CancellationToken.None);
+        (await _db.Movies.AsNoTracking().SingleAsync()).IsRequest.Should().Be(providerInitiallyOffline);
+        offline = false;
+        await service.MarkRequestsAsync("Radarr", http, CancellationToken.None);
+        (await _db.Movies.AsNoTracking().SingleAsync()).IsRequest.Should().BeFalse();
+    }
+
     [Theory]
     [InlineData(true, "1")]
     [InlineData(false, "1,2")]
@@ -272,6 +449,56 @@ public sealed class ArrSyncServiceTests : IDisposable
         (await MarkedIds()).Should().BeEmpty();
     }
 
+    [Fact]
+    public async Task MalformedProviderBatchCannotPromotePartialRequestsOrBlockAFreshSibling()
+    {
+        ArrInstanceConfig Arr(string scope)
+        {
+            var arr = MakeInstance("radarr");
+            arr.Category = scope;
+            arr.Search.SearchMissing = true;
+            arr.Search.Ombi = new()
+            {
+                SearchOmbiRequests = true,
+                ApprovedOnly = true,
+                OmbiURI = $"http://{scope}.test",
+                OmbiAPIKey = "fixture"
+            };
+            return arr;
+        }
+        var config = new TorrentarrConfig { ArrInstances = new() { ["Failed"] = Arr("failed"), ["Healthy"] = Arr("healthy") } };
+        var sync = CreateService(config);
+        foreach (var instance in config.ArrInstances.Keys)
+            _db.Movies.AddRange(
+                new MoviesFilesModel { ArrInstance = instance, ArrId = 1, TmdbId = 1, Monitored = true, IsRequest = true, Reason = "Missing" },
+                new MoviesFilesModel { ArrInstance = instance, ArrId = 2, TmdbId = 2, Monitored = true, Reason = "Missing" });
+        await _db.SaveChangesAsync();
+
+        using var http = new HttpClient(new OverseerrRequestFetcherTests.StubHandler
+        {
+            OnSend = req => OverseerrRequestFetcherTests.Json(req.RequestUri!.Host == "failed.test"
+                ? """[{"theMovieDbId":2,"approved":true},null]"""
+                : """[{"theMovieDbId":2,"approved":true}]""")
+        });
+        await sync.MarkRequestsAsync("Failed", http, CancellationToken.None);
+        await sync.MarkRequestsAsync("Healthy", http, CancellationToken.None);
+        var flagged = await _db.Movies.AsNoTracking().Where(m => m.IsRequest)
+            .Select(m => new { m.ArrInstance, m.ArrId }).ToArrayAsync();
+        flagged.Should().BeEquivalentTo(new[] { new { ArrInstance = "Failed", ArrId = 1 }, new { ArrInstance = "Healthy", ArrId = 2 } });
+
+        var executor = new Mock<ISearchExecutor>();
+        var requests = new Dictionary<string, int[]>();
+        executor.Setup(e => e.ExecuteSearchesAsync(It.IsAny<string>(), It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
+            .Callback((string instance, IEnumerable<SearchCandidate> candidates, CancellationToken _) =>
+                requests[instance] = candidates.Where(candidate => candidate.Priority == 0).Select(candidate => candidate.ArrId).ToArray())
+            .ReturnsAsync(new SearchResult());
+        var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, _db, config, executor.Object, sync);
+        await media.SearchMissingMediaAsync("failed");
+        await media.SearchMissingMediaAsync("healthy");
+        requests["Failed"].Should().Equal(new[] { 1 }, because: "the truncated new response must not promote a partial request");
+        requests["Healthy"].Should().Equal(new[] { 2 }, because: "a complete sibling poll independently replaces its confirmed request");
+    }
+
     [Theory]
     [InlineData(true, 1)]
     [InlineData(false, 2)]
@@ -302,15 +529,35 @@ public sealed class ArrSyncServiceTests : IDisposable
                 AirDateUtc = DateTime.UtcNow.AddDays(-2)
             });
         }
+        foreach (var (id, season, episode) in new[] { (4, 1, 2), (5, 1, 3), (6, 2, 1) })
+        {
+            _db.Episodes.Add(new EpisodeFilesModel
+            {
+                ArrInstance = "Sonarr",
+                ArrId = id,
+                SeriesId = 1,
+                ArrSeriesId = 1,
+                Monitored = true,
+                SeasonNumber = season,
+                EpisodeNumber = episode,
+                AirDateUtc = DateTime.UtcNow.AddDays(-2)
+            });
+        }
         await _db.SaveChangesAsync();
+        string? endpoint = null;
+        string? incomplete = null;
         using var http = new HttpClient(new OverseerrRequestFetcherTests.StubHandler
         {
             OnSend = req =>
             {
-                req.RequestUri!.AbsolutePath.Should().Be("/api/v1/Request/tvlite");
+                endpoint = req.RequestUri!.AbsolutePath;
+                if (incomplete != null)
+                    return OverseerrRequestFetcherTests.Json(incomplete);
                 return OverseerrRequestFetcherTests.Json("""
-                    [{"tvDbId":1,"childRequests":[{"denied":true},{"approved":true}]},
-                     {"tvDbId":2,"childRequests":[{"approved":false},{"approved":true,"available":true}]},
+                    [{"tvDbId":1,"childRequests":[{"denied":true},{"approved":true,"seasonRequests":[
+                       {"seasonNumber":1,"episodes":[{"episodeNumber":1,"requested":true},{"episodeNumber":3,"available":true}]}]}]},
+                     {"tvDbId":2,"childRequests":[{"approved":false,"seasonRequests":[
+                       {"seasonNumber":1,"episodes":[{"episodeNumber":1,"requested":false}]}]},{"approved":true,"available":true}]},
                      {"tvDbId":3,"childRequests":[{"approved":true,"denied":true}]}]
                     """);
             }
@@ -319,8 +566,27 @@ public sealed class ArrSyncServiceTests : IDisposable
         await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
         var episodes = await _db.Episodes.AsNoTracking().ToListAsync();
         var candidates = SonarrSearchScope.Candidates(episodes, arr.Search, DateTime.UtcNow);
-        candidates.Should().HaveCount(3);
+        candidates.Should().HaveCount(6);
         candidates.Where(c => c.Priority == 0).Select(c => c.ArrId).Should().BeEquivalentTo(Enumerable.Range(1, preferredCount));
+        endpoint.Should().Be("/api/v1/Request/tv");
+
+        foreach (var malformed in new[]
+        {
+            """[{"tvDbId":1,"childRequests":[{"approved":true}]}]""",
+            """[{"tvDbId":0,"childRequests":[]},{"childRequests":[]}]""",
+            """[{"tvDbId":0,"childRequests":[]},{"tvDbId":null,"childRequests":[]}]""",
+            """[{"tvDbId":0,"childRequests":[]},{"tvDbId":"1","childRequests":[]}]"""
+        })
+        {
+            incomplete = malformed;
+            await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
+            (await _db.Episodes.AsNoTracking().Where(e => e.IsRequest).Select(e => e.ArrId).ToListAsync())
+                .Should().BeEquivalentTo(Enumerable.Range(1, preferredCount));
+        }
+
+        incomplete = """[{"tvDbId":0,"childRequests":[]}]""";
+        await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
+        (await _db.Episodes.AsNoTracking().AnyAsync(e => e.IsRequest)).Should().BeFalse();
     }
 
     [Fact]

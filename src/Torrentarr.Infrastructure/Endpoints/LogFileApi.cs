@@ -1,5 +1,7 @@
 using Torrentarr.Infrastructure.Services;
+using System.Text;
 using System.Text.RegularExpressions;
+using System.Diagnostics;
 using Microsoft.AspNetCore.Http;
 
 namespace Torrentarr.Infrastructure.Endpoints;
@@ -7,8 +9,11 @@ namespace Torrentarr.Infrastructure.Endpoints;
 /// <summary>qBitrr log search / SSE helpers shared by Host and WebUI.</summary>
 public static class LogFileApi
 {
-    public sealed record TailPayload(string content, long next_bytes, long size, long inode, bool rotated, bool truncated, long start_bytes = 0, long start_inode = 0, long start_line = 1);
+    public sealed record TailPayload(string content, long next_bytes, long size, long inode, bool rotated, bool truncated, long start_bytes = 0, long start_inode = 0, long start_line = 1,
+        long[]? line_start_bytes = null, long? older_bytes = null);
     private const int MaxWindowBytes = 8 * 1024 * 1024;
+    private const int MaxSearchLineBytes = 64 * 1024;
+    private sealed class StaleLogMatchException : IOException { }
 
     public static async Task<IResult> TailFromRequestAsync(string logsRoot, string name, HttpRequest request, CancellationToken ct)
     {
@@ -19,6 +24,7 @@ public static class LogFileApi
             var payload = await ReadWindowAsync(path, request, ct);
             return Results.Ok(payload);
         }
+        catch (StaleLogMatchException) { return Results.Conflict(new { error = "This log changed; run the search again." }); }
         catch (FileNotFoundException) { return Results.NotFound(new { error = "Log file not found" }); }
         catch (DirectoryNotFoundException) { return Results.NotFound(new { error = "Log file not found" }); }
     }
@@ -30,9 +36,11 @@ public static class LogFileApi
         var lines = (int)Math.Clamp(Number(request, "lines", 2000), 1, 20000);
         var offset = (int)Math.Min(Number(request, "offset"), 100000);
         var around = Number(request, "around_line");
+        var aroundByte = Number(request, "around_byte", -1);
+        var matchEnd = Number(request, "match_end");
+        var matchInode = Number(request, "match_inode", -1);
         await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         var size = stream.Length;
-        var identity = await CursorFingerprintAsync(stream, size, ct);
         var since = Number(request, "since_bytes");
         var generation = Number(request, "inode");
         var delta = request.Query.ContainsKey("since_bytes") && !request.Query.ContainsKey("before_bytes");
@@ -49,14 +57,24 @@ public static class LogFileApi
         long windowStart = 0;
         long windowEnd = history ? before : size;
         var startLine = Math.Max(1, around - lines / 2);
-        if (around > 0)
+        if (aroundByte >= 0)
+        {
+            if (around <= 0 || matchEnd <= aroundByte || matchEnd > size
+                || matchEnd - aroundByte > MaxSearchLineBytes + 1
+                || matchInode != await CursorFingerprintAsync(stream, matchEnd, ct))
+                throw new StaleLogMatchException();
+            windowStart = Math.Max(0, aroundByte - (MaxWindowBytes - (matchEnd - aroundByte)) / 2);
+            windowEnd = windowStart + Math.Min(size - windowStart, MaxWindowBytes);
+        }
+        else if (around > 0)
         {
             // Locate actual byte boundaries; StreamReader.Position includes read-ahead bytes.
             var buffer = new byte[65536];
             long position = 0, line = 1;
             windowEnd = 0;
             stream.Position = 0;
-            while (position < Math.Min(size, SearchMaxBytes))
+            var started = Stopwatch.GetTimestamp();
+            while (position < Math.Min(size, SearchMaxBytes) && Stopwatch.GetElapsedTime(started).TotalSeconds < SearchMaxSeconds)
             {
                 var count = await stream.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, Math.Min(size, SearchMaxBytes) - position)), ct);
                 if (count == 0) break;
@@ -88,10 +106,31 @@ public static class LogFileApi
         }
         // Delta cursors stop at a complete line, so partial writes and UTF-8 characters are retried.
         var complete = read == 0 ? -1 : Array.LastIndexOf(bytes, (byte)'\n', read - 1, read);
-        if (delta && !rotated)
+        if (delta && !rotated && aroundByte < 0)
         {
-            var consumed = complete + 1;
-            return new(System.Text.Encoding.UTF8.GetString(bytes, 0, consumed), start + consumed, size, await CursorFingerprintAsync(stream, start + consumed, ct), false, start + consumed < size);
+            // Skip a record that cannot fit in a window. The preceding byte also
+            // identifies its continuation on a later request or SSE reconnect.
+            var consumed = complete < 0 && read == MaxWindowBytes ? read : complete + 1;
+            var firstByte = 0;
+            if (start > 0 && complete >= 0)
+            {
+                stream.Position = start - 1;
+                if (stream.ReadByte() != (byte)'\n') firstByte = Array.IndexOf(bytes, (byte)'\n', 0, complete + 1) + 1;
+            }
+            var deltaStarts = new List<long>();
+            for (var at = firstByte; at <= complete;)
+            {
+                deltaStarts.Add(start + at);
+                at = Array.IndexOf(bytes, (byte)'\n', at, complete - at + 1) + 1;
+                if (deltaStarts.Count < 20000) continue;
+                consumed = at;
+                complete = at - 1;
+                break;
+            }
+            var content = Encoding.UTF8.GetString(bytes, firstByte, complete + 1 - firstByte);
+            var next = start + consumed;
+            return new(content, next, size, await CursorFingerprintAsync(stream, next, ct), false, next < size,
+                line_start_bytes: deltaStarts.ToArray());
         }
         var boundaries = new List<int> { 0 };
         for (var i = 0; i <= complete; i++)
@@ -103,12 +142,28 @@ public static class LogFileApi
             if (stream.ReadByte() != (byte)'\n') first = Math.Min(1, boundaries.Count - 1);
         }
         var end = Math.Max(first, boundaries.Count - 1 - (around > 0 || history ? 0 : offset));
-        first = Math.Max(first, end - lines);
+        if (aroundByte >= 0)
+        {
+            var match = boundaries.BinarySearch((int)(aroundByte - start));
+            if (match < first || match >= boundaries.Count - 1 || start + boundaries[match + 1] != matchEnd)
+                throw new StaleLogMatchException();
+            first = Math.Max(first, match - lines / 2);
+            end = Math.Min(end, first + lines);
+            startLine = around - (match - first);
+        }
+        else
+            first = Math.Max(first, end - lines);
         var startBytes = start + boundaries[first];
         var cursor = start + complete + 1;
-        var text = System.Text.Encoding.UTF8.GetString(bytes, boundaries[first], boundaries[end] - boundaries[first]).TrimEnd('\n');
+        var lineStarts = boundaries.Skip(first).Take(end - first).Select(at => start + at).ToArray();
+        // Keep blank records; only omit the last record separator from the legacy content shape.
+        var text = Encoding.UTF8.GetString(bytes, boundaries[first], Math.Max(0, boundaries[end] - boundaries[first] - 1));
+        // A window containing just the suffix of one oversized record may have no complete lines.
+        // Advance the history cursor across those bytes; clients must not interpret empty text as EOF.
+        var older = lineStarts.Length == 0 ? start : startBytes;
         return new(text, cursor, size, await CursorFingerprintAsync(stream, cursor, ct), rotated,
-            startBytes > 0 || cursor < size, startBytes, await CursorFingerprintAsync(stream, startBytes, ct), around > 0 ? startLine : 1);
+            older > 0 || cursor < size, startBytes, await CursorFingerprintAsync(stream, startBytes, ct),
+            around > 0 ? startLine : 1, lineStarts, older);
     }
 
     // Fingerprint both ends of the consumed window: stable on append, detects replacement and copy-truncate.
@@ -121,6 +176,28 @@ public static class LogFileApi
         await stream.ReadExactlyAsync(bytes.AsMemory(0, first), ct);
         stream.Position = boundary - last;
         await stream.ReadExactlyAsync(bytes.AsMemory(first, last), ct);
+        return Fingerprint(bytes);
+    }
+
+    private static long SearchCursorFingerprint(FileStream stream, long boundary)
+    {
+        var position = stream.Position;
+        try
+        {
+            var first = (int)Math.Min(512, boundary);
+            var last = (int)Math.Min(512, boundary - first);
+            Span<byte> bytes = stackalloc byte[first + last];
+            stream.Position = 0;
+            stream.ReadExactly(bytes[..first]);
+            stream.Position = boundary - last;
+            stream.ReadExactly(bytes[first..]);
+            return Fingerprint(bytes);
+        }
+        finally { stream.Position = position; }
+    }
+
+    private static long Fingerprint(ReadOnlySpan<byte> bytes)
+    {
         var hash = System.Security.Cryptography.SHA256.HashData(bytes);
         return (long)(System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(hash) & ((1UL << 53) - 1));
     }
@@ -170,12 +247,21 @@ public static class LogFileApi
         }
     }
 
+    private static readonly Regex FileName = new(
+        @"^(?<stream>.+?)(?:-(?<date>\d{8}))?(?:_\d{3,})?\.log(?:\.\d+)?\z",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
     public static bool IsValidLogFileName(string name) =>
         !string.IsNullOrWhiteSpace(name)
         && !name.Contains('/')
         && !name.Contains('\\')
         && !name.Contains("..")
-        && name.EndsWith(".log", StringComparison.OrdinalIgnoreCase);
+        && FileName.IsMatch(name);
+
+    public static IEnumerable<string> ListFiles(string logsRoot) =>
+        Directory.Exists(logsRoot)
+            ? Directory.EnumerateFiles(Path.GetFullPath(logsRoot)).Where(file => IsValidLogFileName(Path.GetFileName(file))).OrderDescending(StringComparer.Ordinal)
+            : [];
 
     public static string? ResolveLogFile(string logsRoot, string name)
     {
@@ -202,7 +288,8 @@ public static class LogFileApi
             request.Query["include_rotated"].FirstOrDefault(),
             maxMatches,
             context,
-            request.Query["include_dates"].FirstOrDefault() == "1");
+            request.Query["include_dates"].FirstOrDefault() == "1",
+            request.Query["levels"].FirstOrDefault(), request.HttpContext.RequestAborted);
     }
 
     public static IResult Search(
@@ -214,7 +301,9 @@ public static class LogFileApi
         string? includeRotatedFlag,
         int? maxMatches,
         int? context,
-        bool includeDates = false)
+        bool includeDates = false,
+        string? levelFilter = null,
+        CancellationToken ct = default)
     {
         var q = (query ?? "").Trim();
         if (string.IsNullOrEmpty(q))
@@ -240,7 +329,9 @@ public static class LogFileApi
         if (files.Count == 0)
             return Results.NotFound(new { error = "not found" });
 
-        var (matches, truncated) = SearchFiles(files, matcher, matchCap, contextN);
+        var levels = (levelFilter ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Select(NormalizeLevel).ToHashSet(StringComparer.Ordinal);
+        var (matches, truncated) = SearchFiles(files, matcher, matchCap, contextN, levels, ct);
         return Results.Ok(new
         {
             query = q,
@@ -304,14 +395,9 @@ public static class LogFileApi
         var started = DateTime.UtcNow;
         var lastPing = DateTime.UtcNow;
         long lastLength = 0;
-        try
-        {
-            lastLength = new FileInfo(path).Length;
-        }
-        catch
-        {
-            lastLength = 0;
-        }
+        long lastFingerprint = 0;
+        var discardLine = false;
+        var initialized = false;
 
         while (!ct.IsCancellationRequested)
         {
@@ -320,21 +406,61 @@ public static class LogFileApi
 
             try
             {
-                var info = new FileInfo(path);
-                if (info.Exists && info.Length > lastLength)
+                await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var length = fs.Length;
+                if (!initialized)
                 {
-                    await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                    fs.Seek(lastLength, SeekOrigin.Begin);
-                    using var reader = new StreamReader(fs);
-                    var chunk = await reader.ReadToEndAsync(ct);
-                    lastLength = fs.Length;
-                    if (!string.IsNullOrEmpty(chunk))
+                    if (length > 0)
                     {
-                        foreach (var line in chunk.Replace("\r\n", "\n").Split('\n'))
+                        fs.Position = length - 1;
+                        discardLine = fs.ReadByte() != '\n';
+                    }
+                    lastFingerprint = await CursorFingerprintAsync(fs, length, ct);
+                    lastLength = length;
+                    initialized = true;
+                }
+                // A rotated log can have the same size as its predecessor.
+                else if (lastLength > length || (lastLength > 0
+                    && lastFingerprint != await CursorFingerprintAsync(fs, lastLength, ct)))
+                {
+                    lastLength = 0;
+                    lastFingerprint = 0;
+                    discardLine = false;
+                }
+
+                if (length > lastLength)
+                {
+                    fs.Position = lastLength;
+                    var bytes = new byte[(int)Math.Min(length - lastLength, MaxWindowBytes)];
+                    var count = await fs.ReadAtLeastAsync(bytes, bytes.Length, throwOnEndOfStream: false, ct);
+                    var lastNewline = count == 0 ? -1 : Array.LastIndexOf(bytes, (byte)'\n', count - 1, count);
+                    // shortcut: skip records beyond the log window cap rather than buffering them unboundedly.
+                    var oversized = lastNewline < 0 && count == MaxWindowBytes;
+                    var consumed = oversized ? count : lastNewline + 1;
+                    if (consumed > 0)
+                    {
+                        // Set the verified cursor before emitting; a concurrent truncate can invalidate this read.
+                        var boundary = lastLength + consumed;
+                        lastFingerprint = await CursorFingerprintAsync(fs, boundary, ct);
+                        lastLength = boundary;
+                        var skipFirst = discardLine;
+                        discardLine = oversized;
+                        var wroteLine = false;
+                        for (var start = 0; start <= lastNewline;)
                         {
-                            await ctx.Response.WriteAsync($"data: {line}\n\n", ct);
+                            var newline = Array.IndexOf(bytes, (byte)'\n', start, consumed - start);
+                            if (!skipFirst)
+                            {
+                                var end = newline > start && bytes[newline - 1] == '\r' ? newline - 1 : newline;
+                                var line = System.Text.Encoding.UTF8.GetString(bytes, start, end - start);
+                                await ctx.Response.WriteAsync($"data: {line}\n\n", ct);
+                                wroteLine = true;
+                            }
+                            skipFirst = false;
+                            start = newline + 1;
                         }
-                        await ctx.Response.Body.FlushAsync(ct);
+                        if (wroteLine)
+                            await ctx.Response.Body.FlushAsync(ct);
                     }
                 }
             }
@@ -342,9 +468,15 @@ public static class LogFileApi
             {
                 break;
             }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                lastLength = 0;
+                lastFingerprint = 0;
+                discardLine = false;
+            }
             catch
             {
-                // keep the stream alive across rotations / brief IO errors
+                // Keep the stream alive across brief IO errors.
             }
 
             if ((DateTime.UtcNow - lastPing).TotalSeconds >= SsePingSeconds)
@@ -397,39 +529,59 @@ public static class LogFileApi
         if (primary == null || !includeRotated || !Directory.Exists(logsRoot))
             return files;
 
-        var prefix = Regex.Replace(Path.GetFileName(name), @"(?:_\d{3,})?\.log$", "");
-        var daily = Regex.Match(prefix, @"^(.*)-\d{8}$");
-        var streamPattern = includeDates && daily.Success ? Regex.Escape(daily.Groups[1].Value) + @"-\d{8}" : Regex.Escape(prefix);
-        var sibling = new Regex("^" + streamPattern + @"(?:_\d{3,})?\.log(?:\..*)?$", RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
-        foreach (var candidate in Directory.EnumerateFiles(logsRoot))
+        var selected = FileName.Match(name);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (var candidate in ListFiles(logsRoot))
         {
-            if (!sibling.IsMatch(Path.GetFileName(candidate)) || files.Contains(candidate, StringComparer.OrdinalIgnoreCase))
+            if (string.Equals(primary, candidate, comparison)) continue;
+            var sibling = FileName.Match(Path.GetFileName(candidate));
+            if (!string.Equals(sibling.Groups["stream"].Value, selected.Groups["stream"].Value, comparison))
                 continue;
-            files.Add(candidate);
+            var sameDate = sibling.Groups["date"].Value == selected.Groups["date"].Value;
+            if (sameDate || includeDates && sibling.Groups["date"].Success && selected.Groups["date"].Success)
+                files.Add(candidate);
         }
 
-        return files
-            .OrderBy(f => Path.GetFileName(f) == Path.GetFileName(name) ? 0 : 1)
-            .ThenByDescending(f => Path.GetFileName(f).StartsWith(prefix + "_", StringComparison.Ordinal))
+        return files.OrderBy(f => f == primary ? 0 : 1)
             .ThenByDescending(f => File.GetLastWriteTimeUtc(f))
             .ToList();
     }
+
+    private const string LevelNames = "TRACE|DEBUG|INFORMATION|INFO|NOTICE|WARNING|WARN|ERROR|CRITICAL|FATAL|SUCCESS|INF|WRN|ERR|DBG|VRB|FTL|VERBOSE";
+    private static readonly Regex LevelHeader = new(
+        @"^(?:\[[^\]]+\]\s*|\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:[.,]\d+)?)?(?:\s*[+-]\d{2}:\d{2})?\s*(?:-\s*)?)?(?:\[(?<level>" + LevelNames + @")\s*\]|(?<level>" + LevelNames + @")\s*:)",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    private static readonly Regex Ansi = new(@"\x1b\[[0-9;]*m");
+
+    private static string NormalizeLevel(string name) => name.ToUpperInvariant() switch
+    {
+        "INF" or "INFORMATION" => "INFO",
+        "WRN" or "WARN" => "WARNING",
+        "ERR" => "ERROR",
+        "DBG" => "DEBUG",
+        "VRB" or "VERBOSE" => "TRACE",
+        "FTL" or "FATAL" => "CRITICAL",
+        var level => level
+    };
 
     private static (List<object> Matches, bool Truncated) SearchFiles(
         List<string> files,
         Func<string, bool> matcher,
         int maxMatches,
-        int context)
+        int context,
+        HashSet<string> levels, CancellationToken ct)
     {
         var matches = new List<object>();
         var truncated = false;
         long bytesScanned = 0;
-        var started = DateTime.UtcNow;
+        var started = Stopwatch.GetTimestamp();
+        bool TimeExpired() => Stopwatch.GetElapsedTime(started).TotalSeconds >= SearchMaxSeconds;
+        var block = new byte[65536];
+        var line = new byte[MaxSearchLineBytes];
 
         foreach (var path in files)
         {
-            if (matches.Count >= maxMatches || bytesScanned >= SearchMaxBytes
-                || (DateTime.UtcNow - started).TotalSeconds >= SearchMaxSeconds)
+            if (matches.Count >= maxMatches || bytesScanned >= SearchMaxBytes || TimeExpired())
             {
                 truncated = true;
                 break;
@@ -438,50 +590,90 @@ public static class LogFileApi
             var before = new Queue<string>();
             try
             {
-                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                using var reader = new StreamReader(fs);
+                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                var capturedSize = fs.Length;
+                long position = 0, lineStart = 0;
                 var lineNo = 0;
-                string? raw;
-                while ((raw = reader.ReadLine()) != null)
+                var level = "";
+                var used = 0;
+                var oversized = false;
+                while (position < capturedSize && bytesScanned < SearchMaxBytes && !TimeExpired())
                 {
-                    lineNo++;
-                    bytesScanned += raw.Length;
-                    if (bytesScanned >= SearchMaxBytes
-                        || (DateTime.UtcNow - started).TotalSeconds >= SearchMaxSeconds)
+                    ct.ThrowIfCancellationRequested();
+                    var read = fs.Read(block, 0, (int)Math.Min(block.Length, Math.Min(capturedSize - position, SearchMaxBytes - bytesScanned)));
+                    if (read == 0) break;
+                    bytesScanned += read;
+                    for (var at = 0; at < read;)
                     {
-                        truncated = true;
-                        break;
-                    }
-
-                    if (matcher(raw))
-                    {
-                        if (matches.Count >= maxMatches)
+                        var newline = Array.IndexOf(block, (byte)'\n', at, read - at);
+                        var end = newline < 0 ? read : newline;
+                        var count = end - at;
+                        if (!oversized)
                         {
-                            truncated = true;
-                            break;
+                            if (count > line.Length - used)
+                            {
+                                oversized = true;
+                                truncated = true;
+                            }
+                            else
+                            {
+                                block.AsSpan(at, count).CopyTo(line.AsSpan(used));
+                                used += count;
+                            }
                         }
-
-                        matches.Add(new
+                        if (newline < 0) break;
+                        at = newline + 1;
+                        lineNo++;
+                        if (!oversized)
                         {
-                            file = Path.GetFileName(path),
-                            line = lineNo,
-                            text = raw,
-                            context_before = before.ToList(),
-                            context_after = Array.Empty<string>()
-                        });
+                            var text = Encoding.UTF8.GetString(line, 0, used > 0 && line[used - 1] == '\r' ? used - 1 : used);
+                            if (lineNo == 1) text = text.TrimStart('\uFEFF');
+                            if (levels.Count > 0)
+                            {
+                                var header = LevelHeader.Match(text.Contains('\x1b') ? Ansi.Replace(text, "") : text);
+                                if (header.Success) level = NormalizeLevel(header.Groups["level"].Value);
+                            }
+                            if ((levels.Count == 0 || levels.Contains(level)) && matcher(text))
+                            {
+                                if (matches.Count == maxMatches) return (matches, true);
+                                var matchEnd = position + at;
+                                matches.Add(new
+                                {
+                                    file = Path.GetFileName(path),
+                                    line = lineNo,
+                                    text,
+                                    start_bytes = lineStart,
+                                    end_bytes = matchEnd,
+                                    inode = SearchCursorFingerprint(fs, matchEnd),
+                                    context_before = before.ToList(),
+                                    context_after = Array.Empty<string>()
+                                });
+                            }
+                            if (context > 0)
+                            {
+                                before.Enqueue(text);
+                                if (before.Count > context) before.Dequeue();
+                            }
+                        }
+                        else
+                        {
+                            // The skipped record could have changed the inherited severity.
+                            level = "";
+                            before.Clear();
+                        }
+                        lineStart = position + at;
+                        used = 0;
+                        oversized = false;
+                        if (TimeExpired()) return (matches, true);
                     }
-
-                    if (context > 0)
-                    {
-                        before.Enqueue(raw);
-                        while (before.Count > context)
-                            before.Dequeue();
-                    }
+                    position += read;
                 }
+
+                truncated |= position < capturedSize || used > 0 || oversized;
             }
-            catch
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or RegexMatchTimeoutException)
             {
-                // skip unreadable files
+                truncated = true;
             }
         }
 

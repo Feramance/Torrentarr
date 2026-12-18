@@ -10,7 +10,7 @@ KINDS = ['QuarantineFile', 'AddTag', 'RemoveTag', 'SetCategory', 'SetAutomaticMa
          'Recheck', 'Resume', 'RecycleContent', 'DeleteExpiredRecycleItem', 'RegisterRecycleEntry', 'DeleteContent',
          'DeleteOrphanFile', 'DeleteEmptyOrphanDirectory']
 EXTENSION_PATHS = {f'{prefix}/maintenance/{name}' for prefix in ('/web', '/api')
-                   for name in ('status', 'history', 'preview', 'apply', 'arm', 'disarm', 'run', 'cancel')} | {f'{prefix}/torrent-automation/status' for prefix in ('/web', '/api')}
+                   for name in ('status', 'history', 'preview', 'apply', 'arm', 'disarm', 'run', 'cancel', 'cancel/{runId}')} | {f'{prefix}/torrent-automation/status' for prefix in ('/web', '/api')}
 
 
 def apply(spec):
@@ -45,12 +45,13 @@ def apply(spec):
         if nullable: result = {**result, 'nullable': True}
         return result
 
+    # Match unconditional ignores only; conditional default/null ignores still define wire properties.
+    ignore = r'(?:global::)?(?:(?:Newtonsoft\.Json|System\.Text\.Json\.Serialization)\.)?JsonIgnore(?:Attribute)?'
     for name, body in classes.items():
         if name == 'ProtectionObservation': continue
         props = {}
-        body = re.sub(r'(?m)^ *\[JsonIgnore\]\n *public .*$', '', body)
+        body = re.sub(rf'(?m)(?:^[ \t]*\[{ignore}(?:[ \t]*,[ \t]*{ignore})*\][ \t]*\r?\n)+[ \t]*public [^\r\n]*', '', body)
         for prop in re.finditer(r'public ([\w<>?,. ]+) (\w+)\s*(?:\{|=>)', body):
-            if prop[2] == 'InspectionCursors': continue
             props[prop[2][0].lower() + prop[2][1:]] = wire_type(prop[1].strip())
         for field_type, field_name in records.get(name, []):
             props[field_name[0].lower() + field_name[1:]] = wire_type(field_type)
@@ -90,6 +91,13 @@ def apply(spec):
                 op['responses'] = {'410': {'description': op['description']}, '401': {'description': 'Authentication required'}}
             if name == 'history': op['parameters'] = [{'name': 'limit', 'in': 'query', 'schema': {'type': 'integer', 'default': 50, 'minimum': 1, 'maximum': 500}}]
             spec['paths'][f'{prefix}/maintenance/{name}'] = {method: deepcopy(op)}
+
+        cancel_run = deepcopy(spec['paths'][f'{prefix}/maintenance/cancel']['post'])
+        cancel_run['summary'] = 'Cancel a maintenance run'
+        cancel_run['description'] = 'Request cancellation of the active maintenance run with this ID.'
+        cancel_run['parameters'] = [{'name': 'runId', 'in': 'path', 'required': True, 'schema': {'type': 'string'}}]
+        cancel_run['responses']['404'] = {'description': 'Active run not found'}
+        spec['paths'][f'{prefix}/maintenance/cancel/{{runId}}'] = {'post': cancel_run}
 
         op = {'tags': ['Torrentarr Automation'], 'summary': 'Protection and recovery status',
               'responses': {'200': {'description': 'Observed status; never authorizes mutation', 'content': {'application/json': {'schema': {'$ref': '#/components/schemas/TorrentAutomationStatus'}}}}, '401': {'description': 'Authentication required'}}}

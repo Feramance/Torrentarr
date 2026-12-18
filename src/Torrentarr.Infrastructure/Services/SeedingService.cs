@@ -37,9 +37,14 @@ public class SeedingService : ISeedingService
     {
         if (string.IsNullOrWhiteSpace(message))
             return false;
-        var messageText = message.ToLowerInvariant();
-        return DeadTrackerKeywords.Any(keyword => messageText.Contains(keyword));
+        return DeadTrackerKeywords.Any(keyword => MatchesTrackerMessage(message, keyword));
     }
+
+    internal static bool MatchesTrackerMessage(string message, string keyword) =>
+        message.Contains(keyword, StringComparison.OrdinalIgnoreCase)
+        || keyword.Equals("torrent not found", StringComparison.OrdinalIgnoreCase)
+            && (message.Contains("infohash not found", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("info hash not found", StringComparison.OrdinalIgnoreCase));
 
     private readonly ILogger<SeedingService> _logger;
     private readonly TorrentarrDbContext _dbContext;
@@ -93,7 +98,7 @@ public class SeedingService : ISeedingService
     private async Task FlushTrackerObservationsAsync(TrackerScan scan, CancellationToken ct)
     {
         if (scan.Observations.Count == 0) return;
-        if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
+        if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
         {
             scan.Observations.Clear();
             scan.Deferred = true;
@@ -323,7 +328,7 @@ public class SeedingService : ISeedingService
     /// <summary>
     /// Get the highest-priority matching tracker config for a torrent.
     /// Matches qBitrr's _get_tracker_config() exactly.
-    /// Supports subdomain/apex matching (e.g., tracker.torrentleech.org matches torrentleech.org config).
+    /// Supports subdomain/apex matching (e.g., announce.tracker.example matches tracker.example config).
     /// </summary>
     public async Task<TrackerConfig?> GetTrackerConfigAsync(TorrentInfo torrent, CancellationToken cancellationToken = default)
     {
@@ -338,7 +343,7 @@ public class SeedingService : ISeedingService
             var torrentTrackers = await client.GetTorrentTrackersAsync(torrent.Hash, cancellationToken);
             return SelectTrackerConfig(trackers, torrentTrackers);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException && ex is not HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound })
+        catch (Exception ex) when (ex is not OperationCanceledException && !QBittorrentClient.IsTrackerReadTimeout(ex) && ex is not HttpRequestException { StatusCode: System.Net.HttpStatusCode.NotFound })
         {
             _logger.LogWarning(ex, "Error getting tracker config for torrent {Hash}", torrent.Hash);
             return null;
@@ -384,7 +389,7 @@ public class SeedingService : ISeedingService
 
     public bool HnrAllowsDelete(TorrentInfo torrent, IReadOnlyList<TorrentTracker> torrentTrackers)
     {
-        if (_config.Revision != _config.LatestRevision || !double.IsFinite(torrent.Progress)
+        if (!_config.IsOperationCurrent() || !double.IsFinite(torrent.Progress)
             || torrent.Progress is < 0 or > 1 || !double.IsFinite(torrent.Ratio) || torrent.Ratio < 0 || torrent.SeedingTime < 0)
             return false;
         return GetProtectionDecisions(torrent, torrentTrackers).All(d => d.State == "eligible");
@@ -441,14 +446,12 @@ public class SeedingService : ISeedingService
             {
                 if (observation.LastObserved is not { } last || now < last || now - last > maximumGap || torrent.Ratio < observation.ClientRatio)
                     observation.EligibleSince = null;
-                TrackerProtectionEvaluator.Observe(observation, torrent, healthy, now, maximumGap,
-                    batchedSeedCounter: policy.Policy == "onlyencodes");
+                TrackerProtectionEvaluator.Observe(observation, torrent, healthy, now, maximumGap);
                 observation.MaximumDownloadPercent = Math.Max(observation.MaximumDownloadPercent, peak.MaximumDownloadPercent);
                 observation.ClientRatio = torrent.Ratio;
                 observation.PolicyFingerprint = policyFingerprint;
                 var checking = TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, now, healthy, checkingRequirements: true, maximumDownloadPercent: peak.MaximumDownloadPercent);
-                observation.EligibleSince = checking.State == "eligible" && healthy
-                    && (policy.Policy != "onlyencodes" || observation.HealthySeeding) ? observation.EligibleSince ?? now : null;
+                observation.EligibleSince = checking.State == "eligible" && healthy ? observation.EligibleSince ?? now : null;
                 MaintenancePersistence.Write(_dbContext, key, observation);
                 transaction!.Commit();
             }
@@ -622,7 +625,7 @@ public class SeedingService : ISeedingService
         var cfg = _config.GetTorrentClient(torrent.ClientInstanceId);
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         if (cfg?.Disabled != false) Block("client.disabled", $"Client '{torrent.ClientInstanceId}' is {(cfg == null ? "not configured" : "disabled")}", "Enable/configure this client before requesting removal.");
-        if (_config.Revision != _config.LatestRevision) Block("config.pending", $"Applied revision {_config.Revision}; accepted revision {_config.LatestRevision}", "Wait for configuration activation to complete.");
+        if (!_config.IsOperationCurrent()) Block("config.pending", $"Applied revision {_config.Revision}; accepted revision {_config.LatestRevision}", "Wait for configuration activation to complete.");
         if (torrent.AddedOn <= 0 || torrent.AddedOn > now) Block("torrent.added-on", $"Invalid AddedOn={torrent.AddedOn}; now={now}", "Refresh torrent metadata from the client.");
         if (!double.IsFinite(torrent.Progress) || torrent.Progress is < 0 or > 1 || !double.IsFinite(torrent.Ratio) || torrent.Ratio < 0 || torrent.SeedingTime < 0)
             Block("torrent.invalid-evidence", $"Progress={torrent.Progress}, ratio={torrent.Ratio}, seedingTime={torrent.SeedingTime}s", "Refresh invalid client statistics; removal remains blocked until evidence is valid.");
@@ -1047,7 +1050,9 @@ public class SeedingService : ISeedingService
                     && !ImportRescueReceipt.BlocksRemoval(_dbContext, current!, intent))
                 {
                     _logger.LogInformation("Seeding removal requested for {Hash}: deleteFiles=false; imported=true; freshCandidate=true", torrent.Hash);
-                    var deleted = await client.DeleteTorrentsAsync(new List<string> { torrent.Hash }, deleteFiles: false, cancellationToken);
+                    if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) continue;
+                    var deleted = await TorrentStateCommands.DeleteRecordAsync(_dbContext, client, current!,
+                        TorrentStateCommands.Delete, cancellationToken);
                     _logger.LogInformation("Seeding removal result for {Hash}: accepted={Accepted}", torrent.Hash, deleted);
                     if (deleted) RecordRemoval(instanceName, torrent);
                 }
@@ -1061,6 +1066,7 @@ public class SeedingService : ISeedingService
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                if (QBittorrentClient.IsRepeatTrackerReadTimeout(instanceName, ex)) continue;
                 _logger.LogError(ex, "[{Instance}] Error processing torrent {Hash} for removal", instanceName, torrent.Hash);
                 result.Errors.Add($"{torrent.Name}: {ex.Message}");
             }
@@ -1114,6 +1120,7 @@ public class SeedingService : ISeedingService
                             error = new AggregateException("Unable to verify torrent disappearance against fresh inventory.", error, refreshError);
                         }
                     }
+                    if (QBittorrentClient.IsRepeatTrackerReadTimeout(instanceName, error)) return;
                     failures.Add(error);
                     _logger.LogError(error, "Error in {Operation} for torrent {Hash} on {Instance}", operation, torrent.Hash, instanceName);
                 }
@@ -1127,7 +1134,7 @@ public class SeedingService : ISeedingService
 
                 foreach (var torrent in completedTorrents)
                 {
-                    if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
+                    if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
                     try
                     {
                         await UpdateSingleTorrentSeedingTagAsync(client, torrent, cancellationToken);
@@ -1144,7 +1151,7 @@ public class SeedingService : ISeedingService
                 {
                     foreach (var torrent in torrents.Where(t => !t.IsAutomationExcluded()))
                     {
-                        if (_config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending()) return;
+                        if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
                         if (skip.Contains(torrent.Hash)) continue;
                         try
                         {
@@ -1186,7 +1193,7 @@ public class SeedingService : ISeedingService
     {
         if (torrent.IsAutomationExcluded()) return;
         var client = GetClient(torrent);
-        if (client == null || !client.Capabilities.PerTorrentLimits || _config.Revision != _config.LatestRevision) return;
+        if (client == null || !client.Capabilities.PerTorrentLimits || !_config.IsOperationCurrent()) return;
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "native-limits");
         var state = MaintenancePersistence.Read<ProtectionObservation>(_dbContext, key);
         if (state.AddedOn != torrent.AddedOn) state = new();
@@ -1247,7 +1254,7 @@ public class SeedingService : ISeedingService
             {
                 trackerEvidence = await client.GetTorrentTrackersAsync(torrent.Hash, cancellationToken);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (ex is not OperationCanceledException && !QBittorrentClient.IsTrackerReadTimeout(ex))
             {
                 _logger.LogWarning(ex, "Error getting tracker evidence for torrent {Hash}", torrent.Hash);
             }
@@ -1428,7 +1435,7 @@ public class SeedingService : ISeedingService
         {
             await ApplyTrackerActionsAsync(client, torrent, cancellationToken);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException && !QBittorrentClient.IsTrackerReadTimeout(ex, duringPassOnly: true))
         {
             _logger.LogError(ex, "Error applying tracker actions for {Hash}", torrent.Hash);
         }
@@ -1438,7 +1445,7 @@ public class SeedingService : ISeedingService
             await ProcessTrackerMessagesAsync(client, torrent, cancellationToken);
         }
         catch (SqliteWriteBusyException) { }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not OperationCanceledException && !QBittorrentClient.IsTrackerReadTimeout(ex, duringPassOnly: true))
         {
             _logger.LogError(ex, "Error processing tracker messages for {Hash}", torrent.Hash);
         }

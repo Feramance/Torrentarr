@@ -439,10 +439,6 @@
           },
           "severity": {
             "type": "string"
-          },
-          "torrentHashes": {
-            "additionalProperties": true,
-            "type": "object"
           }
         },
         "type": "object"
@@ -936,6 +932,12 @@
           "currentRun": {
             "$ref": "#/components/schemas/MaintenanceRunSummary",
             "nullable": true
+          },
+          "currentRuns": {
+            "items": {
+              "$ref": "#/components/schemas/MaintenanceRunSummary"
+            },
+            "type": "array"
           },
           "inspections": {
             "items": {
@@ -3439,6 +3441,41 @@
           }
         ],
         "summary": "Maintenance cancel",
+        "tags": [
+          "Torrentarr Maintenance"
+        ]
+      }
+    },
+    "/api/maintenance/cancel/{runId}": {
+      "post": {
+        "description": "Request cancellation of the active maintenance run with this ID.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "runId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Active run not found"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Cancel a maintenance run",
         "tags": [
           "Torrentarr Maintenance"
         ]
@@ -6557,6 +6594,36 @@
           }
         },
         "summary": "Maintenance cancel",
+        "tags": [
+          "Torrentarr Maintenance"
+        ]
+      }
+    },
+    "/web/maintenance/cancel/{runId}": {
+      "post": {
+        "description": "Request cancellation of the active maintenance run with this ID.",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "runId",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Accepted"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "404": {
+            "description": "Active run not found"
+          }
+        },
+        "summary": "Cancel a maintenance run",
         "tags": [
           "Torrentarr Maintenance"
         ]

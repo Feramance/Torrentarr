@@ -1,3 +1,4 @@
+using Torrentarr.Infrastructure.ApiClients.Arr;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
@@ -71,6 +72,29 @@ public class SearchExecutorTests
         logger.Messages.Should().Contain(m => m.Contains(accepted ? "Search accepted" : "search not triggered"));
         if (!accepted) logger.Messages.Should().NotContain(m => m.Contains("Search accepted"));
         result.SearchesTriggered.Should().Be(accepted ? 1 : 0);
+    }
+
+    [Fact]
+    public async Task PreviouslyHeldRadarrSearchDoesNotStopAnotherMovie()
+    {
+        var service = CreateTestService(CreateConfigWithRadarr(searchLoopDelay: 300));
+        var clock = new ManualClock();
+        service.Clock = clock;
+        service.OnTrigger = candidate => candidate.ArrId == 1
+            ? throw new RadarrSearchSubmissionUnknownException(previouslyHeld: true)
+            : true;
+
+        var result = await service.ExecuteSearchesAsync("Radarr-test",
+        [
+            new() { ArrId = 1, Type = "Movie", Reason = "Missing" },
+            new() { ArrId = 2, Type = "Movie", Reason = "Missing" }
+        ], clock.Now.AddMinutes(2), default);
+
+        result.SearchedIds.Should().Equal(2);
+        result.Errors.Should().ContainSingle().Which.Should().Contain("Verify Radarr command history");
+        result.BudgetExhausted.Should().BeFalse();
+        result.LoopCompleted.Should().BeTrue();
+        clock.Delays.Should().BeEmpty();
     }
 
     [Fact]
@@ -220,7 +244,10 @@ public class SearchExecutorTests
     public async Task BudgetYield_PreservesRemainingDelayAcrossExecutorScopesAndInstances()
     {
         var config = CreateConfigWithRadarr(searchLoopDelay: 300);
-        config.ArrInstances["Other"] = config.ArrInstances["Radarr-test"];
+        var other = CreateConfigWithRadarr(searchLoopDelay: 300).ArrInstances["Radarr-test"];
+        other.URI = "http://localhost:7879";
+        other.Category = "other-movies";
+        config.ArrInstances["Other"] = other;
         var timing = new SearchSubmissionTiming();
         var clock = new ManualClock();
         var first = CreateTestService(config, timing: timing); first.Clock = clock;
@@ -435,6 +462,41 @@ public class SearchExecutorTests
             .Should().ThrowAsync<ConfigurationBusyException>();
         service.TriggeredCandidates.Should().ContainSingle();
         reloader.Verify(r => r.WaitForChangeAsync(0, It.Is<TimeSpan>(d => d.TotalSeconds > 299 && d.TotalSeconds <= 300), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task UnrelatedPublication_DoesNotShortenSearchSpacing()
+    {
+        var config = CreateConfigWithRadarr(searchLoopDelay: 30);
+        var components = ConfigurationDependencies.Calculate(Newtonsoft.Json.JsonConvert.SerializeObject(config), 1);
+        config.Apply(config, 1, components);
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var reloader = new Mock<IConfigReloader>();
+        var clock = new ManualClock();
+        var waits = new List<TimeSpan>();
+        reloader.Setup(r => r.WaitForChangeAsync(It.IsAny<long>(), It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Callback((long _, TimeSpan delay, CancellationToken _) =>
+            {
+                waits.Add(delay);
+                if (waits.Count == 1)
+                {
+                    clock.Now += TimeSpan.FromSeconds(3);
+                    config.Apply(config, 2, components);
+                }
+                else clock.Now += delay;
+            }).Returns(Task.CompletedTask);
+        var restart = new DatabaseRestartCoordinator();
+        var service = new TestSearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart), restart,
+            configReloader: reloader.Object)
+        { Clock = clock };
+        using var snapshot = config.BeginOperation("Radarr-test");
+
+        await service.ExecuteSearchesAsync("Radarr-test", [new() { ArrId = 1 }, new() { ArrId = 2 }]);
+
+        waits.Should().Equal(TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(27));
+        service.TriggeredCandidates.Should().HaveCount(2);
     }
 
     private sealed class RejectingProgressDb(DbContextOptions<TorrentarrDbContext> options) : TorrentarrDbContext(options)
@@ -680,6 +742,7 @@ public class SearchExecutorTests
 internal sealed class TestSearchExecutor : SearchExecutor
 {
     public bool TriggerAccepted { get; set; } = true;
+    public Func<SearchCandidate, bool>? OnTrigger { get; set; }
     public bool FailProgressSave { get; set; }
     public int ActiveCommandCount { get; set; }
     public Action? OnCapacityRead { get; set; }
@@ -713,7 +776,7 @@ internal sealed class TestSearchExecutor : SearchExecutor
         CancellationToken cancellationToken)
     {
         TriggeredCandidates.Add(candidate);
-        return Task.FromResult(TriggerAccepted);
+        return Task.FromResult(OnTrigger?.Invoke(candidate) ?? TriggerAccepted);
     }
 
     protected override Task MarkAsSearchedAsync(

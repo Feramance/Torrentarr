@@ -157,6 +157,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 WHERE Key LIKE '%||search-rest:%'
                     AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.SearchRestUntil') END < {now.ToUnixTimeSeconds()}
                 """, ct);
+            await PruneCommandReceiptsAsync(db, now, ct);
             _lastPrune = minute;
         }
     }
@@ -223,6 +224,20 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             System.Globalization.DateTimeStyles.AssumeUniversal, out var date) => date.ToUnixTimeSeconds(),
         _ => -1L
     };
+
+    internal static Task<int> PruneCommandReceiptsAsync(TorrentarrDbContext db, DateTimeOffset now, CancellationToken ct = default)
+        => db.Database.ExecuteSqlInterpolatedAsync($"""
+            DELETE FROM torrentarr_maintenance_state
+            WHERE Key IN (
+                SELECT Key FROM torrentarr_maintenance_state
+                WHERE (Key LIKE '%|state-command' AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END
+                    IN ('confirmed', 'superseded', 'rejected', 'not-dispatched')
+                    OR Key LIKE '%|tag-command:%' AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END
+                    IN ('confirmed', 'rejected', 'not-dispatched'))
+                    AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.RecordedAt') END < {now.AddDays(-7).UtcTicks}
+                ORDER BY Key LIMIT {HistoryBatchLimit}
+            )
+            """, ct);
 
     internal static Task<int> PruneHistoryAsync(TorrentarrDbContext db, int days, DateTimeOffset now, CancellationToken ct = default)
     {

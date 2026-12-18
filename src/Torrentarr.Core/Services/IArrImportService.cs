@@ -54,6 +54,7 @@ public class ImportResult
 {
     public bool Success { get; set; }
     public bool Deferred { get; set; }
+    public bool RoutineDeferral { get; init; }
     public string Message { get; set; } = "";
     public int? CommandId { get; set; }
 }

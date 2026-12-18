@@ -77,6 +77,150 @@ const server = setupServer(
   ),
 );
 
+it.each([
+  ["checking", "Automatic recheck in progress", false],
+  ["waiting", "Waiting to retry the automatic recheck", true],
+  ["blocked", "Automatic recheck blocked: client inspection unavailable", true],
+  ["upstream", "Last check blocked upstream; no retry time confirmed", false],
+  ["verified", "Recovery verified by an automatic recheck", false],
+] as const)(
+  "shows a %s repair status without claiming unobserved timing",
+  async (state, label, hasRetry) => {
+    server.use(
+      http.get("/web/issues", () =>
+        HttpResponse.json({
+          available: true,
+          total: 1,
+          page: 0,
+          pageSize: 50,
+          pending: [],
+          items: [
+            {
+              ...group,
+              examples: [
+                {
+                  ...group.examples[0],
+                  repairProgress: {
+                    state,
+                    nextAttemptAt: hasRetry ? "2026-10-29T10:15:00Z" : null,
+                  },
+                },
+                { ...group.examples[0], id: 2, subjectId: "43" },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    render(<IssuesView />);
+    const status = await screen.findByText(`One affected item: ${label}`, {
+      exact: false,
+    });
+    expect(status).toBeVisible();
+    expect(status.textContent?.includes("Next check eligible:")).toBe(hasRetry);
+    await userEvent.click(status);
+    const detail = await screen.findByText(label, {
+      exact: false,
+      selector: ".issue-item-list .issue-repair-status",
+    });
+    expect(detail).toBeVisible();
+    expect(detail.closest("li")?.querySelector("strong")).toHaveTextContent(
+      "42",
+    );
+    const sibling = screen.getByText("43", {
+      selector: ".issue-item-list li > strong",
+    });
+    expect(
+      sibling.closest("li")?.querySelector(".issue-repair-status"),
+    ).toBeNull();
+  },
+);
+
+it("keeps earlier repair outcomes separate from the current issue status", async () => {
+  const subject = group.examples[0];
+  const date = "2026-10-29T10:00:00Z";
+  server.use(
+    http.get("/web/issues/summary", () =>
+      HttpResponse.json({
+        available: true,
+        activeGroups: 1,
+        counts: [],
+        pending: [],
+      }),
+    ),
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: [{ ...group, affected: 1, examples: [subject] }],
+      }),
+    ),
+    http.get("/web/issues/:id", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        items: [
+          {
+            ...subject,
+            resolvedAt: null,
+            repairHistory: [
+              { startedAt: date, finishedAt: date, outcome: "verified" },
+              { startedAt: date, finishedAt: date, outcome: "blocked" },
+            ],
+          },
+        ],
+      }),
+    ),
+  );
+  render(<IssuesView />);
+  const load = await screen.findByText("Load repair history", {
+    selector: "button",
+  });
+  const groupDetails = load.closest("details");
+  expect(groupDetails).not.toBeNull();
+  await userEvent.click(groupDetails!.querySelector("summary")!);
+  await userEvent.click(load);
+  await userEvent.click(
+    await screen.findByText("Repair history", { selector: "summary" }),
+  );
+  expect(await screen.findByText(/Recovery verified/)).toBeVisible();
+  expect(screen.getByText(/Check blocked/)).toBeVisible();
+  expect(
+    screen.queryByText("Automatic recheck in progress"),
+  ).not.toBeInTheDocument();
+});
+
+it("shows only the Arr instances verified for the affected torrent record", async () => {
+  const subject = {
+    ...group.examples[0],
+    subjectType: "torrent",
+    clientInstance: "qBit-A",
+    evidence: { affectedArrInstances: ["Radarr-A", "Sonarr-A"] },
+  };
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: [{ ...group, affected: 1, examples: [subject] }],
+      }),
+    ),
+  );
+  render(<IssuesView />);
+  const label = await screen.findByText("Last verified affected Arr instances");
+  await userEvent.click(label.closest("details")!.querySelector("summary")!);
+  expect(label).toBeVisible();
+  expect(label.parentElement).toHaveTextContent("Radarr-A, Sonarr-A");
+});
+
 it("acknowledges a collapsed warning group and restores it from the Acknowledged view", async () => {
   let dismissed = false;
   const warning = {

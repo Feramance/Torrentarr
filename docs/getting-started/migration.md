@@ -8,24 +8,12 @@ This guide helps you migrate from older versions of Torrentarr or similar tools 
 
 ### Before You Upgrade
 
-1. **Backup your configuration:**
-   ```bash
-   # Native
-   cp ~/config/config.toml ~/config/config.toml.backup
-
-   # Docker
-   docker exec torrentarr cat /config/config.toml > config.toml.backup
-   ```
-
-2. **Backup your database:**
-   ```bash
-   # Native
-   cp ~/config/torrentarr.db ~/config/torrentarr.db.backup
-
-   # Docker
-   docker cp torrentarr:/config/torrentarr.db torrentarr.db.backup
-   ```
-
+1. **Save your configuration and database as a matched set.** Stop the Host
+   and all workers before taking a rollback snapshot. Save your actual
+   `config.toml` and use the [database backup procedure](../troubleshooting/database.md#manual-backups).
+   If using Docker, back up from the mounted configuration and data storage.
+2. **Verify the backup** before upgrading. Keep the saved database and any
+   sidecars from the same offline copy together in a separate directory.
 3. **Review release notes:**
    - Check [CHANGELOG.md](https://github.com/Feramance/Torrentarr/blob/master/CHANGELOG.md) for breaking changes
    - Review [GitHub Releases](https://github.com/Feramance/Torrentarr/releases) for version-specific notes
@@ -601,54 +589,22 @@ curl http://localhost:6969/api/qbittorrent/status
 
 ## Rollback Procedure
 
-If migration fails or causes issues:
+1. Stop the current Host and all workers. Keep the current configuration,
+   database, any remaining SQLite sidecars, and recovery journals together
+   in a separate directory.
+2. Restore the matching pre-upgrade configuration to the config path used by
+   the older release and `torrentarr.db` to its data directory, after moving
+   the current set aside. Those locations may differ: `TORRENTARR_CONFIG`
+   selects the config, and `TORRENTARR_OVERRIDES_DATA_PATH` overrides the
+   database directory. If restoring to new locations, point the deployment at
+   both before restarting. See [Restore from Backup](../troubleshooting/database.md#restore-from-backup)
+   for verification and which sidecars belong with the restored database.
+3. Start the compatible older release. For Docker, restore files on the
+   mounted configuration and data storage with the container stopped, then
+   pin the older image tag in Compose and start it.
 
-### Native Rollback
-
-```bash
-# Stop Torrentarr
-killall torrentarr
-
-# Restore config
-cp ~/config/config.toml.backup ~/config/config.toml
-
-# Restore database
-cp ~/config/torrentarr.db.backup ~/config/torrentarr.db
-
-# Downgrade Torrentarr — install the older release binary from GitHub, or pin a Docker image tag
-
-# Restart
-torrentarr
-```
-
-### Docker Rollback
-
-```bash
-# Stop container
-docker-compose down torrentarr
-
-# Restore config
-docker cp config.toml.backup torrentarr:/config/config.toml
-
-# Restore database (if needed)
-docker cp torrentarr.db.backup torrentarr:/config/torrentarr.db
-
-# Use older image
-docker pull feramance/torrentarr:4.5.0
-```
-
-**docker-compose.yml:**
-
-```yaml
-services:
-  torrentarr:
-    image: feramance/torrentarr:4.5.0  # Pin to old version
-```
-
-```bash
-# Start with old version
-docker-compose up -d torrentarr
-```
+Restoring local state does not undo actions already accepted by qBittorrent or
+an Arr service. Check remote state before re-enabling automation.
 
 ---
 

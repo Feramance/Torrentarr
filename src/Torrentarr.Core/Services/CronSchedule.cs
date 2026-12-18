@@ -16,12 +16,35 @@ public static class CronSchedule
 
     public static DateTimeOffset? Next(string expression, DateTimeOffset fromUtc)
     {
-        var candidate = new DateTimeOffset(fromUtc.UtcDateTime.AddMinutes(1), TimeSpan.Zero);
-        candidate = candidate.AddSeconds(-candidate.Second).AddMilliseconds(-candidate.Millisecond);
-        // A one-year horizon rejects valid sparse schedules such as Feb 29.
-        // Five years covers the full leap-year cycle while keeping lookups bounded.
-        for (var i = 0; i < 5 * 366 * 24 * 60; i++, candidate = candidate.AddMinutes(1))
-            if (Matches(expression, candidate.UtcDateTime)) return candidate;
+        var parts = expression.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length != 5) return null;
+
+        IEnumerable<int> Values(int field, int minimum, int maximum) =>
+            Enumerable.Range(minimum, maximum - minimum + 1)
+                .Where(value => MatchField(parts[field], value, minimum, maximum));
+
+        var minutes = Values(0, 0, 59).ToArray();
+        var times = (from hour in Values(1, 0, 23) from minute in minutes select hour * 60 + minute).ToArray();
+        var days = Values(2, 1, 31).ToHashSet();
+        var months = Values(3, 1, 12).ToHashSet();
+        var weekdays = Enumerable.Range(0, 7).Where(value => MatchDayOfWeek(parts[4], value)).ToHashSet();
+        if (times.Length == 0 || days.Count == 0 || months.Count == 0 || weekdays.Count == 0) return null;
+
+        var start = fromUtc.UtcDateTime;
+        var date = start.Date;
+        var after = start.Hour * 60 + start.Minute;
+        // Weekdays and leap years repeat every 400 Gregorian years.
+        const int calendarCycleDays = 146_097;
+        for (var i = 0; i <= calendarCycleDays; i++)
+        {
+            if (months.Contains(date.Month) && days.Contains(date.Day) && weekdays.Contains((int)date.DayOfWeek))
+                foreach (var minute in times)
+                    if (minute > after) return new DateTimeOffset(date.AddMinutes(minute));
+
+            if (date == DateTime.MaxValue.Date) break;
+            date = date.AddDays(1);
+            after = -1;
+        }
         return null;
     }
 

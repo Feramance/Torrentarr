@@ -84,6 +84,6 @@ public class QBittorrentLoginParserTests
 
         ok.Should().BeFalse();
         header.Should().BeNull();
-        reason.Should().Contain("no SID/QBT_SID");
+        reason.Should().Be("no SID/QBT_SID cookie").And.NotContain("csrf_token").And.NotContain("not-a-session");
     }
 }

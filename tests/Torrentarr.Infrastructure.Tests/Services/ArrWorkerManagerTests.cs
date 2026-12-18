@@ -520,8 +520,7 @@ public class ArrWorkerManagerTests
         public bool IsHashAlreadyScanned(string instanceId, string hash) => false;
         public DateTimeOffset? GetScanStartedAt(string instanceId, string hash) => null;
         public void MarkScanned(string instanceId, string normalizedPath, string hash, DateTimeOffset? submittedAt = null) { }
-        public void RemoveEmptyPathsUnder(string completedFolderRoot) { }
-        public void ClearIfFolderEmpty(string completedFolderRoot) { }
+        public void PruneMissingPathsUnder(string root) { }
     }
 
     [Theory]

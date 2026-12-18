@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 
@@ -287,13 +288,24 @@ public static class WebUIAuthentication
 
     public static void MapWebUIAuthentication(this IEndpointRouteBuilder app)
     {
-        app.MapGet("/web/session", (HttpContext context, IAntiforgery antiforgery) =>
+        app.MapGet("/web/session", (HttpContext context, IAntiforgery antiforgery, TorrentarrConfig config) =>
         {
             var authenticated = context.User.Identity?.IsAuthenticated == true;
-            var csrfToken = authenticated && context.User.Identity?.AuthenticationType != "Bearer"
-                ? antiforgery.GetAndStoreTokens(context).RequestToken : null;
+            var cookieAuthenticated = authenticated && context.User.Identity?.AuthenticationType != "Bearer";
+            var csrfToken = cookieAuthenticated ? antiforgery.GetAndStoreTokens(context).RequestToken : null;
+            var web = config.WebUI;
             context.Response.Headers.CacheControl = "no-store";
-            return Results.Ok(new { authenticated, csrfToken });
+            return Results.Ok(new
+            {
+                authenticated,
+                cookieAuthenticated,
+                csrfToken,
+                auth_required = !web.AuthDisabled,
+                local_auth_enabled = web.LocalAuthEnabled,
+                oidc_enabled = web.OIDCEnabled,
+                setup_required = !web.AuthDisabled && web.LocalAuthEnabled && string.IsNullOrEmpty(web.PasswordHash),
+                url_base = UrlBaseHelper.NormalizeUrlBase(web.UrlBase)
+            });
         });
 
         app.MapGet("/web/token", ApiTokenResponse);
@@ -313,7 +325,7 @@ public static class WebUIAuthentication
             return Results.Redirect(UrlBaseHelper.WithUrlBase(UrlBaseHelper.NormalizeUrlBase(config.WebUI.UrlBase), "/login"));
         });
 
-        app.MapGet("/web/auth/oidc/challenge", (HttpContext context) =>
+        app.MapGet("/web/auth/oidc/challenge", async Task<IResult> (HttpContext context) =>
         {
             var generation = context.RequestServices.GetRequiredService<OidcPolicy>().Current();
             var web = generation.Settings;
@@ -327,7 +339,21 @@ public static class WebUIAuthentication
                 return Results.BadRequest(new { error = "OIDC requires a local URL base" });
             var properties = new AuthenticationProperties { RedirectUri = pathBase.ToUriComponent() + "/ui" };
             properties.Items[OidcStamp] = generation.Id;
-            return Results.Challenge(properties, [OidcScheme]);
+            try
+            {
+                await context.ChallengeAsync(OidcScheme, properties);
+                return Results.Empty;
+            }
+            catch (Exception exception) when (!context.Response.HasStarted
+                && !context.RequestAborted.IsCancellationRequested
+                && exception is InvalidOperationException or HttpRequestException or TaskCanceledException or OpenIdConnectProtocolException)
+            {
+                context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(WebUIAuthentication))
+                    .LogWarning("OIDC sign-in challenge failed ({FailureType}); check provider connectivity, TLS and client configuration.",
+                        exception.GetType().Name);
+                return Results.Problem("The OIDC sign-in provider is unavailable.",
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
         });
     }
 
