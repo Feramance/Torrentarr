@@ -175,6 +175,60 @@ public sealed class AuditFixRegressionTests
         stub.Puts.Should().Be(0);
     }
 
+    [Theory]
+    [InlineData("radarr", true)]
+    [InlineData("radarr", false)]
+    [InlineData("sonarr", true)]
+    [InlineData("sonarr", false)]
+    public async Task CatalogSyncKeepsTemporaryProfileIntentOnlyOnTheOriginalRecord(string type, bool replaced)
+    {
+        using var stub = new ArrSyncStub();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Arr"] = Config(type, stub.Url);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new());
+        await sync.SyncAsync("Arr");
+        async Task<object> CatalogEntry() => type == "radarr" ? await db.Movies.SingleAsync() : await db.Series.SingleAsync();
+        var entry = db.Entry(await CatalogEntry());
+        var binding = QualityProfileSwitcherService.BindingPrefix(config.ArrInstances["Arr"]) + "1";
+        entry.Property("OriginalProfileId").CurrentValue = 7;
+        entry.Property("CurrentProfileId").CurrentValue = 99;
+        entry.Property("LastProfileSwitchTime").CurrentValue = DateTime.UtcNow;
+        entry.Property("ProfileRecoveryBinding").CurrentValue = binding;
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        if (replaced)
+        {
+            if (type == "radarr")
+                stub.Responses["movie"] = """[{"id":2,"tmdbId":1,"title":"Re-added movie","qualityProfileId":99}]""";
+            else
+                stub.Responses["series"] = """[{"id":1,"tvdbId":2,"title":"Replacement series","qualityProfileId":99}]""";
+        }
+        await sync.SyncAsync("Arr");
+        db.ChangeTracker.Clear();
+        var current = db.Entry(await CatalogEntry());
+        current.Property("ArrId").CurrentValue.Should().Be(type == "radarr" && replaced ? 2 : 1);
+        current.Property(type == "radarr" ? "TmdbId" : "TvdbId").CurrentValue.Should().Be(type == "sonarr" && replaced ? 2 : 1);
+        current.Property("OriginalProfileId").CurrentValue.Should().Be(replaced ? (int?)null : 7);
+        current.Property("CurrentProfileId").CurrentValue.Should().Be(replaced ? (int?)null : 99);
+        current.Property("ProfileRecoveryBinding").CurrentValue.Should().Be(replaced ? null : binding);
+        (current.Property("LastProfileSwitchTime").CurrentValue == null).Should().Be(replaced);
+
+        var archives = await db.MaintenanceState.Where(row => row.Key.EndsWith("|profile-orphan")).ToListAsync();
+        archives.Should().HaveCount(replaced ? 1 : 0);
+        if (!replaced) return;
+        var evidence = Newtonsoft.Json.Linq.JObject.Parse(archives.Single().Data);
+        evidence.Value<int>("ArrId").Should().Be(1);
+        evidence.Value<int>("CatalogMediaId").Should().Be(1);
+        evidence.Value<string>("Binding").Should().Be(binding);
+        await sync.SyncAsync("Arr");
+        (await db.MaintenanceState.CountAsync(row => row.Key.EndsWith("|profile-orphan"))).Should().Be(1);
+    }
+
     [Fact]
     public void LidarrReceiptIsOneShotAndScopedToExactRevision()
     {

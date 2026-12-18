@@ -305,7 +305,9 @@ public class ArrSyncService
 
             if (dbMovies.TryGetValue(movie.TmdbId, out var existing))
             {
-                var unchanged = (existing.HasFile, existing.Monitored, existing.QualityProfileId, existing.QualityMet, existing.CustomFormatMet, existing.Reason)
+                var sameRecord = existing.ArrId == movie.Id;
+                if (!sameRecord && movie.Id > 0) ArchiveOrphanedProfile(existing, instanceName, "radarr");
+                var unchanged = sameRecord && (existing.HasFile, existing.Monitored, existing.QualityProfileId, existing.QualityMet, existing.CustomFormatMet, existing.Reason)
                     == (movie.HasFile, movie.Monitored, (int?)movie.QualityProfileId, qualityMet, customFormatMet, reason);
                 existing.Title = movie.Title;
                 existing.Monitored = movie.Monitored;
@@ -482,6 +484,8 @@ public class ArrSyncService
 
             if (dbSeries.TryGetValue(series.Id, out var existing))
             {
+                if (existing.TvdbId > 0 && series.TvdbId > 0 && existing.TvdbId != series.TvdbId)
+                    ArchiveOrphanedProfile(existing, instanceName, "sonarr");
                 existing.Monitored = series.Monitored;
                 existing.TvdbId = series.TvdbId;
                 existing.QualityProfileId = series.QualityProfileId;
@@ -1884,33 +1888,41 @@ public class ArrSyncService
 
     private void ArchiveOrphanedProfiles<T>(IEnumerable<T> rows, string instance, string type) where T : class
     {
-        foreach (var row in rows)
-        {
-            var entry = _db.Entry(row);
-            var original = entry.Property<int?>("OriginalProfileId").CurrentValue;
-            if (!original.HasValue) continue;
+        foreach (var row in rows) ArchiveOrphanedProfile(row, instance, type);
+    }
 
-            var arrId = entry.Property<int>("ArrId").CurrentValue;
-            // Keep the evidence in the same SQLite commit as the removal, outside all search queries.
-            var evidence = new
-            {
-                Instance = instance,
-                Type = type,
-                ArrId = arrId,
-                Title = entry.Property<string?>("Title").CurrentValue,
-                CatalogMediaId = row switch { MoviesFilesModel movie => (int?)movie.TmdbId, SeriesFilesModel series => series.TvdbId, _ => null },
-                OriginalProfileId = original.Value,
-                CurrentProfileId = entry.Property<int?>("CurrentProfileId").CurrentValue,
-                Binding = entry.Property<string?>("ProfileRecoveryBinding").CurrentValue,
-                SwitchedAt = entry.Property<DateTime?>("LastProfileSwitchTime").CurrentValue
-            };
-            _db.MaintenanceState.Add(new()
-            {
-                Key = MaintenancePersistence.Key(instance, Guid.NewGuid().ToString("N"), "profile-orphan"),
-                Data = Newtonsoft.Json.JsonConvert.SerializeObject(evidence)
-            });
-            _logger.LogWarning("Archiving saved temporary profile for removed {Instance}/{ArrId}; manual reconciliation required", instance, arrId);
-        }
+    private void ArchiveOrphanedProfile<T>(T row, string instance, string type) where T : class
+    {
+        var entry = _db.Entry(row);
+        var original = entry.Property<int?>("OriginalProfileId");
+        if (!original.CurrentValue.HasValue) return;
+
+        var current = entry.Property<int?>("CurrentProfileId");
+        var binding = entry.Property<string?>("ProfileRecoveryBinding");
+        var switchedAt = entry.Property<DateTime?>("LastProfileSwitchTime");
+        var arrId = entry.Property<int>("ArrId").CurrentValue;
+        // Archive in the same commit that removes or rebinds the catalog record.
+        var evidence = new
+        {
+            Instance = instance,
+            Type = type,
+            ArrId = arrId,
+            Title = entry.Property<string?>("Title").CurrentValue,
+            CatalogMediaId = row switch { MoviesFilesModel movie => (int?)movie.TmdbId, SeriesFilesModel series => series.TvdbId, _ => null },
+            OriginalProfileId = original.CurrentValue.Value,
+            CurrentProfileId = current.CurrentValue,
+            Binding = binding.CurrentValue,
+            SwitchedAt = switchedAt.CurrentValue
+        };
+        _db.MaintenanceState.Add(new()
+        {
+            Key = MaintenancePersistence.Key(instance, Guid.NewGuid().ToString("N"), "profile-orphan"),
+            Data = Newtonsoft.Json.JsonConvert.SerializeObject(evidence)
+        });
+        original.CurrentValue = current.CurrentValue = null;
+        binding.CurrentValue = null;
+        switchedAt.CurrentValue = null;
+        _logger.LogWarning("Archiving saved temporary profile for replaced or removed {Instance}/{ArrId}; manual reconciliation required", instance, arrId);
     }
 
     /// <summary>
