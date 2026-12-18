@@ -120,6 +120,8 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                     var verificationStarted = update.VerificationStartedAt;
                     var lastObserved = verificationStarted ?? at;
                     var evidenceJson = r.Evidence == null ? null : JsonSerializer.Serialize(r.Evidence);
+                    var attributionScope = r.Code == "import.stalled-blocklist" && !update.Resolved
+                        ? ArrImportService.QueueAttributionScope(config) : null;
                     if (db.Database.IsRelational())
                     {
                         if (update.Resolved)
@@ -147,7 +149,7 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                             if (transaction != null) await transaction.CommitAsync(ct);
                         }
                         else
-                            await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_operational_issues (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, Occurrences) VALUES ({r.Code}, {r.Category}, {r.ArrInstance}, {r.ClientInstance}, {r.SubjectType}, {r.SubjectId}, {r.Severity}, {r.Title}, {r.Impact}, {r.Remediation}, {evidenceJson}, {r.Target}, {update.FirstObserved ?? at}, {at}, 1) ON CONFLICT(Code, ArrInstance, ClientInstance, SubjectType, SubjectId) DO UPDATE SET FirstObserved=CASE WHEN ResolvedAt IS NULL THEN FirstObserved ELSE excluded.FirstObserved END, LastObserved=excluded.LastObserved, DismissedAt=CASE WHEN ResolvedAt IS NULL AND excluded.Severity = 'warning' THEN DismissedAt ELSE NULL END, ResolvedAt=NULL, Resolution=NULL, Occurrences=Occurrences+1, Severity=excluded.Severity, Title=excluded.Title, Impact=excluded.Impact, Remediation=excluded.Remediation, EvidenceJson=excluded.EvidenceJson, Target=excluded.Target WHERE LastObserved <= excluded.LastObserved", ct);
+                            await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_operational_issues (Code, Category, ArrInstance, ClientInstance, SubjectType, SubjectId, Severity, Title, Impact, Remediation, EvidenceJson, Target, FirstObserved, LastObserved, Occurrences) VALUES ({r.Code}, {r.Category}, {r.ArrInstance}, {r.ClientInstance}, {r.SubjectType}, {r.SubjectId}, {r.Severity}, {r.Title}, {r.Impact}, {r.Remediation}, {evidenceJson}, {r.Target}, {update.FirstObserved ?? at}, {at}, 1) ON CONFLICT(Code, ArrInstance, ClientInstance, SubjectType, SubjectId) DO UPDATE SET FirstObserved=CASE WHEN ResolvedAt IS NULL THEN FirstObserved ELSE excluded.FirstObserved END, LastObserved=excluded.LastObserved, DismissedAt=CASE WHEN ResolvedAt IS NULL AND excluded.Severity = 'warning' THEN DismissedAt ELSE NULL END, ResolvedAt=NULL, Resolution=NULL, Occurrences=Occurrences+1, Severity=excluded.Severity, Title=excluded.Title, Impact=excluded.Impact, Remediation=excluded.Remediation, EvidenceJson=CASE WHEN ResolvedAt IS NULL AND Code='import.stalled-blocklist' AND json_valid(EvidenceJson) AND json_extract(EvidenceJson, '$.AffectedArrScope')={attributionScope} THEN json_set(COALESCE(excluded.EvidenceJson, '{{}}'), '$.AffectedArrInstances', json_extract(EvidenceJson, '$.AffectedArrInstances'), '$.AffectedArrCheckedAt', json_extract(EvidenceJson, '$.AffectedArrCheckedAt'), '$.AffectedArrScanOffset', json_extract(EvidenceJson, '$.AffectedArrScanOffset'), '$.AffectedArrScope', json_extract(EvidenceJson, '$.AffectedArrScope')) ELSE excluded.EvidenceJson END, Target=excluded.Target WHERE LastObserved <= excluded.LastObserved", ct);
                     }
                     else
                     {
@@ -177,9 +179,24 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
                         {
                             if (item.ResolvedAt != null) item.FirstObserved = update.FirstObserved ?? at;
                             if (!update.Resolved && (item.ResolvedAt != null || r.Severity != "warning")) item.DismissedAt = null;
+                            var wasActive = item.ResolvedAt == null;
                             item.LastObserved = lastObserved; item.ResolvedAt = update.Resolved ? at : null;
                             item.Resolution = update.Resolved ? update.Resolution ?? "Verified recovery" : null;
-                            if (!update.Resolved) { item.Occurrences++; item.Title = r.Title; item.Impact = r.Impact; item.Remediation = r.Remediation; item.EvidenceJson = evidenceJson; item.Severity = r.Severity; item.Target = r.Target; }
+                            if (!update.Resolved)
+                            {
+                                if (item.Code == "import.stalled-blocklist" && wasActive
+                                    && item.Evidence is { AffectedArrCheckedAt: not null } current
+                                    && current.AffectedArrScope == attributionScope)
+                                    evidenceJson = JsonSerializer.Serialize((r.Evidence ?? new IssueEvidence()) with
+                                    {
+                                        AffectedArrInstances = current.AffectedArrInstances,
+                                        AffectedArrCheckedAt = current.AffectedArrCheckedAt,
+                                        AffectedArrScanOffset = current.AffectedArrScanOffset,
+                                        AffectedArrScope = current.AffectedArrScope
+                                    });
+                                item.Occurrences++; item.Title = r.Title; item.Impact = r.Impact; item.Remediation = r.Remediation;
+                                item.EvidenceJson = evidenceJson; item.Severity = r.Severity; item.Target = r.Target;
+                            }
                             await db.SaveChangesAsync(ct);
                         }
                     }

@@ -97,6 +97,10 @@ public static class InstanceRenamePersistence
                         throw new ArgumentException("Search rest state already exists for the renamed integration.");
                     state.Add(new("torrentarr_maintenance_state", "Key", rename.Name, destination,
                         await StateRowsAsync(connection, transaction, rename.Name, ct, "search-rest:")));
+                    if ((await StateRowsAsync(connection, transaction, destination, ct, RequestProviderEvidence.Kind)).Count > 0)
+                        throw new ArgumentException("Request evidence already exists for the renamed integration.");
+                    state.Add(new("torrentarr_maintenance_state", "Key", rename.Name, destination,
+                        await StateRowsAsync(connection, transaction, rename.Name, ct, RequestProviderEvidence.Kind)));
                     state.Add(new("torrentarr_maintenance_state", "ImportPlanInstance", rename.Name, destination,
                         await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "|import-plan", "$.Instance", ct)));
                     state.Add(new("torrentarr_maintenance_state", "StalledQueueInstance", rename.Name, destination,

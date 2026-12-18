@@ -1,0 +1,174 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Newtonsoft.Json.Linq;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.Database.Models;
+
+namespace Torrentarr.Infrastructure.Services;
+
+public partial class ArrImportService
+{
+    private async Task RefreshAffectedQueueArrInstancesAsync(OperationalIssue hold, DateTime started, CancellationToken ct)
+    {
+        if (!_config.IsOperationCurrent() || _config.GetTorrentClient(hold.ClientInstance)?.Disabled != false
+            || _qbitManager.GetClient(hold.ClientInstance) is not { } target) return;
+        var evidence = hold.Evidence ?? new IssueEvidence();
+        var currentScope = QueueAttributionScope(_config);
+        var sameScope = evidence.AffectedArrScope == currentScope;
+        var sections = _config.ArrInstances.Where(pair => !string.IsNullOrWhiteSpace(pair.Value.URI)
+                && pair.Value.URI != "CHANGE_ME" && !string.IsNullOrWhiteSpace(pair.Value.APIKey))
+            .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase).ToArray();
+        if (sections.Length == 0) return;
+        var offset = sameScope ? Math.Max(0, evidence.AffectedArrScanOffset) % sections.Length : 0;
+        var observed = 0;
+        var affected = (sameScope ? evidence.AffectedArrInstances ?? [] : []).Where(id => _config.ArrInstances.ContainsKey(id))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(4));
+        try
+        {
+            if (await target.GetTorrentAsync(hold.SubjectId, limit.Token) is { } torrent
+                && QueuePayloadPath(torrent.ContentPath) != null)
+            {
+                List<QueueTorrentCopy>? copies = null;
+                for (var i = 0; i < Math.Min(4, sections.Length); i++)
+                {
+                    if (limit.IsCancellationRequested) break;
+                    var (section, arr) = sections[(offset + i) % sections.Length];
+                    observed++;
+                    try
+                    {
+                        using var queue = OpenParkingQueue(arr);
+                        var snapshot = await queue.Read(limit.Token);
+                        var rows = snapshot.Where(row => HashMatches(row.Hash, torrent.Hash)).ToArray();
+                        if (rows.Length == 0)
+                        {
+                            if (snapshot.All(row => !string.IsNullOrWhiteSpace(row.Hash))) affected.Remove(section);
+                            continue;
+                        }
+                        if (rows.Any(row => row.Id <= 0)) continue;
+                        var routes = await ReadQueueClientRoutesAsync(queue.Adapter, limit.Token);
+                        if (rows.All(row => !string.IsNullOrWhiteSpace(row.DownloadClient)
+                            && routes.TryGetValue(row.DownloadClient, out var other)
+                            && !other.Instance.Equals(hold.ClientInstance, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            affected.Remove(section);
+                            continue;
+                        }
+                        var verified = rows.Any(row => !string.IsNullOrWhiteSpace(row.DownloadClient)
+                            && routes.TryGetValue(row.DownloadClient, out var route)
+                            && route.Instance.Equals(hold.ClientInstance, StringComparison.OrdinalIgnoreCase));
+                        if (!verified && rows.Any(row => string.IsNullOrWhiteSpace(row.DownloadClient) && QueuePayloadPath(row.OutputPath) != null))
+                        {
+                            copies ??= await ReadQueueTorrentCopiesAsync(hold.ClientInstance, torrent, limit.Token);
+                            if (copies.Count == 0 || !routes.Values.Any(route =>
+                                route.Instance.Equals(hold.ClientInstance, StringComparison.OrdinalIgnoreCase))) continue;
+                            var mappings = await queue.Adapter.ReadActivityAsync("remotepathmapping", limit.Token);
+                            verified = rows.Any(row => string.IsNullOrWhiteSpace(row.DownloadClient)
+                                && AttributeQueuePath(row.OutputPath, copies, mappings) is { } owner
+                                && owner.Equals(hold.ClientInstance, StringComparison.OrdinalIgnoreCase));
+                        }
+                        if (verified) affected.Add(section);
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        _logger.LogDebug("Queue attribution unavailable for Arr {Section} ({ErrorType})", section, ex.GetType().Name);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug("Queue attribution unavailable ({ErrorType})", ex.GetType().Name);
+        }
+        if (!_config.IsOperationCurrent() || ct.IsCancellationRequested) return;
+        var updated = System.Text.Json.JsonSerializer.Serialize(evidence with
+        {
+            AffectedArrInstances = affected.Order(StringComparer.OrdinalIgnoreCase).ToArray(),
+            AffectedArrCheckedAt = started,
+            AffectedArrScanOffset = (offset + Math.Max(1, observed)) % sections.Length,
+            AffectedArrScope = currentScope
+        });
+        // Do not write evidence over a newly observed, resolved, or replaced issue.
+        await _dbContext.OperationalIssues.Where(row => row.Id == hold.Id && row.ResolvedAt == null
+            && row.ArrInstance == hold.ArrInstance && row.ClientInstance == hold.ClientInstance
+            && row.LastObserved == hold.LastObserved && row.EvidenceJson == hold.EvidenceJson)
+            .ExecuteUpdateAsync(set => set.SetProperty(row => row.EvidenceJson, updated), ct);
+    }
+
+    internal static string QueueAttributionScope(TorrentarrConfig config) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            Arr = config.ArrInstances.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(pair => new { pair.Key, pair.Value.Type, Server = ArrActivityTracking.ServerKey(pair.Value) }),
+            Clients = config.GetAllTorrentClients().OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+                .Select(pair => new { pair.Key, pair.Value.Disabled, Server = ParkingClientIdentity(pair.Value) })
+        })));
+
+    internal sealed record QueueTorrentCopy(string Client, string Host, string Path);
+
+    private async Task<List<QueueTorrentCopy>> ReadQueueTorrentCopiesAsync(string target, TorrentInfo torrent, CancellationToken ct)
+    {
+        var endpoints = _config.GetAllTorrentClients().Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host)
+            && pair.Value.Host != "CHANGE_ME").ToArray();
+        if (endpoints.Length is 0 or > 8) return [];
+        var copies = new List<QueueTorrentCopy>();
+        foreach (var (id, settings) in endpoints)
+        {
+            if (settings.Disabled || _qbitManager.GetClient(id) is not { } client) return [];
+            var copy = id.Equals(target, StringComparison.OrdinalIgnoreCase) ? torrent : await client.GetTorrentAsync(torrent.Hash, ct);
+            if (copy == null) continue;
+            if (QueueClientHost(settings) is not { } host || QueuePayloadPath(copy.ContentPath) == null) return [];
+            copies.Add(new(id, host, copy.ContentPath));
+        }
+        return copies;
+    }
+
+    private static string? QueueClientHost(TorrentClientInstanceConfig settings)
+    {
+        var url = settings.Host.Contains("://", StringComparison.Ordinal) ? settings.Host : $"http://{settings.Host}";
+        return Uri.TryCreate(url, UriKind.Absolute, out var uri) && !string.IsNullOrEmpty(uri.IdnHost)
+            ? uri.IdnHost.Trim('[', ']') : null;
+    }
+
+    internal static string? AttributeQueuePath(string? output, IReadOnlyList<QueueTorrentCopy> copies, JArray mappings)
+    {
+        if (QueuePayloadPath(output) is not { } path || mappings.Any(row => row is not JObject
+                || row["host"]?.Type != JTokenType.String || row["remotePath"]?.Type != JTokenType.String
+                || row["localPath"]?.Type != JTokenType.String)) return null;
+        string? match = null;
+        foreach (var copy in copies)
+        {
+            // Validate independently of the Torrentarr host OS: destination is in the Arr container,
+            // not a local filesystem path we may inspect.
+            var raw = copy.Path.StartsWith('/') && !copy.Path.StartsWith("//", StringComparison.Ordinal)
+                ? copy.Path.TrimEnd('/') : copy.Path.Replace('\\', '/').TrimEnd('/');
+            if (QueuePayloadPath(copy.Path) is not { } source) return null;
+            var configured = mappings.OfType<JObject>().Where(entry =>
+                    entry.Value<string>("host")!.Trim('[', ']').Equals(copy.Host, StringComparison.OrdinalIgnoreCase))
+                .Select(entry => (Remote: QueuePayloadPath(entry.Value<string>("remotePath")),
+                    Local: QueuePayloadPath(entry.Value<string>("localPath")))).ToArray();
+            if (configured.Any(mapping => mapping.Remote == null || mapping.Local == null)
+                || configured.Length > 0 && copies.Count(other => other.Host.Equals(copy.Host, StringComparison.OrdinalIgnoreCase)) != 1)
+                return null;
+            var prefixes = configured.Where(mapping => source == mapping.Remote
+                    || source.StartsWith(mapping.Remote + "/", StringComparison.Ordinal))
+                .OrderByDescending(mapping => mapping.Remote!.Length).ToArray();
+            var matches = source == path;
+            if (prefixes.Length > 0)
+            {
+                var (remote, local) = prefixes[0];
+                if (prefixes.Length > 1 && prefixes[1].Remote!.Length == remote!.Length) return null;
+                var translated = local + raw[remote!.Length..];
+                matches |= QueuePayloadPath(translated) == path;
+            }
+            if (!matches) continue;
+            if (match != null) return null;
+            match = copy.Client;
+        }
+        return match;
+    }
+}

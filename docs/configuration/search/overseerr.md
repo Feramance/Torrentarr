@@ -45,6 +45,15 @@ graph LR
 
 ---
 
+When Ombi and Seerr are both enabled, either can give an item request priority.
+Torrentarr saves their verified requests separately per Arr instance. A failed
+poll keeps the last verified requests from that provider; disabling it removes
+its contribution without clearing the other provider's. Changing Seerr's 4K
+setting does not carry priority across the two modes. On upgrade, older flags
+without provider attribution can remain during an incomplete first refresh
+while the observed policy stays unchanged; Torrentarr never assigns them to
+either provider.
+
 ## Configuration
 
 ### Basic Setup (Movies)

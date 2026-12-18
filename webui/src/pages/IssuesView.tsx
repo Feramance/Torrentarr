@@ -159,6 +159,9 @@ function IssueTechnicalDetails({
     evidence?.detail,
     evidence?.failure && JSON.stringify(evidence.failure),
     operations?.join(", "),
+    evidence?.affectedArrInstances?.length
+      ? `Last verified affected Arr instances: ${evidence.affectedArrInstances.join(", ")}`
+      : undefined,
     ...Array.from(filesByTorrent, ([torrent, files]) =>
       [
         torrent,
@@ -197,6 +200,12 @@ function IssueTechnicalDetails({
       {!!operations?.length && (
         <p>
           <strong>Affected operations</strong> {operations.join(", ")}
+        </p>
+      )}
+      {!!evidence?.affectedArrInstances?.length && (
+        <p>
+          <strong>Last verified affected Arr instances</strong>{" "}
+          {evidence.affectedArrInstances.join(", ")}
         </p>
       )}
       {(!!evidence?.affectedFiles || !!evidence?.affectedTorrents) && (
@@ -532,6 +541,7 @@ function IssueDetails({
       item.id,
       item.repairProgress?.state,
       item.repairProgress?.lastAttemptAt,
+      item.evidence?.affectedArrInstances,
     ]),
   ]);
   const previousSnapshot = useRef(snapshot);

@@ -195,6 +195,32 @@ it("keeps earlier repair outcomes separate from the current issue status", async
   ).not.toBeInTheDocument();
 });
 
+it("shows only the Arr instances verified for the affected torrent record", async () => {
+  const subject = {
+    ...group.examples[0],
+    subjectType: "torrent",
+    clientInstance: "qBit-A",
+    evidence: { affectedArrInstances: ["Radarr-A", "Sonarr-A"] },
+  };
+  server.use(
+    http.get("/web/issues", () =>
+      HttpResponse.json({
+        available: true,
+        total: 1,
+        page: 0,
+        pageSize: 50,
+        pending: [],
+        items: [{ ...group, affected: 1, examples: [subject] }],
+      }),
+    ),
+  );
+  render(<IssuesView />);
+  const label = await screen.findByText("Last verified affected Arr instances");
+  await userEvent.click(label.closest("details")!.querySelector("summary")!);
+  expect(label).toBeVisible();
+  expect(label.parentElement).toHaveTextContent("Radarr-A, Sonarr-A");
+});
+
 it("acknowledges a collapsed warning group and restores it from the Acknowledged view", async () => {
   let dismissed = false;
   const warning = {

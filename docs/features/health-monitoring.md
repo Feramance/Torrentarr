@@ -204,6 +204,10 @@ ReSearchStalled = false
   must map to exactly one configured endpoint. Arr rows without a client name
   still need unambiguous output-path evidence. This match alone neither removes
   files nor overrides any pause, stall, or seeding rule.
+- When Arr and its download client use different mount paths, a client-specific
+  Arr Remote Path Mapping can provide that evidence. Torrentarr verifies the
+  translated full path against fresh client inventories. A basename match,
+  a conflicting mapping, or incomplete inventory is not proof.
 
 ## Slow Torrent Handling
 

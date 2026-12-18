@@ -931,6 +931,7 @@ export interface IssueEvidence {
     blockers: { code: string; reason: string; remediation: string }[];
   } | null;
   operations?: string[] | null;
+  affectedArrInstances?: string[] | null;
   affectedFiles?: number | null;
   affectedTorrents?: number | null;
   files?:

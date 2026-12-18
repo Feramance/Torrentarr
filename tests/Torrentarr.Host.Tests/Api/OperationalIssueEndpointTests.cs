@@ -512,6 +512,25 @@ public sealed class OperationalIssueEndpointTests
     }
 
     [Fact]
+    public async Task IssueDetailsExposeVerifiedArrInstancesForTheSpecificTorrentClient()
+    {
+        using var factory = new IssueFactory();
+        using var client = factory.CreateClientWithApiToken();
+        var reporter = factory.Services.GetRequiredService<IOperationalIssueReporter>();
+        await reporter.ReportAsync(new("import.stalled-blocklist", "automation", "Stalled queue hold", "", "",
+            ArrInstance: "Radarr-One", ClientInstance: "qBit-A", SubjectType: "torrent", SubjectId: "ABC",
+            Evidence: new(AffectedArrInstances: ["Radarr-One", "Sonarr-One"])));
+        factory.Clock.Advance();
+        var page = await client.GetFromJsonAsync<JsonElement>("/web/issues");
+        var id = page.GetProperty("items")[0].GetProperty("id").GetInt64();
+        var detail = await client.GetFromJsonAsync<JsonElement>($"/web/issues/{id}");
+        var item = detail.GetProperty("items")[0];
+        item.GetProperty("clientInstance").GetString().Should().Be("qBit-A");
+        item.GetProperty("evidence").GetProperty("affectedArrInstances").EnumerateArray()
+            .Select(arr => arr.GetString()).Should().Equal("Radarr-One", "Sonarr-One");
+    }
+
+    [Fact]
     public async Task ApiIssuesRequireToken()
     {
         using var factory = new IssueFactory(); using var client = factory.CreateClient();

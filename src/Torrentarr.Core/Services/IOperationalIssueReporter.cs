@@ -4,7 +4,8 @@ namespace Torrentarr.Core.Services;
 
 public sealed record IssueEvidence(string? Detail = null, string[]? Operations = null,
     int? AffectedFiles = null, int? AffectedTorrents = null, MaintenanceDiagnosticExample[]? Files = null,
-    TorrentRemovalEvidence? Removal = null, FailureDiagnosis? Failure = null, string[]? TorrentHashes = null);
+    TorrentRemovalEvidence? Removal = null, FailureDiagnosis? Failure = null, string[]? TorrentHashes = null,
+    string[]? AffectedArrInstances = null, DateTime? AffectedArrCheckedAt = null, int AffectedArrScanOffset = 0, string? AffectedArrScope = null);
 
 public sealed record TorrentRemovalEvidence(string Name, string Category, string Intent,
     string? Context, IReadOnlyList<RemovalBlocker> Blockers);

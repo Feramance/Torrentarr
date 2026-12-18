@@ -237,6 +237,21 @@ public partial class ArrImportService
             if (holds.Count == 0) return;
             using var queue = OpenParkingQueue(arr);
             var snapshot = await queue.Read(ct);
+            var attributionScope = QueueAttributionScope(_config);
+            var attribution = holds.Where(hold => (hold.Evidence?.AffectedArrCheckedAt == null
+                    || hold.Evidence.AffectedArrScope != attributionScope
+                    || hold.Evidence.AffectedArrCheckedAt <= started.AddMinutes(-5))
+                    && (_config.ArrInstances.Count > 1 || snapshot.Any(row =>
+                        HashMatches(row.Hash, hold.SubjectId) && QueuePayloadPath(row.OutputPath) != null)))
+                .OrderBy(hold => hold.Evidence?.AffectedArrCheckedAt).ThenBy(hold => hold.Id).FirstOrDefault();
+            if (attribution != null)
+            {
+                try { await RefreshAffectedQueueArrInstancesAsync(attribution, started, ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogDebug("Unable to record Arr queue attribution ({ErrorType})", ex.GetType().Name);
+                }
+            }
             var queued = snapshot.Select(row => row.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var named = snapshot.Where(row => !string.IsNullOrWhiteSpace(row.DownloadClient))
                 .Select(row => row.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -301,11 +316,12 @@ public partial class ArrImportService
             .Distinct().Order(StringComparer.Ordinal));
 
     private static string QueueRowEvidence(ParkingQueueRow row) =>
-        QueueCandidateEvidence(row) + (row.VerifiedClientId is { } id ? $"|download-client:{id}" : "");
+        QueueCandidateEvidence(row) + (row.VerifiedClientId is { } id ? $"|download-client:{id}" : "")
+            + (row.CrossMounted ? $"|mapped-output:{QueuePayloadPath(row.OutputPath)}" : "");
 
     // Older receipts carry candidate evidence only. They still need a separately verified exact path.
     private static bool MatchesQueueRowEvidence(ParkingQueueRow row, string saved) =>
-        QueueRowEvidence(row) == saved || QueuePayloadPath(row.OutputPath) != null && QueueCandidateEvidence(row) == saved;
+        QueueRowEvidence(row) == saved || !row.CrossMounted && QueuePayloadPath(row.OutputPath) != null && QueueCandidateEvidence(row) == saved;
 
     private static string? QueuePayloadPath(string? path)
     {
@@ -331,8 +347,12 @@ public partial class ArrImportService
     {
         var path = QueuePayloadPath(expected.ContentPath) ?? throw new IOException("The torrent has no verifiable full content path.");
         var queueRows = (await queue.Read(ct)).Where(row => HashMatches(row.Hash, expected.Hash)).ToArray();
-        var routes = allowClientRoute && queueRows.Any(row => !string.IsNullOrWhiteSpace(row.DownloadClient))
+        var needsMapping = allowClientRoute && queueRows.Any(row => string.IsNullOrWhiteSpace(row.DownloadClient)
+            && QueuePayloadPath(row.OutputPath) is { } output && output != path);
+        var routes = allowClientRoute && (needsMapping || queueRows.Any(row => !string.IsNullOrWhiteSpace(row.DownloadClient)))
             ? await ReadQueueClientRoutesAsync(queue.Adapter, ct) : new Dictionary<string, (string Instance, int Id)>();
+        var mappedCopies = needsMapping && routes.Values.Any(route =>
+            route.Instance.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase)) ? new List<QueueTorrentCopy>() : null;
         if (allowClientRoute && queueRows.Any(row => !string.IsNullOrWhiteSpace(row.DownloadClient)
             && !routes.ContainsKey(row.DownloadClient)))
             throw new IOException("An Arr queue row reports an unverified download client.");
@@ -353,6 +373,11 @@ public partial class ArrImportService
             var client = settings.Disabled ? null : _qbitManager.GetClient(id);
             if (client == null) throw new IOException("A relevant torrent client inventory is unavailable.");
             var copy = await client.GetTorrentAsync(expected.Hash, ct);
+            if (mappedCopies != null && (owner || copy != null))
+            {
+                var host = QueueClientHost(settings) ?? throw new IOException("A torrent client host could not be verified for Arr path mapping.");
+                mappedCopies.Add(new(id, host, owner ? expected.ContentPath : copy!.ContentPath));
+            }
             if (!owner)
             {
                 if (copy != null && (QueuePayloadPath(copy.ContentPath) is not { } otherPath || otherPath == path))
@@ -369,8 +394,17 @@ public partial class ArrImportService
             if (current != null) current.ClientInstanceId = id;
         }
         if (!foundOwner) throw new IOException("No configured client owns the torrent.");
-        var owned = relevant.Where(row => QueuePayloadPath(row.OutputPath) == path
-            || row.VerifiedClientId.HasValue && string.IsNullOrWhiteSpace(row.OutputPath)).ToArray();
+        var mappings = mappedCopies == null ? null : await queue.Adapter.ReadActivityAsync("remotepathmapping", ct);
+        var owned = relevant.Select(row =>
+        {
+            if (row.VerifiedClientId.HasValue)
+                return QueuePayloadPath(row.OutputPath) == path || string.IsNullOrWhiteSpace(row.OutputPath) ? row : null;
+            if (mappedCopies == null)
+                return QueuePayloadPath(row.OutputPath) == path ? row : null;
+            return AttributeQueuePath(row.OutputPath, mappedCopies, mappings!)?.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase) == true
+                ? row with { CrossMounted = QueuePayloadPath(row.OutputPath) != path }
+                : null;
+        }).OfType<ParkingQueueRow>().ToArray();
         var otherRows = owned.Length != relevant.Length;
         // Sonarr may remove every episode row for a tracked download in one request.
         if (queue.Adapter is SonarrClient && owned.Length > 0 && owned.Length != queueRows.Length)

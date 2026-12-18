@@ -45,7 +45,7 @@ internal sealed record FailedTorrentReceipt(long AddedOn, string Server, string 
 public partial class ArrImportService
 {
     private sealed record ParkingQueueRow(int Id, string? Hash, string? OutputPath, SearchCandidate[] Candidates,
-        string? DownloadClient, int? VerifiedClientId = null);
+        string? DownloadClient, int? VerifiedClientId = null, bool CrossMounted = false);
     private sealed record ParkingQueue(IArrActivityClient Adapter, Func<CancellationToken, Task<ParkingQueueRow[]>> Read,
         Func<int, bool, CancellationToken, Task<bool>> Remove) : IDisposable
     {

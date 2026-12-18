@@ -28,6 +28,11 @@ The Issues page does not query torrent clients for names or categories. It shows
 the last known local details when available and keeps the issue visible when
 those details are unknown.
 
+A stalled-queue issue can list the Arr instances that were last verified to
+report the same download client and hash. An absent instance may not have been
+reachable during verification. The list identifies affected queue records; it
+does not authorize queue or file changes.
+
 Routine activity, intentional pauses, disabled features, and a full search-command queue are not issues. Existing logs retain full exception details. The Issues view contains plain-language descriptions without credentials or raw upstream responses. Issue reporting does not send external notifications or perform repairs.
 
 The read-only API is available at `/web/issues`, `/web/issues/summary`, and `/web/issues/{id}`, with matching `/api` routes. `/api` requires the existing Bearer token. Lists support `category=automation|system`, `state=active|resolved`, `severity=warning|error`, `instance`, `q`, zero-based `page`, and `page_size` (default 50, maximum 100). Details contain affected items and available recovered records and accept the same state and list filters. Records represent the latest state of each issue identity. The shared SQLite extension table is created automatically on upgrade; no TOML changes are needed.
