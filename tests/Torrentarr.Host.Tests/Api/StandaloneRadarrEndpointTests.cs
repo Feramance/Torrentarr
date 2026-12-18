@@ -354,6 +354,86 @@ public class StandaloneRadarrEndpointTests
             .Which.GetProperty("monitored").GetBoolean().Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LidarrAlbumFiltersAndCanonicalPagingMatchAcrossEntryPoints(bool legacyAlbumFileIds)
+    {
+        const string endpoint = "/web/lidarr/music/albums";
+        (int Id, string Title)[] hosted;
+        using (var host = new AuthEnabledWebApplicationFactory())
+        using (var client = host.CreateClientWithApiToken())
+        {
+            await Seed(host.Services);
+            hosted = await Read(client, endpoint);
+            (await Read(client, "/api/lidarr/music/albums")).Should().Equal(hosted);
+        }
+
+        await using var standalone = new StandaloneFactory(authDisabled: false);
+        using var standaloneClient = standalone.CreateClient();
+        standaloneClient.DefaultRequestHeaders.Authorization = new("Bearer", "standalone-test");
+        await Seed(standalone.Services);
+        (await Read(standaloneClient, endpoint)).Should().Equal(hosted);
+        var legacySecondPage = await standaloneClient.GetFromJsonAsync<JsonElement>($"{endpoint}?page=2&pageSize=1");
+        legacySecondPage.GetProperty("page").GetInt32().Should().Be(2);
+        legacySecondPage.GetProperty("page_size").GetInt32().Should().Be(1);
+        legacySecondPage.GetProperty("albums").EnumerateArray().Should().ContainSingle()
+            .Which.GetProperty("album").GetProperty("title").GetString().Should().Be("F not requested");
+
+        async Task Seed(IServiceProvider services)
+        {
+            var cfg = services.GetRequiredService<TorrentarrConfig>();
+            cfg.ArrInstances["Lidarr"] = new() { Type = "lidarr", Category = "music" };
+            using var scope = services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            var rows = new (string Title, bool Monitored, bool HasFile, bool QualityMet, bool Request)[]
+            {
+                ("A expected", true, true, true, true), ("B expected", true, true, true, true),
+                ("C unmonitored", false, true, true, true), ("D missing", true, false, true, true),
+                ("E below cutoff", true, true, false, true), ("F not requested", true, true, true, false),
+                ("B expected", true, true, true, true)
+            };
+            db.Albums.AddRange(rows.Select((row, i) => new AlbumFilesModel
+            {
+                EntryId = i + 1,
+                ArrId = i + 1,
+                ForeignAlbumId = $"fixture-{i}",
+                ArrInstance = "Lidarr",
+                Title = row.Title,
+                Monitored = row.Monitored,
+                HasFile = row.HasFile,
+                AlbumFileId = legacyAlbumFileIds ? i + 1 : 0,
+                QualityMet = row.QualityMet,
+                IsRequest = row.Request
+            }));
+            await db.SaveChangesAsync();
+        }
+
+        static async Task<(int Id, string Title)[]> Read(HttpClient client, string path)
+        {
+            const string filter = "monitored=true&has_file=true&quality_met=true&is_request=true";
+            using var invalid = await client.GetAsync($"{path}?monitored=invalid");
+            invalid.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+            var albums = new List<(int Id, string Title)>();
+            foreach (var page in new[] { 0, 1, 2, 3 })
+            {
+                var response = await client.GetFromJsonAsync<JsonElement>($"{path}?{filter}&page={page}&page_size=1");
+                response.GetProperty("page").GetInt32().Should().Be(page);
+                response.GetProperty("page_size").GetInt32().Should().Be(1);
+                var rows = response.GetProperty("albums").EnumerateArray().ToArray();
+                rows.Should().HaveCount(page < 3 ? 1 : 0);
+                if (rows.Length == 1)
+                {
+                    var album = rows[0].GetProperty("album");
+                    album.GetProperty("hasFile").GetBoolean().Should().BeTrue();
+                    albums.Add((album.GetProperty("id").GetInt32(), album.GetProperty("title").GetString()!));
+                }
+            }
+            albums.Should().Equal((1, "A expected"), (2, "B expected"), (7, "B expected"));
+            return albums.ToArray();
+        }
+    }
+
     [Fact]
     public async Task StandaloneMaintenance_PreviewAndApplyUseRegisteredSeedingService()
     {

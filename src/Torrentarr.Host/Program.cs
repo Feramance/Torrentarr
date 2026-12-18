@@ -849,14 +849,7 @@ try
         var query = baseQuery;
         if (!string.IsNullOrEmpty(q))
             query = query.Where(a => a.Title.Contains(q));
-        if (monitored.HasValue)
-            query = query.Where(a => a.Monitored == monitored.Value);
-        if (has_file.HasValue)
-            query = query.Where(a => has_file.Value ? a.AlbumFileId != 0 : a.AlbumFileId == 0);
-        if (quality_met.HasValue)
-            query = query.Where(a => a.QualityMet == quality_met.Value);
-        if (is_request.HasValue)
-            query = query.Where(a => a.IsRequest == is_request.Value);
+        query = ArrCatalogEndpoints.FilterLidarrAlbums(query, monitored, has_file, quality_met, is_request);
 
         // flat_mode=true: return tracks instead of album-grouped response
         if (flat_mode == true)
@@ -902,6 +895,7 @@ try
 
         var albumPage = await query
             .OrderBy(a => a.Title)
+            .ThenBy(a => a.EntryId)
             .Skip(skip)
             .Take(currentPageSize)
             .Select(a => new
@@ -912,7 +906,7 @@ try
                 a.ArtistTitle,
                 a.ReleaseDate,
                 a.Monitored,
-                a.AlbumFileId,
+                a.HasFile,
                 a.Reason,
                 a.QualityProfileId,
                 a.QualityProfileName
@@ -947,7 +941,7 @@ try
                 artistName = a.ArtistTitle,
                 releaseDate = a.ReleaseDate,
                 monitored = a.Monitored,
-                hasFile = a.AlbumFileId != 0,
+                hasFile = a.HasFile,
                 reason = a.Reason,
                 qualityProfileId = a.QualityProfileId,
                 qualityProfileName = a.QualityProfileName
@@ -1488,14 +1482,7 @@ try
         var query = baseQuery;
         if (!string.IsNullOrEmpty(q))
             query = query.Where(a => a.Title.Contains(q));
-        if (monitored.HasValue)
-            query = query.Where(a => a.Monitored == monitored.Value);
-        if (has_file.HasValue)
-            query = query.Where(a => has_file.Value ? a.AlbumFileId != 0 : a.AlbumFileId == 0);
-        if (quality_met.HasValue)
-            query = query.Where(a => a.QualityMet == quality_met.Value);
-        if (is_request.HasValue)
-            query = query.Where(a => a.IsRequest == is_request.Value);
+        query = ArrCatalogEndpoints.FilterLidarrAlbums(query, monitored, has_file, quality_met, is_request);
 
         // flat_mode=true: return tracks instead of album-grouped response
         if (flat_mode == true)
@@ -1541,6 +1528,7 @@ try
 
         var albumPage = await query
             .OrderBy(a => a.Title)
+            .ThenBy(a => a.EntryId)
             .Skip(skip)
             .Take(currentPageSize)
             .Select(a => new
@@ -1551,7 +1539,7 @@ try
                 a.ArtistTitle,
                 a.ReleaseDate,
                 a.Monitored,
-                a.AlbumFileId,
+                a.HasFile,
                 a.Reason,
                 a.QualityProfileId,
                 a.QualityProfileName
@@ -1586,7 +1574,7 @@ try
                 artistName = a.ArtistTitle,
                 releaseDate = a.ReleaseDate,
                 monitored = a.Monitored,
-                hasFile = a.AlbumFileId != 0,
+                hasFile = a.HasFile,
                 reason = a.Reason,
                 qualityProfileId = a.QualityProfileId,
                 qualityProfileName = a.QualityProfileName

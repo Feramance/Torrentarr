@@ -272,19 +272,29 @@ app.Use(async (context, next) =>
     await next(context);
 });
 
-// Serve the shared Vite bundle, with the legacy development directory as a fallback.
+// A package missing its index must not hide a development index or make SPA routes fail.
 var clientAppPath = Path.Combine(AppContext.BaseDirectory, "wwwroot");
-if (!Directory.Exists(clientAppPath))
+if (!File.Exists(Path.Combine(clientAppPath, "index.html")))
     clientAppPath = Path.Combine(Directory.GetCurrentDirectory(), "ClientApp", "build");
+if (File.Exists(Path.Combine(clientAppPath, "index.html")))
+{
+    var provider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(clientAppPath);
+    app.Environment.WebRootFileProvider = provider;
+    app.Lifetime.ApplicationStopped.Register(provider.Dispose);
+}
+if (!app.Environment.WebRootFileProvider.GetFileInfo("index.html").Exists)
+    Log.Warning("Web UI bundle was not found. Build or restore the WebUI assets; the API is still available.");
+
 app.Use(async (context, next) =>
 {
     var path = context.Request.Path.Value;
     if (HttpMethods.IsGet(context.Request.Method) && path is "/" or "/ui" or "/ui/" or "/index.html" or "/static/index.html")
     {
-        var file = Directory.Exists(clientAppPath) ? Path.Combine(clientAppPath, "index.html") : Path.Combine(app.Environment.WebRootPath ?? "wwwroot", "index.html");
-        if (File.Exists(file))
+        var index = app.Environment.WebRootFileProvider.GetFileInfo("index.html");
+        if (index.Exists)
         {
-            var html = await File.ReadAllTextAsync(file, context.RequestAborted);
+            using var reader = new StreamReader(index.CreateReadStream());
+            var html = await reader.ReadToEndAsync(context.RequestAborted);
             var prefix = System.Net.WebUtility.HtmlEncode(string.IsNullOrEmpty(context.Request.PathBase.Value) ? UrlBaseHelper.NormalizeUrlBase(configForDI.WebUI.UrlBase) : context.Request.PathBase.Value);
             context.Response.ContentType = "text/html";
             context.Response.Headers.CacheControl = "no-store";
@@ -294,23 +304,8 @@ app.Use(async (context, next) =>
     }
     await next(context);
 });
-if (Directory.Exists(clientAppPath))
-{
-    app.UseDefaultFiles(new DefaultFilesOptions
-    {
-        FileProvider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(clientAppPath)
-    });
-    app.UseStaticFiles(new StaticFileOptions
-    {
-        FileProvider = new Microsoft.Extensions.FileProviders.PhysicalFileProvider(clientAppPath)
-    });
-}
-else
-{
-    // Fallback to wwwroot if ClientApp/build doesn't exist
-    app.UseDefaultFiles();
-    app.UseStaticFiles();
-}
+app.UseDefaultFiles();
+app.UseStaticFiles();
 
 app.UseAuthentication();
 app.UseArrCatalogDbSafe();
@@ -1176,12 +1171,14 @@ app.MapGet("/web/radarr/{category}/movies", async (string category, TorrentarrCo
 });
 
 // Lidarr albums for specific category
-app.MapGet("/web/lidarr/{category}/albums", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, int? page, int? pageSize, string? q) =>
+app.MapGet("/web/lidarr/{category}/albums", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, int? page, int? pageSize, int? page_size, string? q, bool? monitored, bool? has_file, bool? quality_met, bool? is_request) =>
 {
     var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
-    var currentPage = page ?? 1;
-    var currentPageSize = pageSize ?? 50;
-    var skip = Pagination.Offset(currentPage, currentPageSize, oneBased: true);
+    // Keep the legacy one-based contract unless the caller uses the documented page_size.
+    var legacyPaging = !page_size.HasValue;
+    var currentPage = page ?? (legacyPaging ? 1 : 0);
+    var currentPageSize = page_size ?? pageSize ?? 50;
+    var skip = Pagination.Offset(currentPage, currentPageSize, oneBased: legacyPaging);
 
     var allAlbums = db.Albums.Where(a => keys.Contains(a.ArrInstance));
     // §6.3: text search filter (matches artist or album title)
@@ -1189,7 +1186,8 @@ app.MapGet("/web/lidarr/{category}/albums", async (string category, TorrentarrCo
         allAlbums = allAlbums.Where(a =>
             (a.Title != null && a.Title.Contains(q)) ||
             (a.ArtistTitle != null && a.ArtistTitle.Contains(q)));
-    var totalAlbums = await allAlbums.CountAsync();
+    var query = ArrCatalogEndpoints.FilterLidarrAlbums(allAlbums, monitored, has_file, quality_met, is_request);
+    var totalAlbums = await query.CountAsync();
     var monitoredCount = await allAlbums.CountAsync(a => a.Monitored);
     var availableCount = await allAlbums.CountAsync(a => a.HasFile);
     // §6.4: additional aggregate counts
@@ -1197,8 +1195,10 @@ app.MapGet("/web/lidarr/{category}/albums", async (string category, TorrentarrCo
     var qualityMetAlbumCount = await allAlbums.CountAsync(a => a.QualityMet);
     var requestsAlbumCount = await allAlbums.CountAsync(a => a.IsRequest);
 
-    var albums = await allAlbums
-        .OrderByDescending(a => a.EntryId)
+    var ordered = legacyPaging
+        ? query.OrderByDescending(a => a.EntryId)
+        : query.OrderBy(a => a.Title).ThenBy(a => a.EntryId);
+    var albums = await ordered
         .Skip(skip)
         .Take(currentPageSize)
         .Select(a => new
@@ -1544,19 +1544,8 @@ app.MapGet("/web/meta", (TorrentarrConfig cfg) =>
     });
 });
 
-// Fallback for SPA routing - serve index.html from ClientApp/build or wwwroot
-if (Directory.Exists(clientAppPath))
-{
-    app.MapFallback(context =>
-    {
-        context.Response.ContentType = "text/html";
-        return context.Response.SendFileAsync(Path.Combine(clientAppPath, "index.html"));
-    });
-}
-else
-{
-    app.MapFallbackToFile("index.html");
-}
+// Use the same provider as the static assets; an unavailable index yields a normal 404.
+app.MapFallbackToFile("index.html");
 
 Log.Information("Torrentarr WebUI starting on {Host}:{Port}",
     builder.Configuration["urls"] ?? "http://localhost:5000",

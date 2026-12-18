@@ -53,6 +53,20 @@ public static class ArrCatalogEndpoints
             : query.Where(m => m.Reason == reasonFilter);
     }
 
+    public static IQueryable<AlbumFilesModel> FilterLidarrAlbums(IQueryable<AlbumFilesModel> query,
+        bool? monitored, bool? hasFile, bool? qualityMet, bool? isRequest)
+    {
+        if (monitored.HasValue)
+            query = query.Where(a => a.Monitored == monitored.Value);
+        if (hasFile.HasValue)
+            query = query.Where(a => a.HasFile == hasFile.Value);
+        if (qualityMet.HasValue)
+            query = query.Where(a => a.QualityMet == qualityMet.Value);
+        if (isRequest.HasValue)
+            query = query.Where(a => a.IsRequest == isRequest.Value);
+        return query;
+    }
+
     private static void MapSonarrSeries(WebApplication app, string pattern)
     {
         app.MapGet(pattern, async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, CatalogRollupService rollups, int? page, int? page_size, string? q, int? missing, string? reason) =>
