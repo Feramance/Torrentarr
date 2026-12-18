@@ -39,10 +39,11 @@ if (firstArg == "--backup-database")
         logging.CreateLogger("Torrentarr.Backup")) ? 0 : 1;
 }
 
-if (firstArg is "--sonarr-search-holds" or "--radarr-search-holds")
+if (firstArg is "--sonarr-search-holds" or "--radarr-search-holds" or "--other-arr-search-holds")
 {
     var radarr = firstArg == "--radarr-search-holds";
-    var source = radarr ? "Radarr" : "Sonarr";
+    var other = firstArg == "--other-arr-search-holds";
+    var source = radarr ? "Radarr" : other ? "Lidarr/Readarr" : "Sonarr";
     var release = Guid.Empty;
     if (cmdArgs.Count != 1 && (cmdArgs.Count != 3 || cmdArgs[1] != "--release" ||
         !Guid.TryParse(cmdArgs[2], out release) || release == Guid.Empty))
@@ -67,6 +68,7 @@ if (firstArg is "--sonarr-search-holds" or "--radarr-search-holds")
         if (release != Guid.Empty)
         {
             if (!(radarr ? await RadarrSearchReceipt.ReleaseOfflineAsync(db, release)
+                         : other ? await OtherArrSearchReceipt.ReleaseOfflineAsync(db, release)
                          : await SonarrSearchHolds.ReleaseOfflineAsync(db, release)))
             {
                 Console.Error.WriteLine($"No unique matching {source} search hold found; nothing changed.");
@@ -79,6 +81,12 @@ if (firstArg is "--sonarr-search-holds" or "--radarr-search-holds")
         {
             foreach (var hold in await RadarrSearchReceipt.ListOfflineAsync(db))
                 Console.WriteLine($"{hold.Id:D} {DiagnosticText.Safe(hold.Instance)} movie {hold.MovieId}");
+            return 0;
+        }
+        if (other)
+        {
+            foreach (var hold in await OtherArrSearchReceipt.ListOfflineAsync(db))
+                Console.WriteLine($"{hold.Id:D} {DiagnosticText.Safe(hold.Instance)} {hold.Command} {hold.MediaId}");
             return 0;
         }
         foreach (var hold in await SonarrSearchHolds.ListAsync(db))

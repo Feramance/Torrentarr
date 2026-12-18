@@ -75,6 +75,55 @@ public class SearchExecutorTests
     }
 
     [Fact]
+    public void RejectionCooldownIsTypedBoundedAndRetainsOtherScopesWhenFull()
+    {
+        var clock = new ManualClock();
+        var timing = new SearchSubmissionTiming();
+        var scope = new SearchSubmissionTiming.CandidateScope("LIBRARY", "server", "SeasonSearch", "season:1:2");
+        timing.RememberRejection(scope, clock.Now, 600);
+        timing.RejectionCoolingDown(scope, clock.Now.AddMinutes(19)).Should().BeTrue();
+        timing.RejectionCoolingDown(scope, clock.Now.AddMinutes(20)).Should().BeFalse();
+        timing.WasRejected(scope).Should().BeTrue("the next untouched scope can still go first");
+        foreach (var other in new[]
+                 {
+                     scope with { Instance = "OTHER" }, scope with { Server = "replacement" },
+                     scope with { Command = "SeriesSearch" }, scope with { Subject = "season:1:3" }
+                 })
+            timing.WasRejected(other).Should().BeFalse();
+        for (var i = 0; i < SearchSubmissionTiming.RejectionLimit; i++)
+            timing.RememberRejection(scope with { Subject = $"season:2:{i}" }, clock.Now.AddSeconds(i + 1), 600);
+        timing.WasRejected(scope).Should().BeFalse("inserting beyond the cap evicts only the oldest expiry");
+        timing.WasRejected(scope with { Subject = "season:2:0" }).Should().BeTrue();
+        var last = scope with { Subject = $"season:2:{SearchSubmissionTiming.RejectionLimit - 1}" };
+        timing.WasRejected(last).Should().BeTrue();
+        timing.ClearRejection(last);
+        timing.WasRejected(last).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DurableReplacementContextDoesNotApplyProactiveCooldownToOldCandidateReason()
+    {
+        var executor = CreateTestService(CreateConfigWithRadarr());
+        var attempted = new List<int>();
+        executor.OnTrigger = candidate =>
+        {
+            attempted.Add(candidate.ArrId);
+            ArrActivityTracking.RecordCandidateRejection();
+            return false;
+        };
+
+        using var replacement = new SonarrSearchHolds.RetryCompletion("hash/action");
+        var result = await executor.ExecuteSearchesAsync("Radarr-test",
+        [
+            new() { ArrId = 1, Type = "Movie", Reason = "Missing" },
+            new() { ArrId = 2, Type = "Movie", Reason = "Missing" }
+        ]);
+        attempted.Should().Equal(1);
+        result.CandidateRejected.Should().BeTrue();
+        result.LoopCompleted.Should().BeFalse();
+    }
+
+    [Fact]
     public async Task PreviouslyHeldRadarrSearchDoesNotStopAnotherMovie()
     {
         var service = CreateTestService(CreateConfigWithRadarr(searchLoopDelay: 300));
@@ -91,7 +140,8 @@ public class SearchExecutorTests
         ], clock.Now.AddMinutes(2), default);
 
         result.SearchedIds.Should().Equal(2);
-        result.Errors.Should().ContainSingle().Which.Should().Contain("Verify Radarr command history");
+        result.Errors.Should().BeEmpty();
+        result.HeldSubmissions.Should().Be(1);
         result.BudgetExhausted.Should().BeFalse();
         result.LoopCompleted.Should().BeTrue();
         clock.Delays.Should().BeEmpty();
@@ -675,6 +725,57 @@ public class SearchExecutorTests
 
         result.SearchedIds.Should().ContainInOrder(1, 2);
         service.TriggeredCandidates.Select(c => c.Type).Should().OnlyContain(t => t == "Book");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HeldRadarrSearchAllowsProactiveTraversalButKeepsReplacement(bool replacement)
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        const string instance = "Radarr-held";
+        var config = new TorrentarrConfig();
+        var arr = new ArrInstanceConfig { Type = "radarr", URI = "http://localhost:7878", Category = "movies" };
+        config.ArrInstances[instance] = arr;
+        if (replacement)
+        {
+            db.SonarrSearchRetries.Add(new()
+            {
+                ArrInstance = instance,
+                DownloadId = "ABC",
+                ActionId = "prior",
+                Server = ArrActivityTracking.ServerKey(arr),
+                OwnerCategory = arr.Category,
+                CandidatesJson = """[{"ArrId":8,"Type":"Movie","Reason":"Retry"}]"""
+            });
+            await db.SaveChangesAsync();
+        }
+        var executor = new HoldingRadarrExecutor(config, db, new DatabaseRestartCoordinator());
+        if (replacement)
+        {
+            await SonarrRetryQueue.ExecuteAsync(db, executor, instance, NullLogger.Instance, default, arr);
+            (await db.SonarrSearchRetries.SingleAsync()).CandidatesJson.Should().Contain("8");
+        }
+        else
+        {
+            var held = await executor.ExecuteSearchesAsync(instance, [new() { ArrId = 8, Type = "Movie", Reason = "Missing" }]);
+            held.LoopCompleted.Should().BeTrue("the year cursor may advance past already-held work");
+            held.Errors.Should().BeEmpty();
+            held.HeldSubmissions.Should().Be(1);
+            held.ItemsSearched.Should().Be(0);
+        }
+    }
+
+    private sealed class HoldingRadarrExecutor(TorrentarrConfig config, TorrentarrDbContext db, DatabaseRestartCoordinator coordinator)
+        : SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator)
+    {
+        public override Task<int> GetActiveCommandCountAsync(string instance, CancellationToken ct = default)
+            => Task.FromResult(0);
+
+        protected override Task<bool> TriggerSearchForCandidateAsync(string instance, ArrInstanceConfig arr, SearchCandidate candidate,
+            bool useSeriesSearch, CancellationToken ct) => throw new Torrentarr.Infrastructure.ApiClients.Arr.RadarrSearchSubmissionUnknownException(previouslyHeld: true);
     }
 
     [Fact]

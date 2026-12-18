@@ -440,6 +440,27 @@ public sealed class TorrentProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task LegacyImportedFlagIsNotReboundWhenAdditionIsFirstObserved()
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.Tagless = true;
+        config.ArrInstances["Radarr-Movies"] = new() { Category = "movies" };
+        var torrent = new TorrentInfo { Hash = "once", Category = "movies", ClientInstanceId = "qBit", AddedOn = 42, State = "checkingDL" };
+        _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "qBit", Category = "movies", ArrInstance = "Radarr-Movies", Imported = true });
+        await _db.SaveChangesAsync();
+        var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
+        RegisterTestClient(manager, "qBit", new StubQBittorrentClient(torrent));
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new());
+
+        await processor.ProcessTorrentAsync(torrent.Hash);
+
+        var stored = await _db.TorrentLibrary.AsNoTracking().SingleAsync();
+        stored.TorrentAddedOn.Should().Be(42);
+        stored.Imported.Should().BeFalse();
+    }
+
+    [Fact]
     public async Task SuccessfulSharedFilterRefreshAllowsSlowDownloadChecks()
     {
         var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
@@ -881,6 +902,7 @@ public sealed class TorrentProcessorTests : IDisposable
             QBitInstanceName = "qBit",
             Progress = 1,
             State = "uploading",
+            AddedOn = DateTimeOffset.UtcNow.AddMinutes(-3).ToUnixTimeSeconds(),
             CompletionOn = DateTimeOffset.UtcNow.AddMinutes(-2).ToUnixTimeSeconds()
         };
         _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "qBit", Category = category });
@@ -1904,14 +1926,9 @@ public sealed class TorrentProcessorTests : IDisposable
             new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), _db,
             new TorrentarrConfig(), new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
             new DatabaseRestartCoordinator(), seedingService: seeding.Object, safeDeletion: deletion.Object);
-        var method = typeof(TorrentProcessor).GetMethod("DeleteTorrentFromClientAsync",
-            BindingFlags.NonPublic | BindingFlags.Instance)!;
         for (var i = 0; i < 2; i++)
-        {
-            var task = (Task<bool>)method.Invoke(processor,
-                [client, torrent, true, CancellationToken.None, null, TorrentRemovalIntent.RejectedByAllowlist, null, false])!;
-            (await task).Should().BeFalse();
-        }
+            (await processor.DeleteTorrentFromClientAsync(client, torrent, deleteFiles: true, CancellationToken.None,
+                intent: TorrentRemovalIntent.RejectedByAllowlist)).Should().BeFalse();
         deletion.Verify(x => x.RemoveTorrentForIntentAsync("qBit", torrent.Hash, true,
             TorrentRemovalIntent.RejectedByAllowlist, It.IsAny<CancellationToken>()), Times.Exactly(2));
         var warnings = logger.Invocations.Where(x => x.Method.Name == "Log"
@@ -1946,11 +1963,8 @@ public sealed class TorrentProcessorTests : IDisposable
             new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), _db,
             new TorrentarrConfig(), new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
             new DatabaseRestartCoordinator(), seedingService: seeding.Object, safeDeletion: deletion.Object);
-        var method = typeof(TorrentProcessor).GetMethod("DeleteTorrentFromClientAsync",
-            BindingFlags.NonPublic | BindingFlags.Instance)!;
-        var task = (Task<bool>)method.Invoke(processor,
-            [client, torrent, true, CancellationToken.None, null, TorrentRemovalIntent.StalledDownload, null, false])!;
-        (await task).Should().BeTrue();
+        (await processor.DeleteTorrentFromClientAsync(client, torrent, deleteFiles: true, CancellationToken.None,
+            intent: TorrentRemovalIntent.StalledDownload)).Should().BeTrue();
         deletion.VerifyAll();
     }
 

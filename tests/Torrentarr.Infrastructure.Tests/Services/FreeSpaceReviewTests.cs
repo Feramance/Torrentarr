@@ -879,6 +879,27 @@ public sealed class FreeSpaceReviewTests : IDisposable
             .Should().ThrowAsync<OperationCanceledException>();
     }
 
+    [Theory]
+    [InlineData(null, 1, false)]
+    [InlineData(1L, 0, false)]
+    [InlineData(2L, 2, true)]
+    [InlineData(null, 0, true)]
+    public async Task TaglessPauseGuardRejectsKnownPriorAdditionAndRetainsUncontradictedLegacyMarkers(
+        long? recordedAddedOn, long claimAddedOn, bool marked)
+    {
+        var torrent = new TorrentInfo { Hash = "abc", ClientInstanceId = "one", AddedOn = 2, State = "stalledDL", Category = "movies" };
+        _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", FreeSpacePaused = true, TorrentAddedOn = recordedAddedOn });
+        await _db.SaveChangesAsync();
+        if (claimAddedOn > 0) MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership
+        {
+            AddedOn = claimAddedOn,
+            Owned = true
+        });
+
+        FreeSpacePauseGuard.IsOwnedOrMarked(_db, torrent).Should().Be(marked);
+        FreeSpacePauseGuard.IsTaglessMarked(_db, torrent).Should().Be(marked);
+    }
+
     [Fact]
     public async Task SameHashOnDifferentClients_HasIndependentMarkers()
     {

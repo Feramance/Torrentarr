@@ -262,14 +262,10 @@ NoInternetSleepTimer = 15
 **Type:** Integer (seconds)
 **Default:** `15`
 
-How long to wait when internet connection is lost before checking again.
-
-**Process:**
-
-1. Torrentarr pings `PingURLS` to check connectivity
-2. If all pings fail, internet is considered down
-3. Torrentarr sleeps for `NoInternetSleepTimer` seconds
-4. Checks again
+How long normal processing waits before retrying a failed connectivity check.
+A reachable qBittorrent API can satisfy the gate; otherwise Torrentarr probes
+`PingURLS`. Failed probes do not prove an internet outage. Search-only Arr
+workers are not delayed by this gate.
 
 **Recommendation:** `15` for quick recovery, `60` for slower connections.
 
@@ -448,7 +444,9 @@ PingURLS = ["one.one.one.one", "dns.google.com"]
 **Type:** Array of strings
 **Default:** `["one.one.one.one", "dns.google.com"]`
 
-Hostnames to ping for internet connectivity checks.
+Hosts to probe for the connectivity gate used by normal processing.
+Search-only Arr workers use their configured Arr and search dependencies directly:
+an unreachable probe target does not stop local catalog polling or searches.
 
 **Requirements:**
 

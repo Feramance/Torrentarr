@@ -723,7 +723,7 @@ public class FreeSpaceService(
         // A marker from an earlier incarnation cannot authorize a resume.
         return claim.AddedOn != 0
             ? claim.Owned && claim.AddedOn == item.Torrent.AddedOn
-            : await HasClientMarker(item, ct);
+            : Tagless(item) ? FreeSpacePauseGuard.IsTaglessMarked(db, item.Torrent) : await HasClientMarker(item, ct);
     }
 
     private async Task<bool> HasClientMarker(FreeSpaceTorrent item, CancellationToken ct)

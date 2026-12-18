@@ -87,7 +87,7 @@ public class ArrSyncService
             // policy cannot leave stale priorities and counts in a dormant catalog.
             if (!arrConfig.Search.SearchMissing || ConfiguredRequestProviders(arrConfig) == (false, false))
                 await ClearRequestFlagsAsync(instanceName, arrConfig, ct);
-            if (_imports != null)
+            if (!arrConfig.SearchOnly && _imports != null)
             {
                 await _imports.ReconcileImportRescuesAsync(arrConfig.Category, ct);
                 await _imports.ReconcileFailedTorrentMovesAsync(arrConfig.Category, ct);
@@ -305,7 +305,9 @@ public class ArrSyncService
 
             if (dbMovies.TryGetValue(movie.TmdbId, out var existing))
             {
-                var unchanged = (existing.HasFile, existing.Monitored, existing.QualityProfileId, existing.QualityMet, existing.CustomFormatMet, existing.Reason)
+                var sameRecord = existing.ArrId == movie.Id;
+                if (!sameRecord && movie.Id > 0) ArchiveOrphanedProfile(existing, instanceName, "radarr");
+                var unchanged = sameRecord && (existing.HasFile, existing.Monitored, existing.QualityProfileId, existing.QualityMet, existing.CustomFormatMet, existing.Reason)
                     == (movie.HasFile, movie.Monitored, (int?)movie.QualityProfileId, qualityMet, customFormatMet, reason);
                 existing.Title = movie.Title;
                 existing.Monitored = movie.Monitored;
@@ -362,7 +364,10 @@ public class ArrSyncService
         var toDelete = dbMovies.Values.Where(m => !apiTmdbIds.Contains(m.TmdbId)).ToList();
         var suspectCatalog = ShouldSkipDestructiveDelete(movies.Count, dbMovies.Count, instanceName, "movies");
         if (toDelete.Count > 0 && !suspectCatalog)
+        {
+            ArchiveOrphanedProfiles(toDelete, instanceName, "radarr");
             _db.Movies.RemoveRange(toDelete);
+        }
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
         if (!suspectCatalog && _issues != null)
@@ -479,6 +484,8 @@ public class ArrSyncService
 
             if (dbSeries.TryGetValue(series.Id, out var existing))
             {
+                if (existing.TvdbId > 0 && series.TvdbId > 0 && existing.TvdbId != series.TvdbId)
+                    ArchiveOrphanedProfile(existing, instanceName, "sonarr");
                 existing.Monitored = series.Monitored;
                 existing.TvdbId = series.TvdbId;
                 existing.QualityProfileId = series.QualityProfileId;
@@ -518,6 +525,7 @@ public class ArrSyncService
                 .Where(e => e.ArrInstance == instanceName && deleteIds.Contains(e.SeriesId))
                 .ToListAsync(ct);
             _db.Episodes.RemoveRange(orphanedEps);
+            ArchiveOrphanedProfiles(seriesToDelete, instanceName, "sonarr");
             _db.Series.RemoveRange(seriesToDelete);
         }
 
@@ -950,7 +958,10 @@ public class ArrSyncService
             .Where(a => !apiArtistIds.Contains(a.ArrId))
             .ToList();
         if (artistsToDelete.Count > 0 && !ShouldSkipDestructiveDelete(artists.Count, dbArtistsList.Count, instanceName, "artists"))
+        {
+            ArchiveOrphanedProfiles(artistsToDelete, instanceName, "lidarr");
             _db.Artists.RemoveRange(artistsToDelete);
+        }
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
@@ -1297,7 +1308,10 @@ public class ArrSyncService
             .Where(a => !apiAuthorIds.Contains(a.ArrId))
             .ToList();
         if (authorsToDelete.Count > 0 && !ShouldSkipDestructiveDelete(authors.Count, dbAuthorsList.Count, instanceName, "authors"))
+        {
+            ArchiveOrphanedProfiles(authorsToDelete, instanceName, "readarr");
             _db.Authors.RemoveRange(authorsToDelete);
+        }
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
@@ -1872,6 +1886,45 @@ public class ArrSyncService
         queue.CustomFormatScore = item.CustomFormatScore;
     }
 
+    private void ArchiveOrphanedProfiles<T>(IEnumerable<T> rows, string instance, string type) where T : class
+    {
+        foreach (var row in rows) ArchiveOrphanedProfile(row, instance, type);
+    }
+
+    private void ArchiveOrphanedProfile<T>(T row, string instance, string type) where T : class
+    {
+        var entry = _db.Entry(row);
+        var original = entry.Property<int?>("OriginalProfileId");
+        if (!original.CurrentValue.HasValue) return;
+
+        var current = entry.Property<int?>("CurrentProfileId");
+        var binding = entry.Property<string?>("ProfileRecoveryBinding");
+        var switchedAt = entry.Property<DateTime?>("LastProfileSwitchTime");
+        var arrId = entry.Property<int>("ArrId").CurrentValue;
+        // Archive in the same commit that removes or rebinds the catalog record.
+        var evidence = new
+        {
+            Instance = instance,
+            Type = type,
+            ArrId = arrId,
+            Title = entry.Property<string?>("Title").CurrentValue,
+            CatalogMediaId = row switch { MoviesFilesModel movie => (int?)movie.TmdbId, SeriesFilesModel series => series.TvdbId, _ => null },
+            OriginalProfileId = original.CurrentValue.Value,
+            CurrentProfileId = current.CurrentValue,
+            Binding = binding.CurrentValue,
+            SwitchedAt = switchedAt.CurrentValue
+        };
+        _db.MaintenanceState.Add(new()
+        {
+            Key = MaintenancePersistence.Key(instance, Guid.NewGuid().ToString("N"), "profile-orphan"),
+            Data = Newtonsoft.Json.JsonConvert.SerializeObject(evidence)
+        });
+        original.CurrentValue = current.CurrentValue = null;
+        binding.CurrentValue = null;
+        switchedAt.CurrentValue = null;
+        _logger.LogWarning("Archiving saved temporary profile for replaced or removed {Instance}/{ArrId}; manual reconciliation required", instance, arrId);
+    }
+
     /// <summary>
     /// Refuse delete-all / mass-delete when the Arr API returns an empty catalog but the local DB still has rows.
     /// Prevents wiping SQLite on transient API failures or misconfigured responses.
@@ -1980,7 +2033,7 @@ public class ArrSyncService
             if (_imports != null)
             {
                 var rescue = await _imports.TryRescueImportAsync(matches[0].Torrent, cfg.Category, ct);
-                if (rescue is ImportRescueOutcome.Pending or ImportRescueOutcome.Confirmed) continue;
+                if (rescue is ImportRescueOutcome.Pending or ImportRescueOutcome.Confirmed or ImportRescueOutcome.PayloadChanged) continue;
             }
             else if (cfg.Torrent.RescueBlockedImports) continue;
             if (FailedTorrentRouting.Enabled(cfg))

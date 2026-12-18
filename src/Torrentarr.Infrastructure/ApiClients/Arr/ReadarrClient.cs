@@ -74,22 +74,26 @@ public partial class ReadarrClient : IArrActivityClient
         return JsonConvert.DeserializeObject<List<ReadarrBook>>(response.Content) ?? new List<ReadarrBook>();
     }
 
-    public async Task<bool> SearchAuthorAsync(int authorId, CancellationToken ct = default)
+    public async Task<bool> SearchAuthorAsync(int authorId, CancellationToken ct = default) =>
+        (await SubmitAuthorSearchAsync(authorId, ct)).IsSuccessful;
+
+    internal Task<RestResponse> SubmitAuthorSearchAsync(int authorId, CancellationToken ct = default)
     {
         var request = new RestRequest("/api/v1/command", Method.Post);
         AddApiKeyHeader(request);
         request.AddJsonBody(new { name = "AuthorSearch", authorId });
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
+        return ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
     }
 
-    public async Task<bool> SearchBookAsync(List<int> bookIds, CancellationToken ct = default)
+    public async Task<bool> SearchBookAsync(List<int> bookIds, CancellationToken ct = default) =>
+        (await SubmitBookSearchAsync(bookIds, ct)).IsSuccessful;
+
+    internal Task<RestResponse> SubmitBookSearchAsync(List<int> bookIds, CancellationToken ct = default)
     {
         var request = new RestRequest("/api/v1/command", Method.Post);
         AddApiKeyHeader(request);
         request.AddJsonBody(new { name = "BookSearch", bookIds });
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
+        return ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
     }
 
     public async Task<ReadarrAuthor?> UpdateAuthorAsync(ReadarrAuthor author, CancellationToken ct = default)
@@ -108,8 +112,9 @@ public partial class ReadarrClient : IArrActivityClient
         return null;
     }
 
-    public Task<bool> UpdateAuthorQualityProfileAsync(int authorId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null) =>
-        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/author/{authorId}", qualityProfileId, ct, expectedProfileId);
+    public Task<bool> UpdateAuthorQualityProfileAsync(int authorId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null, string? expectedMedia = null) =>
+        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/author/{authorId}", qualityProfileId, ct, expectedProfileId, singleSubmission: expectedMedia != null, matchesMedia: expectedMedia == null ? null : resource => resource.Value<int?>("id") == authorId
+            && resource.Value<string>("foreignAuthorId") == expectedMedia);
 
     /// <summary>
     /// Sets <c>qualityProfileId</c> on a raw Readarr author payload so a PUT keeps

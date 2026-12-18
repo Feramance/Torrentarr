@@ -15,6 +15,175 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public class ActiveWorkerSearchTests
 {
     [Fact]
+    public async Task SearchOnlyWorkerReadsLocalArrAndSearchesWithoutConnectivityGate()
+    {
+        var socket = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        socket.Start();
+        var port = ((System.Net.IPEndPoint)socket.LocalEndpoint).Port;
+        socket.Stop();
+        using var listener = new System.Net.HttpListener();
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            Type = "radarr",
+            URI = $"http://127.0.0.1:{port}",
+            Category = "movies",
+            SearchOnly = true,
+            RssSyncTimer = 0,
+            RefreshDownloadsTimer = 0,
+            Search = new() { SearchMissing = true }
+        };
+        listener.Prefixes.Add(instance.URI + "/");
+        listener.Start();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var reads = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var server = Respond();
+        using var harness = new Harness(instance, skipSync: false);
+        var config = harness.Provider.GetRequiredService<TorrentarrConfig>();
+        config.QBitInstances.Clear();
+        var probe = new Mock<IConnectivityService>();
+        probe.Setup(p => p.IsConnectedAsync(It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        var searched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Media.Setup(m => m.SearchMissingMediaAsync("movies", It.IsAny<DateTimeOffset?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                searched.TrySetResult();
+                return new SearchResult { LoopCompleted = false };
+            });
+        using var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
+        using var worker = new ArrWorkerService(NullLogger<ArrWorkerService>.Instance, config, instance,
+            new WorkerContext { InstanceName = "Radarr" }, harness.Provider, manager, probe.Object, new SearchYearCursor(), harness.Metrics);
+        try
+        {
+            await worker.StartAsync(deadline.Token);
+            await searched.Task.WaitAsync(deadline.Token);
+            reads.Should().Contain("/api/v3/movie").And.Contain("/api/v3/qualityprofile");
+            manager.GetAllClients().Should().BeEmpty();
+            probe.Verify(p => p.IsConnectedAsync(It.IsAny<CancellationToken>()), Times.Never);
+            Mock.Get(harness.Provider.GetRequiredService<ITorrentProcessor>()).VerifyNoOtherCalls();
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+            deadline.Cancel();
+            await server;
+        }
+
+        async Task Respond()
+        {
+            try
+            {
+                while (!deadline.IsCancellationRequested)
+                {
+                    var request = await listener.GetContextAsync().WaitAsync(deadline.Token);
+                    var path = request.Request.Url!.AbsolutePath;
+                    reads.Add(path);
+                    request.Response.ContentType = "application/json";
+                    request.Response.Close(System.Text.Encoding.UTF8.GetBytes(path == "/api/v3/queue" ? """{"totalRecords":0}""" : "[]"), true);
+                }
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SearchOnlyResolvesOnlyItsPreviousTorrentIssue(bool searchOnly)
+    {
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            URI = "http://fixture",
+            Category = "movies",
+            SearchOnly = searchOnly,
+            RssSyncTimer = 0,
+            RefreshDownloadsTimer = 0
+        };
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ReloadConfig()).Returns(true);
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>()))
+            .Returns((string name, long _) => name);
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, useIssueReporter: true);
+        var reporter = harness.Provider.GetRequiredService<IOperationalIssueReporter>();
+        foreach (var (arr, loop) in new[] { ("Radarr", "torrent"), ("Radarr", "search"), ("Sonarr", "torrent") })
+            await reporter.ReportAsync(new("worker." + loop, "system", "Cycle failed", "Impact", "Remediation",
+                ArrInstance: arr, SubjectType: "loop", SubjectId: loop, Target: "processes"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        reloader.Setup(r => r.WaitForChangeAsync(0, It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns((long _, TimeSpan _, CancellationToken ct) =>
+            {
+                timeout.Cancel();
+                return Task.FromCanceled(ct);
+            });
+        var method = typeof(ArrWorkerService).GetMethod("RunTorrentLoopAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        await ((Task)method.Invoke(harness.Worker, [timeout.Token])!).WaitAsync(TimeSpan.FromSeconds(10));
+        reloader.Verify(r => r.WaitForChangeAsync(0, It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()), Times.Once);
+
+        var issues = await harness.Db.OperationalIssues.AsNoTracking().ToListAsync();
+        issues.Should().HaveCount(3);
+        var torrentIssue = issues.Single(i => i.ArrInstance == "Radarr" && i.Code == "worker.torrent");
+        torrentIssue.ResolvedAt.HasValue.Should().Be(searchOnly);
+        torrentIssue.Resolution.Should().Be(searchOnly ? "Torrent processing disabled by search-only mode" : null);
+        issues.Where(i => i.ArrInstance != "Radarr" || i.Code != "worker.torrent").Should().OnlyContain(i => i.ResolvedAt == null);
+        harness.Metrics.Torrent.LastSuccess.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task SearchOnlyRetriesRetirementDroppedAtReporterCapacityWithoutMarkingASuccess()
+    {
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            URI = "http://fixture",
+            Category = "movies",
+            SearchOnly = true,
+            RssSyncTimer = 0,
+            RefreshDownloadsTimer = 0
+        };
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ReloadConfig()).Returns(true);
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>()))
+            .Returns((string name, long _) => name);
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, useIssueReporter: true);
+        var reporter = (OperationalIssueReporter)harness.Provider.GetRequiredService<IOperationalIssueReporter>();
+        foreach (var (arr, loop) in new[] { ("Radarr", "torrent"), ("Radarr", "search"), ("Sonarr", "torrent") })
+            await reporter.ReportAsync(new("worker." + loop, "system", "Cycle failed", "Impact", "Remediation",
+                ArrInstance: arr, SubjectType: "loop", SubjectId: loop, Target: "processes"));
+        for (var n = 0; n < 100; n++)
+            reporter.QueueDatabaseIssue(new("fixture.backlog", "system", "Fixture backlog", "Impact", "Remediation",
+                ArrInstance: "Radarr", SubjectType: "fixture", SubjectId: n.ToString()), resolved: false);
+        reporter.Pending.Should().HaveCount(100);
+
+        var previousSuccess = DateTimeOffset.UtcNow.AddMinutes(-10);
+        harness.Metrics.Torrent = new("Idle", previousSuccess, LastSuccess: previousSuccess);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var samples = new List<DateTime?>();
+        reloader.Setup(r => r.WaitForChangeAsync(0, It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns(async (long _, TimeSpan _, CancellationToken ct) =>
+            {
+                var torrentIssue = await harness.Db.OperationalIssues.AsNoTracking().SingleAsync(
+                    issue => issue.ArrInstance == "Radarr" && issue.Code == "worker.torrent", ct);
+                samples.Add(torrentIssue.ResolvedAt);
+                if (samples.Count == 3) timeout.Cancel();
+            });
+        var method = typeof(ArrWorkerService).GetMethod("RunTorrentLoopAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        await ((Task)method.Invoke(harness.Worker, [timeout.Token])!).WaitAsync(TimeSpan.FromSeconds(15));
+
+        samples.Should().HaveCount(3);
+        samples[0].Should().BeNull("the first resolution was dropped by the real saturated reporter");
+        samples[1].Should().NotBeNull("the next search-only cycle retries after the reporter flushes");
+        samples[2].Should().Be(samples[1], "repeating retirement does not rewrite a closed issue");
+        var issues = await harness.Db.OperationalIssues.AsNoTracking().ToListAsync();
+        issues.Should().HaveCount(103);
+        issues.Where(i => i.ArrInstance != "Radarr" || i.Code != "worker.torrent").Should().OnlyContain(i => i.ResolvedAt == null);
+        (await harness.Db.OperationalRepairAttempts.CountAsync()).Should().Be(1);
+        harness.Metrics.Torrent.LastSuccess.Should().Be(previousSuccess);
+    }
+
+    [Fact]
     public async Task UnavailableTorrentCycle_WaitsWithoutAdvancingLastSuccess()
     {
         var instance = new ArrInstanceConfig { Managed = true, URI = "http://fixture", Category = "movies", RssSyncTimer = 0, RefreshDownloadsTimer = 0 };
@@ -126,6 +295,18 @@ public class ActiveWorkerSearchTests
             .ReturnsAsync(new SearchResult { LoopCompleted = true });
         await harness.Worker.ProcessSearchAsync(default);
         harness.Media.Verify(m => m.SearchQualityUpgradesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task MissingSearchErrorDoesNotDispatchAdditiveUpgrade()
+    {
+        var instance = new ArrInstanceConfig { Search = new SearchConfig { QualityUnmetSearch = true } };
+        using var harness = new Harness(instance);
+        harness.Media.Setup(m => m.SearchMissingMediaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SearchResult { Errors = ["command acknowledgement unknown"] });
+        var result = await harness.Worker.ProcessSearchAsync(default, null);
+        result!.Errors.Should().Equal("command acknowledgement unknown");
+        harness.Media.Verify(m => m.SearchQualityUpgradesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -558,7 +739,7 @@ public class ActiveWorkerSearchTests
         public ServiceProvider Provider { get; }
         public TorrentarrDbContext Db { get; }
         public ArrWorkerService Worker { get; }
-        public Harness(ArrInstanceConfig instance, bool sqlite = false, bool skipSync = true, IConfigReloader? reloader = null)
+        public Harness(ArrInstanceConfig instance, bool sqlite = false, bool skipSync = true, IConfigReloader? reloader = null, bool useIssueReporter = false)
         {
             var config = new TorrentarrConfig();
             config.ArrInstances["Radarr"] = instance;
@@ -577,6 +758,9 @@ public class ActiveWorkerSearchTests
             services.AddSingleton(new DatabaseRestartCoordinator());
             services.AddSingleton(Microsoft.Extensions.Logging.Abstractions.NullLogger<ArrSyncService>.Instance as Microsoft.Extensions.Logging.ILogger<ArrSyncService>);
             services.AddScoped<ArrSyncService>();
+            if (useIssueReporter)
+                services.AddSingleton<IOperationalIssueReporter>(sp => new OperationalIssueReporter(
+                    sp.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config));
             Provider = services.BuildServiceProvider();
             Worker = CreateWorker(instance);
         }

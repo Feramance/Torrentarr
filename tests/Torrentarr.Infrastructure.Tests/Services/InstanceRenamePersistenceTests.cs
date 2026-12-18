@@ -179,6 +179,136 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
             .Should().Equal("Radarr-after", "other");
     }
 
+    [Theory]
+    [InlineData("lidarr", false)]
+    [InlineData("lidarr", true)]
+    [InlineData("readarr", false)]
+    public async Task ArrRename_RecoversAcceptedSearchWithoutReplay(string type, bool interruptPublication)
+    {
+        var prefix = type == "lidarr" ? "Lidarr" : "Readarr";
+        var command = type == "lidarr" ? "AlbumSearch" : "BookSearch";
+        var oldName = prefix + "-before";
+        var newName = prefix + "-after";
+        var config = new ArrInstanceConfig { Type = type, URI = "http://arr.example.test/subpath" };
+        _before.ArrInstances[oldName] = config;
+        _after.ArrInstances[newName] = config;
+        var endpoint = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(RadarrSearchReceipt.CanonicalEndpoint(config.URI))));
+        var key = $"OTHER-ARR-SEARCH|{endpoint}|{command}|42";
+        var accepted = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 42, AcceptedId: 7, SubmittedAt: 1234);
+        var acceptedJson = JObject.Parse(JsonSerializer.Serialize(accepted));
+        acceptedJson["AdditionalEvidence"] = "untouched";
+        MaintenancePersistence.Write(_db, key, acceptedJson);
+
+        var uncertain = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 43);
+        var uncertainKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|43";
+        MaintenancePersistence.Write(_db, uncertainKey, uncertain);
+        var unrelatedKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|44";
+        var unrelated = accepted with { MediaId = 44, Instance = prefix + "-other" };
+        MaintenancePersistence.Write(_db, unrelatedKey, unrelated);
+
+        var renames = new JObject { [oldName] = newName };
+        if (interruptPublication)
+        {
+            Func<Task> save = () => InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db,
+                publish: () => throw new IOException("snapshot unavailable"));
+            await save.Should().ThrowAsync<IOException>();
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+        }
+        else await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+
+        var storedJson = MaintenancePersistence.Read<JObject>(_db, key);
+        acceptedJson["Instance"] = newName;
+        JToken.DeepEquals(storedJson, acceptedJson).Should().BeTrue();
+        async Task<OtherArrSearchReceipt.Hold?> ReadHold(string receiptKey) =>
+            JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>(await _db.MaintenanceState.AsNoTracking()
+                .Where(row => row.Key == receiptKey).Select(row => row.Data).SingleAsync());
+        (await ReadHold(uncertainKey)).Should().Be(uncertain);
+        (await ReadHold(unrelatedKey)).Should().Be(unrelated);
+
+        var resumed = await OtherArrSearchReceipt.SubmitAsync(_db, newName, config, command, 42,
+            () => throw new InvalidOperationException("Accepted work must not be sent again."), default);
+        resumed.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("same endpoint")]
+    [InlineData("restart")]
+    [InlineData("different endpoint")]
+    [InlineData("collision")]
+    public async Task RadarrRenamePreservesEndpointAndCommandEvidence(string scenario)
+    {
+        const string oldName = "Radarr-before", newName = "Radarr-after", foreignName = "Radarr-other";
+        using var listener = LoopbackHttpListener.Start(out var port);
+        var config = new ArrInstanceConfig { Type = "radarr", URI = $"http://127.0.0.1:{port}/path" };
+        _before.ArrInstances[oldName] = config;
+        _after.ArrInstances[newName] = new()
+        {
+            Type = "radarr",
+            URI = scenario == "different endpoint" ? $"http://127.0.0.1:{port}/different" : config.URI + "/"
+        };
+        var endpoint = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(RadarrSearchReceipt.CanonicalEndpoint(config.URI))));
+        string Key(string instance, int id, string hash) => MaintenancePersistence.Key(instance, $"V2-{hash}:{id}", "radarr-search");
+        var oldKey = Key(oldName, 42, endpoint);
+        var newKey = Key(newName, 42, endpoint);
+        var unknownOld = Key(oldName, 43, endpoint);
+        var unknownNew = Key(newName, 43, endpoint);
+        var otherEndpoint = Key(oldName, 42, new string('A', 64));
+        var unrelated = Key(foreignName, 42, endpoint);
+        var unverifiedLegacy = MaintenancePersistence.Key(oldName, "old-unverified-hash:45", "radarr-search");
+        const string replacement = "replacement-observation";
+        var accepted = new { Marker = $"Torrentarr/{Guid.NewGuid():N}", AcceptedId = 7, SubmittedAt = 1234, ReplacementAction = replacement };
+        MaintenancePersistence.Write(_db, oldKey, accepted);
+        MaintenancePersistence.Write(_db, unknownOld, new { Marker = $"Torrentarr/{Guid.NewGuid():N}" });
+        MaintenancePersistence.Write(_db, otherEndpoint, accepted);
+        MaintenancePersistence.Write(_db, unrelated, accepted);
+        MaintenancePersistence.Write(_db, unverifiedLegacy, accepted);
+        if (scenario == "collision") MaintenancePersistence.Write(_db, newKey, new { Marker = $"Torrentarr/{Guid.NewGuid():N}", AcceptedId = 999 });
+        var before = await _db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
+
+        var renames = new JObject { [oldName] = newName };
+        if (scenario == "collision")
+        {
+            var originalToml = File.ReadAllText(ConfigPath);
+            Func<Task> save = () => InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+            await save.Should().ThrowAsync<Microsoft.Data.Sqlite.SqliteException>();
+            File.ReadAllText(ConfigPath).Should().Be(originalToml);
+            File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
+        }
+        else if (scenario == "restart")
+        {
+            Func<Task> save = () => InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db,
+                publish: () => throw new IOException("snapshot unavailable"));
+            await save.Should().ThrowAsync<IOException>();
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+        }
+        else await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+
+        var after = await _db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
+        if (scenario is "collision" or "different endpoint")
+        {
+            after.Should().BeEquivalentTo(before);
+            return;
+        }
+
+        after.Should().NotContainKey(oldKey).And.NotContainKey(unknownOld);
+        after[newKey].Should().Be(before[oldKey]);
+        after[unknownNew].Should().Be(before[unknownOld]);
+        after[otherEndpoint].Should().Be(before[otherEndpoint]);
+        after[unrelated].Should().Be(before[unrelated]);
+        after[unverifiedLegacy].Should().Be(before[unverifiedLegacy]);
+        (await RadarrSearchReceipt.ListOfflineAsync(_db)).Should().ContainSingle()
+            .Which.Should().Match<RadarrSearchReceipt.Hold>(hold => hold.Instance == newName.ToUpperInvariant() && hold.MovieId == 43);
+
+        using var recovery = new SonarrSearchHolds.RetryCompletion(replacement);
+        var client = new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(config.URI, "fixture");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        var request = listener.GetContextAsync();
+        (await RadarrSearchReceipt.SubmitAsync(_db, newName, config, client, 42, timeout.Token)).Should().BeTrue();
+        request.IsCompleted.Should().BeFalse("locally recorded acceptance needs no network request or POST");
+    }
+
     [Fact]
     public async Task ArrRename_ReachesEveryMappedTable()
     {

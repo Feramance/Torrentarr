@@ -260,7 +260,7 @@ public class ArrWorkerManager : BackgroundService
         _ = ProbeArrVersionAsync(instanceName, arrCfg, ct);
 
         // §1.2: ForceResetTempProfiles — restore any profiles switched in a previous session
-        if (arrCfg.Search.UseTempForMissing && arrCfg.Search.ForceResetTempProfiles)
+        if (!arrCfg.Search.UseTempForMissing || arrCfg.Search.ForceResetTempProfiles)
         {
             try
             {
@@ -822,7 +822,7 @@ public class ArrWorkerManager : BackgroundService
             // §1.2: Restore quality profiles that have timed out before starting the search cycle.
             // qBitrr still restores on timeout when KeepTempProfile is true (KeepTemp only skips
             // immediate restore after a successful search).
-            if (arrCfg.Search.UseTempForMissing && arrCfg.Search.TempProfileResetTimeoutMinutes > 0)
+            if (!arrCfg.Search.UseTempForMissing || arrCfg.Search.TempProfileResetTimeoutMinutes > 0)
             {
                 try
                 {

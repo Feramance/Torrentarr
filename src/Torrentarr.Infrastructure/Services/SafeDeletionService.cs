@@ -54,6 +54,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
     public Task<SafeDeletionResult> RemoveObservedTorrentAsync(TorrentInfo expected, TorrentRemovalIntent intent, CancellationToken ct = default)
         => RemoveAsync(expected.ClientInstanceId, expected.Hash, true, null, ct, intent, expected);
 
+    public Task<SafeDeletionResult> RemoveSlowTorrentAsync(TorrentInfo expected, int maxEta, CancellationToken ct = default,
+        bool respectAlternateSpeedLimits = false)
+        => RemoveAsync(expected.ClientInstanceId, expected.Hash, true, null, ct, observedTorrent: expected,
+            maxSlowEta: maxEta, respectAlternateSpeedLimits: respectAlternateSpeedLimits);
+
     public Task<SafeDeletionResult> RemoveUnimportedTorrentAsync(TorrentInfo expected, TorrentRemovalIntent intent, CancellationToken ct = default)
         => RemoveAsync(expected.ClientInstanceId, expected.Hash, true, null, ct, intent, expected, allowUnconfirmedImport: true);
 
@@ -67,7 +72,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
     private async Task<SafeDeletionResult> RemoveAsync(string clientInstanceId, string hash, bool removeContent,
         TorrentInventory? validatedInventory, CancellationToken ct, TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit,
         TorrentInfo? observedTorrent = null, string? registrationTrackerKey = null, bool allowUnconfirmedImport = false,
-        bool trackPostImportQueue = false)
+        bool trackPostImportQueue = false, int? maxSlowEta = null, bool respectAlternateSpeedLimits = false)
     {
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
@@ -92,7 +97,21 @@ public sealed class SafeDeletionService : ISafeDeletionService
         async Task<bool> InspectedPayloadStillPresentAsync(CancellationToken token) =>
             !(trackPostImportQueue || allowUnconfirmedImport) || SameInspectedPayload(await client.GetTorrentAsync(hash, token));
 
+        bool StillSlow(TorrentInfo? current) => maxSlowEta == null || maxSlowEta > 0
+            && SameInspectedPayload(current) && SeedingService.SameRemovalCandidate(expected, current!)
+            && current!.Eta > maxSlowEta;
+
+        async Task<bool> SlowTriggerStillPresentAsync()
+        {
+            if (maxSlowEta == null) return true;
+            var current = (await client.GetTorrentsAsync(cancellationToken: ct))
+                .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+            return StillSlow(current) && (!respectAlternateSpeedLimits
+                || await TorrentProcessor.AllowsSlowCleanupAsync(client, expected, _logger, ct));
+        }
+
         const string payloadChanged = "The inspected torrent changed before deletion.";
+        const string slowTriggerChanged = "Fresh torrent evidence no longer confirms slow-download removal.";
         async Task RecordQueueDeletionAsync(bool rejected, CancellationToken token)
         {
             if (_scopes == null || !removeContent || (intent != TorrentRemovalIntent.StalledDownload && !trackPostImportQueue)) return;
@@ -146,6 +165,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
         using var commandScope = _scopes?.CreateScope();
         var commandDb = commandScope?.ServiceProvider.GetService<TorrentarrDbContext>();
+        var sharedFilters = commandScope?.ServiceProvider.GetService<SharedFileFilterService>();
+        Task<bool> ImportPayloadStillMatchesAsync(TorrentInfo torrent) => commandDb == null
+            ? Task.FromResult(true)
+            : ArrImportService.ConfirmedImportStillAllowsRemovalAsync(commandDb, client, _config, torrent, ct, sharedFilters);
+        const string importPayloadChanged = "Fresh payload evidence no longer confirms the saved import.";
         var command = commandDb == null ? null : TorrentStateCommands.TryDispatch(commandDb, expected,
             intent == TorrentRemovalIntent.StalledDownload ? TorrentStateCommands.Remove : TorrentStateCommands.Delete);
         if (commandDb != null && command == null)
@@ -204,6 +228,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (expected.AddedOn > 0 && !SameInspectedPayload((await client.GetTorrentsAsync(cancellationToken: ct))
                     .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))))
                     return new(false, true, 0, payloadChanged, Deferred: true);
+                if (!await ImportPayloadStillMatchesAsync(expected))
+                    return new(false, true, 0, importPayloadChanged, Deferred: true);
                 return await SendQueueTrackedDeletionAsync(false)
                     ? new(true, true, 0)
                     : new(false, true, 0, "Torrent client did not confirm removal.");
@@ -223,7 +249,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     && !SameInspectedPayload((await client.GetTorrentsAsync(cancellationToken: ct))
                         .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))))
                     return new(false, true, 0, payloadChanged, Deferred: true);
+                if (!await ImportPayloadStillMatchesAsync(expected))
+                    return new(false, true, 0, importPayloadChanged, Deferred: true);
                 await RecordQueueDeletionAsync(rejected: false, ct);
+                if (!await SlowTriggerStillPresentAsync()) return new(false, true, 0, slowTriggerChanged, Deferred: true);
                 return await SendQueueTrackedDeletionAsync(deleteFiles)
                     ? new(true, !deleteFiles, 0)
                     : new(false, true, 0, $"Client '{clientInstanceId}' rejected native deletion of torrent '{hash}' with deleteFiles={deleteFiles.ToString().ToLowerInvariant()}. Check the client's permissions and API logs.");
@@ -300,7 +329,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 var sharedClearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport);
                 if (!sharedClearance.Allowed) return new(false, true, 0, sharedClearance.Reason) { RemovalDecision = sharedClearance };
                 if (!await InspectedPayloadStillPresentAsync(ct)) return new(false, true, 0, payloadChanged);
+                if (!await ImportPayloadStillMatchesAsync(expected))
+                    return new(false, true, 0, importPayloadChanged, Deferred: true);
                 await RecordQueueDeletionAsync(rejected: false, ct);
+                if (!await SlowTriggerStillPresentAsync()) return new(false, true, 0, slowTriggerChanged, Deferred: true);
                 var removed = await SendQueueTrackedDeletionAsync(deleteFiles: false);
                 return removed
                     ? new(true, true, 0)
@@ -335,6 +367,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if ((trackPostImportQueue || allowUnconfirmedImport || expected.AddedOn > 0) && !SameInspectedPayload(current)) throw new IOException(payloadChanged);
                 if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
                     throw new IOException("Configuration changed before recycling.");
+                current.ClientInstanceId = clientInstanceId;
+                // Check before staging. Afterwards, source files can be absent because we moved them.
+                if (!await ImportPayloadStillMatchesAsync(current))
+                    return new(false, true, 0, importPayloadChanged, Deferred: true);
+                // Check while active; our own recycle pause makes the client's later ETA unusable.
+                if (!await SlowTriggerStillPresentAsync())
+                    return new(false, true, 0, slowTriggerChanged, Deferred: true);
                 if (!current.IsStopped && !current.State.Contains("paused", StringComparison.OrdinalIgnoreCase))
                 {
                     if (!await client.PauseTorrentsAsync([hash], ct)) throw new IOException("Torrent client rejected pause.");
@@ -543,6 +582,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     ?? throw new IOException("Unable to reserve the record-only removal.");
                 commandOutcomeHandled = true;
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, intent: intent);
+                if (!await ImportPayloadStillMatchesAsync(expected)) throw new IOException(importPayloadChanged);
                 if (!await SendQueueTrackedDeletionAsync(deleteFiles: false))
                     throw new IOException("Torrent client rejected record-only removal.");
                 acknowledged = true;

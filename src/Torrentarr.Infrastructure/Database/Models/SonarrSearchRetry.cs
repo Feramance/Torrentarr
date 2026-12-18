@@ -16,4 +16,5 @@ public sealed class SonarrSearchRetry
     // The historical table also holds other Arr replacement searches.
     public bool BlocklistPending { get; set; }
     public int ConsecutiveFailures { get; set; }
+    public long? RetryAfterUnixSeconds { get; set; }
 }

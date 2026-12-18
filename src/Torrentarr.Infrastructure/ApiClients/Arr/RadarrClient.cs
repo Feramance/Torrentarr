@@ -356,8 +356,9 @@ public partial class RadarrClient : IArrActivityClient
     /// <summary>
     /// Update movie quality profile, preserving unmapped fields via a raw JSON round-trip.
     /// </summary>
-    public Task<bool> UpdateMovieQualityProfileAsync(int movieId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null) =>
-        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v3/movie/{movieId}", qualityProfileId, ct, expectedProfileId);
+    public Task<bool> UpdateMovieQualityProfileAsync(int movieId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null, string? expectedMedia = null) =>
+        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v3/movie/{movieId}", qualityProfileId, ct, expectedProfileId, singleSubmission: expectedMedia != null, matchesMedia: expectedMedia == null ? null : resource => resource.Value<int?>("id") == movieId
+            && resource.Value<int?>("tmdbId")?.ToString(System.Globalization.CultureInfo.InvariantCulture) == expectedMedia);
 
     /// <summary>
     /// Get custom formats
