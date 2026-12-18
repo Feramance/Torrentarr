@@ -42,6 +42,12 @@ internal static class MaintenancePersistence
                 $"UPDATE torrentarr_maintenance_state SET Data={next} WHERE Key={key} AND Data={claim}", deadline.Token)) == 1;
     }
 
+    internal static async Task RemoveAcceptedSearchReceiptAsync(TorrentarrDbContext db, string key, string expected)
+    {
+        if (!await FinishClaimAsync(db, key, expected, null))
+            throw new IOException("Accepted search receipt changed before progress was saved.");
+    }
+
     public static async Task DeleteAsync(TorrentarrDbContext db, string key, CancellationToken ct)
     {
         if (!db.Database.IsRelational())

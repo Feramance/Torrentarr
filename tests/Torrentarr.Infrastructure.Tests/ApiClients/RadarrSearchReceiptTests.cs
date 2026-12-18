@@ -138,7 +138,10 @@ public sealed class RadarrSearchReceiptTests : IDisposable
             await anotherRestart.Database.ExecuteSqlInterpolatedAsync(
                 $"UPDATE torrentarr_maintenance_state SET Data={newer} WHERE Key={reopened.Key}", safety.Token);
         }
-        await finish!();
+        if (replaceClaim)
+            await FluentActions.Awaiting(finish!).Should().ThrowAsync<IOException>();
+        else
+            await finish!();
         (await restarted.MaintenanceState.AsNoTracking().Select(row => row.Data).SingleOrDefaultAsync(safety.Token))
             .Should().Be(newer);
     }

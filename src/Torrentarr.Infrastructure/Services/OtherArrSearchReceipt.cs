@@ -13,17 +13,20 @@ namespace Torrentarr.Infrastructure.Services;
 // direct positive command ID is proof; an unmatched, interrupted POST stays held.
 public static class OtherArrSearchReceipt
 {
-    private const string Prefix = "OTHER-ARR-SEARCH|";
-    public sealed record Hold(Guid Id, string Instance, string Command, int MediaId, int? AcceptedId = null, long? SubmittedAt = null);
+    internal const string Prefix = "OTHER-ARR-SEARCH|";
+    public sealed record Hold(Guid Id, string Instance, string Command, int MediaId, int? AcceptedId = null, long? SubmittedAt = null,
+        string? ReplacementAction = null);
 
     internal static async Task<bool> SubmitAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig config,
         string command, int mediaId, Func<Task<RestResponse>> submit, CancellationToken ct)
     {
         if (mediaId <= 0) return false;
+        var replacementAction = SonarrSearchHolds.RetryCompletion.Subject;
         var endpoint = RadarrSearchReceipt.CanonicalEndpoint(config.URI);
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint)));
         var key = $"{Prefix}{hash}|{command}|{mediaId}";
-        var claim = new Hold(Guid.NewGuid(), instance, command, mediaId, SubmittedAt: DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var claim = new Hold(Guid.NewGuid(), instance, command, mediaId, SubmittedAt: DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            ReplacementAction: replacementAction);
         var data = JsonSerializer.Serialize(claim);
         var owns = await SqliteWriteRetry.RunAsync(db, "claim Arr search", token =>
             db.Database.ExecuteSqlInterpolatedAsync(
@@ -35,10 +38,10 @@ public static class OtherArrSearchReceipt
                 .Select(row => row.Data).SingleOrDefaultAsync(ct);
             var prior = Read(existing);
             if (prior?.AcceptedId is not > 0 || prior.Command != command || prior.MediaId != mediaId
-                || !StringComparer.OrdinalIgnoreCase.Equals(prior.Instance, instance))
+                || prior.ReplacementAction != replacementAction || !StringComparer.OrdinalIgnoreCase.Equals(prior.Instance, instance))
                 throw new OtherArrSearchHeldException(prior?.Id ?? Guid.Empty, previouslyHeld: true);
             await ArrActivityTracking.RecordObservedCommandAsync(prior.AcceptedId.Value, prior.SubmittedAt, ct);
-            ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.FinishClaimAsync(db, key, existing!, null));
+            ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.RemoveAcceptedSearchReceiptAsync(db, key, existing!));
             return true;
         }
 
@@ -71,7 +74,7 @@ public static class OtherArrSearchReceipt
         if (!await MaintenancePersistence.FinishClaimAsync(db, key, data, accepted))
             throw new OtherArrSearchHeldException(claim.Id);
         await ArrActivityTracking.RecordObservedCommandAsync(commandId, claim.SubmittedAt, ConfigMutationGuard.DispatchedActionToken(ct));
-        ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.FinishClaimAsync(db, key, accepted, null));
+        ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.RemoveAcceptedSearchReceiptAsync(db, key, accepted));
         return true;
     }
 

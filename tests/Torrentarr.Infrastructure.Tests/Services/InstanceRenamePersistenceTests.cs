@@ -179,6 +179,58 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
             .Should().Equal("Radarr-after", "other");
     }
 
+    [Theory]
+    [InlineData("lidarr", false)]
+    [InlineData("lidarr", true)]
+    [InlineData("readarr", false)]
+    public async Task ArrRename_RecoversAcceptedSearchWithoutReplay(string type, bool interruptPublication)
+    {
+        var prefix = type == "lidarr" ? "Lidarr" : "Readarr";
+        var command = type == "lidarr" ? "AlbumSearch" : "BookSearch";
+        var oldName = prefix + "-before";
+        var newName = prefix + "-after";
+        var config = new ArrInstanceConfig { Type = type, URI = "http://arr.example.test/subpath" };
+        _before.ArrInstances[oldName] = config;
+        _after.ArrInstances[newName] = config;
+        var endpoint = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(RadarrSearchReceipt.CanonicalEndpoint(config.URI))));
+        var key = $"OTHER-ARR-SEARCH|{endpoint}|{command}|42";
+        var accepted = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 42, AcceptedId: 7, SubmittedAt: 1234);
+        var acceptedJson = JObject.Parse(JsonSerializer.Serialize(accepted));
+        acceptedJson["AdditionalEvidence"] = "untouched";
+        MaintenancePersistence.Write(_db, key, acceptedJson);
+
+        var uncertain = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 43);
+        var uncertainKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|43";
+        MaintenancePersistence.Write(_db, uncertainKey, uncertain);
+        var unrelatedKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|44";
+        var unrelated = accepted with { MediaId = 44, Instance = prefix + "-other" };
+        MaintenancePersistence.Write(_db, unrelatedKey, unrelated);
+
+        var renames = new JObject { [oldName] = newName };
+        if (interruptPublication)
+        {
+            Func<Task> save = () => InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db,
+                publish: () => throw new IOException("snapshot unavailable"));
+            await save.Should().ThrowAsync<IOException>();
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+        }
+        else await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+
+        var storedJson = MaintenancePersistence.Read<JObject>(_db, key);
+        acceptedJson["Instance"] = newName;
+        JToken.DeepEquals(storedJson, acceptedJson).Should().BeTrue();
+        async Task<OtherArrSearchReceipt.Hold?> ReadHold(string receiptKey) =>
+            JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>(await _db.MaintenanceState.AsNoTracking()
+                .Where(row => row.Key == receiptKey).Select(row => row.Data).SingleAsync());
+        (await ReadHold(uncertainKey)).Should().Be(uncertain);
+        (await ReadHold(unrelatedKey)).Should().Be(unrelated);
+
+        var resumed = await OtherArrSearchReceipt.SubmitAsync(_db, newName, config, command, 42,
+            () => throw new InvalidOperationException("Accepted work must not be sent again."), default);
+        resumed.Should().BeTrue();
+    }
+
     [Fact]
     public async Task ArrRename_ReachesEveryMappedTable()
     {

@@ -458,6 +458,7 @@ class ArrWorkerService : BackgroundService
     {
         var scans = new TorrentScanSchedule(Clock);
         var scannedConnectionRevision = _qbitManager.ConnectionRevision;
+        var torrentIssueResolvedForSearchOnly = false;
         while (!cancellationToken.IsCancellationRequested)
         {
             using var configuration = _config.BeginOperation(_context.InstanceName);
@@ -486,6 +487,7 @@ class ArrWorkerService : BackgroundService
             _runtimeMetrics.Torrent = new("Running", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Torrent.LastSuccess);
             try
             {
+                if (!_instanceConfig.SearchOnly) torrentIssueResolvedForSearchOnly = false;
                 if (!_instanceConfig.SearchOnly && !await _connectivityService.IsConnectedAsync(cycle.Token))
                 {
                     outcome = "waiting for connectivity";
@@ -500,6 +502,11 @@ class ArrWorkerService : BackgroundService
                 {
                     // RSS sync and refresh-download commands use the configured Arr only.
                     await RunPeriodicCommandsAsync(cycle.Token);
+                    if (!torrentIssueResolvedForSearchOnly)
+                    {
+                        await ObserveLoopAsync("torrent", true, cycle.Token, resolution: "Torrent processing disabled by search-only mode");
+                        torrentIssueResolvedForSearchOnly = true;
+                    }
                     processing.Dispose();
                     _consecutiveErrors = 0;
                     outcome = "search only";
@@ -569,6 +576,7 @@ class ArrWorkerService : BackgroundService
                 outcome = cycle.IsCancellationRequested ? "timed out" : "failed";
                 _runtimeMetrics.Torrent = new(cycle.IsCancellationRequested ? "Timed out" : "Error", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Torrent.LastSuccess);
                 _logger.LogError(ex, "Error processing torrents for {Instance}", _context.InstanceName);
+                torrentIssueResolvedForSearchOnly = false;
                 await ObserveLoopAsync("torrent", false, cancellationToken);
                 HandleProcessingError();
             }
@@ -766,7 +774,7 @@ class ArrWorkerService : BackgroundService
             _consecutiveSearchErrors, _backoffDelays[Math.Min(_consecutiveSearchErrors - 1, _backoffDelays.Count - 1)]);
     }
 
-    private Task ObserveLoopAsync(string loop, bool healthy, CancellationToken ct, Exception? error = null)
+    private Task ObserveLoopAsync(string loop, bool healthy, CancellationToken ct, Exception? error = null, string? resolution = null)
     {
         var reporter = _serviceProvider.GetService<IOperationalIssueReporter>();
         if (reporter == null) return Task.CompletedTask;
@@ -774,7 +782,9 @@ class ArrWorkerService : BackgroundService
             "This loop could not complete its work; the worker will retry with backoff.", "Inspect worker logs and Arr/client connectivity.", ArrInstance: _context.InstanceName, SubjectType: "loop", SubjectId: loop, Target: "processes");
         if (error != null)
             issue = issue.WithFailure(error, "Arr", loop).WithEvidence(DiagnosticText.Error(error));
-        return healthy ? reporter.ResolveAsync(issue, ct) : reporter.ReportAsync(issue, ct);
+        if (!healthy) return reporter.ReportAsync(issue, ct);
+        return resolution == null ? reporter.ResolveAsync(issue, ct)
+            : reporter.ResolveVerifiedAsync(issue, DateTime.UtcNow, resolution, ct);
     }
 
     private readonly Dictionary<string, (int Total, int Downloading, int Seeding, DateTimeOffset ObservedAt)> _torrentCounts = new(StringComparer.OrdinalIgnoreCase);

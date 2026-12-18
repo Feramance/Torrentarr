@@ -86,6 +86,50 @@ public class ActiveWorkerSearchTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SearchOnlyResolvesOnlyItsPreviousTorrentIssue(bool searchOnly)
+    {
+        var instance = new ArrInstanceConfig
+        {
+            Managed = true,
+            URI = "http://fixture",
+            Category = "movies",
+            SearchOnly = searchOnly,
+            RssSyncTimer = 0,
+            RefreshDownloadsTimer = 0
+        };
+        var reloader = new Mock<IConfigReloader>();
+        reloader.Setup(r => r.ReloadConfig()).Returns(true);
+        reloader.Setup(r => r.ResolveInstanceName(It.IsAny<string>(), It.IsAny<long>()))
+            .Returns((string name, long _) => name);
+        using var harness = new Harness(instance, sqlite: true, skipSync: false, reloader: reloader.Object, useIssueReporter: true);
+        var reporter = harness.Provider.GetRequiredService<IOperationalIssueReporter>();
+        foreach (var (arr, loop) in new[] { ("Radarr", "torrent"), ("Radarr", "search"), ("Sonarr", "torrent") })
+            await reporter.ReportAsync(new("worker." + loop, "system", "Cycle failed", "Impact", "Remediation",
+                ArrInstance: arr, SubjectType: "loop", SubjectId: loop, Target: "processes"));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        reloader.Setup(r => r.WaitForChangeAsync(0, It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()))
+            .Returns((long _, TimeSpan _, CancellationToken ct) =>
+            {
+                timeout.Cancel();
+                return Task.FromCanceled(ct);
+            });
+        var method = typeof(ArrWorkerService).GetMethod("RunTorrentLoopAsync",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        await ((Task)method.Invoke(harness.Worker, [timeout.Token])!).WaitAsync(TimeSpan.FromSeconds(10));
+        reloader.Verify(r => r.WaitForChangeAsync(0, It.IsAny<TimeSpan>(), It.IsAny<CancellationToken>()), Times.Once);
+
+        var issues = await harness.Db.OperationalIssues.AsNoTracking().ToListAsync();
+        issues.Should().HaveCount(3);
+        var torrentIssue = issues.Single(i => i.ArrInstance == "Radarr" && i.Code == "worker.torrent");
+        torrentIssue.ResolvedAt.HasValue.Should().Be(searchOnly);
+        torrentIssue.Resolution.Should().Be(searchOnly ? "Torrent processing disabled by search-only mode" : null);
+        issues.Where(i => i.ArrInstance != "Radarr" || i.Code != "worker.torrent").Should().OnlyContain(i => i.ResolvedAt == null);
+        harness.Metrics.Torrent.LastSuccess.Should().BeNull();
+    }
+
     [Fact]
     public async Task UnavailableTorrentCycle_WaitsWithoutAdvancingLastSuccess()
     {
@@ -642,7 +686,7 @@ public class ActiveWorkerSearchTests
         public ServiceProvider Provider { get; }
         public TorrentarrDbContext Db { get; }
         public ArrWorkerService Worker { get; }
-        public Harness(ArrInstanceConfig instance, bool sqlite = false, bool skipSync = true, IConfigReloader? reloader = null)
+        public Harness(ArrInstanceConfig instance, bool sqlite = false, bool skipSync = true, IConfigReloader? reloader = null, bool useIssueReporter = false)
         {
             var config = new TorrentarrConfig();
             config.ArrInstances["Radarr"] = instance;
@@ -661,6 +705,9 @@ public class ActiveWorkerSearchTests
             services.AddSingleton(new DatabaseRestartCoordinator());
             services.AddSingleton(Microsoft.Extensions.Logging.Abstractions.NullLogger<ArrSyncService>.Instance as Microsoft.Extensions.Logging.ILogger<ArrSyncService>);
             services.AddScoped<ArrSyncService>();
+            if (useIssueReporter)
+                services.AddSingleton<IOperationalIssueReporter>(sp => new OperationalIssueReporter(
+                    sp.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, config));
             Provider = services.BuildServiceProvider();
             Worker = CreateWorker(instance);
         }

@@ -882,6 +882,14 @@ public class SearchExecutor : ISearchExecutor
                     }
                     break;
 
+                case "lidarr" when _db.Database.CurrentTransaction != null:
+                    var updatedAlbums = await _db.Albums.Where(a => a.ArrId == candidate.ArrId && a.ArrInstance == instanceName)
+                        .ExecuteUpdateWithRetryAsync(setters => setters.SetProperty(a => a.Searched, true)
+                            .SetProperty(a => a.Upgrade, true), _logger, cancellationToken);
+                    if (updatedAlbums == 0 && candidate.Reason != "Retry")
+                        throw new IOException($"Search progress row is missing for {candidate.ArrId} on {instanceName}.");
+                    break;
+
                 case "lidarr":
                     var album = await _db.Albums
                         .FirstOrDefaultAsync(a => a.ArrId == candidate.ArrId && a.ArrInstance == instanceName, cancellationToken);
@@ -897,6 +905,15 @@ public class SearchExecutor : ISearchExecutor
 
                 case "readarr" when candidate.Type.Equals("Author", StringComparison.OrdinalIgnoreCase):
                     break; // An author replacement must not mark a book with the same numeric ID searched.
+
+                case "readarr" when _db.Database.CurrentTransaction != null:
+                    var updatedBooks = await _db.Books.Where(b => b.ArrId == candidate.ArrId && b.ArrInstance == instanceName)
+                        .ExecuteUpdateWithRetryAsync(setters => setters.SetProperty(b => b.Searched, true)
+                            .SetProperty(b => b.Upgrade, true), _logger, cancellationToken);
+                    if (updatedBooks == 0 && candidate.Reason != "Retry")
+                        throw new IOException($"Search progress row is missing for {candidate.ArrId} on {instanceName}.");
+                    break;
+
                 case "readarr":
                     var book = await _db.Books
                         .FirstOrDefaultAsync(b => b.ArrId == candidate.ArrId && b.ArrInstance == instanceName, cancellationToken);

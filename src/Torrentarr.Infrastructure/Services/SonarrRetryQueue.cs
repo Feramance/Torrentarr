@@ -90,8 +90,8 @@ public static class SonarrRetryQueue
                     else
                         retry.CandidatesJson = JsonSerializer.Serialize((result.RetryCandidates ?? candidates)
                             .Where(c => !result.SearchedIds.Contains(c.ArrId)));
-                    await db.SaveChangesAsync(ct);
-                    await searchHolds.ReleaseRecordedAsync(db, logger);
+                    await searchHolds.CommitProgressAsync(db, ct);
+                    await searchHolds.ReleaseRecordedSonarrHoldsAsync(db, logger);
                     completed = result.LoopCompleted;
                     capacityUnavailable = result.CapacityUnavailable;
                     logger.LogDebug("Replacement retry result: commandsAccepted={Accepted}; itemsSearched={Items}; completed={Completed}; budgetExhausted={BudgetExhausted}; onlyRetryResolutionFailed={ResolutionOnly}",
@@ -112,8 +112,18 @@ public static class SonarrRetryQueue
                 {
                     if (issues != null)
                     {
-                        await issues.ResolveAsync(Issue(retry), ct);
-                        await issues.ResolveAsync(ScopeIssue(retry), ct);
+                        var issue = Issue(retry);
+                        var scopeIssue = ScopeIssue(retry);
+                        if (!string.IsNullOrEmpty(retry.ActionId))
+                        {
+                            await issues.ResolveAsync(issue, ct);
+                            await issues.ResolveAsync(scopeIssue with { SubjectType = "torrent" }, ct);
+                        }
+                        await issues.ResolveAsync(scopeIssue, ct);
+                        // Older failures were keyed by torrent, not action. A sibling may still need recovery.
+                        if (!await db.SonarrSearchRetries.AnyAsync(row => row.ArrInstance == retry.ArrInstance
+                            && row.DownloadId == retry.DownloadId, ct))
+                            await issues.ResolveAsync(issue with { SubjectType = "torrent", SubjectId = retry.DownloadId }, ct);
                     }
                 }
                 else

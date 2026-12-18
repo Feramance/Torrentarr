@@ -182,12 +182,13 @@ public sealed class SonarrSearchExecutionTests : IDisposable
 
         var executor = new Mock<ISearchExecutor>();
         List<int> attempts = [];
+        var firstCanRecover = false;
         executor.Setup(e => e.ExecuteSearchesAsync("Sonarr-test", It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((string _, IEnumerable<SearchCandidate> candidates, CancellationToken _) =>
             {
                 var id = candidates.Single().ArrId;
                 attempts.Add(id);
-                return id == 1
+                return id == 1 && !firstCanRecover
                     ? new SearchResult { CandidateRejected = rejected, Errors = ["command refused"] }
                     : new SearchResult { LoopCompleted = true };
             });
@@ -207,8 +208,24 @@ public sealed class SonarrSearchExecutionTests : IDisposable
         issues.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement" && issue.SubjectId == "ABC/a"), It.IsAny<CancellationToken>()), Times.Once);
         issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement" && issue.SubjectId == "ABC/b"), It.IsAny<CancellationToken>()), Times.Once);
         issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.SubjectId == "ABC/a"), It.IsAny<CancellationToken>()), Times.Never);
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement-scope"
+            && issue.SubjectType == "torrent" && issue.SubjectId == "ABC/b"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement"
+            && issue.SubjectType == "torrent" && issue.SubjectId == "ABC"), It.IsAny<CancellationToken>()), Times.Never);
         await SonarrRetryQueue.ExecuteAsync(_db, executor.Object, "Sonarr-test", NullLogger.Instance, default, _arr, issues.Object);
         attempts.Should().Equal(1, 2);
+
+        var first = await _db.SonarrSearchRetries.SingleAsync();
+        first.RetryAfterUnixSeconds = null;
+        await _db.SaveChangesAsync();
+        firstCanRecover = true;
+        await SonarrRetryQueue.ExecuteAsync(_db, executor.Object, "Sonarr-test", NullLogger.Instance, default, _arr, issues.Object);
+        attempts.Should().Equal(1, 2, 1);
+        _db.SonarrSearchRetries.Should().BeEmpty();
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement-scope"
+            && issue.SubjectType == "torrent" && issue.SubjectId == "ABC/a"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.replacement"
+            && issue.SubjectType == "torrent" && issue.SubjectId == "ABC"), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]

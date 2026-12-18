@@ -13,6 +13,8 @@ namespace Torrentarr.Infrastructure.Services;
 
 public static class InstanceRenamePersistence
 {
+    private const string OtherArrSearchPattern = "OTHER-ARR-SEARCH|*";
+
     internal sealed record StateMove(string Table, string Column, string Source, string Destination, List<long> Rows);
     internal sealed record DirectoryMove(string Source, string Destination);
     internal sealed record Journal(string OldDigest, string NewDigest, List<StateMove> State, List<DirectoryMove> Directories, string? DatabasePath = null);
@@ -102,9 +104,12 @@ public static class InstanceRenamePersistence
                     state.Add(new("torrentarr_maintenance_state", "Key", rename.Name, destination,
                         await StateRowsAsync(connection, transaction, rename.Name, ct, RequestProviderEvidence.Kind)));
                     state.Add(new("torrentarr_maintenance_state", "ImportPlanInstance", rename.Name, destination,
-                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "|import-plan", "$.Instance", ct)));
+                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "*|import-plan", "$.Instance", ct)));
                     state.Add(new("torrentarr_maintenance_state", "StalledQueueInstance", rename.Name, destination,
-                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "|stalled-queue", "$.Arr", ct)));
+                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "*|stalled-queue", "$.Arr", ct)));
+                    // The receipt key binds the original endpoint; only its section owner changes.
+                    state.Add(new("torrentarr_maintenance_state", "OtherArrSearchInstance", rename.Name, destination,
+                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, OtherArrSearchPattern, "$.Instance", ct, acceptedOnly: true)));
                 }
                 if (client != null)
                 {
@@ -247,14 +252,18 @@ public static class InstanceRenamePersistence
     }
 
     private static async Task<List<long>> ReceiptInstanceRowsAsync(DbConnection connection, DbTransaction transaction, string instance,
-        string suffix, string field, CancellationToken ct)
+        string pattern, string field, CancellationToken ct, bool acceptedOnly = false)
     {
         await using var command = connection.CreateCommand(); command.Transaction = transaction;
         command.CommandText = """
-            SELECT rowid FROM torrentarr_maintenance_state WHERE substr(Key, -length($suffix)) = $suffix
-                AND CASE WHEN json_valid(Data) THEN json_extract(Data, $field) END = $instance COLLATE NOCASE
+            SELECT rowid FROM torrentarr_maintenance_state WHERE Key GLOB $pattern
+                AND CASE WHEN json_valid(Data) THEN
+                    json_extract(Data, $field) = $instance COLLATE NOCASE
+                    AND (NOT $acceptedOnly OR (json_type(Data, '$.AcceptedId') = 'integer' AND json_extract(Data, '$.AcceptedId') > 0))
+                END
             """;
-        Add(command, "$suffix", suffix);
+        Add(command, "$pattern", pattern);
+        Add(command, "$acceptedOnly", acceptedOnly);
         Add(command, "$field", field);
         Add(command, "$instance", instance);
         var rows = new List<long>();
@@ -267,19 +276,28 @@ public static class InstanceRenamePersistence
     {
         foreach (var move in journal.State)
         {
-            if (move.Table == "torrentarr_maintenance_state" && move.Column is "ImportPlanInstance" or "StalledQueueInstance")
+            if (move.Table == "torrentarr_maintenance_state" && move.Column is "ImportPlanInstance" or "StalledQueueInstance" or "OtherArrSearchInstance")
             {
-                var (suffix, field) = move.Column == "ImportPlanInstance" ? ("|import-plan", "$.Instance") : ("|stalled-queue", "$.Arr");
+                var (pattern, field, acceptedOnly) = move.Column switch
+                {
+                    "ImportPlanInstance" => ("*|import-plan", "$.Instance", false),
+                    "StalledQueueInstance" => ("*|stalled-queue", "$.Arr", false),
+                    _ => (OtherArrSearchPattern, "$.Instance", true)
+                };
                 foreach (var row in move.Rows)
                 {
                     await using var command = connection.CreateCommand(); command.Transaction = transaction;
                     command.CommandText = """
                         UPDATE torrentarr_maintenance_state SET Data=json_set(Data, $field, $destination)
-                        WHERE rowid=$row AND substr(Key, -length($suffix)) = $suffix
-                            AND json_extract(Data, $field) COLLATE NOCASE IN ($source, $destination)
+                        WHERE rowid=$row AND Key GLOB $pattern
+                            AND CASE WHEN json_valid(Data) THEN
+                                json_extract(Data, $field) COLLATE NOCASE IN ($source, $destination)
+                                AND (NOT $acceptedOnly OR (json_type(Data, '$.AcceptedId') = 'integer' AND json_extract(Data, '$.AcceptedId') > 0))
+                            END
                         """;
                     Add(command, "$source", move.Source); Add(command, "$destination", move.Destination);
-                    Add(command, "$suffix", suffix); Add(command, "$field", field); Add(command, "$row", row);
+                    Add(command, "$pattern", pattern); Add(command, "$acceptedOnly", acceptedOnly);
+                    Add(command, "$field", field); Add(command, "$row", row);
                     if (await command.ExecuteNonQueryAsync(ct) != 1)
                         throw new InvalidOperationException("Saved Arr action owner changed during rename recovery.");
                 }

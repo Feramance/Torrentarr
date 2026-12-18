@@ -17,7 +17,7 @@ public static class RadarrSearchReceipt
     private const string MarkerPrefix = "Torrentarr/";
     public sealed record Hold(Guid Id, string Instance, int MovieId);
 
-    private sealed record Claim(string Marker, int? AcceptedId = null, long? SubmittedAt = null);
+    private sealed record Claim(string Marker, int? AcceptedId = null, long? SubmittedAt = null, string? ReplacementAction = null);
 
     private static async Task<List<(Hold Hold, string Key, string Data, bool Confirmed)>> ReadHoldsAsync(TorrentarrDbContext db)
     {
@@ -90,6 +90,7 @@ public static class RadarrSearchReceipt
     internal static async Task<bool> SubmitAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig config,
         RadarrClient client, int movieId, CancellationToken ct)
     {
+        var replacementAction = SonarrSearchHolds.RetryCompletion.Subject;
         var canonicalUri = CanonicalEndpoint(config.URI);
         var canonicalHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonicalUri)));
         var key = MaintenancePersistence.Key(instance, $"V2-{canonicalHash}:{movieId}", Kind);
@@ -129,7 +130,7 @@ public static class RadarrSearchReceipt
                     || row.Key.EndsWith(canonicalLegacySuffix)), ct))
                 throw new RadarrSearchSubmissionUnknownException(previouslyHeld: true);
 
-            var candidate = JsonConvert.SerializeObject(new Claim(RadarrClient.NewSearchReceipt()));
+            var candidate = JsonConvert.SerializeObject(new Claim(RadarrClient.NewSearchReceipt(), ReplacementAction: replacementAction));
             ownsNewClaim = await SqliteWriteRetry.RunAsync(db, "claim Radarr search",
                 token => db.Database.ExecuteSqlInterpolatedAsync(
                     $"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {candidate}) ON CONFLICT(Key) DO NOTHING", token), ct) == 1;
@@ -139,11 +140,11 @@ public static class RadarrSearchReceipt
         Claim? claim;
         try { claim = stored == null ? null : JsonConvert.DeserializeObject<Claim>(stored); }
         catch (JsonException) { throw new RadarrSearchSubmissionUnknownException(previouslyHeld: true); }
-        if (claim == null || string.IsNullOrEmpty(claim.Marker))
+        if (claim == null || string.IsNullOrEmpty(claim.Marker) || claim.ReplacementAction != replacementAction)
             throw new RadarrSearchSubmissionUnknownException(previouslyHeld: !ownsNewClaim);
 
         void FinishAfterProgress(string expected) =>
-            ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.FinishClaimAsync(db, key, expected, null));
+            ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.RemoveAcceptedSearchReceiptAsync(db, key, expected));
 
         if (!ownsNewClaim) ArrActivityTracking.RecordSearchRecovery();
 

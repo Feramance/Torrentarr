@@ -137,14 +137,26 @@ public static class SonarrSearchHolds
         internal static string? Subject => Current.Value?._subject;
         internal static void Defer(Func<Task> receipt) => Current.Value?._receipts.Add(receipt);
         internal static void Defer(Admission admission) => Current.Value?._accepted.Add(admission);
-        internal async Task ReleaseRecordedAsync(TorrentarrDbContext db, ILogger logger)
+        internal async Task CommitProgressAsync(TorrentarrDbContext db, CancellationToken ct)
+        {
+            if (_receipts.Count == 0)
+            {
+                await db.SaveChangesAsync(ct);
+                return;
+            }
+
+            // These receipts are positive acceptance evidence. The queue's consumed work
+            // and its receipt must survive together or be removed together.
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            await db.SaveChangesAsync(acceptAllChangesOnSuccess: false, ct);
+            foreach (var receipt in _receipts) await receipt();
+            await transaction.CommitAsync(ct);
+            db.ChangeTracker.AcceptAllChanges();
+        }
+
+        internal async Task ReleaseRecordedSonarrHoldsAsync(TorrentarrDbContext db, ILogger logger)
         {
             foreach (var admission in _accepted) await TryReleaseAsync(db, admission, logger);
-            foreach (var receipt in _receipts)
-            {
-                try { await receipt(); }
-                catch (Exception ex) { logger.LogWarning(ex, "Saved replacement; accepted search receipt cleanup is pending"); }
-            }
         }
         public void Dispose() => Current.Value = _previous;
     }
