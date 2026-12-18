@@ -118,7 +118,7 @@ public class WorkerSetupTests
     [Fact]
     public void CachePruningPreservesUnrelatedFoldersAndExpiresMissingImportPaths()
     {
-        var root = Directory.CreateTempSubdirectory("torrentarr-import-path-");
+        var root = Directory.CreateDirectory(Path.Combine(TestPaths.TempPath, $"torrentarr-import-path-{Guid.NewGuid():N}"));
         try
         {
             var empty = Directory.CreateDirectory(Path.Combine(root.FullName, "unrelated", "empty"));
