@@ -439,10 +439,6 @@
           },
           "severity": {
             "type": "string"
-          },
-          "torrentHashes": {
-            "additionalProperties": true,
-            "type": "object"
           }
         },
         "type": "object"

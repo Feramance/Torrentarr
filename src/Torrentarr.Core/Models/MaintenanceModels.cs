@@ -38,6 +38,11 @@ public enum MaintenanceActionKind
 
 public sealed class MaintenanceAction
 {
+    [Newtonsoft.Json.JsonIgnore]
+    [JsonIgnore]
+    public string? ReviewedOrphanIdentity { get; init; }
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public IReadOnlyList<RecycleFileSnapshot> ReviewedRecycleFiles { get; init; } = [];
     public string Id { get; init; } = Guid.NewGuid().ToString("N");
     public MaintenanceActionKind Kind { get; init; }
     public MaintenanceOperation Operation { get; set; }
@@ -294,7 +299,11 @@ public sealed class CleanupClientStatus
     public List<string> Notices { get; init; } = [];
 }
 
-public sealed record RecycleFileSnapshot(string Path, long Bytes, long LastWriteTicks);
+public sealed record RecycleFileSnapshot(string Path, long Bytes, long LastWriteTicks)
+{
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public string? ReviewedIdentity { get; init; }
+}
 
 public sealed record TorrentAutomationIssue(string ClientInstanceId, string TorrentHash, string TorrentName, string Reason, long AddedOn)
 {

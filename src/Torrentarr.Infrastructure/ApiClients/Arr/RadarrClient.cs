@@ -1,4 +1,8 @@
+using System.Net;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Infrastructure.Services;
 using RestSharp;
 
 namespace Torrentarr.Infrastructure.ApiClients.Arr;
@@ -73,21 +77,66 @@ public partial class RadarrClient : IArrActivityClient
     /// <summary>
     /// Trigger movie search
     /// </summary>
-    public async Task<bool> SearchMovieAsync(int movieId, CancellationToken ct = default)
+    public Task<bool> SearchMovieAsync(int movieId, CancellationToken ct = default) =>
+        SearchMovieAsync(movieId, NewSearchReceipt(), reconcileOnly: false, accepted: null, ct);
+
+    internal static string NewSearchReceipt() => $"Torrentarr/{Guid.NewGuid():N}";
+
+    internal async Task<bool> SearchMovieAsync(int movieId, string receipt, bool reconcileOnly,
+        Func<int, long?, Task>? accepted, CancellationToken ct)
     {
-        var request = new RestRequest("/api/v3/command", Method.Post);
-        AddApiKeyHeader(request);
-
-        var command = new
+        async Task<bool> ConfirmAsync(int commandId, long? queuedAt = null)
         {
-            name = "MoviesSearch",
-            movieIds = new[] { movieId }
-        };
+            if (accepted != null) await accepted(commandId, queuedAt);
+            return true;
+        }
 
-        request.AddJsonBody(command);
+        if (!reconcileOnly)
+        {
+            var request = new RestRequest("/api/v3/command", Method.Post);
+            AddApiKeyHeader(request);
+            request.AddJsonBody(new { name = "MoviesSearch", movieIds = new[] { movieId } });
+            // Radarr retains this header as clientUserAgent on its command resource.
+            request.AddHeader("UserAgent", receipt);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
+            var response = await ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
+            if (response.IsSuccessful)
+            {
+                var commandId = 0;
+                try
+                {
+                    if (JObject.Parse(response.Content ?? "{}")["id"] is JValue { Type: JTokenType.Integer or JTokenType.String } id)
+                        int.TryParse(id.Value?.ToString(), out commandId);
+                }
+                catch (JsonException) { }
+                return await ConfirmAsync(commandId);
+            }
+
+            if ((int)response.StatusCode is >= 400 and < 500 && response.StatusCode != HttpStatusCode.RequestTimeout)
+                return false;
+            ct.ThrowIfCancellationRequested();
+        }
+
+        CommandStatus? found = null;
+        using var reconciliation = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        reconciliation.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            var matches = (await GetCommandsAsync(reconciliation.Token))
+                .Where(candidate => candidate.ClientUserAgent == receipt).Take(2).ToArray();
+            if (matches is [var match] && match.Id > 0
+                && string.Equals(match.Name, "MoviesSearch", StringComparison.OrdinalIgnoreCase)
+                && match.Body is JObject body && body["movieIds"] is JArray { Count: 1 } ids
+                && ids[0]?.Type == JTokenType.Integer && ids[0]!.Value<int>() == movieId)
+                found = match;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            // Unreadable inventory cannot prove whether Radarr accepted the search.
+        }
+        ct.ThrowIfCancellationRequested();
+        if (found != null) return await ConfirmAsync(found.Id, found.Queued?.ToUnixTimeSeconds());
+        throw new RadarrSearchSubmissionUnknownException(reconcileOnly);
     }
 
     /// <summary>
@@ -669,6 +718,12 @@ public class CommandResponse
     public DateTime? Ended { get; set; }
 }
 
+internal sealed class RadarrSearchSubmissionUnknownException(bool previouslyHeld = false) : IOException(
+    "Radarr search may have been accepted. Verify Radarr command history before starting a manual search; automatic retries are held while acceptance is unknown.")
+{
+    internal bool PreviouslyHeld { get; } = previouslyHeld;
+}
+
 public class CommandStatus
 {
     [JsonProperty("id")]
@@ -679,6 +734,15 @@ public class CommandStatus
 
     [JsonProperty("status")]
     public string Status { get; set; } = "";
+
+    [JsonProperty("queued")]
+    public DateTimeOffset? Queued { get; set; }
+
+    [JsonProperty("clientUserAgent")]
+    public string? ClientUserAgent { get; set; }
+
+    [JsonProperty("body")]
+    public JToken? Body { get; set; }
 }
 
 public class SystemInfo

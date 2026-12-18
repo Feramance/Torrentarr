@@ -1,3 +1,4 @@
+using System.Net;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
 using Torrentarr.Core.Configuration;
@@ -67,13 +68,95 @@ public class UpdateServiceTests
         service.AssetsForChannel("stable")!.WorkerUrl.Should().EndWith("/2.0.0/worker");
     }
 
-    private sealed class DownloadHandler(Action<Uri> observe) : HttpMessageHandler
+    [Theory]
+    [InlineData("missing-host")]
+    [InlineData("wrong-worker-platform")]
+    [InlineData("missing-worker-url")]
+    [InlineData("blank-host-url")]
+    public void MetadataOnlyOffersACompletePlatformPairAndRecoversAfterRefresh(string scenario)
+    {
+        var config = new TorrentarrConfig();
+        var service = new UpdateService(NullLogger<UpdateService>.Instance, config);
+        var platform = OperatingSystem.IsWindows() ? System.Runtime.InteropServices.OSPlatform.Windows
+            : OperatingSystem.IsMacOS() ? System.Runtime.InteropServices.OSPlatform.OSX : System.Runtime.InteropServices.OSPlatform.Linux;
+        var pattern = UpdateService.GetAssetPattern(platform, System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture);
+        var workerPattern = pattern.Replace("macos-", "osx-");
+        var wrongWorkerPattern = workerPattern.EndsWith("-arm64")
+            ? workerPattern.Replace("-arm64", "-x64") : workerPattern.Replace("-x64", "-arm64");
+
+        config.Settings.AutoUpdateChannel = "latest";
+        service.ApplyReleaseMetadata(Release("1.0.0"), "0.0.0", pattern, "latest", allowBinary: true);
+        service.AssetsForChannel("latest").Should().NotBeNull();
+
+        config.Settings.AutoUpdateChannel = "stable";
+        service.ApplyReleaseMetadata(Release("2.0.0", scenario), "0.0.0", pattern, "stable", allowBinary: true);
+        var incomplete = System.Text.Json.JsonSerializer.SerializeToElement(service.BuildMetaResponse());
+        incomplete.GetProperty("latest_version").GetString().Should().Be("2.0.0");
+        incomplete.GetProperty("update_available").GetBoolean().Should().BeTrue();
+        incomplete.GetProperty("binary_download_url").GetString().Should().BeNull();
+        incomplete.GetProperty("worker_download_url").GetString().Should().BeNull();
+        incomplete.GetProperty("binary_download_error").GetString().Should().Contain(pattern);
+        service.AssetsForChannel("latest").Should().BeNull();
+        service.AssetsForChannel("stable").Should().BeNull();
+
+        service.ApplyReleaseMetadata(Release("2.0.0"), "0.0.0", pattern, "stable", allowBinary: true);
+        var recovered = System.Text.Json.JsonSerializer.SerializeToElement(service.BuildMetaResponse());
+        recovered.GetProperty("binary_download_url").GetString().Should().Be("https://example.test/2.0.0/host");
+        recovered.GetProperty("worker_download_url").GetString().Should().Be("https://example.test/2.0.0/worker");
+        recovered.GetProperty("binary_download_error").GetString().Should().BeNull();
+
+        Newtonsoft.Json.Linq.JObject Release(string version, string? failure = null)
+        {
+            var assets = new Newtonsoft.Json.Linq.JArray();
+            if (failure != "missing-host")
+                assets.Add(new Newtonsoft.Json.Linq.JObject
+                {
+                    ["name"] = "torrentarr-" + pattern,
+                    ["browser_download_url"] = failure == "blank-host-url" ? " " : $"https://example.test/{version}/host"
+                });
+            assets.Add(new Newtonsoft.Json.Linq.JObject
+            {
+                ["name"] = "torrentarr-workers-" + (failure == "wrong-worker-platform" ? wrongWorkerPattern : workerPattern),
+                ["browser_download_url"] = failure == "missing-worker-url" ? null : $"https://example.test/{version}/worker"
+            });
+            return new() { ["tag_name"] = version, ["assets"] = assets };
+        }
+    }
+
+    [Fact]
+    public async Task FailedWorkerDownloadDoesNotReturnAnInstallablePairAndCanRetry()
+    {
+        var assets = new UpdateService.ReleaseAssets("stable", "https://example.test/host", "host.zip", null,
+            "https://example.test/worker", "worker");
+        var workerRequests = 0;
+        using var http = new HttpClient(new DownloadHandler(_ => { }, uri =>
+            uri.AbsolutePath == "/worker" && ++workerRequests == 1 ? HttpStatusCode.ServiceUnavailable : HttpStatusCode.OK));
+        var directory = Directory.CreateTempSubdirectory("torrentarr-update-retry-");
+        try
+        {
+            var first = directory.CreateSubdirectory("first").FullName;
+            var retry = directory.CreateSubdirectory("retry").FullName;
+
+            var failed = await FluentActions.Awaiting(() => UpdateService.DownloadReleaseAssetsAsync(http, assets, first))
+                .Should().ThrowAsync<HttpRequestException>();
+            failed.Which.StatusCode.Should().Be(HttpStatusCode.ServiceUnavailable);
+            File.Exists(Path.Combine(first, "worker")).Should().BeFalse();
+
+            var (host, worker) = await UpdateService.DownloadReleaseAssetsAsync(http, assets, retry);
+            workerRequests.Should().Be(2);
+            (await File.ReadAllTextAsync(host)).Should().Be("/host");
+            (await File.ReadAllTextAsync(worker)).Should().Be("/worker");
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    private sealed class DownloadHandler(Action<Uri> observe, Func<Uri, HttpStatusCode>? status = null) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var uri = request.RequestUri!;
             observe(uri);
-            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent(uri.AbsolutePath) });
+            return Task.FromResult(new HttpResponseMessage(status?.Invoke(uri) ?? HttpStatusCode.OK) { Content = new StringContent(uri.AbsolutePath) });
         }
     }
 
@@ -138,19 +221,187 @@ public class UpdateServiceTests
     public void WindowsUpdate_UsesInstalledHostNameAndWaitsForPid()
     {
         var dir = Path.Combine(Path.GetTempPath(), $"torrentarr-windows-update-test-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(dir);
+        var extract = Path.Combine(dir, "download");
+        Directory.CreateDirectory(extract);
         try
         {
-            File.WriteAllText(Path.Combine(dir, "torrentarr-windows-x64.exe"), "host");
-            File.WriteAllText(Path.Combine(dir, "torrentarr-workers-windows-x64.exe"), "worker");
-            var script = UpdateService.PrepareWindowsUpdateScript(Path.Combine(dir, "custom.exe"), dir, dir, 12345, [6789]);
-            File.Exists(Path.Combine(dir, "custom.exe")).Should().BeFalse();
+            var host = Path.Combine(dir, "custom.exe");
+            File.WriteAllText(host, "old host");
+            File.WriteAllText(Path.Combine(extract, "torrentarr-windows-x64.exe"), "host");
+            File.WriteAllText(Path.Combine(extract, "torrentarr-workers-windows-x64.exe"), "worker");
+            var script = UpdateService.PrepareWindowsUpdateScript(host, dir, extract, 12345, 6789, Path.Combine(dir, "result.json"));
+            File.ReadAllText(host).Should().Be("old host");
             Directory.GetFiles(dir, "custom.exe.new-*").Should().ContainSingle();
-            File.Exists(Path.Combine(dir, "torrentarr-workers-windows-x64.exe")).Should().BeTrue();
-            script.Should().Contain("Get-Process -Id 6789,12345").And.Contain("$process.WaitForExit()");
+            File.Exists(Path.Combine(extract, "torrentarr-workers-windows-x64.exe")).Should().BeTrue();
+            script.Should().Contain("Get-Process -Id 12345").And.Contain("$process.WaitForExit()").And.Contain("Ticks -eq 6789");
             script.Should().Contain("LastResult='error'").And.Contain("$result.LastResult = 'success'");
         }
         finally { Directory.Delete(dir, true); }
+    }
+
+    [Theory]
+    [InlineData("worker-replaced")]
+    [InlineData("completed")]
+    [InlineData("startup-won")]
+    [InlineData("lock-contended")]
+    [InlineData("truncated-staging")]
+    public async Task WindowsUpdate_RealHelperAndStartupUseTheSameJournal(string outcome)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var dir = Directory.CreateTempSubdirectory("torrentarr-windows-update-");
+        var extract = dir.CreateSubdirectory("download");
+        var host = Path.Combine(dir.FullName, "custom host.exe");
+        var worker = Path.Combine(dir.FullName, "custom worker.exe");
+        var checkpoint = Path.Combine(dir.FullName, "worker-replaced");
+        var result = Path.Combine(dir.FullName, "result.json");
+        try
+        {
+            File.WriteAllText(host, "old host");
+            File.WriteAllText(worker, "old worker");
+            File.WriteAllText(Path.Combine(extract.FullName, "torrentarr-windows-x64.exe"), "new host");
+            File.WriteAllText(Path.Combine(extract.FullName, "torrentarr-workers-windows-x64.exe"), "new worker");
+            var script = UpdateService.PrepareWindowsUpdateScript(host, dir.FullName, extract.FullName, int.MaxValue, 0,
+                result, configuredWorker: worker);
+            // Fixtures are not executable; suppress relaunch but leave all real swaps and journal operations intact.
+            script = System.Text.RegularExpressions.Regex.Replace(script, @"(?m)^[ \t]*if \(\$claimed\) \{ Start-Process [^\r\n]*", "");
+            if (outcome == "startup-won") UpdateService.RecoverUpdateOnStartup(host, worker, result);
+            if (outcome == "truncated-staging")
+                File.WriteAllText(Directory.GetFiles(dir.FullName, "custom worker.exe.new-*").Single(), "short");
+            using var busyGate = outcome == "lock-contended"
+                ? new FileStream(host + ".update-lock", FileMode.Open, FileAccess.Read, FileShare.None)
+                : null;
+            if (busyGate != null)
+            {
+                const string wait = "$wait = [Diagnostics.Stopwatch]::StartNew()";
+                script.Should().Contain(wait);
+                var signal = checkpoint.Replace("'", "''", StringComparison.Ordinal);
+                script = script.Replace(wait, $"[IO.File]::WriteAllText('{signal}', 'ready'); " + wait, StringComparison.Ordinal);
+            }
+            if (outcome == "worker-replaced")
+            {
+                const string swap = "[Torrentarr.UpdateFiles]::Install($target.Staged, $target.Destination)";
+                script.Should().Contain(swap);
+                var signal = checkpoint.Replace("'", "''", StringComparison.Ordinal);
+                script = script.Replace(swap, swap + $"\n[IO.File]::WriteAllText('{signal}', 'ready'); Start-Sleep -Seconds 90", StringComparison.Ordinal);
+            }
+            var encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
+            using var helper = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = "powershell.exe",
+                ArgumentList = { "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded },
+                UseShellExecute = false,
+                CreateNoWindow = true
+            }) ?? throw new InvalidOperationException("Unable to start the fixture’s Windows update helper.");
+            try
+            {
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                if (busyGate != null)
+                {
+                    while (!File.Exists(checkpoint) && !helper.HasExited)
+                        await Task.Delay(20, deadline.Token);
+                    File.Exists(checkpoint).Should().BeTrue();
+                    await Task.Delay(300, deadline.Token);
+                    busyGate.Dispose();
+                }
+                if (outcome == "worker-replaced")
+                {
+                    while (!File.Exists(checkpoint) && !helper.HasExited)
+                        await Task.Delay(20, deadline.Token);
+                    var error = File.Exists(result) ? File.ReadAllText(result) : null;
+                    File.Exists(checkpoint).Should().BeTrue("the real Worker must have been installed: {0}", error);
+                    File.ReadAllText(host).Should().Be("old host");
+                    File.ReadAllText(worker).Should().Be("new worker");
+                    File.Exists(host + ".update-pending").Should().BeTrue();
+                    FluentActions.Invoking(() => UpdateService.RecoverUpdateOnStartup(host, worker, result)).Should().Throw<IOException>();
+                    helper.Kill(entireProcessTree: true);
+                }
+                await helper.WaitForExitAsync(deadline.Token);
+            }
+            finally
+            {
+                if (!helper.HasExited) { helper.Kill(entireProcessTree: true); await helper.WaitForExitAsync(); }
+            }
+
+            if (outcome == "worker-replaced")
+            {
+                File.Exists(result).Should().BeFalse();
+                // Forced termination can signal exit before Windows releases the helper's file handle.
+                using var releaseDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                while (true)
+                {
+                    try
+                    {
+                        using var gate = new FileStream(host + ".update-lock", FileMode.Open, FileAccess.Read, FileShare.None);
+                        break;
+                    }
+                    catch (IOException ex) when (ex.HResult == unchecked((int)0x80070020)) // Sharing violation
+                    {
+                        await Task.Delay(20, releaseDeadline.Token);
+                    }
+                }
+            }
+            if (outcome == "truncated-staging")
+            {
+                File.ReadAllText(host).Should().Be("old host");
+                File.ReadAllText(worker).Should().Be("old worker");
+                File.ReadAllText(result).Should().Contain("A staged executable no longer matches");
+            }
+            UpdateService.RecoverUpdateOnStartup(host, worker, result);
+            UpdateService.RecoverUpdateOnStartup(host, worker, result);
+            using var status = System.Text.Json.JsonDocument.Parse(File.ReadAllText(result));
+            var installed = outcome is "completed" or "lock-contended";
+            status.RootElement.GetProperty("LastResult").GetString()
+                .Should().Be(installed ? "success" : "error", status.RootElement.ToString());
+            File.ReadAllText(host).Should().Be(installed ? "new host" : "old host");
+            File.ReadAllText(worker).Should().Be(installed ? "new worker" : "old worker");
+            File.Exists(host + ".update-pending").Should().BeFalse();
+            Directory.GetFiles(dir.FullName, "*.bak-*").Should().BeEmpty();
+            Directory.GetFiles(dir.FullName, "*.new-*").Should().BeEmpty();
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void UnixStartup_RejectsHeldInstallGateBeforeJournalPublication()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var dir = Directory.CreateTempSubdirectory("torrentarr-update-gate-");
+        try
+        {
+            var host = Path.Combine(dir.FullName, "torrentarr");
+            var gatePath = host + ".update-lock";
+            UpdateService.RecoverUpdateOnStartup(host);
+            File.Exists(gatePath).Should().BeFalse("ordinary startup does not need a writable install directory");
+
+            using (new FileStream(gatePath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            {
+                File.Exists(host + ".update-pending").Should().BeFalse();
+                FluentActions.Invoking(() => UpdateService.RecoverUpdateOnStartup(host)).Should().Throw<IOException>();
+            }
+
+            File.SetUnixFileMode(gatePath, UnixFileMode.UserRead);
+            UpdateService.RecoverUpdateOnStartup(host);
+            File.GetUnixFileMode(gatePath).Should().Be(UnixFileMode.UserRead);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task UnixUpdateChild_WaitAfterInstallingWorker()
+    {
+        var fixture = Environment.GetEnvironmentVariable("TORRENTARR_NATIVE_UPDATER_FIXTURE");
+        if (string.IsNullOrEmpty(fixture) || OperatingSystem.IsWindows()) return;
+
+        await UpdateService.ApplyUnixUpdateAsync(Path.Combine(fixture, "torrentarr"), fixture,
+            Path.Combine(fixture, "update-download"), Path.Combine(fixture, "torrentarr-worker"), () =>
+            {
+                var ready = Path.Combine(fixture, "updater-ready");
+                File.WriteAllText(ready + ".tmp", Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                File.Move(ready + ".tmp", ready);
+                // The smoke script kills this child at the real rename boundary.
+                Thread.Sleep(TimeSpan.FromSeconds(60));
+                throw new TimeoutException("The updater fixture was not interrupted.");
+            });
     }
 
     [Fact]
@@ -197,20 +448,126 @@ public class UpdateServiceTests
         try
         {
             File.WriteAllText(worker, "old worker");
-            Directory.CreateDirectory(host); // Force replacement to fail after staging both downloads.
+            File.WriteAllText(host, "old host");
             File.WriteAllText(Path.Combine(extracted, "torrentarr-linux-x64"), "new host");
             File.WriteAllText(Path.Combine(extracted, "torrentarr-workers-linux-x64"), "new worker");
-            await FluentActions.Awaiting(() => UpdateService.ApplyUnixUpdateAsync(host, dir, extracted, worker)).Should().ThrowAsync<IOException>();
+            await FluentActions.Awaiting(() => UpdateService.ApplyUnixUpdateAsync(host, dir, extracted, worker, () =>
+            {
+                File.ReadAllText(worker).Should().Be("new worker");
+                File.ReadAllText(host).Should().Be("old host");
+                File.Exists(host + ".update-pending").Should().BeTrue();
+                throw new IOException("Fixture interruption after Worker replacement");
+            })).Should().ThrowAsync<IOException>().WithMessage("Fixture interruption after Worker replacement");
             File.ReadAllText(worker).Should().Be("old worker");
             Directory.GetFiles(dir, "*.bak-*").Should().BeEmpty();
-            Directory.Delete(host);
-            File.WriteAllText(host, "old host");
+            File.ReadAllText(host).Should().Be("old host");
+            File.Exists(host + ".update-pending").Should().BeFalse();
             await UpdateService.ApplyUnixUpdateAsync(host, dir, extracted, worker);
             File.ReadAllText(worker).Should().Be("new worker");
             File.ReadAllText(host).Should().Be("new host");
             File.Exists(Path.Combine(dir, "torrentarr-workers-linux-x64")).Should().BeFalse();
         }
         finally { Directory.Delete(dir, true); }
+    }
+
+    [Theory]
+    [InlineData("staged", "old host", "old worker", true)]
+    [InlineData("worker-replaced", "old host", "new worker", true)]
+    [InlineData("both-replaced", "new host", "new worker", true)]
+    [InlineData("externally-changed", "new host", "unknown worker", false)]
+    [InlineData("missing-backup", "old host", "new worker", false)]
+    [InlineData("different-configured-path", "old host", "new worker", false)]
+    public void UpdateRecovery_OnlyUsesVerifiedFiles(string cut, string hostBytes, string workerBytes, bool canRecover)
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-update-recovery-");
+        try
+        {
+            var host = Path.Combine(dir.FullName, "host");
+            var worker = Path.Combine(dir.FullName, "worker");
+            var pathAtStartup = cut == "different-configured-path" ? worker + "-changed" : worker;
+            var suffix = Guid.NewGuid().ToString("N");
+            var pending = host + ".update-pending";
+            static string Digest(string text) => Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+
+            File.WriteAllText(host, hostBytes);
+            File.WriteAllText(worker, workerBytes);
+            File.WriteAllText(host + ".bak-" + suffix, "old host");
+            if (cut != "missing-backup") File.WriteAllText(worker + ".bak-" + suffix, "old worker");
+            File.WriteAllText(pending, System.Text.Json.JsonSerializer.Serialize(new
+            {
+                Suffix = suffix,
+                WorkerPath = worker,
+                OldHost = Digest("old host"),
+                NewHost = Digest("new host"),
+                OldWorker = Digest("old worker"),
+                NewWorker = Digest("new worker")
+            }));
+
+            if (canRecover)
+            {
+                UpdateService.RecoverUpdate(host, pathAtStartup);
+                UpdateService.RecoverUpdate(host, pathAtStartup);
+                File.Exists(pending).Should().BeFalse();
+                File.ReadAllText(worker).Should().Be(hostBytes == "old host" ? "old worker" : "new worker");
+            }
+            else
+            {
+                FluentActions.Invoking(() => UpdateService.RecoverUpdate(host, pathAtStartup)).Should().Throw<IOException>();
+                File.Exists(pending).Should().BeTrue();
+                File.Exists(host + ".bak-" + suffix).Should().BeTrue();
+                File.ReadAllText(worker).Should().Be(workerBytes);
+            }
+            File.ReadAllText(host).Should().Be(hostBytes);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void VerifiedPairStartsAndRetainsJournalUntilFinalizationSucceeds(bool resultBlocked)
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-update-finalize-");
+        try
+        {
+            var extract = dir.CreateSubdirectory("download");
+            var host = Path.Combine(dir.FullName, "fixture.exe");
+            var worker = Path.Combine(dir.FullName, "worker.exe");
+            var result = Path.Combine(dir.FullName, "result.json");
+            var pending = host + ".update-pending";
+            File.WriteAllText(host, "old host");
+            File.WriteAllText(worker, "old worker");
+            File.WriteAllText(Path.Combine(extract.FullName, "torrentarr-windows-x64.exe"), "new host");
+            File.WriteAllText(Path.Combine(extract.FullName, "torrentarr-workers-windows-x64.exe"), "new worker");
+            void Prepare() => UpdateService.PrepareWindowsUpdateScript(host, dir.FullName, extract.FullName,
+                int.MaxValue, 0, result, configuredWorker: worker);
+            Prepare();
+            var stagedHost = Directory.GetFiles(dir.FullName, "fixture.exe.new-*").Single();
+            var stagedWorker = Directory.GetFiles(dir.FullName, "worker.exe.new-*").Single();
+            File.Move(stagedWorker, worker, overwrite: true);
+            var barrier = resultBlocked ? result : stagedHost;
+            if (!resultBlocked) File.Delete(stagedHost);
+            Directory.CreateDirectory(barrier);
+            var helperResult = """{"LastResult":"error","LastError":"helper detail","CompletedAt":"2026-01-01T00:00:00Z"}""";
+            if (!resultBlocked) File.WriteAllText(result, helperResult);
+
+            UpdateService.RecoverUpdate(host, worker, result).Should().BeFalse();
+            File.ReadAllText(host).Should().Be("old host");
+            File.ReadAllText(worker).Should().Be("old worker");
+            File.Exists(pending).Should().BeTrue();
+            FluentActions.Invoking(Prepare).Should().Throw<IOException>().WithMessage("*cleanup*");
+            File.Exists(pending).Should().BeTrue();
+
+            Directory.Delete(barrier);
+            UpdateService.RecoverUpdate(host, worker, result).Should().BeFalse();
+            File.Exists(pending).Should().BeFalse();
+            Directory.GetFiles(dir.FullName, "*.bak-*").Should().BeEmpty();
+            Directory.GetFiles(dir.FullName, "*.new-*").Should().BeEmpty();
+            if (resultBlocked) File.ReadAllText(result).Should().Contain("The update was interrupted");
+            else File.ReadAllText(result).Should().Be(helperResult);
+        }
+        finally { dir.Delete(recursive: true); }
     }
 
     [Theory]

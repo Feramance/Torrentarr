@@ -296,6 +296,64 @@ describe("log viewer parity", () => {
       screen.getByRole("button", { name: "Jump to latest" }),
     ).toBeVisible();
   });
+  it("opens a rotated disk match without following the old live stream", async () => {
+    const current = "all-20261217_002.log";
+    const archive = "all-20261217_001.log";
+    vi.mocked(api.getLogs).mockResolvedValue({ files: [current, archive] });
+    vi.mocked(api.searchLogs).mockResolvedValue({
+      query: "fixture-archive",
+      truncated: false,
+      files_searched: [current, archive],
+      matches: [{ file: archive, line: 150, text: "fixture-archive" }],
+    });
+    view();
+    await waitFor(() => expect(Stream.instances).toHaveLength(1));
+    const old = Stream.instances[0];
+    fireEvent.click(screen.getByRole("button", { name: "ERROR" }));
+    fireEvent.change(
+      screen.getByPlaceholderText("Search log file on server…"),
+      {
+        target: { value: "fixture-archive" },
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Search file" }));
+    const hit = await screen.findByText("fixture-archive");
+    expect(api.searchLogs).toHaveBeenLastCalledWith(
+      current,
+      "fixture-archive",
+      expect.objectContaining({ includeRotated: true, levels: ["ERROR"] }),
+    );
+
+    vi.mocked(api.getLogTailJson).mockResolvedValue({
+      ...payload,
+      start_line: 148,
+      content:
+        "[now] INFO : before\n[now] ERROR : prior error\n[now] ERROR : selected archive\n",
+    });
+    fireEvent.click(hit);
+    await waitFor(() => {
+      expect(api.getLogTailJson).toHaveBeenLastCalledWith(archive, {
+        lines: 200,
+        aroundLine: 150,
+      });
+      expect(screen.getByTestId("lazy-log")).toHaveTextContent(
+        "selected archive",
+      );
+    });
+    expect(screen.getByTestId("lazy-log")).not.toHaveTextContent("before");
+    expect(screen.getByTestId("lazy-log")).toHaveAttribute(
+      "data-scroll-to",
+      "2",
+    );
+    expect(old.close).toHaveBeenCalled();
+    act(() => old.send("append", "[now] ERROR : obsolete stream"));
+    expect(screen.getByTestId("lazy-log")).not.toHaveTextContent(
+      "obsolete stream",
+    );
+    expect(
+      screen.getByRole("button", { name: "Jump to latest" }),
+    ).toBeVisible();
+  });
   it("appends SSE events and replaces the window on rotation", async () => {
     view();
     await waitFor(() => expect(Stream.instances.length).toBeGreaterThan(0));

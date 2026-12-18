@@ -342,6 +342,55 @@ The #1 reason Torrentarr doesn't process torrents is **mismatched categories**.
 
 ---
 
+### Radarr search holds
+
+An interrupted search can leave a hold even if Torrentarr stopped before sending the
+command. Because Radarr command history is finite, missing history does not prove that
+no command ran. Torrentarr never releases the hold automatically on that evidence.
+
+1. Stop every Host and Worker using that data directory. Then list unconfirmed
+   holds with `Torrentarr.Host --radarr-search-holds`.
+2. Check Radarr command history for the listed instance and movie. Leave the hold in
+   place if acceptance is unclear and a duplicate search would be undesirable.
+3. Only to deliberately allow a future automatic retry, run
+   `Torrentarr.Host --radarr-search-holds --release HOLD_ID` in the same data directory
+   and restart the Host. This removes one hold without sending a command.
+
+Confirmed command receipts cannot be released by this command; Torrentarr reconciles those
+as normal search progress. Releasing a hold does not cancel any command on Radarr.
+If an older receipt cannot be matched after editing the server URL, restore the original
+URL until that receipt is reconciled. Older receipts stored only a hash of the URL.
+
+### Sonarr search holds
+
+If Sonarr might have accepted a search but Torrentarr cannot confirm it, Torrentarr keeps a
+search hold across restarts. A held series, season, or episode scope suppresses an overlapping
+automatic search. Separate non-overlapping plans can run on a later pass. Matching episode
+IDs in Sonarr history do not establish which process submitted the command. A series or season
+search covering more than 10,000 candidates uses a compact hold and, while unresolved, blocks
+all new automatic searches on that endpoint rather than risking a missed overlap.
+
+After a confirmed rejection, a Worker can retry a failed hold cleanup before its next search
+admission. If it exits before storing the cleanup, the hold remains and requires offline review.
+
+1. Stop the Host and **all** its Workers. With the same data directory, list holds with
+   `Torrentarr.Host --sonarr-search-holds`.
+2. Check Sonarr command history and wait for any active command covering that scope.
+3. Only if you deliberately want to permit an automatic retry, run
+   `Torrentarr.Host --sonarr-search-holds --release HOLD_ID` against the same data directory.
+   This releases just that hold and sends no command. Restart the Host to resume ordinary
+   scheduling.
+
+If acceptance is unknown and a duplicate search would be undesirable, leave the hold in
+place. The recovery command does not cancel a command already accepted by Sonarr.
+
+Holds are scoped to the unchanged, normalized Sonarr URL. Review existing holds before changing
+an endpoint URL or migrating servers; Torrentarr cannot know that two different URLs lead to the
+same server. If 64 unresolved searches accumulate for an endpoint, new automatic searches for that
+endpoint stop until the holds are reviewed.
+
+---
+
 ### Overseerr/Ombi Requests Not Processing
 
 #### Symptom: User requests aren't being searched

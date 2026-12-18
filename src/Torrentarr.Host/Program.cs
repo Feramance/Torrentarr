@@ -39,6 +39,68 @@ if (firstArg == "--backup-database")
         logging.CreateLogger("Torrentarr.Backup")) ? 0 : 1;
 }
 
+if (firstArg is "--sonarr-search-holds" or "--radarr-search-holds")
+{
+    var radarr = firstArg == "--radarr-search-holds";
+    var source = radarr ? "Radarr" : "Sonarr";
+    var release = Guid.Empty;
+    if (cmdArgs.Count != 1 && (cmdArgs.Count != 3 || cmdArgs[1] != "--release" ||
+        !Guid.TryParse(cmdArgs[2], out release) || release == Guid.Empty))
+    {
+        Console.Error.WriteLine($"Usage: Torrentarr.Host {firstArg} [--release HOLD_ID]");
+        return 2;
+    }
+    try
+    {
+        var path = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "torrentarr.db");
+        if (!File.Exists(path))
+        {
+            Console.Error.WriteLine("No Torrentarr database found in the selected data directory.");
+            return 1;
+        }
+        var mode = release == Guid.Empty ? Microsoft.Data.Sqlite.SqliteOpenMode.ReadOnly : Microsoft.Data.Sqlite.SqliteOpenMode.ReadWrite;
+        var configPath = ConfigurationLoader.GetDefaultConfigPath();
+        using var ownership = HostConfigOwnership.Acquire(configPath);
+        using var mutation = release == Guid.Empty ? null : ConfigMutationGuard.EnterMutation(configPath);
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = path, Mode = mode }.ToString()).Options);
+        if (release != Guid.Empty)
+        {
+            if (!(radarr ? await RadarrSearchReceipt.ReleaseOfflineAsync(db, release)
+                         : await SonarrSearchHolds.ReleaseOfflineAsync(db, release)))
+            {
+                Console.Error.WriteLine($"No unique matching {source} search hold found; nothing changed.");
+                return 1;
+            }
+            Console.WriteLine("Hold released. No search was sent.");
+            return 0;
+        }
+        if (radarr)
+        {
+            foreach (var hold in await RadarrSearchReceipt.ListOfflineAsync(db))
+                Console.WriteLine($"{hold.Id:D} {DiagnosticText.Safe(hold.Instance)} movie {hold.MovieId}");
+            return 0;
+        }
+        foreach (var hold in await SonarrSearchHolds.ListAsync(db))
+        {
+            var scope = hold.Command switch
+            {
+                "SeriesSearch" => $"series {hold.Series}",
+                "SeasonSearch" => $"series {hold.Series} season {hold.Season}",
+                _ => $"episodes {string.Join(",", hold.Episodes)}"
+            };
+            if (hold.EndpointWide) scope += " (blocks all searches on this endpoint)";
+            Console.WriteLine($"{hold.Id:D} {hold.Created:O} {DiagnosticText.Safe(hold.Instance)} {scope}");
+        }
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"{source} search holds unavailable: {DiagnosticText.Error(ex)}");
+        return 1;
+    }
+}
+
 if (firstArg == "--healthcheck" && cmdArgs.Count == 1)
 {
     try
@@ -75,6 +137,8 @@ if (firstArg is "--help" or "-h" or "--version" or "-v" or "--source" or "-s" or
         Console.WriteLine("  --gen-config, -gc    Generate default configuration.");
         Console.WriteLine("  --repair-database    Checkpoint the database WAL and check integrity.");
         Console.WriteLine("  --backup-database [destination]  Back up the database.");
+        Console.WriteLine("  --radarr-search-holds [--release HOLD_ID]  List or release an unresolved Radarr search offline.");
+        Console.WriteLine("  --sonarr-search-holds [--release HOLD_ID]  List or release an unresolved Sonarr search offline.");
         return 0;
     }
     // --version / -v: print version and exit (qBitrr parity)
@@ -106,8 +170,6 @@ if (firstArg is "--help" or "-h" or "--version" or "-v" or "--source" or "-s" or
 var basePath = ConfigurationLoader.GetDataDirectoryPath();
 var logsPath = Path.Combine(basePath, "logs");
 var dbPath = Path.Combine(basePath, "torrentarr.db");
-Directory.CreateDirectory(basePath);
-Directory.CreateDirectory(logsPath);
 
 // Config web: placeholder for redacted secrets; must be in scope before any handler that uses it
 const string REDACTED_PLACEHOLDER = "[redacted]";
@@ -133,11 +195,13 @@ Log.Logger = new LoggerConfiguration()
 
 try
 {
+    Directory.CreateDirectory(logsPath);
     Log.Information("Torrentarr starting...");
 
     // TestServer clones share a fixture config; the existing test override never applies in production.
     using var ownership = ConfigurationLoader.TestConfigPathOverride != null
         ? null : HostConfigOwnership.Acquire(ConfigurationLoader.GetDefaultConfigPath());
+    UpdateService.RecoverUpdateOnStartup();
     await InstanceRenamePersistence.RecoverAsync(ConfigurationLoader.GetDefaultConfigPath(), dbPath);
 
     // Load configuration
@@ -257,6 +321,7 @@ try
     builder.Services.AddScoped<ITorrentProcessor, TorrentProcessor>();
     builder.Services.AddScoped<IArrMediaService, ArrMediaService>();
     builder.Services.AddSingleton<SearchSubmissionTiming>();
+    builder.Services.AddSingleton<SonarrSearchHolds.ReleaseRetries>();
     builder.Services.AddScoped<ISearchExecutor, SearchExecutor>();
     builder.Services.AddScoped<QualityProfileSwitcherService>();
     builder.Services.AddSingleton<ITorrentCacheService, TorrentCacheService>();
@@ -796,14 +861,7 @@ try
         var query = baseQuery;
         if (!string.IsNullOrEmpty(q))
             query = query.Where(a => a.Title.Contains(q));
-        if (monitored.HasValue)
-            query = query.Where(a => a.Monitored == monitored.Value);
-        if (has_file.HasValue)
-            query = query.Where(a => has_file.Value ? a.AlbumFileId != 0 : a.AlbumFileId == 0);
-        if (quality_met.HasValue)
-            query = query.Where(a => a.QualityMet == quality_met.Value);
-        if (is_request.HasValue)
-            query = query.Where(a => a.IsRequest == is_request.Value);
+        query = ArrCatalogEndpoints.FilterLidarrAlbums(query, monitored, has_file, quality_met, is_request);
 
         // flat_mode=true: return tracks instead of album-grouped response
         if (flat_mode == true)
@@ -849,6 +907,7 @@ try
 
         var albumPage = await query
             .OrderBy(a => a.Title)
+            .ThenBy(a => a.EntryId)
             .Skip(skip)
             .Take(currentPageSize)
             .Select(a => new
@@ -859,7 +918,7 @@ try
                 a.ArtistTitle,
                 a.ReleaseDate,
                 a.Monitored,
-                a.AlbumFileId,
+                a.HasFile,
                 a.Reason,
                 a.QualityProfileId,
                 a.QualityProfileName
@@ -894,7 +953,7 @@ try
                 artistName = a.ArtistTitle,
                 releaseDate = a.ReleaseDate,
                 monitored = a.Monitored,
-                hasFile = a.AlbumFileId != 0,
+                hasFile = a.HasFile,
                 reason = a.Reason,
                 qualityProfileId = a.QualityProfileId,
                 qualityProfileName = a.QualityProfileName
@@ -1435,14 +1494,7 @@ try
         var query = baseQuery;
         if (!string.IsNullOrEmpty(q))
             query = query.Where(a => a.Title.Contains(q));
-        if (monitored.HasValue)
-            query = query.Where(a => a.Monitored == monitored.Value);
-        if (has_file.HasValue)
-            query = query.Where(a => has_file.Value ? a.AlbumFileId != 0 : a.AlbumFileId == 0);
-        if (quality_met.HasValue)
-            query = query.Where(a => a.QualityMet == quality_met.Value);
-        if (is_request.HasValue)
-            query = query.Where(a => a.IsRequest == is_request.Value);
+        query = ArrCatalogEndpoints.FilterLidarrAlbums(query, monitored, has_file, quality_met, is_request);
 
         // flat_mode=true: return tracks instead of album-grouped response
         if (flat_mode == true)
@@ -1488,6 +1540,7 @@ try
 
         var albumPage = await query
             .OrderBy(a => a.Title)
+            .ThenBy(a => a.EntryId)
             .Skip(skip)
             .Take(currentPageSize)
             .Select(a => new
@@ -1498,7 +1551,7 @@ try
                 a.ArtistTitle,
                 a.ReleaseDate,
                 a.Monitored,
-                a.AlbumFileId,
+                a.HasFile,
                 a.Reason,
                 a.QualityProfileId,
                 a.QualityProfileName
@@ -1533,7 +1586,7 @@ try
                 artistName = a.ArtistTitle,
                 releaseDate = a.ReleaseDate,
                 monitored = a.Monitored,
-                hasFile = a.AlbumFileId != 0,
+                hasFile = a.HasFile,
                 reason = a.Reason,
                 qualityProfileId = a.QualityProfileId,
                 qualityProfileName = a.QualityProfileName
@@ -2246,16 +2299,16 @@ class ProcessOrchestratorService : BackgroundService
                         { scans.Reset(); storageScans.Reset(); refresh = true; }
                         connectionRevision = latest;
                         due = scans.TakeDue(intervals, _config.GetComponentRevision(string.Empty));
+                        var managedCategories = TorrentPolicyHelper.GetAllMonitoredPolicyCategories(_config);
                         if (_qbitManager.IsConnected())
                         {
                             if (due.Count > 0) await ProcessSpecialCategoriesAsync(cycle.Token, due);
-                            var managedCategories = TorrentPolicyHelper.GetAllMonitoredPolicyCategories(_config);
                             var sort = due.Count > 0 && TorrentPolicyHelper.EnableTrackerSort(_config);
                             if (managedCategories.Count > 0 && sort)
                                 await ProcessTorrentPolicyAsync(managedCategories, due, cycle.Token);
-                            if (managedCategories.Count > 0 && freeSpaceEnabled && (refresh || storageScans.Delay <= TimeSpan.Zero))
-                                await ProcessFreeSpaceManagerAsync(managedCategories, cycle.Token, storageScans);
                         }
+                        if (managedCategories.Count > 0 && freeSpaceEnabled && (refresh || storageScans.Delay <= TimeSpan.Zero))
+                            await ProcessFreeSpaceManagerAsync(managedCategories, cycle.Token, storageScans);
                     }
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }

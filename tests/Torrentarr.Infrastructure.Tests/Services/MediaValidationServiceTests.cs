@@ -106,6 +106,39 @@ public class MediaValidationServiceTests : IDisposable
         result.Failure!.Cause.Should().Be(cause);
     }
 
+    [SkippableFact]
+    public async Task InstalledProbeReadsGeneratedAudioAndRejectsADifferentCorruptFile()
+    {
+        var executable = OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
+        var installed = (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(directory => Path.Combine(directory, executable)).FirstOrDefault(File.Exists);
+        Skip.If(OperatingSystem.IsWindows() || installed == null, "Needs a host ffprobe on PATH and POSIX symlink support");
+
+        File.CreateSymbolicLink(Path.Combine(_probeDirectory, executable), Path.GetFullPath(installed!));
+        var audio = Path.Combine(_probeDirectory, "silence.wav");
+        const int sampleRate = 8000, bytes = sampleRate * 2;
+        using (var wave = new BinaryWriter(File.Create(audio)))
+        {
+            wave.Write("RIFF"u8); wave.Write(36 + bytes); wave.Write("WAVEfmt "u8);
+            wave.Write(16); wave.Write((short)1); wave.Write((short)1);
+            wave.Write(sampleRate); wave.Write(sampleRate * 2); wave.Write((short)2); wave.Write((short)16);
+            wave.Write("data"u8); wave.Write(bytes); wave.Write(new byte[bytes]);
+        }
+        var corrupt = Path.Combine(_probeDirectory, "corrupt.wav");
+        await File.WriteAllTextAsync(corrupt, "not audio");
+        var service = CreateService();
+
+        var valid = await service.ValidateFileAsync(audio);
+        valid.IsValid.Should().BeTrue();
+        valid.IsMediaFile.Should().BeTrue();
+        valid.Format.Should().Be("wav");
+        valid.Duration.Should().Be(TimeSpan.FromSeconds(1));
+        valid.Codec.Should().Be("pcm_s16le");
+        var rejected = await service.ValidateFileAsync(corrupt);
+        rejected.IsValid.Should().BeFalse();
+        rejected.Failure!.Cause.Should().Be("media-rejected");
+    }
+
     [Fact]
     public async Task MissingPathReportsStorageFailureRatherThanMediaCorruption()
     {

@@ -76,6 +76,7 @@ public static class SonarrRetryQueue
                 }
                 try
                 {
+                    using var searchHolds = new SonarrSearchHolds.RetryCompletion();
                     var candidates = JsonSerializer.Deserialize<List<SearchCandidate>>(retry.CandidatesJson)!;
                     var result = await (deadline.HasValue
                         ? executor.ExecuteSearchesAsync(instanceName, candidates, deadline, ct)
@@ -86,6 +87,7 @@ public static class SonarrRetryQueue
                         retry.CandidatesJson = JsonSerializer.Serialize((result.RetryCandidates ?? candidates)
                             .Where(c => !result.SearchedIds.Contains(c.ArrId)));
                     await db.SaveChangesAsync(ct);
+                    await searchHolds.ReleaseRecordedAsync(db, logger);
                     completed = result.LoopCompleted;
                     capacityUnavailable = result.CapacityUnavailable;
                     logger.LogDebug("Replacement retry result: commandsAccepted={Accepted}; itemsSearched={Items}; completed={Completed}; budgetExhausted={BudgetExhausted}; onlyRetryResolutionFailed={ResolutionOnly}",

@@ -4,6 +4,7 @@ using Newtonsoft.Json;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Http;
 
@@ -153,7 +154,11 @@ public partial class ArrImportService
                     if (ex is MutationNotDispatchedException) return;
                     throw;
                 }
-                action = action with { InFlightRow = null, ConfirmedRows = [.. confirmed, row.Id] };
+                action = action with
+                {
+                    InFlightRow = null,
+                    ConfirmedRows = ConfirmBlocklistRows(queue, rows, confirmed)
+                };
                 var result = JsonConvert.SerializeObject(action);
                 if (!await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw, result)) return;
                 raw = result;
@@ -232,6 +237,12 @@ public partial class ArrImportService
         return key;
     }
 
+    // A successful Sonarr queue DELETE acknowledges one tracked download, not one episode row.
+    private static int[] ConfirmBlocklistRows(ParkingQueue queue, ParkingQueueRow[] rows, int[] confirmed)
+        => queue.Adapter is SonarrClient
+            ? [.. confirmed, .. rows.Select(row => row.Id)]
+            : [.. confirmed, rows[0].Id];
+
     private async Task<ParkingQueueRow[]> ReadOwnedQueueRowsAsync(ParkingQueue queue, TorrentInfo expected,
         bool removed, CancellationToken ct) => (await ReadOwnedQueueAsync(queue, expected, removed, ct)).Rows;
 
@@ -269,7 +280,10 @@ public partial class ArrImportService
         }
         if (!foundOwner) throw new IOException("No configured client owns the torrent.");
         var owned = queueRows.Where(row => QueuePayloadPath(row.OutputPath) == path).ToArray();
-        return (owned, current, owned.Length != queueRows.Length);
+        var otherRows = owned.Length != queueRows.Length;
+        if (queue.Adapter is SonarrClient && otherRows)
+            throw new IOException("A Sonarr queue row for this download has a different output path.");
+        return (owned, current, otherRows);
     }
 
     private void VerifyQueueBlocklistState(TorrentInfo expected, ArrInstanceConfig arr, TorrentInfo current, bool requireStall)

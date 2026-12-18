@@ -45,12 +45,13 @@ def apply(spec):
         if nullable: result = {**result, 'nullable': True}
         return result
 
+    # Match unconditional ignores only; conditional default/null ignores still define wire properties.
+    ignore = r'(?:global::)?(?:(?:Newtonsoft\.Json|System\.Text\.Json\.Serialization)\.)?JsonIgnore(?:Attribute)?'
     for name, body in classes.items():
         if name == 'ProtectionObservation': continue
         props = {}
-        body = re.sub(r'(?m)^ *\[JsonIgnore\]\n *public .*$', '', body)
+        body = re.sub(rf'(?m)(?:^[ \t]*\[{ignore}(?:[ \t]*,[ \t]*{ignore})*\][ \t]*\r?\n)+[ \t]*public [^\r\n]*', '', body)
         for prop in re.finditer(r'public ([\w<>?,. ]+) (\w+)\s*(?:\{|=>)', body):
-            if prop[2] == 'InspectionCursors': continue
             props[prop[2][0].lower() + prop[2][1:]] = wire_type(prop[1].strip())
         for field_type, field_name in records.get(name, []):
             props[field_name[0].lower() + field_name[1:]] = wire_type(field_type)

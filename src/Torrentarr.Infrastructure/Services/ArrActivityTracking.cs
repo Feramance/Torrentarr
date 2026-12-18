@@ -14,7 +14,8 @@ namespace Torrentarr.Infrastructure.Services;
 internal sealed class ArrActivityTracking : IDisposable
 {
     private sealed record Context(TorrentarrDbContext? Db, ILogger? Logger, string Instance,
-        ArrInstanceConfig? Config, string Kind, string Hash, string Client, Action<int, long>? Receipt = null);
+        ArrInstanceConfig? Config, string Kind, string Hash, string Client, Action<int, long?>? Receipt = null,
+        Action<Func<Task>>? SearchCompletion = null, Func<Task<bool>>? SearchPreparation = null, Action? SearchRecovery = null);
     private static readonly AsyncLocal<Context?> Current = new();
     internal static string ClientInstance => Current.Value?.Client ?? "";
     private readonly Context? _previous;
@@ -22,8 +23,12 @@ internal sealed class ArrActivityTracking : IDisposable
     internal static IDisposable ForClient(string? client) => new ArrActivityTracking(
         new(null, null, "", null, "", "", client ?? ""));
     internal static IDisposable Begin(TorrentarrDbContext db, ILogger logger, string instance,
-        ArrInstanceConfig config, string kind, string hash = "", Action<int, long>? receipt = null) => new ArrActivityTracking(
-            new(db, logger, instance, config, kind, hash, Current.Value?.Client ?? "", receipt));
+        ArrInstanceConfig config, string kind, string hash = "", Action<int, long?>? receipt = null,
+            Action<Func<Task>>? searchCompletion = null, Func<Task<bool>>? searchPreparation = null, Action? searchRecovery = null) => new ArrActivityTracking(
+            new(db, logger, instance, config, kind, hash, Current.Value?.Client ?? "", receipt, searchCompletion, searchPreparation, searchRecovery));
+    internal static Task<bool> PrepareNewSearchAsync() => Current.Value?.SearchPreparation?.Invoke() ?? Task.FromResult(true);
+    internal static void CompleteSearchAfterProgress(Func<Task> complete) => Current.Value?.SearchCompletion?.Invoke(complete);
+    internal static void RecordSearchRecovery() => Current.Value?.SearchRecovery?.Invoke();
     public void Dispose() => Current.Value = _previous;
     internal static string ServerKey(ArrInstanceConfig config) => Convert.ToHexString(
         SHA256.HashData(Encoding.UTF8.GetBytes(config.URI.TrimEnd('/'))));
@@ -36,10 +41,24 @@ internal sealed class ArrActivityTracking : IDisposable
         try
         {
             var id = JObject.Parse(response.Content ?? "{}")["id"]?.Value<int>() ?? 0;
-            if (id <= 0) return;
+            await RecordObservedCommandAsync(id, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct);
+        }
+        catch (Exception ex)
+        {
+            context.Logger?.LogDebug("Activity response unreadable for {Instance}; error={ErrorType}",
+                DiagnosticText.Safe(context.Instance), ex.GetType().Name);
+        }
+    }
+
+    internal static async Task RecordObservedCommandAsync(int id, long? submittedAt, CancellationToken ct)
+    {
+        var context = Current.Value;
+        if (id <= 0 || context?.Db == null || context.Config == null || !context.Db.Database.IsSqlite()) return;
+        try
+        {
             var server = ServerKey(context.Config);
-            var submitted = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            context.Receipt?.Invoke(id, submitted);
+            context.Receipt?.Invoke(id, submittedAt);
+            if (submittedAt is not { } submitted) return;
             var hash = context.Hash.ToUpperInvariant();
             var previousTimeout = context.Db.Database.GetCommandTimeout();
             try

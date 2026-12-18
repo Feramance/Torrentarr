@@ -1,6 +1,7 @@
 extern alias Standalone;
 using Torrentarr.Infrastructure.Endpoints;
 
+using System.Net;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.Extensions.Options;
@@ -28,6 +29,26 @@ namespace Torrentarr.Host.Tests.Api;
 [Collection("HostWebCatalog")]
 public class StandaloneRadarrEndpointTests
 {
+    [Fact]
+    public async Task StandaloneApiConfigRequiresBearerAndReturnsRedactedTypedJson()
+    {
+        await using var factory = new StandaloneFactory(authDisabled: false);
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+
+        using var unauthorized = await client.GetAsync("/api/config");
+        unauthorized.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "standalone-test");
+        using var response = await client.GetAsync("/api/config");
+        response.EnsureSuccessStatusCode();
+        response.Content.Headers.ContentType!.MediaType.Should().Be("application/json");
+        var json = await response.Content.ReadFromJsonAsync<JsonElement>();
+        json.GetProperty("WebUI").GetProperty("Token").GetString().Should().Be(WebUIAuthHelpers.RedactedPlaceholder);
+        json.GetProperty("ArrInstances").GetProperty("Radarr").GetProperty("Category").GetString().Should().Be("movies");
+        (await response.Content.ReadAsStringAsync()).Should().NotContain("standalone-test");
+    }
+
     [Theory]
     [InlineData("TorrentClient.storage-migration-fixture")]
     [InlineData("qBit-storage-migration-fixture")]
@@ -45,6 +66,41 @@ public class StandaloneRadarrEndpointTests
         await using var factory = new StandaloneFactory();
         using var client = factory.CreateClient();
         await SetPasswordEndpointTests.AssertBootstrapCredentialSources(client, "standalone-test");
+    }
+
+    [Theory]
+    [InlineData("/web/qbit/overview?instance=missing&summary_only=true", HttpStatusCode.OK, null)]
+    [InlineData("/web/qbit/overview/torrents?instance=missing&category=movies&page_size=0", HttpStatusCode.BadRequest,
+        "Provide a client and category, a nonnegative page, and a positive page size.")]
+    [InlineData("/web/qbit/overview/torrents?instance=missing&category=movies", HttpStatusCode.NotFound,
+        "Monitored category not found for this client.")]
+    public async Task SharedTorrentOverviewKeepsReadOnlyContractAcrossEntryPoints(string path, HttpStatusCode status, string? error)
+    {
+        JsonElement hosted;
+        using (var host = new TorrentarrWebApplicationFactory())
+        using (var client = host.CreateClientWithApiToken())
+            hosted = await Read(client);
+
+        await using var standalone = new StandaloneFactory();
+        using var standaloneClient = standalone.CreateClient();
+        JsonElement.DeepEquals(hosted, await Read(standaloneClient)).Should().BeTrue();
+
+        async Task<JsonElement> Read(HttpClient client)
+        {
+            using var response = await client.GetAsync(path);
+            response.StatusCode.Should().Be(status);
+            response.Content.Headers.ContentType?.MediaType.Should().Be("application/json");
+            var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+            if (error != null) body.GetProperty("error").GetString().Should().Be(error);
+            else
+            {
+                body.GetProperty("ready").GetBoolean().Should().BeTrue();
+                foreach (var list in new[] { "instances", "categories", "summaries", "matchingSummaries" })
+                    body.GetProperty(list).GetArrayLength().Should().Be(0);
+                body.GetProperty("observations").EnumerateObject().Should().BeEmpty();
+            }
+            return body;
+        }
     }
 
     [Fact]
@@ -251,6 +307,131 @@ public class StandaloneRadarrEndpointTests
         var beyondEnd = await Get("page=2147483647&page_size=2");
         beyondEnd.GetProperty("movies").GetArrayLength().Should().Be(0);
         beyondEnd.GetProperty("total").GetInt32().Should().Be(55);
+    }
+
+    [Fact]
+    public async Task StandaloneRadarr_AppliesDocumentedMovieFiltersBeforePaging()
+    {
+        await using var factory = new StandaloneFactory();
+        using var client = factory.CreateClient();
+        using var scope = factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var rows = new (int Year, bool Monitored, bool QualityMet, bool IsRequest)[]
+        {
+            (2019, true, true, true), (2020, true, true, true), (2021, true, true, true),
+            (2022, false, true, true), (2022, true, false, true), (2022, true, true, false),
+            (2023, true, true, true)
+        };
+        db.Movies.AddRange(rows.Select((row, i) => new MoviesFilesModel
+        {
+            EntryId = i + 1,
+            ArrId = i + 1,
+            ArrInstance = "Radarr",
+            Title = $"Fixture movie {i}",
+            Year = row.Year,
+            Monitored = row.Monitored,
+            QualityMet = row.QualityMet,
+            IsRequest = row.IsRequest
+        }));
+        await db.SaveChangesAsync();
+
+        const string endpoint = "/web/radarr/movies/movies";
+        var full = await client.GetFromJsonAsync<JsonElement>(endpoint);
+        const string filters = "year_min=2020&year_max=2022&monitored=true&quality_met=true&is_request=true";
+        foreach (var (page, expectedYear) in new[] { (0, 2021), (1, 2020) })
+        {
+            var result = await client.GetFromJsonAsync<JsonElement>($"{endpoint}?{filters}&page={page}&pageSize=1");
+            result.GetProperty("total").GetInt32().Should().Be(2);
+            result.GetProperty("page_size").GetInt32().Should().Be(1);
+            result.GetProperty("movies").EnumerateArray().Should().ContainSingle()
+                .Which.GetProperty("year").GetInt32().Should().Be(expectedYear);
+            JsonElement.DeepEquals(result.GetProperty("counts"), full.GetProperty("counts")).Should().BeTrue();
+        }
+
+        var unmonitored = await client.GetFromJsonAsync<JsonElement>($"{endpoint}?monitored=false");
+        unmonitored.GetProperty("total").GetInt32().Should().Be(1);
+        unmonitored.GetProperty("movies").EnumerateArray().Should().ContainSingle()
+            .Which.GetProperty("monitored").GetBoolean().Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LidarrAlbumFiltersAndCanonicalPagingMatchAcrossEntryPoints(bool legacyAlbumFileIds)
+    {
+        const string endpoint = "/web/lidarr/music/albums";
+        (int Id, string Title)[] hosted;
+        using (var host = new AuthEnabledWebApplicationFactory())
+        using (var client = host.CreateClientWithApiToken())
+        {
+            await Seed(host.Services);
+            hosted = await Read(client, endpoint);
+            (await Read(client, "/api/lidarr/music/albums")).Should().Equal(hosted);
+        }
+
+        await using var standalone = new StandaloneFactory(authDisabled: false);
+        using var standaloneClient = standalone.CreateClient();
+        standaloneClient.DefaultRequestHeaders.Authorization = new("Bearer", "standalone-test");
+        await Seed(standalone.Services);
+        (await Read(standaloneClient, endpoint)).Should().Equal(hosted);
+        var legacySecondPage = await standaloneClient.GetFromJsonAsync<JsonElement>($"{endpoint}?page=2&pageSize=1");
+        legacySecondPage.GetProperty("page").GetInt32().Should().Be(2);
+        legacySecondPage.GetProperty("page_size").GetInt32().Should().Be(1);
+        legacySecondPage.GetProperty("albums").EnumerateArray().Should().ContainSingle()
+            .Which.GetProperty("album").GetProperty("title").GetString().Should().Be("F not requested");
+
+        async Task Seed(IServiceProvider services)
+        {
+            var cfg = services.GetRequiredService<TorrentarrConfig>();
+            cfg.ArrInstances["Lidarr"] = new() { Type = "lidarr", Category = "music" };
+            using var scope = services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            var rows = new (string Title, bool Monitored, bool HasFile, bool QualityMet, bool Request)[]
+            {
+                ("A expected", true, true, true, true), ("B expected", true, true, true, true),
+                ("C unmonitored", false, true, true, true), ("D missing", true, false, true, true),
+                ("E below cutoff", true, true, false, true), ("F not requested", true, true, true, false),
+                ("B expected", true, true, true, true)
+            };
+            db.Albums.AddRange(rows.Select((row, i) => new AlbumFilesModel
+            {
+                EntryId = i + 1,
+                ArrId = i + 1,
+                ForeignAlbumId = $"fixture-{i}",
+                ArrInstance = "Lidarr",
+                Title = row.Title,
+                Monitored = row.Monitored,
+                HasFile = row.HasFile,
+                AlbumFileId = legacyAlbumFileIds ? i + 1 : 0,
+                QualityMet = row.QualityMet,
+                IsRequest = row.Request
+            }));
+            await db.SaveChangesAsync();
+        }
+
+        static async Task<(int Id, string Title)[]> Read(HttpClient client, string path)
+        {
+            const string filter = "monitored=true&has_file=true&quality_met=true&is_request=true";
+            using var invalid = await client.GetAsync($"{path}?monitored=invalid");
+            invalid.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+            var albums = new List<(int Id, string Title)>();
+            foreach (var page in new[] { 0, 1, 2, 3 })
+            {
+                var response = await client.GetFromJsonAsync<JsonElement>($"{path}?{filter}&page={page}&page_size=1");
+                response.GetProperty("page").GetInt32().Should().Be(page);
+                response.GetProperty("page_size").GetInt32().Should().Be(1);
+                var rows = response.GetProperty("albums").EnumerateArray().ToArray();
+                rows.Should().HaveCount(page < 3 ? 1 : 0);
+                if (rows.Length == 1)
+                {
+                    var album = rows[0].GetProperty("album");
+                    album.GetProperty("hasFile").GetBoolean().Should().BeTrue();
+                    albums.Add((album.GetProperty("id").GetInt32(), album.GetProperty("title").GetString()!));
+                }
+            }
+            albums.Should().Equal((1, "A expected"), (2, "B expected"), (7, "B expected"));
+            return albums.ToArray();
+        }
     }
 
     [Fact]
@@ -498,14 +679,14 @@ public class StandaloneRadarrEndpointTests
         private readonly string? _previousOverride = ConfigurationLoader.TestConfigPathOverride;
         public string ConfigPath => Path.Combine(_directory, "config.toml");
 
-        public StandaloneFactory(string urlBase = "", string configVersion = "6.14.6")
+        public StandaloneFactory(string urlBase = "", string configVersion = "6.14.6", bool authDisabled = true)
         {
             Directory.CreateDirectory(_directory);
             File.WriteAllText(ConfigPath, $$"""
                 [Settings]
                 ConfigVersion = '{{configVersion}}'
                 [WebUI]
-                AuthDisabled = true
+                AuthDisabled = {{(authDisabled ? "true" : "false")}}
                 AllowInsecureExposure = true
                 Token = 'standalone-test'
                 UrlBase = '{{urlBase}}'

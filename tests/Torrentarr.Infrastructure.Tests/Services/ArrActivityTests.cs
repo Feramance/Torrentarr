@@ -185,6 +185,47 @@ public sealed class ArrActivityTests : IDisposable
     }
 
     [Fact]
+    public async Task Query_KeepsBothRepeatedLocalHoursSeparateAndExcludesTheOpenUtcHour()
+    {
+        await using var db = Db();
+        // Europe/Malta's fall-back hour repeats 02:30. The first is also in the UTC midnight bucket.
+        var first = new DateTimeOffset(2026, 10, 25, 2, 30, 0, TimeSpan.FromHours(2));
+        var second = new DateTimeOffset(first.DateTime, TimeSpan.FromHours(1));
+        var now = new DateTimeOffset(2026, 10, 25, 3, 5, 0, TimeSpan.FromHours(1));
+
+        for (var i = 0; i < 3; i++)
+        {
+            var time = i switch { 0 => first, 1 => second, _ => now };
+            db.Add(new ArrActivitySample
+            {
+                Instance = "Sonarr-one",
+                Type = "sonarr",
+                Minute = time.ToUnixTimeSeconds() / 60,
+                QueueDepth = 7 + i,
+                CompletionObserved = true
+            });
+            var operation = Operation(i + 1);
+            operation.SubmittedAt = time.AddMinutes(-1).ToUnixTimeSeconds();
+            operation.ConfirmedAt = time.ToUnixTimeSeconds();
+            operation.Outcome = "completed";
+            db.Add(operation);
+        }
+        await db.SaveChangesAsync();
+
+        var points = (await ArrActivityApi.QueryAsync(db, _config, "24h", "Sonarr-one", now)).Series.Single().Points;
+        var utcPoints = (await ArrActivityApi.QueryAsync(db, _config, "24h", "Sonarr-one", now.ToUniversalTime())).Series.Single().Points;
+
+        points.Should().HaveCount(24).And.Equal(utcPoints);
+        points.Take(22).Should().OnlyContain(point => point.QueueDepth == null && point.SearchesCompleted == null);
+        points[^2].Timestamp.Should().BeExactly(new DateTimeOffset(2026, 10, 25, 0, 0, 0, TimeSpan.Zero));
+        points[^1].Timestamp.Should().BeExactly(new DateTimeOffset(2026, 10, 25, 1, 0, 0, TimeSpan.Zero));
+        points.Skip(22).Select(point => point.QueueDepth).Should().Equal(7, 8);
+        points.Skip(22).Should().OnlyContain(p => p.SearchesCompleted == 1 && p.QueueSamples == 1 && p.ExpectedSamples == 60);
+        (await db.ArrActivitySamples.CountAsync()).Should().Be(3);
+        (await db.ArrActivityOperations.CountAsync()).Should().Be(3);
+    }
+
+    [Fact]
     public async Task CollectorObservesNoGrabAfterCompletionAndSkipsOldUnknownSearches()
     {
         _settings.Search.UnsuccessfulSearchRestMinutes = 60;

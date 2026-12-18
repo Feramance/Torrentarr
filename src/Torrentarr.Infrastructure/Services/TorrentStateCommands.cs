@@ -21,11 +21,17 @@ internal static class TorrentStateCommands
     internal const string RoutineResume = "routine-resume";
     internal const string Remove = "stall-removal";
     internal const string Delete = "torrent-removal";
+    internal const string ProtectedRecycle = "protected-recycle";
     internal const string Park = "failed-category-move";
     internal const string AutomaticManagement = "automatic-management";
+    internal const string WorkerOwnerVariable = "TORRENTARR_INTERNAL_WORKER_DISPATCH_OWNER";
+    private static readonly string? WorkerOwner = Guid.TryParseExact(
+        Environment.GetEnvironmentVariable(WorkerOwnerVariable), "N", out var owner) ? owner.ToString("N") : null;
+
 
     internal sealed record Receipt(string ActionId, string Kind, long AddedOn, string Stage, string? TargetCategory,
-        long RecordedAt, string Category, string SavePath, string ContentPath);
+        long RecordedAt, string Category, string SavePath, string ContentPath,
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? Owner = null);
     internal sealed record Dispatch(string Key, Receipt Receipt, bool Persisted);
 
     private static string Key(TorrentInfo torrent) =>
@@ -65,7 +71,7 @@ internal static class TorrentStateCommands
     {
         var key = Key(torrent);
         var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, torrent.AddedOn, "dispatching", targetCategory,
-            DateTime.UtcNow.Ticks, torrent.Category, torrent.SavePath, torrent.ContentPath);
+            DateTime.UtcNow.Ticks, torrent.Category, torrent.SavePath, torrent.ContentPath, WorkerOwner);
         if (!db.Database.IsSqlite()) return new(key, receipt, false);
 
         using var transaction = db.Database.BeginTransaction();
@@ -74,8 +80,9 @@ internal static class TorrentStateCommands
         {
             var previous = Parse(raw);
             if (previous.AddedOn > torrent.AddedOn
-                || previous.AddedOn == torrent.AddedOn && Pending(previous)
-                    && !CanRetry(previous, kind, observationStartedAt, retryIntervalSeconds)) return null;
+                || previous.AddedOn == torrent.AddedOn
+                    && (previous.Kind == ProtectedRecycle && previous.Stage == "confirmed"
+                        || Pending(previous) && !CanRetry(previous, kind, observationStartedAt, retryIntervalSeconds))) return null;
         }
         if (MaintenanceRecovery.HasPendingRecheck(db, torrent)
             || (kind is Remove or Park or RoutineResume or AutomaticManagement) && FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent)) return null;
@@ -190,15 +197,33 @@ internal static class TorrentStateCommands
     }
 
     internal static void RecordOutcome(TorrentarrDbContext db, Dispatch command, string stage)
+        => TryRecordOutcome(db, command, stage);
+
+    internal static Dispatch? TryRecordOutcome(TorrentarrDbContext db, Dispatch command, string stage, string? kind = null)
     {
-        if (!command.Persisted) return;
+        if (!command.Persisted) return null;
         var old = JsonConvert.SerializeObject(command.Receipt);
         // An observation collected while the original request was underway cannot settle its outcome.
-        var data = JsonConvert.SerializeObject(command.Receipt with { Stage = stage, RecordedAt = DateTime.UtcNow.Ticks });
-        db.Database.ExecuteSqlInterpolated($"""
+        var receipt = command.Receipt with { Stage = stage, Kind = kind ?? command.Receipt.Kind, RecordedAt = DateTime.UtcNow.Ticks };
+        var data = JsonConvert.SerializeObject(receipt);
+        return db.Database.ExecuteSqlInterpolated($"""
             UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={command.Key} AND Data={old}
-            """);
+            """) == 1 ? command with { Receipt = receipt } : null;
     }
+
+    // A verified child exit proves only that it can no longer send, not whether the remote accepted.
+    // Timestamp the transition so only observations started after the exit can settle it.
+    internal static Task<int> MarkExitedWorkerCommandsUncertainAsync(TorrentarrDbContext db, string owner,
+        long exitObservedAt, CancellationToken ct)
+        => db.Database.IsSqlite()
+            ? db.Database.ExecuteSqlInterpolatedAsync($"""
+                UPDATE torrentarr_maintenance_state
+                SET Data=json_set(Data, '$.Stage', 'uncertain', '$.RecordedAt', {exitObservedAt})
+                WHERE Key LIKE '%|state-command'
+                    AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END = 'dispatching'
+                    AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Owner') END = {owner}
+                """, ct)
+            : Task.FromResult(0);
 
     // Only observed target states settle an ambiguous pause/resume/move. An uncertain
     // deletion against an unchanged live torrent must not be blindly repeated.
@@ -242,7 +267,7 @@ internal static class TorrentStateCommands
             var separator = row.Key.IndexOf('|');
             if (separator <= 0 || !inventory.ObservedClients.TryGetValue(row.Key[..separator], out var observedAt)) continue;
             var receipt = Parse(row.Data);
-            if (!Pending(receipt) || observedAt <= receipt.RecordedAt) continue;
+            if (!Pending(receipt) || receipt.Kind == ProtectedRecycle || observedAt <= receipt.RecordedAt) continue;
             SetObservedOutcome(db, row.Key, row.Data, receipt, receipt.Kind is Remove or Delete ? "confirmed" : "superseded");
         }
     }

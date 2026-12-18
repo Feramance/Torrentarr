@@ -270,12 +270,13 @@ public partial class ArrImportService
             var filters = _sharedFilters?.Capture(arr.Torrent);
             if (arr.Torrent.SharedFileFilters.Count > 0 && filters?.Available != true) return ImportRescueOutcome.Pending;
             var files = await torrentClient.GetTorrentFilesAsync(torrent.Hash, token);
-            var preview = await client.GetManualImportsAsync(torrent.Hash, token);
+            var preview = await client.GetManualImportsAsync(matching[0].DownloadId!, token);
             var prepared = PrepareRescueFile(torrent, matching[0], arr.Torrent, settings.Maintenance.PathMappings, files, preview, filters, token);
             if (prepared == null) return ImportRescueOutcome.NotApplicable;
             if (!await RescueTorrentUnchangedAsync(torrent, token)) return ImportRescueOutcome.NotApplicable;
             var freshQueue = (await client.GetAllQueueAsync(token)).Where(item => string.Equals(item.DownloadId, torrent.Hash, StringComparison.OrdinalIgnoreCase)).ToArray();
             if (freshQueue.Length != 1 || freshQueue[0].Id != matching[0].Id || freshQueue[0].MovieId != matching[0].MovieId
+                || !string.Equals(freshQueue[0].DownloadId, matching[0].DownloadId, StringComparison.Ordinal)
                 || !SupportedRescue(freshQueue[0]) || !RescueOutputMatches(torrent, freshQueue[0].OutputPath, settings.Maintenance.PathMappings))
                 return ImportRescueOutcome.NotApplicable;
             using (var importClient = ArrImportClient.Create(arr))
@@ -288,7 +289,7 @@ public partial class ArrImportService
                 if (arr.Search.ForceMinimumCustomFormat)
                 {
                     var refreshed = PrepareRescueFile(torrent, freshQueue[0], arr.Torrent, settings.Maintenance.PathMappings,
-                        files, await client.GetManualImportsAsync(torrent.Hash, token), filters, token);
+                        files, await client.GetManualImportsAsync(freshQueue[0].DownloadId!, token), filters, token);
                     var profile = await ReadFormatProfileAsync(Read, current);
                     if (refreshed == null || !JToken.DeepEquals(prepared.File, refreshed.File)
                         || AssessCustomFormat(CustomFormatScore(refreshed.Candidate, profile), [], true, ReadMinimumFormatScore(profile))
@@ -457,7 +458,7 @@ public partial class ArrImportService
         {
             ["path"] = candidate["path"]!.DeepClone(),
             ["movieId"] = queue.MovieId,
-            ["downloadId"] = torrent.Hash,
+            ["downloadId"] = candidate["downloadId"]!.DeepClone(),
             ["quality"] = candidate["quality"]!.DeepClone(),
             ["languages"] = candidate["languages"]!.DeepClone()
         };

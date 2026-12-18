@@ -2372,14 +2372,28 @@ it("edits tracker scopes with the keyboard and saves only the chosen scope", asy
 
 it("opens tracker dialogs, discards canceled changes and keeps invalid edits open", async () => {
   const user = userEvent.setup();
+  const savedRules = vi.fn();
   server.use(
+    http.post("/web/config", async ({ request }) => {
+      const body = (await request.json()) as {
+        changes: Record<string, unknown>;
+      };
+      const trackers = body.changes.Trackers as { Uri?: string }[];
+      if (trackers.some((rule) => rule.Uri === "invalid secret"))
+        return HttpResponse.json(
+          { error: "URI must identify a tracker host." },
+          { status: 400 },
+        );
+      savedRules(trackers);
+      return HttpResponse.json(okUpdateResponse);
+    }),
     http.get("/web/config", () =>
       HttpResponse.json({
         ...configWithInstances,
         Trackers: [
           {
             Name: "First",
-            URI: "https://user:secret@first.example/announce/passkey?token=hidden",
+            Uri: "https://user:secret@first.example/announce/passkey?token=hidden",
             ClientIds: ["qBit"],
             Protection: { CompletionMode: "time", MinimumSeedHours: 30 },
             RemoveTorrent: -1,
@@ -2419,6 +2433,7 @@ it("opens tracker dialogs, discards canceled changes and keeps invalid edits ope
   );
   expect(secondCard).toHaveTextContent("Arr integrationsRadarr-1080");
   expect(secondCard).toHaveTextContent("Ratio only");
+  expect(secondCard).toHaveTextContent("second.example");
   expect(trackers.queryByRole("textbox", { name: "URI" })).toBeNull();
   await user.click(first);
   expect(
@@ -2445,6 +2460,20 @@ it("opens tracker dialogs, discards canceled changes and keeps invalid edits ope
   await user.click(editor().getByRole("button", { name: "Save" }));
   await waitFor(() => expect(editor().getByRole("alert")).toBeVisible());
   expect(uri()).toHaveValue("invalid secret");
+  expect(savedRules).not.toHaveBeenCalled();
+  await user.clear(uri());
+  await user.type(uri(), "https://first.example");
+  await user.click(editor().getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(savedRules).toHaveBeenCalledWith([
+      expect.objectContaining({
+        ClientIds: ["qBit"],
+        Uri: "https://first.example",
+        Protection: { CompletionMode: "time", MinimumSeedHours: 30 },
+      }),
+      expect.objectContaining({ ArrInstances: ["Radarr-1080"] }),
+    ]),
+  );
 });
 
 it("puts the tag migration action on the matching saved torrent client's card", async () => {

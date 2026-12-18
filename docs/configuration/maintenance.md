@@ -56,6 +56,8 @@ When true, cleanup moves eligible files to recycling and retains ownership, shar
 
 Issue details show the affected subject's evidence and next action. HTTP request summaries include method, route template, status, duration and request ID: successful requests are DEBUG, 4xx WARNING and 5xx ERROR. Caller cancellations are recorded at DEBUG with status 499; unavailable upstream services return 503 and upstream timeouts return 504. URLs, credentials and tracker passkeys are redacted from diagnostic evidence.
 
+Protected single-file recycling that removes the torrent record first requires the recycle destination to be on the same mount as the source. If the mounts differ, Torrentarr defers without removing the torrent record or moving the payload; it does not fall back to staging the payload first. On the supported path, Torrentarr checks all mapped clients again before moving the payload. This is a snapshot, not an atomic lock across clients and storage. Avoid adding or remapping torrents that share the payload while recycling runs. If an external client adds an owner after the final inventory, the payload may already have moved to recycling; inspect its ownership and restore it from the recycle bin before resuming the affected torrent.
+
 Rechecks deferred by an active recovery claim or safety limit are recorded as skipped with a reason, rather than as client failures. Missing unselected or incomplete torrent files retain ownership protection without generating missing-file warnings. Successfully checked orphan prerequisites clear their old alerts even when another selected operation is blocked.
 
 Scheduled previews also reconcile older alerts for the operations they inspect; previews with temporary configuration overrides do not clear production alerts. Tracker observations expire from their original fetch time, and unknown states are rechecked sooner. Recovered or removed torrents clear their tracker alerts during host inspections, without waiting for an Arr worker cycle. Ordinary user pauses remain protected without being counted as automation issues unless an actual protection risk is present.
@@ -114,6 +116,14 @@ Complete coverage without a library link can propose the missing-hardlink tag.
 A verified library link can remove only a tag recorded as applied by Torrentarr,
 when `RemoveClearedTag` is enabled. Incomplete coverage preserves tags and shows
 the reason in maintenance diagnostics. This tool performs tag changes only.
+
+Before enabling automatic tagging, verify that each path mapping points to the
+same underlying files the torrent client sees. A valid path and identical file
+contents alone do not prove that the configured bind mount points to the right source.
+
+On macOS, orphan cleanup protects paths that differ from a torrent's mapped path only
+in case or Unicode spelling. Case-sensitive volumes can therefore retain a separate
+file with an ambiguous name rather than risk removing a torrent's file.
 
 ## Automatic tracker recovery
 

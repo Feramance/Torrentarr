@@ -33,7 +33,7 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v7
       with:
-        ref: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('refs/heads/{0}', github.event.repository.default_branch) || '' }}
+        ref: ${{ github.sha }}
         fetch-depth: 0
 
     - name: Set .NET version from repo
@@ -84,6 +84,7 @@ jobs:
       env:
         RUNNER_OS_NAME: ${{ runner.os }}
         RUNNER_ARCH_NAME: ${{ runner.arch }}
+        TORRENTARR_UPDATER_TEST_ASSEMBLY: ${{ runner.os == 'macOS' && format('{0}/tests/Torrentarr.Host.Tests/bin/Release/net10.0/Torrentarr.Host.Tests.dll', github.workspace) || '' }}
       run: |
         case "$RUNNER_OS_NAME/$RUNNER_ARCH_NAME" in
           Linux/X64) RUNNER_RID=linux-x64 ;;
@@ -119,6 +120,8 @@ jobs:
         fi
 
     - name: Run .NET tests (non-live)
+      env:
+        TORRENTARR_PACKAGED_HOST: ${{ runner.temp }}/torrentarr-standalone/Torrentarr.Host${{ runner.os == 'Windows' && '.exe' || '' }}
       run: dotnet test --configuration Release --no-build --verbosity normal --filter "Category!=Live"
 
     - name: Check OpenAPI parity vs qBitrr v5.14.6-1
@@ -133,6 +136,55 @@ jobs:
         path: src/*/bin/Release/
         retention-days: 7
 
+  standalone-arm64:
+    name: Standalone runtime and database backup smoke test (ARM64)
+    if: github.event_name == 'pull_request' && github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+
+    steps:
+    - name: Checkout PR head
+      uses: actions/checkout@v7
+      with:
+        repository: ${{ github.event.pull_request.head.repo.full_name }}
+        ref: ${{ github.event.pull_request.head.sha }}
+        persist-credentials: false
+
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v6.1.0
+      with:
+        global-json-file: global.json
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version: 22.22.2
+
+    - name: Build WebUI
+      working-directory: webui
+      run: npm ci && npm run build
+
+    - name: Publish and smoke-test native standalone Host and worker
+      env:
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        test "$RUNNER_ARCH_NAME" = ARM64
+        test "$(uname -m)" = aarch64
+        package="$RUNNER_TEMP/torrentarr-standalone"
+        dotnet publish src/Torrentarr.Host/Torrentarr.Host.csproj -c Release -r linux-arm64 --self-contained true -o "$package"
+        dotnet publish src/Torrentarr.Workers/Torrentarr.Workers.csproj -c Release -r linux-arm64 --self-contained true \
+          -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$package"
+        for binary in "$package/Torrentarr.Host" "$package/Torrentarr.Workers"; do
+          test -x "$binary"
+          LC_ALL=C readelf -h "$binary" | grep -Eq 'Machine:[[:space:]]+AArch64[[:space:]]*$'
+        done
+        bash scripts/smoke-standalone.sh "$package/Torrentarr.Host" 6969 "$package/Torrentarr.Workers"
+
+    - name: Verify native packaged backup and restore
+      env:
+        TORRENTARR_PACKAGED_HOST: ${{ runner.temp }}/torrentarr-standalone/Torrentarr.Host
+      run: dotnet test tests/Torrentarr.Infrastructure.Tests/Torrentarr.Infrastructure.Tests.csproj -c Release --filter FullyQualifiedName~PackagedDatabaseBackupTests
+
   docker-permissions:
     name: Docker permission smoke test
     runs-on: ubuntu-latest
@@ -143,15 +195,43 @@ jobs:
       uses: actions/checkout@v7
       with:
         repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
-        ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || ((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('refs/heads/{0}', github.event.repository.default_branch) || github.sha) }}
+        ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
         persist-credentials: false
 
     - name: Run Docker permission smoke test
       run: bash scripts/smoke-docker-permissions.sh
 
+  docker-permissions-arm64:
+    name: Docker permission smoke test (ARM64)
+    runs-on: ubuntu-24.04-arm
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+      with:
+        repository: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name || github.repository }}
+        ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+        persist-credentials: false
+
+    - name: Run native ARM64 Docker permission smoke test
+      env:
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        test "$RUNNER_ARCH_NAME" = ARM64
+        test "$(uname -m)" = aarch64
+        case "$(docker info --format '{{.OSType}}/{{.Architecture}}')" in
+          linux/aarch64|linux/arm64) ;;
+          *) echo "Docker daemon is not native Linux ARM64" >&2; exit 1 ;;
+        esac
+        image=torrentarr:permission-smoke
+        docker build --platform linux/arm64 --tag "$image" .
+        test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/arm64
+        TORRENTARR_SMOKE_SKIP_BUILD=1 bash scripts/smoke-docker-permissions.sh "$image"
+
   docker-nightly:
     name: Build and push Docker image (nightly)
-    needs: [build, docker-permissions]
+    needs: [build, docker-permissions, docker-permissions-arm64]
     runs-on: ubuntu-latest
     if: >
       (
@@ -162,7 +242,8 @@ jobs:
         !startsWith(github.event.head_commit.message, '[major]') &&
         !startsWith(github.event.head_commit.message, '[build]') &&
         !startsWith(github.event.head_commit.message, '[skip ci]')
-      ) || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      ) || github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch)
     permissions:
       packages: write
       contents: read
@@ -176,7 +257,7 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v7
       with:
-        ref: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && format('refs/heads/{0}', github.event.repository.default_branch) || github.ref }}
+        ref: ${{ github.sha }}
         fetch-depth: 0
 
     - name: Set build version
@@ -237,6 +318,8 @@ jobs:
     permissions:
       packages: write
       contents: read
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
 
     steps:
     - id: repo
@@ -280,6 +363,7 @@ jobs:
           org.opencontainers.image.version=${{ steps.version.outputs.value }}
 
     - name: Build and push Docker image
+      id: publish
       uses: docker/build-push-action@v7
       with:
         context: .
@@ -291,6 +375,45 @@ jobs:
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha
         cache-to: type=gha,mode=max
+
+  docker-published-arm64:
+    name: Published PR image smoke test (ARM64)
+    needs: docker-pr
+    runs-on: ubuntu-24.04-arm
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+
+    steps:
+    - name: Checkout smoke script
+      uses: actions/checkout@v7
+      with:
+        repository: ${{ github.event.pull_request.head.repo.full_name }}
+        ref: ${{ github.event.pull_request.head.sha }}
+        persist-credentials: false
+
+    - name: Run published ARM64 image by digest
+      env:
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+        IMAGE_DIGEST: ${{ needs.docker-pr.outputs.digest }}
+      run: |
+        test "$RUNNER_ARCH_NAME" = ARM64
+        test "$(uname -m)" = aarch64
+        case "$(docker info --format '{{.OSType}}/{{.Architecture}}')" in
+          linux/aarch64|linux/arm64) ;;
+          *) echo "Docker daemon is not native Linux ARM64" >&2; exit 1 ;;
+        esac
+        if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+          echo "PR publisher did not provide a valid OCI digest" >&2
+          exit 1
+        fi
+        export DOCKER_CONFIG
+        DOCKER_CONFIG="$(mktemp -d)"
+        trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+        image="ghcr.io/${GITHUB_REPOSITORY,,}@$IMAGE_DIGEST"
+        docker pull --platform linux/arm64 "$image"
+        test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = linux/arm64
+        TORRENTARR_SMOKE_SKIP_BUILD=1 bash scripts/smoke-docker-permissions.sh "$image"
 
   lint:
     runs-on: ubuntu-latest

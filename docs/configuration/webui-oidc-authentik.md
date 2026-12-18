@@ -105,6 +105,7 @@ If Torrentarr is behind a reverse proxy:
 - Serve Torrentarr over HTTPS at the **same** public URL you configured as the redirect URI in Authentik (e.g. `https://torrentarr.example.com`).
 - Ensure the path `/signin-oidc` is proxied to Torrentarr so the OIDC callback reaches the app.
 - Preserve the request path and public host and pass `X-Forwarded-Proto: https` through a trusted proxy. Keep the HTTP backend private and include any Torrentarr URL base in the IdP redirect URI.
+- Set `TORRENTARR_TRUSTED_PROXIES` to the proxy’s IP as seen by Torrentarr (for example, `127.0.0.1` for IPv4 loopback) and restart Torrentarr. See [running behind a reverse proxy](webui-authentication.md).
 - After setup, confirm an assigned administrator can sign in and log out, and a user without the admin claim cannot obtain a Torrentarr session.
 
 ---

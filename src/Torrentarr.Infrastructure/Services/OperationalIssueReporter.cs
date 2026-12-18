@@ -81,6 +81,9 @@ public sealed class OperationalIssueReporter(IServiceScopeFactory scopes, ILogge
         {
             var key = Key(update.Report);
             var previous = _pending.GetValueOrDefault(key);
+            // Use the same evidence watermark as the persisted issue, not when verification finished.
+            if (previous != null && (previous.VerificationStartedAt ?? previous.ObservedAt) > update.ObservedAt)
+                return;
             if (update.VerificationStartedAt is { } started && previous is { Resolved: false } && previous.ObservedAt >= started)
                 return;
             update = update with

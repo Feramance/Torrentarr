@@ -14,7 +14,7 @@ public static class QbitOverviewEndpoints
             TorrentStatisticsSnapshots snapshots, CancellationToken ct, string? instance, bool? summary_only, string? q) =>
         {
             using var operation = config.BeginOperation();
-            await registry.EnsureAllConnectedAsync(config.GetAllTorrentClients(), ct);
+            // Reconnection belongs to the background registry; the overview must report what it can observe.
             return Results.Ok(await QbitOverviewBuilder.BuildAsync(config, registry, instance, ct, snapshots, summary_only == true, q));
         });
 

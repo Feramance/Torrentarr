@@ -80,6 +80,51 @@ public class ArrSyncSearchProgressTests
     }
 
     [Fact]
+    public async Task LidarrCatalogRefreshSuppliesStockArtistIdToMissingAlbumSearch()
+    {
+        using var api = new ArrSyncStub();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new()
+        {
+            Type = "lidarr",
+            URI = api.Url,
+            Category = "test",
+            APIKey = "test",
+            Search = new() { SearchMissing = true, SearchByYear = false }
+        };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        db.Artists.Add(new() { EntryId = 101, ArrInstance = "Other", ArrId = 1 });
+        await db.SaveChangesAsync();
+
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var executor = new Moq.Mock<Torrentarr.Core.Services.ISearchExecutor>();
+        List<Torrentarr.Core.Services.SearchCandidate> candidates = [];
+        executor.Setup(x => x.ExecuteSearchesAsync("Test",
+                Moq.It.IsAny<IEnumerable<Torrentarr.Core.Services.SearchCandidate>>(), Moq.It.IsAny<CancellationToken>()))
+            .Callback<string, IEnumerable<Torrentarr.Core.Services.SearchCandidate>, CancellationToken>((_, items, _) => candidates = items.ToList())
+            .Returns(Task.FromResult(new Torrentarr.Core.Services.SearchResult()));
+        var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor.Object, sync);
+        await sync.SyncAsync("Test");
+        await media.SearchMissingMediaAsync("test");
+        candidates.Should().ContainSingle().Which.ArtistId.Should().Be(1);
+        var album = await db.Albums.SingleAsync(a => a.ArrInstance == "Test");
+        (await db.Artists.SingleAsync(a => a.ArrInstance == "Test")).EntryId.Should().NotBe(1);
+        album.ArtistId.Should().Be(1);
+
+        // A pre-upgrade catalog can still have a zero external owner until its next normal sync.
+        album.ArrArtistId = 0;
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        candidates.Clear();
+        await media.SearchMissingMediaAsync("test");
+        candidates.Should().ContainSingle().Which.ArtistId.Should().Be(1);
+        (await db.Albums.SingleAsync(a => a.ArrInstance == "Test")).ArrArtistId.Should().Be(1);
+    }
+
+    [Fact]
     public async Task Tracks_LegacyTransitionUpdatesAndRemovalsStayWithinInstance()
     {
         using var api = new ArrSyncStub();

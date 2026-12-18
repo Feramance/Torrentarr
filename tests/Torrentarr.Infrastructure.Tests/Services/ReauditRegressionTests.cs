@@ -258,10 +258,11 @@ public sealed class ReauditRegressionTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public async Task SafeDeletionRecordsAuthorizationBeforeSendingTheClientRequest(bool responseLost, bool clientChanged)
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, true)]
+    public async Task SafeDeletionRecordsAuthorizationBeforeSendingTheClientRequest(bool responseLost, bool clientChanged, bool retireAfterAdmission)
     {
         using var stub = new ArrStub();
         await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
@@ -311,6 +312,11 @@ public sealed class ReauditRegressionTests
                     Kind = TorrentStateCommands.Remove,
                     Stage = "dispatching"
                 });
+                if (retireAfterAdmission)
+                {
+                    config.Apply(new TorrentarrConfig(), 1);
+                    registry.Setup(r => r.GetClient("owner")).Returns((ITorrentClient?)null);
+                }
                 if (!responseLost) return false;
                 current = null;
                 throw new HttpRequestException("Client response was lost.");
@@ -338,8 +344,59 @@ public sealed class ReauditRegressionTests
             pendingRemoval.Should().BeNull("a definitive rejection permits a fresh attempt");
         await imports.ReconcileImportRescuesAsync("media");
 
-        stub.Deletes.Should().Be(responseLost ? 1 : 0);
-        (await db.SonarrSearchRetries.CountAsync()).Should().Be(responseLost ? 1 : 0);
+        client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()),
+            clientChanged ? Times.Never() : Times.Once());
+        if (retireAfterAdmission)
+        {
+            config.LatestRevision.Should().Be(1);
+            QueueStage().Should().Be("removing");
+            TorrentStateCommands.PendingCommand(db, torrent)?.Stage.Should().Be("uncertain");
+            stub.Deletes.Should().Be(0);
+            (await db.SonarrSearchRetries.CountAsync()).Should().Be(0);
+        }
+        else
+        {
+            stub.Deletes.Should().Be(responseLost ? 1 : 0);
+            (await db.SonarrSearchRetries.CountAsync()).Should().Be(responseLost ? 1 : 0);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false, 0, 1, 1)]
+    [InlineData(true, false, 0, 0, 0)]
+    [InlineData(false, true, 0, 0, 0)]
+    [InlineData(false, false, 500, 0, 0)]
+    public async Task SonarrDownloadedEpisodeRowsAreOneBlocklistAction(bool otherPath, bool pathChanged, int failureStatus, int expectedDeletes, int expectedRetries)
+    {
+        using var stub = new ArrStub { ExtraQueueId = 2, ExtraOutputPath = otherPath ? "/downloads/other" : null, ClearDownloadOnDelete = true, FailedRow = failureStatus == 0 ? null : 1, FailureStatus = failureStatus };
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances["Arr"] = Config("sonarr", stub.Url);
+        cfg.TorrentClients["owner"] = new() { Host = "http://owner.example" };
+        var torrent = new TorrentInfo { Hash = "ABC", ClientInstanceId = "owner", Category = "media", AddedOn = 42, ContentPath = "/downloads/current" };
+        TorrentInfo? current = torrent;
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(() => current);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
+        await using (var db = new TorrentarrDbContext(options))
+        {
+            await db.Database.EnsureCreatedAsync();
+            var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
+            await imports.PreparePostImportBlocklistAsync(torrent, "media");
+            if (pathChanged) stub.ExtraOutputPath = "/downloads/other";
+            current = null;
+            await imports.ProcessStalledBlocklistAsync(torrent, "media", removed: true);
+            var retries = await db.SonarrSearchRetries.ToListAsync();
+            retries.Should().HaveCount(expectedRetries);
+            if (expectedRetries > 0)
+                Newtonsoft.Json.JsonConvert.DeserializeObject<SearchCandidate[]>(retries.Single().CandidatesJson)!
+                    .Select(candidate => candidate.ArrId).Should().BeEquivalentTo([42, 43]);
+        }
+
+        stub.Deletes.Should().Be(expectedDeletes);
     }
 
     [Theory]
@@ -425,7 +482,11 @@ public sealed class ReauditRegressionTests
         using var stub = new ArrStub { RejectSearch = true };
         var cfg = new TorrentarrConfig(); cfg.ArrInstances["Arr"] = Config(type, stub.Url);
         var reports = new List<string>(); var resolved = new List<string>(); var reporter = Reporter(reports, resolved);
-        await using var db = new TorrentarrDbContext(Options());
+        // The production replacement path owns a durable SQLite search receipt.
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
         db.SonarrSearchRetries.Add(new()
         {
             ArrInstance = "Arr",
@@ -449,6 +510,8 @@ public sealed class ReauditRegressionTests
         await Retry();
         (await db.SonarrSearchRetries.CountAsync()).Should().Be(0);
         resolved.Should().Contain("import.replacement");
+        stub.Searches.Should().Be(4);
+        (await db.MaintenanceState.AnyAsync(row => row.Key.EndsWith("|radarr-search"))).Should().BeFalse();
         stub.Deletes.Should().Be(0);
     }
 
@@ -810,6 +873,7 @@ public sealed class ReauditRegressionTests
     {
         private readonly HttpListener _listener = new(); private readonly Task _loop;
         public string Url { get; }
+        public bool ClearDownloadOnDelete { get; set; }
         public bool RejectSearch { get; set; }
         public bool RejectCapacity { get; set; }
         public int? FailedRow { get; set; }
@@ -844,7 +908,7 @@ public sealed class ReauditRegressionTests
                                 movieId = id == ExtraQueueId && ExtraOutputPath != null ? 43 : 42,
                                 albumId = 42,
                                 bookId = 42,
-                                episodeIds = new[] { 42 },
+                                episodeId = ClearDownloadOnDelete && id == ExtraQueueId ? 43 : 42,
                                 seriesId = 7
                             }).ToArray();
                         body = System.Text.Json.JsonSerializer.Serialize(new { page = 1, pageSize = 1000, totalRecords = records.Length, records });
@@ -858,13 +922,23 @@ public sealed class ReauditRegressionTests
                         {
                             Deletes++;
                             SuccessfulRows.Add(id);
+                            if (ClearDownloadOnDelete && ExtraQueueId is int sibling) SuccessfulRows.Add(sibling);
                         }
                         body = "{}";
                     }
                     else if (method == "PUT") { Puts++; body = "{}"; }
                     else if (path.EndsWith("/command"))
                     {
-                        if (method == "POST") { Searches++; if (RejectSearch) context.Response.StatusCode = 400; }
+                        if (method == "POST")
+                        {
+                            Searches++;
+                            if (RejectSearch) context.Response.StatusCode = 400;
+                            else
+                            {
+                                context.Response.StatusCode = 201;
+                                body = System.Text.Json.JsonSerializer.Serialize(new { id = Searches });
+                            }
+                        }
                         else if (RejectCapacity) context.Response.StatusCode = 400;
                     }
                     context.Response.ContentType = "application/json";

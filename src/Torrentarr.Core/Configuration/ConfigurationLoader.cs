@@ -1,5 +1,7 @@
 using Tomlyn;
 using Tomlyn.Model;
+using Tomlyn.Parsing;
+using Tomlyn.Syntax;
 
 namespace Torrentarr.Core.Configuration;
 
@@ -105,6 +107,7 @@ public class ConfigurationLoader
 
         var tomlContent = File.ReadAllText(_configPath);
         var tomlTable = TomlSerializer.Deserialize<TomlTable>(tomlContent)!;
+        RestoreInterleavedTrackerRows(tomlContent, tomlTable);
 
         if (!persistMigrations && !tomlTable.ContainsKey("Settings"))
             throw new FormatException("Live configuration requires a Settings section.");
@@ -169,18 +172,19 @@ public class ConfigurationLoader
         // remain first-class and are deliberately not rewritten into this form on save.
         if (tomlTable.TryGetValue("TorrentClient", out var clientObj) && clientObj is TomlTable clientTable)
         {
-            config.TorrentClients = new Dictionary<string, TorrentClientInstanceConfig>(StringComparer.OrdinalIgnoreCase);
             foreach (var (id, value) in clientTable)
             {
                 if (value is not TomlTable instanceTable) continue;
-                if (config.QBitInstances.Keys.Any(existing => existing.Equals(id, StringComparison.OrdinalIgnoreCase)))
-                    throw new InvalidDataException($"Torrent client instance '{id}' is declared in both legacy and canonical sections.");
                 var instance = TomlSerializer.Deserialize<TorrentClientInstanceConfig>(
                     TomlSerializer.Serialize(instanceTable)) ?? new TorrentClientInstanceConfig();
                 instance.LegacySection = false;
                 config.TorrentClients[id] = instance;
             }
         }
+
+        if (ConfigValidationHelper.DuplicateTorrentClientIdError(config) is { } duplicateClientId)
+            throw new InvalidDataException(duplicateClientId);
+        config.TorrentClients = new(config.TorrentClients, StringComparer.OrdinalIgnoreCase);
 
         // Parse WebUI section
         if (tomlTable.TryGetValue("WebUI", out var webuiObj) && webuiObj is TomlTable webuiTable)
@@ -190,6 +194,8 @@ public class ConfigurationLoader
 
         // Parse Arr instances (Radarr-*, Sonarr-*, Lidarr-*, Readarr-*)
         config.ArrInstances = ParseArrInstances(tomlTable);
+        if (ConfigValidationHelper.DuplicateArrCategoryError(config) is { } duplicateCategory)
+            throw new InvalidDataException(duplicateCategory);
 
         if (tomlTable.TryGetValue("Trackers", out var trackerRows))
             config.Trackers = ReadTrackerRows(trackerRows).Select(ParseScopedTracker).ToList();
@@ -448,6 +454,57 @@ public class ConfigurationLoader
         }
 
         return changed;
+    }
+
+    private static void RestoreInterleavedTrackerRows(string content, TomlTable root)
+    {
+        static string Key(BareKeyOrStringValueSyntax? key) => key switch
+        {
+            BareKeySyntax bare => bare.Key?.Text ?? "",
+            StringValueSyntax quoted => quoted.Value ?? "",
+            _ => ""
+        };
+
+        // Tomlyn 2.10.1 drops preceding array entries when the next block follows another
+        // table. Reparse only affected tracker arrays, with their subtables in source order.
+        var tables = SyntaxParser.ParseStrict(content).Tables.Select(table => (Table: table, Path: new[]
+        {
+            Key(table.Name?.Key)
+        }.Concat(table.Name?.DotKeys?.Select(part => Key(part.Key)) ?? []).ToArray())).ToArray();
+        var arrays = tables.Where(entry => entry.Table is TableArraySyntax && entry.Path switch
+        {
+            ["Trackers"] => true,
+            [var client, "Trackers"] => client == "qBit" || client.StartsWith("qBit-", StringComparison.OrdinalIgnoreCase),
+            ["TorrentClient", _, "Trackers"] => true,
+            [var arr, "Torrent", "Trackers"] => ArrSectionHelper.IsArrSection(arr),
+            _ => false
+        }).GroupBy(entry => (entry.Path[0], entry.Path.ElementAtOrDefault(1), entry.Path.ElementAtOrDefault(2)));
+
+        static TomlTable Parent(TomlTable document, string[] path)
+        {
+            foreach (var segment in path[..^1])
+            {
+                if (!document.TryGetValue(segment, out var item) || item is not TomlTable child)
+                    throw new InvalidDataException("Could not read all tracker rules; configuration was not changed.");
+                document = child;
+            }
+            return document;
+        }
+
+        foreach (var array in arrays)
+        {
+            var path = array.First().Path;
+            var parent = Parent(root, path);
+            var expected = array.Count();
+            if (parent.TryGetValue("Trackers", out var current) && current is TomlTableArray rows && rows.Count == expected)
+                continue;
+
+            var source = string.Join("\n", tables.Where(entry => entry.Path.AsSpan().StartsWith(path)).Select(entry => entry.Table));
+            var parsed = Parent(TomlSerializer.Deserialize<TomlTable>(source)!, path);
+            if (!parsed.TryGetValue("Trackers", out var value) || value is not TomlTableArray recovered || recovered.Count != expected)
+                throw new InvalidDataException("Could not read all tracker rules; configuration was not changed.");
+            parent["Trackers"] = recovered;
+        }
     }
 
     private static bool MigrateTrackerScopes(TomlTable root)
@@ -2126,6 +2183,8 @@ public class ConfigurationLoader
 
     public string SerializeConfig(TorrentarrConfig config)
     {
+        if (ConfigValidationHelper.DuplicateTorrentClientIdError(config) is { } duplicateClientId)
+            throw new InvalidDataException(duplicateClientId);
         var toml = GenerateTomlContent(config);
         TomlSerializer.Deserialize<TomlTable>(toml);
         return toml;

@@ -1,3 +1,4 @@
+using System.IO.Pipelines;
 using FluentAssertions;
 using Microsoft.AspNetCore.Http;
 using Torrentarr.Infrastructure.Endpoints;
@@ -198,6 +199,146 @@ public class LogFileApiTests
         finally { File.Delete(path); }
     }
 
+
+    [Fact]
+    public async Task PlainStreamWaitsForCompleteUtf8Line()
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-log-stream-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            await File.WriteAllTextAsync(path, "old\n");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            var context = new DefaultHttpContext();
+            var pipe = new Pipe();
+            await using var response = pipe.Writer.AsStream();
+            context.Response.Body = response;
+            using var reader = new StreamReader(pipe.Reader.AsStream());
+            var streaming = LogFileApi.StreamAsync(context, dir.FullName, Path.GetFileName(path), timeout.Token);
+            try
+            {
+                async Task AppendAsync(byte[] bytes)
+                {
+                    await using var file = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+                    await file.WriteAsync(bytes, timeout.Token);
+                }
+
+                await AppendAsync([.. "ready\ncaf"u8, 0xC3]);
+                (await reader.ReadLineAsync(timeout.Token)).Should().Be("data: ready");
+                (await reader.ReadLineAsync(timeout.Token)).Should().BeEmpty();
+
+                // Give a full poll time before completing the already-read UTF-8 character.
+                await Task.Delay(TimeSpan.FromSeconds(2 * LogFileApi.SsePollSeconds), timeout.Token);
+                await AppendAsync([0xA9, (byte)'\r', (byte)'\n', .. "next\n"u8]);
+                (await reader.ReadLineAsync(timeout.Token)).Should().Be("data: café");
+                (await reader.ReadLineAsync(timeout.Token)).Should().BeEmpty();
+                (await reader.ReadLineAsync(timeout.Token)).Should().Be("data: next");
+                (await reader.ReadLineAsync(timeout.Token)).Should().BeEmpty();
+
+                // An over-limit line cannot pin the stream or turn its tail into a record.
+                var oversized = new byte[8 * 1024 * 1024 + 30];
+                oversized.AsSpan().Fill((byte)'x');
+                await AppendAsync(oversized);
+                await AppendAsync("\nfinal\n"u8.ToArray());
+                (await reader.ReadLineAsync(timeout.Token)).Should().Be("data: final");
+            }
+            finally
+            {
+                await timeout.CancelAsync();
+                await streaming;
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public async Task PlainStreamDoesNotReplayHistoryAfterInitialReadFailure()
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-log-stream-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            await File.WriteAllTextAsync(path, "old\n");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var context = new DefaultHttpContext();
+            var pipe = new Pipe();
+            await using var response = pipe.Writer.AsStream();
+            context.Response.Body = response;
+            using var reader = new StreamReader(pipe.Reader.AsStream());
+            Task streaming;
+            using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                streaming = LogFileApi.StreamAsync(context, dir.FullName, Path.GetFileName(path), timeout.Token);
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2 * LogFileApi.SsePollSeconds), timeout.Token);
+                await File.AppendAllTextAsync(path, "new\n", timeout.Token);
+                (await reader.ReadLineAsync(timeout.Token)).Should().Be("data: new");
+            }
+            finally
+            {
+                await timeout.CancelAsync();
+                await streaming;
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PlainStreamFollowsReplacementWithoutReconnecting(bool deleteFirst)
+    {
+        var dir = Directory.CreateTempSubdirectory("torrentarr-log-stream-");
+        try
+        {
+            var path = Path.Combine(dir.FullName, "all.log");
+            await File.WriteAllTextAsync(path, new string('x', 500) + "\n");
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            var context = new DefaultHttpContext();
+            var pipe = new Pipe();
+            await using var response = pipe.Writer.AsStream();
+            context.Response.Body = response;
+            using var reader = new StreamReader(pipe.Reader.AsStream());
+
+            var streaming = LogFileApi.StreamAsync(context, dir.FullName, Path.GetFileName(path), timeout.Token);
+            async Task ReadUntilAsync(string message)
+            {
+                string? line;
+                do { line = await reader.ReadLineAsync(timeout.Token); }
+                while (line != null && !line.StartsWith("data: " + message, StringComparison.Ordinal));
+                line.Should().NotBeNull();
+            }
+
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(LogFileApi.SsePollSeconds), timeout.Token);
+                await File.AppendAllTextAsync(path, "old stream append\n", timeout.Token);
+                await ReadUntilAsync("old stream append");
+
+                var replacement = "replacement";
+                if (deleteFirst)
+                {
+                    File.Delete(path);
+                    await Task.Delay(TimeSpan.FromSeconds(2 * LogFileApi.SsePollSeconds), timeout.Token);
+                }
+                else
+                {
+                    replacement = replacement.PadRight((int)new FileInfo(path).Length - 1, 'y');
+                }
+                await File.WriteAllTextAsync(path, replacement + "\n", timeout.Token);
+                await ReadUntilAsync("replacement");
+                await File.AppendAllTextAsync(path, "new stream append\n", timeout.Token);
+                await ReadUntilAsync("new stream append");
+            }
+            finally
+            {
+                await timeout.CancelAsync();
+                await streaming;
+            }
+        }
+        finally { dir.Delete(recursive: true); }
+    }
 
     [Fact]
     public async Task DownloadSnapshot_IsStableWhenTheActiveLogGrows()

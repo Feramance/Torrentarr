@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using FluentAssertions;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -63,7 +64,7 @@ public sealed class DatabaseHealthServiceTests : IDisposable
         try
         {
             var source = Path.Combine(directory.FullName, "source.db");
-            var destination = Path.Combine(directory.FullName, "backup.db");
+            var destination = Path.Combine(directory.CreateSubdirectory("backup").FullName, Path.GetFileName(source));
             var logger = new Mock<ILogger>();
             await using (var connection = new SqliteConnection($"Data Source={source};Pooling=False"))
             {
@@ -77,13 +78,258 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             var loggedErrors = logger.Invocations.SelectMany(call => call.Arguments.OfType<Exception>());
             backedUp.Should().BeTrue("an ordinary destination must work; logged errors: {0}", string.Join(", ", loggedErrors));
             (await DatabaseHealthService.BackupFileAsync(source, source, logger.Object)).Should().BeFalse();
+            var alternateCase = Path.Combine(directory.FullName, "SOURCE.DB");
+            var isAlias = File.Exists(alternateCase);
+            var expectedSuccess = !isAlias && !OperatingSystem.IsWindows();
+            var original = await File.ReadAllBytesAsync(source);
+            (await DatabaseHealthService.BackupFileAsync(source, alternateCase, logger.Object)).Should().Be(expectedSuccess);
+            (await File.ReadAllBytesAsync(source)).Should().Equal(original);
+            File.Exists(alternateCase).Should().Be(isAlias || expectedSuccess);
+            if (expectedSuccess) File.Delete(alternateCase);
+
+            var alternateCompanion = alternateCase + "-WAL";
+            (await DatabaseHealthService.BackupFileAsync(source, alternateCompanion, logger.Object)).Should().Be(expectedSuccess);
+            if (expectedSuccess) File.Delete(alternateCompanion);
+            File.Exists(alternateCompanion).Should().BeFalse();
             var previous = await File.ReadAllBytesAsync(destination);
             await File.WriteAllTextAsync(source, "invalid sqlite");
             (await DatabaseHealthService.BackupFileAsync(source, destination, logger.Object)).Should().BeFalse();
             (await File.ReadAllBytesAsync(destination)).Should().Equal(previous);
-            directory.GetFiles().Should().HaveCount(2);
+            directory.GetFiles("*", SearchOption.AllDirectories).Should().HaveCount(2);
+
+            var restored = Path.Combine(directory.FullName, "restored.db");
+            File.Copy(destination, restored);
+            await using var reopened = new SqliteConnection($"Data Source={restored};Mode=ReadOnly;Pooling=False");
+            await reopened.OpenAsync();
+            await using var read = reopened.CreateCommand();
+            read.CommandText = "PRAGMA integrity_check";
+            (await read.ExecuteScalarAsync()).Should().Be("ok");
+            read.CommandText = "SELECT value FROM test";
+            (await read.ExecuteScalarAsync()).Should().Be(42L);
         }
         finally { directory.Delete(recursive: true); }
+    }
+
+    [SkippableFact]
+    public async Task BackupReservesMissingCompanionThroughMacUnicodeAlias()
+    {
+        Skip.IfNot(OperatingSystem.IsMacOS());
+        var directory = Directory.CreateTempSubdirectory("torrentarr-backup-unicode-");
+        try
+        {
+            var source = Path.Combine(directory.FullName, "caf\u00e9.db");
+            var alternate = Path.Combine(directory.FullName, "cafe\u0301.db");
+            await using (var connection = new SqliteConnection($"Data Source={source};Pooling=False"))
+            {
+                await connection.OpenAsync();
+                await using var command = connection.CreateCommand();
+                command.CommandText = "CREATE TABLE test (value INTEGER); INSERT INTO test VALUES (42);";
+                await command.ExecuteNonQueryAsync();
+            }
+            var isAlias = File.Exists(alternate);
+            var companion = alternate + "-wal";
+            File.Exists(companion).Should().BeFalse("the backup must reserve a companion name before SQLite creates it");
+            var original = await File.ReadAllBytesAsync(source);
+            (await DatabaseHealthService.BackupFileAsync(source, companion, NullLogger.Instance)).Should().Be(!isAlias);
+            File.Exists(companion).Should().Be(!isAlias);
+            (await File.ReadAllBytesAsync(source)).Should().Equal(original);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [SkippableTheory]
+    [InlineData("")]
+    [InlineData("-wal")]
+    [InlineData("-shm")]
+    [InlineData("-journal")]
+    public async Task BackupRejectsHardlinksToSourceAndCompanions(string suffix)
+    {
+        Skip.IfNot(RecycleFileIdentity.IsSupported);
+        var directory = Directory.CreateTempSubdirectory("torrentarr-backup-hardlink-");
+        try
+        {
+            var source = Path.Combine(directory.FullName, "source.db");
+            var original = source + suffix;
+            var destination = Path.Combine(directory.CreateSubdirectory("backup").FullName, "snapshot.db");
+            await using (var connection = new SqliteConnection($"Data Source={source};Pooling=False"))
+            {
+                await connection.OpenAsync();
+                await using var command = connection.CreateCommand();
+                command.CommandText = "CREATE TABLE test (value INTEGER); INSERT INTO test VALUES (42);";
+                await command.ExecuteNonQueryAsync();
+            }
+            if (suffix.Length != 0) await File.WriteAllTextAsync(original, "fixture companion");
+            var originalBytes = await File.ReadAllBytesAsync(original);
+            var sourceBytes = await File.ReadAllBytesAsync(source);
+            bool linked = OperatingSystem.IsWindows()
+                ? CreateHardLink(destination, original, IntPtr.Zero)
+                : Link(original, destination) == 0;
+            linked.Should().BeTrue("the destination must be a physical alias of the protected file");
+            var logger = new Mock<ILogger>();
+
+            (await DatabaseHealthService.BackupFileAsync(source, destination, logger.Object)).Should().BeFalse();
+            var failures = logger.Invocations.SelectMany(call => call.Arguments.OfType<Exception>()).ToArray();
+            failures.Should().ContainSingle().Which.Message.Should().Contain("resolves to the source database");
+            (await File.ReadAllBytesAsync(original)).Should().Equal(originalBytes);
+            (await File.ReadAllBytesAsync(destination)).Should().Equal(originalBytes);
+            (await File.ReadAllBytesAsync(source)).Should().Equal(sourceBytes);
+            directory.GetFiles("*.tmp", SearchOption.AllDirectories).Should().BeEmpty();
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateHardLink(string newFileName, string existingFileName, IntPtr securityAttributes);
+
+    [DllImport("libc", EntryPoint = "link")]
+    private static extern int Link([MarshalAs(UnmanagedType.LPUTF8Str)] string existingFileName,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string newFileName);
+
+    [Fact]
+    public async Task BackupRefusesDestinationWithActiveWalAndAllowsRetryAfterClose()
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-backup-active-");
+        try
+        {
+            var source = Path.Combine(directory.FullName, "source.db");
+            var destination = Path.Combine(directory.FullName, "backup.db");
+            SqliteConnection Open(string path) => new($"Data Source={path};Pooling=False");
+            async Task<object?> Execute(SqliteConnection connection, string sql)
+            {
+                await using var command = connection.CreateCommand();
+                command.CommandText = sql;
+                return await command.ExecuteScalarAsync();
+            }
+
+            await using var input = Open(source);
+            await input.OpenAsync();
+            await Execute(input, "CREATE TABLE test (value INTEGER); INSERT INTO test VALUES (42);");
+            (await DatabaseHealthService.BackupFileAsync(source, destination, NullLogger.Instance)).Should().BeTrue();
+
+            await using (var prior = Open(destination))
+            {
+                await prior.OpenAsync();
+                (await Execute(prior, "PRAGMA journal_mode=WAL;")).Should().Be("wal");
+                await Execute(prior, "PRAGMA wal_autocheckpoint=0;");
+                await Execute(prior, "UPDATE test SET value=7;");
+                await Execute(input, "UPDATE test SET value=43;");
+                File.Exists(destination + "-wal").Should().BeTrue();
+                File.Exists(destination + "-shm").Should().BeTrue();
+
+                var logger = new Mock<ILogger>();
+                (await DatabaseHealthService.BackupFileAsync(source, destination, logger.Object)).Should().BeFalse();
+                logger.Invocations.SelectMany(call => call.Arguments.OfType<IOException>()).Should()
+                    .Contain(error => error.Message.Contains("SQLite companion files"));
+                await using var reopened = Open(destination);
+                await reopened.OpenAsync();
+                (await Execute(reopened, "SELECT value FROM test")).Should().Be(7L);
+                (await Execute(prior, "SELECT value FROM test")).Should().Be(7L);
+                directory.GetFiles("*.tmp").Should().BeEmpty();
+            }
+
+            (await DatabaseHealthService.BackupFileAsync(source, destination, NullLogger.Instance)).Should().BeTrue();
+            await using var restored = Open(destination);
+            await restored.OpenAsync();
+            (await Execute(restored, "PRAGMA quick_check")).Should().Be("ok");
+            (await Execute(restored, "SELECT value FROM test")).Should().Be(43L);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [SkippableFact]
+    public async Task BackupRejectsSourceThroughWindowsDirectoryJunction()
+    {
+        Skip.IfNot(OperatingSystem.IsWindows(), "Requires a native Windows directory junction.");
+        var directory = Directory.CreateTempSubdirectory("torrentarr-backup-junction-");
+        var junction = Path.Combine(directory.FullName, "alias");
+        try
+        {
+            var source = Path.Combine(directory.CreateSubdirectory("actual").FullName, "source.db");
+            await using (var connection = new SqliteConnection($"Data Source={source};Pooling=False"))
+            {
+                await connection.OpenAsync();
+                await using var command = connection.CreateCommand();
+                command.CommandText = "CREATE TABLE test (value INTEGER); INSERT INTO test VALUES (42);";
+                await command.ExecuteNonQueryAsync();
+            }
+
+            using var create = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+                Path.Combine(Environment.SystemDirectory, "cmd.exe"), "/d /c mklink /J alias actual")
+            {
+                UseShellExecute = false,
+                WorkingDirectory = directory.FullName
+            })!;
+            try
+            {
+                await create.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+            }
+            catch (TimeoutException)
+            {
+                try { create.Kill(); }
+                catch (InvalidOperationException) when (create.HasExited) { }
+                await create.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(15));
+                throw;
+            }
+            create.ExitCode.Should().Be(0);
+            File.GetAttributes(junction).Should().HaveFlag(FileAttributes.ReparsePoint);
+            var original = await File.ReadAllBytesAsync(source);
+            var destination = Path.Combine(junction, "source.db");
+            (await File.ReadAllBytesAsync(destination)).Should().Equal(original);
+
+            var logger = new Mock<ILogger>();
+            (await DatabaseHealthService.BackupFileAsync(source, destination, logger.Object)).Should().BeFalse();
+            logger.Invocations.SelectMany(call => call.Arguments.OfType<IOException>()).Should()
+                .ContainSingle(error => error.Message.Contains("Backup destination resolves to the source database"));
+            (await File.ReadAllBytesAsync(source)).Should().Equal(original);
+        }
+        finally
+        {
+            if (Directory.Exists(junction)) Directory.Delete(junction);
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [SkippableFact]
+    public async Task BackupToSameNameInSearchableButUnlistableDirectories()
+    {
+        if (!OperatingSystem.IsLinux()) { Skip.If(true, "Requires Linux directory search permissions."); return; }
+        Skip.If(Environment.UserName == "root", "Requires a user subject to filesystem permissions.");
+        var scratch = Directory.CreateTempSubdirectory("torrentarr-backup-search-");
+        try
+        {
+            var source = Path.Combine(scratch.FullName, "torrentarr.db");
+            var parent = Directory.CreateDirectory(Path.Combine(scratch.FullName, "unlistable"));
+            var leaf = parent.CreateSubdirectory("destination");
+            var destination = Path.Combine(leaf.FullName, Path.GetFileName(source));
+            await using (var original = new SqliteConnection($"Data Source={source};Pooling=False"))
+            {
+                await original.OpenAsync();
+                await using var insert = original.CreateCommand();
+                insert.CommandText = "CREATE TABLE fixture (value INTEGER); INSERT INTO fixture VALUES (42);";
+                await insert.ExecuteNonQueryAsync();
+            }
+
+            const UnixFileMode searchable = UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            File.SetUnixFileMode(parent.FullName, searchable);
+            File.SetUnixFileMode(leaf.FullName, searchable);
+            try
+            {
+                Assert.Throws<UnauthorizedAccessException>(() => Directory.GetFileSystemEntries(leaf.FullName));
+                Assert.True(await DatabaseHealthService.BackupFileAsync(source, destination, NullLogger.Instance));
+                await using var backup = new SqliteConnection($"Data Source={destination};Mode=ReadOnly;Pooling=False");
+                await backup.OpenAsync();
+                await using var query = backup.CreateCommand();
+                query.CommandText = "SELECT value FROM fixture";
+                Assert.Equal(42L, await query.ExecuteScalarAsync());
+            }
+            finally
+            {
+                File.SetUnixFileMode(leaf.FullName, searchable | UnixFileMode.UserRead);
+                File.SetUnixFileMode(parent.FullName, searchable | UnixFileMode.UserRead);
+            }
+        }
+        finally { scratch.Delete(recursive: true); }
     }
 
     [Theory]

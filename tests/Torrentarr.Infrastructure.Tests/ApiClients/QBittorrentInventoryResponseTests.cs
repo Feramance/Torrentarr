@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using FluentAssertions;
+using Torrentarr.Core.Interfaces;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Xunit;
 
@@ -188,6 +189,51 @@ public sealed class QBittorrentInventoryResponseTests
             client.LastConnectionFailure.Should().Contain(reason!).And.NotContain(key).And.NotContain(response);
         }
         await server;
+    }
+
+    [Theory]
+    [InlineData(401, "private-response private-password", TorrentClientConnectionFailureKind.AuthenticationRejected)]
+    [InlineData(200, "Fails.", TorrentClientConnectionFailureKind.AuthenticationRejected)]
+    [InlineData(403, "private-response", TorrentClientConnectionFailureKind.Transient)]
+    [InlineData(403, "Fails.", TorrentClientConnectionFailureKind.Transient)]
+    [InlineData(503, "private-response", TorrentClientConnectionFailureKind.Transient)]
+    public async Task FailedPasswordLogin_ClassifiesStockResponsesWithoutExposingTheBody(
+        int status, string body, TorrentClientConnectionFailureKind expected)
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var server = Task.Run(async () =>
+        {
+            try
+            {
+                while (true)
+                {
+                    var context = await listener.GetContextAsync().WaitAsync(timeout.Token);
+                    context.Request.Url!.AbsolutePath.Should().Be("/api/v2/auth/login");
+                    context.Response.StatusCode = status;
+                    var bytes = Encoding.UTF8.GetBytes(body);
+                    context.Response.ContentLength64 = bytes.Length;
+                    await context.Response.OutputStream.WriteAsync(bytes, timeout.Token);
+                    context.Response.Close();
+                }
+            }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested) { }
+        });
+        try
+        {
+            using var client = new QBittorrentClient("127.0.0.1", port, "private-user", "private-password");
+            (await client.LoginAsync(timeout.Token)).Should().BeFalse();
+            client.LastConnectionFailureKind.Should().Be(expected);
+            client.LastLoginFailure.Should().Contain($"HTTP {status}").And.NotContain("private-response").And.NotContain("private-password");
+            client.LastConnectionFailure.Should().Contain($"HTTP {status}").And.NotContain("private-response").And.NotContain("private-password");
+            if (status == 403)
+                client.LastLoginFailure.Should().NotContain("rejected credentials");
+        }
+        finally
+        {
+            await timeout.CancelAsync();
+            await server;
+        }
     }
 
     [Theory]

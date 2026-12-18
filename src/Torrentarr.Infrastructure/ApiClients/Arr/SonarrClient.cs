@@ -1,5 +1,10 @@
+using System.Net;
 using Newtonsoft.Json;
 using RestSharp;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.Http;
+using Torrentarr.Infrastructure.Services;
 
 namespace Torrentarr.Infrastructure.ApiClients.Arr;
 
@@ -92,51 +97,46 @@ public partial class SonarrClient : IArrActivityClient
     /// <summary>
     /// Trigger series search
     /// </summary>
-    public async Task<bool> SearchSeriesAsync(int seriesId, CancellationToken ct = default)
-    {
-        var request = await CreateRequestAsync("command", Method.Post, ct);
-        AddApiKeyHeader(request);
-
-        var command = new
-        {
-            name = "SeriesSearch",
-            seriesId
-        };
-
-        request.AddJsonBody(command);
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
-    }
+    public Task<bool> SearchSeriesAsync(int seriesId, CancellationToken ct = default)
+        => SubmitSearchAsync(new { name = "SeriesSearch", seriesId }, ct);
 
     /// <summary>Trigger a season search using Sonarr's release selection.</summary>
-    public async Task<bool> SearchSeasonAsync(int seriesId, int seasonNumber, CancellationToken ct = default)
-    {
-        var request = await CreateRequestAsync("command", Method.Post, ct);
-        AddApiKeyHeader(request);
-        request.AddJsonBody(new { name = "SeasonSearch", seriesId, seasonNumber });
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
-    }
+    public Task<bool> SearchSeasonAsync(int seriesId, int seasonNumber, CancellationToken ct = default)
+        => SubmitSearchAsync(new { name = "SeasonSearch", seriesId, seasonNumber }, ct);
 
-    /// <summary>
-    /// Trigger episode search
-    /// </summary>
-    public async Task<bool> SearchEpisodeAsync(List<int> episodeIds, CancellationToken ct = default)
-    {
-        var request = await CreateRequestAsync("command", Method.Post, ct);
-        AddApiKeyHeader(request);
+    /// <summary>Trigger episode search.</summary>
+    public Task<bool> SearchEpisodeAsync(List<int> episodeIds, CancellationToken ct = default)
+        => SubmitSearchAsync(new { name = "EpisodeSearch", episodeIds }, ct);
 
-        var command = new
+    private async Task<bool> SubmitSearchAsync(object command, CancellationToken ct)
+    {
+        RestRequest request;
+        try { request = await CreateRequestAsync("command", Method.Post, ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            name = "EpisodeSearch",
-            episodeIds
-        };
-
+            throw new MutationNotDispatchedException("Sonarr search was cancelled during discovery, before dispatch.");
+        }
+        catch (Exception ex) when (ex is ArrApiException or HttpRequestException or JsonException or OperationCanceledException)
+        {
+            throw new SonarrSearchPreflightException(FailureDiagnostics.FromException(ex, "Sonarr", "search API discovery"));
+        }
+        AddApiKeyHeader(request);
         request.AddJsonBody(command);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
+        // A gateway can lose the response after Sonarr accepts the search. Do not replay the POST here.
+        var response = await ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
+        if (response.IsSuccessful)
+        {
+            await ArrActivityTracking.RecordAcceptedAsync(request, response, ConfigMutationGuard.DispatchedActionToken(ct));
+            return true;
+        }
+
+        if ((int)response.StatusCode is >= 400 and < 500
+            && response.StatusCode is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests))
+            return false;
+
+        ct.ThrowIfCancellationRequested();
+        throw new SonarrSearchSubmissionUnknownException(ResponseFailure.Diagnose(response, "Sonarr", "search submission"));
     }
 
     /// <summary>
@@ -678,3 +678,19 @@ public class EpisodeFile
 }
 
 // Note: CommandResponse and CommandStatus are shared from RadarrClient.cs
+
+internal sealed class SonarrSearchSubmissionUnknownException(FailureDiagnosis? diagnosis) : IOException(
+    diagnosis?.HttpStatus is >= 300 and < 400
+        ? "Sonarr redirected the search POST. Configure the final Sonarr URL; the redirect was not followed."
+        : "Sonarr search may have been accepted; its POST was not replayed. Check Sonarr command history."), IFailureDiagnostic
+{
+    public FailureDiagnosis Diagnosis { get; } = diagnosis ?? FailureDiagnostics.Create("Sonarr", "search submission", "unknown");
+    public string Remediation => Diagnosis.HttpStatus is >= 300 and < 400
+        ? "Configure Torrentarr with the final Sonarr URL. The search redirect was not followed."
+        : "Verify Sonarr command history before starting a manual search. The POST was not replayed within this submission.";
+}
+
+internal sealed class SonarrSearchPreflightException(FailureDiagnosis diagnosis) : IOException(diagnosis.Summary), IFailureDiagnostic
+{
+    public FailureDiagnosis Diagnosis { get; } = diagnosis;
+}

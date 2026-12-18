@@ -12,6 +12,68 @@ public sealed class TrackerScopeTests : IDisposable
 
     public void Dispose() => Directory.Delete(_directory, recursive: true);
 
+    [Theory]
+    [InlineData("media")]
+    [InlineData("MEDIA")]
+    public void CompetingArrOwnersRejectConfigBeforePersistingMigration(string otherCategory)
+    {
+        var original = $"""
+            [Settings]
+            ConfigVersion = '5.14.5'
+            [Radarr-One]
+            Category = 'media'
+            [Sonarr-Two]
+            Category = '{otherCategory}'
+            """;
+        File.WriteAllText(ConfigPath, original);
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Radarr-One"] = new() { Category = "media" };
+        config.ArrInstances["Sonarr-Two"] = new() { Category = otherCategory };
+        ConfigValidationHelper.ValidateArrCategoryPaths(config).Ok.Should().BeFalse();
+        CategoryOwnershipHelper.FindArrSectionForCategory(config, " / media / ").Should().BeNull();
+        CategoryOwnershipHelper.ArrOwnsTorrent(config, config.ArrInstances["Radarr-One"],
+            new TorrentInfo { Category = "media" }).Should().BeFalse();
+        var loader = new ConfigurationLoader(ConfigPath);
+        var load = () => loader.Load();
+        load.Should().Throw<InvalidDataException>().WithMessage("*same Arr category*");
+        File.ReadAllText(ConfigPath).Should().Be(original);
+        File.Exists(ConfigPath + ".bak").Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("qBit.Trackers")]
+    [InlineData("TorrentClient.seedbox.Trackers")]
+    [InlineData("Sonarr-TV.Torrent.Trackers")]
+    public void MigrationPreservesInterleavedLegacyTrackerRules(string trackerTable)
+    {
+        var original = $$"""
+            [Settings]
+            ConfigVersion = '5.14.5'
+            [qBit]
+            Host = 'fixture'
+            [TorrentClient.seedbox]
+            Host = 'fixture'
+            [Sonarr-TV]
+            Category = 'tv'
+            [[{{trackerTable}}]]
+            Name = 'First'
+            URI = 'https://first.example'
+            [{{trackerTable}}.Protection]
+            CompletionMode = 'time'
+            MinimumSeedHours = 36
+            [WebUI]
+            AuthDisabled = false
+            [[{{trackerTable}}]]
+            Name = 'Second'
+            URI = 'https://second.example'
+            """;
+        File.WriteAllText(ConfigPath, original);
+        var config = new ConfigurationLoader(ConfigPath).Load();
+        config.Trackers.Select(rule => rule.Name).Should().Equal("First", "Second");
+        config.Trackers[0].Protection!.MinimumSeedHours.Should().Be(36);
+        File.ReadAllText(ConfigPath + ".bak").Should().Be(original);
+    }
+
     [Fact]
     public void SavePreservesOmittedAndExplicitRemovalAndMessageSettings()
     {
@@ -80,10 +142,6 @@ public sealed class TrackerScopeTests : IDisposable
             ClientIds = ['qBit', 'seedbox']
             URI = 'https://tracker.example'
             Priority = 1
-            [[Trackers]]
-            ArrInstances = ['Sonarr-TV', 'Radarr-Movies']
-            URI = 'https://other.example'
-            Priority = 6
             [[qBit.Trackers]]
             URI = 'https://tracker.example'
             Priority = 2
@@ -93,6 +151,10 @@ public sealed class TrackerScopeTests : IDisposable
             [[TorrentClient.seedbox.Trackers]]
             URI = 'https://tracker.example'
             Priority = 4
+            [["Tr\u0061ckers"]]
+            ArrInstances = ['Sonarr-TV', 'Radarr-Movies']
+            URI = 'https://other.example'
+            Priority = 6
             [[Sonarr-TV.Torrent.Trackers]]
             URI = 'https://tracker.example'
             Priority = 5

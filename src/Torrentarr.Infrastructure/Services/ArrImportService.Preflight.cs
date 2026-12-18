@@ -128,9 +128,21 @@ public partial class ArrImportService
             var queue = await ReadImportQueueAsync(client, torrent.Hash, ct);
             if (queue.Any(item => string.Equals(item["trackedDownloadState"]?.Value<string>(), "importing", StringComparison.OrdinalIgnoreCase)))
                 return Held("Arr is already importing this download.");
-            var previewResource = $"manualimport?downloadId={Uri.EscapeDataString(torrent.Hash)}&filterExistingFiles=true&replaceExistingFiles=true";
+            static string PreviewResource(string downloadId) =>
+                $"manualimport?downloadId={Uri.EscapeDataString(downloadId)}&filterExistingFiles=true&replaceExistingFiles=true";
+            var downloadId = queue.First?["downloadId"]?.Value<string>() ?? torrent.Hash;
+            var previewResource = PreviewResource(downloadId);
             var preview = await client.ReadImportAsync(previewResource, ct) as JArray
                 ?? throw new IOException("Invalid manual import preview.");
+            // Stock Radarr and Sonarr track qBittorrent IDs in uppercase, including downloads missing from the queue.
+            var upperId = downloadId.ToUpperInvariant();
+            if (preview.Count == 0 && queue.Count == 0 && (arr.Type.ToLowerInvariant() is "radarr" or "sonarr")
+                && upperId != downloadId && downloadId.Length is 40 or 64 && downloadId.All(Uri.IsHexDigit))
+            {
+                previewResource = PreviewResource(upperId);
+                preview = await client.ReadImportAsync(previewResource, ct) as JArray
+                    ?? throw new IOException("Invalid manual import preview.");
+            }
             var torrentClient = _qbitManager.GetClient(torrent.ClientInstanceId) ?? throw new IOException("Torrent client is unavailable.");
             var files = await torrentClient.GetTorrentFilesAsync(torrent.Hash, ct);
             var prepared = await PrepareImportFilesAsync(torrent, arr, client, queue, files, preview, ct);
@@ -173,7 +185,6 @@ public partial class ArrImportService
             var ready = prepared.Where(item => item.Decision.State == "ready").ToArray();
             if (ready.Length > 0)
             {
-                if (!await RescueTorrentUnchangedAsync(torrent, ct)) return Held("Torrent identity changed or is ambiguous across clients.");
                 foreach (var item in ready)
                 {
                     var info = new FileInfo(item.LocalPath!);
@@ -191,6 +202,7 @@ public partial class ArrImportService
                     && fresh.Decision.Fingerprint == item.Decision.Fingerprint))) return Held("Import eligibility changed during preflight.");
                 if (await HasUnfinishedImportCommandAsync(client, torrent.Hash, ct))
                     return Held("An import command is already active for this download.");
+                if (!await RescueTorrentUnchangedAsync(torrent, ct)) return Held("Torrent identity changed or is ambiguous across clients.");
                 foreach (var item in ready) { item.Decision.State = "pending"; item.Decision.SubmittedAt = now; }
             }
             var importMode = ready.Length > 0 ? await ResolveProtectedImportModeAsync(torrent, arr, ct) : "Copy";

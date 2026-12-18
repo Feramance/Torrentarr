@@ -287,6 +287,7 @@ nav:
   - development/index.md
   - Code Style: development/code-style.md
   - Testing: development/testing.md
+  - Scenario Verification: development/scenario-verification.md
   - Release Process: development/release-process.md
   - WebUI Development: development/webui.md
   - Maintenance Verification: development/maintenance-verification.md

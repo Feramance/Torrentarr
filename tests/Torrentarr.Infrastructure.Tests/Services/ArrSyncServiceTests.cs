@@ -272,6 +272,56 @@ public sealed class ArrSyncServiceTests : IDisposable
         (await MarkedIds()).Should().BeEmpty();
     }
 
+    [Fact]
+    public async Task MalformedProviderBatchCannotPromotePartialRequestsOrBlockAFreshSibling()
+    {
+        ArrInstanceConfig Arr(string scope)
+        {
+            var arr = MakeInstance("radarr");
+            arr.Category = scope;
+            arr.Search.SearchMissing = true;
+            arr.Search.Ombi = new()
+            {
+                SearchOmbiRequests = true,
+                ApprovedOnly = true,
+                OmbiURI = $"http://{scope}.test",
+                OmbiAPIKey = "fixture"
+            };
+            return arr;
+        }
+        var config = new TorrentarrConfig { ArrInstances = new() { ["Failed"] = Arr("failed"), ["Healthy"] = Arr("healthy") } };
+        var sync = CreateService(config);
+        foreach (var instance in config.ArrInstances.Keys)
+            _db.Movies.AddRange(
+                new MoviesFilesModel { ArrInstance = instance, ArrId = 1, TmdbId = 1, Monitored = true, IsRequest = true, Reason = "Missing" },
+                new MoviesFilesModel { ArrInstance = instance, ArrId = 2, TmdbId = 2, Monitored = true, Reason = "Missing" });
+        await _db.SaveChangesAsync();
+
+        using var http = new HttpClient(new OverseerrRequestFetcherTests.StubHandler
+        {
+            OnSend = req => OverseerrRequestFetcherTests.Json(req.RequestUri!.Host == "failed.test"
+                ? """[{"theMovieDbId":2,"approved":true},null]"""
+                : """[{"theMovieDbId":2,"approved":true}]""")
+        });
+        await sync.MarkRequestsAsync("Failed", http, CancellationToken.None);
+        await sync.MarkRequestsAsync("Healthy", http, CancellationToken.None);
+        var flagged = await _db.Movies.AsNoTracking().Where(m => m.IsRequest)
+            .Select(m => new { m.ArrInstance, m.ArrId }).ToArrayAsync();
+        flagged.Should().BeEquivalentTo(new[] { new { ArrInstance = "Failed", ArrId = 1 }, new { ArrInstance = "Healthy", ArrId = 2 } });
+
+        var executor = new Mock<ISearchExecutor>();
+        var requests = new Dictionary<string, int[]>();
+        executor.Setup(e => e.ExecuteSearchesAsync(It.IsAny<string>(), It.IsAny<IEnumerable<SearchCandidate>>(), It.IsAny<CancellationToken>()))
+            .Callback((string instance, IEnumerable<SearchCandidate> candidates, CancellationToken _) =>
+                requests[instance] = candidates.Where(candidate => candidate.Priority == 0).Select(candidate => candidate.ArrId).ToArray())
+            .ReturnsAsync(new SearchResult());
+        var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, _db, config, executor.Object, sync);
+        await media.SearchMissingMediaAsync("failed");
+        await media.SearchMissingMediaAsync("healthy");
+        requests["Failed"].Should().Equal(new[] { 1 }, because: "the truncated new response must not promote a partial request");
+        requests["Healthy"].Should().Equal(new[] { 2 }, because: "a complete sibling poll independently replaces its confirmed request");
+    }
+
     [Theory]
     [InlineData(true, 1)]
     [InlineData(false, 2)]
@@ -302,15 +352,35 @@ public sealed class ArrSyncServiceTests : IDisposable
                 AirDateUtc = DateTime.UtcNow.AddDays(-2)
             });
         }
+        foreach (var (id, season, episode) in new[] { (4, 1, 2), (5, 1, 3), (6, 2, 1) })
+        {
+            _db.Episodes.Add(new EpisodeFilesModel
+            {
+                ArrInstance = "Sonarr",
+                ArrId = id,
+                SeriesId = 1,
+                ArrSeriesId = 1,
+                Monitored = true,
+                SeasonNumber = season,
+                EpisodeNumber = episode,
+                AirDateUtc = DateTime.UtcNow.AddDays(-2)
+            });
+        }
         await _db.SaveChangesAsync();
+        string? endpoint = null;
+        string? incomplete = null;
         using var http = new HttpClient(new OverseerrRequestFetcherTests.StubHandler
         {
             OnSend = req =>
             {
-                req.RequestUri!.AbsolutePath.Should().Be("/api/v1/Request/tvlite");
+                endpoint = req.RequestUri!.AbsolutePath;
+                if (incomplete != null)
+                    return OverseerrRequestFetcherTests.Json(incomplete);
                 return OverseerrRequestFetcherTests.Json("""
-                    [{"tvDbId":1,"childRequests":[{"denied":true},{"approved":true}]},
-                     {"tvDbId":2,"childRequests":[{"approved":false},{"approved":true,"available":true}]},
+                    [{"tvDbId":1,"childRequests":[{"denied":true},{"approved":true,"seasonRequests":[
+                       {"seasonNumber":1,"episodes":[{"episodeNumber":1,"requested":true},{"episodeNumber":3,"available":true}]}]}]},
+                     {"tvDbId":2,"childRequests":[{"approved":false,"seasonRequests":[
+                       {"seasonNumber":1,"episodes":[{"episodeNumber":1,"requested":false}]}]},{"approved":true,"available":true}]},
                      {"tvDbId":3,"childRequests":[{"approved":true,"denied":true}]}]
                     """);
             }
@@ -319,8 +389,27 @@ public sealed class ArrSyncServiceTests : IDisposable
         await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
         var episodes = await _db.Episodes.AsNoTracking().ToListAsync();
         var candidates = SonarrSearchScope.Candidates(episodes, arr.Search, DateTime.UtcNow);
-        candidates.Should().HaveCount(3);
+        candidates.Should().HaveCount(6);
         candidates.Where(c => c.Priority == 0).Select(c => c.ArrId).Should().BeEquivalentTo(Enumerable.Range(1, preferredCount));
+        endpoint.Should().Be("/api/v1/Request/tv");
+
+        foreach (var malformed in new[]
+        {
+            """[{"tvDbId":1,"childRequests":[{"approved":true}]}]""",
+            """[{"tvDbId":0,"childRequests":[]},{"childRequests":[]}]""",
+            """[{"tvDbId":0,"childRequests":[]},{"tvDbId":null,"childRequests":[]}]""",
+            """[{"tvDbId":0,"childRequests":[]},{"tvDbId":"1","childRequests":[]}]"""
+        })
+        {
+            incomplete = malformed;
+            await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
+            (await _db.Episodes.AsNoTracking().Where(e => e.IsRequest).Select(e => e.ArrId).ToListAsync())
+                .Should().BeEquivalentTo(Enumerable.Range(1, preferredCount));
+        }
+
+        incomplete = """[{"tvDbId":0,"childRequests":[]}]""";
+        await svc.MarkRequestsAsync("Sonarr", http, CancellationToken.None);
+        (await _db.Episodes.AsNoTracking().AnyAsync(e => e.IsRequest)).Should().BeFalse();
     }
 
     [Fact]
