@@ -415,6 +415,12 @@ public partial class TorrentProcessor : ITorrentProcessor
         if (importOwner != null && _config.ArrInstances.TryGetValue(importOwner, out var importConfig)
             && !SharedFiltersAvailable(importConfig.Torrent)) return false;
 
+        if (torrent.AddedOn <= 0)
+        {
+            _logger.LogInformation("Import deferred for {Hash} on {Client}: torrent addition time is unknown", hash, resolvedInstance);
+            return false;
+        }
+
         var isComplete = torrent.Progress >= 1.0 && !IsCheckingState(ParseTorrentState(torrent.State));
         if (torrent.IsAutomationExcluded()) return false;
         // §2.2: Grace period: completion_on=0 means qBit hasn't set it yet; wait until 60s after completion
@@ -431,7 +437,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             ? IsFinishedPausedUpload(torrent) && libraryEntry?.TorrentAddedOn == torrent.AddedOn
                 && _cache.IsFileFiltered(torrent.ClientInstanceId, torrent.Hash)
             : TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State);
-        var notImported = libraryEntry?.Imported != true || torrent.AddedOn <= 0 || libraryEntry.TorrentAddedOn != torrent.AddedOn;
+        var notImported = libraryEntry?.Imported != true || libraryEntry.TorrentAddedOn != torrent.AddedOn;
 
         _logger.LogInformation("Import readiness for {Hash} on {Client}: complete={Complete}, seeding={Seeding}, notImported={NotImported}", hash, resolvedInstance, isComplete, isSeeding, notImported);
         return isComplete && isSeeding && notImported;
@@ -859,6 +865,20 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             var rescue = await _importService.TryRescueImportAsync(torrent, category, ct);
             if (rescue == ImportRescueOutcome.Pending) return;
+            if (rescue == ImportRescueOutcome.PayloadChanged)
+            {
+                if (libraryEntry.Imported || libraryEntry.ImportSubmittedAt.HasValue || libraryEntry.AutoDeletePendingAddedOn.HasValue)
+                {
+                    libraryEntry.Imported = false;
+                    libraryEntry.ImportSubmittedAt = null;
+                    libraryEntry.AutoDeletePendingAddedOn = null;
+                    await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+                }
+                _pathTracker?.InvalidateTorrent(torrent.ClientInstanceId, torrent.Hash);
+                if (await IsReadyForImportAsync(torrent.Hash, torrent.ClientInstanceId, ct))
+                    await ImportTorrentAsync(torrent.Hash, torrent.ClientInstanceId, ct);
+                return;
+            }
             rescueConfirmed = rescue == ImportRescueOutcome.Confirmed;
             if (rescueConfirmed && !libraryEntry.Imported)
                 await CompleteConfirmedImportAsync(torrent, libraryEntry, cleanupComplete: false, ct);

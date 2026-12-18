@@ -458,7 +458,6 @@ class ArrWorkerService : BackgroundService
     {
         var scans = new TorrentScanSchedule(Clock);
         var scannedConnectionRevision = _qbitManager.ConnectionRevision;
-        var torrentIssueResolvedForSearchOnly = false;
         while (!cancellationToken.IsCancellationRequested)
         {
             using var configuration = _config.BeginOperation(_context.InstanceName);
@@ -487,7 +486,6 @@ class ArrWorkerService : BackgroundService
             _runtimeMetrics.Torrent = new("Running", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Torrent.LastSuccess);
             try
             {
-                if (!_instanceConfig.SearchOnly) torrentIssueResolvedForSearchOnly = false;
                 if (!_instanceConfig.SearchOnly && !await _connectivityService.IsConnectedAsync(cycle.Token))
                 {
                     outcome = "waiting for connectivity";
@@ -502,11 +500,8 @@ class ArrWorkerService : BackgroundService
                 {
                     // RSS sync and refresh-download commands use the configured Arr only.
                     await RunPeriodicCommandsAsync(cycle.Token);
-                    if (!torrentIssueResolvedForSearchOnly)
-                    {
-                        await ObserveLoopAsync("torrent", true, cycle.Token, resolution: "Torrent processing disabled by search-only mode");
-                        torrentIssueResolvedForSearchOnly = true;
-                    }
+                    // Reporter admission is best-effort; retry this exact idempotent retirement each cycle.
+                    await ObserveLoopAsync("torrent", true, cycle.Token, resolution: "Torrent processing disabled by search-only mode");
                     processing.Dispose();
                     _consecutiveErrors = 0;
                     outcome = "search only";
@@ -576,7 +571,6 @@ class ArrWorkerService : BackgroundService
                 outcome = cycle.IsCancellationRequested ? "timed out" : "failed";
                 _runtimeMetrics.Torrent = new(cycle.IsCancellationRequested ? "Timed out" : "Error", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Torrent.LastSuccess);
                 _logger.LogError(ex, "Error processing torrents for {Instance}", _context.InstanceName);
-                torrentIssueResolvedForSearchOnly = false;
                 await ObserveLoopAsync("torrent", false, cancellationToken);
                 HandleProcessingError();
             }

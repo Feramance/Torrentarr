@@ -1056,6 +1056,7 @@ public class SeedingService : ISeedingService
                         _config.GetTorrentClient(instanceName), current!, TorrentStateCommands.Delete, cancellationToken);
                     _logger.LogInformation("Seeding removal result for {Hash}: accepted={Accepted}", torrent.Hash, deleted);
                     if (deleted) RecordRemoval(instanceName, torrent);
+                    else result.TorrentsProtected++;
                 }
                 else
                 {

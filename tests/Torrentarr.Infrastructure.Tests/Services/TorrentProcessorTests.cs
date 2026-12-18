@@ -902,6 +902,7 @@ public sealed class TorrentProcessorTests : IDisposable
             QBitInstanceName = "qBit",
             Progress = 1,
             State = "uploading",
+            AddedOn = DateTimeOffset.UtcNow.AddMinutes(-3).ToUnixTimeSeconds(),
             CompletionOn = DateTimeOffset.UtcNow.AddMinutes(-2).ToUnixTimeSeconds()
         };
         _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "qBit", Category = category });

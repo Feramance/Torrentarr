@@ -341,14 +341,19 @@ public static class LogFileApi
         });
     }
 
-    public static async Task StreamAsync(HttpContext ctx, string logsRoot, string name, CancellationToken ct)
+    public static Task StreamAsync(HttpContext ctx, string logsRoot, string name, CancellationToken ct) =>
+        StreamAsync(ctx, logsRoot, name, ct, path => new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+
+    internal static async Task StreamAsync(HttpContext ctx, string logsRoot, string name, CancellationToken ct,
+        Func<string, FileStream> openPlainLog)
     {
         using var lifetime = ctx.CreateWebUIStreamLifetime(ct);
-        try { await StreamCoreAsync(ctx, logsRoot, name, lifetime.Token); }
+        try { await StreamCoreAsync(ctx, logsRoot, name, lifetime.Token, openPlainLog); }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
     }
 
-    private static async Task StreamCoreAsync(HttpContext ctx, string logsRoot, string name, CancellationToken ct)
+    private static async Task StreamCoreAsync(HttpContext ctx, string logsRoot, string name, CancellationToken ct,
+        Func<string, FileStream> openPlainLog)
     {
         var path = ResolveLogFile(logsRoot, name);
         if (path == null || !File.Exists(path))
@@ -406,7 +411,7 @@ public static class LogFileApi
 
             try
             {
-                await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                await using var fs = openPlainLog(path);
                 var length = fs.Length;
                 if (!initialized)
                 {

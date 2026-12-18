@@ -101,13 +101,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
             && SameInspectedPayload(current) && SeedingService.SameRemovalCandidate(expected, current!)
             && current!.Eta > maxSlowEta;
 
-        async Task<bool> SlowTriggerStillPresentAsync() => maxSlowEta == null
-            || await SlowCleanupUsesNormalSpeedAsync() && StillSlow((await client.GetTorrentsAsync(cancellationToken: ct))
-                .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)));
-
-        Task<bool> SlowCleanupUsesNormalSpeedAsync() => !respectAlternateSpeedLimits
-            ? Task.FromResult(true)
-            : TorrentProcessor.AllowsSlowCleanupAsync(client, expected, _logger, ct);
+        async Task<bool> SlowTriggerStillPresentAsync()
+        {
+            if (maxSlowEta == null) return true;
+            var current = (await client.GetTorrentsAsync(cancellationToken: ct))
+                .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+            return StillSlow(current) && (!respectAlternateSpeedLimits
+                || await TorrentProcessor.AllowsSlowCleanupAsync(client, expected, _logger, ct));
+        }
 
         const string payloadChanged = "The inspected torrent changed before deletion.";
         const string slowTriggerChanged = "Fresh torrent evidence no longer confirms slow-download removal.";
@@ -370,7 +371,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (!await ImportPayloadStillMatchesAsync(current))
                     return new(false, true, 0, importPayloadChanged, Deferred: true);
                 // Check while active; our own recycle pause makes the client's later ETA unusable.
-                if (!StillSlow(current) || !await SlowCleanupUsesNormalSpeedAsync())
+                if (!await SlowTriggerStillPresentAsync())
                     return new(false, true, 0, slowTriggerChanged, Deferred: true);
                 if (!current.IsStopped && !current.State.Contains("paused", StringComparison.OrdinalIgnoreCase))
                 {

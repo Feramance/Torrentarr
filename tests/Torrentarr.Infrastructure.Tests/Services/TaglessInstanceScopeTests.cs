@@ -108,12 +108,14 @@ public sealed class TaglessInstanceScopeTests
     }
 
     [Theory]
-    [InlineData(false, 0, false)]
-    [InlineData(true, 0, false)]
-    [InlineData(true, null, true)]
-    [InlineData(true, -1, true)]
+    [InlineData(false, true, 0, false)]
+    [InlineData(true, true, 0, false)]
+    [InlineData(true, false, 0, false)]
+    [InlineData(true, false, null, false)]
+    [InlineData(true, true, null, true)]
+    [InlineData(true, true, -1, true)]
     public async Task IsReadyForImportAsync_ScopesClientAndImportedStateByInstance(
-        bool primaryComplete, int? storedAdditionOffset, bool primaryReady)
+        bool primaryComplete, bool knownAddition, int? storedAdditionOffset, bool primaryReady)
     {
         const string hash = "abc123";
         var completionOn = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds();
@@ -130,7 +132,7 @@ public sealed class TaglessInstanceScopeTests
             Category = "radarr",
             Progress = primaryComplete ? 1.0 : 0.5,
             State = primaryComplete ? "stalledUP" : "stalledDL",
-            AddedOn = addedOn,
+            AddedOn = knownAddition ? addedOn : 0,
             CompletionOn = primaryComplete ? completionOn : 0
         });
         RegisterStubClient(manager, "qBit-seedbox", new TorrentInfo
@@ -154,7 +156,7 @@ public sealed class TaglessInstanceScopeTests
         (await processor.IsReadyForImportAsync(hash, "qBit-seedbox"))
             .Should().BeTrue("the seedbox copy is complete and its database row is unimported");
         (await processor.IsReadyForImportAsync(hash, "qBit"))
-            .Should().Be(primaryReady, "only an import bound to the current addition counts");
+            .Should().Be(primaryReady, "an unknown addition is held, and only an import bound to the current known addition counts");
     }
 
     private static void RegisterStubClient(

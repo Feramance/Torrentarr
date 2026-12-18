@@ -585,6 +585,39 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SlowRemovalRechecksEvidenceImmediatelyBeforeDeleteOrPause(bool recycle)
+    {
+        var torrent = AddTorrent();
+        torrent.State = "downloading";
+        torrent.Progress = .5;
+        torrent.AmountLeft = 2;
+        torrent.LastActivity = 2;
+        torrent.Eta = 120;
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        var snapshot = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!;
+        snapshot.ClientInstanceId = torrent.ClientInstanceId;
+        var reads = 0;
+        _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (++reads >= 5 && recycle) torrent.Eta = 60;
+                return _torrents;
+            });
+        _client.Setup(c => c.GetAlternateSpeedLimitsStateAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => !recycle && reads >= 3);
+
+        var result = await _deletion.RemoveSlowTorrentAsync(snapshot, 60, respectAlternateSpeedLimits: !recycle);
+
+        result.Deferred.Should().BeTrue(result.Error);
+        result.Error.Should().Contain("no longer confirms slow-download removal");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        _client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        File.Exists(Path.Combine(_root, torrent.Name)).Should().BeTrue();
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
@@ -639,6 +672,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
             var result = await _seeding.RemoveCompletedTorrentsAsync("movies");
             result.Errors.Should().BeEmpty();
             result.TorrentsRemoved.Should().Be(payloadChanged ? 0 : 1);
+            result.TorrentsProtected.Should().Be(payloadChanged ? 1 : 0);
         }
         else
         {

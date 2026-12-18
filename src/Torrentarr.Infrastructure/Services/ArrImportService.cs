@@ -119,7 +119,7 @@ public partial class ArrImportService : IArrImportService
             if (!imported) return false;
             if (receipt == null)
                 return await ConfirmsUnscopedImportAsync(torrent, arr, type, matching, cancellationToken);
-            if (!await ImportReceiptPayloadStillMatchesAsync(torrent, receipt.Files, cancellationToken)) return false;
+            if (await ReadImportPayloadProofAsync(torrent, receipt, cancellationToken) != ImportPayloadProof.Matches) return false;
             if (receipt.State == "confirmed") return await ImportReceiptIsCurrentAsync(key, previous!, cancellationToken);
 
             // A download-level history event cannot clear a partially imported pack.
@@ -130,6 +130,8 @@ public partial class ArrImportService : IArrImportService
             {
                 if (!ConfirmExternalImportFile(history.OfType<JObject>(), evidence, file)) return false;
             }
+            // Clearing a sibling queue row does not attribute its history to this receipt.
+            if (!await IsUniqueExternalImportOwnerAsync(torrent, cancellationToken)) return false;
             SetPlanState(receipt);
             return receipt.State == "confirmed" && await StoreImportPlanAsync(key, receipt, previous, cancellationToken);
         }

@@ -2021,7 +2021,7 @@ public class ArrSyncService
             if (_imports != null)
             {
                 var rescue = await _imports.TryRescueImportAsync(matches[0].Torrent, cfg.Category, ct);
-                if (rescue is ImportRescueOutcome.Pending or ImportRescueOutcome.Confirmed) continue;
+                if (rescue is ImportRescueOutcome.Pending or ImportRescueOutcome.Confirmed or ImportRescueOutcome.PayloadChanged) continue;
             }
             else if (cfg.Torrent.RescueBlockedImports) continue;
             if (FailedTorrentRouting.Enabled(cfg))
