@@ -629,6 +629,129 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         _posts.Should().ContainSingle();
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ConfirmationBeforePreflightRequiresCurrentReceiptPayload(bool previouslyConfirmed, bool unavailable)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        _history = [ImportEvent(1, "episode.mkv")];
+        _queueClear = true;
+        Advance(61);
+        if (previouslyConfirmed)
+            (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
+        var key = ImportPlanReceipt.Key(_torrent);
+        string Saved() => _db.MaintenanceState.AsNoTracking().Single(row => row.Key == key).Data;
+        var before = Saved();
+        if (unavailable)
+            _client.Setup(client => client.GetTorrentFilesAsync("download", It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("fixture read unavailable"));
+        else
+        {
+            var payload = Path.Combine(_root, "Pack", "episode.mkv");
+            File.WriteAllText(payload, "new!");
+            File.SetLastWriteTimeUtc(payload, File.GetLastWriteTimeUtc(payload).AddMinutes(1));
+        }
+
+        // Exercise the same public checks used by TorrentProcessor finalization, without rescanning preflight.
+        using var restarted = OpenDb();
+        (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        (await Service(restarted).TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Pending);
+        if (previouslyConfirmed)
+            (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object,
+                _config.TorrentClients["fixture"], _torrent, default)).Should().BeFalse();
+        Saved().Should().Be(before);
+        _posts.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task ExternalHistoryCannotConfirmChangedFileInPartialReceiptBeforePreflight()
+    {
+        AddEpisode("first.mkv", [1], 1000, 900);
+        AddEpisode("second.mkv", [2], 1000, 1100);
+        await Service().TriggerImportAsync(_torrent, "media");
+        _history = [ImportEvent(1, "first.mkv")];
+        _queueClear = true;
+        Advance(61);
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.NotApplicable);
+        Receipt().State.Should().Be("partial");
+
+        var payload = Path.Combine(_root, "Pack", "first.mkv");
+        File.WriteAllText(payload, "new!");
+        File.SetLastWriteTimeUtc(payload, File.GetLastWriteTimeUtc(payload).AddMinutes(1));
+        _history = [ImportEvent(1, "first.mkv"), ImportEvent(2, "second.mkv")];
+
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        Receipt().State.Should().Be("partial");
+        _posts.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task FinalRemovalProofRequiresUnchangedReceiptAfterFileRead()
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        await Service().TriggerImportAsync(_torrent, "media");
+        _history = [ImportEvent(1, "episode.mkv")];
+        _queueClear = true;
+        Advance(61);
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
+        var receipt = Receipt();
+        receipt.CheckedAt++;
+        _client.Setup(client => client.GetTorrentFilesAsync("download", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                using var writer = OpenDb();
+                MaintenancePersistence.Write(writer, ImportPlanReceipt.Key(_torrent), receipt);
+                return _files;
+            });
+
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object,
+            _config.TorrentClients["fixture"], _torrent, default)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProcessorDoesNotFinalizeChangedReceiptBeforePreflight(bool changed)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        await Service().TriggerImportAsync(_torrent, "media");
+        _history = [ImportEvent(1, "episode.mkv")];
+        _queueClear = true;
+        Advance(61);
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
+        _config.Settings.Tagless = true;
+        _torrent.State = "stoppedUP"; // The processor checks IsImportedAsync before rescue/preflight on this path.
+        _db.TorrentLibrary.Add(new()
+        {
+            Hash = _torrent.Hash,
+            Category = "media",
+            ArrInstance = "Arr",
+            QbitInstance = "fixture",
+            TorrentAddedOn = _torrent.AddedOn,
+            ImportSubmittedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds()
+        });
+        await _db.SaveChangesAsync();
+
+        if (changed)
+        {
+            var payload = Path.Combine(_root, "Pack", "episode.mkv");
+            File.WriteAllText(payload, "new!");
+            File.SetLastWriteTimeUtc(payload, File.GetLastWriteTimeUtc(payload).AddMinutes(1));
+        }
+
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
+            Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: Service());
+        await processor.ProcessTorrentsAsync("media");
+
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object,
+            _config.TorrentClients["fixture"], _torrent, default)).Should().Be(!changed);
+        (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).Imported.Should().Be(!changed);
+        _posts.Should().ContainSingle();
+    }
+
     [Fact]
     public async Task EarlierImportHistoryCannotReconfirmChangedSourceAtTheSamePath()
     {

@@ -93,7 +93,9 @@ public partial class ArrImportService : IArrImportService
             if (receipt?.State == "pending") return false;
             if (receipt != null && receipt.AddedOn != torrent.AddedOn) receipt = null;
             var type = arr.Type.ToLowerInvariant();
-            if (receipt != null && (receipt.Server != ArrActivityTracking.ServerKey(arr)
+            if (receipt != null && (!HashMatches(receipt.Hash, torrent.Hash)
+                || !receipt.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+                || receipt.Server != ArrActivityTracking.ServerKey(arr)
                 || receipt.Instance != section || receipt.Type != type
                 || ClientPathKey(receipt.ContentPath) != ClientPathKey(torrent.ContentPath)
                 || ClientPathKey(receipt.SavePath) != ClientPathKey(torrent.SavePath))) return false;
@@ -117,7 +119,8 @@ public partial class ArrImportService : IArrImportService
             if (!imported) return false;
             if (receipt == null)
                 return await ConfirmsUnscopedImportAsync(torrent, arr, type, matching, cancellationToken);
-            if (receipt.State == "confirmed") return true;
+            if (!await ImportReceiptPayloadStillMatchesAsync(torrent, receipt.Files, cancellationToken)) return false;
+            if (receipt.State == "confirmed") return await ImportReceiptIsCurrentAsync(key, previous!, cancellationToken);
 
             // A download-level history event cannot clear a partially imported pack.
             var ambiguousPaths = receipt.Files.SelectMany(file => new[] { file.OwnedPath, ClientPathKey(file.Path) }.Distinct())

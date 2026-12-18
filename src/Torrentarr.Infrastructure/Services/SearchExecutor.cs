@@ -213,7 +213,16 @@ public class SearchExecutor : ISearchExecutor
         var drained = result.Errors.Count == 0 && !pacingDeferred;
         var submissionStopped = pacingDeferred;
 
-        foreach (var plan in plans)
+        var server = ArrActivityTracking.ServerKey(arrConfig);
+        var scopeInstance = instanceName.ToUpperInvariant();
+        var provider = arrConfig.Type.ToUpperInvariant();
+        var replacementAction = SonarrSearchHolds.RetryCompletion.Subject != null;
+        var orderedPlans = plans.Select(plan => (Plan: plan, Scope: replacementAction || Replacement(plan)
+            ? (SearchSubmissionTiming.CandidateScope?)null : RejectionScope(scopeInstance, server, provider, plan)));
+        // A short deadline may admit only one bad command per pass. Even after its cooldown
+        // expires, let previously untried work go first; preserve ordering within each group.
+        foreach (var (plan, rejectionScope) in orderedPlans.OrderBy(item =>
+                     item.Scope is { } scope && _timing.WasRejected(scope)))
         {
             RequireCurrentConfiguration();
             using var failureObservation = FailureObservation.Begin();
@@ -241,6 +250,9 @@ public class SearchExecutor : ISearchExecutor
             if (deadline.HasValue) await gate.WaitAsync(cancellationToken);
             try
             {
+                RequireCurrentConfiguration();
+                if (rejectionScope is { } scope && _timing.RejectionCoolingDown(scope, Clock.GetUtcNow()))
+                    continue;
                 _logger.LogTrace("Search plan for {Title}: mediaId={MediaId}; reason={Reason}; scope={Scope}; coveredIds={CoveredIds}; priority={Priority}; year={Year}; deadline={Deadline:O}; commandLimit={CommandLimit}; submissionDelay={Delay}s",
                     candidate.Title, candidate.ArrId, candidate.Reason, plan.Command.Length == 0 ? arrConfig.Type : plan.Command, string.Join(",", plan.Covered.Select(c => c.ArrId)), candidate.Priority, candidate.Year, deadline, searchLimit, searchLoopDelay);
                 cancellationToken.ThrowIfCancellationRequested();
@@ -265,7 +277,7 @@ public class SearchExecutor : ISearchExecutor
                 if (OutOfBudget(delay))
                 { Yield(); drained = false; submissionStopped = true; break; }
 
-                var replacement = Replacement(plan);
+                var replacement = rejectionScope == null;
                 var commandAccepted = false;
                 SonarrSearchHolds.Admission? sonarrAdmission = null;
                 var sonarrMayHaveDispatched = false;
@@ -423,6 +435,7 @@ public class SearchExecutor : ISearchExecutor
                     }
                     if (triggered)
                     {
+                        if (rejectionScope is { } acceptedScope) _timing.ClearRejection(acceptedScope);
                         _logger.LogInformation("Search accepted for {Title} [id={ArrId}, reason={Reason}], covering {Count} items", candidate.Title, candidate.ArrId, candidate.Reason, plan.Covered.Count);
                         commandAccepted = true;
                         result.SearchesTriggered++;
@@ -462,7 +475,11 @@ public class SearchExecutor : ISearchExecutor
                         _logger.LogInformation("SearchExecutor: search not triggered for {Title}", candidate.Title);
                         // Preserve the per-item issue, but do not pin a proactive pass/year.
                         // A saved replacement must stay pending and use its row's retry delay.
-                        if (candidateRejected && !replacement) continue;
+                        if (candidateRejected && rejectionScope is { } rejectedScope)
+                        {
+                            _timing.RememberRejection(rejectedScope, Clock.GetUtcNow(), arrConfig.Search.SearchRequestsEvery);
+                            continue;
+                        }
                         submissionStopped = true;
                         drained = false;
                         result.Errors.Add(FailureObservation.Current?.Summary ?? "Search submission could not be confirmed.");
@@ -556,6 +573,17 @@ public class SearchExecutor : ISearchExecutor
             _ => plan.Trigger.ArrId.ToString()
         };
         return SonarrSearchHolds.RetryCompletion.Subject is { } retry ? $"replacement:{retry}:{subject}" : subject;
+    }
+
+    private static SearchSubmissionTiming.CandidateScope RejectionScope(string instance, string server, string provider,
+        SonarrSearchPlan plan)
+    {
+        var type = plan.Trigger.Type?.ToUpperInvariant() ?? "";
+        var command = plan.Command.Length == 0 ? $"{provider}:{type}" : plan.Command;
+        var subject = plan.Command == "EpisodeSearch"
+            ? string.Join(",", plan.Covered.Select(candidate => candidate.ArrId).Distinct().Order())
+            : type == "AUTHOR" ? (plan.Trigger.AuthorId ?? plan.Trigger.ArrId).ToString() : SearchSubject(plan);
+        return new(instance, server, command, subject);
     }
 
     private static bool Replacement(SonarrSearchPlan plan) =>

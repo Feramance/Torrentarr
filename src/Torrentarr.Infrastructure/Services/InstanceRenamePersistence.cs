@@ -13,9 +13,10 @@ namespace Torrentarr.Infrastructure.Services;
 
 public static class InstanceRenamePersistence
 {
-    private const string OtherArrSearchPattern = "OTHER-ARR-SEARCH|*";
+    private const string OtherArrSearchPattern = OtherArrSearchReceipt.Prefix + "*";
+    private const string RadarrSearchSuffix = "|radarr-search";
 
-    internal sealed record StateMove(string Table, string Column, string Source, string Destination, List<long> Rows);
+    internal sealed record StateMove(string Table, string Column, string Source, string Destination, List<long> Rows, string? ReceiptScope = null);
     internal sealed record DirectoryMove(string Source, string Destination);
     internal sealed record Journal(string OldDigest, string NewDigest, List<StateMove> State, List<DirectoryMove> Directories, string? DatabasePath = null);
     private static readonly (string Table, string Column)[] ArrStateColumns =
@@ -110,6 +111,20 @@ public static class InstanceRenamePersistence
                     // The receipt key binds the original endpoint; only its section owner changes.
                     state.Add(new("torrentarr_maintenance_state", "OtherArrSearchInstance", rename.Name, destination,
                         await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, OtherArrSearchPattern, "$.Instance", ct, acceptedOnly: true)));
+                    var sourceArr = current.ArrInstances[rename.Name];
+                    var destinationArr = updated.ArrInstances[destination];
+                    if (sourceArr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
+                        && destinationArr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(sourceArr.URI))
+                    {
+                        var endpoint = RadarrSearchReceipt.CanonicalEndpoint(sourceArr.URI);
+                        if (endpoint == RadarrSearchReceipt.CanonicalEndpoint(destinationArr.URI))
+                        {
+                            var endpointHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint)));
+                            var scope = $"V2-{endpointHash}:";
+                            state.Add(new("torrentarr_maintenance_state", "Key", rename.Name, destination,
+                                await StateRowsAsync(connection, transaction, rename.Name, ct, receiptScope: scope), scope));
+                        }
+                    }
                 }
                 if (client != null)
                 {
@@ -240,11 +255,15 @@ public static class InstanceRenamePersistence
         return rows;
     }
 
-    private static async Task<List<long>> StateRowsAsync(DbConnection connection, DbTransaction transaction, string client, CancellationToken ct, string? kind = null)
+    private static async Task<List<long>> StateRowsAsync(DbConnection connection, DbTransaction transaction, string client, CancellationToken ct, string? kind = null, string? receiptScope = null)
     {
         await using var command = connection.CreateCommand(); command.Transaction = transaction;
-        command.CommandText = "SELECT rowid FROM torrentarr_maintenance_state WHERE substr(Key,1,length($prefix))=$prefix";
-        Add(command, "$prefix", client.ToUpperInvariant() + "|" + (kind == null ? "" : "|" + kind));
+        command.CommandText = """
+            SELECT rowid FROM torrentarr_maintenance_state WHERE substr(Key,1,length($prefix))=$prefix
+                AND ($suffix IS NULL OR substr(Key,-length($suffix))=$suffix)
+            """;
+        Add(command, "$prefix", client.ToUpperInvariant() + "|" + (receiptScope ?? (kind == null ? "" : "|" + kind)));
+        Add(command, "$suffix", receiptScope != null ? RadarrSearchSuffix : (object)DBNull.Value);
         var rows = new List<long>();
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct)) rows.Add(reader.GetInt64(0));
@@ -316,12 +335,14 @@ public static class InstanceRenamePersistence
                         if (!await reader.ReadAsync(ct)) throw new InvalidOperationException("Automation state disappeared during rename.");
                         key = reader.GetString(0); json = reader.GetString(1);
                     }
-                    var oldPrefix = move.Source.ToUpperInvariant() + "|";
-                    var newPrefix = move.Destination.ToUpperInvariant() + "|";
+                    var oldPrefix = move.Source.ToUpperInvariant() + "|" + move.ReceiptScope;
+                    var newPrefix = move.Destination.ToUpperInvariant() + "|" + move.ReceiptScope;
+                    if (move.ReceiptScope != null && !key.EndsWith(RadarrSearchSuffix, StringComparison.Ordinal))
+                        throw new InvalidOperationException("Saved Radarr search changed during rename recovery.");
                     if (key.StartsWith(newPrefix, StringComparison.Ordinal)) continue;
                     if (!key.StartsWith(oldPrefix, StringComparison.Ordinal)) throw new InvalidOperationException("Automation owner changed during rename.");
                     var newKey = newPrefix + key[oldPrefix.Length..];
-                    if (JToken.Parse(json) is JObject data)
+                    if (move.ReceiptScope == null && JToken.Parse(json) is JObject data)
                     {
                         if (data.ContainsKey("ClientInstanceId")) data["ClientInstanceId"] = move.Destination;
                         foreach (var directory in journal.Directories)

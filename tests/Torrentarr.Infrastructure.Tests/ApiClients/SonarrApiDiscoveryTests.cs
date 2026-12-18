@@ -1299,7 +1299,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         cfg.ArrInstances["Sonarr-test"] = arr;
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var series = new SeriesFilesModel { ArrId = 1, ArrInstance = "Sonarr-test", Monitored = true, QualityProfileId = 1 };
+        var series = new SeriesFilesModel { ArrId = 1, TvdbId = 1, ArrInstance = "Sonarr-test", Monitored = true, QualityProfileId = 1 };
         db.Series.Add(series);
         for (var id = 1; id <= 3; id++)
             db.Episodes.Add(new EpisodeFilesModel

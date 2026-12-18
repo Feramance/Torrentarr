@@ -332,7 +332,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         const int movieId = 8;
         await using var db = OpenDatabase();
         await db.Database.EnsureCreatedAsync();
-        db.Movies.Add(new() { ArrInstance = instance, ArrId = movieId, Title = "Fixture movie" });
+        db.Movies.Add(new() { ArrInstance = instance, ArrId = movieId, TmdbId = movieId, Title = "Fixture movie" });
         await db.SaveChangesAsync();
 
         using var listener = LoopbackHttpListener.Start(out var port);
@@ -416,20 +416,23 @@ public sealed class RadarrSearchReceiptTests : IDisposable
     }
 
     [Theory]
-    [InlineData(400, true)]
-    [InlineData(400, false)]
-    [InlineData(401, false)]
-    [InlineData(503, false)]
-    [InlineData(0, false)]
-    public async Task MissingSearchSkipsOnlyDefiniteCandidateRejectionAndCanAdvanceYear(int status, bool structured)
+    [InlineData(400, true, false, false)]
+    [InlineData(400, true, true, false)]
+    [InlineData(400, true, true, true)]
+    [InlineData(400, false, false, false)]
+    [InlineData(401, false, false, false)]
+    [InlineData(503, false, false, false)]
+    [InlineData(0, false, false, false)]
+    public async Task MissingSearchSkipsOnlyDefiniteCandidateRejectionAndCanAdvanceYear(int status, bool structured, bool slow, bool expiredHint)
     {
         const string instance = "Radarr";
         await using var db = OpenDatabase();
         await db.Database.EnsureCreatedAsync();
         db.Movies.AddRange(
             new() { ArrInstance = instance, ArrId = 1, Title = "Rejected", Year = 2010, Monitored = true, IsRequest = true },
-            new() { ArrInstance = instance, ArrId = 2, Title = "Same year", Year = 2010, Monitored = true },
-            new() { ArrInstance = instance, ArrId = 3, Title = "Next year", Year = 2020, Monitored = true });
+            new() { ArrInstance = instance, ArrId = 2, Title = "Same year", Year = 2010, Monitored = true, IsRequest = slow },
+            new() { ArrInstance = instance, ArrId = 3, Title = "Third movie", Year = slow ? 2010 : 2020, Monitored = true });
+        if (slow) db.Movies.Add(new() { ArrInstance = instance, ArrId = 4, Title = "Next year", Year = 2020, Monitored = true });
         await db.SaveChangesAsync();
 
         using var listener = LoopbackHttpListener.Start(out var port);
@@ -441,6 +444,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         arr.Search.SearchLimit = 1;
         config.ArrInstances[instance] = arr;
         var attempts = new List<int>();
+        var clock = new TraversalClock();
         var fake = Task.Run(async () =>
         {
             while (!safety.IsCancellationRequested)
@@ -456,8 +460,10 @@ public sealed class RadarrSearchReceiptTests : IDisposable
                     using var reader = new StreamReader(context.Request.InputStream);
                     var id = JObject.Parse(await reader.ReadToEndAsync(safety.Token))["movieIds"]![0]!.Value<int>();
                     attempts.Add(id);
-                    context.Response.StatusCode = id == 1 ? status : 201;
-                    payload = id == 1 ? structured ? """[{"propertyName":"MovieIds"}]""" : "{}" : $"{{\"id\":{20 + id}}}";
+                    var rejects = id == 1 || slow && id == 2;
+                    if (slow && rejects) clock.Now += TimeSpan.FromSeconds(70);
+                    context.Response.StatusCode = rejects ? status : 201;
+                    payload = rejects ? structured ? """[{"propertyName":"MovieIds"}]""" : "{}" : $"{{\"id\":{20 + id}}}";
                 }
                 else context.Request.HttpMethod.Should().Be("GET");
                 context.Response.ContentType = "application/json";
@@ -465,20 +471,46 @@ public sealed class RadarrSearchReceiptTests : IDisposable
             }
         });
         var restart = new DatabaseRestartCoordinator();
-        var clock = new TraversalClock();
-        var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart),
-            restart)
-        { Clock = clock };
+        var timing = new SearchSubmissionTiming();
         var years = new SearchYearCursor();
-        var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor,
-            new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, restart), years);
+
+        ArrMediaService NewSearchPass()
+        {
+            var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+                new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart),
+                restart, null, timing)
+            { Clock = clock };
+            return new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor,
+                new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, restart), years);
+        }
 
         try
         {
             DateTimeOffset? deadline = status == 0 ? null : clock.Now.AddMinutes(2);
-            var first = await media.SearchMissingMediaAsync("movies", deadline, safety.Token);
-            if (structured)
+            var first = await NewSearchPass().SearchMissingMediaAsync("movies", deadline, safety.Token);
+            if (slow)
+            {
+                first.BudgetExhausted.Should().BeTrue();
+                first.SearchedIds.Should().BeEmpty();
+                clock.Now += TimeSpan.FromMinutes(5);
+                var second = await NewSearchPass().SearchMissingMediaAsync("movies", clock.Now.AddMinutes(2), safety.Token);
+                second.BudgetExhausted.Should().BeTrue();
+                second.SearchedIds.Should().BeEmpty();
+                clock.Now += TimeSpan.FromMinutes(expiredHint ? 16 : 5);
+                var third = await NewSearchPass().SearchMissingMediaAsync("movies", clock.Now.AddMinutes(2), safety.Token);
+                third.SearchedIds.Should().Equal(3);
+                if (expiredHint)
+                    third.BudgetExhausted.Should().BeTrue("the newly accepted movie uses the normal delay");
+                else
+                {
+                    third.LoopCompleted.Should().BeTrue();
+                    years.Advance(instance).Should().BeTrue();
+                    clock.Now += TimeSpan.FromMinutes(6);
+                    (await NewSearchPass().SearchMissingMediaAsync("movies", clock.Now.AddMinutes(2), safety.Token))
+                        .SearchedIds.Should().Equal(4);
+                }
+            }
+            else if (structured)
             {
                 first.SearchedIds.Should().Equal(2);
                 first.Errors.Should().BeEmpty();
@@ -486,7 +518,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
                 first.BudgetExhausted.Should().BeFalse();
                 years.Advance(instance).Should().BeTrue();
                 clock.Now += TimeSpan.FromMinutes(6);
-                (await media.SearchMissingMediaAsync("movies", clock.Now.AddMinutes(2), safety.Token))
+                (await NewSearchPass().SearchMissingMediaAsync("movies", clock.Now.AddMinutes(2), safety.Token))
                     .SearchedIds.Should().Equal(3);
                 (await db.Movies.AsNoTracking().SingleAsync(movie => movie.ArrId == 1, safety.Token)).Searched.Should().BeFalse();
             }
@@ -502,13 +534,18 @@ public sealed class RadarrSearchReceiptTests : IDisposable
             await fake;
         }
 
-        int[] expected = structured ? [1, 2, 3] : status == 0 ? [] : [1];
+        int[] expected = expiredHint ? [1, 2, 3] : slow ? [1, 2, 3, 4] : structured ? [1, 2, 3] : status == 0 ? [] : [1];
         attempts.Should().Equal(expected);
     }
 
     private sealed class TraversalClock : TimeProvider
     {
-        internal DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        private long _now = DateTimeOffset.UtcNow.UtcTicks;
+        internal DateTimeOffset Now
+        {
+            get => new(Interlocked.Read(ref _now), TimeSpan.Zero);
+            set => Interlocked.Exchange(ref _now, value.UtcTicks);
+        }
         public override DateTimeOffset GetUtcNow() => Now;
     }
 

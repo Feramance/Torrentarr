@@ -1159,7 +1159,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             && !HasTag(torrent, FreeSpacePausedTag)
             && !continuousStallHold
             && (!stalledIgnore || (stalledSettings.StalledDelay == -1 && IsDownloadState(state)))
-            && (arrCfg?.Torrent.RespectAlternateSpeedLimits != true || await AllowsSlowCleanupAsync(client, torrent, ct)))
+            && (arrCfg?.Torrent.RespectAlternateSpeedLimits != true || await AllowsSlowCleanupAsync(client, torrent, _logger, ct)))
         {
             _logger.LogWarning("Deleting slow torrent (ETA {Eta}s > MaxETA {Max}s): [{Name}] ({Hash})",
                 torrent.Eta, maxEta, torrent.Name, torrent.Hash);
@@ -1168,8 +1168,9 @@ public partial class TorrentProcessor : ITorrentProcessor
             {
                 if (await DeleteTorrentFromClientAsync(client, torrent, deleteFiles: true, ct,
                     stillApplies: async current => current.Eta > maxEta
-                        && (arrCfg?.Torrent.RespectAlternateSpeedLimits != true || await AllowsSlowCleanupAsync(client, current, ct)),
-                    requireObservation: continuousStall, maxSlowEta: maxEta))
+                        && (arrCfg?.Torrent.RespectAlternateSpeedLimits != true || await AllowsSlowCleanupAsync(client, current, _logger, ct)),
+                    requireObservation: continuousStall, maxSlowEta: maxEta,
+                    respectAlternateSpeedLimits: arrCfg?.Torrent.RespectAlternateSpeedLimits == true))
                     stats.Failed++;
             }
         }
@@ -1376,7 +1377,8 @@ public partial class TorrentProcessor : ITorrentProcessor
     private async Task<bool> DeleteTorrentFromClientAsync(
         ITorrentClient client, TorrentInfo torrent, bool deleteFiles, CancellationToken ct,
         Func<TorrentInfo, Task<bool>>? stillApplies = null,
-        TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit, string? triggerEvidence = null, bool requireObservation = false, int? maxSlowEta = null)
+        TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit, string? triggerEvidence = null, bool requireObservation = false, int? maxSlowEta = null,
+        bool respectAlternateSpeedLimits = false)
     {
         Task Block(string reason, string? cause = null, RemovalDecision? decision = null) => LogRemovalBlocked(torrent, intent,
             triggerEvidence == null ? reason : $"{triggerEvidence} Cleanup deferred: {reason}", cause, decision);
@@ -1479,7 +1481,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         if (deleteFiles)
         {
             var result = maxSlowEta is { } slowEta
-                ? await _safeDeletion!.RemoveSlowTorrentAsync(current, slowEta, ct)
+                ? await _safeDeletion!.RemoveSlowTorrentAsync(current, slowEta, ct, respectAlternateSpeedLimits)
                 : requireObservation
                 ? await _safeDeletion!.RemoveObservedTorrentAsync(current, intent, ct)
                 : intent == TorrentRemovalIntent.SeedingLimit
@@ -1492,8 +1494,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         else
         {
             if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return false;
-            deleted = await TorrentStateCommands.DeleteRecordAsync(_dbContext, client, current,
-                intent == TorrentRemovalIntent.StalledDownload ? TorrentStateCommands.Remove : TorrentStateCommands.Delete, ct);
+            deleted = await TorrentStateCommands.DeleteRecordAsync(_dbContext, client, _config.GetTorrentClient(current.ClientInstanceId),
+                current, intent == TorrentRemovalIntent.StalledDownload ? TorrentStateCommands.Remove : TorrentStateCommands.Delete, ct);
             if (!deleted) await Block("Torrent record removal was deferred or rejected by the client.");
         }
         if (deleted)
@@ -1664,17 +1666,17 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
     }
 
-    private async Task<bool> AllowsSlowCleanupAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
+    internal static async Task<bool> AllowsSlowCleanupAsync(ITorrentClient client, TorrentInfo torrent, ILogger logger, CancellationToken ct)
     {
         bool? alternate;
         try { alternate = await client.GetAlternateSpeedLimitsStateAsync(ct); }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _logger.LogDebug("Alternate speed limits lookup failed for {Client}: {ErrorType}", torrent.ClientInstanceId, ex.GetType().Name);
+            logger.LogDebug("Alternate speed limits lookup failed for {Client}: {ErrorType}", torrent.ClientInstanceId, ex.GetType().Name);
             alternate = null;
         }
         if (alternate != false)
-            _logger.LogInformation("Slow ETA cleanup held for {Hash}: alternate speed limits are {Status}",
+            logger.LogInformation("Slow ETA cleanup held for {Hash}: alternate speed limits are {Status}",
                 torrent.Hash, alternate == true ? "active" : "unavailable");
         return alternate == false;
     }

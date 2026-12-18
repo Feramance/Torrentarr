@@ -75,6 +75,55 @@ public class SearchExecutorTests
     }
 
     [Fact]
+    public void RejectionCooldownIsTypedBoundedAndRetainsOtherScopesWhenFull()
+    {
+        var clock = new ManualClock();
+        var timing = new SearchSubmissionTiming();
+        var scope = new SearchSubmissionTiming.CandidateScope("LIBRARY", "server", "SeasonSearch", "season:1:2");
+        timing.RememberRejection(scope, clock.Now, 600);
+        timing.RejectionCoolingDown(scope, clock.Now.AddMinutes(19)).Should().BeTrue();
+        timing.RejectionCoolingDown(scope, clock.Now.AddMinutes(20)).Should().BeFalse();
+        timing.WasRejected(scope).Should().BeTrue("the next untouched scope can still go first");
+        foreach (var other in new[]
+                 {
+                     scope with { Instance = "OTHER" }, scope with { Server = "replacement" },
+                     scope with { Command = "SeriesSearch" }, scope with { Subject = "season:1:3" }
+                 })
+            timing.WasRejected(other).Should().BeFalse();
+        for (var i = 0; i < SearchSubmissionTiming.RejectionLimit; i++)
+            timing.RememberRejection(scope with { Subject = $"season:2:{i}" }, clock.Now.AddSeconds(i + 1), 600);
+        timing.WasRejected(scope).Should().BeFalse("inserting beyond the cap evicts only the oldest expiry");
+        timing.WasRejected(scope with { Subject = "season:2:0" }).Should().BeTrue();
+        var last = scope with { Subject = $"season:2:{SearchSubmissionTiming.RejectionLimit - 1}" };
+        timing.WasRejected(last).Should().BeTrue();
+        timing.ClearRejection(last);
+        timing.WasRejected(last).Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DurableReplacementContextDoesNotApplyProactiveCooldownToOldCandidateReason()
+    {
+        var executor = CreateTestService(CreateConfigWithRadarr());
+        var attempted = new List<int>();
+        executor.OnTrigger = candidate =>
+        {
+            attempted.Add(candidate.ArrId);
+            ArrActivityTracking.RecordCandidateRejection();
+            return false;
+        };
+
+        using var replacement = new SonarrSearchHolds.RetryCompletion("hash/action");
+        var result = await executor.ExecuteSearchesAsync("Radarr-test",
+        [
+            new() { ArrId = 1, Type = "Movie", Reason = "Missing" },
+            new() { ArrId = 2, Type = "Movie", Reason = "Missing" }
+        ]);
+        attempted.Should().Equal(1);
+        result.CandidateRejected.Should().BeTrue();
+        result.LoopCompleted.Should().BeFalse();
+    }
+
+    [Fact]
     public async Task PreviouslyHeldRadarrSearchDoesNotStopAnotherMovie()
     {
         var service = CreateTestService(CreateConfigWithRadarr(searchLoopDelay: 300));

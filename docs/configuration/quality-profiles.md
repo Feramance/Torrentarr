@@ -253,6 +253,12 @@ Enable temporary quality profile switching for missing media.
 
 Turning this off stops new temporary switches. At the next profile maintenance check, Torrentarr still attempts to restore recorded changes, even when the timeout is disabled. Restoration requires the same configured Arr endpoint and media identity, and will not overwrite a different profile selected outside Torrentarr. Older records without this identity, or records for an endpoint or media item that no longer matches, are kept for manual reconciliation.
 
+If a verified catalog sync removes an item while its recovery record is still pending, Torrentarr archives that record separately and removes the stale catalog item from search. The archive is not used to write to Arr. To inspect these records, open a **backup copy** of `torrentarr.db` and run the following read-only query. Verify the original endpoint and media in Arr before reconciling a profile by hand:
+
+```sql
+SELECT Data FROM torrentarr_maintenance_state WHERE Key GLOB '*|profile-orphan';
+```
+
 **When enabled:**
 
 1. Torrentarr detects missing album/movie/episode

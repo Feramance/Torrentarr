@@ -1052,8 +1052,8 @@ public class SeedingService : ISeedingService
                 {
                     _logger.LogInformation("Seeding removal requested for {Hash}: deleteFiles=false; imported=true; freshCandidate=true", torrent.Hash);
                     if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) continue;
-                    var deleted = await TorrentStateCommands.DeleteRecordAsync(_dbContext, client, current!,
-                        TorrentStateCommands.Delete, cancellationToken);
+                    var deleted = await TorrentStateCommands.DeleteRecordAsync(_dbContext, client,
+                        _config.GetTorrentClient(instanceName), current!, TorrentStateCommands.Delete, cancellationToken);
                     _logger.LogInformation("Seeding removal result for {Hash}: accepted={Accepted}", torrent.Hash, deleted);
                     if (deleted) RecordRemoval(instanceName, torrent);
                 }

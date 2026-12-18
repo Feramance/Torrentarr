@@ -41,7 +41,7 @@ public interface ISafeDeletionService
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Intent-aware removal is unsupported by this deletion service."));
     Task<SafeDeletionResult> RemoveObservedTorrentAsync(TorrentInfo expected, TorrentRemovalIntent intent, CancellationToken ct = default)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Observed removal is unsupported by this deletion service."));
-    Task<SafeDeletionResult> RemoveSlowTorrentAsync(TorrentInfo expected, int maxEta, CancellationToken ct = default)
+    Task<SafeDeletionResult> RemoveSlowTorrentAsync(TorrentInfo expected, int maxEta, CancellationToken ct = default, bool respectAlternateSpeedLimits = false)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Slow-download removal is unsupported by this deletion service."));
     Task<SafeDeletionResult> RemoveUnimportedTorrentAsync(TorrentInfo expected, TorrentRemovalIntent intent, CancellationToken ct = default)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Removal before import confirmation is unsupported by this deletion service."));

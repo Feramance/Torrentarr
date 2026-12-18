@@ -221,6 +221,16 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                 }
                 else if (ids != null)
                 {
+                    var catalogMediaId = row switch
+                    {
+                        MoviesFilesModel movie => (int?)movie.TmdbId,
+                        SeriesFilesModel series => series.TvdbId,
+                        _ => null
+                    };
+                    if (catalogMediaId.HasValue && (catalogMediaId.Value <= 0
+                        || media != catalogMediaId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+                        throw new IOException("Arr media identity does not match the catalog; refresh the catalog before preparing a temporary profile.");
+
                     available ??= await profiles(ct);
                     var currentName = available.FirstOrDefault(p => p.Id == observed)?.Name
                         ?? throw new IOException("Current quality profile is absent from Arr profiles.");

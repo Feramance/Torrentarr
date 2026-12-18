@@ -362,7 +362,10 @@ public class ArrSyncService
         var toDelete = dbMovies.Values.Where(m => !apiTmdbIds.Contains(m.TmdbId)).ToList();
         var suspectCatalog = ShouldSkipDestructiveDelete(movies.Count, dbMovies.Count, instanceName, "movies");
         if (toDelete.Count > 0 && !suspectCatalog)
+        {
+            ArchiveOrphanedProfiles(toDelete, instanceName, "radarr");
             _db.Movies.RemoveRange(toDelete);
+        }
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
         if (!suspectCatalog && _issues != null)
@@ -518,6 +521,7 @@ public class ArrSyncService
                 .Where(e => e.ArrInstance == instanceName && deleteIds.Contains(e.SeriesId))
                 .ToListAsync(ct);
             _db.Episodes.RemoveRange(orphanedEps);
+            ArchiveOrphanedProfiles(seriesToDelete, instanceName, "sonarr");
             _db.Series.RemoveRange(seriesToDelete);
         }
 
@@ -950,7 +954,10 @@ public class ArrSyncService
             .Where(a => !apiArtistIds.Contains(a.ArrId))
             .ToList();
         if (artistsToDelete.Count > 0 && !ShouldSkipDestructiveDelete(artists.Count, dbArtistsList.Count, instanceName, "artists"))
+        {
+            ArchiveOrphanedProfiles(artistsToDelete, instanceName, "lidarr");
             _db.Artists.RemoveRange(artistsToDelete);
+        }
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
@@ -1297,7 +1304,10 @@ public class ArrSyncService
             .Where(a => !apiAuthorIds.Contains(a.ArrId))
             .ToList();
         if (authorsToDelete.Count > 0 && !ShouldSkipDestructiveDelete(authors.Count, dbAuthorsList.Count, instanceName, "authors"))
+        {
+            ArchiveOrphanedProfiles(authorsToDelete, instanceName, "readarr");
             _db.Authors.RemoveRange(authorsToDelete);
+        }
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
@@ -1870,6 +1880,37 @@ public class ArrSyncService
         queue.TrackedDownloadStatus = item.TrackedDownloadStatus;
         queue.TrackedDownloadState = item.TrackedDownloadState;
         queue.CustomFormatScore = item.CustomFormatScore;
+    }
+
+    private void ArchiveOrphanedProfiles<T>(IEnumerable<T> rows, string instance, string type) where T : class
+    {
+        foreach (var row in rows)
+        {
+            var entry = _db.Entry(row);
+            var original = entry.Property<int?>("OriginalProfileId").CurrentValue;
+            if (!original.HasValue) continue;
+
+            var arrId = entry.Property<int>("ArrId").CurrentValue;
+            // Keep the evidence in the same SQLite commit as the removal, outside all search queries.
+            var evidence = new
+            {
+                Instance = instance,
+                Type = type,
+                ArrId = arrId,
+                Title = entry.Property<string?>("Title").CurrentValue,
+                CatalogMediaId = row switch { MoviesFilesModel movie => (int?)movie.TmdbId, SeriesFilesModel series => series.TvdbId, _ => null },
+                OriginalProfileId = original.Value,
+                CurrentProfileId = entry.Property<int?>("CurrentProfileId").CurrentValue,
+                Binding = entry.Property<string?>("ProfileRecoveryBinding").CurrentValue,
+                SwitchedAt = entry.Property<DateTime?>("LastProfileSwitchTime").CurrentValue
+            };
+            _db.MaintenanceState.Add(new()
+            {
+                Key = MaintenancePersistence.Key(instance, Guid.NewGuid().ToString("N"), "profile-orphan"),
+                Data = Newtonsoft.Json.JsonConvert.SerializeObject(evidence)
+            });
+            _logger.LogWarning("Archiving saved temporary profile for removed {Instance}/{ArrId}; manual reconciliation required", instance, arrId);
+        }
     }
 
     /// <summary>

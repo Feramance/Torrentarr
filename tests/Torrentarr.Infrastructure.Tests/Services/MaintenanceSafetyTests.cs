@@ -546,10 +546,14 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData(0, false)]
-    [InlineData(60, false)]
-    [InlineData(120, true)]
-    public async Task NativeSlowCleanupChecksEtaAfterProtectionRead(int renewedEta, bool remove)
+    [InlineData(0, false, null, false)]
+    [InlineData(60, false, null, false)]
+    [InlineData(120, false, null, true)]
+    [InlineData(120, true, true, false)]
+    [InlineData(120, true, null, false)]
+    [InlineData(120, true, false, true)]
+    public async Task NativeSlowCleanupChecksLatestEtaAndAlternateSpeed(
+        int renewedEta, bool respectAlternate, bool? alternate, bool remove)
     {
         var torrent = AddTorrent();
         torrent.State = "downloading";
@@ -568,12 +572,83 @@ public sealed class MaintenanceSafetyTests : IDisposable
                 return _torrents;
             });
 
-        var result = await _deletion.RemoveSlowTorrentAsync(snapshot, 60);
+        _client.Setup(c => c.GetAlternateSpeedLimitsStateAsync(It.IsAny<CancellationToken>())).ReturnsAsync(alternate);
+        var result = await _deletion.RemoveSlowTorrentAsync(snapshot, 60, respectAlternateSpeedLimits: respectAlternate);
+
+        _client.Verify(c => c.GetAlternateSpeedLimitsStateAsync(It.IsAny<CancellationToken>()),
+            respectAlternate ? Times.Once() : Times.Never());
 
         result.Success.Should().Be(remove, result.Error);
         if (!remove) result.Error.Should().Contain("no longer confirms slow-download removal");
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()),
             remove ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task FinalRemovalChecksCurrentPayloadAgainstSavedImport(bool recordOnly, bool payloadChanged)
+    {
+        var torrent = AddTorrent();
+        torrent.State = "uploading";
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = false, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        var local = Path.Combine(_root, torrent.Name);
+        var fingerprint = JsonConvert.SerializeObject(new object[] { torrent.ContentPath, 4L, File.GetLastWriteTimeUtc(local).Ticks });
+        var stamp = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(fingerprint)));
+        _files[torrent.Hash][0].Progress = 1;
+        _files[torrent.Hash][0].Priority = 1;
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var receipt = new ImportPlanReceipt
+        {
+            Hash = torrent.Hash,
+            Client = torrent.ClientInstanceId,
+            Instance = "movies",
+            Type = "radarr",
+            Server = new string('A', 64),
+            AddedOn = torrent.AddedOn,
+            ContentPath = torrent.ContentPath,
+            SavePath = torrent.SavePath,
+            State = "confirmed",
+            Files = [new()
+            {
+                State = "confirmed", OwnedPath = torrent.ContentPath, Path = torrent.ContentPath,
+                Source = "owned", PayloadStamp = stamp, MediaIds = [1], SubmittedAt = 1
+            }]
+        };
+        MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(torrent), receipt);
+        _db.TorrentLibrary.Add(new()
+        {
+            Hash = torrent.Hash,
+            Category = "movies",
+            QbitInstance = "one",
+            Imported = true,
+            TorrentAddedOn = torrent.AddedOn
+        });
+        await _db.SaveChangesAsync();
+        if (payloadChanged)
+        {
+            await File.WriteAllTextAsync(local, "edit");
+            File.SetLastWriteTimeUtc(local, File.GetLastWriteTimeUtc(local).AddMinutes(1));
+        }
+
+        if (recordOnly)
+        {
+            var result = await _seeding.RemoveCompletedTorrentsAsync("movies");
+            result.Errors.Should().BeEmpty();
+            result.TorrentsRemoved.Should().Be(payloadChanged ? 0 : 1);
+        }
+        else
+        {
+            var result = await _deletion.RemoveTorrentAsync("one", torrent.Hash, removeContent: true);
+            result.Success.Should().Be(!payloadChanged, result.Error);
+            if (payloadChanged) result.Error.Should().Contain("Fresh payload evidence");
+        }
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), !recordOnly, It.IsAny<CancellationToken>()),
+            payloadChanged ? Times.Never() : Times.Once());
+        File.Exists(local).Should().BeTrue();
     }
 
     [Theory]
