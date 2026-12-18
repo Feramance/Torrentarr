@@ -300,7 +300,24 @@ public class UpdateServiceTests
                 if (!helper.HasExited) { helper.Kill(entireProcessTree: true); await helper.WaitForExitAsync(); }
             }
 
-            if (outcome == "worker-replaced") File.Exists(result).Should().BeFalse();
+            if (outcome == "worker-replaced")
+            {
+                File.Exists(result).Should().BeFalse();
+                // Forced termination can signal exit before Windows releases the helper's file handle.
+                using var releaseDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                while (true)
+                {
+                    try
+                    {
+                        using var gate = new FileStream(host + ".update-lock", FileMode.Open, FileAccess.Read, FileShare.None);
+                        break;
+                    }
+                    catch (IOException ex) when (ex.HResult == unchecked((int)0x80070020)) // Sharing violation
+                    {
+                        await Task.Delay(20, releaseDeadline.Token);
+                    }
+                }
+            }
             UpdateService.RecoverUpdateOnStartup(host, worker, result);
             UpdateService.RecoverUpdateOnStartup(host, worker, result);
             using var status = System.Text.Json.JsonDocument.Parse(File.ReadAllText(result));
