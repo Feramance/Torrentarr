@@ -1374,7 +1374,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
     }
 
-    private async Task<bool> DeleteTorrentFromClientAsync(
+    internal async Task<bool> DeleteTorrentFromClientAsync(
         ITorrentClient client, TorrentInfo torrent, bool deleteFiles, CancellationToken ct,
         Func<TorrentInfo, Task<bool>>? stillApplies = null,
         TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit, string? triggerEvidence = null, bool requireObservation = false, int? maxSlowEta = null,

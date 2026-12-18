@@ -630,6 +630,127 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     }
 
     [Theory]
+    [InlineData("Move", true, "moved", true)]
+    [InlineData("Auto", true, "moved", true)]
+    [InlineData("Auto", true, "source-present", true)]
+    [InlineData("Move", true, "targeted-command", true)]
+    [InlineData("Auto", true, "reported-copy", false)]
+    [InlineData("Copy", true, "moved", false)]
+    [InlineData("Move", false, "moved", false)]
+    [InlineData("Move", true, "failed-command", false)]
+    [InlineData("Move", true, "missing-command", false)]
+    [InlineData("Move", true, "legacy-receipt", false)]
+    [InlineData("Move", true, "wrong-history", false)]
+    [InlineData("Move", true, "stale-history", false)]
+    [InlineData("Move", true, "same-second-stale", false)]
+    [InlineData("Move", true, "same-second-fresh", true)]
+    [InlineData("Move", true, "changed-mapping", false)]
+    [InlineData("Move", true, "replacement-source", false)]
+    public async Task ReconcileAuthorizedMoveOnlyFromVerifiedCommandHistoryAndSourceEvidence(
+        string mode, bool clearance, string outcome, bool confirmed)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        var arr = _config.ArrInstances["Arr"];
+        arr.ImportMode = mode;
+        arr.Torrent.RescueBlockedImports = false;
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(service => service.HnrAllowsDeleteAsync(_torrent, "import source preservation", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(clearance);
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db,
+            clock: _clock, seedingService: seeding.Object);
+        (await service.TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        var sentMode = clearance ? mode : "Copy";
+        _posts.Single()["importMode"]!.Value<string>().Should().Be(sentMode);
+        if (outcome == "legacy-receipt")
+        {
+            var legacy = Receipt();
+            legacy.Files.Single().DispatchMode = null;
+            legacy.Files.Single().MoveSourceScope = null;
+            MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), legacy);
+        }
+        var started = outcome.StartsWith("same-second", StringComparison.Ordinal)
+            ? DateTimeOffset.FromUnixTimeSeconds(_clock.Now.ToUnixTimeSeconds()).AddMilliseconds(500) : _clock.Now;
+        var source = Path.Combine(_root, "Pack", "episode.mkv");
+        var savedModified = File.GetLastWriteTimeUtc(source);
+        var library = Directory.CreateDirectory(Path.Combine(_root, "library-fixture"));
+        if (outcome != "source-present")
+            File.Move(source, Path.Combine(library.FullName, "episode.mkv"));
+        if (outcome == "replacement-source") File.WriteAllText(source, "unrelated replacement");
+        if (outcome == "changed-mapping")
+            _config.TorrentClients["fixture"].Maintenance.PathMappings[0].LocalPath =
+                Directory.CreateDirectory(Path.Combine(_root, "unrelated-mount-fixture")).FullName;
+        if (outcome != "source-present")
+        {
+            _files[0].Progress = 0;
+            _torrent.Progress = 0;
+            _torrent.AmountLeft = 4;
+            _torrent.State = "missingFiles";
+        }
+        Advance(2);
+        var imported = ImportEvent(1, outcome == "wrong-history" ? "different.mkv" : "episode.mkv");
+        imported["data"]!["importedPath"] = "/library-fixture/episode.mkv";
+        if (outcome == "reported-copy") imported["data"]!["importMode"] = "copy";
+        if (outcome == "stale-history") imported["date"] = _clock.Now.AddSeconds(-3).ToString("O");
+        if (outcome is "same-second-stale" or "same-second-fresh")
+            imported["date"] = started.AddMilliseconds(outcome == "same-second-stale" ? -250 : 250).ToString("O");
+        _history = [imported];
+        var command = new JObject
+        {
+            ["id"] = 42,
+            ["name"] = "ManualImport",
+            ["status"] = outcome == "failed-command" ? "failed" : "completed",
+            ["result"] = outcome == "failed-command" ? "unsuccessful" : "successful",
+            ["started"] = started.ToString("O"),
+            ["ended"] = _clock.Now.ToString("O"),
+            ["body"] = _posts.Single().DeepClone()
+        };
+        _commands = outcome is "missing-command" or "targeted-command" ? [] : [command];
+        if (outcome == "targeted-command") _resources["command/42"] = command;
+        _queueClear = true;
+        arr.ImportMode = "Copy"; // Reconciliation may use only the persisted dispatch mode, not today's setting.
+        Advance(61);
+        using var restarted = OpenDb();
+
+        (await Service(restarted).TryRescueImportAsync(_torrent, "media")).Should()
+            .Be(confirmed ? ImportRescueOutcome.Confirmed : ImportRescueOutcome.Pending);
+        Receipt().State.Should().Be(confirmed ? "confirmed" : "pending");
+        _posts.Should().ContainSingle();
+        if (confirmed)
+        {
+            (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+            (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object,
+                _config.TorrentClients["fixture"], _torrent, default)).Should().BeTrue();
+            _config.Settings.Tagless = true;
+            restarted.TorrentLibrary.Add(new()
+            { Hash = _torrent.Hash, Category = "media", ArrInstance = "Arr", QbitInstance = "fixture", TorrentAddedOn = _torrent.AddedOn });
+            await restarted.SaveChangesAsync();
+            var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, restarted, _config,
+                Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: Service(restarted));
+            await processor.ProcessTorrentsAsync("media");
+            (await restarted.TorrentLibrary.AsNoTracking().SingleAsync()).Imported.Should().BeTrue();
+
+            if (outcome != "source-present")
+            {
+                File.WriteAllText(source, "new!");
+                File.SetLastWriteTimeUtc(source, savedModified);
+                _files[0].Progress = 1;
+                _torrent.Progress = 1;
+                _torrent.AmountLeft = 0;
+                _torrent.State = "uploading";
+                (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+                (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object,
+                    _config.TorrentClients["fixture"], _torrent, default)).Should().BeFalse();
+                _queueClear = false;
+                Advance();
+                (await Service(restarted).TriggerImportAsync(_torrent, "media")).Deferred.Should().BeTrue();
+                Receipt().Files.Single().MoveSourceConfirmed.Should().BeFalse();
+                Receipt().Files.Single().State.Should().Be("ready");
+            }
+            _posts.Should().ContainSingle();
+        }
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
