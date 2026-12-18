@@ -412,5 +412,102 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(400, true)]
+    [InlineData(400, false)]
+    [InlineData(401, false)]
+    [InlineData(503, false)]
+    [InlineData(0, false)]
+    public async Task MissingSearchSkipsOnlyDefiniteCandidateRejectionAndCanAdvanceYear(int status, bool structured)
+    {
+        const string instance = "Radarr";
+        await using var db = OpenDatabase();
+        await db.Database.EnsureCreatedAsync();
+        db.Movies.AddRange(
+            new() { ArrInstance = instance, ArrId = 1, Title = "Rejected", Year = 2010, Monitored = true, IsRequest = true },
+            new() { ArrInstance = instance, ArrId = 2, Title = "Same year", Year = 2010, Monitored = true },
+            new() { ArrInstance = instance, ArrId = 3, Title = "Next year", Year = 2020, Monitored = true });
+        await db.SaveChangesAsync();
+
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var config = new TorrentarrConfig();
+        config.Settings.SearchLoopDelay = 300;
+        var arr = new ArrInstanceConfig { URI = $"http://127.0.0.1:{port}", Type = "radarr", APIKey = "fixture", Category = "movies" };
+        arr.Search.SearchByYear = true;
+        arr.Search.SearchLimit = 1;
+        config.ArrInstances[instance] = arr;
+        var attempts = new List<int>();
+        var fake = Task.Run(async () =>
+        {
+            while (!safety.IsCancellationRequested)
+            {
+                HttpListenerContext context;
+                try { context = await listener.GetContextAsync().WaitAsync(safety.Token); }
+                catch (OperationCanceledException) when (safety.IsCancellationRequested) { break; }
+                context.Request.Url!.AbsolutePath.Should().Be("/api/v3/command");
+                var payload = status == 0 ? """[{"id":9,"name":"MoviesSearch","status":"queued"}]""" : "[]";
+                context.Response.StatusCode = 200;
+                if (context.Request.HttpMethod == "POST")
+                {
+                    using var reader = new StreamReader(context.Request.InputStream);
+                    var id = JObject.Parse(await reader.ReadToEndAsync(safety.Token))["movieIds"]![0]!.Value<int>();
+                    attempts.Add(id);
+                    context.Response.StatusCode = id == 1 ? status : 201;
+                    payload = id == 1 ? structured ? """[{"propertyName":"MovieIds"}]""" : "{}" : $"{{\"id\":{20 + id}}}";
+                }
+                else context.Request.HttpMethod.Should().Be("GET");
+                context.Response.ContentType = "application/json";
+                context.Response.Close(Encoding.UTF8.GetBytes(payload), true);
+            }
+        });
+        var restart = new DatabaseRestartCoordinator();
+        var clock = new TraversalClock();
+        var executor = new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, restart),
+            restart)
+        { Clock = clock };
+        var years = new SearchYearCursor();
+        var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor,
+            new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, restart), years);
+
+        try
+        {
+            DateTimeOffset? deadline = status == 0 ? null : clock.Now.AddMinutes(2);
+            var first = await media.SearchMissingMediaAsync("movies", deadline, safety.Token);
+            if (structured)
+            {
+                first.SearchedIds.Should().Equal(2);
+                first.Errors.Should().BeEmpty();
+                first.LoopCompleted.Should().BeTrue();
+                first.BudgetExhausted.Should().BeFalse();
+                years.Advance(instance).Should().BeTrue();
+                clock.Now += TimeSpan.FromMinutes(6);
+                (await media.SearchMissingMediaAsync("movies", clock.Now.AddMinutes(2), safety.Token))
+                    .SearchedIds.Should().Equal(3);
+                (await db.Movies.AsNoTracking().SingleAsync(movie => movie.ArrId == 1, safety.Token)).Searched.Should().BeFalse();
+            }
+            else
+            {
+                first.SearchedIds.Should().BeEmpty();
+                first.LoopCompleted.Should().BeFalse();
+            }
+        }
+        finally
+        {
+            safety.Cancel();
+            await fake;
+        }
+
+        int[] expected = structured ? [1, 2, 3] : status == 0 ? [] : [1];
+        attempts.Should().Equal(expected);
+    }
+
+    private sealed class TraversalClock : TimeProvider
+    {
+        internal DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
     public void Dispose() => _scratch.Delete(true);
 }

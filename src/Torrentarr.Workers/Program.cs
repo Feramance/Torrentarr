@@ -940,6 +940,7 @@ class ArrWorkerService : BackgroundService
 
                 // QualityUnmetSearch / CustomFormatUnmetSearch are always additive
                 if (searchResult?.BudgetExhausted != true && searchResult?.CapacityUnavailable != true
+                    && (searchResult is null or { Errors.Count: 0 })
                     && (_instanceConfig.Search.QualityUnmetSearch || _instanceConfig.Search.CustomFormatUnmetSearch))
                 {
                     var upgradeResult = await (deadline.HasValue

@@ -116,7 +116,9 @@ public partial class ArrImportService
             var same = receipt != null && receipt.AddedOn == torrent.AddedOn && receipt.Server == ArrActivityTracking.ServerKey(arr)
                 && receipt.Instance == instance && ClientPathKey(receipt.ContentPath) == ClientPathKey(torrent.ContentPath)
                 && ClientPathKey(receipt.SavePath) == ClientPathKey(torrent.SavePath);
-            if (same && now - receipt!.CheckedAt < 900) return Held("Import eligibility is cooling down.", routine: true);
+            if (same && now - receipt!.CheckedAt < 900 && !receipt.Files.Any(file => file.State == "ready"
+                && file.HistoryNotBefore > 0 && file.HistoryNotBefore <= now))
+                return Held("Import eligibility is cooling down.", routine: true);
             if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, torrent) || torrent.AddedOn <= 0
                 || torrent.Progress < 1 || torrent.AmountLeft != 0 || torrent.CompletionOn <= 0
                 || now - torrent.CompletionOn < 60 || !TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State))
@@ -147,6 +149,9 @@ public partial class ArrImportService
             var torrentClient = _qbitManager.GetClient(torrent.ClientInstanceId) ?? throw new IOException("Torrent client is unavailable.");
             var files = await torrentClient.GetTorrentFilesAsync(torrent.Hash, ct);
             var prepared = await PrepareImportFilesAsync(torrent, arr, client, queue, files, preview, ct);
+            // The queue and preview reads can span several seconds. Fence the observation,
+            // not the second in which that preflight originally began.
+            var reviewedAt = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
             var next = new ImportPlanReceipt
             {
                 Hash = torrent.Hash,
@@ -157,7 +162,7 @@ public partial class ArrImportService
                 AddedOn = torrent.AddedOn,
                 ContentPath = torrent.ContentPath,
                 SavePath = torrent.SavePath,
-                CheckedAt = now
+                CheckedAt = reviewedAt
             };
             foreach (var item in prepared)
             {
@@ -176,7 +181,7 @@ public partial class ArrImportService
                     ? receipt!.Files.FirstOrDefault(file => file.OwnedPath == item.Decision.OwnedPath) : null;
                 if (earlier != null)
                     item.Decision.HistoryNotBefore = earlier.State == "confirmed" || earlier.PayloadStamp != item.Decision.PayloadStamp
-                        ? Math.Max(earlier.HistoryNotBefore, now + 1) : earlier.HistoryNotBefore;
+                        ? Math.Max(earlier.HistoryNotBefore, reviewedAt + 1) : earlier.HistoryNotBefore;
                 if (old?.State == "failed" && old.Fingerprint == item.Decision.Fingerprint)
                 {
                     item.Decision.State = "failed";
@@ -193,10 +198,14 @@ public partial class ArrImportService
                 {
                     OwnedPath = old.OwnedPath,
                     Path = old.Path,
-                    HistoryNotBefore = Math.Max(old.HistoryNotBefore, now + 1),
+                    HistoryNotBefore = Math.Max(old.HistoryNotBefore, reviewedAt + 1),
                     Reason = "Previously observed import source could not be verified in the current torrent."
                 }));
-            var ready = prepared.Where(item => item.Decision.State == "ready").ToArray();
+            // The invalidation second cannot prove which payload Arr imported. Keep the
+            // candidate eligible but do not claim or dispatch it until the fence opens.
+            var ready = prepared.Where(item => item.Decision.State == "ready" && item.Decision.HistoryNotBefore <= reviewedAt).ToArray();
+            foreach (var item in prepared.Where(item => item.Decision.State == "ready" && item.Decision.HistoryNotBefore > reviewedAt))
+                item.Decision.Reason = "Waiting until older import history can no longer match this payload.";
             if (ready.Length > 0)
             {
                 foreach (var item in ready)
@@ -217,7 +226,9 @@ public partial class ArrImportService
                 if (await HasUnfinishedImportCommandAsync(client, torrent.Hash, ct))
                     return Held("An import command is already active for this download.");
                 if (!await RescueTorrentUnchangedAsync(torrent, ct)) return Held("Torrent identity changed or is ambiguous across clients.");
-                foreach (var item in ready) { item.Decision.State = "pending"; item.Decision.SubmittedAt = now; }
+                // Record one submission second for the whole command, after the evidence refresh.
+                var submittedAt = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
+                foreach (var item in ready) { item.Decision.State = "pending"; item.Decision.SubmittedAt = submittedAt; }
             }
             var importMode = ready.Length > 0 ? await ResolveProtectedImportModeAsync(torrent, arr, ct) : "Copy";
             SetPlanState(next);
@@ -232,6 +243,12 @@ public partial class ArrImportService
             int commandId;
             try
             {
+                var dispatchSecond = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
+                if (ready.Any(item => Math.Max(item.Decision.HistoryNotBefore, item.Decision.SubmittedAt) > dispatchSecond))
+                {
+                    await MaintenancePersistence.FinishClaimAsync(_dbContext, key, claimed, previous);
+                    return Held("Waiting until older import history can no longer match this payload.", routine: true);
+                }
                 commandId = await client.SubmitImportAsync(new JArray(ready.Select(item => item.Payload!)), importMode, ct);
             }
             catch (MutationNotDispatchedException)

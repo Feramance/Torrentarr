@@ -201,6 +201,18 @@ public class ActiveWorkerSearchTests
     }
 
     [Fact]
+    public async Task MissingSearchErrorDoesNotDispatchAdditiveUpgrade()
+    {
+        var instance = new ArrInstanceConfig { Search = new SearchConfig { QualityUnmetSearch = true } };
+        using var harness = new Harness(instance);
+        harness.Media.Setup(m => m.SearchMissingMediaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SearchResult { Errors = ["command acknowledgement unknown"] });
+        var result = await harness.Worker.ProcessSearchAsync(default, null);
+        result!.Errors.Should().Equal("command acknowledgement unknown");
+        harness.Media.Verify(m => m.SearchQualityUpgradesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
     public async Task AdditiveResult_RetainsErrorsBudgetAndIdsWithoutCompletingPass()
     {
         var instance = new ArrInstanceConfig { Search = new SearchConfig { QualityUnmetSearch = true } };

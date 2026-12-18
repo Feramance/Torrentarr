@@ -18,7 +18,7 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 /// </summary>
 public sealed class TaglessInstanceScopeTests
 {
-    private static TorrentarrDbContext CreateDbWithDuplicateHashRows()
+    private static TorrentarrDbContext CreateDbWithDuplicateHashRows(long? primaryAddedOn = null)
     {
         var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString())
@@ -32,7 +32,8 @@ public sealed class TaglessInstanceScopeTests
                 QbitInstance = "qBit",
                 AllowedSeeding = true,
                 FreeSpacePaused = true,
-                Imported = true
+                Imported = true,
+                TorrentAddedOn = primaryAddedOn
             },
             new TorrentLibrary
             {
@@ -107,14 +108,19 @@ public sealed class TaglessInstanceScopeTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task IsReadyForImportAsync_ScopesClientAndImportedStateByInstance(bool primaryComplete)
+    [InlineData(false, 0, false)]
+    [InlineData(true, 0, false)]
+    [InlineData(true, null, true)]
+    [InlineData(true, -1, true)]
+    public async Task IsReadyForImportAsync_ScopesClientAndImportedStateByInstance(
+        bool primaryComplete, int? storedAdditionOffset, bool primaryReady)
     {
         const string hash = "abc123";
         var completionOn = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds();
 
-        await using var db = CreateDbWithDuplicateHashRows();
+        var addedOn = completionOn - 60;
+
+        await using var db = CreateDbWithDuplicateHashRows(addedOn + storedAdditionOffset);
         var config = new TorrentarrConfig { Settings = { Tagless = true } };
         config.ArrInstances["Radarr"] = new() { Category = "radarr", Type = "radarr" };
         var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
@@ -124,6 +130,7 @@ public sealed class TaglessInstanceScopeTests
             Category = "radarr",
             Progress = primaryComplete ? 1.0 : 0.5,
             State = primaryComplete ? "stalledUP" : "stalledDL",
+            AddedOn = addedOn,
             CompletionOn = primaryComplete ? completionOn : 0
         });
         RegisterStubClient(manager, "qBit-seedbox", new TorrentInfo
@@ -132,6 +139,7 @@ public sealed class TaglessInstanceScopeTests
             Category = "radarr",
             Progress = 1.0,
             State = "stalledUP",
+            AddedOn = addedOn,
             CompletionOn = completionOn
         });
 
@@ -146,7 +154,7 @@ public sealed class TaglessInstanceScopeTests
         (await processor.IsReadyForImportAsync(hash, "qBit-seedbox"))
             .Should().BeTrue("the seedbox copy is complete and its database row is unimported");
         (await processor.IsReadyForImportAsync(hash, "qBit"))
-            .Should().BeFalse("the primary copy is already imported");
+            .Should().Be(primaryReady, "only an import bound to the current addition counts");
     }
 
     private static void RegisterStubClient(

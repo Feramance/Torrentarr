@@ -265,6 +265,7 @@ public class SearchExecutor : ISearchExecutor
                 if (OutOfBudget(delay))
                 { Yield(); drained = false; submissionStopped = true; break; }
 
+                var replacement = Replacement(plan);
                 var commandAccepted = false;
                 SonarrSearchHolds.Admission? sonarrAdmission = null;
                 var sonarrMayHaveDispatched = false;
@@ -410,7 +411,10 @@ public class SearchExecutor : ISearchExecutor
                     }
                     finally
                     {
-                        if (recordSubmissionTiming && !skipBeforePost) _timing.Record(instanceName, Clock.GetUtcNow());
+                        // A definitively rejected proactive command consumed no Arr slot. Charging
+                        // the accepted-command delay here can starve the next item every tick.
+                        if (recordSubmissionTiming && !skipBeforePost && (replacement || !candidateRejected))
+                            _timing.Record(instanceName, Clock.GetUtcNow());
                     }
                     if (skipBeforePost)
                     {
@@ -453,13 +457,16 @@ public class SearchExecutor : ISearchExecutor
                     }
                     else
                     {
+                        await history.RecordAsync(plan, "submission rejected", cycle, cancellationToken);
+                        if (_issues != null) await _issues.ReportAsync(SearchIssue(instanceName, "submission", SearchSubject(plan)).WithFailure(FailureObservation.Current ?? FailureDiagnostics.Create("Arr", "search submission", "unknown")).WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; search API returned false; see structured dependency evidence when available."), cancellationToken);
+                        _logger.LogInformation("SearchExecutor: search not triggered for {Title}", candidate.Title);
+                        // Preserve the per-item issue, but do not pin a proactive pass/year.
+                        // A saved replacement must stay pending and use its row's retry delay.
+                        if (candidateRejected && !replacement) continue;
                         submissionStopped = true;
                         drained = false;
                         result.Errors.Add(FailureObservation.Current?.Summary ?? "Search submission could not be confirmed.");
-                        await history.RecordAsync(plan, "submission rejected", cycle, cancellationToken);
-                        if (_issues != null) await _issues.ReportAsync(SearchIssue(instanceName, "submission", SearchSubject(plan)).WithFailure(FailureObservation.Current ?? FailureDiagnostics.Create("Arr", "search submission", "unknown")).WithEvidence($"Candidate={candidate.Title}; Arr ID={candidate.ArrId}; endpoint={DiagnosticText.Safe(arrConfig.URI)}; search API returned false; see structured dependency evidence when available."), cancellationToken);
                         result.CandidateRejected = candidateRejected;
-                        _logger.LogInformation("SearchExecutor: search not triggered for {Title}", candidate.Title);
                         break;
                     }
                 }

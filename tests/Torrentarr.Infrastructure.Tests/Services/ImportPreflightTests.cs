@@ -659,6 +659,78 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         _posts.Should().ContainSingle();
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(5)]
+    public async Task ReplacementWaitsPastStaleHistorySecondThenAcceptsHistoryInItsDispatchSecond(int preflightSeconds)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        _db.TorrentLibrary.Add(new() { Hash = _torrent.Hash, Category = "media", ArrInstance = "Arr", QbitInstance = "fixture", TorrentAddedOn = 1 });
+        await _db.SaveChangesAsync();
+        TorrentProcessor Processor(TorrentarrDbContext db) => new(NullLogger<TorrentProcessor>.Instance, _registry.Object, db, _config,
+            Mock.Of<ITorrentCacheService>(), new DatabaseRestartCoordinator(), importService: Service(db));
+        await Processor(_db).ImportTorrentAsync(_torrent.Hash, _torrent.ClientInstanceId);
+        _posts.Should().ContainSingle();
+        _history = [ImportEvent(1, "episode.mkv")];
+        _queueClear = true;
+        Advance(61);
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
+
+        var payload = Path.Combine(_root, "Pack", "episode.mkv");
+        File.WriteAllText(payload, "new!");
+        File.SetLastWriteTimeUtc(payload, File.GetLastWriteTimeUtc(payload).AddMinutes(1));
+        Advance();
+        var stale = ImportEvent(1, "episode.mkv");
+        // Acknowledge only what we know: the old history event appears in the second
+        // in which the current payload was finally inspected, not when preflight started.
+        stale["date"] = _clock.Now.AddSeconds(preflightSeconds).ToString("O");
+        var intermediate = ImportEvent(1, "episode.mkv");
+        intermediate["id"] = 1999;
+        intermediate["date"] = _clock.Now.AddSeconds(preflightSeconds > 0 ? preflightSeconds / 2 : -1).ToString("O");
+        _client.Setup(client => client.GetTorrentFilesAsync("download", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                Advance(preflightSeconds);
+                preflightSeconds = 0;
+                return _files;
+            });
+        _history = [intermediate, stale];
+        _queueClear = false;
+
+        // Even a frozen clock and another worker cannot submit in the stale second.
+        await Processor(_db).ImportTorrentAsync(_torrent.Hash, _torrent.ClientInstanceId);
+        _posts.Should().ContainSingle();
+        Receipt().Files.Single().State.Should().Be("ready");
+        using var restarted = OpenDb();
+        await Processor(restarted).ImportTorrentAsync(_torrent.Hash, _torrent.ClientInstanceId);
+        _posts.Should().ContainSingle();
+        Receipt().Files.Single().HistoryNotBefore.Should().Be(_clock.Now.ToUnixTimeSeconds() + 1);
+        _queueClear = true;
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+
+        Advance(1);
+        _queueClear = false;
+        await Processor(restarted).ImportTorrentAsync(_torrent.Hash, _torrent.ClientInstanceId);
+        _posts.Should().HaveCount(2);
+        var file = Receipt().Files.Single();
+        file.SubmittedAt.Should().Be(_clock.Now.ToUnixTimeSeconds());
+        file.SubmittedAt.Should().Be(file.HistoryNotBefore);
+
+        // Only the old event exists. Even an Arr command acknowledgement cannot confirm it.
+        var legitimate = ImportEvent(1, "episode.mkv");
+        legitimate["id"] = 2001;
+        _queueClear = true;
+        Advance(61);
+        (await Service(restarted).TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Pending);
+        await Processor(restarted).ImportTorrentAsync(_torrent.Hash, _torrent.ClientInstanceId);
+        _posts.Should().HaveCount(2);
+
+        _history = [intermediate, stale, legitimate];
+        Advance(61);
+        (await Service(restarted).TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
+        _posts.Should().HaveCount(2);
+    }
+
     private void AddDownloadClientRoute(string label, string host, bool sameHashCopy = false)
     {
         _resources["downloadclient"] = new JArray(new JObject
