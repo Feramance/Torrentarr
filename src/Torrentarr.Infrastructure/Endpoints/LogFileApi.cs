@@ -32,7 +32,6 @@ public static class LogFileApi
         var around = Number(request, "around_line");
         await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         var size = stream.Length;
-        var identity = await CursorFingerprintAsync(stream, size, ct);
         var since = Number(request, "since_bytes");
         var generation = Number(request, "inode");
         var delta = request.Query.ContainsKey("since_bytes") && !request.Query.ContainsKey("before_bytes");
@@ -90,8 +89,18 @@ public static class LogFileApi
         var complete = read == 0 ? -1 : Array.LastIndexOf(bytes, (byte)'\n', read - 1, read);
         if (delta && !rotated)
         {
-            var consumed = complete + 1;
-            return new(System.Text.Encoding.UTF8.GetString(bytes, 0, consumed), start + consumed, size, await CursorFingerprintAsync(stream, start + consumed, ct), false, start + consumed < size);
+            // Skip a record that cannot fit in a window. The preceding byte also
+            // identifies its continuation on a later request or SSE reconnect.
+            var consumed = complete < 0 && read == MaxWindowBytes ? read : complete + 1;
+            var firstByte = 0;
+            if (start > 0 && complete >= 0)
+            {
+                stream.Position = start - 1;
+                if (stream.ReadByte() != (byte)'\n') firstByte = Array.IndexOf(bytes, (byte)'\n', 0, complete + 1) + 1;
+            }
+            var content = System.Text.Encoding.UTF8.GetString(bytes, firstByte, complete + 1 - firstByte);
+            var next = start + consumed;
+            return new(content, next, size, await CursorFingerprintAsync(stream, next, ct), false, next < size);
         }
         var boundaries = new List<int> { 0 };
         for (var i = 0; i <= complete; i++)

@@ -119,6 +119,40 @@ public class LogFileApiTests
     }
 
     [Fact]
+    public async Task StructuredTail_RecoversAfterAnOversizedRecord()
+    {
+        const int window = 8 * 1024 * 1024;
+        var path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllTextAsync(path, "ready\n");
+            var request = new DefaultHttpContext().Request;
+            var initial = await LogFileApi.ReadWindowAsync(path, request, default);
+
+            async Task<LogFileApi.TailPayload> ReadFollowingAsync(LogFileApi.TailPayload prior)
+            {
+                request.QueryString = new($"?since_bytes={prior.next_bytes}&inode={prior.inode}");
+                return await LogFileApi.ReadWindowAsync(path, request, default);
+            }
+
+            await File.AppendAllTextAsync(path, new string('x', window) + "discard me");
+            var skipped = await ReadFollowingAsync(initial);
+            skipped.content.Should().BeEmpty();
+            skipped.next_bytes.Should().Be(initial.next_bytes + window);
+            var partial = await ReadFollowingAsync(skipped);
+            partial.content.Should().BeEmpty();
+            partial.next_bytes.Should().Be(skipped.next_bytes);
+
+            await File.AppendAllTextAsync(path, "\ncafé\n");
+            var next = await ReadFollowingAsync(partial);
+            next.content.Should().Be("café\n");
+            next.next_bytes.Should().Be(new FileInfo(path).Length);
+            next.rotated.Should().BeFalse();
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public async Task StructuredTail_RetriesIncompleteInitialLine()
     {
         var path = Path.GetTempFileName();

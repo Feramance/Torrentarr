@@ -62,14 +62,9 @@ public class QBitCategoryWorkerManager : BackgroundService
         }
 
         if (_workers.IsEmpty)
-        {
             _logger.LogDebug("No qBit-only managed categories to process");
-            try { await Task.Delay(Timeout.Infinite, stoppingToken); }
-            catch (OperationCanceledException) { }
-            return;
-        }
-
-        _logger.LogInformation("Started {Count} qBit-only category worker(s)", _workers.Count);
+        else
+            _logger.LogInformation("Started {Count} qBit-only category worker(s)", _workers.Count);
         try { await Task.Delay(Timeout.Infinite, stoppingToken); }
         catch (OperationCanceledException) { }
 

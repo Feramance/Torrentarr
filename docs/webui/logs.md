@@ -20,7 +20,9 @@ that bound does not truncate the file on disk.
 - **Search file** searches on the server; include rotated files for older entries
   from the selected date. Search results are bounded and indicate truncation.
 - **Download** returns the complete selected file, including entries outside the
-  loaded window. Download individual rotated files for previous days.
+  loaded window. Download individual rotated files for previous days. Live updates skip individual records
+  larger than the read window and continue with later records. The skipped text
+  remains in the downloaded file.
 
 Multiline exception causes and appended operation/cycle/client/torrent context are
 preserved. A request accepted by Arr is a submission result; check later observation
