@@ -37,9 +37,14 @@ public class SeedingService : ISeedingService
     {
         if (string.IsNullOrWhiteSpace(message))
             return false;
-        var messageText = message.ToLowerInvariant();
-        return DeadTrackerKeywords.Any(keyword => messageText.Contains(keyword));
+        return DeadTrackerKeywords.Any(keyword => MatchesTrackerMessage(message, keyword));
     }
+
+    internal static bool MatchesTrackerMessage(string message, string keyword) =>
+        message.Contains(keyword, StringComparison.OrdinalIgnoreCase)
+        || keyword.Equals("torrent not found", StringComparison.OrdinalIgnoreCase)
+            && (message.Contains("infohash not found", StringComparison.OrdinalIgnoreCase)
+                || message.Contains("info hash not found", StringComparison.OrdinalIgnoreCase));
 
     private readonly ILogger<SeedingService> _logger;
     private readonly TorrentarrDbContext _dbContext;

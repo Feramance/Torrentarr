@@ -653,7 +653,7 @@ class ArrWorkerService : BackgroundService
                 outcome = cycle.IsCancellationRequested ? "timed out" : "failed";
                 _runtimeMetrics.Search = new(cycle.IsCancellationRequested ? "Timed out" : "Error", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Search.LastSuccess);
                 _logger.LogError(ex, "Error searching for {Instance}", _context.InstanceName);
-                await ObserveLoopAsync("search", false, cancellationToken);
+                await ObserveLoopAsync("search", false, cancellationToken, ex);
                 HandleSearchError();
             }
             finally
@@ -753,12 +753,14 @@ class ArrWorkerService : BackgroundService
             _consecutiveSearchErrors, _backoffDelays[Math.Min(_consecutiveSearchErrors - 1, _backoffDelays.Count - 1)]);
     }
 
-    private Task ObserveLoopAsync(string loop, bool healthy, CancellationToken ct)
+    private Task ObserveLoopAsync(string loop, bool healthy, CancellationToken ct, Exception? error = null)
     {
         var reporter = _serviceProvider.GetService<IOperationalIssueReporter>();
         if (reporter == null) return Task.CompletedTask;
         var issue = new OperationalIssueReport("worker." + loop, "system", "Worker " + loop + " cycle failed",
             "This loop could not complete its work; the worker will retry with backoff.", "Inspect worker logs and Arr/client connectivity.", ArrInstance: _context.InstanceName, SubjectType: "loop", SubjectId: loop, Target: "processes");
+        if (error != null)
+            issue = issue.WithFailure(error, "Arr", loop).WithEvidence(DiagnosticText.Error(error));
         return healthy ? reporter.ResolveAsync(issue, ct) : reporter.ReportAsync(issue, ct);
     }
 
@@ -861,13 +863,28 @@ class ArrWorkerService : BackgroundService
             }
         }
 
+        var capacityUnavailable = false;
         using (var configuration = _config.BeginOperation())
         {
             var retryConfig = _instanceConfig;
-            if (retryConfig.ReSearch && await SonarrRetryQueue.ExecuteAsync(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            // A failed catalog refresh or an empty candidate set can prevent the usual command read.
+            if (await db.OperationalIssues.AsNoTracking().AnyAsync(i => i.ArrInstance == _context.InstanceName
+                && i.Code == "search.capacity" && i.ResolvedAt == null, cancellationToken))
+            {
+                var executor = scope.ServiceProvider.GetRequiredService<ISearchExecutor>();
+                using var probe = _config.BeginCycle(cancellationToken, TimeSpan.FromSeconds(30));
+                try { await executor.GetActiveCommandCountAsync(_context.InstanceName, probe.Token); }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested && _config.IsOperationCurrent())
+                {
+                    _logger.LogDebug(ex, "Search capacity remains unavailable for {Instance}", _context.InstanceName);
+                    capacityUnavailable = true;
+                }
+            }
+            if (!capacityUnavailable && retryConfig.ReSearch)
+                capacityUnavailable = await SonarrRetryQueue.ExecuteAsync(db,
                     scope.ServiceProvider.GetRequiredService<ISearchExecutor>(), _context.InstanceName, _logger, cancellationToken,
-                    retryConfig, scope.ServiceProvider.GetService<IOperationalIssueReporter>(), deadline))
-                return new SearchResult { CapacityUnavailable = true };
+                    retryConfig, scope.ServiceProvider.GetService<IOperationalIssueReporter>(), deadline);
         }
         if (CatalogSyncDue)
         {
@@ -875,6 +892,7 @@ class ArrWorkerService : BackgroundService
             _lastCatalogSync = Clock.GetUtcNow();
             _catalogRevision = _config.GetComponentRevision(_context.InstanceName);
         }
+        if (capacityUnavailable) return new SearchResult { CapacityUnavailable = true };
         if (_instanceConfig.Search.SearchMissing && !_instanceConfig.ProcessingOnly && SearchDispatchDue)
             await syncService.MarkRequestsAsync(_context.InstanceName, cancellationToken);
 

@@ -31,6 +31,90 @@ public sealed class ReauditRegressionTests
     private static ArrInstanceConfig Config(string type, string url) => new() { Type = type, URI = url, APIKey = "test", Category = "media", ReSearch = true };
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BackgroundSyncRetiresMissingPathHoldOnlyAfterQueueAndClientVerification(bool uncertain)
+    {
+        using var stub = new ArrStub { QueueOutputPath = "" };
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Arr"] = Config("radarr", stub.Url);
+        config.TorrentClients["owner"] = new() { Host = "fixture" };
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, config);
+        var torrent = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "owner",
+            Category = "media",
+            State = "stalledDL",
+            AddedOn = 42,
+            ContentPath = "/downloads/current"
+        };
+        var client = new Mock<ITorrentClient>();
+        client.SetupSequence(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException()).ReturnsAsync(torrent);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
+        ArrImportService Imports() => new(NullLogger<ArrImportService>.Instance, config, registry.Object, db, issues: reporter);
+        await Imports().PrepareStalledBlocklistAsync(torrent, "media");
+        var restarted = Imports();
+        await restarted.ReconcileImportRescuesAsync("media");
+        (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull();
+        stub.SuccessfulRows.Add(1);
+        await restarted.ReconcileImportRescuesAsync("media");
+        (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull();
+        if (uncertain)
+            MaintenancePersistence.Write(db, MaintenancePersistence.Key("owner", "ABC", "stalled-queue"),
+                new { Arr = "Arr", Stage = "prepared", InFlightRow = 1 });
+        await restarted.ReconcileImportRescuesAsync("media");
+        var issue = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        issue.ResolvedAt.HasValue.Should().Be(!uncertain);
+        stub.Deletes.Should().Be(0);
+        stub.Searches.Should().Be(0);
+    }
+
+    [Fact]
+    public async Task WorkerRechecksCapacityAndCatalogIndependentlyWithoutSearchCandidates()
+    {
+        using var stub = new ArrStub { RejectCapacity = true };
+        var config = new TorrentarrConfig();
+        var arr = Config("radarr", stub.Url);
+        config.ArrInstances["Arr"] = arr;
+        arr.Search.SearchMissing = false;
+        config.Settings.LoopSleepTimer = 0;
+        using var db = new TorrentarrDbContext(Options());
+        using var services = new ServiceCollection().AddLogging().AddSingleton(db).AddSingleton(config)
+            .AddSingleton<IOperationalIssueReporter, OperationalIssueReporter>()
+            .AddSingleton(Mock.Of<ITorrentClientRegistry>()).AddSingleton(Mock.Of<ISafeDeletionService>())
+            .AddSingleton(Mock.Of<IArrMediaService>()).AddSingleton(new DatabaseRestartCoordinator())
+            .AddScoped<ArrSyncService>().AddScoped<QualityProfileSwitcherService>()
+            .AddScoped<ISearchExecutor, SearchExecutor>().BuildServiceProvider();
+        using var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
+        using var worker = new ArrWorkerService(NullLogger<ArrWorkerService>.Instance, config, arr,
+            new WorkerContext { InstanceName = "Arr" }, services, manager, Mock.Of<IConnectivityService>(),
+            new SearchYearCursor(), new WorkerRuntimeMetrics());
+        db.OperationalIssues.Add(new() { ArrInstance = "Arr", Code = "search.capacity", SubjectType = "search" });
+        await db.SaveChangesAsync();
+        var result = await worker.ProcessSearchAsync(default, null);
+        result!.CapacityUnavailable.Should().BeTrue();
+        (await db.OperationalIssues.SingleAsync()).ResolvedAt.Should().BeNull();
+        stub.RejectCapacity = false;
+        stub.RejectCatalog = true;
+        await FluentActions.Awaiting(() => worker.ProcessSearchAsync(default)).Should().ThrowAsync<Exception>();
+        (await db.OperationalIssues.SingleAsync(i => i.Code == "search.capacity")).ResolvedAt.Should().NotBeNull();
+        var catalog = await db.OperationalIssues.SingleAsync(i => i.Code == "arr.sync.catalog");
+        catalog.Evidence!.Failure!.HttpStatus.Should().Be(502);
+        stub.RejectCatalog = false;
+        await worker.ProcessSearchAsync(default);
+        catalog.ResolvedAt.Should().NotBeNull();
+        stub.Searches.Should().Be(0);
+    }
+
+    [Theory]
     [InlineData("unique", true)]
     [InlineData("duplicate", false)]
     [InlineData("unavailable", false)]
@@ -876,6 +960,7 @@ public sealed class ReauditRegressionTests
         public bool ClearDownloadOnDelete { get; set; }
         public bool RejectSearch { get; set; }
         public bool RejectCapacity { get; set; }
+        public bool RejectCatalog { get; set; }
         public int? FailedRow { get; set; }
         public int FailureStatus { get; set; }
         public int? ExtraQueueId { get; set; }
@@ -896,6 +981,7 @@ public sealed class ReauditRegressionTests
                     HttpListenerContext context; try { context = await _listener.GetContextAsync(); } catch { break; }
                     var path = context.Request.Url!.AbsolutePath; var method = context.Request.HttpMethod; var body = "[]";
                     if (path.EndsWith("/api")) body = "{\"current\":\"v3\"}";
+                    else if (RejectCatalog && path.EndsWith("/movie")) context.Response.StatusCode = 502;
                     else if (path.EndsWith("/system/status")) body = """{"version":"4.0.0","appName":"Sonarr"}""";
                     else if (path.EndsWith("/queue"))
                     {

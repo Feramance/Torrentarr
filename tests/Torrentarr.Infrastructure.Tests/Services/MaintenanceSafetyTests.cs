@@ -3368,6 +3368,30 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Fact]
+    public async Task BackgroundRecheckVerifiesASingleReportedTorrentDespiteUnrelatedListingFailures()
+    {
+        var torrent = AddTorrent();
+        AddTorrent("other", "other.mkv");
+        _client.Setup(c => c.GetTorrentFilesAsync("other", It.IsAny<CancellationToken>())).ThrowsAsync(new IOException());
+        var path = Path.Combine(_root, torrent.Name);
+        File.Delete(path);
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<ITorrentInventoryService>(_inventory).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
+        await reporter.ReportAsync(new("maintenance.preview.missing-file", "automation", "Missing file", "", "",
+            ClientInstance: "one", SubjectType: "preview", SubjectId: "OrphanScan", Severity: "warning",
+            Evidence: new(AffectedFiles: 1, AffectedTorrents: 1, Files: [new(torrent.Hash, torrent.Name, torrent.ContentPath, path)])));
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        var now = DateTime.UtcNow;
+        await monitor.RecheckPreviewIssuesAsync(now, default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().BeNull();
+        File.WriteAllText(path, "data");
+        await monitor.RecheckPreviewIssuesAsync(now.AddMinutes(2), default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().NotBeNull();
+        _client.Verify(c => c.GetTorrentFilesAsync("other", It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
     public async Task BackgroundPreviewRecheckReadsTheWholeClientAndKeepsNewerFailuresOpen()
     {
         var example = AddTorrent();
@@ -4663,6 +4687,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
 
         (await _deletion.DeleteOwnedFileAsync("one", torrent.Hash, path)).Should().BeFalse();
         File.ReadAllText(path).Should().Be("data");
+        _client.Verify(c => c.GetTorrentFilesAsync("shared", It.IsAny<CancellationToken>()), Times.Once);
+        _client.Verify(c => c.GetTorrentTrackersAsync("shared", It.IsAny<CancellationToken>()), Times.Never);
+        _client.Verify(c => c.GetTorrentPropertiesAsync("shared", It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Theory]

@@ -64,6 +64,7 @@ public sealed class TrackerRecoveryTests : IDisposable
     [Theory]
     [InlineData("torrent has been deleted")]
     [InlineData("torrent does not exist")]
+    [InlineData("InfoHash not found.")]
     [InlineData("unregistered torrent")]
     [InlineData("Invalid passkey")]
     [InlineData("You already have 3 peers on this torrent")]
@@ -73,6 +74,20 @@ public sealed class TrackerRecoveryTests : IDisposable
         _trackers[0].Msg = message;
         (await Recover(DateTimeOffset.UtcNow)).Should().BeFalse();
         _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Theory]
+    [InlineData("InfoHash not found.")]
+    [InlineData("Info hash not found")]
+    public void MissingInfoHashUsesTheConfiguredTorrentNotFoundPolicy(string message)
+    {
+        var tracker = _trackers[0];
+        tracker.Msg = message;
+        TrackerRecovery.Diagnose(message).Cause.Should().Be("registration");
+        MaintenanceRecovery.MatchesUnregistered(tracker, new()).Should().BeTrue();
+        MaintenanceRecovery.MatchesUnregistered(tracker, new() { Messages = ["torrent has been deleted"] }).Should().BeFalse();
+        tracker.Status = 2;
+        MaintenanceRecovery.MatchesUnregistered(tracker, new()).Should().BeFalse();
     }
 
     [Theory]

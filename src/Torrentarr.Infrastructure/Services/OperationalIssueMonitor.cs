@@ -73,14 +73,14 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 "maintenance.preview.file-list-failed" => InventoryRequirements.Files,
                 _ => InventoryRequirements.Files | InventoryRequirements.LocalFiles
             };
-        // Preview evidence is sampled. Re-read the client's entire inventory before declaring recovery.
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var delay = Math.Clamp(_previewRetries.GetValueOrDefault(group.Key).DelayMinutes * 2, 1, 30);
         _previewRetries[group.Key] = (now.AddMinutes(delay), delay);
         try
         {
+            var candidateHash = group.Count() == 1 ? SingleMissingTorrent(group.First()) : null;
             var result = await inventory.CollectAsync(new Dictionary<string, InventoryRequirements>(StringComparer.OrdinalIgnoreCase)
-            { [group.Key] = required }, ct);
+            { [group.Key] = required }, ct, candidateHash);
             if (config.Revision != config.LatestRevision) return;
             var unresolved = 0;
             foreach (var issue in group)
@@ -95,6 +95,16 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             if (_previewRetries.TryGetValue(group.Key, out var retry))
                 _previewRetries[group.Key] = (now.Add(System.Diagnostics.Stopwatch.GetElapsedTime(started)).AddMinutes(retry.DelayMinutes), retry.DelayMinutes);
         }
+    }
+
+    private static string? SingleMissingTorrent(OperationalIssue issue)
+    {
+        // Sampled evidence still requires a full client inspection.
+        if (issue.Code != "maintenance.preview.missing-file" || issue.Evidence is not { AffectedTorrents: 1 } evidence
+            || evidence.Files is not { Length: > 0 } files || evidence.AffectedFiles != files.Length) return null;
+        var hash = files[0].TorrentHash;
+        return !string.IsNullOrWhiteSpace(hash) && files.All(f => hash.Equals(f.TorrentHash, StringComparison.OrdinalIgnoreCase))
+            ? hash : null;
     }
 
     private static OperationalIssueReport ReportFor(OperationalIssue issue) => new(issue.Code, issue.Category, issue.Title,

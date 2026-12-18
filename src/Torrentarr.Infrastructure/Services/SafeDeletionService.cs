@@ -14,6 +14,8 @@ namespace Torrentarr.Infrastructure.Services;
 public sealed class SafeDeletionService : ISafeDeletionService
 {
     private const string PreservedRegistrationFiles = "registration-preserved-files";
+    private const InventoryRequirements FileOwnership = InventoryRequirements.Metadata | InventoryRequirements.Files
+        | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
     private readonly ITorrentClientRegistry _registry;
     private readonly ITorrentInventoryService _inventory;
     private readonly IPathMappingService _paths;
@@ -227,11 +229,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     : new(false, true, 0, $"Client '{clientInstanceId}' rejected native deletion of torrent '{hash}' with deleteFiles={deleteFiles.ToString().ToLowerInvariant()}. Check the client's permissions and API logs.");
             }
 
-            const InventoryRequirements ownership = InventoryRequirements.Metadata | InventoryRequirements.Files
-                | InventoryRequirements.LocalFiles | InventoryRequirements.GlobalOwnership;
             Task<TorrentInventory> CollectOwnershipAsync() => _inventory.CollectAsync(_config.GetAllTorrentClients()
                 .Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME")
-                .ToDictionary(pair => pair.Key, _ => ownership, StringComparer.OrdinalIgnoreCase), ct);
+                .ToDictionary(pair => pair.Key, _ => FileOwnership, StringComparer.OrdinalIgnoreCase), ct);
             var inventory = validatedInventory ?? (allowUnconfirmedImport
                 ? await CollectOwnershipAsync()
                 : await _inventory.BuildAsync(ct: ct));
@@ -755,7 +755,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (cfg == null) return Denied("Client is unconfigured.");
         var validation = ValidateFileSource(path, cfg);
         if (validation != null) return Denied(validation);
-        var inventory = await _inventory.BuildAsync(ct: ct);
+        var inventory = await _inventory.CollectAsync(_config.GetAllTorrentClients().Keys
+            .ToDictionary(id => id, _ => FileOwnership, StringComparer.OrdinalIgnoreCase), ct);
         if (!inventory.IsComplete || !inventory.LocalPathReferences.TryGetValue(Path.GetFullPath(path), out var owners)
             || !owners.Any(o => o.Torrent.ClientInstanceId.Equals(instanceId, StringComparison.OrdinalIgnoreCase)
                 && o.Torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))) return Denied("Complete file ownership could not be established.");

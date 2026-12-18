@@ -214,6 +214,63 @@ public partial class ArrImportService
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
         if (rows.Count > 0 && _config.Revision == _config.LatestRevision)
             MaintenancePersistence.Write(_dbContext, cursorKey, cursor);
+        if (!budget.IsCancellationRequested && _config.IsOperationCurrent())
+            await RecheckStalledQueueIssuesAsync(instance, budget.Token);
+    }
+
+    // A failed ownership check can leave an issue without ever creating an action receipt.
+    private async Task RecheckStalledQueueIssuesAsync(string instance, CancellationToken ct)
+    {
+        if (_issues == null || !_config.ArrInstances.TryGetValue(instance, out var arr)) return;
+        using var observation = FailureObservation.Begin();
+        try
+        {
+            var started = DateTime.UtcNow;
+            var holds = await _dbContext.OperationalIssues.AsNoTracking()
+                .Where(i => i.ArrInstance == instance && i.Code == "import.stalled-blocklist"
+                    && i.SubjectType == "torrent" && i.ResolvedAt == null && i.LastObserved < started)
+                .ToListAsync(ct);
+            if (holds.Count == 0) return;
+            using var queue = OpenParkingQueue(arr);
+            var queued = (await queue.Read(ct)).Select(row => row.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (queued.Any(string.IsNullOrWhiteSpace)) return;
+            foreach (var hold in holds.Where(i => !queued.Contains(i.SubjectId)))
+            {
+                if (!_config.IsOperationCurrent() || ct.IsCancellationRequested) return;
+                if (_config.GetTorrentClient(hold.ClientInstance)?.Disabled != false
+                    || _qbitManager.GetClient(hold.ClientInstance) is not { } client)
+                    continue;
+                try
+                {
+                    var current = await client.GetTorrentAsync(hold.SubjectId, ct);
+                    if (current != null)
+                    {
+                        current.ClientInstanceId = hold.ClientInstance;
+                        if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current)) continue;
+                    }
+                    var subject = new TorrentInfo { ClientInstanceId = hold.ClientInstance, Hash = hold.SubjectId };
+                    var raw = await ReadParkingReceiptAsync(StalledQueueKey(subject), ct);
+                    if (raw != null)
+                    {
+                        var action = JsonConvert.DeserializeObject<StalledQueueAction>(raw);
+                        if (action == null || action.InFlightRow.HasValue || action.Stage is not ("done" or "prepared")
+                            || action.Stage == "prepared" && action.ConfirmedRows is { Length: > 0 }) continue;
+                    }
+                    if (!_config.IsOperationCurrent()) return;
+                    await _issues.ResolveVerifiedAsync(StalledQueueIssue(subject, arr.Category), started,
+                        "The Arr queue no longer contains this download.", ct);
+                }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    _logger.LogDebug(ex, "Unable to verify stalled blocklist for {Client}/{Hash}", hold.ClientInstance, hold.SubjectId);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Unable to verify stalled blocklist recovery for {Instance}", instance);
+        }
     }
 
     private bool HasExplicitOrAvailableStall(TorrentInfo torrent, string category)

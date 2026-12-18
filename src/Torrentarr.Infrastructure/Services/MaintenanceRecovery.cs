@@ -43,7 +43,7 @@ public static class MaintenanceRecovery
         => TrackerRecovery.IsRegistrationRejection(tracker)
             && (TrackerRecovery.TerminalAccountRejection(tracker.Msg)
                 || config.Messages.Any(message => !string.IsNullOrWhiteSpace(message)
-                    && tracker.Msg!.Contains(message, StringComparison.OrdinalIgnoreCase)));
+                    && SeedingService.MatchesTrackerMessage(tracker.Msg!, message)));
 
     internal static string RegistrationTrackerKey(TorrentTracker tracker)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(tracker.Url)));
