@@ -13,6 +13,7 @@ using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
 
@@ -682,6 +683,29 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         _torrent.Category.Should().Be("movies");
         _queueDeletes.Should().BeEmpty();
         _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ParkingRetriesOnlyWhenTheCategoryCommandNeverDispatched(bool notDispatched)
+    {
+        EnableParking();
+        _client.Setup(client => client.SetCategoryAsync(It.IsAny<List<string>>(), "parked", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(notDispatched ? new MutationNotDispatchedException("Fixture configuration changed") : new IOException("Fixture response lost"));
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+        _torrent.Category.Should().Be("movies");
+        _queueDeletes.Should().BeEmpty();
+
+        using var restartedDb = OpenDb();
+        _client.Invocations.Clear();
+        EnableParking();
+        await Service(restartedDb).ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), "parked", It.IsAny<CancellationToken>()),
+            notDispatched ? Times.Once() : Times.Never());
+        _torrent.Category.Should().Be(notDispatched ? "parked" : "movies");
+        _queueDeletes.Should().HaveCount(notDispatched ? 1 : 0);
+        File.ReadAllText(Path.Combine(_directory, "Movie", "video.mkv")).Should().Be("data");
     }
 
     [Theory]

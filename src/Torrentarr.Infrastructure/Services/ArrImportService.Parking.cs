@@ -146,9 +146,9 @@ public partial class ArrImportService
             {
                 accepted = await client.SetCategoryAsync([expected.Hash], destination, token);
             }
-            catch
+            catch (Exception ex)
             {
-                TorrentStateCommands.RecordOutcome(_dbContext, command, "uncertain");
+                TorrentStateCommands.RecordOutcome(_dbContext, command, ex is MutationNotDispatchedException ? "not-dispatched" : "uncertain");
                 throw;
             }
             TorrentStateCommands.RecordOutcome(_dbContext, command, accepted ? "awaiting-observation"
