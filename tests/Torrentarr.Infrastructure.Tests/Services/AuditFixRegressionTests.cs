@@ -59,8 +59,8 @@ public sealed class AuditFixRegressionTests
         await using var db = new FailingDb(options);
         object row = type switch
         {
-            "radarr" => new MoviesFilesModel { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 5 },
-            "sonarr" => new SeriesFilesModel { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 5 },
+            "radarr" => new MoviesFilesModel { EntryId = 1, ArrId = 42, TmdbId = 42, ArrInstance = "Arr", QualityProfileId = 5 },
+            "sonarr" => new SeriesFilesModel { EntryId = 1, ArrId = 42, TvdbId = 42, ArrInstance = "Arr", QualityProfileId = 5 },
             "lidarr" => new ArtistFilesModel { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 5 },
             _ => new AuthorFilesModel { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 5 }
         };
@@ -84,6 +84,149 @@ public sealed class AuditFixRegressionTests
         stub.Profile.Should().Be(7);
         db.ChangeTracker.Clear();
         db.Entry((await db.FindAsync(row.GetType(), 1))!).Property("OriginalProfileId").CurrentValue.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("radarr", 777)]
+    [InlineData("sonarr", 777)]
+    [InlineData("radarr", 0)]
+    [InlineData("sonarr", 0)]
+    public async Task InitialProfileSwitchRequiresMatchingCatalogMedia(string type, int cachedMedia)
+    {
+        using var stub = new ArrStub(type);
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        object row = type == "radarr"
+            ? new MoviesFilesModel { ArrId = 42, TmdbId = cachedMedia, ArrInstance = "Arr" }
+            : new SeriesFilesModel { ArrId = 42, TvdbId = cachedMedia, ArrInstance = "Arr" };
+        db.Add(row);
+        await db.SaveChangesAsync();
+
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        (await service.SwitchToTempProfilesAsync("Arr", Config(type, stub.Url),
+            [new SearchCandidate { ArrId = 42, SeriesId = 42, Reason = "Missing" }])).Should().BeFalse();
+        stub.Puts.Should().Be(0);
+        stub.Profile.Should().Be(7);
+        db.ChangeTracker.Clear();
+        var saved = type == "radarr"
+            ? db.Entry((object)await db.Movies.SingleAsync())
+            : db.Entry((object)await db.Series.SingleAsync());
+        saved.Property("OriginalProfileId").CurrentValue.Should().BeNull();
+        saved.Property("ProfileRecoveryBinding").CurrentValue.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("radarr", false)]
+    [InlineData("sonarr", false)]
+    [InlineData("lidarr", false)]
+    [InlineData("readarr", false)]
+    [InlineData("radarr", true)]
+    public async Task VerifiedCatalogRemovalArchivesProfileEvidenceWithoutRetainingStaleCatalogEntry(string type, bool failArchive)
+    {
+        using var stub = new ArrStub(type);
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Arr"] = Config(type, stub.Url);
+        var binding = QualityProfileSwitcherService.BindingPrefix(Config(type, "http://old-arr.invalid")) + "777";
+        object row = type switch
+        {
+            "radarr" => new MoviesFilesModel { ArrId = 42, TmdbId = 777, ArrInstance = "Arr" },
+            "sonarr" => new SeriesFilesModel { ArrId = 77, TvdbId = 777, ArrInstance = "Arr" },
+            "lidarr" => new ArtistFilesModel { ArrId = 77, ArrInstance = "Arr" },
+            _ => new AuthorFilesModel { ArrId = 77, ArrInstance = "Arr" }
+        };
+        var entry = db.Add(row);
+        entry.Property("OriginalProfileId").CurrentValue = 7;
+        entry.Property("CurrentProfileId").CurrentValue = 99;
+        entry.Property("ProfileRecoveryBinding").CurrentValue = binding;
+        await db.SaveChangesAsync();
+        var rowId = entry.Property("EntryId").CurrentValue!;
+        db.ChangeTracker.Clear();
+
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new());
+        if (failArchive)
+        {
+            await db.Database.ExecuteSqlRawAsync("""
+                CREATE TRIGGER reject_profile_archive BEFORE INSERT ON torrentarr_maintenance_state
+                WHEN NEW.Key GLOB '*|profile-orphan' BEGIN SELECT RAISE(ABORT, 'fixture archive failure'); END;
+                """);
+            await FluentActions.Awaiting(() => sync.SyncAsync("Arr")).Should().ThrowAsync<DbUpdateException>();
+            db.ChangeTracker.Clear();
+            (await db.Movies.SingleAsync()).OriginalProfileId.Should().Be(7);
+            (await db.MaintenanceState.AnyAsync(s => s.Key.EndsWith("|profile-orphan"))).Should().BeFalse();
+            return;
+        }
+
+        await sync.SyncAsync("Arr");
+        (await db.FindAsync(row.GetType(), rowId)).Should().BeNull();
+        var archived = await db.MaintenanceState.AsNoTracking().SingleAsync(s => s.Key.EndsWith("|profile-orphan"));
+        var data = Newtonsoft.Json.Linq.JObject.Parse(archived.Data);
+        data.Value<string>("Type").Should().Be(type);
+        data.Value<string>("Binding").Should().Be(binding);
+        data.Value<int>("OriginalProfileId").Should().Be(7);
+        data.Value<int>("CurrentProfileId").Should().Be(99);
+        await sync.SyncAsync("Arr");
+        (await db.MaintenanceState.CountAsync(s => s.Key.EndsWith("|profile-orphan"))).Should().Be(1);
+        stub.Puts.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("radarr", true)]
+    [InlineData("radarr", false)]
+    [InlineData("sonarr", true)]
+    [InlineData("sonarr", false)]
+    public async Task CatalogSyncKeepsTemporaryProfileIntentOnlyOnTheOriginalRecord(string type, bool replaced)
+    {
+        using var stub = new ArrSyncStub();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Arr"] = Config(type, stub.Url);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new());
+        await sync.SyncAsync("Arr");
+        async Task<object> CatalogEntry() => type == "radarr" ? await db.Movies.SingleAsync() : await db.Series.SingleAsync();
+        var entry = db.Entry(await CatalogEntry());
+        var binding = QualityProfileSwitcherService.BindingPrefix(config.ArrInstances["Arr"]) + "1";
+        entry.Property("OriginalProfileId").CurrentValue = 7;
+        entry.Property("CurrentProfileId").CurrentValue = 99;
+        entry.Property("LastProfileSwitchTime").CurrentValue = DateTime.UtcNow;
+        entry.Property("ProfileRecoveryBinding").CurrentValue = binding;
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+
+        if (replaced)
+        {
+            if (type == "radarr")
+                stub.Responses["movie"] = """[{"id":2,"tmdbId":1,"title":"Re-added movie","qualityProfileId":99}]""";
+            else
+                stub.Responses["series"] = """[{"id":1,"tvdbId":2,"title":"Replacement series","qualityProfileId":99}]""";
+        }
+        await sync.SyncAsync("Arr");
+        db.ChangeTracker.Clear();
+        var current = db.Entry(await CatalogEntry());
+        current.Property("ArrId").CurrentValue.Should().Be(type == "radarr" && replaced ? 2 : 1);
+        current.Property(type == "radarr" ? "TmdbId" : "TvdbId").CurrentValue.Should().Be(type == "sonarr" && replaced ? 2 : 1);
+        current.Property("OriginalProfileId").CurrentValue.Should().Be(replaced ? (int?)null : 7);
+        current.Property("CurrentProfileId").CurrentValue.Should().Be(replaced ? (int?)null : 99);
+        current.Property("ProfileRecoveryBinding").CurrentValue.Should().Be(replaced ? null : binding);
+        (current.Property("LastProfileSwitchTime").CurrentValue == null).Should().Be(replaced);
+
+        var archives = await db.MaintenanceState.Where(row => row.Key.EndsWith("|profile-orphan")).ToListAsync();
+        archives.Should().HaveCount(replaced ? 1 : 0);
+        if (!replaced) return;
+        var evidence = Newtonsoft.Json.Linq.JObject.Parse(archives.Single().Data);
+        evidence.Value<int>("ArrId").Should().Be(1);
+        evidence.Value<int>("CatalogMediaId").Should().Be(1);
+        evidence.Value<string>("Binding").Should().Be(binding);
+        await sync.SyncAsync("Arr");
+        (await db.MaintenanceState.CountAsync(row => row.Key.EndsWith("|profile-orphan"))).Should().Be(1);
     }
 
     [Fact]
@@ -149,6 +292,7 @@ public sealed class AuditFixRegressionTests
             {
                 var artist = await db.Artists.SingleAsync(a => a.ArrId == 42);
                 artist.OriginalProfileId = 7;
+                artist.ProfileRecoveryBinding = QualityProfileSwitcherService.BindingPrefix(cfg) + "artist-42";
                 artist.CurrentProfileId = 99;
                 stub.Profile = 99;
             }
@@ -334,6 +478,7 @@ public sealed class AuditFixRegressionTests
                 ArrId = 42,
                 ArrInstance = "Arr",
                 OriginalProfileId = 7,
+                ProfileRecoveryBinding = QualityProfileSwitcherService.BindingPrefix(Config("radarr", stub.Url)) + "42",
                 CurrentProfileId = 99,
                 QualityProfileId = 7,
                 QualityProfileName = "HD",
@@ -359,12 +504,76 @@ public sealed class AuditFixRegressionTests
         movie.Upgrade.Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData("original", 1)]
+    [InlineData("disabled startup", 1)]
+    [InlineData("endpoint changed", 0)]
+    [InlineData("media replaced", 0)]
+    [InlineData("media changed before put", 0)]
+    [InlineData("legacy", 0)]
+    [InlineData("manual profile edit", 0)]
+    public async Task DisabledProfileSwitchingOnlyRestoresVerifiedIntent(string scenario, int restorePuts)
+    {
+        using var stub = new ArrStub("radarr");
+        using var replacement = new ArrStub("radarr");
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        var cfg = Config("radarr", stub.Url);
+        var candidates = new[] { new SearchCandidate { ArrId = 42, Reason = "Missing" } };
+        await using (var before = new TorrentarrDbContext(options))
+        {
+            await before.Database.EnsureCreatedAsync();
+            before.Movies.Add(new() { ArrId = 42, TmdbId = 42, ArrInstance = "Arr" });
+            await before.SaveChangesAsync();
+            var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, before, new());
+            (await service.SwitchToTempProfilesAsync("Arr", cfg, candidates)).Should().BeTrue();
+            stub.Puts.Should().Be(1);
+            var row = await before.Movies.SingleAsync();
+            row.ProfileRecoveryBinding.Should().Be(QualityProfileSwitcherService.BindingPrefix(cfg) + "42");
+            if (scenario == "legacy")
+            {
+                row.ProfileRecoveryBinding = null;
+                await before.SaveChangesAsync();
+            }
+        }
+
+        cfg.Search.UseTempForMissing = false;
+        cfg.Search.ForceResetTempProfiles = false;
+        cfg.Search.TempProfileResetTimeoutMinutes = 0;
+        if (scenario == "endpoint changed")
+        {
+            cfg.URI = replacement.Url;
+            replacement.Profile = 99;
+        }
+        if (scenario == "media replaced") stub.MediaOverride = 777;
+        if (scenario == "media changed before put") stub.ChangeMediaOnNextSecondRead();
+        if (scenario == "manual profile edit") stub.Profile = 11;
+
+        await using var after = new TorrentarrDbContext(options);
+        var restarted = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, after, new());
+        (await restarted.SwitchToTempProfilesAsync("Arr", cfg, candidates)).Should().BeTrue();
+        stub.Puts.Should().Be(1);
+        if (scenario == "disabled startup") await restarted.ForceResetAllTempProfilesAsync("Arr", cfg);
+        else await restarted.RestoreTimedOutProfilesAsync("Arr", cfg);
+        stub.Puts.Should().Be(1 + restorePuts);
+        replacement.Puts.Should().Be(0);
+        var final = await after.Movies.AsNoTracking().SingleAsync();
+        if (restorePuts == 1)
+        {
+            final.OriginalProfileId.Should().BeNull();
+            final.ProfileRecoveryBinding.Should().BeNull();
+            stub.Profile.Should().Be(7);
+        }
+        else final.OriginalProfileId.Should().Be(7);
+    }
+
     [Fact]
     public async Task FailedIntentSavePreventsRemotePut_AndFailedPutRetainsIntent()
     {
         using var stub = new ArrStub("radarr");
         await using var db = new FailingDb(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        db.Movies.Add(new() { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 7, QualityProfileName = "HD" }); await db.SaveChangesAsync();
+        db.Movies.Add(new() { EntryId = 1, ArrId = 42, TmdbId = 42, ArrInstance = "Arr", QualityProfileId = 7, QualityProfileName = "HD" }); await db.SaveChangesAsync();
         var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
         var candidates = new[] { new SearchCandidate { ArrId = 42, Reason = "Missing" } };
         db.FailSaves = true;
@@ -394,8 +603,8 @@ public sealed class AuditFixRegressionTests
         await using var db = new FailingDb(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         object row = type switch
         {
-            "radarr" => new MoviesFilesModel { EntryId = 1, ArrId = 42, ArrInstance = "Arr" },
-            "sonarr" => new SeriesFilesModel { EntryId = 1, ArrId = 42, ArrInstance = "Arr" },
+            "radarr" => new MoviesFilesModel { EntryId = 1, ArrId = 42, TmdbId = 42, ArrInstance = "Arr" },
+            "sonarr" => new SeriesFilesModel { EntryId = 1, ArrId = 42, TvdbId = 42, ArrInstance = "Arr" },
             "lidarr" => new ArtistFilesModel { EntryId = 1, ArrId = 42, ArrInstance = "Arr" },
             _ => new AuthorFilesModel { EntryId = 1, ArrId = 42, ArrInstance = "Arr" }
         };
@@ -609,7 +818,7 @@ public sealed class AuditFixRegressionTests
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();
-        db.Movies.AddRange(new MoviesFilesModel { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 7 }, new MoviesFilesModel { EntryId = 2, ArrId = 43, ArrInstance = "Arr", QualityProfileId = 7 });
+        db.Movies.AddRange(new MoviesFilesModel { EntryId = 1, ArrId = 42, TmdbId = 42, ArrInstance = "Arr", QualityProfileId = 7 }, new MoviesFilesModel { EntryId = 2, ArrId = 43, TmdbId = 43, ArrInstance = "Arr", QualityProfileId = 7 });
         await db.SaveChangesAsync();
         var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
         var candidates = new[] { new SearchCandidate { ArrId = 42, Type = "Movie", Reason = "Missing" }, new SearchCandidate { ArrId = 43, Type = "Movie", Reason = "Missing" } };
@@ -632,7 +841,7 @@ public sealed class AuditFixRegressionTests
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();
-        db.Movies.AddRange(new MoviesFilesModel { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 7 }, new MoviesFilesModel { EntryId = 2, ArrId = 43, ArrInstance = "Arr", QualityProfileId = 7 }); await db.SaveChangesAsync();
+        db.Movies.AddRange(new MoviesFilesModel { EntryId = 1, ArrId = 42, TmdbId = 42, ArrInstance = "Arr", QualityProfileId = 7 }, new MoviesFilesModel { EntryId = 2, ArrId = 43, TmdbId = 43, ArrInstance = "Arr", QualityProfileId = 7 }); await db.SaveChangesAsync();
         var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
         var executor = new CapacityExecutor(config, db, switcher, () => 0);
         var result = await executor.ExecuteSearchesAsync("Arr", [new SearchCandidate { ArrId = 42, Type = "Movie", Reason = "Missing" }, new SearchCandidate { ArrId = 43, Type = "Movie", Reason = "Missing" }]);
@@ -659,7 +868,7 @@ public sealed class AuditFixRegressionTests
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();
-        db.Movies.Add(new() { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 7 });
+        db.Movies.Add(new() { EntryId = 1, ArrId = 42, TmdbId = 42, ArrInstance = "Arr", QualityProfileId = 7 });
         await db.SaveChangesAsync();
 
         var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
@@ -682,7 +891,7 @@ public sealed class AuditFixRegressionTests
     {
         using var stub = new ArrStub("radarr") { ChangeOnSecondRead = true };
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        db.Movies.Add(new() { EntryId = 1, ArrId = 42, ArrInstance = "Arr", QualityProfileId = 7 }); await db.SaveChangesAsync();
+        db.Movies.Add(new() { EntryId = 1, ArrId = 42, TmdbId = 42, ArrInstance = "Arr", QualityProfileId = 7 }); await db.SaveChangesAsync();
         var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
         (await switcher.SwitchToTempProfilesAsync("Arr", Config("radarr", stub.Url), [new SearchCandidate { ArrId = 42, Reason = "Missing" }])).Should().BeFalse();
         stub.Profile.Should().Be(11); stub.Puts.Should().Be(0);
@@ -719,6 +928,9 @@ public sealed class AuditFixRegressionTests
         public bool ChangeOnSecondRead;
         private int _profileReads;
         public DateTimeOffset? ImportHistoryDate;
+        public int? MediaOverride;
+        private int? _changeMediaAt;
+        public void ChangeMediaOnNextSecondRead() => _changeMediaAt = _profileReads + 2;
         public string ImportDroppedPath = "/downloads/current";
         public string? QueuedDownloadId;
         public ArrStub(string type)
@@ -734,9 +946,10 @@ public sealed class AuditFixRegressionTests
                     var path = context.Request.Url!.AbsolutePath;
                     var itemId = int.TryParse(path.AsSpan(path.LastIndexOf('/') + 1), out var id) ? id : 42;
                     if (context.Request.HttpMethod == "GET" && path.EndsWith("/movie/42") && ++_profileReads == 2 && ChangeOnSecondRead) Profile = 11;
+                    if (_profileReads == _changeMediaAt) MediaOverride = 777;
                     var body = path == "/api" ? """{"current":"v3"}""" : path.EndsWith("qualityprofile") ? ProfilesResponse
                         : path.EndsWith("system/status") ? """{"version":"4.0.0"}"""
-                        : $"{{\"id\":{itemId},\"qualityProfileId\":{Profile},\"title\":\"Item\",\"tags\":[3],\"metadataProfileId\":1}}";
+                        : $"{{\"id\":{itemId},\"tmdbId\":{MediaOverride ?? itemId},\"tvdbId\":{itemId},\"foreignArtistId\":\"artist-{itemId}\",\"foreignAuthorId\":\"author-{itemId}\",\"qualityProfileId\":{Profile},\"title\":\"Item\",\"tags\":[3],\"metadataProfileId\":1}}";
                     if (type == "lidarr" && path.EndsWith("/artist"))
                         body = JsonSerializer.Serialize(new[] {
                             new { id = 42, artistName = "Fixture", monitored = true, qualityProfileId = Profile },
@@ -761,6 +974,10 @@ public sealed class AuditFixRegressionTests
                         }));
                     }
                     if (type == "lidarr" && path.EndsWith("/track")) body = "[]";
+                    if (type == "readarr" && path.EndsWith("/author"))
+                        body = JsonSerializer.Serialize(new[] { new { id = 42, authorName = "Fixture author",
+                            monitored = true, qualityProfileId = Profile } });
+                    if (type == "readarr" && path.EndsWith("/book")) body = "[]";
                     if (path.EndsWith("/movie"))
                         body = JsonSerializer.Serialize(new[] { new { id = 42, tmdbId = 42, title = "Fixture movie",
                             year = 2000, monitored = true, qualityProfileId = Profile, hasFile = false, minimumAvailability = "announced" } });

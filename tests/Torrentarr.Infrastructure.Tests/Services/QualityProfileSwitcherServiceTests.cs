@@ -262,12 +262,20 @@ public class QualityProfileSwitcherServiceTests
         var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
         await using var db = new TorrentarrDbContext(options);
         await db.Database.EnsureCreatedAsync(timeout.Token);
+        var config = new ArrInstanceConfig
+        {
+            Type = "radarr",
+            URI = $"http://127.0.0.1:{port}",
+            APIKey = "fixture",
+            Search = new SearchConfig { ForceResetTempProfiles = true, ProfileSwitchRetryAttempts = 1 }
+        };
         db.Movies.AddRange(new[] { 41, 42 }.Select(id => new Torrentarr.Infrastructure.Database.Models.MoviesFilesModel
         {
             EntryId = id,
             ArrId = id,
             ArrInstance = "Radarr-Movies",
             OriginalProfileId = 7,
+            ProfileRecoveryBinding = QualityProfileSwitcherService.BindingPrefix(config) + id,
             CurrentProfileId = 99,
             QualityProfileId = 99,
             QualityProfileName = "Temporary",
@@ -277,13 +285,7 @@ public class QualityProfileSwitcherServiceTests
 
         var service = new QualityProfileSwitcherService(
             NullLogger<QualityProfileSwitcherService>.Instance, db, new DatabaseRestartCoordinator());
-        var restore = service.ForceResetAllTempProfilesAsync("Radarr-Movies", new ArrInstanceConfig
-        {
-            Type = "radarr",
-            URI = $"http://127.0.0.1:{port}",
-            APIKey = "fixture",
-            Search = new SearchConfig { ForceResetTempProfiles = true, ProfileSwitchRetryAttempts = 1 }
-        }, restoreCancellation.Token);
+        var restore = service.ForceResetAllTempProfilesAsync("Radarr-Movies", config, restoreCancellation.Token);
 
         var profileReads = 0;
         var restoredMovies = new HashSet<string>();
@@ -326,7 +328,7 @@ public class QualityProfileSwitcherServiceTests
                 }
                 else context.Request.HttpMethod.Should().Be("GET");
                 var id = path.EndsWith("41") ? 41 : 42;
-                body = $$"""{"id":{{id}},"title":"dummy","qualityProfileId":99}""";
+                body = $$"""{"id":{{id}},"tmdbId":{{id}},"title":"dummy","qualityProfileId":99}""";
             }
             var bytes = System.Text.Encoding.UTF8.GetBytes(body);
             context.Response.ContentType = "application/json";

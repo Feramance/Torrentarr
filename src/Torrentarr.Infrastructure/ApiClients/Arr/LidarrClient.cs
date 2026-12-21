@@ -108,7 +108,10 @@ public partial class LidarrClient : IArrActivityClient
     /// <summary>
     /// Trigger album search
     /// </summary>
-    public async Task<bool> SearchAlbumAsync(List<int> albumIds, CancellationToken ct = default)
+    public async Task<bool> SearchAlbumAsync(List<int> albumIds, CancellationToken ct = default) =>
+        (await SubmitAlbumSearchAsync(albumIds, ct)).IsSuccessful;
+
+    internal Task<RestResponse> SubmitAlbumSearchAsync(List<int> albumIds, CancellationToken ct = default)
     {
         var request = new RestRequest("/api/v1/command", Method.Post);
         AddApiKeyHeader(request);
@@ -121,8 +124,7 @@ public partial class LidarrClient : IArrActivityClient
 
         request.AddJsonBody(command);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
+        return ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
     }
 
     /// <summary>
@@ -150,8 +152,9 @@ public partial class LidarrClient : IArrActivityClient
     /// via a raw JSON round-trip.
     /// </summary>
     public Task<bool> UpdateArtistQualityProfileAsync(int artistId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null,
-        bool singleSubmission = false) =>
-        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/artist/{artistId}", qualityProfileId, ct, expectedProfileId, singleSubmission);
+        bool singleSubmission = false, string? expectedMedia = null) =>
+        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/artist/{artistId}", qualityProfileId, ct, expectedProfileId, singleSubmission || expectedMedia != null, matchesMedia: expectedMedia == null ? null : resource => resource.Value<int?>("id") == artistId
+            && resource.Value<string>("foreignArtistId") == expectedMedia);
 
     /// <summary>
     /// Get wanted/missing albums

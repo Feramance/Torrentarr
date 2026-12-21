@@ -218,7 +218,7 @@ Torrentarr can automatically search for missing albums and quality upgrades. Con
 # Enable automated search for missing albums
 SearchMissing = true
 
-# Reverse search order (true = oldest first, false = newest first)
+# Search year order (false = oldest first, true = newest first)
 SearchInReverse = false
 
 # Delay between searches in seconds

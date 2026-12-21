@@ -332,8 +332,8 @@ Configure when and how often Torrentarr searches for missing content:
 SearchMissing = true
 SearchRequestsEvery = 300  # Search every 5 minutes
 SearchAgainOnSearchCompletion = true  # Restart after each cycle
-SearchByYear = true  # Prioritize newest content
-SearchInReverse = false  # Start from newest to oldest
+SearchByYear = true  # Process one year at a time
+SearchInReverse = true  # Start from newest to oldest
 ```
 
 `SearchRequestsEvery` controls the interval between scheduled search passes in seconds,
@@ -352,7 +352,7 @@ retain their existing eligibility checks. Upgrade searches can run with
 
 **Optimization tips:**
 - **Large libraries** - Increase `SearchRequestsEvery` to reduce API load
-- **New content priority** - Enable `SearchByYear` and disable `SearchInReverse`
+- **New content priority** - Enable both `SearchByYear` and `SearchInReverse`
 - **Rare content** - Enable `SearchAgainOnSearchCompletion` for continuous searching
 
 ### Overseerr/Ombi Integration

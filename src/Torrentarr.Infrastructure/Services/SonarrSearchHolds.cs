@@ -125,9 +125,36 @@ public static class SonarrSearchHolds
         private readonly RetryCompletion? _previous = Current.Value;
         private readonly List<Admission> _accepted = [];
 
-        internal RetryCompletion() => Current.Value = this;
+        private readonly List<Func<Task>> _receipts = [];
+        private readonly string? _subject;
+
+        internal RetryCompletion(string? subject = null)
+        {
+            _subject = subject;
+            Current.Value = this;
+        }
+
+        internal static string? Subject => Current.Value?._subject;
+        internal static void Defer(Func<Task> receipt) => Current.Value?._receipts.Add(receipt);
         internal static void Defer(Admission admission) => Current.Value?._accepted.Add(admission);
-        internal async Task ReleaseRecordedAsync(TorrentarrDbContext db, ILogger logger)
+        internal async Task CommitProgressAsync(TorrentarrDbContext db, CancellationToken ct)
+        {
+            if (_receipts.Count == 0)
+            {
+                await db.SaveChangesAsync(ct);
+                return;
+            }
+
+            // These receipts are positive acceptance evidence. The queue's consumed work
+            // and its receipt must survive together or be removed together.
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            await db.SaveChangesAsync(acceptAllChangesOnSuccess: false, ct);
+            foreach (var receipt in _receipts) await receipt();
+            await transaction.CommitAsync(ct);
+            db.ChangeTracker.AcceptAllChanges();
+        }
+
+        internal async Task ReleaseRecordedSonarrHoldsAsync(TorrentarrDbContext db, ILogger logger)
         {
             foreach (var admission in _accepted) await TryReleaseAsync(db, admission, logger);
         }

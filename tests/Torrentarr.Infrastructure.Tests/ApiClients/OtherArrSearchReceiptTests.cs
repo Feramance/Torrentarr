@@ -1,0 +1,291 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.ApiClients.Arr;
+using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Services;
+using Xunit;
+
+namespace Torrentarr.Infrastructure.Tests.ApiClients;
+
+public sealed class OtherArrSearchReceiptTests : IDisposable
+{
+    private readonly DirectoryInfo _scratch = Directory.CreateTempSubdirectory("other-arr-search-");
+
+    private TorrentarrDbContext OpenDatabase() => new(new DbContextOptionsBuilder<TorrentarrDbContext>()
+        .UseSqlite($"Data Source={Path.Combine(_scratch.FullName, "state.db")};Pooling=False").Options);
+
+    [Theory]
+    [InlineData(400, """[{"propertyName":"MovieIds","errorMessage":"Invalid movie"}]""", true)]
+    [InlineData(422, """[{"propertyName":"SeasonNumber"},{"propertyName":"SeriesId"}]""", true)]
+    [InlineData(400, """[{"propertyName":"baseUrl"}]""", false)]
+    [InlineData(400, "<html>gateway bad request</html>", false)]
+    [InlineData(401, """[{"propertyName":"MovieIds"}]""", false)]
+    [InlineData(503, """[{"propertyName":"MovieIds"}]""", false)]
+    public void OnlyStructuredMediaValidationProvesCandidateRejection(int status, string body, bool rejected) =>
+        Assert.Equal(rejected, ArrClientResponse.IsCandidateRejection(new RestSharp.RestResponse
+        {
+            StatusCode = (System.Net.HttpStatusCode)status,
+            Content = body
+        }));
+
+    [Theory]
+    [InlineData("AlbumSearch")]
+    [InlineData("AuthorSearch")]
+    [InlineData("BookSearch")]
+    public async Task GatewayLosesAcceptance_OnePostAndDurableHoldAfterRestart(string command)
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var config = new ArrInstanceConfig { URI = $"http://127.0.0.1:{port}/" };
+        var lidarr = new LidarrClient(config.URI, "fixture");
+        var readarr = new ReadarrClient(config.URI, "fixture");
+        var writes = 0;
+        var relay = Task.Run(async () =>
+        {
+            while (!deadline.IsCancellationRequested)
+            {
+                var ctx = await listener.GetContextAsync().WaitAsync(deadline.Token);
+                Interlocked.Increment(ref writes);
+                Assert.Equal("POST", ctx.Request.HttpMethod);
+                Assert.Equal("/api/v1/command", ctx.Request.Url!.AbsolutePath);
+                using var reader = new StreamReader(ctx.Request.InputStream);
+                Assert.Contains(command, await reader.ReadToEndAsync(deadline.Token));
+                // Accepted behind a gateway, which gives the caller no command acknowledgement.
+                ctx.Response.StatusCode = 503;
+                ctx.Response.Close();
+            }
+        });
+        try
+        {
+            await using (var first = OpenDatabase())
+            {
+                await first.Database.EnsureCreatedAsync(deadline.Token);
+                var held = await Assert.ThrowsAsync<OtherArrSearchHeldException>(() => Submit(first));
+                Assert.False(held.PreviouslyHeld);
+                Assert.NotEqual(Guid.Empty, held.Id);
+                Assert.Equal(held.Id, Assert.Single(await OtherArrSearchReceipt.ListOfflineAsync(first)).Id);
+            }
+            await using var reopened = OpenDatabase();
+            var again = await Assert.ThrowsAsync<OtherArrSearchHeldException>(() => Submit(reopened));
+            Assert.True(again.PreviouslyHeld);
+            Assert.Equal(1, Volatile.Read(ref writes));
+            Assert.True(await OtherArrSearchReceipt.ReleaseOfflineAsync(reopened, again.Id));
+            Assert.Empty(await OtherArrSearchReceipt.ListOfflineAsync(reopened));
+            Assert.Equal(1, Volatile.Read(ref writes));
+        }
+        finally
+        {
+            deadline.Cancel();
+            try { await relay; }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+        }
+
+        Task<bool> Submit(TorrentarrDbContext db) => OtherArrSearchReceipt.SubmitAsync(db, "library", config, command, 8,
+            () => command switch
+            {
+                "AlbumSearch" => lidarr.SubmitAlbumSearchAsync([8], deadline.Token),
+                "AuthorSearch" => readarr.SubmitAuthorSearchAsync(8, deadline.Token),
+                _ => readarr.SubmitBookSearchAsync([8], deadline.Token)
+            }, deadline.Token);
+    }
+
+    [Theory]
+    [InlineData("radarr", "Movie")]
+    [InlineData("lidarr", "Album")]
+    [InlineData("readarr", "Book")]
+    public async Task CleanupFailureCannotGiveLaterReplacementAnEarlierActionsAcceptance(string provider, string media)
+    {
+        await WithCommandServerAsync(provider, async (config, arr, countPosts, ct) =>
+        {
+            await using (var first = OpenDatabase())
+            {
+                await first.Database.EnsureCreatedAsync(ct);
+                await AddCandidateAsync(first, provider, ct);
+                await AddRetryAsync(first, arr, media, "ZZ", "a", ct);
+                await BlockReceiptCleanupAsync(first, ct);
+                var executor = NewExecutor(first, config, new ReceiptClock());
+                await SonarrRetryQueue.ExecuteAsync(first, executor, "library", NullLogger.Instance, ct, arr);
+                Assert.Equal("a", (await first.SonarrSearchRetries.AsNoTracking().SingleAsync(ct)).ActionId);
+                Assert.Single(await first.MaintenanceState.AsNoTracking().ToListAsync(ct));
+                Assert.Equal(1, countPosts());
+            }
+
+            // The newer B sorts ahead of A on restart. It must not consume A's command or replay A.
+            await using var reopened = OpenDatabase();
+            await AddRetryAsync(reopened, arr, media, "AA", "b", ct);
+            await reopened.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_receipt_cleanup", ct);
+            var clock = new ReceiptClock();
+            var restarted = NewExecutor(reopened, config, clock);
+            await SonarrRetryQueue.ExecuteAsync(reopened, restarted, "library", NullLogger.Instance, ct, arr);
+            Assert.Equal("b", (await reopened.SonarrSearchRetries.AsNoTracking().SingleAsync(ct)).ActionId);
+            Assert.Empty(await reopened.MaintenanceState.AsNoTracking().ToListAsync(ct));
+            Assert.Equal(1, countPosts());
+
+            clock.Now += TimeSpan.FromMinutes(1);
+            await SonarrRetryQueue.ExecuteAsync(reopened, restarted, "library", NullLogger.Instance, ct, arr);
+            Assert.Empty(await reopened.SonarrSearchRetries.AsNoTracking().ToListAsync(ct));
+            Assert.Empty(await reopened.MaintenanceState.AsNoTracking().ToListAsync(ct));
+            Assert.Equal(2, countPosts());
+        });
+    }
+
+    [Theory]
+    [InlineData("lidarr", "Album", "/api/v1/artist/9", "foreignArtistId")]
+    [InlineData("readarr", "Book", "/api/v1/author/9", "foreignAuthorId")]
+    public async Task AcceptedProactiveProgressRecoversWithoutPreparingProfilesAgain(
+        string provider, string media, string ownerPath, string foreignId)
+    {
+        var profileReads = 0;
+        await WithCommandServerAsync(provider, async (config, arr, countPosts, ct) =>
+        {
+            await using var db = OpenDatabase();
+            await db.Database.EnsureCreatedAsync(ct);
+            await AddCandidateAsync(db, provider, ct);
+            if (provider == "lidarr") db.Artists.Add(new() { ArrInstance = "library", ArrId = 9 });
+            else db.Authors.Add(new() { ArrInstance = "library", ArrId = 9 });
+            await db.SaveChangesAsync(ct);
+            var clock = new ReceiptClock();
+            var timing = new SearchSubmissionTiming();
+            var executor = NewExecutor(db, config, clock, timing);
+            SearchCandidate candidate = new() { ArrId = 8, Type = media, Reason = "Missing", ArtistId = 9, AuthorId = 9 };
+            arr.Search.QualityProfileMappings["Normal"] = "Temporary";
+            arr.Search.UseTempForMissing = true;
+            var rejected = await executor.ExecuteSearchesAsync("library", [candidate], ct);
+            Assert.Contains(rejected.Errors, error => error.Contains("temporary profile preparation failed"));
+            Assert.Equal(2, Volatile.Read(ref profileReads));
+            Assert.Equal(0, countPosts());
+            Assert.Empty(await db.MaintenanceState.AsNoTracking().ToListAsync(ct));
+            Assert.Equal(TimeSpan.Zero, timing.RemainingDelay("library", clock.Now, TimeSpan.FromSeconds(1)));
+
+            arr.Search.UseTempForMissing = false;
+            await BlockReceiptCleanupAsync(db, ct);
+            var failed = await executor.ExecuteSearchesAsync("library", [candidate], ct);
+            Assert.False(failed.LoopCompleted);
+            Assert.Empty(failed.SearchedIds);
+            Assert.False(await IsPersistedAsSearchedAsync());
+            Assert.Single(await db.MaintenanceState.AsNoTracking().ToListAsync(ct));
+
+            await db.Database.ExecuteSqlRawAsync("DROP TRIGGER fail_receipt_cleanup", ct);
+            arr.Search.UseTempForMissing = true;
+            clock.Now += TimeSpan.FromMinutes(1);
+            var recovered = await executor.ExecuteSearchesAsync("library", [candidate], ct);
+            Assert.Equal(8, Assert.Single(recovered.SearchedIds));
+            Assert.True(await IsPersistedAsSearchedAsync());
+            Assert.Empty(await db.MaintenanceState.AsNoTracking().ToListAsync(ct));
+            Assert.Equal(1, countPosts());
+            Assert.Equal(2, Volatile.Read(ref profileReads));
+            Assert.Equal(TimeSpan.Zero, timing.RemainingDelay("library", clock.Now, TimeSpan.FromSeconds(1)));
+
+            Task<bool> IsPersistedAsSearchedAsync() => provider == "lidarr"
+                ? db.Albums.AsNoTracking().Select(row => row.Searched && row.Upgrade).SingleAsync(ct)
+                : db.Books.AsNoTracking().Select(row => row.Searched && row.Upgrade).SingleAsync(ct);
+        }, request =>
+        {
+            Assert.Equal("GET", request.HttpMethod);
+            Interlocked.Increment(ref profileReads);
+            return request.Url!.AbsolutePath switch
+            {
+                var path when path == ownerPath => JsonSerializer.Serialize(new Dictionary<string, object>
+                {
+                    ["id"] = 9,
+                    ["qualityProfileId"] = 1,
+                    [foreignId] = "fixture-owner"
+                }),
+                "/api/v1/qualityprofile" => "[]",
+                _ => throw new InvalidOperationException(request.Url.AbsolutePath)
+            };
+        });
+    }
+
+    private static Task BlockReceiptCleanupAsync(TorrentarrDbContext db, CancellationToken ct) =>
+        db.Database.ExecuteSqlRawAsync("""
+            CREATE TRIGGER fail_receipt_cleanup BEFORE DELETE ON torrentarr_maintenance_state
+            WHEN OLD.Key LIKE '%|radarr-search' OR OLD.Key LIKE 'OTHER-ARR-SEARCH|%'
+            BEGIN SELECT RAISE(ABORT, 'fixture receipt cleanup failure'); END
+            """, ct);
+
+    private static async Task AddCandidateAsync(TorrentarrDbContext db, string provider, CancellationToken ct)
+    {
+        switch (provider)
+        {
+            case "radarr": db.Movies.Add(new() { ArrInstance = "library", ArrId = 8, Title = "fixture" }); break;
+            case "lidarr": db.Albums.Add(new() { ArrInstance = "library", ArrId = 8, Title = "fixture" }); break;
+            case "readarr": db.Books.Add(new() { ArrInstance = "library", ArrId = 8, Title = "fixture" }); break;
+        }
+        await db.SaveChangesAsync(ct);
+    }
+
+    private static async Task AddRetryAsync(TorrentarrDbContext db, ArrInstanceConfig arr, string type, string hash, string action, CancellationToken ct)
+    {
+        db.SonarrSearchRetries.Add(new()
+        {
+            ArrInstance = "library",
+            DownloadId = hash,
+            ActionId = action,
+            Server = ArrActivityTracking.ServerKey(arr),
+            OwnerCategory = arr.Category,
+            CandidatesJson = JsonSerializer.Serialize(new SearchCandidate[] { new() { ArrId = 8, Type = type, Reason = "Retry" } })
+        });
+        await db.SaveChangesAsync(ct);
+    }
+
+    private static SearchExecutor NewExecutor(TorrentarrDbContext db, TorrentarrConfig config, ReceiptClock clock, SearchSubmissionTiming? timing = null)
+    {
+        var coordinator = new DatabaseRestartCoordinator();
+        return new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, db,
+            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, coordinator), coordinator, null, timing ?? new())
+        { Clock = clock };
+    }
+
+    private static async Task WithCommandServerAsync(string provider,
+        Func<TorrentarrConfig, ArrInstanceConfig, Func<int>, CancellationToken, Task> test,
+        Func<HttpListenerRequest, string>? profileResponse = null)
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var config = new TorrentarrConfig();
+        config.Settings.SearchLoopDelay = 1;
+        var arr = new ArrInstanceConfig { Type = provider, URI = $"http://127.0.0.1:{port}", APIKey = "fixture", Category = "media" };
+        config.ArrInstances["library"] = arr;
+        var count = 0;
+        var relay = Task.Run(async () =>
+        {
+            while (!deadline.IsCancellationRequested)
+            {
+                var ctx = await listener.GetContextAsync().WaitAsync(deadline.Token);
+                var commandPath = provider == "radarr" ? "/api/v3/command" : "/api/v1/command";
+                var payload = "[]";
+                if (ctx.Request.Url!.AbsolutePath != commandPath)
+                    payload = (profileResponse ?? throw new InvalidOperationException(ctx.Request.Url.AbsolutePath))(ctx.Request);
+                else if (ctx.Request.HttpMethod == "POST")
+                {
+                    payload = JsonSerializer.Serialize(new { id = Interlocked.Increment(ref count) });
+                    ctx.Response.StatusCode = 201;
+                }
+                else Assert.Equal("GET", ctx.Request.HttpMethod);
+                ctx.Response.ContentType = "application/json";
+                ctx.Response.Close(Encoding.UTF8.GetBytes(payload), true);
+            }
+        });
+        try { await test(config, arr, () => Volatile.Read(ref count), deadline.Token); }
+        finally
+        {
+            deadline.Cancel();
+            try { await relay; }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+        }
+    }
+
+    private sealed class ReceiptClock : TimeProvider
+    {
+        internal DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    public void Dispose() => _scratch.Delete(true);
+}

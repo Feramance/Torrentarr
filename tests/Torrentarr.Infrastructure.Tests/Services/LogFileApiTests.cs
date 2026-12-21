@@ -379,14 +379,17 @@ public class LogFileApiTests
             await using var response = pipe.Writer.AsStream();
             context.Response.Body = response;
             using var reader = new StreamReader(pipe.Reader.AsStream());
-            Task streaming;
-            using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-                streaming = LogFileApi.StreamAsync(context, dir.FullName, Path.GetFileName(path), timeout.Token);
+            var reads = 0;
+            var streaming = LogFileApi.StreamAsync(context, dir.FullName, Path.GetFileName(path), timeout.Token, log =>
+            {
+                // Fail the first read, allow EOF initialization on the second, then append before the third opens.
+                if (++reads == 1) throw new IOException("Simulated initial log read failure.");
+                if (reads == 3) File.AppendAllText(log, "new\n");
+                return new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            });
 
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(2 * LogFileApi.SsePollSeconds), timeout.Token);
-                await File.AppendAllTextAsync(path, "new\n", timeout.Token);
                 (await reader.ReadLineAsync(timeout.Token)).Should().Be("data: new");
             }
             finally

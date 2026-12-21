@@ -369,7 +369,7 @@ public partial class ArrImportService
         return await _dbContext.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key,Data) VALUES ({key},{data}) ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data WHERE Data={previous ?? ""}", ct) == 1;
     }
 
-    private async Task<bool> RescueTorrentUnchangedAsync(TorrentInfo expected, CancellationToken ct, bool allowMissing = false)
+    private async Task<bool> RescueTorrentUnchangedAsync(TorrentInfo expected, CancellationToken ct, bool allowMissing = false, bool requireMissing = false, bool requireComplete = true)
     {
         var matches = new List<TorrentInfo>();
         var sourceObserved = false;
@@ -388,12 +388,12 @@ public partial class ArrImportService
                 }
         }
         if (!sourceObserved) return false;
-        if (matches.Count == 0) return allowMissing;
-        return matches.Count == 1 && !matches[0].IsAutomationExcluded() && matches[0].ClientInstanceId == expected.ClientInstanceId
+        if (matches.Count == 0) return allowMissing || requireMissing;
+        return !requireMissing && matches.Count == 1 && !matches[0].IsAutomationExcluded() && matches[0].ClientInstanceId == expected.ClientInstanceId
             && matches[0].AddedOn == expected.AddedOn && matches[0].Category == expected.Category
             && ClientPathKey(matches[0].ContentPath) == ClientPathKey(expected.ContentPath)
             && ClientPathKey(matches[0].SavePath) == ClientPathKey(expected.SavePath)
-            && matches[0].Progress >= 1 && matches[0].AmountLeft == 0;
+            && (!requireComplete || matches[0].Progress >= 1 && matches[0].AmountLeft == 0);
     }
 
     private static bool RescueOutputMatches(TorrentInfo torrent, string? outputPath, IReadOnlyList<PathMappingConfig> mappings)

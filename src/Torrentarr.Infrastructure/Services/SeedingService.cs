@@ -53,6 +53,7 @@ public class SeedingService : ISeedingService
     private readonly StalledUploadTracker _stalledUploads;
     private readonly TimeProvider _clock;
     private readonly ISafeDeletionService? _safeDeletion;
+    private readonly SharedFileFilterService? _sharedFilters;
     private readonly IOperationalIssueReporter? _issues;
     private readonly AsyncLocal<TrackerScan?> _trackerScan = new();
 
@@ -70,7 +71,7 @@ public class SeedingService : ISeedingService
         TorrentarrConfig config,
         ITorrentClientRegistry qbitManager,
         StalledUploadTracker? stalledUploads = null, TimeProvider? clock = null, ISafeDeletionService? safeDeletion = null,
-        IOperationalIssueReporter? issues = null)
+        IOperationalIssueReporter? issues = null, SharedFileFilterService? sharedFilters = null)
     {
         _logger = logger;
         _dbContext = dbContext;
@@ -79,6 +80,7 @@ public class SeedingService : ISeedingService
         _stalledUploads = stalledUploads ?? new StalledUploadTracker();
         _clock = clock ?? TimeProvider.System;
         _safeDeletion = safeDeletion;
+        _sharedFilters = sharedFilters;
         _issues = issues;
     }
 
@@ -1040,7 +1042,8 @@ public class SeedingService : ISeedingService
                     continue;
                 }
 
-                var imported = entry?.Imported == true && entry.AutoDeletePendingAddedOn == null;
+                var imported = entry?.Imported == true && entry.AutoDeletePendingAddedOn == null
+                    && torrent.AddedOn > 0 && entry.TorrentAddedOn == torrent.AddedOn;
                 var current = (await client.GetTorrentsAsync(cancellationToken: cancellationToken))
                     .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
                 if (current != null) current.ClientInstanceId = instanceName;
@@ -1051,10 +1054,11 @@ public class SeedingService : ISeedingService
                 {
                     _logger.LogInformation("Seeding removal requested for {Hash}: deleteFiles=false; imported=true; freshCandidate=true", torrent.Hash);
                     if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) continue;
-                    var deleted = await TorrentStateCommands.DeleteRecordAsync(_dbContext, client, current!,
-                        TorrentStateCommands.Delete, cancellationToken);
+                    var deleted = await TorrentStateCommands.DeleteRecordAsync(_dbContext, client,
+                        _config, current!, TorrentStateCommands.Delete, cancellationToken, _sharedFilters);
                     _logger.LogInformation("Seeding removal result for {Hash}: accepted={Accepted}", torrent.Hash, deleted);
                     if (deleted) RecordRemoval(instanceName, torrent);
+                    else result.TorrentsProtected++;
                 }
                 else
                 {

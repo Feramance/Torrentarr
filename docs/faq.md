@@ -479,7 +479,7 @@ Yes, extensive search customization:
 [Radarr-Movies.Search]
 SearchMissing = true              # Auto-search missing
 SearchByYear = true               # Order by release year
-SearchInReverse = false           # Newest first
+SearchInReverse = true            # Newest first
 SearchLimit = 10                  # Max concurrent
 SearchRequestsEvery = 300         # Check every 5 min
 DoUpgradeSearch = true            # Search for upgrades

@@ -369,6 +369,20 @@ as normal search progress. Releasing a hold does not cancel any command on Radar
 If an older receipt cannot be matched after editing the server URL, restore the original
 URL until that receipt is reconciled. Older receipts stored only a hash of the URL.
 
+### Lidarr and Readarr search holds
+
+Lidarr album and Readarr author/book searches are sent once. A lost or unreadable
+acknowledgement leaves a durable hold for that endpoint and command scope. A confirmed
+command ID is recovered as normal search progress without resending the command.
+
+1. Stop every Host and Worker using the data directory. List unconfirmed holds with
+   `Torrentarr.Host --other-arr-search-holds`.
+2. Verify the listed command and media ID in the owning Arr. Missing command history is
+   not proof the search never ran. Leave the hold if the result is still uncertain.
+3. Only to deliberately allow a future retry, run
+   `Torrentarr.Host --other-arr-search-holds --release HOLD_ID` in the same data directory
+   and restart the Host. Releasing is not a cancellation and sends no search.
+
 ### Sonarr search holds
 
 If Sonarr might have accepted a search but Torrentarr cannot confirm it, Torrentarr keeps a

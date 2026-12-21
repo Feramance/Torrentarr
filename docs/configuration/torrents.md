@@ -1076,6 +1076,28 @@ A torrent is confirmed only after
 all selected files are confirmed, no unresolved media remains and Arr's queue is
 clear. Existing post-import cleanup still requires its normal protection checks.
 
+If Torrentarr couldn’t verify the torrent’s source files when Arr imported them,
+restoring access to those files doesn’t make the old event proof of the current
+payload. The same applies if a previously verified source file changed. Check
+that Torrentarr can see the expected, complete source files, then check the
+import history in Arr. To clear this hold, Torrentarr needs a **fresh Arr import
+event** for the same download, source file, and media after it has verified the
+current payload. If a normal import is appropriate, use Arr’s supported import
+workflow and let Torrentarr recheck the result.
+
+If Arr already has the media and won’t produce a new event without replacing
+good files, leave the hold in place. There is no manual confirmation override
+for this case. Don’t edit SQLite, fabricate an import event, or disable
+hit-and-run protection to clear it.
+
+When hit-and-run clearance permits **Move** or **Auto**, a completed import can
+leave its source file absent while the torrent remains registered. Torrentarr
+can confirm that result only when its saved command, Arr's fresh history and
+the original mapped storage all agree. **Copy** still requires the source file.
+If the storage can't be verified before sending a move-capable command,
+Torrentarr uses **Copy** instead. A legacy pending command without saved move
+evidence, or a mount that can't be verified after it changes, can stay held.
+
 Receipts use the existing maintenance-state extension, scoped to the torrent
 client, hash, download epoch and Arr server. Existing Radarr matched-by-ID rescue
 receipts remain supported. Disabling rescue stops new policy overrides while

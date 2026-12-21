@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
@@ -30,7 +31,11 @@ internal sealed class ImportPlanFile
     public int? IncomingScore { get; set; }
     public int?[] ExistingScores { get; set; } = [];
     public long SubmittedAt { get; set; }
+    public long HistoryNotBefore { get; set; }
     public int? CommandId { get; set; }
+    public string? DispatchMode { get; set; }
+    public string? MoveSourceScope { get; set; }
+    public bool MoveSourceConfirmed { get; set; }
 }
 
 internal sealed class ImportPlanReceipt
@@ -44,6 +49,7 @@ internal sealed class ImportPlanReceipt
     public string ContentPath { get; set; } = "";
     public string SavePath { get; set; } = "";
     public long CheckedAt { get; set; }
+    public bool AwaitingInitialPayloadProof { get; set; }
     public string State { get; set; } = "blocked";
     public List<ImportPlanFile> Files { get; set; } = [];
     internal static string Key(TorrentInfo torrent) => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "import-plan");
@@ -60,6 +66,8 @@ internal sealed class ImportPlanReceipt
                 || file.State is not ("blocked" or "ready" or "pending" or "failed" or "confirmed")
                 || file.MediaIds == null || file.ExistingScores == null || file.Source == null || file.Path == null
                 || file.Fingerprint == null || file.OwnedPath == null || file.Reason == null
+                || file.MoveSourceConfirmed && (file.State != "confirmed" || file.CommandId is not > 0
+                    || file.DispatchMode is not ("move" or "auto") || string.IsNullOrEmpty(file.MoveSourceScope))
                 || file.State is "pending" or "confirmed" && (file.SubmittedAt <= 0 || file.MediaIds.Length == 0 || file.Source.Length == 0)))
             throw new InvalidDataException("Invalid import plan; preserving its submission claims.");
         var expected = value.Files.Any(file => file.State == "pending") ? "pending"
@@ -89,7 +97,7 @@ internal sealed class ImportPlanReceipt
 
 public partial class ArrImportService
 {
-    private sealed record PreparedImport(ImportPlanFile Decision, JObject? Payload, string? LocalPath, long Size, long Modified);
+    private sealed record PreparedImport(ImportPlanFile Decision, JObject? Payload, string? LocalPath, long Size, long Modified, bool PreviewOmitted = false, string? LocalRoot = null);
 
     public async Task<ImportResult> TriggerImportAsync(TorrentInfo torrent, string category, CancellationToken cancellationToken = default)
     {
@@ -115,7 +123,9 @@ public partial class ArrImportService
             var same = receipt != null && receipt.AddedOn == torrent.AddedOn && receipt.Server == ArrActivityTracking.ServerKey(arr)
                 && receipt.Instance == instance && ClientPathKey(receipt.ContentPath) == ClientPathKey(torrent.ContentPath)
                 && ClientPathKey(receipt.SavePath) == ClientPathKey(torrent.SavePath);
-            if (same && now - receipt!.CheckedAt < 900) return Held("Import eligibility is cooling down.", routine: true);
+            if (same && now - receipt!.CheckedAt < 900 && !receipt.Files.Any(file => file.State == "ready"
+                && file.HistoryNotBefore > 0 && file.HistoryNotBefore <= now))
+                return Held("Import eligibility is cooling down.", routine: true);
             if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, torrent) || torrent.AddedOn <= 0
                 || torrent.Progress < 1 || torrent.AmountLeft != 0 || torrent.CompletionOn <= 0
                 || now - torrent.CompletionOn < 60 || !TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State))
@@ -125,7 +135,7 @@ public partial class ArrImportService
             using var timeout = _config.BeginCycle(cancellationToken, TimeSpan.FromSeconds(60));
             var ct = timeout.Token;
             using var client = ArrImportClient.Create(arr);
-            var queue = await ReadImportQueueAsync(client, torrent.Hash, ct);
+            var queue = await ReadOwnedImportQueueAsync(client, torrent, ct);
             if (queue.Any(item => string.Equals(item["trackedDownloadState"]?.Value<string>(), "importing", StringComparison.OrdinalIgnoreCase)))
                 return Held("Arr is already importing this download.");
             static string PreviewResource(string downloadId) =>
@@ -146,6 +156,9 @@ public partial class ArrImportService
             var torrentClient = _qbitManager.GetClient(torrent.ClientInstanceId) ?? throw new IOException("Torrent client is unavailable.");
             var files = await torrentClient.GetTorrentFilesAsync(torrent.Hash, ct);
             var prepared = await PrepareImportFilesAsync(torrent, arr, client, queue, files, preview, ct);
+            // The queue and preview reads can span several seconds. Fence the observation,
+            // not the second in which that preflight originally began.
+            var reviewedAt = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
             var next = new ImportPlanReceipt
             {
                 Hash = torrent.Hash,
@@ -156,21 +169,36 @@ public partial class ArrImportService
                 AddedOn = torrent.AddedOn,
                 ContentPath = torrent.ContentPath,
                 SavePath = torrent.SavePath,
-                CheckedAt = now
+                CheckedAt = reviewedAt,
+                // Older blocked placeholders did not carry an explicit flag.
+                AwaitingInitialPayloadProof = same && (receipt!.AwaitingInitialPayloadProof
+                    || receipt.Files.Any(file => file.OwnedPath.Length == 0))
             };
             foreach (var item in prepared)
             {
-                var old = same ? receipt!.Files.FirstOrDefault(file => file.State == "confirmed" && file.OwnedPath == item.Decision.OwnedPath
-                        && file.PayloadStamp == item.Decision.PayloadStamp && file.PayloadStamp.Length > 0
-                        && (item.Decision.Source.Length == 0 || item.Decision.Source == file.Source)
-                    || file.Source == item.Decision.Source && file.Source.Length > 0) : null;
+                var old = same ? receipt!.Files.FirstOrDefault(file => file.State == "confirmed"
+                    ? file.OwnedPath == item.Decision.OwnedPath && (file.MoveSourceConfirmed
+                        ? MatchesMoveAbsence(file, item.LocalPath, item.LocalRoot)
+                        : item.Decision.PayloadStamp.Length > 0 && file.PayloadStamp == item.Decision.PayloadStamp
+                            && (item.PreviewOmitted || item.Decision.Source.Length > 0 && item.Decision.Source == file.Source))
+                    : file.Source.Length > 0 && file.Source == item.Decision.Source) : null;
                 if (old?.State == "confirmed")
                 {
                     item.Decision.State = "confirmed";
                     next.Files.Add(old);
                     continue;
                 }
-                else if (old?.State == "failed" && old.Fingerprint == item.Decision.Fingerprint)
+                var earlier = same && item.Decision.OwnedPath.Length > 0
+                    ? receipt!.Files.FirstOrDefault(file => file.OwnedPath == item.Decision.OwnedPath) : null;
+                if (earlier != null)
+                    item.Decision.HistoryNotBefore = earlier.State == "confirmed" || earlier.PayloadStamp != item.Decision.PayloadStamp
+                        ? Math.Max(earlier.HistoryNotBefore, reviewedAt + 1) : earlier.HistoryNotBefore;
+                else if (same && receipt!.State == "confirmed" && item.Decision.OwnedPath.Length > 0)
+                    item.Decision.HistoryNotBefore = reviewedAt + 1;
+                if (next.AwaitingInitialPayloadProof && item.Decision.PayloadStamp.Length > 0
+                    && string.IsNullOrEmpty(earlier?.PayloadStamp))
+                    item.Decision.HistoryNotBefore = Math.Max(item.Decision.HistoryNotBefore, reviewedAt + 1);
+                if (old?.State == "failed" && old.Fingerprint == item.Decision.Fingerprint)
                 {
                     item.Decision.State = "failed";
                     item.Decision.Reason = old.Reason;
@@ -179,10 +207,21 @@ public partial class ArrImportService
                 }
                 next.Files.Add(item.Decision);
             }
-            // Keep confirmation evidence even when Arr no longer includes an imported source in its preview.
-            if (same) next.Files.AddRange(receipt!.Files.Where(old => old.State == "confirmed"
-                && !next.Files.Any(file => file.Source == old.Source)));
-            var ready = prepared.Where(item => item.Decision.State == "ready").ToArray();
+            // A source omitted by Arr's preview can still be in the torrent inventory. A source
+            // missing from the current selected payload cannot silently count as confirmed.
+            if (same) next.Files.AddRange(receipt!.Files.Where(old => (old.State == "confirmed" || old.HistoryNotBefore > 0)
+                && old.OwnedPath.Length > 0 && !next.Files.Any(file => file.OwnedPath == old.OwnedPath)).Select(old => new ImportPlanFile
+                {
+                    OwnedPath = old.OwnedPath,
+                    Path = old.Path,
+                    HistoryNotBefore = Math.Max(old.HistoryNotBefore, reviewedAt + 1),
+                    Reason = "Previously observed import source could not be verified in the current torrent."
+                }));
+            // The invalidation second cannot prove which payload Arr imported. Keep the
+            // candidate eligible but do not claim or dispatch it until the fence opens.
+            var ready = prepared.Where(item => item.Decision.State == "ready" && item.Decision.HistoryNotBefore <= reviewedAt).ToArray();
+            foreach (var item in prepared.Where(item => item.Decision.State == "ready" && item.Decision.HistoryNotBefore > reviewedAt))
+                item.Decision.Reason = "Waiting until older import history can no longer match this payload.";
             if (ready.Length > 0)
             {
                 foreach (var item in ready)
@@ -192,7 +231,7 @@ public partial class ArrImportService
                         return Held("Payload changed during import preflight.");
                 }
                 // Refresh library evidence immediately before claiming a replacement.
-                var freshQueue = await ReadImportQueueAsync(client, torrent.Hash, ct);
+                var freshQueue = await ReadOwnedImportQueueAsync(client, torrent, ct);
                 if (freshQueue.Any(item => string.Equals(item["trackedDownloadState"]?.Value<string>(), "importing", StringComparison.OrdinalIgnoreCase)))
                     return Held("Arr started importing during preflight.");
                 var freshPreview = await client.ReadImportAsync(previewResource, ct) as JArray ?? throw new IOException("Invalid refreshed import preview.");
@@ -203,9 +242,22 @@ public partial class ArrImportService
                 if (await HasUnfinishedImportCommandAsync(client, torrent.Hash, ct))
                     return Held("An import command is already active for this download.");
                 if (!await RescueTorrentUnchangedAsync(torrent, ct)) return Held("Torrent identity changed or is ambiguous across clients.");
-                foreach (var item in ready) { item.Decision.State = "pending"; item.Decision.SubmittedAt = now; }
+                // Record one submission second for the whole command, after the evidence refresh.
+                var submittedAt = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
+                foreach (var item in ready) { item.Decision.State = "pending"; item.Decision.SubmittedAt = submittedAt; }
             }
             var importMode = ready.Length > 0 ? await ResolveProtectedImportModeAsync(torrent, arr, ct) : "Copy";
+            if (importMode.ToLowerInvariant() is "move" or "auto")
+            {
+                foreach (var item in ready)
+                    item.Decision.MoveSourceScope = MoveSourceScope(item.LocalPath, item.LocalRoot, requirePresent: true);
+                if (ready.Any(item => item.Decision.MoveSourceScope == null))
+                {
+                    _logger.LogInformation("Import will copy because a moved source could not be verified safely on this mount.");
+                    importMode = "Copy";
+                }
+            }
+            foreach (var item in ready) item.Decision.DispatchMode = importMode.ToLowerInvariant();
             SetPlanState(next);
             await ObserveAsync("preflight", category, torrent.Hash, true, ct);
             if (!await StoreImportPlanAsync(key, next, previous, ct)) return Held("Another observer owns this import decision.");
@@ -218,6 +270,12 @@ public partial class ArrImportService
             int commandId;
             try
             {
+                var dispatchSecond = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
+                if (ready.Any(item => Math.Max(item.Decision.HistoryNotBefore, item.Decision.SubmittedAt) > dispatchSecond))
+                {
+                    await MaintenancePersistence.FinishClaimAsync(_dbContext, key, claimed, previous);
+                    return Held("Waiting until older import history can no longer match this payload.", routine: true);
+                }
                 commandId = await client.SubmitImportAsync(new JArray(ready.Select(item => item.Payload!)), importMode, ct);
             }
             catch (MutationNotDispatchedException)
@@ -262,6 +320,7 @@ public partial class ArrImportService
                     ContentPath = torrent.ContentPath,
                     SavePath = torrent.SavePath,
                     CheckedAt = _rescueClock.GetUtcNow().ToUnixTimeSeconds(),
+                    AwaitingInitialPayloadProof = true,
                     Files = [new() { Reason = "Import evidence is unavailable: " + DiagnosticText.Error(ex) }]
                 };
                 blocked.CheckedAt = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
@@ -288,9 +347,13 @@ public partial class ArrImportService
         return await _dbContext.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key,Data) VALUES ({key},{data}) ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data WHERE Data={previous ?? ""}", ct) == 1;
     }
 
-    private static void SetPlanState(ImportPlanReceipt receipt) => receipt.State = receipt.Files.Any(file => file.State == "pending") ? "pending"
-        : receipt.Files.Count > 0 && receipt.Files.All(file => file.State == "confirmed") ? "confirmed"
-        : receipt.Files.Any(file => file.State == "confirmed") ? "partial" : "blocked";
+    private static void SetPlanState(ImportPlanReceipt receipt)
+    {
+        receipt.State = receipt.Files.Any(file => file.State == "pending") ? "pending"
+            : receipt.Files.Count > 0 && receipt.Files.All(file => file.State == "confirmed") ? "confirmed"
+            : receipt.Files.Any(file => file.State == "confirmed") ? "partial" : "blocked";
+        if (receipt.State == "confirmed") receipt.AwaitingInitialPayloadProof = false;
+    }
 
     private static Task RecordImportPlanAsync(TorrentInfo torrent, ImportPlanReceipt receipt, string outcome) => WorkerHistory.RecordAsync(new()
     {
@@ -346,9 +409,29 @@ public partial class ArrImportService
                 .OfType<string>().Where(id => !string.IsNullOrWhiteSpace(id));
     }
 
-    private static async Task<JArray> ReadImportQueueAsync(IArrImportClient client, string hash, CancellationToken ct)
+    private static async Task<JArray> ReadImportQueueAsync(IArrImportClient client, string hash, CancellationToken ct) =>
+        new((await ReadImportQueueRecordsAsync(client, ct)).Where(item => HashMatches(item["downloadId"]?.Value<string>(), hash)));
+
+    private async Task<JArray> ReadOwnedImportQueueAsync(IArrImportClient client, TorrentInfo torrent, CancellationToken ct)
     {
-        var records = await ArrQueuePaging.ReadAllAsync<JObject>(async (page, size) =>
+        var records = await ReadImportQueueRecordsAsync(client, ct);
+        var sameHash = records.Where(item => HashMatches(item["downloadId"]?.Value<string>(), torrent.Hash)).ToArray();
+        if (records.Any(item => string.IsNullOrWhiteSpace(item["downloadId"]?.Value<string>())
+            && RescueOutputMatches(torrent, item["outputPath"]?.Value<string>(), _config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.PathMappings ?? [])))
+            throw new IOException("An Arr queue row for this payload has no verifiable download ID.");
+        var named = sameHash.Where(item => !string.IsNullOrWhiteSpace(item["downloadClient"]?.Value<string>())).ToArray();
+        if (named.Length == 0) return new JArray(sameHash);
+        if (client is not IArrActivityClient adapter) throw new IOException("Arr download-client evidence is unavailable.");
+        var routes = await ReadQueueClientRoutesAsync(adapter, ct);
+        if (named.Any(item => !routes.ContainsKey(item["downloadClient"]!.Value<string>()!)))
+            throw new IOException("An Arr queue row reports an unverified download client.");
+        // Unnamed rows remain in scope. Only an independently verified endpoint may exclude a same-hash row.
+        return new JArray(sameHash.Where(item => !routes.TryGetValue(item["downloadClient"]?.Value<string>() ?? "", out var route)
+            || route.Instance.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    private static Task<List<JObject>> ReadImportQueueRecordsAsync(IArrImportClient client, CancellationToken ct) =>
+        ArrQueuePaging.ReadAllAsync<JObject>(async (page, size) =>
         {
             var response = await client.ReadImportAsync($"queue?page={page}&pageSize={size}&includeUnknownSeriesItems=true&includeUnknownMovieItems=true", ct);
             if (response is not JObject || response["records"] is not JArray items || items.Any(item => item is not JObject)
@@ -356,19 +439,28 @@ public partial class ArrImportService
                 || response["totalRecords"]?.Value<int?>() is not >= 0) throw new IOException("Invalid Arr queue evidence.");
             return (response["page"]!.Value<int>(), response["pageSize"]!.Value<int>(), response["totalRecords"]!.Value<int>(), items.Cast<JObject>().ToList());
         }, item => item["id"]?.Value<int>() ?? throw new IOException("Queue identity is missing."), ct);
-        return new JArray(records.Where(item => string.Equals(item["downloadId"]?.Value<string>(), hash, StringComparison.OrdinalIgnoreCase)));
-    }
 
     private static bool IsSelectedImportMedia(TorrentFileRecord file, string name, TorrentConfig policy,
-        string type, SharedFileFilterService.View? filters)
+        string type, SharedFileFilterService.View? filters) =>
+        file.Priority > 0 && IsImportMedia(name, type) && IsAllowedByImportFilters(name, policy, filters);
+
+    private static bool IsAllowedByImportFilters(string name, TorrentConfig policy, SharedFileFilterService.View? filters)
     {
         var options = policy.CaseSensitiveMatches ? RegexOptions.None : RegexOptions.IgnoreCase;
-        if (file.Priority == 0 || FileFilterMatcher.LocalReason(name, policy, options) != null || filters?.Match(name) != null) return false;
+        return FileFilterMatcher.LocalReason(name, policy, options) == null && filters?.Match(name) == null;
+    }
+
+    private static bool IsImportMedia(string name, string type)
+    {
         var suffix = Path.GetExtension(name).ToLowerInvariant();
-        var media = type is "radarr" or "sonarr" ? new[] { ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".vob", ".ogm", ".strm" }
-            : type == "lidarr" ? new[] { ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".wma", ".aiff", ".alac", ".ape", ".dsf", ".dff", ".wv" }
-            : ArrSectionHelper.ReadarrAllowlist;
-        return suffix is not (".!qb" or ".parts") && media.Contains(suffix);
+        return type switch
+        {
+            "radarr" or "sonarr" => suffix is ".mkv" or ".mp4" or ".avi" or ".mov" or ".wmv" or ".flv" or ".webm"
+                or ".m4v" or ".ts" or ".m2ts" or ".mpg" or ".mpeg" or ".vob" or ".ogm" or ".strm",
+            "lidarr" => suffix is ".flac" or ".mp3" or ".m4a" or ".aac" or ".ogg" or ".opus" or ".wav" or ".wma"
+                or ".aiff" or ".alac" or ".ape" or ".dsf" or ".dff" or ".wv",
+            _ => suffix is not (".!qb" or ".parts") && ArrSectionHelper.ReadarrAllowlist.Contains(suffix)
+        };
     }
 
     private async Task<List<PreparedImport>> PrepareImportFilesAsync(TorrentInfo torrent, ArrInstanceConfig arr, IArrImportClient client,
@@ -417,12 +509,12 @@ public partial class ArrImportService
             var matches = preview.OfType<JObject>().Where(item => aliases.Contains(ClientPathKey(item["path"]?.Value<string>()))).ToArray();
             var decision = new ImportPlanFile { OwnedPath = owned, Path = matches.Length == 1 ? matches[0]["path"]!.Value<string>()! : ownedPath };
             var info = local.LocalPath == null ? null : new FileInfo(local.LocalPath);
-            if (info?.Exists == true) decision.PayloadStamp = ImportFingerprint(owned, info.Length, info.LastWriteTimeUtc.Ticks);
-            string? reason = file.Progress < 1 ? "File is incomplete."
+            string? payloadReason = file.Progress != 1 ? "File is incomplete."
                 : local.LocalPath == null || local.LocalRoot == null || paths.ValidateLocalPath(local.LocalPath, local.LocalRoot, true) != null ? "Payload is missing, inaccessible or unsafe."
-                : info == null || !info.Exists || info.Length <= 0 || file.Size != info.Length ? "Payload size does not match the completed torrent file."
-                : matches.Length != 1 ? "Arr preview does not identify exactly one owned file."
-                : !used.Add(ClientPathKey(decision.Path)) ? "Arr preview ambiguously maps multiple torrent files to one source." : null;
+                : info == null || !info.Exists || info.Length <= 0 || file.Size != info.Length ? "Payload size does not match the completed torrent file." : null;
+            if (payloadReason == null) decision.PayloadStamp = ImportFingerprint(owned, info!.Length, info.LastWriteTimeUtc.Ticks);
+            var reason = payloadReason ?? (matches.Length != 1 ? "Arr preview does not identify exactly one owned file."
+                : !used.Add(ClientPathKey(decision.Path)) ? "Arr preview ambiguously maps multiple torrent files to one source." : null);
             JObject? payload = null;
             if (reason == null)
             {
@@ -447,7 +539,8 @@ public partial class ArrImportService
             }
             decision.State = reason == null ? "ready" : "blocked";
             decision.Reason = reason ?? "Identified file passes import policy.";
-            result.Add(new(decision, reason == null ? payload : null, local.LocalPath, info?.Exists == true ? info.Length : 0, info?.Exists == true ? info.LastWriteTimeUtc.Ticks : 0));
+            result.Add(new(decision, reason == null ? payload : null, local.LocalPath, info?.Exists == true ? info.Length : 0,
+                info?.Exists == true ? info.LastWriteTimeUtc.Ticks : 0, PreviewOmitted: matches.Length == 0, LocalRoot: local.LocalRoot));
         }
         var ambiguousPaths = result.GroupBy(item => ClientPathKey(item.Decision.Path))
             .Where(group => group.Count() > 1).Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
@@ -603,6 +696,233 @@ public partial class ArrImportService
         return score;
     }
 
+    private Task<bool> ImportReceiptIsCurrentAsync(string key, string json, CancellationToken ct) =>
+        _dbContext.MaintenanceState.AsNoTracking().AnyAsync(row => row.Key == key && row.Data == json, ct);
+
+    private enum ImportPayloadProof { Unavailable, Matches, Changed }
+
+    private Task<ImportPayloadProof> ReadImportPayloadProofAsync(TorrentInfo torrent, ImportPlanReceipt receipt,
+        CancellationToken ct, IReadOnlySet<ImportPlanFile>? provenMoves = null, List<string>? newSelection = null) =>
+        _qbitManager.GetClient(torrent.ClientInstanceId) is { } client
+            ? ReadImportPayloadProofAsync(_dbContext, client, _config, _sharedFilters, torrent, receipt, ct, provenMoves, newSelection)
+            : Task.FromResult(ImportPayloadProof.Unavailable);
+
+    private static async Task<ImportPayloadProof> ReadImportPayloadProofAsync(TorrentarrDbContext db, ITorrentClient client,
+        TorrentarrConfig config, SharedFileFilterService? sharedFilters, TorrentInfo expected, ImportPlanReceipt receipt,
+        CancellationToken ct, IReadOnlySet<ImportPlanFile>? provenMoves = null, List<string>? newSelection = null)
+    {
+        var category = CategoryOwnershipHelper.ResolveOwningCategory(config, expected.Category, expected.ClientInstanceId);
+        if (category == null || CategoryOwnershipHelper.FindArrSectionForCategory(config, category) != receipt.Instance
+            || !config.ArrInstances.TryGetValue(receipt.Instance, out var arr) || receipt.Type != arr.Type.ToLowerInvariant()
+            || receipt.Server != ArrActivityTracking.ServerKey(arr)) return ImportPayloadProof.Unavailable;
+        var settings = config.GetTorrentClient(expected.ClientInstanceId);
+        var files = provenMoves == null ? receipt.Files : receipt.Files.Where(file => file.State is "pending" or "confirmed").ToList();
+        if (settings is not { Disabled: false } || files.Count == 0 || files.Any(file => string.IsNullOrEmpty(file.OwnedPath)
+            || string.IsNullOrEmpty(file.PayloadStamp))) return ImportPayloadProof.Unavailable;
+        bool IsExpected(TorrentInfo? torrent) => torrent != null && HashMatches(torrent.Hash, expected.Hash)
+            && torrent.AddedOn == expected.AddedOn && !torrent.IsAutomationExcluded()
+            && CategoryPathHelper.CategoryEquals(torrent.Category, expected.Category)
+            && ClientPathKey(torrent.SavePath) == ClientPathKey(expected.SavePath)
+            && ClientPathKey(torrent.ContentPath) == ClientPathKey(expected.ContentPath);
+        var current = await client.GetTorrentAsync(expected.Hash, ct);
+        if (!IsExpected(current)) return ImportPayloadProof.Unavailable;
+
+        var inventory = await client.GetTorrentFilesAsync(expected.Hash, ct);
+        // File inventory is keyed only by hash. Verify the same torrent still owns it.
+        if (inventory.Count is 0 or > 10000 || !IsExpected(await client.GetTorrentAsync(expected.Hash, ct)))
+            return ImportPayloadProof.Unavailable;
+        var save = current!.SavePath.TrimEnd('/', '\\');
+        var root = ClientPathKey(current!.ContentPath);
+        var ownedFiles = new Dictionary<string, (string Remote, TorrentFileRecord File)>(StringComparer.Ordinal);
+        foreach (var file in inventory)
+        {
+            ct.ThrowIfCancellationRequested();
+            var name = file.Name.Replace('\\', '/');
+            if (name.Contains(':') || name.Split('/').Any(part => part is "" or "." or "..")) return ImportPayloadProof.Unavailable;
+            var remote = save + "/" + name;
+            var owned = ClientPathKey(remote);
+            if ((owned != root && !owned.StartsWith(root + "/", StringComparison.Ordinal))
+                || !ownedFiles.TryAdd(owned, (remote, file))) return ImportPayloadProof.Unavailable;
+        }
+
+        var planned = receipt.Files.Select(file => file.OwnedPath).ToHashSet(StringComparer.Ordinal);
+        var added = new List<string>();
+        SharedFileFilterService.View? filters = null;
+        HashSet<(int Index, string Name)>? heldPriorities = null;
+        foreach (var (path, (_, file)) in ownedFiles)
+        {
+            ct.ThrowIfCancellationRequested();
+            var name = file.Name.Replace('\\', '/');
+            if (planned.Contains(path) || !IsImportMedia(name, receipt.Type)) continue;
+            // Do not mistake priorities lowered by Torrentarr for a user's deselection.
+            if (file.Priority <= 0)
+            {
+                heldPriorities ??= SharedFileFilterPriorities.Read(db, expected).Entries
+                    .Where(entry => entry.Priority > 0).Select(entry => (entry.Index, entry.Name)).ToHashSet();
+                if (!heldPriorities.Contains((file.Index, file.Name))) continue;
+            }
+            if (arr.Torrent.SharedFileFilters.Count > 0)
+            {
+                filters ??= sharedFilters?.Capture(arr.Torrent);
+                if (filters?.Available != true) return ImportPayloadProof.Unavailable;
+            }
+            if (IsAllowedByImportFilters(name, arr.Torrent, filters)) added.Add(path);
+        }
+        // Keep per-file command claims separate from newly selected media.
+        var changed = newSelection == null && added.Count > 0;
+        newSelection?.AddRange(added);
+
+        var paths = new PathMappingService();
+        var checkedPaths = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var file in files)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!ownedFiles.TryGetValue(file.OwnedPath, out var item) || item.File.Priority <= 0)
+            {
+                changed = true;
+                continue;
+            }
+            var local = settings.Maintenance.PathMappings.Count > 0
+                ? paths.Resolve(item.Remote, settings.Maintenance.PathMappings)
+                : new PathMappingResult(item.Remote, LocalRoot: current!.SavePath);
+            if (local.LocalPath == null || local.LocalRoot == null
+                || !checkedPaths.Add(ClientPathKey(local.LocalPath))) return ImportPayloadProof.Unavailable;
+            if ((file.MoveSourceConfirmed || provenMoves?.Contains(file) == true)
+                && MatchesMoveAbsence(file, local.LocalPath, local.LocalRoot))
+            {
+                file.MoveSourceConfirmed = true;
+                continue;
+            }
+            if (file.MoveSourceConfirmed)
+            {
+                // A reappearing source is new evidence only on the previously trusted mount.
+                if (file.MoveSourceScope != MoveSourceScope(local.LocalPath, local.LocalRoot, requirePresent: true))
+                    return ImportPayloadProof.Unavailable;
+                changed = true;
+                continue;
+            }
+            if (item.File.Progress != 1 || paths.ValidateLocalPath(local.LocalPath, local.LocalRoot, true) != null)
+                return ImportPayloadProof.Unavailable;
+            var info = new FileInfo(local.LocalPath);
+            if (!info.Exists) return ImportPayloadProof.Unavailable;
+            if (info.Length <= 0 || info.Length != item.File.Size
+                || file.PayloadStamp != ImportFingerprint(file.OwnedPath, info.Length, info.LastWriteTimeUtc.Ticks))
+                changed = true;
+        }
+        return changed ? ImportPayloadProof.Changed : ImportPayloadProof.Matches;
+    }
+
+    private static bool MatchesMoveAbsence(ImportPlanFile file, string? source, string? root) =>
+        file.MoveSourceScope != null && file.MoveSourceScope == MoveSourceScope(source, root, requirePresent: false);
+
+    // Verify the same mapped root and mount. Directory.Exists/File.Exists alone would
+    // conflate a removed source with an inaccessible path or a missing mount.
+    private static string? MoveSourceScope(string? source, string? root, bool requirePresent)
+    {
+        if (source == null || root == null) return null;
+        try
+        {
+            var paths = new PathMappingService();
+            if (paths.ValidateLocalPath(root, root) != null || !paths.IsSafeDescendant(source, root)) return null;
+            var rootId = RecycleFileIdentity.ReadBackupIdentity(root, directory: true);
+            if (rootId == null) return null;
+            var mount = FreeSpaceService.StorageIdentity(root, distinguishMounts: true);
+            var parent = root;
+            var relative = Path.GetRelativePath(root, source).Split(Path.DirectorySeparatorChar);
+            for (var i = 0; i < relative.Length; i++)
+            {
+                var path = Path.Combine(parent, relative[i]);
+                FileAttributes attributes;
+                try { attributes = File.GetAttributes(path); }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+                {
+                    return !requirePresent && FreeSpaceService.StorageIdentity(parent, distinguishMounts: true) == mount
+                        && RecycleFileIdentity.ReadBackupIdentity(root, directory: true) == rootId
+                        ? ImportFingerprint(ClientPathKey(root), ClientPathKey(source), rootId, mount) : null;
+                }
+                if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0
+                    || attributes.HasFlag(FileAttributes.Directory) != (i < relative.Length - 1)) return null;
+                if (i == relative.Length - 1)
+                    return requirePresent && FreeSpaceService.StorageIdentity(path, distinguishMounts: true) == mount
+                        && RecycleFileIdentity.ReadBackupIdentity(root, directory: true) == rootId
+                        ? ImportFingerprint(ClientPathKey(root), ClientPathKey(source), rootId, mount) : null;
+                parent = path;
+            }
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        { return null; }
+    }
+
+    private static bool ArrVerifiedMove(ImportPlanReceipt receipt, ImportPlanFile file, JArray commands, JArray history)
+    {
+        if (file.DispatchMode is not ("move" or "auto") || string.IsNullOrEmpty(file.MoveSourceScope)
+            || file.CommandId is not > 0 || QueuePayloadPath(file.Path) is not { } source) return false;
+        var matches = commands.OfType<JObject>().Where(command => command.Value<int?>("id") == file.CommandId).Take(2).ToArray();
+        if (matches.Length != 1) return false;
+        var command = matches[0];
+        if (!string.Equals(command.Value<string>("name"), "ManualImport", StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(command.Value<string>("status"), "completed", StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(command.Value<string>("result"), "successful", StringComparison.OrdinalIgnoreCase)
+            || command["body"] is not JObject body
+            || !string.Equals(body.Value<string>("importMode"), file.DispatchMode, StringComparison.OrdinalIgnoreCase)
+            || body["files"] is not JArray submitted || submitted.OfType<JObject>().Count(item =>
+                HashMatches(item.Value<string>("downloadId"), receipt.Hash)
+                && QueuePayloadPath(item.Value<string>("path")) == source) != 1) return false;
+        if (ImportEvidenceTime(command["started"]) is not { } start
+            || ImportEvidenceTime(command["ended"]) is not { } end || end < start) return false;
+        var operation = new ArrActivityOperation
+        {
+            Type = receipt.Type,
+            DownloadId = receipt.Hash,
+            SubmittedAt = Math.Max(file.SubmittedAt, file.HistoryNotBefore)
+        };
+        return file.MediaIds.All(id => history.OfType<JObject>().Any(item =>
+            ImportEvidenceTime(item["date"]) is { } time && time >= start && time <= end
+            && ConfirmsImportFile(item, operation, file, id)
+            && QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()) == source
+            && QueuePayloadPath(item["data"]?["importedPath"]?.Value<string>()) is { } destination && destination != source
+            && !string.Equals(item["data"]?["importMode"]?.Value<string>(), "copy", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    // Keep Arr's full timestamp precision: even history in the same whole second
+    // can predate the movement command that is supposed to account for the absence.
+    private static DateTimeOffset? ImportEvidenceTime(JToken? token) => token switch
+    {
+        JValue { Value: DateTime date } when date.Kind != DateTimeKind.Unspecified => new DateTimeOffset(date),
+        JValue { Value: DateTimeOffset date } => date,
+        JValue { Value: string text } when DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AssumeUniversal, out var date) => date,
+        _ => null
+    };
+
+    internal static async Task<bool> ConfirmedImportStillAllowsRemovalAsync(TorrentarrDbContext db, ITorrentClient client,
+        TorrentarrConfig config, TorrentInfo torrent, CancellationToken ct, SharedFileFilterService? sharedFilters = null)
+    {
+        using var configuration = config.BeginOperation();
+        try
+        {
+            var key = ImportPlanReceipt.Key(torrent);
+            var saved = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data);
+            var json = await saved.SingleOrDefaultAsync(ct);
+            if (json == null) return true;
+            var receipt = ImportPlanReceipt.Parse(json);
+            if (receipt.Files.Any(file => file.State == "pending")) return false;
+            if (receipt.AddedOn != torrent.AddedOn || receipt.State != "confirmed") return true;
+            return receipt.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+                && HashMatches(receipt.Hash, torrent.Hash)
+                && ClientPathKey(receipt.ContentPath) == ClientPathKey(torrent.ContentPath)
+                && ClientPathKey(receipt.SavePath) == ClientPathKey(torrent.SavePath)
+                && await ReadImportPayloadProofAsync(db, client, config, sharedFilters, torrent, receipt, ct) == ImportPayloadProof.Matches
+                && config.IsOperationCurrent()
+                && json == await saved.SingleOrDefaultAsync(ct);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return false; }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException or IOException or UnauthorizedAccessException
+            or HttpRequestException or TimeoutException or ArgumentException or FormatException or NotSupportedException or System.Data.Common.DbException)
+        { return false; }
+    }
+
     private async Task<ImportRescueOutcome?> ReconcileImportPlanAsync(TorrentInfo torrent, string category, CancellationToken ct, bool allowMissing = false)
     {
         if (torrent.IsAutomationExcluded()) return ImportRescueOutcome.NotApplicable;
@@ -615,7 +935,9 @@ public partial class ArrImportService
             var receipt = ImportPlanReceipt.Parse(previous);
             var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category);
             if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr)) return ImportRescueOutcome.Pending;
-            var same = receipt.AddedOn == torrent.AddedOn && receipt.Server == ArrActivityTracking.ServerKey(arr)
+            var same = receipt.AddedOn == torrent.AddedOn && HashMatches(receipt.Hash, torrent.Hash)
+                && receipt.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+                && receipt.Server == ArrActivityTracking.ServerKey(arr)
                 && receipt.Instance == instance && receipt.Type == arr.Type.ToLowerInvariant()
                 && ClientPathKey(receipt.ContentPath) == ClientPathKey(torrent.ContentPath) && ClientPathKey(receipt.SavePath) == ClientPathKey(torrent.SavePath);
             if (!same) return receipt.Files.Any(file => file.State == "pending") ? ImportRescueOutcome.Pending : null;
@@ -625,10 +947,16 @@ public partial class ArrImportService
             var token = timeout.Token;
             var now = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
             if (receipt.State == "pending" && now - receipt.CheckedAt < 60) return ImportRescueOutcome.Pending;
-            var queue = await ReadImportQueueAsync(client, torrent.Hash, token);
+            var queue = await ReadOwnedImportQueueAsync(client, torrent, token);
             if (receipt.State == "confirmed")
             {
-                if (queue.Count > 0) return ImportRescueOutcome.Pending;
+                var proof = allowMissing
+                    ? await RescueTorrentUnchangedAsync(torrent, token, requireMissing: true) ? ImportPayloadProof.Matches : ImportPayloadProof.Unavailable
+                    : await ReadImportPayloadProofAsync(torrent, receipt, token);
+                if (!_config.IsOperationCurrent() || !await ImportReceiptIsCurrentAsync(key, previous, token))
+                    return ImportRescueOutcome.Pending;
+                if (proof == ImportPayloadProof.Changed) return ImportRescueOutcome.PayloadChanged;
+                if (proof != ImportPayloadProof.Matches || queue.Count > 0) return ImportRescueOutcome.Pending;
                 await ObserveAsync("confirmation", category, torrent.Hash, true, token);
                 return ImportRescueOutcome.Confirmed;
             }
@@ -637,10 +965,36 @@ public partial class ArrImportService
             var history = await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={(receipt.Type is "lidarr" or "readarr" ? 8 : 3)}", token) as JArray
                 ?? throw new IOException("Invalid import history.");
             var commands = await client.ReadImportAsync("command", token) as JArray ?? throw new IOException("Invalid import command evidence.");
-            if (!await RescueTorrentUnchangedAsync(torrent, token, allowMissing)) return ImportRescueOutcome.Pending;
+            var provenMoves = new HashSet<ImportPlanFile>();
+            if (!allowMissing)
+            {
+                var moveCandidates = pending.Where(file => file.DispatchMode is "move" or "auto"
+                    && file.CommandId is > 0 && !string.IsNullOrEmpty(file.MoveSourceScope)).ToArray();
+                var listedIds = commands.OfType<JObject>().Select(command => command.Value<int?>("id")).ToHashSet();
+                foreach (var id in moveCandidates.Select(file => file.CommandId).Distinct().Where(id => !listedIds.Contains(id)).Take(4))
+                {
+                    try
+                    {
+                        if (await client.ReadImportAsync($"command/{id}", token) is JObject command && command.Value<int?>("id") == id)
+                            commands.Add(command);
+                    }
+                    catch (ArrApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound) { }
+                }
+                provenMoves.UnionWith(moveCandidates.Where(file => ArrVerifiedMove(receipt, file, commands, history)));
+            }
+            var newSelection = new List<string>();
+            if (!await RescueTorrentUnchangedAsync(torrent, token, requireMissing: allowMissing,
+                    requireComplete: provenMoves.Count == 0 && !receipt.Files.Any(file => file.MoveSourceConfirmed))
+                || !allowMissing && await ReadImportPayloadProofAsync(torrent, receipt, token, provenMoves, newSelection) != ImportPayloadProof.Matches)
+                return ImportRescueOutcome.Pending;
             foreach (var file in pending)
             {
-                var operation = new ArrActivityOperation { Type = receipt.Type, DownloadId = receipt.Hash, SubmittedAt = file.SubmittedAt };
+                var operation = new ArrActivityOperation
+                {
+                    Type = receipt.Type,
+                    DownloadId = receipt.Hash,
+                    SubmittedAt = Math.Max(file.SubmittedAt, file.HistoryNotBefore)
+                };
                 if (file.MediaIds.All(id => history.OfType<JObject>().Any(item => ConfirmsImportFile(item, operation, file, id))))
                 { file.State = "confirmed"; file.Reason = "Arr history confirmed this file's media import."; continue; }
                 var command = commands.OfType<JObject>().FirstOrDefault(item => item["id"]?.Value<int?>() == file.CommandId);
@@ -654,6 +1008,15 @@ public partial class ArrImportService
                 }
                 // Missing command receipts are uncertain, even after the confirmation window; never replay them.
             }
+            // Fresh selection is not part of the old command, and old history cannot prove it.
+            var selectionFence = _rescueClock.GetUtcNow().ToUnixTimeSeconds() + 1;
+            receipt.Files.AddRange(newSelection.Select(path => new ImportPlanFile
+            {
+                Path = path,
+                OwnedPath = path,
+                HistoryNotBefore = selectionFence,
+                Reason = "Selected after the prior import was submitted."
+            }));
             receipt.CheckedAt = now;
             SetPlanState(receipt);
             if (!await StoreImportPlanAsync(key, receipt, previous, token)) return ImportRescueOutcome.Pending;
@@ -669,7 +1032,7 @@ public partial class ArrImportService
                     await ObserveAsync("confirmation", category, torrent.Hash, false, token, "An import submission remains uncertain; automatic replay and payload removal are held.");
                 return ImportRescueOutcome.Pending;
             }
-            return ImportRescueOutcome.NotApplicable;
+            return newSelection.Count > 0 ? ImportRescueOutcome.PayloadChanged : ImportRescueOutcome.NotApplicable;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
@@ -681,7 +1044,9 @@ public partial class ArrImportService
 
     private static bool ConfirmExternalImportFile(IEnumerable<JObject> history, ArrActivityOperation operation, ImportPlanFile file)
     {
-        if (string.IsNullOrWhiteSpace(file.OwnedPath)) return false;
+        if (string.IsNullOrWhiteSpace(file.OwnedPath) || string.IsNullOrWhiteSpace(file.PayloadStamp)) return false;
+        if (file.HistoryNotBefore > operation.SubmittedAt)
+            operation = new() { Type = operation.Type, DownloadId = operation.DownloadId, SubmittedAt = file.HistoryNotBefore };
         var matches = history.Where(item => ArrActivityCollector.PositiveImport(item, operation)
             && ClientPathKey(item["data"]?["droppedPath"]?.Value<string>()) is { Length: > 0 } dropped
             && (dropped == ClientPathKey(file.Path) || dropped == file.OwnedPath)).ToArray();
