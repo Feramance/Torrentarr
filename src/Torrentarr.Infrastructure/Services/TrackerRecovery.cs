@@ -22,6 +22,7 @@ internal static class TrackerRecovery
         TorrentTracker.IsFailureStatus(status) && message?.Trim().TrimEnd('.', '!').ToLowerInvariant() is
             ("unregistered torrent" or "torrent not registered" or "torrent is not registered"
             or "torrent not found" or "torrent has been deleted" or "torrent does not exist"
+            or "this torrent does not exist" or "torrent not registered with this tracker"
             or "infohash not found" or "info hash not found");
 
     internal static HashSet<string> LostRegistrationHosts(IReadOnlyList<TorrentTracker> trackers) => trackers
