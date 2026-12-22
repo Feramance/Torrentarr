@@ -492,6 +492,7 @@ public class OIDCConfig
 
 public class ArrInstanceConfig
 {
+    public const string DefaultClearBlocklistCron = "0 3 * * 0";
     public string URI { get; set; } = "";
     public string APIKey { get; set; } = "";
     /// <summary>When true, do not verify TLS for this Servarr API. Does not affect Overseerr/Ombi.</summary>
@@ -507,6 +508,8 @@ public class ArrInstanceConfig
     public string? ImportMode { get; set; }
     public int RssSyncTimer { get; set; } = 1;
     public int RefreshDownloadsTimer { get; set; } = 1;
+    public bool ClearBlocklistEnabled { get; set; }
+    public string ClearBlocklistCron { get; set; } = DefaultClearBlocklistCron;
     public List<string> ArrErrorCodesToBlocklist { get; set; } = new();
     public TorrentConfig Torrent { get; set; } = new();
     [JsonProperty("EntrySearch")]

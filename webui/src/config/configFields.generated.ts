@@ -10323,6 +10323,40 @@ export const CONFIG_SCHEMA = {
       {
         "section": "Arr",
         "path": [
+          "ClearBlocklistEnabled"
+        ],
+        "key": "ClearBlocklistEnabled",
+        "label": "Enable scheduled blocklist clearing",
+        "kind": "checkbox",
+        "default": false,
+        "comments": "Enable scheduled blocklist clearing. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Periodically clear this instance\u0027s entire blocklist. Previously blocked releases become eligible for future searches."
+      },
+      {
+        "section": "Arr",
+        "path": [
+          "ClearBlocklistCron"
+        ],
+        "key": "ClearBlocklistCron",
+        "label": "Blocklist clearing schedule (UTC)",
+        "kind": "text",
+        "default": "0 3 * * 0",
+        "comments": "Blocklist clearing schedule (UTC). Uses the displayed units and default; operation prerequisites and protection checks still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Five-field cron expression in UTC. Default: weekly on Sunday at 03:00."
+      },
+      {
+        "section": "Arr",
+        "path": [
           "EntrySearch",
           "RecentGrabCooldownMinutes"
         ],

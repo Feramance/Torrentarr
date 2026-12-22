@@ -165,6 +165,8 @@ export function arrGeneralGroups(
         "RssSyncTimer",
         "RefreshDownloadsTimer",
         "ArrErrorCodesToBlocklist",
+        "ClearBlocklistEnabled",
+        "ClearBlocklistCron",
       ],
     ],
   ]);

@@ -3,6 +3,22 @@ namespace Torrentarr.Core.Services;
 /// <summary>Small five-field cron evaluator shared by scheduled host services.</summary>
 public static class CronSchedule
 {
+    public static bool IsValid(string? expression)
+    {
+        if (string.IsNullOrWhiteSpace(expression)) return false;
+        var fields = expression.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        (int Min, int Max)[] bounds = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
+        return fields.Length == 5 && fields.Select((field, index) => field.Split(',').All(part =>
+        {
+            var match = System.Text.RegularExpressions.Regex.Match(part, @"^(\*|[0-9]+(?:-[0-9]+)?)(?:/([0-9]+))?$");
+            if (!match.Success || match.Groups[2].Success && (!int.TryParse(match.Groups[2].Value, out var step) || step <= 0)) return false;
+            if (match.Groups[1].Value == "*") return true;
+            var range = match.Groups[1].Value.Split('-');
+            return int.TryParse(range[0], out var start) && int.TryParse(range[^1], out var end)
+                && start >= bounds[index].Min && end <= bounds[index].Max && start <= end;
+        })).All(valid => valid);
+    }
+
     public static bool Matches(string expression, DateTime utcNow)
     {
         var parts = expression.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);

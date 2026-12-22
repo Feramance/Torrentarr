@@ -351,6 +351,7 @@ try
     // §6.10 / §1.8: update check + auto-update
     builder.Services.AddSingleton<UpdateService>();
     builder.Services.AddHostedService<AutoUpdateBackgroundService>();
+    builder.Services.AddHostedService<ScheduledArrBlocklistClearService>();
     builder.Services.AddHostedService<FfprobeAutoUpdateService>();
 
     builder.Services.AddSingleton<IPasswordHasher, BCryptPasswordHasher>();

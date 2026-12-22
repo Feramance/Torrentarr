@@ -97,6 +97,10 @@ export const FIELD_TOOLTIPS: Record<string, string> = {
     "Interval, in minutes, between queue refresh requests (0 disables the task).",
   "ARR.ArrErrorCodesToBlocklist":
     "Arr import rejections that trigger blocklisting and safe cleanup. Empty disables it. Radarr/Sonarr custom-format upgrade rules also match their standard score details; other messages must match exactly.",
+  "ARR.ClearBlocklistEnabled":
+    "Periodically clear this instance's entire blocklist, allowing previously blocked releases to be considered by future searches.",
+  "ARR.ClearBlocklistCron":
+    "Five-field cron schedule in UTC. Defaults to Sunday at 03:00 every week.",
 
   "EntrySearch.SearchMissing": "Search for missing media items.",
   "EntrySearch.AlsoSearchSpecials":

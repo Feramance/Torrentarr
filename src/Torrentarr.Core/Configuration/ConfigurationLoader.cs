@@ -194,6 +194,8 @@ public class ConfigurationLoader
 
         // Parse Arr instances (Radarr-*, Sonarr-*, Lidarr-*, Readarr-*)
         config.ArrInstances = ParseArrInstances(tomlTable);
+        if (ConfigValidationHelper.ValidateArrBlocklistSchedules(config) is { } blocklistScheduleError)
+            throw new InvalidDataException(blocklistScheduleError);
         if (ConfigValidationHelper.DuplicateArrCategoryError(config) is { } duplicateCategory)
             throw new InvalidDataException(duplicateCategory);
 
@@ -1764,6 +1766,11 @@ public class ConfigurationLoader
             if (instanceTable.TryGetValue("RefreshDownloadsTimer", out var refreshDownloadsTimer))
                 instance.RefreshDownloadsTimer = DurationParser.ParseToMinutes(refreshDownloadsTimer, 1);
 
+            if (instanceTable.TryGetValue("ClearBlocklistEnabled", out var clearBlocklistEnabled))
+                instance.ClearBlocklistEnabled = Convert.ToBoolean(clearBlocklistEnabled);
+            if (instanceTable.TryGetValue("ClearBlocklistCron", out var clearBlocklistCron))
+                instance.ClearBlocklistCron = clearBlocklistCron?.ToString() ?? "";
+
             if (instanceTable.TryGetValue("ArrErrorCodesToBlocklist", out var arrErrorCodes) && arrErrorCodes is TomlArray errorArray)
                 instance.ArrErrorCodesToBlocklist = errorArray.Select(x => x?.ToString() ?? "").ToList();
 
@@ -2378,6 +2385,8 @@ public class ConfigurationLoader
                 sb.AppendLine($"importMode = \"{EscapeTomlString(instance.ImportMode)}\"");
             sb.AppendLine($"RssSyncTimer = {instance.RssSyncTimer}");
             sb.AppendLine($"RefreshDownloadsTimer = {instance.RefreshDownloadsTimer}");
+            sb.AppendLine($"ClearBlocklistEnabled = {instance.ClearBlocklistEnabled.ToString().ToLowerInvariant()}");
+            sb.AppendLine($"ClearBlocklistCron = \"{EscapeTomlString(instance.ClearBlocklistCron)}\"");
             if (instance.ArrErrorCodesToBlocklist.Count == 0
                 && ArrBlocklistRules.RecommendedUpgradeRule(ArrSectionHelper.ArrTypeFromSectionName(kvp.Key)) is { } upgradeRule)
                 sb.AppendLine($"# Optional ArrErrorCodesToBlocklist entry: \"{upgradeRule}\"");

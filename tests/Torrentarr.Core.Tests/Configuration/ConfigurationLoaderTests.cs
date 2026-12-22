@@ -26,6 +26,55 @@ public class ConfigurationLoaderTests : IDisposable
 
     private void WriteToml(string content) => File.WriteAllText(_tempFilePath, content);
 
+    [Fact]
+    public void ArrBlocklistClearingSettingsRoundTripAndDefaultPerInstance()
+    {
+        WriteToml("""
+            [Settings]
+            [Radarr-Movies]
+            Category = "movies"
+            ClearBlocklistEnabled = true
+            ClearBlocklistCron = "15 4 * * 1"
+            [Sonarr-TV]
+            Category = "tv"
+            [Lidarr-Music]
+            Category = "music"
+            [Readarr-Books]
+            Category = "books"
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        loader.SaveConfig(loader.Load());
+        var instances = loader.Load().ArrInstances;
+        instances["Radarr-Movies"].ClearBlocklistEnabled.Should().BeTrue();
+        instances["Radarr-Movies"].ClearBlocklistCron.Should().Be("15 4 * * 1");
+        foreach (var name in new[] { "Sonarr-TV", "Lidarr-Music", "Readarr-Books" })
+        {
+            instances[name].ClearBlocklistEnabled.Should().BeFalse();
+            instances[name].ClearBlocklistCron.Should().Be("0 3 * * 0");
+        }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("60 3 * * 0")]
+    [InlineData("0 3 * * 0,invalid")]
+    [InlineData("*/0 * * * *")]
+    public void RejectsInvalidBlocklistClearingCronOnLoadAndSaveValidation(string cron)
+    {
+        WriteToml($$"""
+            [Settings]
+            [Radarr-Movies]
+            Category = "movies"
+            ClearBlocklistEnabled = true
+            ClearBlocklistCron = "{{cron}}"
+            """);
+        var load = () => new ConfigurationLoader(_tempFilePath).Load();
+        load.Should().Throw<InvalidDataException>().WithMessage("*Radarr-Movies*ClearBlocklistCron*");
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Radarr-Movies"] = new ArrInstanceConfig { ClearBlocklistCron = cron };
+        ConfigValidationHelper.ValidateAll(config).Error.Should().Contain("ClearBlocklistCron");
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

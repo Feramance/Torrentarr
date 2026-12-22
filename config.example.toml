@@ -172,6 +172,8 @@ SearchOnly = false
 ProcessingOnly = false
 # Optional. Leave omitted or empty to disable blocklisting.
 # ArrErrorCodesToBlocklist = ["Not a Custom Format upgrade for existing movie file(s)."]
+ClearBlocklistEnabled = false # Clear the entire blocklist on the schedule below
+ClearBlocklistCron = "0 3 * * 0" # Weekly, Sunday at 03:00 UTC
 
 [Radarr-Movies.Torrent]
 StallCheckAvailability = true
@@ -194,6 +196,8 @@ SearchOnly = false
 ProcessingOnly = false
 # Optional. Leave omitted or empty to disable blocklisting.
 # ArrErrorCodesToBlocklist = ["Not a Custom Format upgrade for existing episode file(s)."]
+ClearBlocklistEnabled = false
+ClearBlocklistCron = "0 3 * * 0"
 
 # Example Lidarr instance for music
 [Lidarr-Music]
@@ -204,6 +208,8 @@ Managed = true
 Category = "lidarr-music"
 SearchOnly = false
 ProcessingOnly = false
+ClearBlocklistEnabled = false
+ClearBlocklistCron = "0 3 * * 0"
 
 # Proactive search gates are independent and disabled by default.
 [Radarr-Movies.EntrySearch]
@@ -225,6 +231,8 @@ Managed = true
 Category = "readarr-books"
 SearchOnly = false
 ProcessingOnly = false
+ClearBlocklistEnabled = false
+ClearBlocklistCron = "0 3 * * 0"
 
 [Readarr-Books.Torrent]
 FileExtensionAllowlist = ['.epub', '.kepub', '.mobi', '.azw', '.azw3', '.pdf', '.cbz', '.cbr', '.flac', '.ape', '.wavpack', '.wav', '.alac', '.mp2', '.mp3', '.wma', '.m4a', '.m4p', '.m4b', '.aac', '.mp4a', '.ogg', '.oga', '.vorbis', '.!qB', '.parts']

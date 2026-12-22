@@ -86,6 +86,17 @@ SearchMissing = false                  # Auto-search missing media
 SearchPeriodDays = 7                   # Days to search for missing
 ```
 
+### Scheduled blocklist clearing
+
+Each managed Radarr, Sonarr, Lidarr and Readarr instance can clear its entire release blocklist on its own schedule. Enable the option in the instance's Processing settings in the WebUI or add these fields to the instance's TOML section.
+
+```toml
+ClearBlocklistEnabled = false
+ClearBlocklistCron = "0 3 * * 0"
+```
+
+The feature is disabled by default. When enabled, the default five-field cron schedule runs every Sunday at 03:00 UTC. Clearing the blocklist allows previously blocked releases to be considered again by Arr's normal searches. Examples include `0 3 * * *` for daily clearing and `0 3 1 * *` for monthly clearing. Changes apply live, and a missed run during downtime is skipped.
+
 ## Multiple Instances
 
 You can configure multiple instances of the same Arr type:

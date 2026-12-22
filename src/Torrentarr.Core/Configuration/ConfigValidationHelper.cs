@@ -232,8 +232,18 @@ public static class ConfigValidationHelper
             ? "Use a relative list path below the Torrentarr data directory." : null;
     }
 
+    internal static string? ValidateArrBlocklistSchedules(TorrentarrConfig config)
+    {
+        foreach (var (name, arr) in config.ArrInstances)
+            if (!CronSchedule.IsValid(arr.ClearBlocklistCron))
+                return $"Integration '{name}': ClearBlocklistCron must be a valid five-field cron expression (UTC).";
+        return null;
+    }
+
     public static (bool Ok, string? Error) ValidateAll(TorrentarrConfig config)
     {
+        if (ValidateArrBlocklistSchedules(config) is { } blocklistScheduleError)
+            return (false, blocklistScheduleError);
         if (config.Settings.HistoryRetentionDays <= 0)
             return (false, "History retention must be a positive number of days.");
         var shared = config.Settings.SharedFileFilters;

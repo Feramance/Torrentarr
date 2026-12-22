@@ -1,7 +1,11 @@
 using FluentAssertions;
+using Microsoft.Extensions.DependencyInjection;
 using System.Net;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Services;
 using Xunit;
 
 namespace Torrentarr.Host.Tests.Api;
@@ -14,6 +18,55 @@ public class ConfigValidationEndpointTests : IClassFixture<ArrCatalogWebApplicat
     public ConfigValidationEndpointTests(ArrCatalogWebApplicationFactory factory)
     {
         _factory = factory;
+    }
+
+    [Fact]
+    public async Task PostConfig_ValidatesAndAppliesArrBlocklistScheduleLive()
+    {
+        _factory.SetConfigEnv();
+        using var client = _factory.CreateClientWithApiToken();
+        var config = _factory.Services.GetRequiredService<TorrentarrConfig>();
+        var reloader = _factory.Services.GetRequiredService<IConfigReloader>();
+        var original = config.ArrInstances["Radarr"];
+        var revision = reloader.Revision;
+        using var rejected = await client.PostAsJsonAsync("/web/config", new
+        {
+            changes = new Dictionary<string, object> { ["Radarr.ClearBlocklistCron"] = "60 3 * * 0" }
+        });
+        rejected.StatusCode.Should().Be(HttpStatusCode.BadRequest);
+        (await rejected.Content.ReadAsStringAsync()).Should().Contain("ClearBlocklistCron");
+        reloader.Revision.Should().Be(revision);
+
+        try
+        {
+            using var accepted = await client.PostAsJsonAsync("/web/config", new
+            {
+                changes = new Dictionary<string, object>
+                {
+                    ["Radarr.ClearBlocklistEnabled"] = true,
+                    ["Radarr.ClearBlocklistCron"] = "20 5 * * 2"
+                }
+            });
+            accepted.EnsureSuccessStatusCode();
+            reloader.Revision.Should().BeGreaterThan(revision);
+            config.ArrInstances["Radarr"].ClearBlocklistEnabled.Should().BeTrue();
+            config.ArrInstances["Radarr"].ClearBlocklistCron.Should().Be("20 5 * * 2");
+            config.ArrInstances["Sonarr"].ClearBlocklistEnabled.Should().BeFalse();
+            var saved = _factory.Services.GetRequiredService<ConfigurationLoader>().Load();
+            saved.ArrInstances["Radarr"].ClearBlocklistCron.Should().Be("20 5 * * 2");
+        }
+        finally
+        {
+            using var restored = await client.PostAsJsonAsync("/web/config", new
+            {
+                changes = new Dictionary<string, object>
+                {
+                    ["Radarr.ClearBlocklistEnabled"] = original.ClearBlocklistEnabled,
+                    ["Radarr.ClearBlocklistCron"] = original.ClearBlocklistCron
+                }
+            });
+            restored.EnsureSuccessStatusCode();
+        }
     }
 
     [Fact]

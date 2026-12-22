@@ -1,3 +1,5 @@
+using Torrentarr.Core.Services;
+
 namespace Torrentarr.Core.Configuration;
 
 public static class MaintenanceConfigValidation
@@ -7,7 +9,7 @@ public static class MaintenanceConfigValidation
         if (config == null || config.PathMappings == null)
             return "Maintenance collections must be lists, not null.";
         if (config.Scope is not ("managed" or "all" or "explicit")) return "Maintenance.Scope must be managed, all, or explicit.";
-        if (!ValidSchedule(config.Schedule)) return "Maintenance.Schedule must be a valid five-field cron expression (UTC).";
+        if (!CronSchedule.IsValid(config.Schedule)) return "Maintenance.Schedule must be a valid five-field cron expression (UTC).";
         if (config.Orphans == null || config.Hardlinks == null || config.Unregistered == null || config.Repair == null
             || config.RecycleBin == null || config.AutomaticManagement == null)
             return "Maintenance operation settings must not be null.";
@@ -35,7 +37,7 @@ public static class MaintenanceConfigValidation
                 return "Unknown maintenance operation policy.";
             if (policy.Scope is not ("inherit" or "all" or "managed" or "explicit")) return "Invalid operation scope.";
             if (policy.ExecutionMode is not ("manual" or "automatic")) return "Invalid operation execution mode.";
-            if (policy.Schedule == null || policy.Schedule.Length > 0 && !ValidSchedule(policy.Schedule)) return "Invalid operation schedule (UTC cron).";
+            if (policy.Schedule == null || policy.Schedule.Length > 0 && !CronSchedule.IsValid(policy.Schedule)) return "Invalid operation schedule (UTC cron).";
             if (policy.MaxActionsPerRun < 0 || policy.IncludedCategories == null || policy.ExcludedCategories == null || policy.ExcludedTags == null)
                 return "Invalid operation scope or action cap.";
         }
@@ -66,22 +68,6 @@ public static class MaintenanceConfigValidation
                 return $"PathMappings[{index}].ClientPath duplicates another mapping.";
         }
         return null;
-    }
-
-    private static bool ValidSchedule(string? expression)
-    {
-        if (string.IsNullOrWhiteSpace(expression)) return false;
-        var fields = expression.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        (int Min, int Max)[] bounds = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
-        return fields.Length == 5 && fields.Select((field, index) => field.Split(',').All(part =>
-        {
-            var match = System.Text.RegularExpressions.Regex.Match(part, @"^(\*|[0-9]+(?:-[0-9]+)?)(?:/([0-9]+))?$");
-            if (!match.Success || match.Groups[2].Success && (!int.TryParse(match.Groups[2].Value, out var step) || step <= 0)) return false;
-            if (match.Groups[1].Value == "*") return true;
-            var range = match.Groups[1].Value.Split('-');
-            return int.TryParse(range[0], out var start) && int.TryParse(range[^1], out var end)
-                && start >= bounds[index].Min && end <= bounds[index].Max && start <= end;
-        })).All(valid => valid);
     }
 
     private static bool Traversal(string path) => path.Replace('\\', '/').Split('/').Any(part => part is "." or "..");

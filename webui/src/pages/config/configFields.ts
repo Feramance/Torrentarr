@@ -120,6 +120,11 @@ function fields(
             ))
         )
           return "Use up to 100 nonempty tag labels of at most 100 characters each.";
+        if (f.key === "ClearBlocklistCron") {
+          const cron = value === undefined ? f.default : value;
+          if (typeof cron !== "string" || !validMaintenanceCron(cron))
+            return "Blocklist clearing schedule must be a valid five-field cron expression (UTC).";
+        }
         if (
           (f.key === "Maintenance.Schedule" ||
             (f.key.startsWith("Maintenance.Operations.") &&
@@ -440,7 +445,12 @@ export function validMaintenanceCron(expression: string): boolean {
       const [min, max] = bounds[index]!;
       return field.split(",").every((part) => {
         const match = /^(\*|\d+(?:-\d+)?)(?:\/(\d+))?$/.exec(part);
-        if (!match || (match[2] != null && Number(match[2]) <= 0)) return false;
+        if (
+          !match ||
+          (match[2] != null &&
+            (Number(match[2]) <= 0 || Number(match[2]) > 2147483647))
+        )
+          return false;
         if (match[1] === "*") return true;
         const [start, end = start] = match[1]!.split("-").map(Number);
         return start! >= min! && end! <= max! && start! <= end!;

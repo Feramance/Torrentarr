@@ -28,6 +28,37 @@ function check(
 }
 
 describe("configuration groups", () => {
+  it.each(["Radarr-Movies", "Sonarr-TV", "Lidarr-Music", "Readarr-Books"])(
+    "exposes live blocklist clearing controls for %s",
+    (instance) => {
+      const processing = arrGeneralGroups(
+        getArrFieldSets(instance).generalFields,
+      ).find((group) => group.title === "Processing")!.fields;
+      expect(processing).toContainEqual(
+        expect.objectContaining({
+          path: ["ClearBlocklistEnabled"],
+          type: "checkbox",
+          default: false,
+          applyLive: true,
+          requiresRestart: false,
+        }),
+      );
+      const cron = processing.find(
+        (field) => field.path?.join(".") === "ClearBlocklistCron",
+      )!;
+      expect(cron).toMatchObject({
+        type: "text",
+        default: "0 3 * * 0",
+        applyLive: true,
+      });
+      expect(cron.validate?.("0 3 * * 0", { root: {} })).toBeUndefined();
+      expect(cron.validate?.("", { root: {} })).toContain("five-field cron");
+      expect(cron.validate?.("60 3 * * 0", { root: {} })).toContain(
+        "five-field cron",
+      );
+    },
+  );
+
   it("uses numeric scan dropdown values and a separate database refresh field", () => {
     const scan = getClientFields().find(
       (field) => field.path?.join(".") === "TorrentScanIntervalSeconds",

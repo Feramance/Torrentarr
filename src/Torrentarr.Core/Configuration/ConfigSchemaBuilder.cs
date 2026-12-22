@@ -68,6 +68,10 @@ public static class ConfigSchemaBuilder
                 {
                     comments = "Arr import rejection messages that trigger blocklisting and safe cleanup. Empty or omitted disables it. Radarr/Sonarr custom-format upgrade entries accept standard score details; other messages must match exactly."
                 } : field),
+                RuntimeField(Field("ClearBlocklistEnabled", "checkbox", "Enable scheduled blocklist clearing", false)) with
+                { section = "Arr", description = "Periodically clear this instance's entire blocklist. Previously blocked releases become eligible for future searches." },
+                RuntimeField(Field("ClearBlocklistCron", "text", "Blocklist clearing schedule (UTC)", ArrInstanceConfig.DefaultClearBlocklistCron)) with
+                { section = "Arr", description = "Five-field cron expression in UTC. Default: weekly on Sunday at 03:00." },
                 RuntimeField(Field("EntrySearch.RecentGrabCooldownMinutes", "number", "Recent grab cooldown (minutes)", 0, minimum: 0)) with
                 { section = "Arr", description = "Defer proactive searches for items grabbed recently according to Arr history. Zero disables the cooldown." },
                 RuntimeField(Field("EntrySearch.ActiveDownloadCeiling", "number", "Active-download ceiling", 0, minimum: 0)) with
