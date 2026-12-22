@@ -85,6 +85,18 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         return started.UtcDateTime;
     }
 
+    internal DateTime? VerifiedAffectedRegistrationEntriesAbsent(OperationalIssue issue)
+    {
+        if (issue.Code != "automation.tracker-registration"
+            || !_lastInventory.TryGetValue(issue.ClientInstance, out var inventory)
+            || inventory.Started.UtcDateTime <= issue.LastObserved || inventory.Revision != _config.LatestRevision
+            || !ReferenceEquals(inventory.Client, _registry.GetClient(issue.ClientInstance))) return null;
+        var evidence = issue.Evidence;
+        if (evidence is not { TorrentHashes: { Length: > 0 } hashes, AffectedTorrents: > 0 } || hashes.Any(string.IsNullOrWhiteSpace)
+            || hashes.Distinct(StringComparer.OrdinalIgnoreCase).Count() < evidence.AffectedTorrents) return null;
+        return hashes.All(hash => !inventory.Torrents.ContainsKey(hash)) ? inventory.Started.UtcDateTime : null;
+    }
+
     internal (DateTime Started, string Resolution)? VerifiedTrackerRecovery(OperationalIssue issue)
     {
         if (!_lastInventory.TryGetValue(issue.ClientInstance, out var inventory) || inventory.Started.UtcDateTime <= issue.LastObserved)

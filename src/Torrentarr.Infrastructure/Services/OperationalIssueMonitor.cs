@@ -506,6 +506,13 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             foreach (var old in previous.Where(i => state.Inspections.Any(s => s.ClientInstanceId == i.ClientInstance && s.LastSucceededAt > new DateTimeOffset(i.LastObserved, TimeSpan.Zero)) && !current.Any(r => r.Code == i.Code && r.ClientInstance == i.ClientInstance && r.SubjectId == i.SubjectId)))
             {
                 var report = ReportFor(old);
+                // The exact affected entries no longer exist. Unrelated, uncontacted torrents using the same tracker
+                // must not keep this historical incident open; a newly reported rejection still takes precedence.
+                if (automation.VerifiedAffectedRegistrationEntriesAbsent(old) is { } absenceVerifiedAt)
+                {
+                    await issues.ResolveVerifiedAsync(report, absenceVerifiedAt, "Confirmed all affected entries are absent from the client", ct);
+                    continue;
+                }
                 if (old.Code == "automation.protection")
                 {
                     var storageWaits = state.Protection.Where(p => p.ClientInstanceId == old.ClientInstance

@@ -214,6 +214,43 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
+    [InlineData("all-absent", true)]
+    [InlineData("one-present", false)]
+    [InlineData("incomplete-identity", false)]
+    public async Task RegistrationIssueClosesOnlyWhenItsCompleteKnownAffectedSetIsAbsent(string scenario, bool resolved)
+    {
+        var unrelated = AddTorrent("remaining");
+        unrelated.IsPrivate = true;
+        unrelated.RatioLimit = -1; unrelated.SeedingTimeLimit = -1; unrelated.InactiveSeedingTimeLimit = -1;
+        ClientConfig.Trackers = [new() { Uri = "tracker.example", Protection = new() { Enabled = true, MinimumSeedHours = 192 } }];
+        _client.Setup(c => c.GetTorrentTrackersAsync(unrelated.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 0 }]);
+        var known = scenario == "one-present" ? new[] { "gone-a", unrelated.Hash } : new[] { "gone-a", "gone-b" };
+        _db.OperationalIssues.Add(new()
+        {
+            Code = "automation.tracker-registration",
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = "tracker.example",
+            LastObserved = DateTime.UtcNow.AddMinutes(-1),
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(
+                AffectedTorrents: scenario == "incomplete-identity" ? 3 : 2, TorrentHashes: known))
+        });
+        await _db.SaveChangesAsync();
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await Inspect(automation, default);
+        await monitor.InspectAsync(default);
+        var old = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.tracker-registration");
+        (old.ResolvedAt != null).Should().Be(resolved);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task OldClientUnavailablePreviewRequiresSuccessfulFreshInventory(bool fails)
