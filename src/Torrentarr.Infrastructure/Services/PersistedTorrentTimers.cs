@@ -1,4 +1,6 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
+using Torrentarr.Core.Services;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Torrentarr.Core.Configuration;
@@ -10,6 +12,11 @@ namespace Torrentarr.Infrastructure.Services;
 
 internal static class PersistedTorrentTimers
 {
+    internal const string Operation = "persist torrent timers";
+    internal static Task<T> RetryAsync<T>(TorrentarrDbContext db, TorrentInfo torrent, Func<T> operation,
+        CancellationToken ct, ILogger? logger = null, IOperationalIssueReporter? issues = null)
+        => SqliteWriteRetry.RunAsync(db, Operation, _ => Task.FromResult(operation()), ct, logger, issues, client: torrent.ClientInstanceId);
+
     internal const string Download = "download";
     internal const string MetadataObservation = "metadata-observation";
     internal const string DownloadObservation = "download-observation";
@@ -38,6 +45,13 @@ internal static class PersistedTorrentTimers
         // only from the current duration. An older scanner cannot overwrite newer observations.
         var row = WithShortTimeout(db, () =>
         {
+            var query = db.TorrentTimers.AsNoTracking().Where(t => t.Client == client && t.Hash == hash
+                && t.AddedOn == torrent.AddedOn && t.Kind == kind);
+            var existing = query.SingleOrDefault();
+            if (existing != null && (existing.ObservedAtUtc > observedAt
+                || existing.ObservedAtUtc == observedAt && existing.Category == category && existing.Evidence == evidence
+                    && existing.StartedAtUtc >= resetBefore && existing.StartedAtUtc <= observedAt
+                    && existing.ExpiresAtUtc == existing.StartedAtUtc + duration)) return existing;
             db.Database.ExecuteSqlInterpolated($"""
                 INSERT INTO torrentarr_timers (Client, Hash, AddedOn, Kind, Category, Evidence, ObservedAtUtc, StartedAtUtc, ExpiresAtUtc)
                 VALUES ({client}, {hash}, {torrent.AddedOn}, {kind}, {category}, {evidence}, {observedAt}, {start}, {expires})
@@ -51,8 +65,7 @@ internal static class PersistedTorrentTimers
                     Category = excluded.Category, Evidence = excluded.Evidence, ObservedAtUtc = excluded.ObservedAtUtc
                 WHERE excluded.ObservedAtUtc >= ObservedAtUtc
                 """);
-            return db.TorrentTimers.AsNoTracking().SingleOrDefault(t => t.Client == client && t.Hash == hash
-                && t.AddedOn == torrent.AddedOn && t.Kind == kind);
+            return query.SingleOrDefault();
         });
         return row != null && row.ObservedAtUtc == observedAt && row.Evidence == evidence && row.Category == category
             ? row : null;

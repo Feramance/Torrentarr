@@ -740,7 +740,7 @@ public class SeedingService : ISeedingService
                     if (!stats.MeetsTimeRequirement || !stats.MeetsRatioRequirement)
                         Block("seeding.minimum", "The ordinary minimum seeding requirements are unmet.", "Meet the minimum seeding requirements.");
                 }
-                if (!RemovalLimitsMet(torrent, policy, trackers))
+                if (!await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => RemovalLimitsMet(torrent, policy, trackers), ct, _logger, _issues))
                     Block("seeding.limit", $"RemoveTorrent={policy.RemoveTorrent}; ratio={torrent.Ratio:F3}/{policy.MaxUploadRatio}; seed={torrent.SeedingTime}/{policy.MaxSeedingTime}s; state={torrent.State}", "Meet the effective ratio/time removal limits.");
                 if (intent == TorrentRemovalIntent.OrdinaryRetirement && client != null && blockers.Count == 0)
                 {
@@ -753,7 +753,7 @@ public class SeedingService : ISeedingService
                     {
                         current.ClientInstanceId = torrent.ClientInstanceId;
                         current.ObservedAtUnixSeconds = _clock.GetUtcNow().ToUnixTimeSeconds();
-                        if (!RemovalLimitsMet(current, policy, trackers, torrent.State))
+                        if (!await PersistedTorrentTimers.RetryAsync(_dbContext, current, () => RemovalLimitsMet(current, policy, trackers, torrent.State), ct, _logger, _issues))
                             Block("seeding.limit", "The current ratio/time evidence does not meet the retirement limits.", "Wait until the effective limits are met.");
                         foreach (var guard in await RetirementGuard.EvaluateAsync(_dbContext, _config, current,
                             current.ObservedAtUnixSeconds, ct))
@@ -779,10 +779,10 @@ public class SeedingService : ISeedingService
             {
                 var timerNow = _clock.GetUtcNow().ToUnixTimeSeconds();
                 var additional = DownloadStallTracker.AdditionalGraceSeconds(torrent, arr, delay);
-                var expiry = DownloadStallTracker.ObserveDeadline(_dbContext, cfg, torrent, timerNow,
-                    pause.ResumedAt, delay * 60L, additional: false);
+                var expiry = await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => DownloadStallTracker.ObserveDeadline(_dbContext, cfg, torrent, timerNow,
+                    pause.ResumedAt, delay * 60L, additional: false), ct, _logger, _issues);
                 var additionalExpiry = additional > 0
-                    ? DownloadStallTracker.ObserveDeadline(_dbContext, cfg, torrent, timerNow, pause.ResumedAt, additional, additional: true)
+                    ? await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => DownloadStallTracker.ObserveDeadline(_dbContext, cfg, torrent, timerNow, pause.ResumedAt, additional, additional: true), ct, _logger, _issues)
                     : expiry;
                 if (expiry is not { } baseDeadline || additionalExpiry is not { } additionalDeadline)
                     Block("torrent.stall-evidence-unavailable", "Fresh persisted stall proof is unavailable.", "Wait for a fresh stall evaluation.");
@@ -798,6 +798,7 @@ public class SeedingService : ISeedingService
                 Block("stalled.grace", $"StalledDelay={delay}min; reference={(metadata ? "AddedOn" : "LastActivity")}={reference}; idle={now - reference}s; required={minimumIdle}s", "Wait for the configured stalled grace; a negative delay disables stalled removal.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (SqliteWriteBusyException ex) when (ex.Diagnosis.Operation == PersistedTorrentTimers.Operation) { Block("database.timer-contention", "Required timer evidence could not be persisted.", "Wait for the next successful inspection; removal remains blocked."); }
         catch (Exception ex) { Block("removal.inspection-failed", DiagnosticText.Error(ex), "Restore client/storage access and retry inspection; missing evidence cannot authorize deletion."); }
         return new(blockers);
     }
@@ -874,7 +875,10 @@ public class SeedingService : ISeedingService
     private async Task<bool> ObservedRemovalLimitsMetAsync(TorrentInfo torrent, CancellationToken ct)
     {
         if (!StalledUploadTracker.CanObserveDisconnected(torrent, torrent.State) && !HasVerifiedNoPeerTransfers(torrent))
-            return RemovalLimitsMet(torrent, GetEffectiveSeedingConfig(torrent, await GetTrackerConfigAsync(torrent, ct)), null);
+        {
+            var policy = GetEffectiveSeedingConfig(torrent, await GetTrackerConfigAsync(torrent, ct));
+            return await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => RemovalLimitsMet(torrent, policy, null), ct, _logger, _issues);
+        }
         try
         {
             var client = GetClient(torrent);
@@ -884,7 +888,8 @@ public class SeedingService : ISeedingService
                 return false;
             }
             var trackers = await client.GetTorrentTrackersAsync(torrent.Hash, ct);
-            return RemovalLimitsMet(torrent, GetEffectiveSeedingConfig(torrent, SelectTrackerConfig(GetTrackerList(torrent), trackers)), trackers);
+            var policy = GetEffectiveSeedingConfig(torrent, SelectTrackerConfig(GetTrackerList(torrent), trackers));
+            return await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => RemovalLimitsMet(torrent, policy, trackers), ct, _logger, _issues);
         }
         catch
         {
@@ -1210,6 +1215,10 @@ public class SeedingService : ISeedingService
                     _logger.LogInformation("H&R: Keeping torrent [{Name}] - {Reason} | Hash[{Hash}]", torrent.Name, reason, torrent.Hash);
                     result.TorrentsProtected++;
                 }
+            }
+            catch (SqliteWriteBusyException)
+            {
+                result.TorrentsProtected++;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

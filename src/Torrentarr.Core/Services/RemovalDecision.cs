@@ -10,7 +10,7 @@ public sealed record RemovalDecision(IReadOnlyList<RemovalBlocker> Blockers)
             || b.Code == "allowlist.hnr" && Blockers.Any(protection => protection.Code.StartsWith("hnr.", StringComparison.Ordinal))
             || b.Code is "torrent.minimum-age" or "torrent.free-space-paused" or "stalled.grace" or "seeding.minimum"
             or "seeding.limit" or "seeding.removal-disabled" or "torrent.changed"
-            or "registration.trigger-cleared" or "torrent.protected-category"
+            or "registration.trigger-cleared" or "torrent.protected-category" or "database.timer-contention"
             or "retirement.seeders" or "retirement.upload-inactivity" or "retirement.changed" or "retirement.incomplete");
     public bool RegistrationLossRetirement { get; init; }
     public bool Allowed => Blockers.Count == 0;

@@ -398,8 +398,12 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                                 Clock.GetUtcNow(), trackerRetries < 2, inspectionCt)) trackerRetries++;
                             if (freshTrackers)
                             {
-                                var idleLimit = seeding.IdleSeedingLimitAt(torrent, trackers, fetchedAt);
-                                foreach (var decision in decisions) decision.IdleSeedingLimitAt = idleLimit;
+                                try
+                                {
+                                    var idleLimit = await PersistedTorrentTimers.RetryAsync(db, torrent, () => seeding.IdleSeedingLimitAt(torrent, trackers, fetchedAt), inspectionCt, _logger, issues);
+                                    foreach (var decision in decisions) decision.IdleSeedingLimitAt = idleLimit;
+                                }
+                                catch (SqliteWriteBusyException) { /* Fresh protection remains valid; no idle deadline is authorized. */ }
                             }
                             var rejected = decisions.Where(d => TrackerRecovery.IsRegistrationRejection(d.TrackerStatus, d.TrackerMessage)).ToArray();
                             if (rejected.Length > 0)

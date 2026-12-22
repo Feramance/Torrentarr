@@ -702,6 +702,11 @@ public partial class TorrentProcessor : ITorrentProcessor
             if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
             throw;
         }
+        catch (SqliteWriteBusyException)
+        {
+            // The grouped database issue is reported by the bounded retry. Keep existing claims and retry next scan.
+            _logger.LogDebug("Torrent processing deferred for database contention on {Client}", torrent.ClientInstanceId);
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             if (_issues != null) await _issues.ReportAsync(issue.WithEvidence(DiagnosticText.Error(ex)).WithFailure(ex, "torrent processing", "process torrent"), ct);
@@ -746,7 +751,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             && FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, torrent, pause))
         {
             _downloadStalls?.Observe(torrent, false, 0, 0, _config.Revision);
-            DownloadStallTracker.Reset(_dbContext, torrent, torrent.ObservedAtUnixSeconds);
+            await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => { DownloadStallTracker.Reset(_dbContext, torrent, torrent.ObservedAtUnixSeconds); return true; }, ct, _logger, _issues);
             UpdateStats(state, stats);
             _logger.LogDebug("Torrent {Client}/{Hash} is protected by a free-space pause", torrent.ClientInstanceId, torrent.Hash);
             return;
@@ -780,10 +785,10 @@ public partial class TorrentProcessor : ITorrentProcessor
             }
         }
         if (fresh && !stallState)
-            DownloadStallTracker.Reset(_dbContext, torrent, observedAt);
+            await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => { DownloadStallTracker.Reset(_dbContext, torrent, observedAt); return true; }, ct, _logger, _issues);
         var continuousStallHold = continuousStall && (_dbContext.Database.IsSqlite()
-            ? DownloadStallTracker.ObserveDeadline(_dbContext, clientConfig, torrent, timeNow, pause.ResumedAt,
-                additionalGrace, additional: true) is not { } expiry || timeNow < expiry
+            ? await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => DownloadStallTracker.ObserveDeadline(_dbContext, clientConfig, torrent, timeNow, pause.ResumedAt,
+                additionalGrace, additional: true), ct, _logger, _issues) is not { } expiry || timeNow < expiry
             : (_downloadStalls?.Observe(torrent, fresh, observedAt, maxObservationGap, _config.Revision, pause.ResumedAt).Seconds ?? 0)
                 < additionalGrace);
         if (!continuousStall && !_dbContext.Database.IsSqlite())
@@ -1690,8 +1695,8 @@ public partial class TorrentProcessor : ITorrentProcessor
             stallReference = Math.Max(stallReference, pause.ResumedAt);
             var graceMet = !_dbContext.Database.IsSqlite()
                 ? timeNow >= stallReference + stalledDelaySeconds
-                : DownloadStallTracker.ObserveDeadline(_dbContext, _config.GetTorrentClient(torrent.ClientInstanceId),
-                    torrent, timeNow, pause.ResumedAt, stalledDelaySeconds, additional: false) is { } expiry && timeNow >= expiry;
+                : await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => DownloadStallTracker.ObserveDeadline(_dbContext, _config.GetTorrentClient(torrent.ClientInstanceId),
+                    torrent, timeNow, pause.ResumedAt, stalledDelaySeconds, additional: false), ct, _logger, _issues) is { } expiry && timeNow >= expiry;
             if (stalledDelay > 0 && graceMet)
             {
                 _logger.LogInformation("Stalled delay expired for [{Name}]", torrent.Name);

@@ -56,6 +56,56 @@ public sealed class PersistedTorrentTimerTests
     }
 
     [Fact]
+    public async Task RepeatedObservationNeedsNoWriteAndChangedEvidenceRetriesAfterBusyWriter()
+    {
+        using var fixture = new Fixture();
+        using var writer = fixture.Open();
+        writer.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+        using var observer = fixture.Open();
+        var torrent = Item();
+        var first = PersistedTorrentTimers.Observe(observer, torrent, PersistedTorrentTimers.Upload, "idle", 100, 100, 60)!;
+        using var transaction = writer.Database.BeginTransaction();
+        var duplicate = PersistedTorrentTimers.Observe(observer, torrent, PersistedTorrentTimers.Upload, "idle", 100, 100, 60)!;
+        Assert.Equal(first.ExpiresAtUtc, duplicate.ExpiresAtUtc);
+        var attempts = 0;
+        var committed = await PersistedTorrentTimers.RetryAsync(observer, torrent, () =>
+        {
+            attempts++;
+            try
+            {
+                return PersistedTorrentTimers.Observe(observer, torrent, PersistedTorrentTimers.Upload, "progress", 120, 120, 60);
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException ex) when (ex.SqliteErrorCode is 5 or 6)
+            {
+                transaction.Commit();
+                throw;
+            }
+        }, default);
+        Assert.True(attempts >= 2);
+        Assert.Equal(180, committed!.ExpiresAtUtc);
+        Assert.Equal("progress", Assert.Single(observer.TorrentTimers).Evidence);
+    }
+
+    [Fact]
+    public async Task ExhaustedTimerContentionPreservesOldEvidenceAndLaterScanRecovers()
+    {
+        using var fixture = new Fixture();
+        using var writer = fixture.Open();
+        writer.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+        using var observer = fixture.Open();
+        var torrent = Item();
+        PersistedTorrentTimers.Observe(observer, torrent, PersistedTorrentTimers.Upload, "idle", 100, 100, 60);
+        using var transaction = writer.Database.BeginTransaction();
+        await Assert.ThrowsAsync<SqliteWriteBusyException>(() => PersistedTorrentTimers.RetryAsync(observer, torrent,
+            () => PersistedTorrentTimers.Observe(observer, torrent, PersistedTorrentTimers.Upload, "progress", 120, 120, 60), default));
+        Assert.Equal("idle", Assert.Single(observer.TorrentTimers).Evidence);
+        transaction.Commit();
+        var fresh = await PersistedTorrentTimers.RetryAsync(observer, torrent,
+            () => PersistedTorrentTimers.Observe(observer, torrent, PersistedTorrentTimers.Upload, "progress", 140, 140, 60), default);
+        Assert.Equal(200, fresh!.ExpiresAtUtc);
+    }
+
+    [Fact]
     public void ForgetRemovesOnlyMatchingTimersNotNewerEvidence()
     {
         using var fixture = new Fixture();
