@@ -200,6 +200,22 @@ public class DatabaseHealthService : IDatabaseHealthService
                 await backup.OpenAsync(ct);
                 source.BackupDatabase(backup);
                 await using var check = backup.CreateCommand();
+                // SQLite-only snapshots cannot include an interruption receipt created alongside the live
+                // database. Conservatively restart only additional continuity in the unpublished copy.
+                check.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='torrentarr_timers'";
+                if (await check.ExecuteScalarAsync(ct) != null)
+                {
+                    check.CommandText = """
+                        UPDATE torrentarr_timers SET StartedAtUtc=0, ExpiresAtUtc=0, Evidence='',
+                            ObservedAtUtc=MAX(ObservedAtUtc, $backupTime)
+                        WHERE Kind IN ($metadata, $download)
+                        """;
+                    check.Parameters.AddWithValue("$backupTime", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                    check.Parameters.AddWithValue("$metadata", PersistedTorrentTimers.MetadataObservation);
+                    check.Parameters.AddWithValue("$download", PersistedTorrentTimers.DownloadObservation);
+                    await check.ExecuteNonQueryAsync(ct);
+                    check.Parameters.Clear();
+                }
                 check.CommandText = "PRAGMA quick_check";
                 if (!string.Equals((await check.ExecuteScalarAsync(ct))?.ToString(), "ok", StringComparison.OrdinalIgnoreCase))
                     throw new IOException("Database backup failed integrity quick_check.");

@@ -49,6 +49,63 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             NullLogger<DatabaseHealthService>.Instance, _dbContext);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BackupDoesNotTransferAdditionalStallContinuityEvidence(bool pendingInterruption)
+    {
+        var path = Directory.CreateTempSubdirectory("torrentarr-stall-backup-").FullName;
+        try
+        {
+            var source = Path.Combine(path, "source.db");
+            var destination = Path.Combine(path, "backup.db");
+            TorrentarrDbContext Open(string file) => new(new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={file};Pooling=False").Options);
+            using var db = Open(source);
+            db.Database.EnsureCreated();
+            db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+            var first = DateTimeOffset.UtcNow.AddMinutes(-3).ToUnixTimeSeconds();
+            var torrent = new Torrentarr.Core.Models.TorrentInfo
+            {
+                ClientInstanceId = "fixture",
+                Hash = "synthetic",
+                AddedOn = first - 3600,
+                Category = "tv"
+            };
+            Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.MetadataObservation, "additional", first, first, 60));
+            Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.DownloadObservation, "additional", first, first, 60));
+            Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Download, "ordinary", first, first - 10, 60));
+            if (pendingInterruption)
+                PendingAdditionalStallReset.Record(db, torrent.ClientInstanceId, first + 30, NullLogger.Instance);
+
+            var beforeBackup = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            Assert.True(await DatabaseHealthService.BackupFileAsync(source, destination, NullLogger.Instance));
+            Assert.Empty(Directory.GetFiles(path, "*.tmp*", SearchOption.TopDirectoryOnly));
+            using var restored = Open(destination);
+            var markers = restored.TorrentTimers.AsNoTracking().Where(t => t.Kind != PersistedTorrentTimers.Download).ToList();
+            Assert.Equal(2, markers.Count);
+            Assert.All(markers, marker =>
+            {
+                Assert.Equal((0L, 0L), (marker.StartedAtUtc, marker.ExpiresAtUtc));
+                Assert.True(marker.ObservedAtUtc >= beforeBackup);
+            });
+            var ordinary = restored.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Download);
+            Assert.Equal((first - 10, first + 50), (ordinary.StartedAtUtc, ordinary.ExpiresAtUtc));
+            var fresh = markers.Max(t => t.ObservedAtUtc) + 1;
+            var interval = PersistedTorrentTimers.Observe(restored, torrent, PersistedTorrentTimers.MetadataObservation,
+                "additional", fresh, first, 60)!;
+            Assert.Equal((fresh, fresh + 60), (interval.StartedAtUtc, interval.ExpiresAtUtc));
+            Assert.All(db.TorrentTimers.AsNoTracking().Where(t => t.Kind != PersistedTorrentTimers.Download),
+                original => Assert.Equal((first, first + 60), (original.StartedAtUtc, original.ExpiresAtUtc)));
+            if (pendingInterruption)
+            {
+                Assert.Single(Directory.GetFiles(source + ".stall-interruptions", "*.pending", SearchOption.AllDirectories));
+                Assert.True(await PendingAdditionalStallReset.FlushAsync(db, torrent.ClientInstanceId, default, NullLogger.Instance, null));
+            }
+        }
+        finally { Directory.Delete(path, recursive: true); }
+    }
+
     public void Dispose()
     {
         _dbContext.Dispose();
