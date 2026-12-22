@@ -1842,6 +1842,16 @@ public partial class TorrentProcessor : ITorrentProcessor
             or TorrentState.MetadataDownloading or TorrentState.ForcedMetaDL or TorrentState.ForcedDownloading
             or TorrentState.PausedDownloading or TorrentState.QueuedDownloading);
 
+    // Inventory alone cannot decide availability-based eligibility, but it can prove explicit interruptions.
+    internal static bool DefinitelyInterruptsAdditionalStall(TorrentInfo torrent)
+    {
+        if (torrent.IsAutomationExcluded() || TorrentTags.Has(torrent.Tags, FreeSpacePausedTag)) return true;
+        if (DownloadStallTracker.IsMetadata(torrent)) return false;
+        var state = ParseTorrentState(torrent.State ?? "");
+        return state is not (TorrentState.Unknown or TorrentState.StalledDownloading or TorrentState.Downloading or TorrentState.ForcedDownloading)
+            || state is (TorrentState.Downloading or TorrentState.ForcedDownloading) && torrent.ReportedAvailability is >= 1;
+    }
+
     internal static bool AvailabilityIndicatesStall(TorrentInfo torrent, ArrInstanceConfig? arr)
     {
         if (arr == null)

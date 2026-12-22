@@ -148,10 +148,14 @@ internal static class PersistedTorrentTimers
                 var expired = (await query.AsNoTracking().ToListAsync(token))
                     .Where(t => !active.TryGetValue((t.Hash, t.AddedOn), out var item) || t.Kind switch
                     {
-                        Upload => !StalledUploadTracker.CanObserveDisconnected(item, item.State),
-                        LegacyUpload => !SeedingService.CanObserveLegacyUpload(item, item.State),
-                        MetadataObservation => !DownloadStallTracker.IsMetadata(item),
-                        DownloadObservation => DownloadStallTracker.IsMetadata(item),
+                        Upload => t.Category != CategoryPathHelper.NormalizeCategory(item.Category)
+                            || !StalledUploadTracker.CanObserveDisconnected(item, item.State),
+                        LegacyUpload => t.Category != CategoryPathHelper.NormalizeCategory(item.Category)
+                            || !SeedingService.CanObserveLegacyUpload(item, item.State),
+                        MetadataObservation => t.Category != CategoryPathHelper.NormalizeCategory(item.Category)
+                            || !DownloadStallTracker.IsMetadata(item) || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item),
+                        DownloadObservation => t.Category != CategoryPathHelper.NormalizeCategory(item.Category)
+                            || DownloadStallTracker.IsMetadata(item) || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item),
                         _ => false
                     }).ToArray();
                 foreach (var t in expired)
