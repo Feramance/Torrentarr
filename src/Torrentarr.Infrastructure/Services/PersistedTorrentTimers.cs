@@ -173,8 +173,7 @@ internal static class PersistedTorrentTimers
         catch (SqliteWriteBusyException)
         {
             // A successful inventory can still reveal an interruption whose SQLite fence could not be saved.
-            PendingAdditionalStallReset.Record(db, clientId, observedAt, logger);
-            PendingAdditionalStallReset.Record(db, clientId, observedAt, logger, upload: true);
+            PendingAdditionalStallReset.RecordClientInterruption(db, clientId, observedAt, logger);
         }
     }
 

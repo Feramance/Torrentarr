@@ -40,8 +40,7 @@ public partial class TorrentProcessor
 
         try
         {
-            current.IsPrivate ??= (await client.GetTorrentPropertiesAsync(current.Hash, ct))?.IsPrivate;
-            var trackers = await client.GetTorrentTrackersAsync(current.Hash, ct);
+            var trackers = await TrackerObservation.ReadAsync(_dbContext, client, current, _clock, ct, _logger, _issues, readPrivacy: true);
             var limitsMet = await PersistedTorrentTimers.RetryAsync(_dbContext, current, () => _seedingService.FinishedUploadLimitsMet(current, trackers), ct, _logger, _issues);
             if (!limitsMet.HasValue || TrackerRecovery.ResumeCooldownActive(_dbContext, current.ClientInstanceId, trackers, _clock.GetUtcNow()))
                 return;

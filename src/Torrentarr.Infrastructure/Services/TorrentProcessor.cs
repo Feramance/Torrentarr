@@ -126,8 +126,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             try
             {
-                current.IsPrivate ??= (await client.GetTorrentPropertiesAsync(current.Hash, ct))?.IsPrivate;
-                var trackers = await client.GetTorrentTrackersAsync(current.Hash, ct);
+                var trackers = await TrackerObservation.ReadAsync(_dbContext, client, current, _clock, ct, _logger, _issues, readPrivacy: true);
                 if (trackers == null || TrackerRecovery.ResumeCooldownActive(_dbContext, current.ClientInstanceId, trackers, _clock.GetUtcNow())
                     || _seedingService.GetProtectionDecisions(current, trackers)?.Any(d => d.NativeStopLimitRisk) == true)
                     return;
@@ -176,8 +175,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         if (current == null || !SeedingService.SameRemovalCandidate(torrent, current)) return false;
         current.ClientInstanceId = torrent.ClientInstanceId;
         if (HasTag(current, IgnoredTag) || HasTag(current, FreeSpacePausedTag) || !(current.IsStopped || current.State.Contains("paused", StringComparison.OrdinalIgnoreCase))) return false;
-        current.IsPrivate ??= (await client.GetTorrentPropertiesAsync(current.Hash, ct))?.IsPrivate;
-        var trackers = await client.GetTorrentTrackersAsync(current.Hash, ct);
+        var trackers = await TrackerObservation.ReadAsync(_dbContext, client, current, _clock, ct, _logger, _issues, readPrivacy: true);
         var decisions = _seedingService.GetProtectionDecisions(current, trackers);
         if (decisions?.Any(d => d.State != "eligible") != true) return false;
         if (decisions.Any(d => d.NativeStopLimitRisk))
@@ -216,8 +214,7 @@ public partial class TorrentProcessor : ITorrentProcessor
     {
         _downloadStalls?.InvalidateClient(clientId);
         var observedAt = _clock.GetUtcNow().ToUnixTimeSeconds();
-        PendingAdditionalStallReset.Record(_dbContext, clientId, observedAt, _logger);
-        PendingAdditionalStallReset.Record(_dbContext, clientId, observedAt, _logger, upload: true);
+        PendingAdditionalStallReset.RecordClientInterruption(_dbContext, clientId, observedAt, _logger);
         await FlushStallInterruptionAsync(clientId, failures, ct);
         _stalledUploads?.ForgetDisconnected(clientId);
         try { await RetirementGuard.ForgetAsync(_dbContext, _config, clientId, null, null, ct); }
@@ -908,7 +905,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             _registrationTriggerCleared = torrent.Progress == 1 || torrent.ReportedDownloadSpeed > 1024;
             if (IsInactiveIncompleteDownload(torrent))
             {
-                var trackers = await protectionClient.GetTorrentTrackersAsync(torrent.Hash, ct);
+                var trackers = await TrackerObservation.ReadAsync(_dbContext, protectionClient, torrent, _clock, ct, _logger, _issues);
                 unregisteredDownload = TrackerRecovery.AllRegistrationsLost(trackers);
                 _registrationTriggerCleared = trackers?.Any(t => t.Tier >= 0 && t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg)) == true;
             }

@@ -281,13 +281,13 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         || !MaintenanceRecovery.CanRetireRejectedEntry(current) || current.IsAutomationExcluded())
                         return new(false, true, 0, "Torrent state changed during registration cleanup.", Deferred: true);
                     current.ClientInstanceId = clientInstanceId;
-                    current.IsPrivate ??= (await client.GetTorrentPropertiesAsync(hash, ct))?.IsPrivate;
-                    var trackers = await client.GetTorrentTrackersAsync(hash, ct);
-                    if (!MaintenanceRecovery.RegistrationStillRejected(trackers, cfg.Maintenance.Unregistered, registrationTrackerKey))
-                        return new(false, true, 0, "Fresh tracker evidence no longer confirms the registration rejection.", Deferred: true);
                     using var scope = _scopes?.CreateScope();
                     var seeding = scope?.ServiceProvider.GetService<ISeedingService>();
                     var db = scope?.ServiceProvider.GetService<TorrentarrDbContext>();
+                    var trackers = await TrackerObservation.ReadAsync(db, client, current, TimeProvider.System, ct, _logger,
+                        scope?.ServiceProvider.GetService<IOperationalIssueReporter>(), readPrivacy: true);
+                    if (!MaintenanceRecovery.RegistrationStillRejected(trackers, cfg.Maintenance.Unregistered, registrationTrackerKey))
+                        return new(false, true, 0, "Fresh tracker evidence no longer confirms the registration rejection.", Deferred: true);
                     if (db == null || seeding?.HnrAllowsDelete(current, trackers) != true || !_config.IsOperationCurrent()
                         || !MaintenanceCoordinator.IsCategoryAndTagInScope(current, cfg, _config, MaintenanceOperation.UnregisteredCleanup)
                         || !MaintenanceCoordinator.IsOperationScope(current, cfg.Maintenance, MaintenanceOperation.UnregisteredCleanup)
@@ -451,7 +451,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
             {
                 using var scope = _scopes!.CreateScope();
                 var seeding = scope.ServiceProvider.GetRequiredService<ISeedingService>();
-                var trackers = await client.GetTorrentTrackersAsync(hash, ct);
+                var trackers = await TrackerObservation.ReadAsync(scope.ServiceProvider.GetService<TorrentarrDbContext>(), client,
+                    expected, TimeProvider.System, ct, _logger, scope.ServiceProvider.GetService<IOperationalIssueReporter>());
                 if (seeding.GetProtectionDecisions(expected, trackers).Any(d => d.ObservedSeedSeconds > 0))
                     return await RetireProtectedRecordBeforeMovingAsync(localFiles[0], inventory, CollectOwnershipAsync);
             }

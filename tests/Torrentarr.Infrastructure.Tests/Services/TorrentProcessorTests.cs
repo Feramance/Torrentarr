@@ -292,6 +292,7 @@ public sealed class TorrentProcessorTests : IDisposable
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), null, It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("client")).Returns(client.Object);
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });

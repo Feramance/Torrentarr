@@ -4798,6 +4798,121 @@ public sealed class MaintenanceSafetyTests : IDisposable
         reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == old.Code && i.SubjectId == "OrphanScan"), It.IsAny<CancellationToken>()), draft ? Times.Never() : Times.Once());
     }
 
+    [Theory]
+    [InlineData("disconnected", true)]
+    [InlineData("failed", true)]
+    [InlineData("missing-inventory", true)]
+    [InlineData("disabled", false)]
+    [InlineData("deferred", false)]
+    [InlineData("shutdown", false)]
+    public async Task ProtectionInspection_InventoryInterruptionFencesOnlyDueClient(string reason, bool reset)
+    {
+        var torrent = AddTorrent();
+        var sibling = AddTorrent("sibling", "sibling.mkv");
+        sibling.ClientInstanceId = "other";
+        var seen = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 10;
+        foreach (var item in new[] { torrent, sibling })
+        {
+            foreach (var kind in new[] { PersistedTorrentTimers.DownloadObservation, PersistedTorrentTimers.MetadataObservation,
+                PersistedTorrentTimers.Upload, PersistedTorrentTimers.LegacyUpload, PersistedTorrentTimers.Download })
+                PersistedTorrentTimers.Observe(_db, item, kind, "fixture", seen, seen, 60).Should().NotBeNull();
+        }
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        using var cancellation = new CancellationTokenSource();
+        if (reason == "disconnected") _registry.Setup(r => r.GetClient("one")).Returns((ITorrentClient?)null);
+        else if (reason == "disabled") ClientConfig.Disabled = true;
+        else if (reason == "deferred")
+        {
+            // Initialize the revision without reading the inventory.
+            ClientConfig.Disabled = true;
+            await Inspect(automation, default);
+            ClientConfig.Disabled = false;
+            AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection")["one"] = DateTimeOffset.UtcNow.AddMinutes(1);
+        }
+        else if (reason == "shutdown") cancellation.Cancel();
+        else if (reason == "missing-inventory")
+            _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync((List<TorrentInfo>)null!);
+        else _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("fixture read failure"));
+        if (reason == "shutdown")
+            await FluentActions.Awaiting(() => Inspect(automation, cancellation.Token)).Should().ThrowAsync<OperationCanceledException>();
+        else await Inspect(automation, cancellation.Token);
+        var rows = _db.TorrentTimers.AsNoTracking().ToList();
+        rows.Where(r => r.Client == "OTHER").Should().OnlyContain(r => r.StartedAtUtc == seen);
+        rows.Where(r => r.Client == "ONE" && r.Kind != PersistedTorrentTimers.Download).Should().HaveCount(4)
+            .And.OnlyContain(r => r.StartedAtUtc == (reset ? 0 : seen));
+        rows.Single(r => r.Client == "ONE" && r.Kind == PersistedTorrentTimers.Download).StartedAtUtc.Should().Be(seen);
+        if (reset)
+        {
+            PersistedTorrentTimers.Observe(_db, torrent, PersistedTorrentTimers.Upload, "fixture", seen, seen, 60).Should().BeNull();
+            var fresh = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 1;
+            PersistedTorrentTimers.Observe(_db, torrent, PersistedTorrentTimers.Upload, "fixture", fresh, seen, 60)!
+                .StartedAtUtc.Should().Be(fresh);
+        }
+    }
+
+    [Theory]
+    [InlineData("tracker", false, true)]
+    [InlineData("missing-trackers", false, true)]
+    [InlineData("properties", true, true)]
+    [InlineData("budget", false, true)]
+    [InlineData("shutdown", true, false)]
+    public async Task ProtectionInspection_TrackerInterruptionFencesOnlyAttemptedTorrent(string failure, bool legacy, bool reset)
+    {
+        var torrent = AddTorrent("affected");
+        var sibling = AddTorrent("sibling", "sibling.mkv");
+        foreach (var item in new[] { torrent, sibling })
+        {
+            item.State = "stalledUP";
+            item.Uploaded = 0;
+            if (!legacy) { item.NumSeeds = 0; item.NumLeechs = 0; }
+        }
+        var kind = legacy ? PersistedTorrentTimers.LegacyUpload : PersistedTorrentTimers.Upload;
+        var seen = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 10;
+        foreach (var item in new[] { torrent, sibling })
+        {
+            PersistedTorrentTimers.Observe(_db, item, kind, "fixture", seen, seen, 60).Should().NotBeNull();
+            PersistedTorrentTimers.Observe(_db, item, PersistedTorrentTimers.Download, "fixture", seen, seen, 60).Should().NotBeNull();
+        }
+        using var cancellation = new CancellationTokenSource();
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance)
+        { InspectionBudget = failure == "budget" ? TimeSpan.FromSeconds(1) : TimeSpan.FromSeconds(55) };
+        if (failure == "properties")
+        {
+            torrent.IsPrivate = null;
+            _client.Setup(c => c.GetTorrentPropertiesAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new IOException("fixture property read failure"));
+        }
+        else if (failure == "missing-trackers")
+            _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync((List<TorrentTracker>)null!);
+        else if (failure == "budget")
+            _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+                .Returns(async (string _, CancellationToken ct) => { await Task.Delay(Timeout.Infinite, ct); return []; });
+        else if (failure == "shutdown")
+            _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+                .Returns((string _, CancellationToken ct) => { cancellation.Cancel(); return Task.FromCanceled<List<TorrentTracker>>(ct); });
+        else
+            _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new IOException("fixture tracker read failure"));
+        if (failure == "shutdown")
+            await FluentActions.Awaiting(() => Inspect(automation, cancellation.Token)).Should().ThrowAsync<OperationCanceledException>();
+        else await Inspect(automation, cancellation.Token);
+        var rows = _db.TorrentTimers.AsNoTracking().ToList();
+        rows.Single(r => r.Hash == "SIBLING" && r.Kind == kind).StartedAtUtc.Should().Be(seen);
+        rows.Single(r => r.Hash == "AFFECTED" && r.Kind == kind).StartedAtUtc.Should().Be(reset ? 0 : seen);
+        rows.Where(r => r.Kind == PersistedTorrentTimers.Download).Should().HaveCount(2).And.OnlyContain(r => r.StartedAtUtc == seen);
+        if (reset)
+        {
+            PersistedTorrentTimers.Observe(_db, torrent, kind, "fixture", seen, seen, 60).Should().BeNull();
+            var fresh = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 1;
+            PersistedTorrentTimers.Observe(_db, torrent, kind, "fixture", fresh, seen, 60)!
+                .StartedAtUtc.Should().Be(fresh);
+        }
+    }
+
     [Fact]
     public async Task ProtectionInspection_PersistsCompletedSnapshotsBeforeSlowFetchEnds()
     {

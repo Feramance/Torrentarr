@@ -64,6 +64,12 @@ internal static class PendingAdditionalStallReset
         }
     }
 
+    internal static void RecordClientInterruption(TorrentarrDbContext db, string clientId, long observedAt, ILogger logger)
+    {
+        Record(db, clientId, observedAt, logger);
+        Record(db, clientId, observedAt, logger, upload: true);
+    }
+
     internal static bool IsPending(TorrentarrDbContext db, string clientId, bool upload = false)
     {
         if (!db.Database.IsSqlite()) return false;

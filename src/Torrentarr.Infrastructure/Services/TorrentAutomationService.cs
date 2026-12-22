@@ -286,9 +286,15 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                         _protection.TryRemove(key, out _);
                     }
             }
-            if (cfg.Disabled || client == null || _nextInspection.GetValueOrDefault(id) > Clock.GetUtcNow())
+            if (cfg.Disabled || _nextInspection.GetValueOrDefault(id) > Clock.GetUtcNow())
             {
                 _logger.LogTrace("Protection inspection deferred for {ClientInstance}: disabled={Disabled}; connected={Connected}; nextAttempt={NextAttempt:O}", id, cfg.Disabled, client != null, _nextInspection.GetValueOrDefault(id));
+                return;
+            }
+            ct.ThrowIfCancellationRequested();
+            if (client == null)
+            {
+                await RecordFailedInventoryAsync(id, ct);
                 return;
             }
             _inspectionSources[id] = (_config.Revision, client);
@@ -318,7 +324,18 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 var trackerRetries = 0;
                 var full = _nextFullInspection.GetValueOrDefault(id) <= Clock.GetUtcNow();
                 var inspectionCt = inspection.Token;
-                var torrents = inventory = await client.GetTorrentsAsync(cancellationToken: inspectionCt);
+                inspectionCt.ThrowIfCancellationRequested();
+                List<TorrentInfo> torrents;
+                try
+                {
+                    torrents = inventory = await client.GetTorrentsAsync(cancellationToken: inspectionCt)
+                        ?? throw new IOException("Client inventory returned no evidence.");
+                }
+                catch (Exception) when (!ct.IsCancellationRequested)
+                {
+                    await RecordFailedInventoryAsync(id, ct);
+                    throw;
+                }
                 var observedAt = Clock.GetUtcNow().ToUnixTimeSeconds();
                 foreach (var torrent in torrents) torrent.ObservedAtUnixSeconds = observedAt;
                 await PersistedTorrentTimers.ForgetMissingAsync(db, id, null, torrents, observedAt, inspectionCt, _logger, issues);
@@ -399,9 +416,24 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                             inspectionCt.ThrowIfCancellationRequested();
                             _trackerFetchAttempts[key] = (sweep, torrent.AddedOn);
                             fetchedAt = Clock.GetUtcNow();
-                            if (!torrent.IsPrivate.HasValue) torrent.IsPrivate = (await client.GetTorrentPropertiesAsync(torrent.Hash, inspectionCt))?.IsPrivate;
-                            trackers = await client.GetTorrentTrackersAsync(torrent.Hash, inspectionCt);
-                            freshTrackers = true;
+                            try
+                            {
+                                if (!torrent.IsPrivate.HasValue) torrent.IsPrivate = (await client.GetTorrentPropertiesAsync(torrent.Hash, inspectionCt))?.IsPrivate;
+                                trackers = await client.GetTorrentTrackersAsync(torrent.Hash, inspectionCt)
+                                    ?? throw new IOException("Tracker observation returned no inventory.");
+                                freshTrackers = true;
+                            }
+                            catch (Exception) when (!ct.IsCancellationRequested)
+                            {
+                                var interruptedAt = Clock.GetUtcNow().ToUnixTimeSeconds();
+                                await observations.WaitAsync(ct);
+                                try
+                                {
+                                    await TrackerObservation.ResetInterruptedUploadAsync(db, torrent, interruptedAt, ct, _logger, issues);
+                                }
+                                finally { observations.Release(); }
+                                throw;
+                            }
                         }
                         finally { fetches.Release(); }
                     }
@@ -524,6 +556,22 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             }
         }));
         _appliedRevision = _config.Revision;
+    }
+
+    private async Task RecordFailedInventoryAsync(string id, CancellationToken ct)
+    {
+        var interruptedAt = Clock.GetUtcNow().ToUnixTimeSeconds();
+        try
+        {
+            using var scope = _scopes.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            PendingAdditionalStallReset.RecordClientInterruption(db, id, interruptedAt, _logger);
+            await PendingAdditionalStallReset.FlushAsync(db, id, ct, _logger, issues);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogWarning(ex, "Unable to flush stall interruption for {ClientInstance}; other clients can continue", id);
+        }
     }
 
     internal static bool NeedsFreshInspection(ProtectionDecision decision)
