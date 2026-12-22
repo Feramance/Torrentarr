@@ -732,6 +732,12 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     {
         EnableParking();
         _queue[0]!["downloadClient"] = "Client alias not mapped by Torrentarr";
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist, replace: true);
+        _torrent.Category.Should().Be("movies");
+        _queueDeletes.Should().BeEmpty();
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        // A missing name permits exact-path attribution; a contradictory name does not.
+        _queue[0]!["downloadClient"] = null;
         _queueDeleteStatus = 403;
         await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist, replace: true);
         _torrent.Category.Should().Be("parked");

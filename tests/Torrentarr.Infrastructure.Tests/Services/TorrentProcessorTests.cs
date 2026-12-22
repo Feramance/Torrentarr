@@ -1673,7 +1673,7 @@ public sealed class TorrentProcessorTests : IDisposable
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(
-            [new() { Name = "movie.mkv", Priority = 1 }, new() { Name = "sample.txt", Priority = 0 }]);
+            [new() { Index = 0, Name = "movie.mkv", Priority = 1 }, new() { Index = 1, Name = "sample.txt", Priority = 0 }]);
         client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient(instance)).Returns(client.Object);
