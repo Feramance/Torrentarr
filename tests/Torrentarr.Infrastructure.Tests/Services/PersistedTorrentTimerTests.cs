@@ -880,6 +880,72 @@ public sealed class PersistedTorrentTimerTests
         Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(first + 81), service.IdleSeedingLimitAt(torrent, unavailable, clock.Now));
     }
 
+    [Theory]
+    [InlineData(PersistedTorrentTimers.Upload, true, true)]
+    [InlineData(PersistedTorrentTimers.LegacyUpload, true, true)]
+    [InlineData(PersistedTorrentTimers.DownloadObservation, true, true)]
+    [InlineData(PersistedTorrentTimers.MetadataObservation, true, true)]
+    [InlineData(PersistedTorrentTimers.Upload, false, true)]
+    [InlineData(PersistedTorrentTimers.LegacyUpload, false, true)]
+    [InlineData(PersistedTorrentTimers.DownloadObservation, false, true)]
+    [InlineData(PersistedTorrentTimers.MetadataObservation, false, true)]
+    [InlineData(PersistedTorrentTimers.Upload, true, false)]
+    [InlineData(PersistedTorrentTimers.LegacyUpload, false, false)]
+    [InlineData(PersistedTorrentTimers.DownloadObservation, true, false)]
+    [InlineData(PersistedTorrentTimers.MetadataObservation, false, false)]
+    public async Task AuthoritativeInventoryFencesMatchingTaglessStorageHold(string kind, bool owned, bool matching)
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var first = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 120;
+        var isDownload = kind is PersistedTorrentTimers.DownloadObservation or PersistedTorrentTimers.MetadataObservation;
+        var torrent = new TorrentInfo
+        {
+            Hash = "fixture",
+            ClientInstanceId = "one",
+            Category = "tv",
+            AddedOn = first - 3600,
+            EndpointBinding = "fixture-endpoint",
+            Progress = isDownload ? 0.3 : 1,
+            State = kind == PersistedTorrentTimers.MetadataObservation ? "metaDL" : isDownload ? "stalledDL" : "stalledUP",
+            Uploaded = 0
+        };
+        if (kind == PersistedTorrentTimers.Upload) { torrent.NumSeeds = 0; torrent.NumLeechs = 0; }
+        var sibling = Item();
+        sibling.ClientInstanceId = "second";
+        sibling.Hash = torrent.Hash;
+        sibling.AddedOn = torrent.AddedOn;
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, kind, "fixture", first, first, 60));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Download, "base", first, first, 60));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, sibling, PersistedTorrentTimers.Upload, "fixture", first, first, 60));
+        var key = FreeSpacePauseGuard.Key(torrent);
+        MaintenancePersistence.Write(db, key, new PauseOwnership
+        {
+            Owned = owned,
+            AddedOn = torrent.AddedOn,
+            EndpointBinding = matching ? torrent.EndpointBinding : "previous-endpoint"
+        });
+        if (!owned)
+        {
+            db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", TorrentAddedOn = torrent.AddedOn, FreeSpacePaused = true });
+            await db.SaveChangesAsync();
+        }
+        // Client attribution comes from the authoritative request, not the unannotated inventory row.
+        torrent.ClientInstanceId = "";
+        await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, [torrent], first + 20, default);
+        torrent.ClientInstanceId = "one";
+        Assert.Equal(matching ? 0 : first, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == kind && t.Client == "ONE").StartedAtUtc);
+        Assert.Equal(first + 60, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Download).ExpiresAtUtc);
+        Assert.Equal(first + 60, db.TorrentTimers.AsNoTracking().Single(t => t.Client == "SECOND").ExpiresAtUtc);
+        MaintenancePersistence.Write(db, key, new PauseOwnership());
+        if (!owned)
+        {
+            db.TorrentLibrary.Single(t => t.Hash == torrent.Hash && t.QbitInstance == "one").FreeSpacePaused = false;
+            await db.SaveChangesAsync();
+        }
+        Assert.Equal(matching ? first + 21 : first, PersistedTorrentTimers.Observe(db, torrent, kind, "fixture", first + 21, first + 21, 60)!.StartedAtUtc);
+    }
+
     private sealed class TestClock : TimeProvider
     {
         public DateTimeOffset Now { get; set; }

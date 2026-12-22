@@ -154,19 +154,24 @@ internal static class PersistedTorrentTimers
         {
             await SqliteWriteRetry.RunAsync(db, Operation, async token =>
             {
+                var storageHolds = new Dictionary<(string Hash, long AddedOn), bool>();
+                bool ScopeInterrupted(TorrentTimer row, TorrentInfo item)
+                {
+                    if (row.Category != CategoryPathHelper.NormalizeCategory(item.Category)) return true;
+                    var key = (row.Hash, row.AddedOn);
+                    if (!storageHolds.TryGetValue(key, out var held))
+                        storageHolds[key] = held = FreeSpacePauseGuard.IsOwnedOrMarked(db, clientId, item);
+                    return held;
+                }
                 var expired = (await query.AsNoTracking().ToListAsync(token))
                     .Where(t => !active.TryGetValue((t.Hash, t.AddedOn), out var item) || t.Kind switch
                     {
-                        Upload => t.Category != CategoryPathHelper.NormalizeCategory(item.Category)
-                            || TorrentTags.Has(item.Tags, TorrentTags.FreeSpacePaused)
-                            || !StalledUploadTracker.CanObserveDisconnected(item, item.State),
-                        LegacyUpload => t.Category != CategoryPathHelper.NormalizeCategory(item.Category)
-                            || TorrentTags.Has(item.Tags, TorrentTags.FreeSpacePaused)
-                            || !SeedingService.CanObserveLegacyUpload(item, item.State),
-                        MetadataObservation => t.Category != CategoryPathHelper.NormalizeCategory(item.Category)
-                            || !DownloadStallTracker.IsMetadata(item) || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item),
-                        DownloadObservation => t.Category != CategoryPathHelper.NormalizeCategory(item.Category)
-                            || DownloadStallTracker.IsMetadata(item) || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item),
+                        Upload => !StalledUploadTracker.CanObserveDisconnected(item, item.State) || ScopeInterrupted(t, item),
+                        LegacyUpload => !SeedingService.CanObserveLegacyUpload(item, item.State) || ScopeInterrupted(t, item),
+                        MetadataObservation => !DownloadStallTracker.IsMetadata(item)
+                            || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item) || ScopeInterrupted(t, item),
+                        DownloadObservation => DownloadStallTracker.IsMetadata(item)
+                            || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item) || ScopeInterrupted(t, item),
                         _ => false
                     }).ToArray();
                 foreach (var t in expired)
