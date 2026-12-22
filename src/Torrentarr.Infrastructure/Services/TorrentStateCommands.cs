@@ -25,9 +25,6 @@ internal static class TorrentStateCommands
     internal const string Park = "failed-category-move";
     internal const string AutomaticManagement = "automatic-management";
     internal const string WorkerOwnerVariable = WorkerHeartbeat.LaunchOwnerVariable;
-    private static readonly string? WorkerOwner = Guid.TryParseExact(
-        Environment.GetEnvironmentVariable(WorkerOwnerVariable), "N", out var owner) ? owner.ToString("N") : null;
-
 
     internal sealed record Receipt(string ActionId, string Kind, long AddedOn, string Stage, string? TargetCategory,
         long RecordedAt, string Category, string SavePath, string ContentPath,
@@ -54,6 +51,22 @@ internal static class TorrentStateCommands
         return receipt.AddedOn == torrent.AddedOn && Pending(receipt) ? receipt : null;
     }
 
+    internal static bool HasPendingStorageCommands(TorrentarrDbContext db) => db.Database.IsSqlite()
+        && db.MaintenanceState.FromSqlRaw("""
+            SELECT Key, Data FROM torrentarr_maintenance_state
+            WHERE Key LIKE '%|state-command'
+                AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Kind') END IN ('storage-pause', 'storage-resume')
+                AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END IN ('dispatching', 'uncertain', 'awaiting-observation')
+            """).Any();
+
+    internal static bool StorageDownloadCompleted(TorrentInfo torrent) => torrent.Progress >= 1 && torrent.AmountLeft == 0
+        && TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State)
+        && !torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase);
+
+    internal static bool StorageResumeObserved(TorrentInfo torrent) =>
+        TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(torrent.State)
+        || StorageDownloadCompleted(torrent) && !IsPaused(torrent);
+
     internal static bool CanObserveOutcome(Receipt receipt, long observationStartedAt) =>
         receipt.Stage is "uncertain" or "awaiting-observation" && observationStartedAt > receipt.RecordedAt;
 
@@ -71,7 +84,7 @@ internal static class TorrentStateCommands
     {
         var key = Key(torrent);
         var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, torrent.AddedOn, "dispatching", targetCategory,
-            DateTime.UtcNow.Ticks, torrent.Category, torrent.SavePath, torrent.ContentPath, WorkerOwner);
+            DateTime.UtcNow.Ticks, torrent.Category, torrent.SavePath, torrent.ContentPath, TorrentCommandProcessOwner.Id);
         if (!db.Database.IsSqlite()) return new(key, receipt, false);
 
         using var transaction = db.Database.BeginTransaction();
@@ -242,9 +255,10 @@ internal static class TorrentStateCommands
             || nonStorageOnly && receipt.Kind is Pause or Resume) return;
         // A live request can still retry after its target first becomes visible.
         if (receipt.AddedOn == torrent.AddedOn && !CanObserveOutcome(receipt, observationStartedAt)) return;
-        var stage = receipt.AddedOn != torrent.AddedOn ? "superseded"
+        var stage = receipt.AddedOn != torrent.AddedOn
+            || StorageDownloadCompleted(torrent) && (receipt.Kind == Pause || receipt.Kind == Resume && IsPaused(torrent)) ? "superseded"
             : receipt.Kind == Pause && TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(torrent.State)
-                || receipt.Kind == Resume && TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(torrent.State)
+                || receipt.Kind == Resume && StorageResumeObserved(torrent)
                 || receipt.Kind == RoutinePause && IsPaused(torrent)
                 || receipt.Kind == RoutineResume && (TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(torrent.State)
                     || TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State) && !IsPaused(torrent)

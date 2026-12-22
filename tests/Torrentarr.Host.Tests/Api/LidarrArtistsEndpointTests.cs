@@ -97,6 +97,41 @@ public class LidarrArtistsEndpointTests : IClassFixture<ArrCatalogWebApplication
     [Theory]
     [InlineData("/web")]
     [InlineData("/api")]
+    public async Task GetLidarrArtists_PagesMixedAuthoritativeAndSparseRecords(string prefix)
+    {
+        _factory.SetConfigEnv();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await CatalogTestDataSeeder.SeedLidarrArtistsAsync(db);
+        // A duplicate legacy artist row must not replace the authority or consume a page.
+        db.Artists.AddRange(
+            new ArtistFilesModel { ArrInstance = "lidarr", ArrId = 401, Title = "Stale title", Monitored = false },
+            new ArtistFilesModel { ArrInstance = "lidarr-sibling", ArrId = 403, Title = "Sibling artist", Monitored = false });
+        db.Albums.AddRange(
+            new AlbumFilesModel { ArrInstance = "lidarr", ArrId = 503, ArtistId = 403, ArtistTitle = "Artist Also", Monitored = true },
+            new AlbumFilesModel { ArrInstance = "lidarr", ArrId = 504, ArtistId = 403, ArtistTitle = "Artist Also", Monitored = false },
+            new AlbumFilesModel { ArrInstance = "lidarr-sibling", ArrId = 505, ArtistId = 404, ArtistTitle = "Artist Foreign", Monitored = true });
+        await db.SaveChangesAsync();
+
+        using var client = _factory.CreateClientWithApiToken();
+        foreach (var filter in new[] { "", "&q=Artist&missing=true&monitored=true" })
+        {
+            foreach (var (page, id) in new[] { (0, 403), (1, 401) })
+            {
+                using var response = await client.GetAsync($"{prefix}/lidarr/lidarr/artists?page_size=1&page={page}{filter}");
+                response.StatusCode.Should().Be(HttpStatusCode.OK);
+                using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                json.RootElement.GetProperty("total").GetInt32().Should().Be(2);
+                var artist = json.RootElement.GetProperty("artists").EnumerateArray().Single().GetProperty("artist");
+                artist.GetProperty("id").GetInt32().Should().Be(id);
+                artist.GetProperty("monitored").GetBoolean().Should().BeTrue();
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
     public async Task GetLidarrArtists_FallbackDoesNotOverrideKnownArtistMonitoring(string prefix)
     {
         _factory.SetConfigEnv();

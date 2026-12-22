@@ -483,6 +483,11 @@ try
         db.ConfigureWalMode();
         // Manual migrations for columns added after initial release (existing DBs skip EnsureCreated)
         ManualSqliteMigrations.Apply(db);
+        if (ownership != null)
+        {
+            TorrentCommandProcessOwner.Start(basePath);
+            await TorrentCommandProcessOwner.RecoverExitedAsync(db);
+        }
     }
 
     app.UseSwagger();
@@ -2248,7 +2253,7 @@ class ProcessOrchestratorService : BackgroundService
                 var connectionRevision = (_qbitManager as QBittorrentConnectionManager)?.ConnectionRevision;
                 var intervals = new Dictionary<string, int>();
                 var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var freeSpaceEnabled = false;
+                var allocateStorage = false;
                 try
                 {
                     using var configuration = _config.BeginAutomationOperation();
@@ -2256,7 +2261,7 @@ class ProcessOrchestratorService : BackgroundService
                     using var cycle = _config.BeginCycle(stoppingToken);
                     RefreshConfiguration();
                     intervals = TorrentScanSchedule.Intervals(_config);
-                    freeSpaceEnabled = TorrentPolicyHelper.EnableFreeSpace(_config);
+                    var freeSpaceEnabled = TorrentPolicyHelper.EnableFreeSpace(_config);
                     if (!freeSpaceEnabled) _stateManager.Update("FreeSpaceManager", state => state.Alive = false);
                     if (_qbitConfigured)
                     {
@@ -2274,7 +2279,8 @@ class ProcessOrchestratorService : BackgroundService
                             if (managedCategories.Count > 0 && sort)
                                 await ProcessTorrentPolicyAsync(managedCategories, due, cycle.Token);
                         }
-                        if (managedCategories.Count > 0 && freeSpaceEnabled && (refresh || storageScans.Delay <= TimeSpan.Zero))
+                        allocateStorage = managedCategories.Count > 0 && freeSpaceEnabled;
+                        if (allocateStorage ? refresh || storageScans.Delay <= TimeSpan.Zero : refresh || due.Count > 0)
                             await ProcessFreeSpaceManagerAsync(managedCategories, cycle.Token, storageScans);
                     }
                 }
@@ -2289,7 +2295,7 @@ class ProcessOrchestratorService : BackgroundService
                 refresh = false;
                 _reloader?.Acknowledge("torrent-policy", passRevision);
                 var delay = scans.Delay;
-                if (freeSpaceEnabled && storageScans.Delay < delay) delay = storageScans.Delay;
+                if (allocateStorage && storageScans.Delay < delay) delay = storageScans.Delay;
                 if (delay <= TimeSpan.Zero) delay = TimeSpan.FromSeconds(5);
                 var sleepUntil = Clock.GetUtcNow() + delay;
                 while (sleepUntil > Clock.GetUtcNow())

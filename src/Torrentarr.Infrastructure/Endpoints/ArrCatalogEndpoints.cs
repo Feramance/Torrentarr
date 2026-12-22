@@ -298,79 +298,49 @@ public static class ArrCatalogEndpoints
                 : reason.Trim();
             var (albumCounts, albumTotal, trackCounts) = await rollups.GetLidarrRollupsAsync(keys);
 
-            var query = db.Artists.Where(a => keys.Contains(a.ArrInstance));
+            var scopedArtists = db.Artists.Where(a => keys.Contains(a.ArrInstance));
+            var scopedAlbums = db.Albums.Where(al => keys.Contains(al.ArrInstance));
+            var authoritativeIds = scopedArtists.GroupBy(a => a.ArrId).Select(g => g.Min(a => a.EntryId));
+            var sparseArtists = scopedAlbums
+                .Where(al => !scopedArtists.Select(a => a.ArrId).Contains(al.ArtistId))
+                .GroupBy(al => al.ArtistId)
+                .Select(g => new
+                {
+                    ArrId = g.Key,
+                    Title = (string?)(g.Min(al => al.ArtistTitle) ?? ""),
+                    Monitored = (bool?)(g.Max(al => al.Monitored ? 1 : 0) == 1),
+                    QualityProfileName = (string?)null,
+                    Searched = false
+                });
+            var query = scopedArtists.Where(a => authoritativeIds.Contains(a.EntryId))
+                .Select(a => new { a.ArrId, a.Title, a.Monitored, a.QualityProfileName, a.Searched })
+                .Concat(sparseArtists);
             if (!string.IsNullOrWhiteSpace(q))
                 query = query.Where(a => a.Title != null && a.Title.Contains(q));
             if (monitored.HasValue)
                 query = query.Where(a => a.Monitored == monitored.Value);
-
             if (missingOnly || reasonFilter is not null)
             {
-                var albumQuery = db.Albums.Where(al => keys.Contains(al.ArrInstance));
+                var matchingAlbums = scopedAlbums;
                 if (missingOnly)
-                    albumQuery = albumQuery.Where(al => al.Monitored && !al.HasFile);
+                    matchingAlbums = matchingAlbums.Where(al => al.Monitored && !al.HasFile);
                 if (reasonFilter is not null)
                 {
                     if (reasonFilter.Equals("Not being searched", StringComparison.OrdinalIgnoreCase))
-                        albumQuery = albumQuery.Where(al => al.Reason == null || al.Reason == "Not being searched");
+                        matchingAlbums = matchingAlbums.Where(al => al.Reason == null || al.Reason == "Not being searched");
                     else
-                        albumQuery = albumQuery.Where(al => al.Reason == reasonFilter);
+                        matchingAlbums = matchingAlbums.Where(al => al.Reason == reasonFilter);
                 }
-
-                var artistIds = await albumQuery.Select(al => al.ArtistId).Distinct().ToListAsync();
-                query = query.Where(a => artistIds.Contains(a.ArrId));
+                query = query.Where(a => matchingAlbums.Select(al => al.ArtistId).Contains(a.ArrId));
             }
 
             var total = await query.CountAsync();
             var artists = await query
                 .OrderBy(a => a.Title)
+                .ThenBy(a => a.ArrId)
                 .Skip(Pagination.Offset(currentPage, pageSize))
                 .Take(pageSize)
                 .ToListAsync();
-
-            if (total == 0 && albumTotal > 0 && (missingOnly || reasonFilter is not null || !string.IsNullOrWhiteSpace(q)))
-            {
-                var albumFallback = db.Albums.Where(al => keys.Contains(al.ArrInstance)
-                    && !db.Artists.Any(a => keys.Contains(a.ArrInstance) && a.ArrId == al.ArtistId));
-                if (!string.IsNullOrWhiteSpace(q))
-                    albumFallback = albumFallback.Where(al => al.ArtistTitle != null && al.ArtistTitle.Contains(q));
-                if (missingOnly)
-                    albumFallback = albumFallback.Where(al => al.Monitored && !al.HasFile);
-                if (reasonFilter is not null)
-                {
-                    if (reasonFilter.Equals("Not being searched", StringComparison.OrdinalIgnoreCase))
-                        albumFallback = albumFallback.Where(al => al.Reason == null || al.Reason == "Not being searched");
-                    else
-                        albumFallback = albumFallback.Where(al => al.Reason == reasonFilter);
-                }
-
-                var grouped = await albumFallback
-                    .GroupBy(al => al.ArtistId)
-                    .Select(g => new
-                    {
-                        ArtistId = g.Key,
-                        Title = g.Min(al => al.ArtistTitle) ?? "",
-                        Monitored = g.Max(al => al.Monitored ? 1 : 0) == 1
-                    })
-                    .ToListAsync();
-
-                if (monitored.HasValue)
-                    grouped = grouped.Where(g => g.Monitored == monitored.Value).ToList();
-
-                total = grouped.Count;
-                artists = grouped
-                    .OrderBy(g => g.Title)
-                    .Skip(Pagination.Offset(currentPage, pageSize))
-                    .Take(pageSize)
-                    .Select(g => new ArtistFilesModel
-                    {
-                        ArrId = g.ArtistId,
-                        Title = g.Title,
-                        Monitored = g.Monitored,
-                        ArrInstance = category
-                    })
-                    .ToList();
-            }
 
             var artistIdsListed = artists.Select(a => a.ArrId).Distinct().ToList();
             var albumStats = await db.Albums
@@ -467,7 +437,9 @@ public static class ArrCatalogEndpoints
         {
             var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
             var artist = await db.Artists
-                .FirstOrDefaultAsync(a => keys.Contains(a.ArrInstance) && a.ArrId == artistId);
+                .Where(a => keys.Contains(a.ArrInstance) && a.ArrId == artistId)
+                .OrderBy(a => a.EntryId)
+                .FirstOrDefaultAsync();
             if (artist is null)
             {
                 var lidarr = cfg.ArrInstances.Where(kvp =>

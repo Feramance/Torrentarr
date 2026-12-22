@@ -272,6 +272,11 @@ using (var scope = app.Services.CreateScope())
     db.Database.EnsureCreated();
     db.ConfigureWalMode();
     ManualSqliteMigrations.Apply(db);
+    if (ownership != null)
+    {
+        TorrentCommandProcessOwner.Start(basePath);
+        await TorrentCommandProcessOwner.RecoverExitedAsync(db);
+    }
 }
 
 // Configure the HTTP request pipeline

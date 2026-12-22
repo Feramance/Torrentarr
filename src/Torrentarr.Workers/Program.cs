@@ -214,6 +214,7 @@ try
     builder.Services.AddHostedService<ArrWorkerService>();
 
     using var host = builder.Build();
+    TorrentCommandProcessOwner.Start(basePath, Environment.GetEnvironmentVariable(WorkerHeartbeat.LaunchOwnerVariable));
     runtimeMetrics.PendingIssues = () => host.Services.GetRequiredService<IOperationalIssueReporter>().Pending;
 
     await ArrWorkerService.LoadSearchActivityAsync(host.Services, instanceName, runtimeMetrics, Log.Logger, monitorCts.Token);

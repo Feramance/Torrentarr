@@ -55,6 +55,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     {
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await TorrentCommandProcessOwner.RecoverExitedAsync(db, ct);
         var issues = scope.ServiceProvider.GetService<IOperationalIssueReporter>();
         var minute = now.ToUnixTimeSeconds() / 60;
         foreach (var (name, settings) in config.ArrInstances.ToArray())

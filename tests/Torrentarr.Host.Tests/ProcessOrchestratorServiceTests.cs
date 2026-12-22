@@ -79,8 +79,10 @@ public class ProcessOrchestratorServiceTests
             (Microsoft.Extensions.Logging.LogLevel)i.Arguments[0]! == Microsoft.Extensions.Logging.LogLevel.Error);
     }
 
-    [Fact]
-    public async Task FreeSpace_ConfigSaveWakesSingleManagerAndRefreshesClientMonitors()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FreeSpace_ConfigSaveWakesSingleManagerAndRefreshesClientMonitors(bool removeCategories)
     {
         var config = new TorrentarrConfig();
         config.Settings.LoopSleepTimer = 3600;
@@ -89,9 +91,14 @@ public class ProcessOrchestratorServiceTests
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient>());
         registry.Setup(r => r.IsConnected()).Returns(true);
+        var passes = 0;
         var manager = new Mock<IFreeSpaceService>();
         manager.Setup(m => m.ProcessScheduledAsync(It.IsAny<IReadOnlySet<string>>(), It.IsAny<TorrentScanSchedule>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new FreeSpacePassResult(0, 0, 0, true));
+            .Returns((IReadOnlySet<string> categories, TorrentScanSchedule _, CancellationToken _) =>
+            {
+                Interlocked.Increment(ref passes);
+                return Task.FromResult(new FreeSpacePassResult(0, 0, 0, categories.Count > 0 && TorrentPolicyHelper.EnableFreeSpace(config)));
+            });
         using var provider = new ServiceCollection().AddSingleton(manager.Object).BuildServiceProvider();
         var states = new ProcessStateManager();
         using var service = new ProcessOrchestratorService(NullLogger<ProcessOrchestratorService>.Instance,
@@ -99,17 +106,22 @@ public class ProcessOrchestratorServiceTests
         await service.StartAsync(CancellationToken.None);
         try
         {
-            await WaitUntilAsync(() => states.GetState("Failed")?.Alive == true);
-            manager.Verify(m => m.ProcessScheduledAsync(It.IsAny<IReadOnlySet<string>>(), It.IsAny<TorrentScanSchedule>(), It.IsAny<CancellationToken>()), Times.Never);
+            await WaitUntilAsync(() => Volatile.Read(ref passes) == 1);
+            manager.Verify(m => m.ProcessScheduledAsync(It.IsAny<IReadOnlySet<string>>(), It.IsAny<TorrentScanSchedule>(), It.IsAny<CancellationToken>()), Times.Once);
             config.TorrentClients["one"].FreeSpace = [new() { Path = Path.GetTempPath(), Limit = "1G", Enabled = true }];
             config.TorrentClients["two"].FreeSpace = [new() { Path = Path.GetTempPath(), Limit = "2G", Enabled = true }];
             service.NotifyConfigurationChanged();
-            await WaitUntilAsync(() => states.GetState("FreeSpaceManager")!.Alive);
-            manager.Verify(m => m.ProcessScheduledAsync(It.Is<IReadOnlySet<string>>(c => c.Contains("movies") && c.Contains("tv")), It.IsAny<TorrentScanSchedule>(), It.IsAny<CancellationToken>()), Times.Once);
-            foreach (var client in config.TorrentClients.Values) client.FreeSpace[0].Enabled = false;
+            await WaitUntilAsync(() => Volatile.Read(ref passes) == 2 && states.GetState("FreeSpaceManager")!.Alive);
+            manager.Verify(m => m.ProcessScheduledAsync(It.Is<IReadOnlySet<string>>(c => c.Contains("movies") && c.Contains("tv")), It.IsAny<TorrentScanSchedule>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
+            if (removeCategories)
+            {
+                foreach (var client in config.TorrentClients.Values) client.ManagedCategories = [];
+                TorrentPolicyHelper.InvalidateMonitoredPolicyCategoriesCache(config);
+            }
+            else foreach (var client in config.TorrentClients.Values) client.FreeSpace[0].Enabled = false;
             service.NotifyConfigurationChanged();
-            await WaitUntilAsync(() => !states.GetState("FreeSpaceManager")!.Alive);
-            manager.Verify(m => m.ProcessScheduledAsync(It.IsAny<IReadOnlySet<string>>(), It.IsAny<TorrentScanSchedule>(), It.IsAny<CancellationToken>()), Times.Once);
+            await WaitUntilAsync(() => Volatile.Read(ref passes) == 3 && !states.GetState("FreeSpaceManager")!.Alive);
+            manager.Verify(m => m.ProcessScheduledAsync(It.IsAny<IReadOnlySet<string>>(), It.IsAny<TorrentScanSchedule>(), It.IsAny<CancellationToken>()), Times.Exactly(3));
         }
         finally { await service.StopAsync(CancellationToken.None); }
     }

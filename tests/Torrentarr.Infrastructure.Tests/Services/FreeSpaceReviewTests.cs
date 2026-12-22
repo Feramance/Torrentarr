@@ -15,6 +15,92 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class FreeSpaceReviewTests : IDisposable
 {
+    [Theory]
+    [InlineData("downloading", false, true)]
+    [InlineData("uploading", true, true)]
+    [InlineData("stalledUP", true, true)]
+    [InlineData("stoppedUP", true, true)]
+    [InlineData("checkingUP", true, false)]
+    public async Task StorageResumeSettlesAfterFreshCompletionOrActiveDownload(string state, bool complete, bool settled)
+    {
+        var torrent = new TorrentInfo
+        {
+            Hash = "finish",
+            ClientInstanceId = "one",
+            AddedOn = 1,
+            State = "pausedDL",
+            Category = "movies",
+            AmountLeft = 1
+        };
+        var client = Client("one", false, torrent);
+        _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", FreeSpacePaused = true, TorrentAddedOn = 1 });
+        await _db.SaveChangesAsync();
+        (await Resume()).Should().BeTrue();
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().NotBeNull();
+
+        torrent.State = state;
+        if (complete) { torrent.Progress = 1; torrent.AmountLeft = 0; }
+        await Resume();
+        (TorrentStateCommands.PendingCommand(_db, torrent) == null).Should().Be(settled);
+        (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).FreeSpacePaused.Should().Be(!settled);
+        client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PendingStorageCommandReconcilesWhenAllocationDisabled(bool removeCategories)
+    {
+        var torrent = new TorrentInfo
+        {
+            Hash = "disabled",
+            ClientInstanceId = "one",
+            AddedOn = 1,
+            State = "pausedDL",
+            Category = "movies",
+            AmountLeft = 1
+        };
+        var client = Client("one", false, torrent);
+        _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", FreeSpacePaused = true, TorrentAddedOn = 1 });
+        await _db.SaveChangesAsync();
+        (await Resume()).Should().BeTrue();
+        if (!removeCategories) _config.TorrentClients["one"].FreeSpace[0].Enabled = false;
+        torrent.State = "downloading";
+        var categories = removeCategories ? new HashSet<string>() : new HashSet<string> { "movies" };
+        var result = await Service().ProcessAsync(categories);
+        result.Available.Should().BeFalse();
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
+        (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).FreeSpacePaused.Should().BeFalse();
+        client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Once);
+        client.Invocations.Clear();
+        await Service().ProcessAsync(categories);
+        client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task CompletedDownloadSupersedesPendingStoragePauseWithoutSendingAnotherCommand()
+    {
+        var torrent = new TorrentInfo
+        {
+            Hash = "completed-pause",
+            ClientInstanceId = "one",
+            AddedOn = 1,
+            State = "downloading",
+            Category = "movies",
+            AmountLeft = 1
+        };
+        var client = Client("one", false, torrent);
+        SetLimit(long.MaxValue.ToString());
+        (await Pause()).Should().BeTrue();
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().NotBeNull();
+        torrent.State = "stoppedUP"; torrent.Progress = 1; torrent.AmountLeft = 0;
+        await Resume();
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
+        (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).FreeSpacePaused.Should().BeFalse();
+        client.Verify(c => c.PauseTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.ResumeTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Fact]
     public async Task ReceiptRetentionKeepsUncertainAndRecentCommands()
     {

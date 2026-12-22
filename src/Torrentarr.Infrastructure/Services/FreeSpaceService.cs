@@ -187,35 +187,43 @@ public class FreeSpaceService(
     {
         using var logScope = logger.BeginScope(new Dictionary<string, object> { ["Operation"] = "FreeSpaceCycle", ["CycleId"] = Guid.NewGuid().ToString("N") });
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        logger.LogInformation("FreeSpace: cycle started; managedCategories={Count}", managedCategories.Count);
-        var monitors = ReadMonitors();
-        if (monitors.Count == 0)
+        List<Monitor> monitors = managedCategories.Count == 0 ? [] : ReadMonitors();
+        var allocationEnabled = monitors.Count > 0;
+        if (!allocationEnabled && !TorrentStateCommands.HasPendingStorageCommands(db))
         {
-            logger.LogInformation("FreeSpace: skipped; no enabled monitors");
+            logger.LogDebug("FreeSpace: skipped; no enabled allocation or pending storage commands");
             return new(0, 0, 0, false);
         }
+        logger.LogInformation("FreeSpace: cycle started; managedCategories={Count}", managedCategories.Count);
         var inventory = await FreeSpaceInventory.ReadAsync(config, registry, logger, cancellationToken);
         // A confirmed resume is reconciled before its commitment is released. Preserve
         // the command evidence if updating its pause markers or timestamp fails.
         foreach (var item in inventory.Torrents)
         {
             var pendingCommand = TorrentStateCommands.PendingCommand(db, item.Torrent);
-            if (pendingCommand is { Kind: TorrentStateCommands.Resume }
+            if (pendingCommand is { Kind: TorrentStateCommands.Pause or TorrentStateCommands.Resume }
                 && TorrentStateCommands.CanObserveOutcome(pendingCommand, item.ObservationStartedAt)
-                && TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(item.Torrent.State))
+                && (TorrentStateCommands.StorageDownloadCompleted(item.Torrent)
+                    || pendingCommand.Kind == TorrentStateCommands.Resume && TorrentStateCommands.StorageResumeObserved(item.Torrent)))
             {
                 try
                 {
                     var current = await ReadCurrentAsync(item, cancellationToken);
-                    if (current == null || !TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(current.Torrent.State)) continue;
-                    await FinishResumeAsync(current, cancellationToken);
-                    if (OwnsRoutinePause(current))
-                        MaintenancePersistence.Write(db, MaintenancePersistence.Key(current.InstanceName, current.Torrent.Hash, "routine-pause"), new PauseOwnership());
-                    TorrentStateCommands.Reconcile(db, current.Torrent, item.ObservationStartedAt, TorrentStateCommands.Resume);
+                    if (current == null || !TorrentStateCommands.CanObserveOutcome(pendingCommand, current.ObservationStartedAt)) continue;
+                    if (pendingCommand.Kind == TorrentStateCommands.Resume && TorrentStateCommands.StorageResumeObserved(current.Torrent))
+                    {
+                        await FinishResumeAsync(current, cancellationToken);
+                        if (OwnsRoutinePause(current))
+                            MaintenancePersistence.Write(db, MaintenancePersistence.Key(current.InstanceName, current.Torrent.Hash, "routine-pause"), new PauseOwnership());
+                    }
+                    else if (TorrentStateCommands.StorageDownloadCompleted(current.Torrent))
+                        await ClearPauseAsync(current, cancellationToken);
+                    else continue;
+                    TorrentStateCommands.Reconcile(db, current.Torrent, current.ObservationStartedAt, pendingCommand.Kind);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    logger.LogWarning(ex, "FreeSpace: [{Client}] Resume observed but pause evidence could not be reconciled for {Hash}",
+                    logger.LogWarning(ex, "FreeSpace: [{Client}] Storage command outcome observed but pause evidence could not be reconciled for {Hash}",
                         item.InstanceName, item.Torrent.Hash);
                 }
             }
@@ -223,6 +231,7 @@ public class FreeSpaceService(
                 TorrentStateCommands.Reconcile(db, item.Torrent, item.ObservationStartedAt);
         }
         TorrentStateCommands.ReconcileAbsent(db, inventory);
+        if (!allocationEnabled) return new(0, 0, 0, false);
         var assignments = inventory.Torrents.Select(item => (Item: item, Monitor: Match(item, monitors))).ToList();
         if (schedule != null && inventory.Complete)
             await RestoreLegacyClaimsAsync(assignments.Where(a => a.Monitor != null).Select(a => a.Item), cancellationToken);
