@@ -424,6 +424,9 @@ public class ConfigurationLoader
         if (MigrateReadarrEbookAllowlist(root))
             changed = true;
 
+        if (ArrBlocklistRules.Migrate(root))
+            changed = true;
+
         if (MaintenanceSimplificationMigration.Migrate(root)) changed = true;
         if (StorageConfigMigration.Migrate(root)) changed = true;
         if (TrackerRecoveryMigration.Migrate(root)) changed = true;
@@ -2370,6 +2373,9 @@ public class ConfigurationLoader
                 sb.AppendLine($"importMode = \"{EscapeTomlString(instance.ImportMode)}\"");
             sb.AppendLine($"RssSyncTimer = {instance.RssSyncTimer}");
             sb.AppendLine($"RefreshDownloadsTimer = {instance.RefreshDownloadsTimer}");
+            if (instance.ArrErrorCodesToBlocklist.Count == 0
+                && ArrBlocklistRules.RecommendedUpgradeRule(ArrSectionHelper.ArrTypeFromSectionName(kvp.Key)) is { } upgradeRule)
+                sb.AppendLine($"# Optional ArrErrorCodesToBlocklist entry: \"{upgradeRule}\"");
             sb.AppendLine($"ArrErrorCodesToBlocklist = [{string.Join(", ", instance.ArrErrorCodesToBlocklist.Select(e => $"\"{EscapeTomlString(e)}\""))}]");
             sb.AppendLine();
 

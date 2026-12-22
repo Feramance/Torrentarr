@@ -87,7 +87,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
 
         var active = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && i.SubjectType == "preview"
             && (i.Code == "maintenance.preview.tracker-list-failed" || i.Code == "maintenance.preview.file-list-failed"
-                || i.Code == "maintenance.preview.missing-file")).ToListAsync(ct);
+                || i.Code == "maintenance.preview.missing-file" || i.Code == "maintenance.preview.missing-mapping"
+                || i.Code == "maintenance.preview.unmatched-prefix" || i.Code == "maintenance.preview.invalid-mapping"
+                || i.Code == "maintenance.preview.inaccessible-local-root")).ToListAsync(ct);
         var activeIds = active.Select(i => i.Id).ToHashSet();
         foreach (var id in _previewProgress.Keys)
             if (!activeIds.Contains(id)) _previewProgress.TryRemove(id, out _);
@@ -195,6 +197,10 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             "maintenance.preview.file-list-failed" => items.All(t => t.FilesComplete)
                 && !diagnostics.Any(d => d.Code is "file-list-failed" or "empty-file-list" or "file-enumeration-unsupported"),
             "maintenance.preview.missing-file" => CanVerifyMissingFiles(issue, result),
+            "maintenance.preview.missing-mapping" or "maintenance.preview.unmatched-prefix"
+                or "maintenance.preview.invalid-mapping" or "maintenance.preview.inaccessible-local-root"
+                => items.All(t => t.RecycleFilesComplete) && !diagnostics.Any(d => TorrentInventoryService.IsMappingBlocker(d.Code)
+                    || d.Code is "unsafe-path" or "file-list-failed" or "empty-file-list" or "file-enumeration-unsupported"),
             _ => false
         };
     }
@@ -355,6 +361,12 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             "torrent.failed-category" => ArrImportService.CanDeferParkingIssue(db, torrent),
             _ => true
         };
+
+    // Exact legacy message only: the removal guard previously reported its refusal as an execution failure.
+    // Do not clear any mixed or actual remote failure, or pretend that the Arr dependency recovered.
+    private static bool IsLegacyImportDeferral(MaintenanceRunSummary run) => run.Failed > 0
+        && run.Errors.Count == run.Failed && run.Errors.All(error => error.EndsWith(
+            ": import.rescue: Import rescue is pending or this failed outcome has already been rescued Next: Wait for reconciliation and preserve confirmed imports from failed outcomes.", StringComparison.Ordinal));
 
     internal async Task InspectAsync(CancellationToken ct)
     {
@@ -592,9 +604,10 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     var last = observedRuns[^1].Run;
                     var ids = observedRuns.Where(item => item.Run.CompletedAt == last.CompletedAt).Select(item => item.Run.RunId).ToHashSet();
                     // Recover an old active issue even when its report timestamp followed the successful run.
-                    if (last.Result == "success" && previous.ResolvedAt == null) ids.Remove(last.RunId);
+                    if ((last.Result == "success" || IsLegacyImportDeferral(last)) && previous.ResolvedAt == null) ids.Remove(last.RunId);
                     _maintenanceRuns[group.Key] = (last.CompletedAt!.Value, ids);
                 }
+            var newFailures = new HashSet<string>(StringComparer.Ordinal);
             foreach (var latest in history)
             {
                 var completedAt = latest.Run.CompletedAt!.Value;
@@ -610,8 +623,25 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         : "The selected maintenance run completed without failed actions.",
                     "Open Manage → Recent runs and expand the failed run to inspect each action, client and error before retrying.",
                     SubjectType: "maintenance", SubjectId: latest.Scope, Target: "maintenance");
-                if (latest.Run.Result == "success" || latest.Run.Failed > 0)
+                if (IsLegacyImportDeferral(latest.Run))
+                {
+                    var historicalImpact = DiagnosticText.Safe(issue.Impact);
+                    var verificationStartedAt = DateTime.UtcNow;
+                    // Only correct the actual stored report for this legacy guard, never a genuine failure in the same scope.
+                    if (!newFailures.Contains(latest.Scope) && services.GetService<TorrentarrDbContext>() is { } stored
+                        && await stored.OperationalIssues.AsNoTracking().AnyAsync(row => row.Code == issue.Code && row.SubjectType == issue.SubjectType
+                            && row.SubjectId == latest.Scope && row.ArrInstance == "" && row.ClientInstance == "" && row.ResolvedAt == null
+                            && row.Impact == historicalImpact, ct)
+                        && issues.Pending?.Any(p => !p.Resolved && p.Report.Code == issue.Code && p.Report.SubjectId == latest.Scope
+                            && DiagnosticText.Safe(p.Report.Impact) != historicalImpact) != true)
+                        await issues.ResolveVerifiedAsync(issue, verificationStartedAt,
+                            "Reclassified historical pre-dispatch import rescue hold; no removal was attempted. Import evidence is tracked separately.", ct);
+                }
+                else if (latest.Run.Result == "success" || latest.Run.Failed > 0)
+                {
+                    if (latest.Run.Failed > 0) newFailures.Add(latest.Scope);
                     await Observe(issue, latest.Run.Failed > 0, ct);
+                }
                 // A verified successful run can also close records written by the former per-client reporter.
                 if (latest.Run.Result == "success")
                     foreach (var client in latest.Run.ClientInstanceIds)
@@ -631,6 +661,15 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         if (!validation.Ok)
             current.Add(new("config.validation", "system", "Configuration needs correction",
                 DiagnosticText.Safe(validation.Error), "Open Config and correct the indicated setting, then save and verify configuration activation.", Target: "config"));
+
+        foreach (var group in RemovalPolicyValidation.Find(config).GroupBy(issue => issue.Client, StringComparer.OrdinalIgnoreCase))
+        {
+            var entries = group.Select(issue => issue.Description).ToArray();
+            current.Add(new("config.removal-policy", "system", "Ordinary torrent removal limits cannot be met",
+                DiagnosticText.Safe(string.Join("; ", entries.Take(5)) + (entries.Length > 5 ? $" (+{entries.Length - 5} more scopes)" : "")),
+                "Set the required positive limits for the effective mode, or choose Never Remove. HnR rules are unchanged.",
+                ClientInstance: group.Key, Target: "config"));
+        }
 
         var clients = config.GetAllTorrentClients();
         var recycling = clients.Values.Any(c => !c.Disabled && c.Maintenance?.RecycleBin?.Enabled == true);
@@ -661,7 +700,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         {
             var persisted = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null
                 && (i.Code == "config.validation" || i.Code == "config.migration" || i.Code == "config.migration-action-required"
-                    || i.Code == "config.storage" || i.Code == "config.client")).ToListAsync(ct);
+                    || i.Code == "config.storage" || i.Code == "config.client" || i.Code == "config.removal-policy")).ToListAsync(ct);
             previous = previous.Concat(persisted.Select(i => new OperationalIssueReport(i.Code, i.Category, i.Title,
                 i.Impact, i.Remediation, i.ArrInstance, i.ClientInstance, i.SubjectType, i.SubjectId, i.Severity, i.Target)));
         }

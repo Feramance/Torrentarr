@@ -368,6 +368,79 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         (await _db.TorrentLibrary.SingleAsync(t => t.Id == 1)).QbitInstance.Should().Be("qBit-before");
     }
 
+    [Theory]
+    [InlineData(false, "QBIT-AFTER")]
+    [InlineData(true, "QBIT-BEFORE")]
+    public async Task TimerStateMovesOnlyOnSameEndpointRenames(bool changedEndpoint, string expectedOwner)
+    {
+        if (changedEndpoint) _after.QBitInstances["qBit-after"].Host = "different";
+        _db.TorrentTimers.Add(new()
+        {
+            Client = "QBIT-BEFORE",
+            Hash = "ABC",
+            AddedOn = 1,
+            Kind = "upload",
+            ObservedAtUtc = 100,
+            StartedAtUtc = 100,
+            ExpiresAtUtc = 200,
+            Evidence = "fixture"
+        });
+        _db.TorrentTimers.Add(new()
+        {
+            Client = "OTHER",
+            Hash = "ABC",
+            AddedOn = 1,
+            Kind = "upload",
+            ObservedAtUtc = 120,
+            StartedAtUtc = 120,
+            ExpiresAtUtc = 300,
+            Evidence = "other"
+        });
+        await _db.SaveChangesAsync();
+
+        await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+
+        var timer = await _db.TorrentTimers.AsNoTracking().SingleAsync(t => t.Evidence == "fixture");
+        (timer.Client, timer.StartedAtUtc, timer.ExpiresAtUtc).Should().Be((expectedOwner, 100L, 200L));
+        (await _db.TorrentTimers.AsNoTracking().SingleAsync(t => t.Client == "OTHER")).ExpiresAtUtc.Should().Be(300);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TimerRenameCollisionOrWriteFailureLeavesTheOriginalConfigAndTimers(bool collision)
+    {
+        var original = File.ReadAllText(ConfigPath);
+        _db.TorrentTimers.Add(new()
+        {
+            Client = "QBIT-BEFORE",
+            Hash = "ABC",
+            AddedOn = 1,
+            Kind = "upload",
+            ObservedAtUtc = 100,
+            StartedAtUtc = 100,
+            ExpiresAtUtc = 200,
+            Evidence = "fixture"
+        });
+        if (collision)
+            _db.TorrentTimers.Add(new() { Client = "QBIT-AFTER", Hash = "ABC", AddedOn = 1, Kind = "upload" });
+        else
+            await _db.Database.ExecuteSqlRawAsync("""
+                CREATE TRIGGER reject_timer_move BEFORE UPDATE ON torrentarr_timers
+                BEGIN SELECT RAISE(ABORT, 'fixture timer move failure'); END;
+                """);
+        await _db.SaveChangesAsync();
+
+        Func<Task> rename = () => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+        if (collision) await rename.Should().ThrowAsync<ArgumentException>();
+        else await rename.Should().ThrowAsync<Microsoft.Data.Sqlite.SqliteException>();
+
+        File.ReadAllText(ConfigPath).Should().Be(original);
+        File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
+        (await _db.TorrentLibrary.AsNoTracking().SingleAsync(t => t.Id == 1)).QbitInstance.Should().Be("qBit-before");
+        (await _db.TorrentTimers.AsNoTracking().SingleAsync(t => t.Evidence == "fixture")).Client.Should().Be("QBIT-BEFORE");
+    }
+
     [Fact]
     public void CanonicalDestinationCollision_IsRejected()
     {

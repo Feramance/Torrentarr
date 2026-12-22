@@ -9274,11 +9274,7 @@ export const CONFIG_SCHEMA = {
         "label": "Arr Error Codes To Blocklist",
         "kind": "tags",
         "default": [],
-        "comments": [
-          "Error messages shown my the Arr instance which should be considered failures.",
-          "This entry should be a list, leave it empty if you want to disable this error handling.",
-          "If enabled qBitrr will remove the failed files and tell the Arr instance the download failed"
-        ],
+        "comments": "Arr import rejection messages that trigger blocklisting and safe cleanup. Empty or omitted disables it. Radarr/Sonarr custom-format upgrade entries accept standard score details; other messages must match exactly.",
         "required": false,
         "secure": false,
         "uiExpose": true,

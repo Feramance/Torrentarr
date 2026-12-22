@@ -271,10 +271,17 @@ public sealed class OperationalIssueEndpointTests
             files = [];
             await Scan();
             await AssertIssue("active", 1, 1);
+            var unverified = await http.GetFromJsonAsync<JsonElement>("/web/issues?state=active&q=File%20filter%20inspection%20deferred");
+            unverified.GetProperty("total").GetInt32().Should().Be(1);
             files = excluded;
         }
         await Scan();
         await AssertIssue("active", 1, 2);
+        if (allowlist)
+        {
+            var verified = await http.GetFromJsonAsync<JsonElement>("/web/issues?state=active&q=File%20filter%20inspection%20deferred");
+            verified.GetProperty("total").GetInt32().Should().Be(0);
+        }
 
         files = [new() { Name = "episode.mkv" }];
         torrent.State = "downloading";

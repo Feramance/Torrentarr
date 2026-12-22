@@ -43,7 +43,6 @@ RefreshDownloadsTimer = 1
 # Error messages to automatically blacklist
 ArrErrorCodesToBlocklist = [
   "Not an upgrade for existing track file(s)",
-  "Not a preferred word upgrade for existing track file(s)",
   "Unable to determine if file is a sample"
 ]
 ```
@@ -181,7 +180,6 @@ Tells Lidarr to update its download queue, ensuring it stays in sync with qBitto
 ```toml
 ArrErrorCodesToBlocklist = [
   "Not an upgrade for existing track file(s)",
-  "Not a preferred word upgrade for existing track file(s)",
   "Unable to determine if file is a sample"
 ]
 ```
@@ -197,7 +195,6 @@ When Lidarr encounters these error messages during import, Torrentarr will:
 
 - `"Not an upgrade for existing track file(s)"` – Prevents re-downloading lower quality
 - `"Unable to determine if file is a sample"` – Blocks sample/fake files
-- `"Not a preferred word upgrade for existing track file(s)"` – Enforces preferred words
 
 **Disable error handling:**
 

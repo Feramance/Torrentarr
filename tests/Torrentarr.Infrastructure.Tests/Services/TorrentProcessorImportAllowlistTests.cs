@@ -425,6 +425,62 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         client.PriorityCalls.Should().Be(1);
     }
 
+    [Theory]
+    [InlineData("Movie/release.rar", "allowlist.hnr", "archive-only")]
+    [InlineData("Movie/.DS_Store", "allowlist.auxiliary-only", "only contains auxiliary files")]
+    public async Task RejectedContent_ReportsPreciseHoldAndNeverChangesProtectedPriorities(string path, string code, string detail)
+    {
+        var protection = new Mock<ISeedingService>();
+        var issues = new Mock<IOperationalIssueReporter>();
+        var client = new FileClient([TorrentFile(0, path)]);
+        var result = await ApplyAsync(CreateProcessor(protection.Object, issues: issues.Object),
+            Torrent("/downloads/Movie"), Config(false), client, completed: true);
+        Ready(result).Should().BeFalse();
+        Deleted(result).Should().BeFalse();
+        client.PriorityCalls.Should().Be(0);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.removal.RejectedByAllowlist"
+            && r.Evidence!.Removal!.Blockers.Any(b => b.Code == code && b.Reason.Contains(detail))),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task UnavailableSharedFilter_ReportsActionableHoldWithoutTouchingPriorities()
+    {
+        var issues = new Mock<IOperationalIssueReporter>();
+        var client = new FileClient([TorrentFile(0, "Movie/movie.mkv")]);
+        var config = Config(false);
+        config.Torrent.SharedFileFilters = ["not-loaded"];
+        Ready(await ApplyAsync(CreateProcessor(issues: issues.Object), Torrent("/downloads/Movie"), config, client, true)).Should().BeFalse();
+        client.PriorityCalls.Should().Be(0);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Evidence!.Removal!.Blockers
+            .Any(b => b.Code == "allowlist.shared-unavailable" && b.Remediation.Contains("next refresh"))),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RejectedContent_RefreshesFilesBeforeAuthorizingCleanup(bool eligibleFileAppears)
+    {
+        var torrent = Torrent("/downloads/Movie");
+        var client = new FileClient([TorrentFile(0, "Movie/release.rar")])
+        {
+            CurrentTorrent = torrent,
+            LatestFiles = [TorrentFile(0, eligibleFileAppears ? "Movie/release.mkv" : "Movie/release.rar")]
+        };
+        var protection = new Mock<ISeedingService>();
+        protection.Setup(s => s.HnrAllowsDeleteAsync(torrent, It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        protection.Setup(s => s.CanDeleteTorrentForIntentAsync(torrent, TorrentRemovalIntent.RejectedByAllowlist,
+            It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var deletion = new Mock<ISafeDeletionService>();
+        deletion.Setup(s => s.RemoveRejectedAllowlistTorrentAsync(torrent,
+            It.IsAny<Func<CancellationToken, Task<bool?>>>(), It.IsAny<CancellationToken>())).ReturnsAsync(new SafeDeletionResult(true, false, 1));
+        var result = await ApplyAsync(CreateProcessor(protection.Object, deletion: deletion.Object), torrent, Config(false), client, true);
+        Deleted(result).Should().Be(!eligibleFileAppears);
+        deletion.Verify(s => s.RemoveRejectedAllowlistTorrentAsync(torrent,
+            It.IsAny<Func<CancellationToken, Task<bool?>>>(), It.IsAny<CancellationToken>()), eligibleFileAppears ? Times.Never() : Times.Once());
+    }
+
     [Fact]
     public void SingleFileResolution_DoesNotSelectSiblingWithQbitFileName()
     {
@@ -596,6 +652,22 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         ((LogLevel)logger.Invocations.Last(i => i.Method.Name == "Log").Arguments[0]!).Should().Be(LogLevel.Warning);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    public async Task RemovalDiagnostic_NeverPersistsAnEmptyReason(string reason)
+    {
+        var issues = new Mock<IOperationalIssueReporter>();
+        var processor = CreateProcessor(issues: issues.Object);
+        var method = typeof(TorrentProcessor).GetMethod("LogRemovalBlocked", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        await (Task)method.Invoke(processor, [Torrent("/downloads/Movie"), TorrentRemovalIntent.RejectedByAllowlist,
+            reason, null, null])!;
+
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Impact.Contains("No removal decision was supplied")
+            && r.Evidence!.Removal!.Context!.Contains("wait for fresh inspection")), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     private TorrentProcessor CreateProcessor(
         ISeedingService? seeding = null,
         ITorrentCacheService? cache = null, ISafeDeletionService? deletion = null, ILogger<TorrentProcessor>? logger = null,
@@ -660,9 +732,16 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         public bool PriorityResult { get; init; } = true;
         public Exception? PriorityException { get; init; }
         public int PriorityCalls { get; private set; }
+        public List<TorrentFile>? LatestFiles { get; init; }
+        public TorrentInfo? CurrentTorrent { get; init; }
+        private int _fileReads;
 
         public override Task<List<TorrentFile>> GetTorrentFilesAsync(string hash, CancellationToken ct = default) =>
-            Task.FromResult(files);
+            Task.FromResult(_fileReads++ > 0 && LatestFiles != null ? LatestFiles : files);
+
+        public override Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null,
+            CancellationToken cancellationToken = default) =>
+            Task.FromResult<List<TorrentInfo>>(CurrentTorrent == null ? [] : [CurrentTorrent]);
 
         public override Task<bool> SetFilePriorityAsync(string hash, int[] fileIds, int priority, CancellationToken ct = default)
         {

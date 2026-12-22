@@ -42,6 +42,7 @@ public class TorrentarrDbContext : DbContext
     public DbSet<OperationalIssue> OperationalIssues { get; set; }
     public DbSet<OperationalRepairAttempt> OperationalRepairAttempts { get; set; }
     public DbSet<IssueAlertEvent> IssueAlertEvents { get; set; }
+    public DbSet<TorrentTimer> TorrentTimers { get; set; }
     public DbSet<RetirementUploadObservation> RetirementUploads { get; set; }
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
@@ -53,6 +54,7 @@ public class TorrentarrDbContext : DbContext
         modelBuilder.Entity<WorkerHistoryEvent>().HasIndex(e => new { e.Instance, e.Loop, e.Id }).HasDatabaseName("IX_history_loop");
         modelBuilder.Entity<WorkerHistoryEvent>().HasIndex(e => new { e.Type, e.Id }).HasDatabaseName("IX_history_type");
         modelBuilder.Entity<WorkerHistoryEvent>().HasIndex(e => e.Timestamp).HasDatabaseName("IX_history_timestamp");
+        modelBuilder.Entity<TorrentTimer>().HasKey(t => new { t.Client, t.Hash, t.AddedOn, t.Kind });
         modelBuilder.Entity<RetirementUploadObservation>().HasKey(o => new { o.Client, o.Hash });
         modelBuilder.Entity<IssueAlertEvent>().HasIndex(e => new { e.IssueId, e.OpenedAt, e.State }).IsUnique();
         modelBuilder.Entity<ArrActivitySample>().HasKey(s => new { s.Instance, s.Minute });

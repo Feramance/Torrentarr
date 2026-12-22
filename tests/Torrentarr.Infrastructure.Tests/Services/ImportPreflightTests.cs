@@ -42,6 +42,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     private int _previewReads;
     private Action? _afterPost;
     private bool _changePreviewOnRefresh;
+    private string? _failedGetRoute;
     private string _apiVersion = "v3";
     private const string Type = "sonarr";
 
@@ -1288,6 +1289,129 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         _posts.Should().BeEmpty();
     }
 
+    [Theory]
+    [InlineData("verified", true)]
+    [InlineData("same-hash-sibling", false)]
+    [InlineData("wrong-route", false)]
+    [InlineData("matching-basename-only", false)]
+    [InlineData("no-mapping", false)]
+    [InlineData("mapping-error", false)]
+    [InlineData("ambiguous-mapping", false)]
+    [InlineData("anonymous-mapped-output", false)]
+    [InlineData("active-command", false)]
+    public async Task BlockedImportAcceptsOnlyAnExactSourceFromVerifiedArrRemoteMapping(string scenario, bool expected)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        _preview.Clear();
+        await Service().TriggerImportAsync(_torrent, "media");
+        Receipt().State.Should().Be("blocked");
+        Receipt().Files.Single().OwnedPath.Should().Be("/downloads/Pack/episode.mkv");
+        Receipt().Files.Single().PayloadStamp.Should().NotBeEmpty();
+
+        AddDownloadClientRoute("Torrent client", scenario == "wrong-route" ? "other" : "fixture", scenario == "same-hash-sibling");
+        _queueClear = true;
+        var mapping = new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack", ["localPath"] = "/arr/library/other-mount" };
+        if (scenario != "no-mapping")
+            _resources["remotepathmapping"] = new JArray(
+                new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads", ["localPath"] = "/arr/unrelated" }, mapping);
+        if (scenario == "ambiguous-mapping")
+            ((JArray)_resources["remotepathmapping"]).Add(mapping.DeepClone());
+        if (scenario == "mapping-error") _failedGetRoute = "remotepathmapping";
+        if (scenario == "anonymous-mapped-output")
+        {
+            var anonymous = QueueRow(88, "/arr/library/other-mount");
+            anonymous["downloadId"] = JValue.CreateNull();
+            _queueRows = [anonymous];
+        }
+        if (scenario == "active-command")
+            _commands = [new JObject { ["id"] = 42, ["status"] = "started",
+                ["body"] = new JObject { ["name"] = "ManualImport", ["downloadId"] = _torrent.Hash } }];
+        var imported = ImportEvent(1, "episode.mkv");
+        imported["data"]!["droppedPath"] = scenario == "matching-basename-only"
+            ? "/arr/library/other-mount/unrelated/episode.mkv" : "/arr/library/other-mount/episode.mkv";
+        _history = [imported];
+
+        using var restarted = OpenDb();
+        var issues = new Mock<IOperationalIssueReporter>();
+        var verification = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object,
+            restarted, issues: issues.Object, clock: _clock);
+        (await verification.IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(expected);
+        Receipt().State.Should().Be(expected ? "confirmed" : "blocked");
+        _posts.Should().BeEmpty();
+        issues.Verify(reporter => reporter.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.preflight"),
+            It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData("clear")]
+    [InlineData("active-command")]
+    [InlineData("anonymous-row")]
+    [InlineData("changed-mapping")]
+    [InlineData("same-hash-copy")]
+    public async Task ConfirmedMappedHistoryDoesNotAuthorizeEarlierPayloadAcrossFreshUncertainty(string changed)
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        _preview.Clear();
+        await Service().TriggerImportAsync(_torrent, "media");
+        AddDownloadClientRoute("Torrent client", "fixture");
+        _queueClear = true;
+        var mapping = new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads/Pack", ["localPath"] = "/arr/mapped" };
+        _resources["remotepathmapping"] = new JArray(mapping);
+        var imported = ImportEvent(1, "episode.mkv");
+        imported["data"]!["droppedPath"] = "/arr/mapped/episode.mkv";
+        _history = [imported];
+
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        Receipt().Files.Single().MappedHistorySource!.DroppedPath.Should().Be("/arr/mapped/episode.mkv");
+        using var restarted = OpenDb();
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object, _config, _torrent,
+            default, registry: _registry.Object)).Should().BeTrue();
+
+        if (changed == "active-command")
+            _commands = [new JObject { ["id"] = 42, ["status"] = "started",
+                ["body"] = new JObject { ["name"] = "ManualImport", ["downloadId"] = _torrent.Hash } }];
+        else if (changed == "anonymous-row")
+        {
+            var anonymous = QueueRow(88, "/arr/mapped");
+            anonymous["downloadId"] = JValue.CreateNull();
+            _queueRows = [anonymous];
+        }
+        else if (changed == "changed-mapping") mapping["localPath"] = "/arr/no-longer-matching";
+        else if (changed == "same-hash-copy") AddDownloadClientRoute("Torrent client", "fixture", sameHashCopy: true);
+
+        var clear = changed == "clear";
+        (await Service(restarted).IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().Be(clear);
+        (await Service(restarted).TryRescueImportAsync(_torrent, "media")).Should().Be(clear ? ImportRescueOutcome.Confirmed : ImportRescueOutcome.Pending);
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(restarted, _client.Object, _config, _torrent,
+            default, registry: _registry.Object)).Should().Be(clear);
+        _client.Setup(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+        (await TorrentStateCommands.DeleteRecordAsync(restarted, _client.Object, _config, _torrent,
+            TorrentStateCommands.Delete, default, _registry.Object)).Should().Be(clear);
+        _client.Verify(client => client.DeleteTorrentsAsync(It.Is<List<string>>(hashes => hashes.SequenceEqual(new[] { _torrent.Hash })),
+            false, It.IsAny<CancellationToken>()), clear ? Times.Once() : Times.Never());
+        _posts.Should().BeEmpty();
+    }
+
+    [Fact]
+    public async Task ImportEvidenceFailureReportsTheEndpointWithoutQueryValues()
+    {
+        AddEpisode("episode.mkv", [1], 1000);
+        _failedGetRoute = "manualimport";
+        var issues = new Mock<IOperationalIssueReporter>();
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object,
+            _db, issues: issues.Object, clock: _clock);
+
+        var result = await service.TriggerImportAsync(_torrent, "media");
+
+        result.Success.Should().BeFalse();
+        _posts.Should().BeEmpty();
+        issues.Verify(reporter => reporter.ReportAsync(It.Is<OperationalIssueReport>(issue =>
+            issue.Code == "import.preflight" && issue.Evidence != null
+            && issue.Evidence.Failure != null && issue.Evidence.Failure.Operation == "GET api/v3/manualimport"),
+            It.IsAny<CancellationToken>()), Times.AtLeastOnce());
+    }
+
     [Fact]
     public async Task InventoryRecoveryFencesHistoryEvenWhenPreviewOmitsTheFirstVerifiedPayload()
     {
@@ -1466,7 +1590,12 @@ public sealed class ImportPreflightTests : IAsyncDisposable
                 var route = context.Request.Url!.AbsolutePath.Split('/', 4).Last();
                 _reads.Enqueue(route);
                 JToken response;
-                if (route == "system/status") response = new JObject { ["version"] = _apiVersion == "v5" ? "5.0.0" : "4.0.0" };
+                if (_failedGetRoute != null && route == _failedGetRoute && context.Request.HttpMethod == "GET")
+                {
+                    context.Response.StatusCode = 500;
+                    response = new JObject { ["message"] = "Fixture internal error." };
+                }
+                else if (route == "system/status") response = new JObject { ["version"] = _apiVersion == "v5" ? "5.0.0" : "4.0.0" };
                 else if (route == "queue") response = new JObject
                 {
                     ["page"] = 1,

@@ -152,6 +152,26 @@ public static class MaintenanceRecovery
         transaction.Commit();
     }
 
+    internal static string DescribeRecovery(RecoveryIncident state, ErrorRecoveryConfig cfg, DateTimeOffset now)
+    {
+        if (state.HealthySince is { } healthy)
+            return $"Fresh healthy observations are clearing the incident. Earliest reset: {healthy.AddMinutes(cfg.HealthyResetMinutes):O}; gaps or a renewed error restart the grace period.";
+        if (state.Stage is "requested" or "checking")
+        {
+            var deadline = state.RequestExpiresAt ?? state.RequestedAt?.AddMinutes(cfg.RecheckTimeoutMinutes);
+            return $"Recheck completion is not yet verified (stage={state.Stage}, deadline={deadline:O}). Wait for observed completion; do not dispatch another recheck.";
+        }
+        if (state.Stage == "unconfirmed")
+            return "No recheck completion was observed before its timeout. A rapid check may have finished between scans; retain the torrent until fresh healthy evidence or verified recovery, and inspect the client if the error persists.";
+        if (state.Stage == "recurring" && state.FailureSince is { } failed && cfg.Outcome == "recycle")
+            return $"Error recurred after observed completion. Earliest cleanup reevaluation: {failed.AddMinutes(cfg.SustainedFailureMinutes):O}; fresh protection and file evidence remain required.";
+        if (state.Attempts >= cfg.MaxRepairAttempts)
+            return "Configured repair attempt limit reached; keep the torrent for inspection until verified recovery or a configuration change.";
+        if (state.RequestedAt is { } requested && requested.AddMinutes(cfg.RetryMinutes) > now)
+            return $"Waiting for the configured recheck retry interval until {requested.AddMinutes(cfg.RetryMinutes):O}.";
+        return state.Reason.Length > 0 ? state.Reason : "Wait for the next eligible recovery scan; unresolved recovery never authorizes removal.";
+    }
+
     public static bool CanRecycle(RecoveryIncident state, ErrorRecoveryConfig cfg, DateTimeOffset now)
         => state.Stage == "recurring" && state.CompletedAt.HasValue && state.FailureSince.HasValue
             && now - state.FailureSince >= TimeSpan.FromMinutes(cfg.SustainedFailureMinutes)
@@ -175,35 +195,49 @@ public static class MaintenanceRecovery
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:" + kind);
         if ((await client.GetTorrentsAsync(cancellationToken: ct)).Any(t => t.State.Contains("checking", StringComparison.OrdinalIgnoreCase)))
             return new(false, true, 0, "Another recheck is active on this client; retry after it completes.", Deferred: true);
-        string? previousClaim;
-        string claimed;
-        using (var transaction = db.Database.BeginTransaction())
+        // Retry only the local admission transaction, never the remote recheck.
+        (string? Previous, string? Claim, SafeDeletionResult? Deferred) claim;
+        try
         {
-            previousClaim = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
-                .Select(row => row.Data).SingleOrDefaultAsync(ct);
-            var state = previousClaim == null ? new RecoveryIncident() : ReadIncident(JsonConvert.DeserializeObject<RecoveryIncident>(previousClaim)
-                ?? throw new InvalidDataException("Invalid maintenance state; refusing to discard protection evidence."), torrent);
-            var prefix = torrent.ClientInstanceId.ToUpperInvariant() + "|";
-            var active = db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix) && s.Key.Contains("|recovery:") && s.Key != key).ToList()
-                .Select(s => Newtonsoft.Json.JsonConvert.DeserializeObject<RecoveryIncident>(s.Data))
-                .Any(s => s is { Stage: "requested" or "checking", CompletedAt: null, RequestedAt: not null }
-                    && DateTimeOffset.UtcNow < (s.RequestExpiresAt ?? s.RequestedAt.Value.AddHours(1)));
-            if (active || TorrentStateCommands.PendingCommand(db, torrent) != null
-                || state.Stage is "requested" or "checking" or "unconfirmed")
-                return new(false, true, 0, "Recheck deferred: a recovery claim is active or its outcome is unconfirmed.", Deferred: true);
-            if (!client.Capabilities.Recheck)
-                return new(false, true, 0, "Recheck deferred: this client does not support rechecks.", Deferred: true);
-            if (state.Attempts >= cfg.MaxRepairAttempts)
-                return new(false, true, 0, "Recheck deferred: the repair attempt limit has been reached; keep the torrent for inspection.", Deferred: true);
-            if (state.RequestedAt is { } previous && DateTimeOffset.UtcNow - previous < TimeSpan.FromMinutes(cfg.RetryMinutes))
-                return new(false, true, 0, "Recheck deferred: waiting for the configured retry interval.", Deferred: true);
-            // A durable claim prevents workers and maintenance from submitting the same check.
-            state.AddedOn = torrent.AddedOn;
-            state.CheckingAt = null; state.CompletedAt = null; state.FailureSince = null; state.HealthySince = null;
-            state.Attempts++; state.RequestedAt = DateTimeOffset.UtcNow; state.RequestExpiresAt = DateTimeOffset.UtcNow.AddMinutes(cfg.RecheckTimeoutMinutes); state.TorrentName = torrent.Name; state.Stage = "requested";
-            claimed = JsonConvert.SerializeObject(state);
-            MaintenancePersistence.Write(db, key, state); transaction.Commit();
+            claim = await SqliteWriteRetry.RunAsync(db, "claim recovery recheck", async token =>
+            {
+                using var transaction = db.Database.BeginTransaction();
+                var previousClaim = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
+                    .Select(row => row.Data).SingleOrDefaultAsync(token);
+                (string? Previous, string? Claim, SafeDeletionResult? Deferred) Hold(string reason)
+                    => (previousClaim, null, new(false, true, 0, reason, Deferred: true));
+                var state = previousClaim == null ? new RecoveryIncident() : ReadIncident(JsonConvert.DeserializeObject<RecoveryIncident>(previousClaim)
+                    ?? throw new InvalidDataException("Invalid maintenance state; refusing to discard protection evidence."), torrent);
+                var prefix = torrent.ClientInstanceId.ToUpperInvariant() + "|";
+                var active = db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix) && s.Key.Contains("|recovery:") && s.Key != key).ToList()
+                    .Select(s => Newtonsoft.Json.JsonConvert.DeserializeObject<RecoveryIncident>(s.Data))
+                    .Any(s => s is { Stage: "requested" or "checking", CompletedAt: null, RequestedAt: not null }
+                        && DateTimeOffset.UtcNow < (s.RequestExpiresAt ?? s.RequestedAt.Value.AddHours(1)));
+                if (active || TorrentStateCommands.PendingCommand(db, torrent) != null
+                    || state.Stage is "requested" or "checking" or "unconfirmed")
+                    return Hold("Recheck deferred: a recovery claim is active or its outcome is unconfirmed.");
+                if (!client.Capabilities.Recheck)
+                    return Hold("Recheck deferred: this client does not support rechecks.");
+                if (state.Attempts >= cfg.MaxRepairAttempts)
+                    return Hold("Recheck deferred: the repair attempt limit has been reached; keep the torrent for inspection.");
+                if (state.RequestedAt is { } previous && DateTimeOffset.UtcNow - previous < TimeSpan.FromMinutes(cfg.RetryMinutes))
+                    return Hold("Recheck deferred: waiting for the configured retry interval.");
+                // A durable claim prevents workers and maintenance from submitting the same check.
+                state.AddedOn = torrent.AddedOn;
+                state.CheckingAt = null; state.CompletedAt = null; state.FailureSince = null; state.HealthySince = null;
+                state.Attempts++; state.RequestedAt = DateTimeOffset.UtcNow; state.RequestExpiresAt = DateTimeOffset.UtcNow.AddMinutes(cfg.RecheckTimeoutMinutes); state.TorrentName = torrent.Name; state.Stage = "requested";
+                var claimed = JsonConvert.SerializeObject(state);
+                MaintenancePersistence.Write(db, key, state); transaction.Commit();
+                return (Previous: previousClaim, Claim: (string?)claimed, Deferred: (SafeDeletionResult?)null);
+            }, ct);
         }
+        catch (SqliteWriteBusyException)
+        {
+            return new(false, true, 0, "Recheck deferred: SQLite remained busy before dispatch. Retry on the next recovery scan.", Deferred: true);
+        }
+        if (claim.Deferred != null) return claim.Deferred;
+        var previousClaim = claim.Previous;
+        var claimed = claim.Claim!;
         using var failureObservation = FailureObservation.Begin();
         bool accepted;
         try { accepted = await client.RecheckTorrentsAsync([torrent.Hash], ct); }

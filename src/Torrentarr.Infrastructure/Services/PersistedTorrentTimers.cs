@@ -1,0 +1,120 @@
+using Microsoft.EntityFrameworkCore;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Models;
+using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
+
+namespace Torrentarr.Infrastructure.Services;
+
+internal static class PersistedTorrentTimers
+{
+    internal const string Download = "download";
+    internal const string MetadataObservation = "metadata-observation";
+    internal const string DownloadObservation = "download-observation";
+    internal const string Upload = "upload";
+    internal const string LegacyUpload = "legacy-upload";
+
+    internal static string Evidence(TorrentClientInstanceConfig? cfg, TorrentInfo torrent, params object?[] values)
+        => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+            new { Host = cfg?.Host, Port = cfg?.Port, Type = cfg?.Type, torrent.SavePath, torrent.ContentPath, Values = values })));
+
+    internal static bool IsFresh(TorrentInfo torrent, long now, int scanInterval)
+        => torrent.ObservedAtUnixSeconds > 0 && torrent.ObservedAtUnixSeconds <= now
+            && now - torrent.ObservedAtUnixSeconds <= 2L * scanInterval;
+
+    internal static TorrentTimer? Observe(TorrentarrDbContext db, TorrentInfo torrent, string kind, string evidence,
+        long observedAt, long start, long duration, long resetBefore = 0)
+    {
+        if (torrent.AddedOn <= 0 || torrent.AddedOn > observedAt || start <= 0 || start > observedAt
+            || duration < 0 || string.IsNullOrEmpty(torrent.Hash) || string.IsNullOrEmpty(torrent.ClientInstanceId))
+            return null;
+        var client = torrent.ClientInstanceId.ToUpperInvariant();
+        var hash = torrent.Hash.ToUpperInvariant();
+        var category = CategoryPathHelper.NormalizeCategory(torrent.Category);
+        var expires = start + duration;
+        // A single short write preserves the original start across restarts and recalculates expiry
+        // only from the current duration. An older scanner cannot overwrite newer observations.
+        var row = WithShortTimeout(db, () =>
+        {
+            db.Database.ExecuteSqlInterpolated($"""
+                INSERT INTO torrentarr_timers (Client, Hash, AddedOn, Kind, Category, Evidence, ObservedAtUtc, StartedAtUtc, ExpiresAtUtc)
+                VALUES ({client}, {hash}, {torrent.AddedOn}, {kind}, {category}, {evidence}, {observedAt}, {start}, {expires})
+                ON CONFLICT (Client, Hash, AddedOn, Kind) DO UPDATE SET
+                    StartedAtUtc = CASE WHEN Category = excluded.Category AND Evidence = excluded.Evidence
+                        AND StartedAtUtc >= {resetBefore} AND StartedAtUtc <= excluded.ObservedAtUtc
+                        THEN StartedAtUtc ELSE excluded.StartedAtUtc END,
+                    ExpiresAtUtc = CASE WHEN Category = excluded.Category AND Evidence = excluded.Evidence
+                        AND StartedAtUtc >= {resetBefore} AND StartedAtUtc <= excluded.ObservedAtUtc
+                        THEN StartedAtUtc + {duration} ELSE excluded.ExpiresAtUtc END,
+                    Category = excluded.Category, Evidence = excluded.Evidence, ObservedAtUtc = excluded.ObservedAtUtc
+                WHERE excluded.ObservedAtUtc >= ObservedAtUtc
+                """);
+            return db.TorrentTimers.AsNoTracking().SingleOrDefault(t => t.Client == client && t.Hash == hash
+                && t.AddedOn == torrent.AddedOn && t.Kind == kind);
+        });
+        return row != null && row.ObservedAtUtc == observedAt && row.Evidence == evidence && row.Category == category
+            ? row : null;
+    }
+
+    internal static void Forget(TorrentarrDbContext db, TorrentInfo torrent, long observedAt, params string[] kinds)
+    {
+        if (!db.Database.IsSqlite()) return;
+        var client = torrent.ClientInstanceId.ToUpperInvariant();
+        var hash = torrent.Hash.ToUpperInvariant();
+        var query = db.TorrentTimers.Where(t => t.Client == client && t.Hash == hash && t.AddedOn == torrent.AddedOn
+            && t.ObservedAtUtc <= observedAt);
+        if (kinds.Length != 0) query = query.Where(t => kinds.Contains(t.Kind));
+        WithShortTimeout(db, () => query.ExecuteDelete());
+    }
+
+    internal static async Task ForgetMissingAsync(TorrentarrDbContext db, string clientId, string? category,
+        IReadOnlyList<TorrentInfo> inventory, long observedAt, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlite()) return;
+        var client = clientId.ToUpperInvariant();
+        var query = db.TorrentTimers.Where(t => t.Client == client && t.ObservedAtUtc <= observedAt);
+        if (category != null)
+        {
+            var normalized = CategoryPathHelper.NormalizeCategory(category);
+            query = query.Where(t => t.Category == normalized);
+        }
+        var active = inventory.GroupBy(t => (t.Hash.ToUpperInvariant(), t.AddedOn))
+            .ToDictionary(g => g.Key, g => g.First());
+        try
+        {
+            await SqliteWriteRetry.RunAsync(db, "prune expired torrent timers", async token =>
+            {
+                var expired = (await query.AsNoTracking().ToListAsync(token))
+                    .Where(t => !active.TryGetValue((t.Hash, t.AddedOn), out var item) || t.Kind switch
+                    {
+                        Upload => !StalledUploadTracker.CanObserveDisconnected(item, item.State),
+                        LegacyUpload => !SeedingService.IsStalledUploadState(item.State),
+                        MetadataObservation => !DownloadStallTracker.IsMetadata(item),
+                        DownloadObservation => DownloadStallTracker.IsMetadata(item),
+                        _ => false
+                    }).ToArray();
+                foreach (var t in expired)
+                    await query.Where(r => r.Hash == t.Hash && r.AddedOn == t.AddedOn && r.Kind == t.Kind
+                        && r.ObservedAtUtc == t.ObservedAtUtc).ExecuteDeleteAsync(token);
+                return expired.Length;
+            }, ct);
+        }
+        catch (SqliteWriteBusyException)
+        {
+            // A successful client read is still authoritative. A failed cleanup can retry next scan.
+        }
+    }
+
+    private static T WithShortTimeout<T>(TorrentarrDbContext db, Func<T> operation)
+    {
+        var previous = db.Database.GetCommandTimeout();
+        try
+        {
+            db.Database.SetCommandTimeout(1);
+            return operation();
+        }
+        finally { db.Database.SetCommandTimeout(previous); }
+    }
+}

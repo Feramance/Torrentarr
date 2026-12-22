@@ -52,6 +52,14 @@ public static class ManualSqliteMigrations
         db.Database.ExecuteSqlRaw("CREATE UNIQUE INDEX IF NOT EXISTS IX_torrentarr_operational_repair_attempts_IssueId_StartedAt_Outcome ON torrentarr_operational_repair_attempts(IssueId, StartedAt, Outcome)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_operational_repair_attempts_FinishedAt ON torrentarr_operational_repair_attempts(FinishedAt)");
         ApplyIssueAlertTriggers(db);
+        CreateTableIfMissing(db, "torrentarr_timers", """
+            CREATE TABLE IF NOT EXISTS torrentarr_timers (
+                Client TEXT NOT NULL, Hash TEXT NOT NULL, AddedOn INTEGER NOT NULL,
+                Kind TEXT NOT NULL, Category TEXT NOT NULL, Evidence TEXT NOT NULL,
+                ObservedAtUtc INTEGER NOT NULL, StartedAtUtc INTEGER NOT NULL, ExpiresAtUtc INTEGER NOT NULL,
+                PRIMARY KEY (Client, Hash, AddedOn, Kind)
+            );
+            """);
         CreateTableIfMissing(db, "torrentarr_retirement_upload", """
             CREATE TABLE IF NOT EXISTS torrentarr_retirement_upload (
                 Client TEXT NOT NULL, Hash TEXT NOT NULL, Identity TEXT NOT NULL, Category TEXT NOT NULL,

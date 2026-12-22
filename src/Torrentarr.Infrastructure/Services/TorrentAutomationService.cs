@@ -154,7 +154,9 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 Attempts = s.State.Attempts,
                 FailureSince = s.State.FailureSince,
                 Operation = MaintenanceOperation.ErrorRecovery,
-                Reason = s.State.Reason.Length > 0 ? s.State.Reason : "Keep and report. Unresolved recovery never authorizes removal."
+                Reason = MaintenanceRecovery.DescribeRecovery(s.State,
+                    _config.GetTorrentClient(s.Parts[0])?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig(), Clock.GetUtcNow())
+                    + $" Last observation: {s.State.LastObserved:O}."
             }).ToList();
         var trackerIssues = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|tracker-issue")).ToList()
             .Select(s => Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentAutomationIssue>(s.Data) ?? throw new InvalidDataException("Invalid tracker issue evidence."))
@@ -239,6 +241,9 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 var full = _nextFullInspection.GetValueOrDefault(id) <= Clock.GetUtcNow();
                 var inspectionCt = inspection.Token;
                 var torrents = inventory = await client.GetTorrentsAsync(cancellationToken: inspectionCt);
+                var observedAt = Clock.GetUtcNow().ToUnixTimeSeconds();
+                foreach (var torrent in torrents) torrent.ObservedAtUnixSeconds = observedAt;
+                await PersistedTorrentTimers.ForgetMissingAsync(db, id, null, torrents, observedAt, inspectionCt);
                 _lastInventory[id] = new(inspectionStarted, _config.Revision, client, torrents.DistinctBy(t => t.Hash, StringComparer.OrdinalIgnoreCase)
                     .ToDictionary(t => t.Hash, t => new InventoryEntry(t.Hash, t.AddedOn, t.Name, t.Category, t.State, t.Tags), StringComparer.OrdinalIgnoreCase));
                 var excluded = torrents.Where(t => t.IsAutomationExcluded()).Select(t => t.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);

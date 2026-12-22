@@ -64,6 +64,9 @@ public static class ConfigSchemaBuilder
                 .Select(field => field.key == "Torrent.ReSearchStalled" ? RuntimeField(field) with
                 {
                     comments = "Blocklist the stalled release in Arr during grace, keeping the torrent in the client. Replacement searches require ReSearch."
+                } : field.key == "ArrErrorCodesToBlocklist" ? field with
+                {
+                    comments = "Arr import rejection messages that trigger blocklisting and safe cleanup. Empty or omitted disables it. Radarr/Sonarr custom-format upgrade entries accept standard score details; other messages must match exactly."
                 } : field),
                 RuntimeField(Field("EntrySearch.RecentGrabCooldownMinutes", "number", "Recent grab cooldown (minutes)", 0, minimum: 0)) with
                 { section = "Arr", description = "Defer proactive searches for items grabbed recently according to Arr history. Zero disables the cooldown." },

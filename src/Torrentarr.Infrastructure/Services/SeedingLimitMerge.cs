@@ -1,4 +1,5 @@
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Models;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -20,6 +21,17 @@ public static class SeedingLimitMerge
         if (categorySeeding.RemoveTorrent == -1 || arrSeedingMode?.RemoveTorrent == -1 || tracker?.RemoveTorrent == -1)
             result.RemoveTorrent = -1;
         return result;
+    }
+
+    internal static List<TrackerConfig> EffectiveTrackers(TorrentarrConfig config, TorrentInfo torrent)
+    {
+        var integration = config.ArrInstances.FirstOrDefault(pair => CategoryOwnershipHelper.ArrOwnsTorrent(config, pair.Value, torrent));
+        var overrides = integration.Value == null ? [] : TrackerRules.ForIntegration(config, integration.Key, integration.Value);
+        var merged = new Dictionary<string, TrackerConfig>(StringComparer.OrdinalIgnoreCase);
+        foreach (var tracker in overrides.OrderByDescending(rule => rule.Priority)
+                     .Concat(TrackerRules.ForClient(config, torrent.ClientInstanceId).OrderByDescending(rule => rule.Priority)))
+            merged.TryAdd(TrackerRules.Host(tracker.Uri), tracker);
+        return merged.Values.ToList();
     }
 
     /// <summary>Tracker MaxETA of -1/unset keeps the Arr Torrent.MaximumETA when that is positive.</summary>

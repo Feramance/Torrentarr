@@ -1089,7 +1089,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (SafeDeletionService.OrphanPathIsOwned(inventory.LocalPathReferences.Keys, normalized,
                 includeDescendants: true))
                 return "File is no longer orphaned.";
-            if (!MaintenanceRequirements.Enabled(MaintenanceOperation.OrphanScan, cfg.Maintenance) || !(action.Kind == MaintenanceActionKind.DeleteEmptyOrphanDirectory ? Directory.Exists(normalized) : File.Exists(normalized)) || SafeDeletionService.IsAutomationStorage(normalized, _config, _paths) || _deletion.GetRecoveryPaths().Any(p => _paths.IsSafeDescendant(normalized, p))
+            if (!MaintenanceRequirements.Enabled(MaintenanceOperation.OrphanScan, cfg.Maintenance) || !(action.Kind == MaintenanceActionKind.DeleteEmptyOrphanDirectory ? Directory.Exists(normalized) : File.Exists(normalized)) || SafeDeletionService.IsAutomationStorage(normalized, _config, _paths) || SafeDeletionService.OrphanPathIsReserved(_deletion.GetRecoveryPaths(), normalized, action.Kind == MaintenanceActionKind.DeleteEmptyOrphanDirectory)
                 || action.Kind != MaintenanceActionKind.DeleteEmptyOrphanDirectory && File.GetLastWriteTimeUtc(normalized) > DateTime.UtcNow.AddMinutes(-cfg.Maintenance.Orphans.MinimumAgeMinutes))
                 return "Orphan eligibility changed after preview.";
             var mapping = cfg.Maintenance.PathMappings.FirstOrDefault(m => cfg.Maintenance.Orphans.ScanRoots.Contains(m.LocalPath) && _paths.IsSafeDescendant(normalized, m.LocalPath));
@@ -1214,7 +1214,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (!inspectedPaths.Add(Path.GetFullPath(file))) continue;
             if (result != null) result.Examined++;
             if (_paths.ValidateLocalPath(file, mapping.LocalPath, requireFile: true) != null) throw new IOException("Orphan file is inaccessible or unsafe.");
-            if (SafeDeletionService.IsAutomationStorage(file, _config, _paths) || recoveryPaths.Any(p => _paths.IsSafeDescendant(file, p))) continue;
+            if (SafeDeletionService.IsAutomationStorage(file, _config, _paths) || SafeDeletionService.OrphanPathIsReserved(recoveryPaths, file)) continue;
             var recycleRoot = cfg.Maintenance.RecycleBin.Path;
             if (string.IsNullOrWhiteSpace(recycleRoot) && cfg.Maintenance.PathMappings.Count > 0)
                 recycleRoot = Path.Combine(cfg.Maintenance.PathMappings[0].LocalPath, ".torrentarr-recycle");
@@ -1249,7 +1249,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (cfg.Maintenance.PathMappings.Any(m => Path.TrimEndingDirectorySeparator(Path.GetFullPath(m.LocalPath)).Equals(
                     Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                 || _paths.ValidateLocalPath(directory, root) != null || SafeDeletionService.IsAutomationStorage(directory, _config, _paths)
-                || recoveryPaths.Any(p => _paths.IsSafeDescendant(directory, p))
+                || SafeDeletionService.OrphanPathIsReserved(recoveryPaths, directory, directory: true)
                 || referenced.Contains(SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(directory)))
                 || cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, Path.GetRelativePath(root, directory), OperatingSystem.IsWindows()))
                 || Directory.EnumerateFileSystemEntries(directory).Any(p => !plannedPaths.Contains(Path.GetFullPath(p)))) continue;
@@ -1392,8 +1392,12 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     || !MaintenanceRecovery.RegistrationConfirmed(state, cfg.Maintenance.ErrorRecovery, now)
                     || MaintenanceRecovery.BlocksAutomaticRemoval(db, torrent, cfg.Maintenance.ErrorRecovery)) continue;
 
-            var allowed = seeding.HnrAllowsDelete(torrent, item.Trackers);
-            if (allowed) trackerCounts[host] = trackerCounts.GetValueOrDefault(host) + 1;
+            var blocker = park || cfg.Maintenance.PathMappings.Count > 0
+                ? null : "Configure explicit Maintenance.PathMappings to reserve retained files before removing the torrent record.";
+            if (blocker == null && !park && ImportRescueReceipt.BlocksRemoval(db, torrent, TorrentRemovalIntent.SeedingLimit))
+                blocker = "Import rescue is awaiting reconciliation; keep the torrent and its files until fresh import evidence is available.";
+            if (blocker == null && !seeding.HnrAllowsDelete(torrent, item.Trackers)) blocker = ProtectionEvidence(seeding, item);
+            if (blocker == null) trackerCounts[host] = trackerCounts.GetValueOrDefault(host) + 1;
             yield return new()
             {
                 Kind = park ? MaintenanceActionKind.ParkTorrent : MaintenanceActionKind.RemoveUnregisteredEntry,
@@ -1403,7 +1407,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 Reason = park ? "Park the incomplete torrent after a confirmed tracker rejection. Keep its files."
                     : "Remove the torrent entry after a sustained tracker registration rejection. Keep its files.",
                 Destructive = !park,
-                BlockedReason = allowed ? null : ProtectionEvidence(seeding, item),
+                BlockedReason = blocker,
                 Arguments = new()
                 {
                     ["tracker"] = host,

@@ -1,5 +1,6 @@
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Infrastructure.ApiClients.Arr;
@@ -2034,7 +2035,7 @@ public class ArrSyncService
     /// <summary>
     /// Scan freshly-synced queue items for entries matching ArrErrorCodesToBlocklist
     /// (qBitrr: status==completed, trackedDownloadStatus==warning, trackedDownloadState==importPending,
-    /// exact message match) and blocklist+delete them, including listed files.
+    /// exact message match except recognized custom-format upgrade variants) and blocklist+delete them, including listed files.
     /// </summary>
     private async Task ScanQueueForBlocklistAsync(
         IEnumerable<(int Id, string? DownloadId, string Status, string? TrackedDownloadStatus, string? TrackedDownloadState, string? OutputPath, List<StatusMessage>? StatusMessages)> items,
@@ -2047,67 +2048,71 @@ public class ArrSyncService
         if (cfg.ArrErrorCodesToBlocklist.Count == 0) return;
 
         var codes = new HashSet<string>(cfg.ArrErrorCodesToBlocklist);
+        var matchUpgradeRejections = ArrBlocklistRules.EnablesUpgradeRule(cfg.Type, codes);
 
-        foreach (var (id, downloadId, status, trackedStatus, state, outputPath, messages) in items)
+        bool Matches(IReadOnlyList<StatusMessage>? messages) => messages?.Any(msg =>
+            msg.Messages?.Any(line => codes.Contains(line)
+                || matchUpgradeRejections && ArrBlocklistRules.MatchesUpgradeRejection(cfg.Type, line)) == true) == true;
+
+        foreach (var (id, downloadId, status, trackedStatus, state, _, messages) in items)
         {
-            if (!string.Equals(status, "completed", StringComparison.OrdinalIgnoreCase)) continue;
-            if (!string.Equals(trackedStatus, "warning", StringComparison.OrdinalIgnoreCase)) continue;
-            if (!string.Equals(state, "importPending", StringComparison.OrdinalIgnoreCase)) continue;
-
-            var matched = false;
-            if (messages != null)
-            {
-                foreach (var msg in messages)
-                {
-                    foreach (var line in msg.Messages ?? Enumerable.Empty<string>())
-                    {
-                        if (!codes.Contains(line))
-                            continue;
-                        matched = true;
-                    }
-                }
-            }
-
-            if (!matched) continue;
+            if (!ArrImportService.IsFailedImportWarning(status, trackedStatus, state) || !Matches(messages)) continue;
 
             if (_torrents == null || _deletion == null || string.IsNullOrWhiteSpace(downloadId)) continue;
-            var matches = new List<(string Instance, Torrentarr.Core.Models.TorrentInfo Torrent)>();
-            var complete = true;
-            foreach (var (instance, settings) in _config.GetAllTorrentClients())
+            TorrentInfo? candidate;
+            if (_imports is ArrImportService verifiedImports)
             {
-                if (settings.Disabled) { complete = false; break; }
-                var torrentClient = _torrents.GetClient(instance);
-                if (torrentClient == null) { complete = false; break; }
-                try
-                {
-                    foreach (var torrent in await torrentClient.GetTorrentsAsync(cancellationToken: ct))
-                    {
-                        torrent.ClientInstanceId = instance;
-                        if (torrent.Hash.Equals(downloadId, StringComparison.OrdinalIgnoreCase)
-                            && CategoryOwnershipHelper.ArrOwnsTorrent(_config, cfg, torrent)) matches.Add((instance, torrent));
-                    }
-                }
+                try { candidate = await verifiedImports.ResolveErrorBlocklistTorrentAsync(cfg, id, downloadId, Matches, ct); }
                 catch (Exception ex) when (ex is not OperationCanceledException)
-                { _logger.LogWarning(ex, "Cannot verify Arr cleanup ownership for {Hash}", downloadId); complete = false; break; }
+                {
+                    _logger.LogInformation("Arr cleanup held for {Hash}: {Reason}", downloadId, DiagnosticText.Error(ex));
+                    continue;
+                }
             }
-            if (!complete || matches.Count != 1)
+            else
+                candidate = await FindLegacyBlocklistTorrentAsync(cfg, downloadId, ct);
+
+            if (candidate == null)
             {
                 _logger.LogInformation("Arr cleanup blocked for {Hash}: owning client is unknown or ambiguous", downloadId);
                 continue;
             }
             if (_imports != null)
             {
-                var rescue = await _imports.TryRescueImportAsync(matches[0].Torrent, cfg.Category, ct);
+                var rescue = await _imports.TryRescueImportAsync(candidate, cfg.Category, ct);
                 if (rescue is ImportRescueOutcome.Pending or ImportRescueOutcome.Confirmed or ImportRescueOutcome.PayloadChanged) continue;
             }
             else if (cfg.Torrent.RescueBlockedImports) continue;
+            if (_imports is ArrImportService verified)
+            {
+                try
+                {
+                    if (!await verified.IsErrorBlocklistStillCurrentAsync(cfg, id, candidate, Matches, ct)) continue;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogInformation("Arr cleanup held for {Hash}: {Reason}", downloadId, DiagnosticText.Error(ex));
+                    continue;
+                }
+            }
             if (FailedTorrentRouting.Enabled(cfg))
             {
                 if (_imports != null)
-                    await _imports.ParkFailedTorrentAsync(matches[0].Torrent, cfg.Category, blocklist: true, replace: cfg.ReSearch, ct);
+                    await _imports.ParkFailedTorrentAsync(candidate, cfg.Category, blocklist: true, replace: cfg.ReSearch, ct);
                 continue;
             }
-            var removal = await _deletion.RemoveTorrentAsync(matches[0].Instance, downloadId, true, ct);
+            // A named Arr route proves queue identity, not ownership of files.
+            // Recycling proves ownership independently; retain the stricter
+            // all-client check before legacy native content deletion.
+            if (_imports is ArrImportService && _config.GetTorrentClient(candidate.ClientInstanceId)?.Maintenance.RecycleBin.Enabled != true)
+            {
+                var legacy = await FindLegacyBlocklistTorrentAsync(cfg, downloadId, ct);
+                if (legacy == null || !legacy.ClientInstanceId.Equals(candidate.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+                    || !SeedingService.SameRemovalCandidate(candidate, legacy)) continue;
+            }
+            var removal = _imports is ArrImportService
+                ? await _deletion.RemoveObservedTorrentAsync(candidate, TorrentRemovalIntent.SeedingLimit, ct)
+                : await _deletion.RemoveTorrentAsync(candidate.ClientInstanceId, downloadId, true, ct);
             if (!removal.Success)
             {
                 _logger.LogInformation("Arr cleanup blocked for {Hash}: {Reason}", downloadId, removal.Error);
@@ -2119,6 +2124,32 @@ public class ArrSyncService
 
             await deleteFromQueue(id, ct);
         }
+    }
+
+    private async Task<TorrentInfo?> FindLegacyBlocklistTorrentAsync(ArrInstanceConfig cfg, string downloadId, CancellationToken ct)
+    {
+        TorrentInfo? match = null;
+        foreach (var (instance, settings) in _config.GetAllTorrentClients())
+        {
+            if (settings.Disabled || _torrents?.GetClient(instance) is not { } client) return null;
+            try
+            {
+                foreach (var torrent in await client.GetTorrentsAsync(cancellationToken: ct))
+                {
+                    torrent.ClientInstanceId = instance;
+                    if (!torrent.Hash.Equals(downloadId, StringComparison.OrdinalIgnoreCase)
+                        || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, cfg, torrent)) continue;
+                    if (match != null) return null;
+                    match = torrent;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Cannot verify Arr cleanup ownership for {Hash}", downloadId);
+                return null;
+            }
+        }
+        return match;
     }
 
     /// <summary>

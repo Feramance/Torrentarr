@@ -15,6 +15,7 @@ public sealed class StalledUploadTracker
     private readonly ConcurrentDictionary<string, (long AddedOn, long Uploaded, DateTimeOffset Since, DateTimeOffset Last)> _disconnected
         = new(StringComparer.OrdinalIgnoreCase);
     private readonly TimeProvider _time;
+    internal DateTimeOffset UtcNow => _time.GetUtcNow();
 
     public StalledUploadTracker()
         : this(TimeProvider.System)

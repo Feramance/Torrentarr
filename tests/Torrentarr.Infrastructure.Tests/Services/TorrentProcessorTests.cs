@@ -1905,6 +1905,7 @@ public sealed class TorrentProcessorTests : IDisposable
         {
             Hash = "stalled-check-hash",
             Name = "stalled",
+            ObservedAtUnixSeconds = now,
             AddedOn = now - 1200,
             LastActivity = now - 10,
             Availability = 0,

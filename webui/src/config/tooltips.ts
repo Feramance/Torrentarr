@@ -96,7 +96,7 @@ export const FIELD_TOOLTIPS: Record<string, string> = {
   "ARR.RefreshDownloadsTimer":
     "Interval, in minutes, between queue refresh requests (0 disables the task).",
   "ARR.ArrErrorCodesToBlocklist":
-    "List of Servarr error messages that should trigger blocklisting and cleanup.",
+    "Arr import rejections that trigger blocklisting and safe cleanup. Empty disables it. Radarr/Sonarr custom-format upgrade rules also match their standard score details; other messages must match exactly.",
 
   "EntrySearch.SearchMissing": "Search for missing media items.",
   "EntrySearch.AlsoSearchSpecials":

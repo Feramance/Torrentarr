@@ -107,7 +107,7 @@ public static class InstanceRenamePersistence
                     state.Add(new("torrentarr_maintenance_state", "ImportPlanInstance", rename.Name, destination,
                         await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "*|import-plan", "$.Instance", ct)));
                     state.Add(new("torrentarr_maintenance_state", "StalledQueueInstance", rename.Name, destination,
-                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "*|stalled-queue", "$.Arr", ct)));
+                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "*|stalled-queue*", "$.Arr", ct)));
                     // The receipt key binds the original endpoint; only its section owner changes.
                     state.Add(new("torrentarr_maintenance_state", "OtherArrSearchInstance", rename.Name, destination,
                         await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, OtherArrSearchPattern, "$.Instance", ct, acceptedOnly: true)));
@@ -128,6 +128,18 @@ public static class InstanceRenamePersistence
                 }
                 if (client != null)
                 {
+                    var renamedClient = updated.GetTorrentClient(destination)!;
+                    if (await TableExistsAsync(connection, transaction, "torrentarr_timers", ct))
+                    {
+                        var sourceKey = rename.Name.ToUpperInvariant();
+                        var destinationKey = destination.ToUpperInvariant();
+                        if ((await RowsAsync(connection, transaction, "torrentarr_timers", "Client", destinationKey, ct)).Count != 0)
+                            throw new ArgumentException("Timer state already exists for the renamed client.");
+                        // Timers are evidence from the original endpoint, not merely the section name.
+                        if (client.Host == renamedClient.Host && client.Port == renamedClient.Port && client.Type == renamedClient.Type)
+                            state.Add(new("torrentarr_timers", "Client", sourceKey, destinationKey,
+                                await RowsAsync(connection, transaction, "torrentarr_timers", "Client", sourceKey, ct)));
+                    }
                     if (await TableExistsAsync(connection, transaction, "torrentarr_maintenance_state", ct))
                     {
                         if ((await StateRowsAsync(connection, transaction, destination, ct)).Count > 0)
@@ -300,7 +312,7 @@ public static class InstanceRenamePersistence
                 var (pattern, field, acceptedOnly) = move.Column switch
                 {
                     "ImportPlanInstance" => ("*|import-plan", "$.Instance", false),
-                    "StalledQueueInstance" => ("*|stalled-queue", "$.Arr", false),
+                    "StalledQueueInstance" => ("*|stalled-queue*", "$.Arr", false),
                     _ => (OtherArrSearchPattern, "$.Instance", true)
                 };
                 foreach (var row in move.Rows)
@@ -357,7 +369,7 @@ public static class InstanceRenamePersistence
                             newKey = RecycleLedger.Key(move.Destination, data["Destination"]!.Value<string>()!);
                             data["Key"] = newKey;
                         }
-                        if (key.EndsWith("|import-plan", StringComparison.Ordinal) || key.EndsWith("|stalled-queue", StringComparison.Ordinal))
+                        if (key.EndsWith("|import-plan", StringComparison.Ordinal) || (key.EndsWith("|stalled-queue", StringComparison.Ordinal) || key.Contains("|stalled-queue:", StringComparison.Ordinal)))
                             data["Client"] = move.Destination;
                         json = data.ToString(Newtonsoft.Json.Formatting.None);
                     }
@@ -370,6 +382,7 @@ public static class InstanceRenamePersistence
             }
             if (!(ArrStateColumns.Contains((move.Table, move.Column))
                 || move.Column == "qbitinstance" && move.Table == "torrentlibrary"
+                || move.Column == "Client" && move.Table == "torrentarr_timers"
                 || move.Column == "ClientInstance" && move.Table == "torrentarr_operational_issues"))
                 throw new InvalidOperationException("Invalid rename recovery table.");
             foreach (var row in move.Rows)

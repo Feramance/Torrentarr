@@ -238,6 +238,8 @@ public sealed class ReauditRegressionTests
     [InlineData("named-duplicate-endpoint", false)]
     [InlineData("named-unmapped-path-present", false)]
     [InlineData("named-client-reassigned", false)]
+    [InlineData("named-cross-mount", true)]
+    [InlineData("named-cross-mount-unverified", false)]
     [InlineData("distinct-copy", true)]
     [InlineData("cross-mount", true)]
     [InlineData("cross-mount-case", false)]
@@ -294,7 +296,7 @@ public sealed class ReauditRegressionTests
             if (scenario == "missing-path") stub.QueueOutputPath = "";
             if (scenario.StartsWith("named-", StringComparison.Ordinal))
             {
-                if (scenario is not ("named-same-path-copy" or "named-unmapped-path-present")) stub.QueueOutputPath = "";
+                if (scenario is not ("named-same-path-copy" or "named-unmapped-path-present" or "named-cross-mount" or "named-cross-mount-unverified")) stub.QueueOutputPath = "";
                 stub.QueueDownloadClient = "qBit";
                 stub.QueueClientHost = scenario switch
                 {
@@ -303,6 +305,12 @@ public sealed class ReauditRegressionTests
                     _ => "owner.example"
                 };
                 if (scenario == "named-duplicate-endpoint") cfg.TorrentClients["other"].Host = "http://owner.example";
+                if (scenario is "named-cross-mount" or "named-cross-mount-unverified")
+                {
+                    stub.QueueOutputPath = "/arr-box/current";
+                    if (scenario == "named-cross-mount")
+                        stub.RemotePathMappings = """[{"host":"owner.example","remotePath":"/downloads","localPath":"/arr-box"}]""";
+                }
             }
             if (scenario.StartsWith("cross-mount", StringComparison.Ordinal))
             {
@@ -381,6 +389,200 @@ public sealed class ReauditRegressionTests
         }
         else
             retries.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task StalledBlocklistKeepsIndependentOutcomesForVerifiedArrServers(bool siblingReachable)
+    {
+        using var primary = new ArrStub
+        {
+            QueueDownloadClient = "qBit",
+            QueueClientHost = "owner.example",
+            QueueOutputPath = "",
+            FailedRow = 1,
+            FailureStatus = 503
+        };
+        using var secondary = new ArrStub { QueueDownloadClient = "qBit", QueueClientHost = "owner.example", QueueOutputPath = "" };
+        using var otherClientArr = new ArrStub { QueueDownloadClient = "qBit", QueueClientHost = "other.example", QueueOutputPath = "" };
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances["Primary"] = Config("radarr", primary.Url);
+        cfg.ArrInstances["Secondary"] = Config("radarr", secondary.Url);
+        cfg.ArrInstances["Secondary"].Category = "secondary";
+        cfg.ArrInstances["Alias"] = Config("radarr", secondary.Url + "/");
+        cfg.ArrInstances["Alias"].Category = "alias";
+        cfg.ArrInstances["Other"] = Config("radarr", otherClientArr.Url);
+        cfg.ArrInstances["Other"].Category = "other";
+        cfg.TorrentClients["owner"] = new() { Host = "http://owner.example" };
+        cfg.TorrentClients["other"] = new() { Host = "http://other.example" };
+        var torrent = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "owner",
+            Category = "media",
+            AddedOn = 42,
+            State = "stalledDL",
+            ContentPath = "/downloads/current",
+            LastActivity = 100,
+            ObservedAtUnixSeconds = 3700
+        };
+        TorrentInfo? current = torrent;
+        var owner = new Mock<ITorrentClient>();
+        owner.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(() => current);
+        var other = new Mock<ITorrentClient>();
+        other.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("owner")).Returns(owner.Object);
+        if (siblingReachable) registry.Setup(r => r.GetClient("other")).Returns(other.Object);
+
+        await using (var original = new TorrentarrDbContext(options))
+        {
+            await original.Database.EnsureCreatedAsync();
+            foreach (var arr in new[] { "Secondary", "Alias", "Other" })
+                original.MovieQueue.Add(new() { ArrInstance = arr, DownloadId = "abc" });
+            await original.SaveChangesAsync();
+            var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, original);
+            await imports.PrepareStalledBlocklistAsync(torrent, "media");
+            await ArrImportService.RecordStalledDeletionAsync(original, torrent, cfg.TorrentClients["owner"],
+                requireStall: true, rejected: false, default);
+            current = null;
+            await imports.ProcessStalledBlocklistAsync(torrent, "media", removed: true);
+        }
+        // A successful peer Arr cannot erase an uncertain outcome from the other server.
+        await using var restarted = new TorrentarrDbContext(options);
+        primary.FailedRow = null;
+        var afterRestart = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, restarted);
+        await afterRestart.ReconcileImportRescuesAsync("media");
+        await afterRestart.ReconcileImportRescuesAsync("secondary");
+        await afterRestart.ReconcileImportRescuesAsync("alias");
+        primary.DeleteAttempts.Should().Be(1);
+        secondary.DeleteAttempts.Should().Be(1);
+        secondary.LastDelete.Should().Contain("removeFromClient=false");
+        otherClientArr.DeleteAttempts.Should().Be(0);
+        other.Verify(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        var retry = (await restarted.SonarrSearchRetries.ToListAsync()).Should().ContainSingle().Which;
+        retry.ArrInstance.Should().Be("Alias");
+        retry.OwnerCategory.Should().Be("alias");
+    }
+
+    [Theory]
+    [InlineData(1, "importing", false)]
+    [InlineData(3, "importing", false)]
+    [InlineData(3, "importPending", true)]
+    public async Task ErrorBlocklistRechecksTheFreshQueueFailureAtTheMutationBoundary(
+        int unchangedReads, string refreshedState, bool expectedRemoval)
+    {
+        using var arr = new ArrStub
+        {
+            QueueDownloadClient = "qBit",
+            QueueClientHost = "owner.example",
+            QueueOutputPath = "",
+            QueueState = "importPending",
+            RefreshedQueueState = refreshedState,
+            QueueReadsBeforeStateChange = unchangedReads
+        };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances["Arr"] = Config("radarr", arr.Url);
+        cfg.ArrInstances["Arr"].ArrErrorCodesToBlocklist = ["fixture rejection"];
+        cfg.TorrentClients["owner"] = new() { Host = "http://owner.example" };
+        cfg.TorrentClients["owner"].Maintenance.RecycleBin.Enabled = true;
+        var torrent = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "owner",
+            Category = "media",
+            AddedOn = 42,
+            State = "stalledUP",
+            ContentPath = "/downloads/current",
+            SavePath = "/downloads"
+        };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
+        var deletion = new Mock<ISafeDeletionService>();
+        deletion.Setup(service => service.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.SeedingLimit,
+            It.IsAny<CancellationToken>())).ReturnsAsync(new SafeDeletionResult(true, false, 1));
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator(),
+            registry.Object, deletion.Object, imports: imports);
+        await sync.SyncQueueAsync("Arr");
+        deletion.Verify(service => service.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.SeedingLimit,
+            It.IsAny<CancellationToken>()), expectedRemoval ? Times.Once() : Times.Never());
+        arr.DeleteAttempts.Should().Be(expectedRemoval ? 1 : 0);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnavailableSecondaryQueueHoldsContentUntilFreshAttribution(bool recoveredFromStall)
+    {
+        using var primary = new ArrStub();
+        using var secondary = new ArrStub { QueueDownloadClient = "qBit", QueueClientHost = "owner.example", QueueOutputPath = "" };
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances["Primary"] = Config("radarr", primary.Url);
+        cfg.ArrInstances["Secondary"] = Config("radarr", secondary.Url);
+        cfg.ArrInstances["Secondary"].Category = "secondary";
+        cfg.TorrentClients["owner"] = new() { Host = "http://owner.example" };
+        var torrent = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "owner",
+            Category = "media",
+            AddedOn = 42,
+            State = "stalledDL",
+            ContentPath = "/downloads/current",
+            LastActivity = 100,
+            ObservedAtUnixSeconds = 3700
+        };
+        var owner = new Mock<ITorrentClient>();
+        owner.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("owner")).Returns(owner.Object);
+        await using (var original = new TorrentarrDbContext(options))
+        {
+            await original.Database.EnsureCreatedAsync();
+            original.MovieQueue.Add(new() { ArrInstance = "Secondary", DownloadId = "ABC" });
+            await original.SaveChangesAsync();
+            var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, original);
+            await imports.PrepareStalledBlocklistAsync(torrent, "media");
+            ArrImportService.HasPendingSecondaryQueueAttribution(original, torrent).Should().BeFalse();
+            secondary.RejectQueue = true;
+            await imports.PrepareStalledBlocklistAsync(torrent, "media");
+            ArrImportService.HasPendingSecondaryQueueAttribution(original, torrent).Should().BeTrue();
+        }
+
+        await using var restarted = new TorrentarrDbContext(options);
+        ArrImportService.HasPendingSecondaryQueueAttribution(restarted, torrent).Should().BeTrue();
+        var persisted = await restarted.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.Contains("|stalled-queue:"));
+        persisted.Data.Should().Contain("\"AttributionPending\":true").And.Contain("download-client:19");
+        secondary.RejectQueue = false;
+        var retry = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, restarted);
+        if (recoveredFromStall)
+        {
+            torrent.State = "downloading";
+            secondary.SuccessfulRows.Add(1);
+            secondary.QueueId = 2;
+            secondary.QueueHash = null;
+            await retry.ReconcileImportRescuesAsync("secondary");
+            ArrImportService.HasPendingSecondaryQueueAttribution(restarted, torrent).Should().BeTrue();
+            secondary.QueueHash = "different-download";
+            await retry.ReconcileImportRescuesAsync("secondary");
+        }
+        else await retry.PrepareStalledBlocklistAsync(torrent, "media");
+        ArrImportService.HasPendingSecondaryQueueAttribution(restarted, torrent).Should().BeFalse();
+        secondary.DeleteAttempts.Should().Be(0);
     }
 
     [Fact]
@@ -1110,13 +1312,19 @@ public sealed class ReauditRegressionTests
         public bool RejectSearch { get; set; }
         public bool RejectCapacity { get; set; }
         public bool RejectCatalog { get; set; }
+        public bool RejectQueue { get; set; }
         public int? FailedRow { get; set; }
         public int FailureStatus { get; set; }
         public int? ExtraQueueId { get; set; }
         public string? ExtraOutputPath { get; set; }
         public readonly List<int> SuccessfulRows = [];
-        public int Deletes, Puts, Searches;
+        public int Deletes, DeleteAttempts, Puts, Searches;
         public int QueueId = 1;
+        public string? QueueHash = "ABC";
+        public string? QueueState;
+        public string? RefreshedQueueState;
+        public int QueueReadsBeforeStateChange;
+        private int _queueReads;
         public string QueueOutputPath = "/downloads/current";
         public string? QueueDownloadClient;
         public string? QueueClientHost;
@@ -1147,13 +1355,20 @@ public sealed class ReauditRegressionTests
                     else if (path.EndsWith("/remotepathmapping") && RemotePathMappings != null) body = RemotePathMappings;
                     else if (RejectCatalog && path.EndsWith("/movie")) context.Response.StatusCode = 502;
                     else if (path.EndsWith("/system/status")) body = """{"version":"4.0.0","appName":"Sonarr"}""";
+                    else if (RejectQueue && path.EndsWith("/queue")) context.Response.StatusCode = 503;
                     else if (path.EndsWith("/queue"))
                     {
+                        var observedQueueState = ++_queueReads > QueueReadsBeforeStateChange
+                            ? RefreshedQueueState ?? QueueState : QueueState;
                         var records = new int?[] { QueueId, ExtraQueueId }.OfType<int>().Except(SuccessfulRows)
                             .Select(id => new
                             {
                                 id,
-                                downloadId = "ABC",
+                                downloadId = QueueHash,
+                                status = QueueState == null ? null : "completed",
+                                trackedDownloadStatus = QueueState == null ? null : "warning",
+                                trackedDownloadState = observedQueueState,
+                                statusMessages = QueueState == null ? null : new[] { new { title = "Import", messages = new[] { "fixture rejection" } } },
                                 downloadClient = QueueDownloadClient,
                                 outputPath = id == ExtraQueueId ? ExtraOutputPath ?? QueueOutputPath : QueueOutputPath,
                                 movieId = id == ExtraQueueId && ExtraOutputPath != null ? 43 : 42,
@@ -1166,6 +1381,7 @@ public sealed class ReauditRegressionTests
                     }
                     else if (method == "DELETE")
                     {
+                        DeleteAttempts++;
                         LastDelete = context.Request.RawUrl ?? "";
                         var id = int.Parse(path.Split('/')[^1]);
                         if (FailedRow == id) context.Response.StatusCode = FailureStatus;

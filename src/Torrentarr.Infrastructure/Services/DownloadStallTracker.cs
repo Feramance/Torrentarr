@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using Microsoft.EntityFrameworkCore;
+using Torrentarr.Infrastructure.Database;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
 
@@ -9,6 +11,35 @@ public sealed class DownloadStallTracker
     private sealed record Observation(string Category, long AddedOn, string State, long Downloaded,
         long AmountLeft, long Seen, long Since, long ConfigRevision);
     private readonly ConcurrentDictionary<(string Client, string Hash), Observation> _observations = new();
+
+    internal static long AdditionalGraceSeconds(TorrentInfo torrent, ArrInstanceConfig? arr, int delay)
+        => IsMetadata(torrent) ? (arr?.Torrent.MetadataStallMinutes ?? 0) * 60L
+            : arr?.Torrent.ResetStallOnDownloadProgress == true ? Math.Max(0, delay) * 60L : 0;
+
+    internal static bool IsMetadata(TorrentInfo torrent)
+        => torrent.State.Equals("metaDL", StringComparison.OrdinalIgnoreCase)
+            || torrent.State.Equals("forcedMetaDL", StringComparison.OrdinalIgnoreCase)
+            || torrent.State.Equals("metadata", StringComparison.OrdinalIgnoreCase);
+
+    internal static long? ObserveDeadline(TorrentarrDbContext db, TorrentClientInstanceConfig? client,
+        TorrentInfo torrent, long now, long resumedAt, long duration, bool additional)
+    {
+        if (!db.Database.IsSqlite()) return null;
+        if (!PersistedTorrentTimers.IsFresh(torrent, now, client?.TorrentScanIntervalSeconds ?? 30)
+            || torrent.ObservedAtUnixSeconds <= resumedAt) return null;
+        var observedAt = torrent.ObservedAtUnixSeconds;
+        var metadata = IsMetadata(torrent);
+        var reference = Math.Max(metadata ? torrent.AddedOn : torrent.LastActivity, resumedAt);
+        var kind = !additional ? PersistedTorrentTimers.Download : metadata
+            ? PersistedTorrentTimers.MetadataObservation : PersistedTorrentTimers.DownloadObservation;
+        return PersistedTorrentTimers.Observe(db, torrent, kind,
+            PersistedTorrentTimers.Evidence(client, torrent, metadata, torrent.Downloaded, torrent.AmountLeft,
+                reference, resumedAt), observedAt, additional ? observedAt : reference, duration, resumedAt)?.ExpiresAtUtc;
+    }
+
+    internal static void Reset(TorrentarrDbContext db, TorrentInfo torrent, long observedAt)
+        => PersistedTorrentTimers.Forget(db, torrent, observedAt, PersistedTorrentTimers.Download,
+            PersistedTorrentTimers.MetadataObservation, PersistedTorrentTimers.DownloadObservation);
 
     internal (long Seconds, bool Progress) Observe(TorrentInfo torrent, bool stalled, long now,
         int gapSeconds, long configRevision, long resumedAt = 0)
@@ -56,10 +87,4 @@ public sealed class DownloadStallTracker
                 _observations.TryRemove(entry);
     }
 
-    internal void Prune(long now)
-    {
-        foreach (var entry in _observations)
-            if (now - entry.Value.Seen > 240)
-                _observations.TryRemove(entry);
-    }
 }

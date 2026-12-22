@@ -17,7 +17,7 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 /// <summary>
 /// Tests for ArrSyncService.ScanQueueForBlocklistAsync.
 /// qBitrr: status == completed, trackedDownloadStatus == warning, trackedDownloadState == importPending,
-/// and Arr error messages must match the blocklist exactly (case-sensitive).
+/// and custom messages are exact; built-in upgrade rules recognize known Arr variants.
 /// </summary>
 public class ScanQueueForBlocklistTests
 {
@@ -61,6 +61,50 @@ public class ScanQueueForBlocklistTests
             BindingFlags.NonPublic | BindingFlags.Instance);
         await (Task)method!.Invoke(service,
             new object?[] { items, cfg, deleteFromQueue, CancellationToken.None })!;
+    }
+
+    [Theory]
+    [InlineData("sonarr", "episode", ". New: [] (-1) do not improve on Existing: [HD] (20)", true)]
+    [InlineData("radarr", "movie", ". AfterRename: [] (0) do not improve on Existing: [HDR] (5) even though BeforeRename: [HDR] (10) did.", true)]
+    [InlineData("radarr", "movie", "", true)]
+    [InlineData("radarr", "movie", ". New: unexpected text", false)]
+    [InlineData("radarr", "episode", ". New: [] (-1) do not improve on Existing: [HD] (20)", false)]
+    [InlineData("lidarr", "movie", ". New: [] (-1) do not improve on Existing: [HD] (20)", false)]
+    public async Task Scan_RecognizesOnlyKnownUpgradeRejections(string type, string media, string suffix, bool shouldDelete)
+    {
+        var svc = CreateService();
+        var deleted = new List<int>();
+        var cfg = new ArrInstanceConfig
+        {
+            Type = type,
+            ArrErrorCodesToBlocklist = ["Not a Custom Format upgrade for existing " + (type == "sonarr" ? "episode" : "movie") + " file(s)."]
+        };
+        var items = new[] { Item(42, "hashX", "completed", "warning", "importPending",
+            [new StatusMessage { Messages = [$"Not a Custom Format upgrade for existing {media} file(s){suffix}"] }]) };
+
+        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+
+        if (shouldDelete) deleted.Should().Equal(42);
+        else deleted.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("Not a preferred word upgrade for existing movie file(s)", true)]
+    [InlineData("Not a Custom Format upgrade for existing movie file(s).", true)]
+    [InlineData("not a custom format upgrade", true)]
+    [InlineData("Not a Custom Format Upgrade in an unrelated context", false)]
+    public async Task Scan_MigratedUpgradeRuleStillMatchesLegacyQueueMessage(string message, bool shouldDelete)
+    {
+        var svc = CreateService();
+        var deleted = new List<int>();
+        var cfg = new ArrInstanceConfig { Type = "radarr", ArrErrorCodesToBlocklist = ["Not a Custom Format upgrade for existing movie file(s)."] };
+        var items = new[] { Item(42, "hashX", "completed", "warning", "importPending",
+            [new StatusMessage { Messages = [message] }]) };
+
+        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+
+        if (shouldDelete) deleted.Should().Equal(42);
+        else deleted.Should().BeEmpty();
     }
 
     [Fact]

@@ -579,6 +579,54 @@ public sealed class OperationalIssueMonitorTests
         OperationalIssueMonitor.HasHealthyProgress(state, now).Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyImportRescuePreDispatchHoldIsNotReportedAsExecutionFailure(bool mixed)
+    {
+        var reporter = new Mock<IOperationalIssueReporter>();
+        var maintenance = new Mock<IMaintenanceCoordinator>();
+        var run = new Torrentarr.Core.Models.MaintenanceRunSummary { ClientInstanceIds = ["one"], Failed = mixed ? 2 : 1, Result = "partial", CompletedAt = DateTimeOffset.UtcNow };
+        run.Errors.Add("one: RemoveUnregisteredEntry (fixture): import.rescue: Import rescue is pending or this failed outcome has already been rescued Next: Wait for reconciliation and preserve confirmed imports from failed outcomes.");
+        if (mixed) run.Errors.Add("one: RemoveUnregisteredEntry (other): operation failed");
+        maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns([run]);
+        await using var services = new ServiceCollection().AddSingleton(maintenance.Object).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter.Object, new(), NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectAsync(default);
+        reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "maintenance.run"), It.IsAny<CancellationToken>()), mixed ? Times.Once() : Times.Never());
+        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "maintenance.run"), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Restart_ReclassifiesOnlyTheMatchingHistoricalImportRescueHold(bool matching)
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var completed = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var reporter = new Mock<IOperationalIssueReporter>();
+        var maintenance = new Mock<IMaintenanceCoordinator>();
+        var legacy = new Torrentarr.Core.Models.MaintenanceRunSummary { ClientInstanceIds = ["one"], Failed = 1, Result = "partial", CompletedAt = completed };
+        legacy.Errors.Add("one: RemoveUnregisteredEntry (fixture): import.rescue: Import rescue is pending or this failed outcome has already been rescued Next: Wait for reconciliation and preserve confirmed imports from failed outcomes.");
+        db.OperationalIssues.Add(new()
+        {
+            Code = "maintenance.run",
+            SubjectType = "maintenance",
+            SubjectId = "[\"ONE\"]",
+            LastObserved = completed.UtcDateTime.AddSeconds(1),
+            Impact = matching ? "1 action(s) failed for one. " + legacy.Errors.Single() : "Genuine failure in the same scope."
+        });
+        await db.SaveChangesAsync();
+        maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns([legacy]);
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(maintenance.Object).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter.Object, new(), NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectAsync(default);
+        reporter.Verify(r => r.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(i => i.Code == "maintenance.run"), It.IsAny<DateTime>(),
+            It.Is<string>(reason => reason.Contains("Reclassified historical pre-dispatch")), It.IsAny<CancellationToken>()), matching ? Times.Once() : Times.Never());
+        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "import.preflight"), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
     [Fact]
     public async Task CompletedMaintenanceRuns_AreNotReplayedAcrossInspections()
     {

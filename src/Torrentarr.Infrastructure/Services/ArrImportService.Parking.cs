@@ -46,7 +46,8 @@ internal sealed record FailedTorrentReceipt(long AddedOn, string Server, string 
 public partial class ArrImportService
 {
     private sealed record ParkingQueueRow(int Id, string? Hash, string? OutputPath, SearchCandidate[] Candidates,
-        string? DownloadClient, int? VerifiedClientId = null, bool CrossMounted = false);
+        string? DownloadClient, int? VerifiedClientId = null, bool CrossMounted = false,
+        string? Status = null, string? TrackedStatus = null, string? State = null, List<StatusMessage>? Messages = null);
     private sealed record ParkingQueue(IArrActivityClient Adapter, Func<CancellationToken, Task<ParkingQueueRow[]>> Read,
         Func<int, bool, CancellationToken, Task<bool>> Remove) : IDisposable
     {
@@ -279,10 +280,10 @@ public partial class ArrImportService
         }
         while (true)
         {
-            var (matches, liveTorrent, _) = await ReadOwnedQueueAsync(queue, current, removed: false, ct, allowClientRoute: false);
+            var (matches, liveTorrent, _) = await ReadOwnedQueueAsync(queue, current, removed: false, ct);
             if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, liveTorrent!)) return;
             if (receipt.QueueEvidence == null || matches.Any(row =>
-                !receipt.QueueEvidence.TryGetValue(row.Id, out var savedRow) || savedRow != QueueRowEvidence(row)))
+                !receipt.QueueEvidence.TryGetValue(row.Id, out var savedRow) || !MatchesQueueRowEvidence(row, savedRow)))
                 throw new IOException("Arr queue identity could not be verified after the move.");
             if (receipt.Blocklist && receipt.AttemptedQueueIds?.Except(receipt.ConfirmedQueueIds ?? []).Any() == true)
                 throw new IOException("An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.");
@@ -420,7 +421,9 @@ public partial class ArrImportService
             case "radarr":
                 var r = new RadarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
                 return new(r, async ct => (await r.GetAllQueueAsync(ct)).Select(row =>
-                    new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath, ParkingCandidates("Movie", row.MovieId), row.DownloadClient)).ToArray(),
+                    new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath, ParkingCandidates("Movie", row.MovieId), row.DownloadClient,
+                        Status: row.Status, TrackedStatus: row.TrackedDownloadStatus, State: row.TrackedDownloadState,
+                        Messages: row.StatusMessages)).ToArray(),
                     (id, block, ct) => r.DeleteFromQueueAsync(id, false, block, ct, skipRedownload: true, throwOnFailure: true, singleAttempt: true));
             case "sonarr":
                 var s = new SonarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
@@ -429,18 +432,24 @@ public partial class ArrImportService
                         allowSeriesFallback && row.EpisodeIds.All(id => id <= 0) && row.SeriesId is > 0
                             && arr.Search.SearchBySeries.Equals("series", StringComparison.OrdinalIgnoreCase)
                             ? [new SearchCandidate { Type = "Episode", SeriesId = row.SeriesId, Reason = "Retry" }]
-                            : row.EpisodeIds.SelectMany(id => ParkingCandidates("Episode", id, row.SeriesId)).ToArray(), row.DownloadClient)).ToArray(),
+                            : row.EpisodeIds.SelectMany(id => ParkingCandidates("Episode", id, row.SeriesId)).ToArray(), row.DownloadClient,
+                        Status: row.Status, TrackedStatus: row.TrackedDownloadStatus, State: row.TrackedDownloadState,
+                        Messages: row.StatusMessages)).ToArray(),
                     (id, block, ct) => s.DeleteFromQueueAsync(id, false, block, ct, skipRedownload: true, throwOnFailure: true, singleAttempt: true));
             case "lidarr":
                 var l = new LidarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
                 return new(l, async ct => (await l.GetAllQueueAsync(ct)).Select(row =>
-                    new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath, ParkingCandidates("Album", row.AlbumId), row.DownloadClient)).ToArray(),
+                    new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath, ParkingCandidates("Album", row.AlbumId), row.DownloadClient,
+                        Status: row.Status, TrackedStatus: row.TrackedDownloadStatus, State: row.TrackedDownloadState,
+                        Messages: row.StatusMessages)).ToArray(),
                     (id, block, ct) => l.DeleteFromQueueAsync(id, false, block, ct, skipRedownload: true, throwOnFailure: true, singleAttempt: true));
             case "readarr":
                 var b = new ReadarrClient(arr.URI, arr.APIKey, arr.SkipTLSVerify);
                 return new(b, async ct => (await b.GetAllQueueAsync(ct)).Select(row =>
                     new ParkingQueueRow(row.Id, row.DownloadId, row.OutputPath,
-                        ReadarrQueueCandidates(row.BookId, allowSeriesFallback ? row.AuthorId : null), row.DownloadClient)).ToArray(),
+                        ReadarrQueueCandidates(row.BookId, allowSeriesFallback ? row.AuthorId : null), row.DownloadClient,
+                        Status: row.Status, TrackedStatus: row.TrackedDownloadStatus, State: row.TrackedDownloadState,
+                        Messages: row.StatusMessages)).ToArray(),
                     (id, block, ct) => b.DeleteFromQueueAsync(id, false, block, ct, skipRedownload: true, throwOnFailure: true, singleAttempt: true));
             default: throw new IOException("This Arr adapter has no verified queue-only removal.");
         }

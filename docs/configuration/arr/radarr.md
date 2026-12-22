@@ -43,7 +43,7 @@ RefreshDownloadsTimer = 1
 # Error messages to automatically blacklist
 ArrErrorCodesToBlocklist = [
   "Not an upgrade for existing movie file(s)",
-  "Not a preferred word upgrade for existing movie file(s)",
+  "Not a Custom Format upgrade for existing movie file(s).",
   "Unable to determine if file is a sample"
 ]
 ```
@@ -181,7 +181,7 @@ Tells Radarr to update its download queue, ensuring it stays in sync with qBitto
 ```toml
 ArrErrorCodesToBlocklist = [
   "Not an upgrade for existing movie file(s)",
-  "Not a preferred word upgrade for existing movie file(s)",
+  "Not a Custom Format upgrade for existing movie file(s).",
   "Unable to determine if file is a sample"
 ]
 ```
@@ -197,8 +197,10 @@ When Radarr encounters these error messages during import, Torrentarr will:
 
 - `"Not an upgrade for existing movie file(s)"` – Prevents re-downloading lower quality
 - `"Unable to determine if file is a sample"` – Blocks sample/fake files
-- `"Not a preferred word upgrade for existing movie file(s)"` – Enforces preferred words
+- `"Not a Custom Format upgrade for existing movie file(s)."` – Rejects imports that are not a custom-format upgrade
 - `"This file is a Proper and ReEncodes are not configured as preferred"` – Blocks re-encodes
+
+Existing preferred-word upgrade entries for this Arr type migrate to the current custom-format wording. The built-in upgrade entry matches standard score details appended by Arr; other custom entries remain literal. An omitted or empty list stays disabled.
 
 **Disable error handling:**
 

@@ -190,10 +190,11 @@ internal static class TorrentStateCommands
     }
 
     internal static async Task<bool> DeleteRecordAsync(TorrentarrDbContext db, ITorrentClient client,
-        TorrentarrConfig config, TorrentInfo torrent, string kind, CancellationToken ct, SharedFileFilterService? sharedFilters = null)
+        TorrentarrConfig config, TorrentInfo torrent, string kind, CancellationToken ct, ITorrentClientRegistry registry,
+        SharedFileFilterService? sharedFilters = null)
     {
         ct.ThrowIfCancellationRequested();
-        if (!await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(db, client, config, torrent, ct, sharedFilters)
+        if (!await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(db, client, config, torrent, ct, sharedFilters, registry)
             || !config.IsOperationCurrent()) return false;
         var command = TryDispatch(db, torrent, kind);
         if (command == null) return false;

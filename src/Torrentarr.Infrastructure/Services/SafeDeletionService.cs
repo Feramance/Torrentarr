@@ -54,6 +54,20 @@ public sealed class SafeDeletionService : ISafeDeletionService
     public Task<SafeDeletionResult> RemoveObservedTorrentAsync(TorrentInfo expected, TorrentRemovalIntent intent, CancellationToken ct = default)
         => RemoveAsync(expected.ClientInstanceId, expected.Hash, true, null, ct, intent, expected);
 
+    public async Task<SafeDeletionResult> RemoveRejectedAllowlistTorrentAsync(TorrentInfo expected, Func<CancellationToken, Task<bool?>> verify,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            return await RemoveAsync(expected.ClientInstanceId, expected.Hash, true, null, ct,
+                TorrentRemovalIntent.RejectedByAllowlist, expected, verifyAllowlist: verify);
+        }
+        catch (RemovalBlockedException blocked)
+        {
+            return new(false, true, 0, blocked.Decision.Reason, Deferred: true) { RemovalDecision = blocked.Decision };
+        }
+    }
+
     public Task<SafeDeletionResult> RemoveSlowTorrentAsync(TorrentInfo expected, int maxEta, CancellationToken ct = default,
         bool respectAlternateSpeedLimits = false)
         => RemoveAsync(expected.ClientInstanceId, expected.Hash, true, null, ct, observedTorrent: expected,
@@ -72,7 +86,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
     private async Task<SafeDeletionResult> RemoveAsync(string clientInstanceId, string hash, bool removeContent,
         TorrentInventory? validatedInventory, CancellationToken ct, TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit,
         TorrentInfo? observedTorrent = null, string? registrationTrackerKey = null, bool allowUnconfirmedImport = false,
-        bool trackPostImportQueue = false, int? maxSlowEta = null, bool respectAlternateSpeedLimits = false)
+        bool trackPostImportQueue = false, int? maxSlowEta = null, bool respectAlternateSpeedLimits = false,
+        Func<CancellationToken, Task<bool?>>? verifyAllowlist = null)
     {
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
@@ -126,12 +141,39 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 unregisteredDownload: intent == TorrentRemovalIntent.UnregisteredDownload);
         }
 
+        async Task RequireAllowlistRejectionAsync()
+        {
+            if (verifyAllowlist == null) return;
+            bool? verified = null;
+            try
+            {
+                verified = await verifyAllowlist(ct);
+                if (verified == true)
+                {
+                    verified = null;
+                    var current = (await client.GetTorrentsAsync(cancellationToken: ct))
+                        .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+                    if (SameInspectedPayload(current) && SeedingService.SameRemovalCandidate(expected, current!)) return;
+                    verified = false;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug("Final allowlist inspection was unavailable: {ErrorType}.", ex.GetType().Name);
+            }
+            throw new RemovalBlockedException(new RemovalDecision([new(verified.HasValue ? "allowlist.evidence-changed" : "allowlist.evidence-unavailable",
+                verified.HasValue ? "Fresh file evidence no longer verifies that all media files are excluded."
+                    : "Fresh file or filter evidence is unavailable.",
+                "Wait for a complete file list and a fresh filter evaluation.")]));
+        }
+
         var removalOutcome = "not-dispatched";
         async Task<bool> SendQueueTrackedDeletionAsync(bool deleteFiles)
         {
             bool removed;
             try
             {
+                await RequireAllowlistRejectionAsync();
                 if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
                     || !ReferenceEquals(client, _registry.GetClient(clientInstanceId)))
                     throw new MutationNotDispatchedException("Configuration or torrent client changed before removal.");
@@ -166,7 +208,10 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 Outcome = "blocked",
                 Details = System.Text.Json.JsonSerializer.Serialize(new { reason = DiagnosticText.Safe(clearance.Reason), intent = intent.ToString() })
             });
-            return new(false, true, 0, clearance.Reason) { RemovalDecision = clearance };
+            // The import rescue guard refused before any mutation: wait for reconciliation, not a failed execution.
+            return new(false, true, 0, clearance.Reason,
+                Deferred: clearance.Blockers.Count > 0 && clearance.Blockers.All(b => b.Code == "import.rescue"))
+            { RemovalDecision = clearance };
         }
 
         var needsRegistrationOwnership = registrationCleanup || clearance.RegistrationLossRetirement;
@@ -175,7 +220,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var sharedFilters = commandScope?.ServiceProvider.GetService<SharedFileFilterService>();
         Task<bool> ImportPayloadStillMatchesAsync(TorrentInfo torrent) => commandDb == null
             ? Task.FromResult(true)
-            : ArrImportService.ConfirmedImportStillAllowsRemovalAsync(commandDb, client, _config, torrent, ct, sharedFilters);
+            : ArrImportService.ConfirmedImportStillAllowsRemovalAsync(commandDb, client, _config, torrent, ct, sharedFilters, registry: _registry);
         const string importPayloadChanged = "Fresh payload evidence no longer confirms the saved import.";
         var command = commandDb == null ? null : TorrentStateCommands.TryDispatch(commandDb, expected,
             stalledRemoval ? TorrentStateCommands.Remove : TorrentStateCommands.Delete);
@@ -228,9 +273,15 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     if (preservedPaths.Length > 0)
                     {
                         var key = MaintenancePersistence.Key(clientInstanceId, hash, PreservedRegistrationFiles);
-                        var previouslyPreserved = MaintenancePersistence.Read<List<string>>(db, key);
-                        // Store the receipt before the client mutation, including when a client response is lost.
-                        MaintenancePersistence.Write(db, key, previouslyPreserved.Concat(preservedPaths).Distinct().ToList());
+                        // Store the reservation before the remote command, even when its response could be lost.
+                        await SqliteWriteRetry.RunAsync(db, "reserve retained registration files", async token =>
+                        {
+                            await using var tx = await db.Database.BeginTransactionAsync(token);
+                            var previouslyPreserved = MaintenancePersistence.Read<List<string>>(db, key);
+                            MaintenancePersistence.Write(db, key, previouslyPreserved.Concat(preservedPaths).Distinct().ToList());
+                            await tx.CommitAsync(token);
+                            return true;
+                        }, ct, _logger, scope?.ServiceProvider.GetService<IOperationalIssueReporter>(), client: clientInstanceId);
                     }
                 }
                 if (expected.AddedOn > 0 && !SameInspectedPayload((await client.GetTorrentsAsync(cancellationToken: ct))
@@ -281,8 +332,18 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 : await _inventory.BuildAsync(ct: ct));
             if (!inventory.IsComplete)
             {
-                var mappings = inventory.Diagnostics.Where(d => d.Code is "missing-mapping" or "unmatched-prefix" or "invalid-mapping" or "inaccessible-local-root")
-                    .Select(d => $"Client '{d.ClientInstanceId}', client path '{d.Examples.FirstOrDefault()?.ClientPath ?? "unavailable"}': configure this client's Maintenance.PathMappings (ClientPath -> LocalPath) and ensure the local root is mounted and accessible inside Torrentarr. Identical client/local paths also require an explicit mapping.");
+                var mappingBlockers = inventory.Diagnostics.Where(d => TorrentInventoryService.IsMappingBlocker(d.Code)).ToArray();
+                if (mappingBlockers.Length > 0 && commandScope?.ServiceProvider.GetService<IOperationalIssueReporter>() is { } issues)
+                {
+                    foreach (var diagnostic in mappingBlockers)
+                        await issues.ReportAsync(new("maintenance.preview." + diagnostic.Code, "automation", diagnostic.Message,
+                            "Content cleanup is held until the affected client's file ownership can be verified.",
+                            DiagnosticText.Safe(diagnostic.Remediation), ClientInstance: diagnostic.ClientInstanceId,
+                            SubjectType: "preview", SubjectId: "storage-ownership", Severity: diagnostic.Severity, Target: "maintenance",
+                            Evidence: new(AffectedFiles: diagnostic.AffectedFiles, AffectedTorrents: diagnostic.AffectedTorrents,
+                                Files: diagnostic.Examples.ToArray())), ct);
+                }
+                var mappings = mappingBlockers.Select(d => $"Client '{d.ClientInstanceId}', client path '{d.Examples.FirstOrDefault()?.ClientPath ?? "unavailable"}': configure this client's Maintenance.PathMappings (ClientPath -> LocalPath) and ensure the local root is mounted and accessible inside Torrentarr. Identical client/local paths also require an explicit mapping.");
                 var operation = needsRegistrationOwnership ? "Registration-loss removal" : allowUnconfirmedImport ? "Pre-confirmation removal" : "Recycling";
                 return new(false, true, 0, DiagnosticText.Safe($"{operation} blocked because global file ownership inventory is incomplete: {string.Join("; ", inventory.Warnings)} {string.Join(" ", mappings)}"));
             }
@@ -412,6 +473,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     expected.State = current.State;
                 }
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport);
+                await RequireAllowlistRejectionAsync();
                 var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
                 foreach (var source in localFiles.Distinct(comparer))
                 {
@@ -583,7 +645,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     return false;
                 }
 
-                if (GetRecoveryPaths().Contains(source, initial.LocalPathReferences.Comparer))
+                if (OrphanPathIsReserved(GetRecoveryPaths(), source))
                     throw new IOException("The source is already protected by recovery.");
                 var destination = BuildRecycleDestination(source, clientInstanceId, expected.Category, cfg);
                 if (FreeSpaceService.StorageIdentity(Path.GetDirectoryName(source)!, distinguishMounts: true)
@@ -716,14 +778,25 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (client == null) return Block("client.disconnected", $"Client '{instanceId}' has no active connection", "Reconnect the client.");
             using var scope = _scopes.CreateScope();
             var seeding = scope.ServiceProvider.GetRequiredService<ISeedingService>();
-            async Task<TorrentInfo?> ReadCurrentAsync() =>
-                (await client.GetTorrentsAsync(cancellationToken: ct)).FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+            var expectedObservedAt = expected?.ObservedAtUnixSeconds ?? 0;
+            long readStartedAt = 0, readCompletedAt = 0;
+            async Task<TorrentInfo?> ReadCurrentAsync()
+            {
+                readStartedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var observed = (await client.GetTorrentsAsync(cancellationToken: ct))
+                    .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+                readCompletedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                return observed;
+            }
 
             var current = await ReadCurrentAsync();
             if (current?.IsAutomationExcluded() == true) return Block("torrent.protected-tag", "Torrent is excluded from automation", "Review the torrent’s tags in qBittorrent.");
             if (current == null) return Block("torrent.missing", $"Torrent '{hash}' no longer exists on '{instanceId}'", "Refresh the torrent list; no deletion was sent.");
             current.ClientInstanceId = instanceId;
             var rescueDb = scope.ServiceProvider.GetService<TorrentarrDbContext>();
+            if (rescueDb != null && ArrImportService.HasPendingSecondaryQueueAttribution(rescueDb, current))
+                return Block("import.queue-attribution", "A related Arr queue action or its attribution is unresolved.",
+                    "Restore the affected Arr and verify its download-client route and queue outcome.");
             if (rescueDb == null && _config.ArrInstances.Values.Any(arr => arr.Torrent.RescueBlockedImports
                 && CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current)))
                 return Block("import.rescue-unavailable", "Import rescue evidence is unavailable", "Restore the database service before automatic removal.");
@@ -761,15 +834,20 @@ public sealed class SafeDeletionService : ISafeDeletionService
             }
             if (expected != null && !SeedingService.SameRemovalCandidate(expected, current))
                 return Block("torrent.changed", SeedingService.DescribeRemovalChanges(expected, current), "Wait for a fresh evaluation of the changed torrent.");
-            if (expected?.ObservedAtUnixSeconds > 0)
+            if (expected != null && expectedObservedAt > 0)
             {
-                var age = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - expected.ObservedAtUnixSeconds;
+                var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 var maxAge = 2 * (_config.GetTorrentClient(instanceId)?.TorrentScanIntervalSeconds ?? 30);
-                if (age < 0 || age > maxAge)
-                    return Block("torrent.download-stale", $"The stall observation is {age}s old (limit {maxAge}s).", "Wait for a fresh stall evaluation.");
+                if (expectedObservedAt > now || readCompletedAt < readStartedAt
+                    || readCompletedAt > now || now - readStartedAt > maxAge)
+                    return Block("torrent.download-stale", "The final torrent refresh did not provide timely stall evidence.",
+                        "Wait for a fresh stall evaluation.");
+                // The old timestamp identifies the worker's observation, not the current snapshot.
+                // Keep its identity/counters fence and reevaluate the trigger with fresh live evidence.
                 if (expected.Downloaded != current.Downloaded || expected.AmountLeft != current.AmountLeft)
                     return Block("torrent.download-changed", "The torrent's downloaded or remaining bytes changed during authorization.", "Wait for a fresh stall evaluation.");
             }
+            current.ObservedAtUnixSeconds = readCompletedAt;
             if (stateBeforeOwnedPause != null && (SeedingService.IsStalledUploadState(stateBeforeOwnedPause)
                 || StalledUploadTracker.CanObserveDisconnected(current, stateBeforeOwnedPause) || intent == TorrentRemovalIntent.StalledDownload))
             {
@@ -887,6 +965,19 @@ public sealed class SafeDeletionService : ISafeDeletionService
         return false;
     }
 
+    internal static bool OrphanPathIsReserved(IEnumerable<string> reservations, string path, bool directory = false)
+    {
+        static string Prefix(string full) => Path.EndsInDirectorySeparator(full) ? full : full + Path.DirectorySeparatorChar;
+        var key = OrphanOwnershipKey(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
+        foreach (var reservation in reservations)
+        {
+            var reserved = OrphanOwnershipKey(Path.TrimEndingDirectorySeparator(Path.GetFullPath(reservation)));
+            if (key.Equals(reserved, OrphanOwnershipComparison) || key.StartsWith(Prefix(reserved), OrphanOwnershipComparison)
+                || directory && reserved.StartsWith(Prefix(key), OrphanOwnershipComparison)) return true;
+        }
+        return false;
+    }
+
     private static bool ReviewedOrphanStillMatches(string path, string? reviewed, bool directory)
     {
         if (!RecycleFileIdentity.IsSupported) return true;
@@ -913,7 +1004,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             || !inventory.IsComplete || (OperatingSystem.IsMacOS()
                 ? OrphanPathIsOwned(inventory.LocalPathReferences.Keys, full, includeDescendants: false)
                 : inventory.LocalPathReferences.ContainsKey(full))
-            || GetRecoveryPaths().Any(p => _paths.IsSafeDescendant(full, p)))
+            || OrphanPathIsReserved(GetRecoveryPaths(), full))
             return Task.FromResult(new SafeDeletionResult(false, true, 0, "File ownership is incomplete or the file is protected."));
         ct.ThrowIfCancellationRequested();
         var deleted = false;
@@ -940,7 +1031,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (mapping == null || ValidateSource(full, cfg) != null || !Directory.Exists(full)
             || cfg.Maintenance.PathMappings.Any(m => Path.TrimEndingDirectorySeparator(Path.GetFullPath(m.LocalPath)).Equals(
                     Path.TrimEndingDirectorySeparator(Path.GetFullPath(full)), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-            || IsAutomationStorage(full, _config, _paths) || GetRecoveryPaths().Any(p => _paths.IsSafeDescendant(full, p))
+            || IsAutomationStorage(full, _config, _paths) || OrphanPathIsReserved(GetRecoveryPaths(), full, directory: true)
             || !inventory.IsComplete || OrphanPathIsOwned(inventory.LocalPathReferences.Keys, full, includeDescendants: true)
             || cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, Path.GetRelativePath(mapping.LocalPath, full), OperatingSystem.IsWindows()))
             || Directory.EnumerateFileSystemEntries(full).Any())
@@ -965,7 +1056,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (cfg == null) return new(false, true, 0, "Torrent client is unconfigured.");
         var validation = ValidateFileSource(localPath, cfg);
         if (validation != null) return new(false, true, 0, validation);
-        if (GetRecoveryPaths().Any(p => _paths.IsSafeDescendant(localPath, p)))
+        if (OrphanPathIsReserved(GetRecoveryPaths(), localPath))
             return new(false, true, 0, "The file is protected by maintenance recovery evidence.");
         reviewedIdentity ??= RecycleFileIdentity.ReadOrphan(localPath, directory: false);
         var destination = BuildRecycleDestination(localPath, clientInstanceId, "orphans", cfg);
@@ -999,10 +1090,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
     private async Task<string[]?> InspectRegistrationFilesAsync(TorrentInfo expected, TorrentClientInstanceConfig config, CancellationToken ct)
     {
-        if (config.Maintenance.PathMappings.Count == 0)
-            return _config.GetAllTorrentClients().Values.Any(c => !c.Disabled
-                && MaintenanceRequirements.Enabled(MaintenanceOperation.OrphanScan, c.Maintenance)
-                && c.Maintenance.PathMappings.Any(m => c.Maintenance.Orphans.ScanRoots.Contains(m.LocalPath))) ? null : [];
+        // A later config change could make today's unmapped payload reachable to orphan cleanup.
+        if (config.Maintenance.PathMappings.Count == 0) return null;
 
         var inventory = await _inventory.CollectAsync(new Dictionary<string, InventoryRequirements>
         {
@@ -1012,8 +1101,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (item == null || !item.FilesComplete || !SeedingService.SameRemovalCandidate(expected, item.Torrent)
             || item.Files.Any(f => f.ExpectedLocalPath == null)) return null;
 
-        return item.Files.SelectMany(f => config.Type.Equals("qbittorrent", StringComparison.OrdinalIgnoreCase)
-            ? new[] { f.ExpectedLocalPath!, f.ExpectedLocalPath! + ".!qB" } : [f.ExpectedLocalPath!]).Distinct().ToArray();
+        return inventory.LocalPathReferences.Where(pair => pair.Value.Contains(item)).Select(pair => pair.Key).ToArray();
     }
 
     public IReadOnlyList<RecycleEntry> InspectRecycleEntries(string clientInstanceId)

@@ -29,7 +29,9 @@ internal static class ArrImportClient
     internal static async Task<JToken> ReadAsync(RestClient client, RestRequest request, CancellationToken ct)
     {
         var response = await ArrClientResponse.ExecuteAsync(client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET import evidence");
+        var query = request.Resource.IndexOfAny(['?', '#']);
+        var route = query < 0 ? request.Resource : request.Resource[..query];
+        ArrClientResponse.EnsureSuccess(response, $"GET {route}");
         return JToken.Parse(response.Content ?? throw new IOException("Missing import evidence."));
     }
 

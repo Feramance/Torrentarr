@@ -168,6 +168,8 @@ SearchOnly = false
 
 # Processing only mode (no searches)
 ProcessingOnly = false
+# Optional. Leave omitted or empty to disable blocklisting.
+# ArrErrorCodesToBlocklist = ["Not a Custom Format upgrade for existing movie file(s)."]
 
 [Radarr-Movies.Torrent]
 StallCheckAvailability = true
@@ -188,6 +190,8 @@ Managed = true
 Category = "sonarr-tv"
 SearchOnly = false
 ProcessingOnly = false
+# Optional. Leave omitted or empty to disable blocklisting.
+# ArrErrorCodesToBlocklist = ["Not a Custom Format upgrade for existing episode file(s)."]
 
 # Example Lidarr instance for music
 [Lidarr-Music]

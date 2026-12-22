@@ -30,6 +30,17 @@ Never remove, exclusions, free-space and recovery guards, import and shared-file
 and configured failed-category routing or recycling still apply. Changed torrent activity,
 category, location, or re-addition invalidates an earlier removal decision.
 
+## Persistent idle and stall deadlines
+
+Torrentarr stores idle upload, metadata and stalled-download timer start and expiry
+as UTC timestamps in its database, scoped to the client, torrent hash, addition
+time and timer type. Restarting or replacing the container does not restart an
+unchanged timer; changing the grace duration recalculates its deadline. Fresh
+progress, a resumed download or a replacement torrent invalidates old evidence.
+An expired timer is only a reason to reevaluate the current torrent: the final
+client, storage, import and HnR checks still apply. Time offline is not proof of
+tracker seeding credit.
+
 ## Finished uploads that are paused
 
 Torrentarr recognizes `pausedUP` on qBittorrent 4 and `stoppedUP` on qBittorrent 5.
@@ -195,6 +206,14 @@ separate from mandatory completion-based protection observations.
 ### RemoveTorrent
 
 -1 never; 1 ratio; 2 time; 3 either; 4 both. HnR protection still gates removal.
+
+The effective mode is checked after client, category, Arr, and tracker overrides.
+Ratio-only requires a positive ratio, time-only requires a positive duration,
+either requires at least one positive limit, and both requires both. An
+existing contradictory configuration is shown in Issues without preventing
+startup. Saving a new contradiction is rejected. To retire ordinary torrents
+that never attract peers, configure mode 3 with a positive time; it does not
+waive any HnR obligations.
 
 ### Retirement guards
 

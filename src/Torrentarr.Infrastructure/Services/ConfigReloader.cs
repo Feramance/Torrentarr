@@ -110,6 +110,8 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
     {
         var result = ConfigValidationHelper.ValidateAll(candidate);
         if (!result.Ok) return result;
+        using var operation = _config.BeginOperation();
+        if (RemovalPolicyValidation.NewError(_config, candidate) is { } removalError) return (false, removalError);
         foreach (var validate in ValidateCandidate?.GetInvocationList().Cast<Func<TorrentarrConfig, string?>>() ?? [])
             if (validate(candidate) is { } error) return (false, error);
         return (true, null);
