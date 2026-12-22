@@ -33,6 +33,7 @@ public class ArrSyncService
     private readonly IOperationalIssueReporter? _issues;
     private readonly IArrImportService? _imports;
     private readonly LidarrProfileTransitions? _lidarrTransitions;
+    private readonly QualityProfileSwitcherService? _profileSwitcher;
 
     public ArrSyncService(ILogger<ArrSyncService> logger, TorrentarrConfig config,
         TorrentarrDbContext db, DatabaseRestartCoordinator restartCoordinator)
@@ -44,7 +45,7 @@ public class ArrSyncService
         TorrentarrDbContext db,
         DatabaseRestartCoordinator restartCoordinator,
         ITorrentClientRegistry? torrents, ISafeDeletionService? deletion, IOperationalIssueReporter? issues = null, IArrImportService? imports = null,
-        LidarrProfileTransitions? lidarrTransitions = null)
+        LidarrProfileTransitions? lidarrTransitions = null, QualityProfileSwitcherService? profileSwitcher = null)
     {
         _logger = logger;
         _config = config;
@@ -55,6 +56,7 @@ public class ArrSyncService
         _issues = issues;
         _imports = imports;
         _lidarrTransitions = lidarrTransitions;
+        _profileSwitcher = profileSwitcher;
     }
 
     public async Task SyncAsync(string instanceName, CancellationToken ct = default)
@@ -95,23 +97,25 @@ public class ArrSyncService
             var catalog = new SearchCatalogState(ArrActivityTracking.ServerKey(arrConfig), arrConfig.Category,
                 DateTimeOffset.UtcNow.ToUnixTimeSeconds(), false, Guid.NewGuid().ToString("N"));
             if (_db.Database.IsSqlite()) MaintenancePersistence.Write(_db, SearchCatalogState.ObservationKey(instanceName), catalog);
+            var catalogRevision = _config.GetComponentRevision(instanceName);
+            IReadOnlyList<QualityProfile>? verifiedProfiles;
             switch (arrConfig.Type.ToLowerInvariant())
             {
                 case "radarr":
                     _logger.LogTrace("[{Instance}] Routing to Radarr sync handler", instanceName);
-                    await SyncRadarrAsync(instanceName, arrConfig, ct);
+                    verifiedProfiles = await SyncRadarrAsync(instanceName, arrConfig, ct);
                     break;
                 case "sonarr":
                     _logger.LogTrace("[{Instance}] Routing to Sonarr sync handler", instanceName);
-                    await SyncSonarrAsync(instanceName, arrConfig, ct);
+                    verifiedProfiles = await SyncSonarrAsync(instanceName, arrConfig, ct);
                     break;
                 case "lidarr":
                     _logger.LogTrace("[{Instance}] Routing to Lidarr sync handler", instanceName);
-                    await SyncLidarrAsync(instanceName, arrConfig, ct);
+                    verifiedProfiles = await SyncLidarrAsync(instanceName, arrConfig, ct);
                     break;
                 case "readarr":
                     _logger.LogTrace("[{Instance}] Routing to Readarr sync handler", instanceName);
-                    await SyncReadarrAsync(instanceName, arrConfig, ct);
+                    verifiedProfiles = await SyncReadarrAsync(instanceName, arrConfig, ct);
                     break;
                 default:
                     _logger.LogWarning("[{Instance}] ArrSyncService: unknown type {Type} for {Name}", instanceName, arrConfig.Type, instanceName);
@@ -128,6 +132,12 @@ public class ArrSyncService
                         .WithEvidence("Sync finished with incomplete dependency observations; existing sync policy was applied.") with
                     { Impact = "Synchronization finished with incomplete dependency evidence; inspect the affected operation before treating the catalog as current." }, ct);
                 else await _issues.ResolveAsync(SyncIssue(instanceName, "catalog"), ct);
+            }
+            if (_profileSwitcher != null && verifiedProfiles != null && failureObservation.Failure == null
+                && _config.IsOperationCurrent() && _config.GetLatestComponentRevision(instanceName) == catalogRevision)
+            {
+                ct.ThrowIfCancellationRequested();
+                await _profileSwitcher.RetryStuckProfilesAsync(instanceName, arrConfig, verifiedProfiles, ct);
             }
             _logger.LogInformation("[{Instance}] Sync completed for {Name}; elapsed={ElapsedMs:F1}ms", instanceName, instanceName, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         }
@@ -214,6 +224,42 @@ public class ArrSyncService
     private static OperationalIssueReport SyncIssue(string instance, string kind) => new("arr.sync." + kind, "system", "Arr " + kind + " synchronization failed",
         "The last confirmed queue or catalog state is retained.", "Check Arr connectivity and application logs; incomplete queues are never used to prune records.", ArrInstance: instance);
 
+    private async Task<bool> ObserveProfileMappingsAsync(string instance, ArrInstanceConfig config,
+        ArrQualityProfileInventory inventory, DateTime observedAt, CancellationToken ct)
+    {
+        if (!inventory.Verified || !_config.IsOperationCurrent()
+            || !ReferenceEquals(config, _config.ArrInstances.GetValueOrDefault(instance)))
+            return false;
+
+        ct.ThrowIfCancellationRequested();
+        var mappings = config.Search.QualityProfileMappings;
+        var names = inventory.Profiles.Select(profile => profile.Name).ToHashSet(mappings.Comparer);
+        var temporaryNames = names.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var missingMain = mappings.Keys.Where(name => !names.Contains(name)).ToArray();
+        var missingTemp = mappings.Values.Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(name => !temporaryNames.Contains(name)).ToArray();
+        var valid = missingMain.Length == 0 && missingTemp.Length == 0;
+        if (_issues != null)
+        {
+            var issue = new OperationalIssueReport("arr.profile.configuration", "system",
+                "Configured quality profiles are missing in Arr",
+                "Temporary profile switching and recovery are held for the affected mappings.",
+                "Update the Arr instance's Quality Profile Mappings to match profiles that exist in Arr.",
+                ArrInstance: instance, Target: "config");
+            if (valid)
+                await _issues.ResolveVerifiedAsync(issue, observedAt,
+                    "All configured names match the verified Arr quality profile inventory", ct);
+            else
+                await _issues.ReportAsync(issue.WithEvidence(
+                    $"Missing main profiles: {Describe(missingMain)}. Missing temporary profiles: {Describe(missingTemp)}."), ct);
+        }
+
+        return valid;
+
+        static string Describe(string[] missing) => missing.Length == 0 ? "none"
+            : string.Join(", ", missing.Select(name => $"'{DiagnosticText.Safe(name)}'"));
+    }
+
     internal static List<string>? GetCustomFormatNames(IEnumerable<List<CustomFormat>?> fileFormats)
     {
         var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -255,7 +301,7 @@ public class ArrSyncService
 
     // ── Radarr ──────────────────────────────────────────────────────────────
 
-    private async Task SyncRadarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task<IReadOnlyList<QualityProfile>?> SyncRadarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
         var client = new RadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
@@ -276,8 +322,10 @@ public class ArrSyncService
             installedFiles = [];
         }
 
-        var profiles = await client.GetQualityProfilesAsync(ct);
-        var profileDict = profiles.ToDictionary(p => p.Id);
+        var profileObservedAt = DateTime.UtcNow;
+        var inventory = await client.ReadQualityProfileInventoryAsync(ct);
+        var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
+        var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
 
         var dbMovies = await _db.Movies
             .Where(m => m.ArrInstance == instanceName)
@@ -374,6 +422,7 @@ public class ArrSyncService
             await ReconcileMissingMovieProfileIssuesAsync(instanceName, movies, catalogStartedAt, ct);
         _logger.LogInformation("[{Instance}] ArrSyncService: Radarr {Name} synced {Count} movies - Added: {Added}, Existing checked: {Updated}, Removal candidates: {Deleted}", instanceName, instanceName, movies.Count, added, updated, toDelete.Count);
         _logger.LogInformation("[{Instance}] Finished updating database for Radarr instance {Name}", instanceName, instanceName);
+        return mappingValid ? inventory.Profiles : null;
     }
 
     private async Task ReconcileMissingMovieProfileIssuesAsync(string instance, List<RadarrMovie> movies,
@@ -452,7 +501,7 @@ public class ArrSyncService
 
     // ── Sonarr ──────────────────────────────────────────────────────────────
 
-    private async Task SyncSonarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task<IReadOnlyList<QualityProfile>?> SyncSonarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
         var client = new SonarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
@@ -461,8 +510,10 @@ public class ArrSyncService
 
         var seriesList = await client.GetSeriesAsync(ct);
 
-        var profiles = await client.GetQualityProfilesAsync(ct);
-        var profileDict = profiles.ToDictionary(p => p.Id);
+        var profileObservedAt = DateTime.UtcNow;
+        var inventory = await client.ReadQualityProfileInventoryAsync(ct);
+        var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
+        var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
         var seriesProfileById = seriesList.ToDictionary(s => s.Id, s => s.QualityProfileId);
 
         var dbSeries = await _db.Series
@@ -649,6 +700,7 @@ public class ArrSyncService
         _logger.LogInformation("[{Instance}] ArrSyncService: Sonarr {Name} synced {SeriesCount} series - Series Added: {SeriesAdded}, Existing checked: {SeriesUpdated}, Removal candidates: {SeriesDeleted}, Episodes Added: {EpisodesAdded}, Updated: {EpisodesUpdated}, Deleted: {EpisodesDeleted}, Unchanged: {EpisodesUnchanged}",
             instanceName, instanceName, seriesList.Count, seriesAdded, seriesUpdated, seriesToDelete.Count, episodesAdded, episodesUpdated, episodesDeleted, episodesUnchanged);
         _logger.LogInformation("[{Instance}] Finished updating database for Sonarr instance {Name}", instanceName, instanceName);
+        return mappingValid ? inventory.Profiles : null;
     }
 
     private async Task SyncSonarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
@@ -893,15 +945,17 @@ public class ArrSyncService
 
     // ── Lidarr ──────────────────────────────────────────────────────────────
 
-    private async Task SyncLidarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task<IReadOnlyList<QualityProfile>?> SyncLidarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
         var client = new LidarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
 
         _logger.LogInformation("Started updating database for {Instance}", instanceName);
 
-        var qualityProfiles = await client.GetQualityProfilesAsync(ct);
-        var profileDict = qualityProfiles.ToDictionary(p => p.Id);
+        var profileObservedAt = DateTime.UtcNow;
+        var inventory = await client.ReadQualityProfileInventoryAsync(ct);
+        var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
+        var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
 
         // Fetch artists
         var artists = await client.GetArtistsAsync(ct);
@@ -1142,7 +1196,7 @@ public class ArrSyncService
             var tracks = await client.GetTracksAsync(ct: ct, artistId: artist.Id);
             var artistAlbumIds = albumEntityByLidarrId.Values.Where(a => a.ArtistId == artist.Id).Select(a => a.EntryId).ToHashSet();
             if (ShouldSkipDestructiveDelete(tracks.Count, existingTracks.Count(t => artistAlbumIds.Contains(t.AlbumId)), instanceName, $"tracks for artist {artist.Id}"))
-                return;
+                return null;
             if (tracks.Any(t => t.ArtistId > 0 && t.ArtistId != artist.Id))
                 throw new IOException($"Track inventory for artist {artist.Id} contains another artist's tracks.");
             allTracks.AddRange(tracks);
@@ -1154,7 +1208,7 @@ public class ArrSyncService
             || mappableTrackCount != allTracks.Count)
         {
             _logger.LogWarning("[{Instance}] Track sync withheld: inventory is empty or some tracks have no known album; stored tracks preserved", instanceName);
-            return;
+            return null;
         }
 
         var byId = existingTracks.Where(t => t.ArrId > 0).ToDictionary(t => t.ArrId);
@@ -1188,6 +1242,7 @@ public class ArrSyncService
         _logger.LogInformation("[{Instance}] ArrSyncService: Lidarr {Name} synced - Artists: Added: {ArtistsAdded}, Existing checked: {ArtistsUpdated}, Removal candidates: {ArtistsDeleted} | Albums: Added: {AlbumsAdded}, Existing checked: {AlbumsUpdated}, Removal candidates: {AlbumsDeleted} | Tracks Added: {TracksAdded}, Updated: {TracksUpdated}, Deleted: {TracksDeleted}, Unchanged: {TracksUnchanged}",
             instanceName, instanceName, artistsAdded, artistsUpdated, artistsToDelete.Count, albumsAdded, albumsUpdated, albumsToDelete.Count, tracksAdded, tracksUpdated, removedTracks.Count, tracksUnchanged);
         _logger.LogInformation("Finished updating database for Lidarr instance {Name}", instanceName);
+        return mappingValid ? inventory.Profiles : null;
     }
 
     private async Task SyncLidarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
@@ -1242,15 +1297,17 @@ public class ArrSyncService
 
     // ── Readarr ─────────────────────────────────────────────────────────────
 
-    private async Task SyncReadarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task<IReadOnlyList<QualityProfile>?> SyncReadarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
         var client = new ReadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
 
         _logger.LogInformation("Started updating database for {Instance}", instanceName);
 
-        var qualityProfiles = await client.GetQualityProfilesAsync(ct);
-        var profileDict = qualityProfiles.ToDictionary(p => p.Id);
+        var profileObservedAt = DateTime.UtcNow;
+        var inventory = await client.ReadQualityProfileInventoryAsync(ct);
+        var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
+        var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
 
         var authors = await client.GetAuthorsAsync(ct);
 
@@ -1468,6 +1525,7 @@ public class ArrSyncService
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
         _logger.LogInformation("[{Instance}] ArrSyncService: Readarr {Name} synced - Authors: Added: {AuthorsAdded}, Existing checked: {AuthorsUpdated}, Removal candidates: {AuthorsDeleted} | Books: Added: {BooksAdded}, Existing checked: {BooksUpdated}, Removal candidates: {BooksDeleted}",
             instanceName, instanceName, authorsAdded, authorsUpdated, authorsToDelete.Count, booksAdded, booksUpdated, booksToDelete.Count);
+        return mappingValid ? inventory.Profiles : null;
     }
 
     private async Task SyncReadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)

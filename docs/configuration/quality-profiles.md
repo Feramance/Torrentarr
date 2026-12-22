@@ -270,6 +270,8 @@ SELECT Data FROM torrentarr_maintenance_state WHERE Key GLOB '*|profile-orphan';
 
 **Requirement:** Must configure `QualityProfileMappings`.
 
+Torrentarr checks the configured main and temporary names against the verified Arr profile inventory during catalog refresh. Missing names appear as a configuration error on the Issues page, rather than looking like an unavailable Arr service. After you correct the mapping, Torrentarr retries the affected eligible missing items and pending restorations automatically. It uses the new configured profile, retains recovery evidence until Arr confirms the change, and will not overwrite an unrelated or ambiguous profile.
+
 **Recommendation:** Great for Lidarr (rare music), less needed for Radarr/Sonarr (better availability).
 
 !!! warning "Platform-Specific Behavior: Sonarr"

@@ -37,12 +37,13 @@ public class PreCommitAutofixWorkflowTests
     }
 
     [Fact]
-    public void FormatterHooks_UseExpectedUpdatedRevisions()
+    public void FormatterHooks_UseVersionedPinsRatherThanFloatingRefs()
     {
         var config = GetRepositoryFileText(".pre-commit-config.yaml");
 
-        config.Should().Contain("rev: v2.16.0");
-        config.Should().Contain("rev: v4.0.0-alpha.8");
+        // The autoupdate workflow intentionally changes these version tags.
+        config.Should().MatchRegex(@"(?m)^- repo: https://github\.com/macisamuele/language-formatters-pre-commit-hooks\n  rev: v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$");
+        config.Should().MatchRegex(@"(?m)^- repo: https://github\.com/pre-commit/mirrors-prettier\n  rev: v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$");
     }
 
     private static string GetWorkflowText()

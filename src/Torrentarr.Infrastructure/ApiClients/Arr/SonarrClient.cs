@@ -360,18 +360,15 @@ public partial class SonarrClient : IArrActivityClient
     /// Get quality profiles
     /// </summary>
     public async Task<List<QualityProfile>> GetQualityProfilesAsync(CancellationToken ct = default)
+        => (await ReadQualityProfileInventoryAsync(ct)).Profiles;
+
+    internal async Task<ArrQualityProfileInventory> ReadQualityProfileInventoryAsync(CancellationToken ct)
     {
         var request = await CreateRequestAsync("qualityprofile", Method.Get, ct);
         AddApiKeyHeader(request);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<QualityProfile>>(response.Content) ?? new List<QualityProfile>();
-        }
-
-        return new List<QualityProfile>();
+        return ArrQualityProfileInventory.Read(response);
     }
 
     public async Task<List<EpisodeFile>> GetEpisodeFilesAsync(int seriesId, CancellationToken ct = default)

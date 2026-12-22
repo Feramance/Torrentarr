@@ -357,18 +357,15 @@ public partial class LidarrClient : IArrActivityClient
     /// Get quality profiles
     /// </summary>
     public async Task<List<QualityProfile>> GetQualityProfilesAsync(CancellationToken ct = default)
+        => (await ReadQualityProfileInventoryAsync(ct)).Profiles;
+
+    internal async Task<ArrQualityProfileInventory> ReadQualityProfileInventoryAsync(CancellationToken ct)
     {
         var request = new RestRequest("/api/v1/qualityprofile", Method.Get);
         AddApiKeyHeader(request);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<QualityProfile>>(response.Content) ?? new List<QualityProfile>();
-        }
-
-        return new List<QualityProfile>();
+        return ArrQualityProfileInventory.Read(response);
     }
 
     public async Task<List<TrackFile>> GetTrackFilesByAlbumAsync(int albumId, CancellationToken ct = default)

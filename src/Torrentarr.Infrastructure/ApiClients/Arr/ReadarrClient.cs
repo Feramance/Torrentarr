@@ -229,17 +229,16 @@ public partial class ReadarrClient : IArrActivityClient
     }
 
     public async Task<List<QualityProfile>> GetQualityProfilesAsync(CancellationToken ct = default)
+        => (await ReadQualityProfileInventoryAsync(ct)).Profiles;
+
+    internal async Task<ArrQualityProfileInventory> ReadQualityProfileInventoryAsync(CancellationToken ct)
     {
         var request = new RestRequest("/api/v1/qualityprofile", Method.Get);
         AddApiKeyHeader(request);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/qualityprofile");
-
-        if (string.IsNullOrEmpty(response.Content))
-            return new List<QualityProfile>();
-
-        return JsonConvert.DeserializeObject<List<QualityProfile>>(response.Content) ?? new List<QualityProfile>();
+        return ArrQualityProfileInventory.Read(response);
     }
 
     public async Task<List<ReadarrBookFile>> GetBookFilesByAuthorAsync(int authorId, CancellationToken ct = default)

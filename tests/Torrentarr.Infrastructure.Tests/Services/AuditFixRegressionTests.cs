@@ -574,6 +574,149 @@ public sealed class AuditFixRegressionTests
     }
 
     [Theory]
+    [InlineData("sonarr")]
+    [InlineData("lidarr")]
+    [InlineData("readarr")]
+    public async Task CorrectedMappingRetriesThroughMissingChildOwner(string type)
+    {
+        using var stub = new ArrStub(type) { Profile = 7 };
+        stub.ProfilesResponse = """[{"id":7,"name":"HD"},{"id":66,"name":"SD"}]""";
+        var cfg = Config(type, stub.Url); cfg.Search.QualityProfileMappings["HD"] = "SD";
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        object owner = type switch
+        {
+            "sonarr" => new SeriesFilesModel { ArrId = 42, TvdbId = 42, ArrInstance = "Arr" },
+            "lidarr" => new ArtistFilesModel { ArrId = 42, ArrInstance = "Arr" },
+            _ => new AuthorFilesModel { ArrId = 42, ArrInstance = "Arr" }
+        };
+        var entry = db.Add(owner);
+        entry.Property("OriginalProfileId").CurrentValue = 7;
+        entry.Property("CurrentProfileId").CurrentValue = 99;
+        entry.Property("ProfileRecoveryBinding").CurrentValue = QualityProfileSwitcherService.BindingPrefix(cfg)
+            + (type == "sonarr" ? "42" : type == "lidarr" ? "artist-42" : "author-42");
+        if (type == "sonarr") db.Episodes.Add(new()
+        {
+            ArrId = 51,
+            ArrSeriesId = 42,
+            ArrInstance = "Arr",
+            Monitored = true,
+            SeasonNumber = 1,
+            AirDateUtc = DateTime.UtcNow.AddDays(-1),
+            Reason = "Missing"
+        });
+        else if (type == "lidarr") db.Albums.Add(new() { ArrId = 51, ArrArtistId = 42, ArrInstance = "Arr", Monitored = true, Reason = "Missing" });
+        else db.Books.Add(new() { ArrId = 51, ArrAuthorId = 42, ArrInstance = "Arr", Monitored = true, Reason = "Missing" });
+        await db.SaveChangesAsync();
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        await service.RetryStuckProfilesAsync("Arr", cfg, Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!, default);
+        stub.Profile.Should().Be(66);
+        stub.Puts.Should().Be(1);
+        entry.Property("CurrentProfileId").CurrentValue.Should().Be(66);
+    }
+
+    [Fact]
+    public async Task CatalogRefreshRetriesHeldProfileOnlyAfterConfigurationIsCorrected()
+    {
+        using var stub = new ArrStub("radarr") { Profile = 99 };
+        stub.ProfilesResponse = """[{"id":7,"name":"HD"},{"id":99,"name":"Any"},{"id":66,"name":"SD"}]""";
+        var cfg = Config("radarr", stub.Url);
+        cfg.Search.QualityProfileMappings["HD"] = "Missing Target";
+        var config = new TorrentarrConfig(); config.ArrInstances["Arr"] = cfg;
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        db.Movies.Add(new()
+        {
+            ArrId = 42,
+            TmdbId = 42,
+            ArrInstance = "Arr",
+            Monitored = true,
+            Reason = "Missing",
+            QualityProfileId = 99,
+            OriginalProfileId = 7,
+            CurrentProfileId = 99,
+            ProfileRecoveryBinding = QualityProfileSwitcherService.BindingPrefix(cfg) + "42"
+        });
+        db.OperationalIssues.Add(new() { ArrInstance = "Arr", SubjectType = "profile", SubjectId = "42", Code = "profile.prepare" });
+        await db.SaveChangesAsync();
+        var reporter = new Mock<IOperationalIssueReporter>();
+        var switcher = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter.Object);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new(), null, null, reporter.Object, profileSwitcher: switcher);
+        await sync.SyncAsync("Arr");
+        stub.Puts.Should().Be(0);
+        reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "arr.profile.configuration" && i.ArrInstance == "Arr"), It.IsAny<CancellationToken>()), Times.Once);
+        cfg.Search.QualityProfileMappings["HD"] = "SD";
+        await sync.SyncAsync("Arr");
+        stub.Profile.Should().Be(66);
+        stub.Puts.Should().Be(2);
+        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "profile.prepare" && i.SubjectId == "42"), It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+        (await db.Movies.AsNoTracking().SingleAsync()).CurrentProfileId.Should().Be(66);
+    }
+
+    [Theory]
+    [InlineData("recreated target", 7, 7, 66, 1, true)]
+    [InlineData("stale receipt without issue", 7, 7, 66, 1, true)]
+    [InlineData("changed target", 99, 7, 66, 2, true)]
+    [InlineData("deleted main", 99, 11, 99, 0, true)]
+    [InlineData("new configured main", 11, 11, 66, 1, true)]
+    [InlineData("legacy deleted main", 99, 11, 99, 0, true)]
+    [InlineData("manual edit", 11, 7, 66, 0, false)]
+    [InlineData("different endpoint", 99, 7, 66, 0, false)]
+    [InlineData("ambiguous main", 99, 11, 99, 0, false)]
+    [InlineData("restore deleted main", 99, 11, 99, 1, true)]
+    public async Task VerifiedCorrectedMappingRepairsOnlyStuckItems(string scenario, int observed, int main, int temp, int puts, bool resolves)
+    {
+        using var stub = new ArrStub("radarr") { Profile = observed };
+        var cfg = Config("radarr", stub.Url);
+        var mainDeleted = main == 11;
+        stub.ProfilesResponse = mainDeleted
+            ? """[{"id":99,"name":"Any"},{"id":66,"name":"SD"},{"id":11,"name":"New Main"},{"id":12,"name":"Other"}]"""
+            : (scenario == "recreated target"
+                ? """[{"id":7,"name":"HD"},{"id":66,"name":"SD"},{"id":11,"name":"Other"}]"""
+                : """[{"id":7,"name":"HD"},{"id":99,"name":"Any"},{"id":66,"name":"SD"},{"id":11,"name":"Other"}]""");
+        cfg.Search.QualityProfileMappings.Clear();
+        cfg.Search.QualityProfileMappings[mainDeleted ? "New Main" : "HD"] = temp == 99 ? "Any" : "SD";
+        if (scenario == "ambiguous main") cfg.Search.QualityProfileMappings["Other"] = "Any";
+        var restore = scenario == "restore deleted main";
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var binding = QualityProfileSwitcherService.BindingPrefix(cfg) + "42";
+        db.Movies.Add(new()
+        {
+            ArrId = 42,
+            TmdbId = 42,
+            ArrInstance = "Arr",
+            Monitored = true,
+            Reason = "Missing",
+            QualityProfileId = observed,
+            OriginalProfileId = 7,
+            CurrentProfileId = 99,
+            ProfileRecoveryBinding = scenario == "legacy deleted main" ? null : scenario == "different endpoint" ? "radarr:other:42" : binding
+        });
+        db.Movies.Add(new() { ArrId = 51, TmdbId = 51, ArrInstance = "Arr", Monitored = true, Reason = "Missing", QualityProfileId = 7 });
+        if (scenario != "stale receipt without issue")
+            db.OperationalIssues.Add(new() { ArrInstance = "Arr", SubjectType = "profile", SubjectId = "42", Code = restore ? "profile.restore" : "profile.prepare" });
+        await db.SaveChangesAsync();
+        var reporter = new Mock<IOperationalIssueReporter>();
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new(), reporter.Object);
+        await service.RetryStuckProfilesAsync("Arr", cfg, Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!, default);
+        stub.Puts.Should().Be(puts);
+        stub.Profile.Should().Be(resolves ? (restore ? main : temp) : observed);
+        var row = await db.Movies.AsNoTracking().SingleAsync(m => m.ArrId == 42);
+        row.OriginalProfileId.Should().Be(resolves ? (restore ? null : main) : 7);
+        row.CurrentProfileId.Should().Be(resolves ? (restore ? main : temp) : 99);
+        if (resolves && !restore) row.ProfileRecoveryBinding.Should().Be(binding);
+        (await db.Movies.AsNoTracking().SingleAsync(m => m.ArrId == 51)).OriginalProfileId.Should().BeNull();
+        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == (restore ? "profile.restore" : "profile.prepare") && i.SubjectId == "42"), It.IsAny<CancellationToken>()), resolves ? Times.AtLeastOnce() : Times.Never());
+    }
+
+    [Theory]
     [InlineData("original", 1)]
     [InlineData("disabled startup", 1)]
     [InlineData("endpoint changed", 0)]
