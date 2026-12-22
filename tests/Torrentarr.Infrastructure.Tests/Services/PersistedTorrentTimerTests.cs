@@ -738,6 +738,66 @@ public sealed class PersistedTorrentTimerTests
             PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.DownloadObservation, "fixture", 121, 121, 60)!.StartedAtUtc);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BusyPendingReceiptFlushRetainsBothLatestInventoryInterruptions(bool uploadPending)
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+        using var writer = fixture.Open();
+        var download = Item();
+        download.Hash = "download";
+        download.State = "stalledDL";
+        download.Progress = 0.3;
+        var upload = Item();
+        upload.Hash = "upload";
+        var sibling = Item();
+        sibling.ClientInstanceId = "second";
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, download, PersistedTorrentTimers.DownloadObservation, "fixture", 100, 100, 60));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, download, PersistedTorrentTimers.Download, "base", 100, 100, 60));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, upload, PersistedTorrentTimers.Upload, "fixture", 100, 100, 60));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, sibling, PersistedTorrentTimers.Upload, "fixture", 100, 100, 60));
+        PendingAdditionalStallReset.Record(db, "one", 110, NullLogger.Instance, upload: uploadPending);
+        using (var held = writer.Database.BeginTransaction())
+        {
+            writer.Database.ExecuteSqlRaw("UPDATE torrentarr_timers SET ObservedAtUtc=ObservedAtUtc");
+            download.State = "pausedDL";
+            upload.State = "pausedUP";
+            await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, [download, upload], 120, default);
+            held.Commit();
+        }
+        Assert.True(await PendingAdditionalStallReset.FlushAsync(db, "one", default, NullLogger.Instance, null));
+        Assert.Null(PersistedTorrentTimers.Observe(db, download, PersistedTorrentTimers.DownloadObservation, "fixture", 115, 115, 60));
+        Assert.Null(PersistedTorrentTimers.Observe(db, upload, PersistedTorrentTimers.Upload, "fixture", 115, 115, 60));
+        Assert.Equal(121, PersistedTorrentTimers.Observe(db, download, PersistedTorrentTimers.DownloadObservation, "fixture", 121, 121, 60)!.StartedAtUtc);
+        Assert.Equal(121, PersistedTorrentTimers.Observe(db, upload, PersistedTorrentTimers.Upload, "fixture", 121, 121, 60)!.StartedAtUtc);
+        Assert.Equal(160, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Download).ExpiresAtUtc);
+        Assert.Equal(160, db.TorrentTimers.AsNoTracking().Single(t => t.Client == "SECOND").ExpiresAtUtc);
+    }
+
+    [Fact]
+    public async Task UnreadablePendingReceiptDoesNotLoseLatestInventoryInterruption()
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var torrent = Item();
+        torrent.State = "stalledDL";
+        torrent.Progress = 0.3;
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.DownloadObservation, "fixture", 100, 100, 60));
+        PendingAdditionalStallReset.Record(db, "one", 110, NullLogger.Instance, upload: true);
+        var folder = Assert.Single(Directory.GetDirectories(db.Database.GetDbConnection().DataSource + ".stall-interruptions"));
+        var invalid = Path.Combine(folder, "invalid.pending");
+        File.WriteAllText(invalid, "");
+        torrent.State = "pausedDL";
+        await Assert.ThrowsAsync<InvalidDataException>(() => PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, [torrent], 120, default));
+        File.Delete(invalid);
+        Assert.True(await PendingAdditionalStallReset.FlushAsync(db, "one", default, NullLogger.Instance, null));
+        Assert.Null(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.DownloadObservation, "fixture", 115, 115, 60));
+        Assert.Equal(121, PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.DownloadObservation, "fixture", 121, 121, 60)!.StartedAtUtc);
+    }
+
     private sealed class TestClock : TimeProvider
     {
         public DateTimeOffset Now { get; set; }

@@ -127,11 +127,20 @@ internal static class PersistedTorrentTimers
     {
         if (!db.Database.IsSqlite()) return;
         logger ??= NullLogger.Instance;
-        try
+        bool flushed;
+        try { flushed = await PendingAdditionalStallReset.FlushAsync(db, clientId, ct, logger, issues); }
+        catch (SqliteWriteBusyException) { flushed = false; }
+        catch (Exception) when (!ct.IsCancellationRequested)
         {
-            if (!await PendingAdditionalStallReset.FlushAsync(db, clientId, ct, logger, issues)) return;
+            PendingAdditionalStallReset.RecordClientInterruption(db, clientId, observedAt, logger);
+            throw;
         }
-        catch (SqliteWriteBusyException) { return; }
+        if (!flushed)
+        {
+            // The latest inventory could have interrupted either observation scope while its predecessor remains pending.
+            PendingAdditionalStallReset.RecordClientInterruption(db, clientId, observedAt, logger);
+            return;
+        }
         var client = clientId.ToUpperInvariant();
         var query = db.TorrentTimers.Where(t => t.Client == client && t.ObservedAtUtc <= observedAt);
         if (category != null)

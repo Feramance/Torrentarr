@@ -32,7 +32,7 @@ public class ProcessOrchestratorServiceTests
             .UseSqlite("Data Source=:memory:").Options);
         db.Database.OpenConnection(); db.Database.EnsureCreated();
         var seen = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 10;
-        foreach (var (client, hash, category) in new[] { ("ONE", "MISSING", "movies"), ("ONE", "OTHER", "tv"), ("ONE", "PRESENT", "tv"), ("SIBLING", "MISSING", "movies") })
+        foreach (var (client, hash, category) in new[] { ("ONE", "MISSING", "movies"), ("ONE", "OTHER", "tv"), ("ONE", "PRESENT-UP", "tv"), ("ONE", "PRESENT-DL", "tv"), ("SIBLING", "MISSING", "movies") })
         {
             foreach (var kind in new[] { "download-observation", "upload", "download" })
                 db.TorrentTimers.Add(new()
@@ -52,8 +52,11 @@ public class ProcessOrchestratorServiceTests
         using var ct = new CancellationTokenSource();
         var clientMock = new Mock<ITorrentClient>();
         // The complete response contains an unmanaged category; local filtering must not retire it.
-        List<TorrentInfo> full = [new() { Hash = "present", AddedOn = 1, Category = "tv", State = "stalledUP",
-            Progress = 1, NumSeeds = 0, NumLeechs = 0, Uploaded = 0 }];
+        List<TorrentInfo> full =
+        [
+            new() { Hash = "present-up", AddedOn = 1, Category = "tv", State = "stalledUP", Progress = 1, NumSeeds = 0, NumLeechs = 0, Uploaded = 0 },
+            new() { Hash = "present-dl", AddedOn = 1, Category = "tv", State = "stalledDL", Progress = 0.3 }
+        ];
         clientMock.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((string? category, string? _, CancellationToken _) => category == null ? full : []);
         if (outcome == "failure")
@@ -92,8 +95,13 @@ public class ProcessOrchestratorServiceTests
         {
             bool reset = outcome == "failure" ? timer.Kind != "download"
                 : outcome != "shutdown" && (operation != "category" || timer.Category == "movies")
-                    && timer.Hash != "PRESENT";
-            // A complete missing identity invalidates base timers as well; interruption only resets observation kinds.
+                    && (timer.Hash switch
+                    {
+                        "PRESENT-UP" => timer.Kind == "download-observation",
+                        "PRESENT-DL" => timer.Kind == "upload",
+                        _ => true
+                    });
+            // A complete missing identity invalidates base timers as well; incompatible present state only resets observations.
             timer.StartedAtUtc.Should().Be(reset ? 0 : seen, $"{operation}/{outcome}/{timer.Hash}/{timer.Kind}");
         }
         if (outcome == "fallback")
