@@ -45,6 +45,7 @@ public class ArrProfileConfigurationIssueTests
 
         var inventoryReply = new InventoryReply(200, "null");
         var requests = 0;
+        using var shutdown = new CancellationTokenSource();
         var server = RespondAsync();
         try
         {
@@ -78,6 +79,7 @@ public class ArrProfileConfigurationIssueTests
         }
         finally
         {
+            shutdown.Cancel();
             listener.Close();
             await server;
         }
@@ -100,7 +102,7 @@ public class ArrProfileConfigurationIssueTests
             {
                 HttpListenerContext ctx;
                 try { ctx = await listener.GetContextAsync(); }
-                catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException && !listener.IsListening) { return; }
+                catch (Exception ex) when (shutdown.IsCancellationRequested && (ex is HttpListenerException or ObjectDisposedException)) { return; }
                 var path = ctx.Request.Url!.AbsolutePath;
                 var profiles = path.EndsWith("/qualityprofile", StringComparison.OrdinalIgnoreCase);
                 if (profiles) Interlocked.Increment(ref requests);
