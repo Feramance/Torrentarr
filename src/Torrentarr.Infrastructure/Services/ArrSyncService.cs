@@ -247,8 +247,15 @@ public class ArrSyncService
                 "Update the Arr instance's Quality Profile Mappings to match profiles that exist in Arr.",
                 ArrInstance: instance, Target: "config");
             if (valid)
-                await _issues.ResolveVerifiedAsync(issue, observedAt,
-                    "All configured names match the verified Arr quality profile inventory", ct);
+            {
+                // Valid inventories should only resolve an actual outstanding report, not enqueue recovery on every healthy scan.
+                if ((_issues.Pending?.Any(p => !p.Resolved && p.Report.Code == issue.Code
+                        && string.Equals(p.Report.ArrInstance, instance, StringComparison.OrdinalIgnoreCase)) == true)
+                    || await _db.OperationalIssues.AsNoTracking().AnyAsync(i => i.Code == issue.Code
+                        && i.ArrInstance == instance && i.ResolvedAt == null, ct))
+                    await _issues.ResolveVerifiedAsync(issue, observedAt,
+                        "All configured names match the verified Arr quality profile inventory", ct);
+            }
             else
                 await _issues.ReportAsync(issue.WithEvidence(
                     $"Missing main profiles: {Describe(missingMain)}. Missing temporary profiles: {Describe(missingTemp)}."), ct);

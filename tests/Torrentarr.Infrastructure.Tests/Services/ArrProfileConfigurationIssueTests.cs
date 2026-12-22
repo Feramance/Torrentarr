@@ -33,6 +33,9 @@ public class ArrProfileConfigurationIssueTests
         var issues = new Mock<IOperationalIssueReporter>();
         var missing = new List<OperationalIssueReport>();
         var resolved = new List<OperationalIssueReport>();
+        // Simulate the real reporter's busy-database pending state for Sonarr; the other cases persist the report.
+        var pending = new List<PendingOperationalIssue>();
+        issues.SetupGet(i => i.Pending).Returns(() => pending);
         issues.Setup(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.profile.configuration"), It.IsAny<CancellationToken>()))
             .Callback<OperationalIssueReport, CancellationToken>((report, _) => missing.Add(report)).Returns(Task.CompletedTask);
         issues.Setup(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.profile.configuration"),
@@ -46,6 +49,7 @@ public class ArrProfileConfigurationIssueTests
         try
         {
             await SyncWithInventory(200, "null");
+            await SyncWithInventory(200, """[{"id":7,"name":"Old Main"},{"id":8,"name":"Old Temp"}]""");
             missing.Should().BeEmpty();
             resolved.Should().BeEmpty();
 
@@ -55,6 +59,12 @@ public class ArrProfileConfigurationIssueTests
             report.Severity.Should().Be("error");
             report.Category.Should().Be("system");
             report.Evidence!.Detail.Should().Contain("Missing main profiles: 'Old Main'").And.Contain("Missing temporary profiles: 'Old Temp'");
+            if (type == "sonarr") pending.Add(new(report, false, DateTime.UtcNow));
+            else
+            {
+                db.OperationalIssues.Add(new() { Code = report.Code, ArrInstance = report.ArrInstance, Category = report.Category });
+                await db.SaveChangesAsync();
+            }
 
             await SyncWithInventory(401, "[]", type == "readarr");
             await SyncWithInventory(200, """[{"id":"7","name":"Old Main"},{"id":8,"name":"Old Temp"}]""");
