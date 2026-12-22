@@ -321,7 +321,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 var torrents = inventory = await client.GetTorrentsAsync(cancellationToken: inspectionCt);
                 var observedAt = Clock.GetUtcNow().ToUnixTimeSeconds();
                 foreach (var torrent in torrents) torrent.ObservedAtUnixSeconds = observedAt;
-                await PersistedTorrentTimers.ForgetMissingAsync(db, id, null, torrents, observedAt, inspectionCt);
+                await PersistedTorrentTimers.ForgetMissingAsync(db, id, null, torrents, observedAt, inspectionCt, _logger, issues);
                 _lastInventory[id] = new(inspectionStarted, _config.Revision, client, torrents.DistinctBy(t => t.Hash, StringComparer.OrdinalIgnoreCase)
                     .ToDictionary(t => t.Hash, t => new InventoryEntry(t.Hash, t.AddedOn, t.Name, t.Category, t.State, t.Tags, t.EndpointBinding), StringComparer.OrdinalIgnoreCase));
                 var excluded = torrents.Where(t => t.IsAutomationExcluded()).Select(t => t.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);

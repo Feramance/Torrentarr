@@ -256,7 +256,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             }
             await RetirementGuard.ForgetAsync(_dbContext, _config, id, category, torrents, ct);
             _downloadStalls?.ForgetMissing(id, category, torrents);
-            await PersistedTorrentTimers.ForgetMissingAsync(_dbContext, id, category, torrents, observedAt, ct);
+            await PersistedTorrentTimers.ForgetMissingAsync(_dbContext, id, category, torrents, observedAt, ct, _logger, _issues);
             observedClients.Add(id);
             return torrents;
         }

@@ -74,16 +74,21 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             };
             Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.MetadataObservation, "additional", first, first, 60));
             Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.DownloadObservation, "additional", first, first, 60));
+            Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Upload, "additional", first, first, 60));
+            Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.LegacyUpload, "additional", first, first, 60));
             Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Download, "ordinary", first, first - 10, 60));
             if (pendingInterruption)
+            {
                 PendingAdditionalStallReset.Record(db, torrent.ClientInstanceId, first + 30, NullLogger.Instance);
+                PendingAdditionalStallReset.Record(db, torrent.ClientInstanceId, first + 30, NullLogger.Instance, upload: true);
+            }
 
             var beforeBackup = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
             Assert.True(await DatabaseHealthService.BackupFileAsync(source, destination, NullLogger.Instance));
             Assert.Empty(Directory.GetFiles(path, "*.tmp*", SearchOption.TopDirectoryOnly));
             using var restored = Open(destination);
             var markers = restored.TorrentTimers.AsNoTracking().Where(t => t.Kind != PersistedTorrentTimers.Download).ToList();
-            Assert.Equal(2, markers.Count);
+            Assert.Equal(4, markers.Count);
             Assert.All(markers, marker =>
             {
                 Assert.Equal((0L, 0L), (marker.StartedAtUtc, marker.ExpiresAtUtc));
@@ -99,7 +104,7 @@ public sealed class DatabaseHealthServiceTests : IDisposable
                 original => Assert.Equal((first, first + 60), (original.StartedAtUtc, original.ExpiresAtUtc)));
             if (pendingInterruption)
             {
-                Assert.Single(Directory.GetFiles(source + ".stall-interruptions", "*.pending", SearchOption.AllDirectories));
+                Assert.Equal(2, Directory.GetFiles(source + ".stall-interruptions", "*.pending", SearchOption.AllDirectories).Length);
                 Assert.True(await PendingAdditionalStallReset.FlushAsync(db, torrent.ClientInstanceId, default, NullLogger.Instance, null));
             }
         }

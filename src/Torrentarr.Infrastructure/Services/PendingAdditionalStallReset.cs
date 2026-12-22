@@ -16,8 +16,9 @@ namespace Torrentarr.Infrastructure.Services;
 internal static class PendingAdditionalStallReset
 {
     private static readonly ConcurrentDictionary<(string Database, string Client), long> Pending = new();
+    private static readonly ConcurrentDictionary<(string Database, string Client), long> PendingUpload = new();
 
-    private static ((string Database, string Client) Key, string? Directory) Scope(TorrentarrDbContext db, string clientId)
+    private static ((string Database, string Client) Key, string? Directory) Scope(TorrentarrDbContext db, string clientId, bool upload)
     {
         var connection = db.Database.GetDbConnection();
         var builder = new SqliteConnectionStringBuilder(connection.ConnectionString);
@@ -30,7 +31,8 @@ internal static class PendingAdditionalStallReset
             return ((name, client), null);
         }
         var database = Path.GetFullPath(builder.DataSource);
-        var folder = Path.Combine(database + ".stall-interruptions", Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(client))));
+        var folder = Path.Combine(database + ".stall-interruptions",
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(client))) + (upload ? "-upload" : ""));
         return ((database, client), folder);
     }
 
@@ -41,11 +43,12 @@ internal static class PendingAdditionalStallReset
         catch (DirectoryNotFoundException) { return []; }
     }
 
-    internal static void Record(TorrentarrDbContext db, string clientId, long observedAt, ILogger logger)
+    internal static void Record(TorrentarrDbContext db, string clientId, long observedAt, ILogger logger, bool upload = false)
     {
         if (!db.Database.IsSqlite()) return;
-        var scope = Scope(db, clientId);
-        Pending.AddOrUpdate(scope.Key, observedAt, (_, previous) => Math.Max(previous, observedAt));
+        var scope = Scope(db, clientId, upload);
+        var pending = upload ? PendingUpload : Pending;
+        pending.AddOrUpdate(scope.Key, observedAt, (_, previous) => Math.Max(previous, observedAt));
         if (scope.Directory == null) return;
         try
         {
@@ -61,20 +64,30 @@ internal static class PendingAdditionalStallReset
         }
     }
 
-    internal static bool IsPending(TorrentarrDbContext db, string clientId)
+    internal static bool IsPending(TorrentarrDbContext db, string clientId, bool upload = false)
     {
         if (!db.Database.IsSqlite()) return false;
-        var scope = Scope(db, clientId);
-        return Pending.ContainsKey(scope.Key) || Receipts(scope.Directory).Length > 0;
+        var scope = Scope(db, clientId, upload);
+        var pending = upload ? PendingUpload : Pending;
+        return pending.ContainsKey(scope.Key) || Receipts(scope.Directory).Length > 0;
     }
 
     internal static async Task<bool> FlushAsync(TorrentarrDbContext db, string clientId, CancellationToken ct,
         ILogger logger, IOperationalIssueReporter? issues)
     {
         if (!db.Database.IsSqlite()) return true;
-        var scope = Scope(db, clientId);
+        var download = await FlushKindAsync(db, clientId, upload: false, ct, logger, issues);
+        var upload = await FlushKindAsync(db, clientId, upload: true, ct, logger, issues);
+        return download && upload;
+    }
+
+    private static async Task<bool> FlushKindAsync(TorrentarrDbContext db, string clientId, bool upload,
+        CancellationToken ct, ILogger logger, IOperationalIssueReporter? issues)
+    {
+        var scope = Scope(db, clientId, upload);
+        var pending = upload ? PendingUpload : Pending;
         var files = Receipts(scope.Directory);
-        var local = Pending.TryGetValue(scope.Key, out var observedAt);
+        var local = pending.TryGetValue(scope.Key, out var observedAt);
         if (!local && files.Length == 0) return true;
         foreach (var file in files)
         {
@@ -85,10 +98,10 @@ internal static class PendingAdditionalStallReset
                 throw new InvalidDataException("A pending stall interruption receipt has an invalid timestamp.");
             observedAt = Math.Max(observedAt, timestamp);
         }
-        await PersistedTorrentTimers.ForgetAdditionalForClientAsync(db, clientId, observedAt, ct, logger, issues);
-        if (local && Pending.TryGetValue(scope.Key, out var saved) && saved <= observedAt)
-            Pending.TryRemove(new KeyValuePair<(string Database, string Client), long>(scope.Key, saved));
+        await PersistedTorrentTimers.ForgetObservationsForClientAsync(db, clientId, observedAt, upload, ct, logger, issues);
+        if (local && pending.TryGetValue(scope.Key, out var saved) && saved <= observedAt)
+            pending.TryRemove(new KeyValuePair<(string Database, string Client), long>(scope.Key, saved));
         foreach (var file in files) File.Delete(file);
-        return !IsPending(db, clientId);
+        return !IsPending(db, clientId, upload);
     }
 }

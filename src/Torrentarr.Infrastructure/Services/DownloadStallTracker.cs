@@ -25,7 +25,6 @@ public sealed class DownloadStallTracker
         TorrentInfo torrent, long now, long resumedAt, long duration, bool additional)
     {
         if (!db.Database.IsSqlite()) return null;
-        if (additional && PendingAdditionalStallReset.IsPending(db, torrent.ClientInstanceId)) return null;
         if (!PersistedTorrentTimers.IsFresh(torrent, now, client?.TorrentScanIntervalSeconds ?? 30)
             || torrent.ObservedAtUnixSeconds <= resumedAt) return null;
         var observedAt = torrent.ObservedAtUnixSeconds;

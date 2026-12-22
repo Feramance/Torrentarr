@@ -357,9 +357,9 @@ copy, so SQLite opens it without sidecars from the old database.
     deletes them for you. Close the other app and retry, or use a fresh path.
     The active source database and its companion files cannot be destinations.
 
-    A database-only online backup restarts additional stall-observation windows
-    when restored, so an interruption receipt outside SQLite cannot be lost and
-    leave obsolete continuity evidence trusted. Ordinary stall timers and other
+    A database-only online backup restarts additional download and idle upload
+    observation windows when restored, so an interruption receipt outside SQLite cannot be lost and
+    leave obsolete continuity evidence trusted. Ordinary stall timers, seeding counters and other
     operational records are preserved; the live database is unchanged.
 
     If the backup process is forcibly stopped, it can leave an unpublished

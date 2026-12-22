@@ -149,6 +149,72 @@ public sealed class PersistedTorrentTimerTests
         Assert.Equal((121L, 181L), (later.StartedAtUtc, later.ExpiresAtUtc));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task BusyInventoryInterruptionRetainsObservationalFenceUntilRecovery(bool missing)
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+        using var writer = fixture.Open();
+        var now = 100L;
+        var metadata = Item(); metadata.State = "metaDL"; metadata.Hash = "metadata";
+        var upload = Item(); upload.Hash = "upload";
+        var sibling = Item(); sibling.ClientInstanceId = "second";
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, metadata, PersistedTorrentTimers.MetadataObservation, "idle", now, now, 60));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, upload, PersistedTorrentTimers.Upload, "idle", now, now, 60));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, metadata, PersistedTorrentTimers.Download, "base", now, now, 60));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, sibling, PersistedTorrentTimers.Upload, "idle", now, now, 60));
+
+        using var held = writer.Database.BeginTransaction();
+        writer.Database.ExecuteSqlRaw("UPDATE torrentarr_timers SET ObservedAtUtc=ObservedAtUtc");
+        metadata.State = "downloading";
+        upload.NumLeechs = 1;
+        await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, missing ? [] : [metadata, upload], 120, default);
+        held.Commit();
+
+        metadata.State = "metaDL"; upload.NumLeechs = 0;
+        Assert.Null(PersistedTorrentTimers.Observe(db, metadata, PersistedTorrentTimers.MetadataObservation, "idle", 130, 130, 60));
+        Assert.Null(PersistedTorrentTimers.Observe(db, upload, PersistedTorrentTimers.Upload, "idle", 130, 130, 60));
+        Assert.Equal(100, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Download).StartedAtUtc);
+        Assert.Equal(100, db.TorrentTimers.AsNoTracking().Single(t => t.Client == "SECOND").StartedAtUtc);
+
+        // A successful later inventory must reconcile the previous interruption first.
+        await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, [metadata, upload], 140, default);
+        var download = PersistedTorrentTimers.Observe(db, metadata, PersistedTorrentTimers.MetadataObservation, "idle", 141, 100, 60)!;
+        var seeding = PersistedTorrentTimers.Observe(db, upload, PersistedTorrentTimers.Upload, "idle", 141, 100, 60)!;
+        Assert.Equal((141L, 201L), (download.StartedAtUtc, download.ExpiresAtUtc));
+        Assert.Equal((141L, 201L), (seeding.StartedAtUtc, seeding.ExpiresAtUtc));
+    }
+
+    [Theory]
+    [InlineData(PersistedTorrentTimers.Upload)]
+    [InlineData(PersistedTorrentTimers.LegacyUpload)]
+    public async Task BusyDirectUploadInvalidationHoldsOnlyUploadObservationEvidence(string kind)
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+        using var writer = fixture.Open();
+        var torrent = Item();
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, kind, "idle", 100, 100, 60));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.MetadataObservation, "additional", 100, 100, 60));
+        using var held = writer.Database.BeginTransaction();
+        writer.Database.ExecuteSqlRaw("UPDATE torrentarr_timers SET ObservedAtUtc=ObservedAtUtc");
+        await Assert.ThrowsAsync<SqliteWriteBusyException>(() => PersistedTorrentTimers.RetryAsync(db, torrent, () =>
+        {
+            PersistedTorrentTimers.Forget(db, torrent, 120, kind);
+            return true;
+        }, default));
+        held.Commit();
+        Assert.Null(PersistedTorrentTimers.Observe(db, torrent, kind, "idle", 130, 130, 60));
+        Assert.Equal(100, PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.MetadataObservation, "additional", 130, 130, 60)!.StartedAtUtc);
+        Assert.True(await PendingAdditionalStallReset.FlushAsync(db, torrent.ClientInstanceId, default, NullLogger<SeedingService>.Instance, null));
+        var fresh = PersistedTorrentTimers.Observe(db, torrent, kind, "idle", 131, 100, 60)!;
+        Assert.Equal((131L, 191L), (fresh.StartedAtUtc, fresh.ExpiresAtUtc));
+    }
+
     [Fact]
     public async Task ActiveIdentityKeepsInvalidationFenceBeyondFreshnessWindow()
     {
