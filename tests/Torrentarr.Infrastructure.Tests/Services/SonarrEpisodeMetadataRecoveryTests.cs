@@ -115,6 +115,7 @@ public class SonarrEpisodeMetadataRecoveryTests
         private readonly Task _loop;
         private readonly int _seriesCount;
         private readonly int _installedPerSeries;
+        private volatile bool _stopping;
         public string Url { get; }
         public bool ExpandedFails { get; init; }
         public string? Malformed { get; init; }
@@ -138,7 +139,7 @@ public class SonarrEpisodeMetadataRecoveryTests
             {
                 HttpListenerContext ctx;
                 try { ctx = await _listener.GetContextAsync(); }
-                catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException && !_listener.IsListening) { return; }
+                catch (Exception ex) when (_stopping && ex is HttpListenerException or ObjectDisposedException) { return; }
                 var path = ctx.Request.Url!.AbsolutePath;
                 var (status, json) = Read(path, ctx.Request);
                 var body = Encoding.UTF8.GetBytes(json);
@@ -227,6 +228,7 @@ public class SonarrEpisodeMetadataRecoveryTests
 
         public async ValueTask DisposeAsync()
         {
+            _stopping = true;
             _listener.Close();
             await _loop;
         }
