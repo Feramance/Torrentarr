@@ -1514,6 +1514,7 @@ app.MapGet("/web/meta", (TorrentarrConfig cfg) =>
         },
         installation_type = Environment.GetEnvironmentVariable("DOTNET_RUNNING_IN_CONTAINER") == "true" || File.Exists("/.dockerenv") ? "docker" : "dotnet",
         auto_update_supported = false,
+        auto_update_error = (string?)null,
         update_channel = ConfigurationLoader.NormalizeAutoUpdateChannel(cfg.Settings.AutoUpdateChannel),
         binary_download_url = (string?)null,
         binary_download_name = (string?)null,

@@ -346,3 +346,51 @@ it("keeps routine protection observations separate from actionable tracker issue
   expect(observations).not.toHaveAttribute("open");
   expect(actionable.closest("details")).not.toBe(observations);
 });
+
+it("counts only verified recovery and tracker issues for the selected client", async () => {
+  const active = {
+    clientInstanceId: "client",
+    torrentHash: "active",
+    torrentName: "Confirmed recovery",
+    operation: "ErrorRecovery" as const,
+    stage: "requested",
+    reason: "Awaiting completion",
+    attempts: 1,
+  };
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    protection: [],
+    protectionIssues: [],
+    recovery: [
+      active,
+      {
+        ...active,
+        torrentHash: "old",
+        torrentName: "Unverified recovery",
+        requiresAttention: false,
+      },
+      { ...active, clientInstanceId: "other", torrentName: "Other recovery" },
+    ],
+    trackerIssues: [
+      {
+        clientInstanceId: "client",
+        torrentHash: "tracker",
+        torrentName: "Unverified tracker",
+        reason: "Awaiting verification",
+        requiresAttention: false,
+      },
+    ],
+    inspections: [],
+  });
+  render(<TorrentAutomationIssues clientId="client" />);
+  const observation = await screen.findByText("Unverified recovery");
+  expect(
+    screen.getByText(/^Torrent automation · 1 issue$/),
+  ).toBeInTheDocument();
+  expect(screen.getByText("Confirmed recovery").closest("details")).not.toBe(
+    observation.closest("details"),
+  );
+  expect(screen.getByText("Unverified tracker").closest("details")).toBe(
+    observation.closest("details"),
+  );
+  expect(screen.queryByText("Other recovery")).not.toBeInTheDocument();
+});

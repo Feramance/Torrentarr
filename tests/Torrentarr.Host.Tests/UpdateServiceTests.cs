@@ -31,6 +31,107 @@ public class UpdateServiceTests
         channels.Should().Equal("latest", "stable");
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task MetadataDoesNotAttributePreviousChannelToQueuedRefresh(bool previousFailed, bool withWebUi)
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.AutoUpdateChannel = "latest";
+        var stableStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stableRelease = new TaskCompletionSource<Newtonsoft.Json.Linq.JObject?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new UpdateService(NullLogger<UpdateService>.Instance, config)
+        {
+            ReleaseFetcher = (_, channel, _) =>
+            {
+                if (channel == "latest")
+                    return previousFailed ? Task.FromException<Newtonsoft.Json.Linq.JObject?>(new IOException("Previous channel failed"))
+                        : Task.FromResult<Newtonsoft.Json.Linq.JObject?>(new() { ["tag_name"] = "v100.0.0", ["body"] = "Latest notes", ["html_url"] = "https://example.test/latest" });
+                stableStarted.TrySetResult();
+                return stableRelease.Task;
+            }
+        };
+        System.Text.Json.JsonElement Meta() => System.Text.Json.JsonSerializer.SerializeToElement(service.BuildMetaResponse(withWebUi ? config.WebUI : null));
+        await service.CheckForUpdateAsync();
+        var latest = Meta();
+        latest.GetProperty("latest_version").GetString().Should().Be(previousFailed ? null : "100.0.0");
+        latest.GetProperty("error").GetString().Should().Be(previousFailed ? "Previous channel failed" : null);
+        latest.GetProperty("last_checked").GetString().Should().NotBeNull();
+        Meta().GetRawText().Should().Be(latest.GetRawText(), "same-channel cached metadata should remain visible");
+
+        config.Settings.AutoUpdateChannel = "stable";
+        var refresh = service.CheckForUpdateAsync();
+        try
+        {
+            await stableStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var pending = Meta();
+            pending.GetProperty("update_channel").GetString().Should().Be("stable");
+            pending.GetProperty("update_available").GetBoolean().Should().BeFalse();
+            foreach (var field in new[] { "latest_version", "changelog", "changelog_url", "last_checked", "error", "binary_download_error", "auto_update_error", "binary_download_url", "worker_download_url" })
+                pending.GetProperty(field).ValueKind.Should().Be(System.Text.Json.JsonValueKind.Null, $"{field} belongs to the previous channel");
+        }
+        finally
+        {
+            stableRelease.TrySetResult(new() { ["tag_name"] = "v99.0.0", ["body"] = "Stable notes", ["html_url"] = "https://example.test/stable" });
+            await refresh;
+        }
+        var stable = Meta();
+        stable.GetProperty("latest_version").GetString().Should().Be("99.0.0");
+        stable.GetProperty("update_available").GetBoolean().Should().BeTrue();
+        stable.GetProperty("changelog").GetString().Should().Be("Stable notes");
+        stable.GetProperty("last_checked").GetString().Should().NotBeNull();
+        stable.GetProperty("error").GetString().Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(false, "host-size")]
+    [InlineData(true, "worker-size")]
+    [InlineData(false, "host-digest")]
+    [InlineData(true, "worker-digest")]
+    public void MetadataDistinguishesManualDownloadFromVerifiedAutomaticApply(bool withWebUi, string missing)
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.AutoUpdateChannel = "latest";
+        var service = new UpdateService(NullLogger<UpdateService>.Instance, config);
+        var platform = OperatingSystem.IsWindows() ? System.Runtime.InteropServices.OSPlatform.Windows
+            : OperatingSystem.IsMacOS() ? System.Runtime.InteropServices.OSPlatform.OSX : System.Runtime.InteropServices.OSPlatform.Linux;
+        var pattern = UpdateService.GetAssetPattern(platform, System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture);
+        var digest = "sha256:" + new string('a', 64);
+        var host = new Newtonsoft.Json.Linq.JObject
+        {
+            ["name"] = "torrentarr-" + pattern,
+            ["browser_download_url"] = "https://example.test/host",
+            ["size"] = missing == "host-size" ? 0 : 10,
+            ["digest"] = missing == "host-digest" ? "invalid" : digest
+        };
+        var worker = new Newtonsoft.Json.Linq.JObject
+        {
+            ["name"] = "torrentarr-workers-" + pattern.Replace("macos-", "osx-"),
+            ["browser_download_url"] = "https://example.test/worker",
+            ["size"] = missing == "worker-size" ? 0 : 10,
+            ["digest"] = missing == "worker-digest" ? null : digest
+        };
+        var release = new Newtonsoft.Json.Linq.JObject { ["tag_name"] = "v100.0.0", ["assets"] = new Newtonsoft.Json.Linq.JArray(host, worker) };
+        service.ApplyReleaseMetadata(release, "0.0.0", pattern, "latest", allowBinary: true);
+        System.Text.Json.JsonElement Meta() => System.Text.Json.JsonSerializer.SerializeToElement(service.BuildMetaResponse(withWebUi ? config.WebUI : null));
+        var meta = Meta();
+        meta.GetProperty("auto_update_error").GetString().Should().Contain("SHA-256");
+        service.CanAutomaticallyApplyAvailableUpdate().Should().BeFalse();
+        meta.GetProperty("binary_download_url").GetString().Should().Be("https://example.test/host");
+        meta.GetProperty("worker_download_url").GetString().Should().Be("https://example.test/worker");
+        meta.GetProperty("binary_download_error").GetString().Should().BeNull();
+        meta.GetProperty("auto_update_supported").GetBoolean().Should().Be(service.CanApplyBinaries);
+        host["size"] = worker["size"] = 10;
+        host["digest"] = worker["digest"] = digest;
+        service.ApplyReleaseMetadata(release, "0.0.0", pattern, "latest", allowBinary: true);
+        Meta().GetProperty("auto_update_error").GetString().Should().BeNull();
+        service.CanAutomaticallyApplyAvailableUpdate().Should().Be(service.CanApplyBinaries);
+        config.Settings.AutoUpdateChannel = "stable";
+        service.CanAutomaticallyApplyAvailableUpdate().Should().BeFalse();
+    }
+
     [Fact]
     public async Task ReleaseDownloadsRemainPairedWhenMetadataRefreshesBetweenRequests()
     {

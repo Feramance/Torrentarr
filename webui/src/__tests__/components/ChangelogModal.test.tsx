@@ -63,3 +63,36 @@ it("restores the launcher even if it lost focus during the update check", () => 
   fireEvent.click(screen.getByRole("button", { name: /^close/i }));
   expect(launcher).toHaveFocus();
 });
+
+it("disables automatic apply without verified metadata but keeps manual download available", () => {
+  const onUpdate = vi.fn();
+  const reason =
+    "This release does not provide both binary sizes and SHA-256 digests.";
+  const props = {
+    ...release,
+    variant: "updateAvailable" as const,
+    installationType: "binary" as const,
+    autoUpdateSupported: true,
+    binaryDownloadUrl: "https://example.test/host",
+    binaryDownloadName: "torrentarr.zip",
+    onClose: vi.fn(),
+    onUpdate,
+  };
+  const { rerender } = render(
+    <ChangelogModal {...props} autoUpdateError={reason} />,
+  );
+  const update = screen.getByRole("button", { name: "Update Now" });
+  expect(update).toBeDisabled();
+  expect(screen.getByText(reason)).toBeVisible();
+  expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute(
+    "download",
+    "torrentarr.zip",
+  );
+  fireEvent.click(update);
+  expect(onUpdate).not.toHaveBeenCalled();
+  rerender(<ChangelogModal {...props} autoUpdateError={null} />);
+  expect(update).toBeEnabled();
+  expect(screen.queryByText(reason)).not.toBeInTheDocument();
+  fireEvent.click(update);
+  expect(onUpdate).toHaveBeenCalledOnce();
+});

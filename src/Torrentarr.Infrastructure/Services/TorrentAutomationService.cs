@@ -158,9 +158,25 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     {
         using var scope = _scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        // Old ledger rows are useful recovery evidence, but only a verified current incarnation
+        // belongs in the active issue count. A missing observation is not proof of recovery.
+        const string unverified = " Awaiting verification against the current torrent inventory and observations.";
+        var clients = _config.GetAllTorrentClients();
+        bool? CurrentIdentity(string client, string hash, long addedOn, DateTimeOffset? observedAt)
+        {
+            if (clients.GetValueOrDefault(client) is not { Disabled: false }) return false;
+            var clientId = clients.Keys.First(id => id.Equals(client, StringComparison.OrdinalIgnoreCase));
+            if (CurrentInventory(clientId) is not { } inventory || _inspectionFailures.GetValueOrDefault(clientId) > 0) return null;
+            if (!inventory.Torrents.TryGetValue(hash, out var torrent))
+                return observedAt > inventory.Started ? null : false;
+            if (torrent.AddedOn <= 0 || addedOn <= 0) return null;
+            return torrent.AddedOn == addedOn ? true : observedAt > inventory.Started ? null : false;
+        }
         var recovery = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|recovery:ErrorRecovery")).ToList()
             .Select(s => (Parts: s.Key.Split('|'), State: Newtonsoft.Json.JsonConvert.DeserializeObject<RecoveryIncident>(s.Data)!))
             .Where(s => !IsExcluded(s.Parts[0], s.Parts[1]) && (s.State.Stage != "new" || s.State.Reason.Length > 0))
+            .Select(s => (s.Parts, s.State, Identity: CurrentIdentity(s.Parts[0], s.Parts[1], s.State.AddedOn, s.State.LastObserved)))
+            .Where(s => s.Identity != false)
             .Select(s => new MaintenanceRecoveryStatus
             {
                 ClientInstanceId = _config.GetAllTorrentClients().Keys.FirstOrDefault(id => id.Equals(s.Parts[0], StringComparison.OrdinalIgnoreCase)) ?? s.Parts[0],
@@ -168,15 +184,21 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 TorrentName = s.State.TorrentName,
                 Stage = s.State.Stage,
                 Attempts = s.State.Attempts,
+                RequiresAttention = s.Identity == true,
                 FailureSince = s.State.FailureSince,
                 Operation = MaintenanceOperation.ErrorRecovery,
                 Reason = MaintenanceRecovery.DescribeRecovery(s.State,
                     _config.GetTorrentClient(s.Parts[0])?.Maintenance.ErrorRecovery ?? new ErrorRecoveryConfig(), Clock.GetUtcNow())
                     + $" Last observation: {s.State.LastObserved:O}."
+                    + (s.Identity == null ? unverified : "")
             }).ToList();
         var trackerIssues = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|tracker-issue")).ToList()
             .Select(s => Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentAutomationIssue>(s.Data) ?? throw new InvalidDataException("Invalid tracker issue evidence."))
-            .Where(s => !s.Cleared && !IsExcluded(s.ClientInstanceId, s.TorrentHash)).ToList();
+            .Where(s => !s.Cleared && !IsExcluded(s.ClientInstanceId, s.TorrentHash))
+            .Select(s => (Issue: s, Identity: CurrentIdentity(s.ClientInstanceId, s.TorrentHash, s.AddedOn, s.ObservedAt)))
+            .Where(s => s.Identity != false)
+            .Select(s => s.Identity == true && HasCurrentTrackerIssueObservation(s.Issue)
+                ? s.Issue : s.Issue with { RequiresAttention = false, Reason = s.Issue.Reason + unverified }).ToList();
         var protection = _protection.Values.SelectMany(decisions => decisions)
             .Where(d => CurrentInventory(d.ClientInstanceId) is { } inventory && inventory.Torrents.TryGetValue(d.TorrentHash, out var entry)
                 && _trackerInspections.TryGetValue(d.ClientInstanceId + "|" + d.TorrentHash, out var tracker) && tracker.AddedOn == entry.AddedOn)

@@ -599,6 +599,7 @@ export interface UpdateState {
 export interface MetaResponse {
   update_channel?: "latest" | "stable" | "nightly";
   auto_update_supported?: boolean;
+  auto_update_error?: string | null;
   current_version: string;
   is_test_build?: boolean;
   latest_version: string | null;
@@ -784,6 +785,7 @@ export interface MaintenanceStatus {
     stage: string;
     reason: string;
     attempts: number;
+    requiresAttention?: boolean;
     failureSince?: string;
   }[];
   operations?: {

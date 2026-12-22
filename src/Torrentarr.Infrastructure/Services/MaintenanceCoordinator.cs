@@ -923,6 +923,13 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         {
             run.Result = "cancelled";
         }
+        catch (Exception ex)
+        {
+            // An admitted run owns its terminal history, even if saving inspection progress fails.
+            run.Result = run.Applied > 0 || run.BytesMoved > 0 || run.BytesReclaimed > 0 ? "partial" : "failed";
+            run.Errors.Add("Maintenance run did not finish. Check the service logs before retrying.");
+            _logger.LogError("Maintenance run failed before completion: {Error}", DiagnosticText.Error(ex));
+        }
         finally
         {
             run.CompletedAt = DateTimeOffset.UtcNow;

@@ -3976,6 +3976,71 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.GetTorrentTrackersAsync(healthy.Hash, It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [Theory]
+    [InlineData("readded")]
+    [InlineData("missing")]
+    [InlineData("disabled")]
+    [InlineData("removed")]
+    public async Task AutomationStatusExcludesObsoleteIncidentRowsWithoutDeletingEvidence(string scenario)
+    {
+        var torrent = AddTorrent();
+        if (scenario == "missing") _torrents.Clear();
+        if (scenario == "readded") torrent.AddedOn++;
+        if (scenario == "disabled") ClientConfig.Disabled = true;
+        if (scenario == "removed") _config.TorrentClients.Remove("one");
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await Inspect(automation, default);
+        var key = MaintenancePersistence.Key("one", torrent.Hash, "recovery:ErrorRecovery");
+        var trackerKey = MaintenancePersistence.Key("one", torrent.Hash, "tracker-issue");
+        MaintenancePersistence.Write(_db, key, new RecoveryIncident { Stage = "requested", AddedOn = 1 });
+        MaintenancePersistence.Write(_db, trackerKey, new TorrentAutomationIssue("one", torrent.Hash, torrent.Name, "rejection", 1));
+
+        var status = automation.GetStatus();
+        status.Recovery.Should().BeEmpty();
+        status.TrackerIssues.Should().BeEmpty();
+        _db.MaintenanceState.AsNoTracking().Count(s => s.Key == key || s.Key == trackerKey).Should().Be(2);
+    }
+
+    [Fact]
+    public async Task AutomationStatusColdTrackerEvidenceIsNotACurrentIssueUntilVerified()
+    {
+        var torrent = AddTorrent();
+        var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" } };
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
+        await _seeding.ObserveTrackerIssueAsync(torrent, trackers, default);
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        automation.GetStatus().TrackerIssues.Should().ContainSingle().Which.RequiresAttention.Should().BeFalse();
+        await Inspect(automation, default);
+        automation.GetStatus().TrackerIssues.Should().ContainSingle().Which.RequiresAttention.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    public async Task AutomationStatusDistinguishesUnverifiedAndCurrentRecoveryIncidents(long addedOn, bool isCurrent)
+    {
+        var torrent = AddTorrent();
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await reporter.ReportAsync(new("automation.recovery", "automation", "Prior recovery issue", "", "",
+            ClientInstance: "one", SubjectType: "torrent", SubjectId: torrent.Hash.ToUpperInvariant()));
+        var key = MaintenancePersistence.Key("one", torrent.Hash, "recovery:ErrorRecovery");
+        MaintenancePersistence.Write(_db, key, new RecoveryIncident { Stage = "requested", AddedOn = addedOn });
+        automation.GetStatus().Recovery.Should().ContainSingle().Which.RequiresAttention.Should().BeFalse();
+        await Inspect(automation, default);
+        // Keep the synthetic incident independent from the inspection's own incident writes.
+        MaintenancePersistence.Write(_db, key, new RecoveryIncident { Stage = "requested", AddedOn = addedOn });
+        automation.GetStatus().Recovery.Should().ContainSingle().Which.RequiresAttention.Should().Be(isCurrent);
+        await monitor.InspectAsync(default);
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "automation.recovery")).ResolvedAt.Should().BeNull();
+    }
+
     [Fact]
     public async Task TrackerIssues_ForRemovedTorrentsClearAfterACompleteClientInventory()
     {
@@ -4013,7 +4078,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
         await _seeding.ObserveTrackerIssueAsync(torrent, [new() { Msg = "unregistered torrent" }], default);
         using var automation = new TorrentAutomationService(_config, _registry.Object,
             _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
-        automation.GetStatus().TrackerIssues.Should().ContainSingle().Which.RequiresAttention.Should().BeTrue();
+        var issueKey = MaintenancePersistence.Key("one", torrent.Hash, "tracker-issue");
+        JsonConvert.DeserializeObject<TorrentAutomationIssue>(_db.MaintenanceState.AsNoTracking().Single(r => r.Key == issueKey).Data)!
+            .RequiresAttention.Should().BeTrue();
 
         maintenance.Unregistered.ParkIncomplete = true;
         await _seeding.ObserveTrackerIssueAsync(torrent, [new() { Status = 1 }], default);
@@ -4382,9 +4449,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
         maintenance.Operations["UnregisteredCleanup"] = new() { Enabled = true, ExecutionMode = mode };
         maintenance.Unregistered.Messages = matches ? ["unregistered torrent"] : ["another failure"];
         await _seeding.ObserveTrackerIssueAsync(torrent, [new() { Status = 4, Msg = "unregistered torrent" }], default);
-        using var automation = new TorrentAutomationService(_config, _registry.Object,
-            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
-        automation.GetStatus().TrackerIssues.Should().ContainSingle().Which.RequiresAttention.Should().Be(requiresAttention);
+        var issueKey = MaintenancePersistence.Key("one", torrent.Hash, "tracker-issue");
+        JsonConvert.DeserializeObject<TorrentAutomationIssue>(_db.MaintenanceState.AsNoTracking().Single(r => r.Key == issueKey).Data)!
+            .RequiresAttention.Should().Be(requiresAttention);
     }
 
     [Fact]
@@ -5010,6 +5077,42 @@ public sealed class MaintenanceSafetyTests : IDisposable
             releaseSlow.TrySetResult();
             await firstOccurrence.WaitAsync(TimeSpan.FromSeconds(5));
         }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ScheduledCursorWriteFailureRecordsOneTerminalRun(bool hasOrphan)
+    {
+        ClientConfig.Maintenance.Operations["OrphanScan"] = new() { Enabled = true, ExecutionMode = "automatic", Schedule = "15 3 * * *" };
+        ClientConfig.Maintenance.Operations["RecycleRetention"] = new() { Enabled = false };
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        var source = Path.Combine(_root, "cursor-failure-orphan");
+        if (hasOrphan) File.WriteAllText(source, "data");
+        _db.Database.ExecuteSqlRaw("""
+            CREATE TRIGGER reject_orphan_cursor BEFORE INSERT ON torrentarr_maintenance_state
+            WHEN NEW.Key = 'ONE||cursor:OrphanScan'
+            BEGIN SELECT RAISE(ABORT, 'fixture private details'); END;
+            """);
+        var day = new DateTimeOffset(2026, 12, 16, 3, 15, 0, TimeSpan.Zero);
+        await _maintenance.RunDueAsync(day);
+        var run = _maintenance.GetHistory().Should().ContainSingle().Subject;
+        run.Result.Should().Be(hasOrphan ? "partial" : "failed");
+        run.Trigger.Should().Be("scheduled");
+        run.CompletedAt.Should().NotBeNull();
+        run.Applied.Should().Be(hasOrphan ? 1 : 0);
+        run.BytesMoved.Should().Be(hasOrphan ? 4 : 0);
+        run.Failed.Should().Be(0);
+        run.Errors.Should().ContainSingle().Which.Should().Contain("Maintenance run did not finish").And.NotContain("fixture private details");
+        File.Exists(source).Should().BeFalse();
+        if (hasOrphan)
+            File.ReadAllText(_deletion.InspectRecycleEntries("one").Should().ContainSingle().Subject.Destination).Should().Be("data");
+        _maintenance.GetStatus().Running.Should().BeFalse();
+        using var restarted = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(), Mock.Of<IHardlinkInspector>(),
+            _deletion, NullLogger<MaintenanceCoordinator>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+        await restarted.RunDueAsync(day);
+        restarted.GetHistory().Should().ContainSingle().Which.RunId.Should().Be(run.RunId);
     }
 
     [Fact]

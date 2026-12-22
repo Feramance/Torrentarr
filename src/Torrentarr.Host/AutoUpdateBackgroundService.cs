@@ -47,12 +47,7 @@ public class AutoUpdateBackgroundService : BackgroundService
                 try
                 {
                     await _updateService.CheckForUpdateAsync(forceRefresh: true, stoppingToken);
-                    // Only apply if an update is actually available and no apply is already running
-                    var meta = _updateService.BuildMetaResponse() as dynamic;
-                    // Reflect into the anonymous type to read update_available
-                    var props = _updateService.BuildMetaResponse().GetType().GetProperty("update_available");
-                    var available = props?.GetValue(_updateService.BuildMetaResponse()) is bool b && b;
-                    if (available && !_updateService.ApplyState.InProgress && _updateService.CanApplyBinaries)
+                    if (_updateService.CanAutomaticallyApplyAvailableUpdate() && !_updateService.ApplyState.InProgress)
                     {
                         _logger.LogInformation("AutoUpdateBackgroundService: Update available — applying");
                         await _updateService.ApplyUpdateAsync(_lifetime, stoppingToken);

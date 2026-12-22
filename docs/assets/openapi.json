@@ -782,6 +782,9 @@
           "reason": {
             "type": "string"
           },
+          "requiresAttention": {
+            "type": "boolean"
+          },
           "stage": {
             "type": "string"
           },

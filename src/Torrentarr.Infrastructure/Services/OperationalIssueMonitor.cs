@@ -496,7 +496,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 && automation.HasCurrentTrackerIssueObservation(t) && !state.Protection.Any(p =>
                 p.ClientInstanceId == t.ClientInstanceId && p.TorrentHash == t.TorrentHash && RegistrationRejected(p))))
                 current.Add(new("automation.tracker", "automation", "Tracker response needs attention", $"Torrent={tracker.TorrentName}; hash={tracker.TorrentHash}; client={tracker.ClientInstanceId}; added={tracker.AddedOn}; {tracker.Reason}", "Inspect tracker status and protection settings before taking action.", ClientInstance: tracker.ClientInstanceId, SubjectType: "torrent", SubjectId: tracker.TorrentHash, Severity: "warning", Target: "maintenance"));
-            foreach (var recovery in state.Recovery.Where(r => r.Stage is not ("new" or "checked")))
+            foreach (var recovery in state.Recovery.Where(r => r.RequiresAttention && r.Stage is not ("new" or "checked")))
                 current.Add(new("automation.recovery", "automation", "Torrent recovery is pending", $"Torrent={recovery.TorrentName}; hash={recovery.TorrentHash}; operation={recovery.Operation}; stage={recovery.Stage}; attempts={recovery.Attempts}; failure since={recovery.FailureSince:O}; {recovery.Reason}", "Inspect the recovery status and storage access; do not remove protection evidence.", ClientInstance: recovery.ClientInstanceId, SubjectType: "torrent", SubjectId: recovery.TorrentHash, Severity: "warning", Target: "maintenance"));
             current.AddRange(ProtectionIssues(state.Protection));
             foreach (var inspection in state.Inspections)
@@ -550,6 +550,9 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             foreach (var old in previous.Where(i => state.Inspections.Any(s => s.ClientInstanceId == i.ClientInstance && s.LastSucceededAt > new DateTimeOffset(i.LastObserved, TimeSpan.Zero)) && !current.Any(r => r.Code == i.Code && r.ClientInstance == i.ClientInstance && r.SubjectId == i.SubjectId)))
             {
                 var report = ReportFor(old);
+                if (old.Code == "automation.recovery" && state.Recovery.Any(r => !r.RequiresAttention
+                    && r.ClientInstanceId.Equals(old.ClientInstance, StringComparison.OrdinalIgnoreCase)
+                    && r.TorrentHash.Equals(old.SubjectId, StringComparison.OrdinalIgnoreCase))) continue;
                 // The exact affected entries no longer exist. Unrelated, uncontacted torrents using the same tracker
                 // must not keep this historical incident open; a newly reported rejection still takes precedence.
                 if (automation.VerifiedAffectedRegistrationEntriesAbsent(old) is { } absenceVerifiedAt)
@@ -668,10 +671,12 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     continue;
                 // History has aggregate counts, so report once for the selected set rather than blaming each client.
                 var failureSummary = string.Join("; ", latest.Run.Errors.Distinct().Take(3));
+                var failed = latest.Run.Failed > 0 || latest.Run.Errors.Count > 0 || latest.Run.Result == "failed";
                 var issue = new OperationalIssueReport("maintenance.run", "system", "Maintenance execution failed",
                     latest.Run.Failed > 0
                         ? $"{latest.Run.Failed} action(s) failed for {string.Join(", ", latest.Run.ClientInstanceIds)}. {failureSummary}"
-                        : "The selected maintenance run completed without failed actions.",
+                        : failed ? (failureSummary.Length > 0 ? failureSummary : "The selected maintenance run did not finish.")
+                            : "The selected maintenance run completed without failed actions.",
                     "Open Manage → Recent runs and expand the failed run to inspect each action, client and error before retrying.",
                     SubjectType: "maintenance", SubjectId: latest.Scope, Target: "maintenance");
                 if (IsLegacyImportDeferral(latest.Run))
@@ -688,10 +693,10 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         await issues.ResolveVerifiedAsync(issue, verificationStartedAt,
                             "Reclassified historical pre-dispatch import rescue hold; no removal was attempted. Import evidence is tracked separately.", ct);
                 }
-                else if (latest.Run.Result == "success" || latest.Run.Failed > 0)
+                else if (latest.Run.Result == "success" || failed)
                 {
-                    if (latest.Run.Failed > 0) newFailures.Add(latest.Scope);
-                    await Observe(issue, latest.Run.Failed > 0, ct);
+                    if (failed) newFailures.Add(latest.Scope);
+                    await Observe(issue, failed, ct);
                 }
                 // A verified successful run can also close records written by the former per-client reporter.
                 if (latest.Run.Result == "success")

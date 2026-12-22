@@ -25,13 +25,8 @@ public class UpdateService
     private static OperationalIssueReport Issue(string operation) => new("update." + operation, "system", "Application update " + operation + " failed", "Update progress could not be confirmed; the last known installation is retained.", "Check network connectivity, release availability and application logs.");
 
     // Cached check result — refreshed at most once per hour
-    private DateTime _lastChecked = DateTime.MinValue;
-    private string? _latestVersion;
     private JObject? _latestPublishedRelease;
     private DateTime _latestPublishedChecked;
-    private bool _updateAvailable;
-    private string? _changelog;
-    private string? _changelogUrl;
     internal sealed record ReleaseAssets(string Channel, string? HostUrl, string? HostName, long? HostSize,
         string? WorkerUrl, string? WorkerName, long? WorkerSize = null, string? HostDigest = null, string? WorkerDigest = null)
     {
@@ -42,13 +37,17 @@ public class UpdateService
             && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
             && digest.Skip("sha256:".Length).All(Uri.IsHexDigit);
     }
-    private volatile ReleaseAssets? _releaseAssets;
-    private string? _checkedChannel;
-    private string? _binaryDownloadError;
-    internal ReleaseAssets? AssetsForChannel(string channel)
-        => _releaseAssets is { } assets && assets.Channel == channel ? assets : null;
+    private sealed record ReleaseMetadata(string Channel, DateTime CheckedAt, string? Version = null,
+        bool UpdateAvailable = false, string? Changelog = null, string? ChangelogUrl = null,
+        ReleaseAssets? Assets = null, string? BinaryDownloadError = null, string? Error = null);
+    private volatile ReleaseMetadata? _releaseMetadata;
 
-    private string? _checkError;
+    private ReleaseMetadata? MetadataForChannel(string channel)
+        => _releaseMetadata is { } metadata && metadata.Channel == channel ? metadata : null;
+
+    internal ReleaseAssets? AssetsForChannel(string channel) => MetadataForChannel(channel)?.Assets;
+
+    private const string UnverifiedBinaryError = "This release does not provide both binary sizes and SHA-256 digests. Install it manually if you trust the release.";
     private readonly SemaphoreSlim _checkLock = new(1, 1);
     private int _queuedCheck;
     internal Func<HttpClient, string, CancellationToken, Task<JObject?>>? ReleaseFetcher { get; set; }
@@ -93,7 +92,15 @@ public class UpdateService
     public string AutoUpdateChannel =>
         ConfigurationLoader.NormalizeAutoUpdateChannel(_config.Settings.AutoUpdateChannel);
 
-    public bool CanApplyBinaries => !IsContainer() && !IsSourceBuild() && AutoUpdateChannel != "nightly";
+    public bool CanApplyBinaries => CanApplyBinariesForChannel(AutoUpdateChannel);
+
+    internal bool CanAutomaticallyApplyAvailableUpdate()
+    {
+        var channel = AutoUpdateChannel;
+        return CanApplyBinariesForChannel(channel) && MetadataForChannel(channel) is { UpdateAvailable: true, Assets.CanVerify: true };
+    }
+
+    private static bool CanApplyBinariesForChannel(string channel) => !IsContainer() && !IsSourceBuild() && channel != "nightly";
 
     public static string GetCurrentVersion()
     {
@@ -127,18 +134,8 @@ public class UpdateService
         });
     }
 
-    private bool CheckIsFresh(string channel) => _checkedChannel == channel && _lastChecked != DateTime.MinValue
-        && DateTime.UtcNow - _lastChecked < TimeSpan.FromHours(1);
-
-    private void ClearReleaseMetadata()
-    {
-        _releaseAssets = null;
-        _latestVersion = null;
-        _updateAvailable = false;
-        _changelog = null;
-        _changelogUrl = null;
-        _binaryDownloadError = null;
-    }
+    private bool CheckIsFresh(string channel) => MetadataForChannel(channel) is { } metadata
+        && DateTime.UtcNow - metadata.CheckedAt < TimeSpan.FromHours(1);
 
     /// <summary>
     /// Fetches the latest GitHub release and caches the result for one hour.
@@ -184,26 +181,19 @@ public class UpdateService
                     : await fetch(http, channel, ct);
                 if (release == null)
                 {
-                    ClearReleaseMetadata();
+                    _releaseMetadata = new(channel, DateTime.UtcNow, Error: "GitHub API returned no matching release");
                     if (_issues != null) await _issues.ReportAsync(Issue("check"), ct);
-                    _checkError = "GitHub API returned no matching release";
                     return;
                 }
 
-                ApplyReleaseMetadata(release, currentVersion, assetPattern, channel, allowBinary: !IsContainer() && !IsSourceBuild() && channel != "nightly");
+                ApplyReleaseMetadata(release, currentVersion, assetPattern, channel, allowBinary: CanApplyBinariesForChannel(channel));
                 if (_issues != null) await _issues.ResolveAsync(Issue("check"), ct);
             }
             catch (Exception ex)
             {
-                ClearReleaseMetadata();
+                _releaseMetadata = new(channel, DateTime.UtcNow, Error: ex.Message);
                 if (_issues != null) await _issues.ReportAsync(Issue("check"), ct);
-                _checkError = ex.Message;
                 _logger.LogWarning(ex, "UpdateService: GitHub check failed");
-            }
-            finally
-            {
-                _lastChecked = DateTime.UtcNow;
-                _checkedChannel = channel;
             }
         }
         finally
@@ -216,7 +206,9 @@ public class UpdateService
     public object BuildMetaResponse(WebUIConfig? webUi = null)
     {
         var channel = AutoUpdateChannel;
-        var assets = AssetsForChannel(channel);
+        var metadata = MetadataForChannel(channel);
+        var assets = metadata?.Assets;
+        var autoApplyError = assets is { CanVerify: false } ? UnverifiedBinaryError : null;
         var currentVersion = GetCurrentVersion();
         var isTestBuild = IsTestBuild(currentVersion, _latestPublishedRelease?["tag_name"]?.ToObject<string>());
         var updateState = new
@@ -232,23 +224,24 @@ public class UpdateService
             {
                 current_version = currentVersion,
                 is_test_build = isTestBuild,
-                latest_version = _latestVersion,
-                update_available = _updateAvailable,
-                changelog = _changelog,
+                latest_version = metadata?.Version,
+                update_available = metadata?.UpdateAvailable ?? false,
+                changelog = metadata?.Changelog,
                 current_version_changelog = (string?)null,
-                changelog_url = _changelogUrl,
+                changelog_url = metadata?.ChangelogUrl,
                 repository_url = RepositoryUrl,
                 homepage_url = RepositoryUrl,
-                last_checked = _lastChecked == DateTime.MinValue ? (string?)null : _lastChecked.ToString("o"),
-                error = _checkError,
+                last_checked = metadata?.CheckedAt.ToString("o"),
+                error = metadata?.Error,
                 update_state = updateState,
                 installation_type = IsContainer() ? "docker" : IsSourceBuild() ? "source" : "binary",
-                auto_update_supported = CanApplyBinaries,
+                auto_update_supported = CanApplyBinariesForChannel(channel),
+                auto_update_error = autoApplyError,
                 update_channel = channel,
                 binary_download_url = assets?.HostUrl,
                 binary_download_name = assets?.HostName,
                 binary_download_size = assets?.HostSize,
-                binary_download_error = _binaryDownloadError,
+                binary_download_error = metadata?.BinaryDownloadError,
                 worker_download_url = assets?.WorkerUrl,
                 worker_download_name = assets?.WorkerName,
                 platform = Environment.OSVersion.Platform.ToString(),
@@ -259,23 +252,24 @@ public class UpdateService
         {
             current_version = currentVersion,
             is_test_build = isTestBuild,
-            latest_version = _latestVersion,
-            update_available = _updateAvailable,
-            changelog = _changelog,
+            latest_version = metadata?.Version,
+            update_available = metadata?.UpdateAvailable ?? false,
+            changelog = metadata?.Changelog,
             current_version_changelog = (string?)null,
-            changelog_url = _changelogUrl,
+            changelog_url = metadata?.ChangelogUrl,
             repository_url = RepositoryUrl,
             homepage_url = RepositoryUrl,
-            last_checked = _lastChecked == DateTime.MinValue ? (string?)null : _lastChecked.ToString("o"),
-            error = _checkError,
+            last_checked = metadata?.CheckedAt.ToString("o"),
+            error = metadata?.Error,
             update_state = updateState,
             installation_type = IsContainer() ? "docker" : IsSourceBuild() ? "source" : "binary",
-            auto_update_supported = CanApplyBinaries,
+            auto_update_supported = CanApplyBinariesForChannel(channel),
+            auto_update_error = autoApplyError,
             update_channel = channel,
             binary_download_url = assets?.HostUrl,
             binary_download_name = assets?.HostName,
             binary_download_size = assets?.HostSize,
-            binary_download_error = _binaryDownloadError,
+            binary_download_error = metadata?.BinaryDownloadError,
             worker_download_url = assets?.WorkerUrl,
             worker_download_name = assets?.WorkerName,
             platform = Environment.OSVersion.Platform.ToString(),
@@ -334,7 +328,7 @@ public class UpdateService
         if (!assets.CanVerify)
         {
             ApplyState.LastResult = "error";
-            ApplyState.LastError = "This release does not provide both binary sizes and SHA-256 digests. Install it manually if you trust the release.";
+            ApplyState.LastError = UnverifiedBinaryError;
             ApplyState.CompletedAt = DateTime.UtcNow;
             return Task.CompletedTask;
         }
@@ -908,20 +902,14 @@ public class UpdateService
         {
             var response = await http.GetAsync(GithubLatestUrl, ct);
             if (!response.IsSuccessStatusCode)
-            {
-                _checkError = $"GitHub API returned {(int)response.StatusCode}";
                 return null;
-            }
             var json = await response.Content.ReadAsStringAsync(ct);
             return JObject.Parse(json);
         }
 
         var listResponse = await http.GetAsync(GithubReleasesUrl, ct);
         if (!listResponse.IsSuccessStatusCode)
-        {
-            _checkError = $"GitHub API returned {(int)listResponse.StatusCode}";
             return null;
-        }
 
         var listJson = await listResponse.Content.ReadAsStringAsync(ct);
         var releases = JArray.Parse(listJson);
@@ -940,19 +928,18 @@ public class UpdateService
     internal void ApplyReleaseMetadata(JObject release, string currentVersion, string assetPattern, string channel, bool allowBinary)
     {
         var latestTag = release["tag_name"]?.ToObject<string>() ?? currentVersion;
-        _latestVersion = latestTag.TrimStart('v');
-        _updateAvailable = IsNewerVersion(_latestVersion, currentVersion);
-        _changelog = release["body"]?.ToObject<string>();
-        _changelogUrl = release["html_url"]?.ToObject<string>();
-        _checkError = null;
+        var latestVersion = latestTag.TrimStart('v');
+        var metadata = new ReleaseMetadata(channel, DateTime.UtcNow, latestVersion,
+            IsNewerVersion(latestVersion, currentVersion),
+            release["body"]?.ToObject<string>(), release["html_url"]?.ToObject<string>());
 
         if (!allowBinary)
         {
-            _releaseAssets = null;
-            _binaryDownloadError = IsContainer() ? "Docker installations update by pulling and recreating the container."
+            var binaryDownloadError = IsContainer() ? "Docker installations update by pulling and recreating the container."
                 : channel == "nightly"
                     ? "Nightly channel does not download or apply binaries"
                     : "Source builds cannot apply binary updates";
+            _releaseMetadata = metadata with { BinaryDownloadError = binaryDownloadError };
             return;
         }
 
@@ -969,12 +956,16 @@ public class UpdateService
 
         var hostUrl = asset?["browser_download_url"]?.ToObject<string>();
         var workerUrl = workerAsset?["browser_download_url"]?.ToObject<string>();
-        _releaseAssets = !string.IsNullOrWhiteSpace(hostUrl) && !string.IsNullOrWhiteSpace(workerUrl)
+        var releaseAssets = !string.IsNullOrWhiteSpace(hostUrl) && !string.IsNullOrWhiteSpace(workerUrl)
             ? new ReleaseAssets(channel, hostUrl, asset?["name"]?.ToObject<string>(),
                 asset?["size"]?.ToObject<long?>(), workerUrl, workerAsset?["name"]?.ToObject<string>(),
                 workerAsset?["size"]?.ToObject<long?>(), asset?["digest"]?.ToObject<string>(), workerAsset?["digest"]?.ToObject<string>())
             : null;
-        _binaryDownloadError = _releaseAssets == null ? $"No complete Host and Worker download found for platform: {assetPattern}" : null;
+        _releaseMetadata = metadata with
+        {
+            Assets = releaseAssets,
+            BinaryDownloadError = releaseAssets == null ? $"No complete Host and Worker download found for platform: {assetPattern}" : null
+        };
     }
 
     private static string GetAssetPattern() => GetAssetPattern(

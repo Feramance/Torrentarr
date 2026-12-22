@@ -722,8 +722,11 @@ public sealed class OperationalIssueMonitorTests
         reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "import.preflight"), It.IsAny<CancellationToken>()), Times.Never());
     }
 
-    [Fact]
-    public async Task CompletedMaintenanceRuns_AreNotReplayedAcrossInspections()
+    [Theory]
+    [InlineData("failed", 1, false)]
+    [InlineData("failed", 0, true)]
+    [InlineData("partial", 0, true)]
+    public async Task CompletedMaintenanceRuns_AreNotReplayedAcrossInspections(string result, int failedActions, bool runError)
     {
         var reports = new List<OperationalIssueReport>();
         var resolutions = new List<OperationalIssueReport>();
@@ -735,7 +738,8 @@ public sealed class OperationalIssueMonitorTests
         var finished = DateTimeOffset.UtcNow;
         var history = new List<Torrentarr.Core.Models.MaintenanceRunSummary>
         {
-            new() { RunId = "failed-first", ClientInstanceIds = ["one"], Failed = 1, Result = "failed", CompletedAt = finished },
+            new() { RunId = "failed-first", ClientInstanceIds = ["one"], Failed = failedActions, Result = result, CompletedAt = finished,
+                Errors = runError ? ["Maintenance run did not finish."] : [] },
             new() { RunId = "success-second", ClientInstanceIds = ["one"], Result = "success", CompletedAt = finished.AddSeconds(1) }
         };
         var maintenance = new Mock<IMaintenanceCoordinator>();
@@ -745,6 +749,7 @@ public sealed class OperationalIssueMonitorTests
             new(), NullLogger<OperationalIssueMonitor>.Instance);
         await monitor.InspectAsync(default);
         reports.Should().ContainSingle(r => r.Code == "maintenance.run");
+        if (runError) reports.Single().Impact.Should().Contain("Maintenance run did not finish.").And.NotContain("0 action(s) failed");
         resolutions.Should().Contain(r => r.Code == "maintenance.run" && r.SubjectType == "maintenance");
         var previousResolutions = resolutions.Count;
         await monitor.InspectAsync(default);

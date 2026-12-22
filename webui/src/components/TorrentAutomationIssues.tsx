@@ -99,7 +99,10 @@ export function TorrentAutomationIssues({
     protectionIssues?.length ??
     failedTrackers + protection.filter(protectionRisk).length;
   const activeRecovery = recovery.filter(
-    (item) => item.stage !== "new" && item.stage !== "checked",
+    (item) =>
+      item.requiresAttention !== false &&
+      item.stage !== "new" &&
+      item.stage !== "checked",
   );
   const activeTrackerIssues = trackerIssues.filter(
     (issue) => issue.requiresAttention !== false,

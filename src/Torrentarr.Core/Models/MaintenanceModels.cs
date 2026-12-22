@@ -265,6 +265,7 @@ public sealed class MaintenanceRecoveryStatus
     public string Stage { get; init; } = "";
     public string Reason { get; init; } = "";
     public int Attempts { get; init; }
+    public bool RequiresAttention { get; init; } = true;
     public DateTimeOffset? FailureSince { get; init; }
 }
 

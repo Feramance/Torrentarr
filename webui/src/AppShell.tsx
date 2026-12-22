@@ -1620,6 +1620,7 @@ function AppShell({
             installationType={meta.installation_type}
             updateChannel={meta.update_channel}
             autoUpdateSupported={meta.auto_update_supported}
+            autoUpdateError={meta.auto_update_error}
             binaryDownloadUrl={meta.binary_download_url}
             binaryDownloadName={meta.binary_download_name}
             binaryDownloadSize={meta.binary_download_size}
