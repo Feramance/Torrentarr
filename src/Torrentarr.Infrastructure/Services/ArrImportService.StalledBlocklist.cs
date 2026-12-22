@@ -546,7 +546,9 @@ public partial class ArrImportService
     internal static bool IsFailedImportWarning(string? status, string? trackedStatus, string? state) =>
         string.Equals(status, "completed", StringComparison.OrdinalIgnoreCase)
         && string.Equals(trackedStatus, "warning", StringComparison.OrdinalIgnoreCase)
-        && string.Equals(state, "importPending", StringComparison.OrdinalIgnoreCase);
+        // Arr can move a rejected completed download to ImportBlocked instead of leaving it pending.
+        && (string.Equals(state, "importPending", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(state, "importBlocked", StringComparison.OrdinalIgnoreCase));
 
     internal static bool MatchesQueueRejection(ArrInstanceConfig arr, IReadOnlyList<StatusMessage>? messages) =>
         messages?.Any(message => message.Messages?.Any(line => arr.ArrErrorCodesToBlocklist.Contains(line)
@@ -589,6 +591,7 @@ public partial class ArrImportService
     internal async Task HandleConfiguredQueueRejectionAsync(ArrInstanceConfig arr, int queueId, TorrentInfo torrent,
         ISafeDeletionService deletion, CancellationToken ct)
     {
+        var started = DateTime.UtcNow;
         if (!await DeferConfiguredQueueRejectionAsync(arr, queueId, torrent, arr.Category, ct)) return;
         async Task<bool> StillRejected(CancellationToken token) =>
             !HasUnsettledQueueRejectionImport(torrent)
@@ -654,7 +657,24 @@ public partial class ArrImportService
         if (!await PreparedAndStillRejected(ct)) return;
         var result = await deletion.RemoveConfiguredQueueRejectionAsync(torrent, PreparedAndStillRejected, ct);
         if (result.Success) await ProcessStalledBlocklistAsync(torrent, arr.Category, removed: true, ct);
-        else _logger.LogInformation("Arr cleanup held for {Hash}: {Reason}", torrent.Hash, result.Error);
+        else
+        {
+            // A verified, journaled rejection can still be waiting for normal HnR clearance.
+            // Retire only the older rejection-classification error, never a dispatch or ownership failure.
+            if (instance != null && _issues != null && _config.IsOperationCurrent()
+                && result.RemovalDecision?.Blockers is { Count: > 0 } blockers
+                && blockers.All(blocker => blocker.Code.StartsWith("hnr.", StringComparison.Ordinal))
+                && CanDeferStalledQueueIssue(_dbContext, torrent))
+            {
+                var previous = await _dbContext.OperationalIssues.AsNoTracking().FirstOrDefaultAsync(i =>
+                    i.Code == "import.stalled-blocklist" && i.ArrInstance == instance && i.ClientInstance == torrent.ClientInstanceId
+                    && i.SubjectType == "torrent" && i.SubjectId == torrent.Hash && i.ResolvedAt == null && i.LastObserved < started, ct);
+                if (previous?.Evidence?.Detail == "IOException: An affected Arr queue row is not a configured rejection.")
+                    await _issues.ResolveVerifiedAsync(StalledQueueIssue(torrent, instance), started,
+                        "Current Arr rejection is verified; normal protection remains in effect.", ct);
+            }
+            _logger.LogInformation("Arr cleanup held for {Hash}: {Reason}", torrent.Hash, result.Error);
+        }
     }
 
     internal async Task<bool> IsErrorBlocklistStillCurrentAsync(ArrInstanceConfig arr, int queueId, TorrentInfo expected,

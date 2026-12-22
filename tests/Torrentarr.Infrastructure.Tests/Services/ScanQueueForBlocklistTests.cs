@@ -19,7 +19,7 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 /// <summary>
 /// Tests for ArrSyncService.ScanQueueForBlocklistAsync.
-/// qBitrr: status == completed, trackedDownloadStatus == warning, trackedDownloadState == importPending,
+/// status == completed, trackedDownloadStatus == warning, trackedDownloadState is pending or blocked import,
 /// and custom messages are exact; built-in upgrade rules recognize known Arr variants.
 /// </summary>
 public class ScanQueueForBlocklistTests
@@ -33,7 +33,7 @@ public class ScanQueueForBlocklistTests
     private static async Task<IReadOnlyList<int>> RunQueueAsync(ArrInstanceConfig cfg,
         IEnumerable<(int Id, string? DownloadId, string? Status, string? TrackedDownloadStatus,
             string? TrackedDownloadState, string? OutputPath, List<StatusMessage>? StatusMessages)> items,
-        bool allowed = true, bool ambiguous = false)
+        bool allowed = true, bool ambiguous = false, bool sonarrV5 = false, string? priorHold = null, bool resolvePriorHold = false)
     {
         var rows = items.Select(item => new
         {
@@ -46,7 +46,8 @@ public class ScanQueueForBlocklistTests
             statusMessages = item.StatusMessages?.Select(message => new { title = message.Title, messages = message.Messages }).ToArray(),
             movieId = item.Id,
             seriesId = item.Id,
-            episodeId = item.Id,
+            episodeId = sonarrV5 ? (int?)null : item.Id,
+            episodeIds = sonarrV5 ? new[] { item.Id } : null,
             albumId = item.Id,
             bookId = item.Id
         }).ToArray();
@@ -74,6 +75,21 @@ public class ScanQueueForBlocklistTests
         await using var db = new TorrentarrDbContext(options);
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();
+        var issues = new Mock<IOperationalIssueReporter>();
+        if (priorHold != null)
+        {
+            db.OperationalIssues.Add(new()
+            {
+                Code = "import.stalled-blocklist",
+                ArrInstance = "Fixture",
+                ClientInstance = "one",
+                SubjectType = "torrent",
+                SubjectId = rows.Single().downloadId!,
+                LastObserved = DateTime.UtcNow.AddMinutes(-1),
+                EvidenceJson = JsonSerializer.Serialize(new IssueEvidence(Detail: priorHold))
+            });
+            await db.SaveChangesAsync();
+        }
         var torrents = rows.Where(row => row.downloadId != null).DistinctBy(row => row.downloadId)
             .ToDictionary(row => row.downloadId!, row => new TorrentInfo
             {
@@ -112,7 +128,7 @@ public class ScanQueueForBlocklistTests
         await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(protection.Object).BuildServiceProvider();
         var deletion = new SafeDeletionService(registry.Object, Mock.Of<ITorrentInventoryService>(), Mock.Of<IPathMappingService>(),
             config, NullLogger<SafeDeletionService>.Instance, services.GetRequiredService<IServiceScopeFactory>());
-        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db, issues: priorHold == null ? null : issues.Object);
         var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db,
             new DatabaseRestartCoordinator(), registry.Object, deletion, imports: imports);
         try
@@ -122,6 +138,9 @@ public class ScanQueueForBlocklistTests
                 protection.Verify(service => service.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.SeedingLimit,
                     It.IsAny<CancellationToken>()), Times.AtLeastOnce);
             clientDeletes.Should().Equal(blocklisted, "only acknowledged, journaled torrent removals can blocklist the Arr row");
+            if (priorHold != null)
+                issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.stalled-blocklist"),
+                    It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), resolvePriorHold ? Times.Once() : Times.Never());
             return blocklisted;
         }
         finally
@@ -139,8 +158,8 @@ public class ScanQueueForBlocklistTests
                 catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException) { return; }
                 var path = request.Request.Url!.AbsolutePath;
                 var body = "[]";
-                if (path.EndsWith("/api", StringComparison.Ordinal)) body = """{"current":"v3"}""";
-                else if (path.EndsWith("/system/status", StringComparison.Ordinal)) body = """{"version":"4.0.0","appName":"Sonarr"}""";
+                if (path.EndsWith("/api", StringComparison.Ordinal)) body = sonarrV5 ? """{"current":"v5"}""" : """{"current":"v3"}""";
+                else if (path.EndsWith("/system/status", StringComparison.Ordinal)) body = sonarrV5 ? """{"version":"5.0.0.3190","appName":"Sonarr"}""" : """{"version":"4.0.0","appName":"Sonarr"}""";
                 else if (path.EndsWith("/queue", StringComparison.Ordinal))
                 {
                     var records = rows.Where(row => !blocklisted.Contains(row.id)).ToArray();
@@ -235,16 +254,20 @@ public class ScanQueueForBlocklistTests
         deleted.Should().BeEmpty("trackedDownloadStatus must be warning");
     }
 
-    [Fact]
-    public async Task Scan_StateNotImportPending_ItemSkipped()
+    [Theory]
+    [InlineData("downloading")]
+    [InlineData("importing")]
+    [InlineData("imported")]
+    [InlineData("failedPending")]
+    public async Task Scan_NonRejectionState_ItemSkipped(string state)
     {
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = ["Corrupt video file"] };
-        var items = new[] { Item(3, "h3", "completed", "warning", "downloading",
+        var items = new[] { Item(3, "h3", "completed", "warning", state,
             [new StatusMessage { Messages = ["Corrupt video file"] }]) };
 
         var deleted = await RunQueueAsync(cfg, items);
 
-        deleted.Should().BeEmpty("state 'downloading' is not 'importPending'");
+        deleted.Should().BeEmpty("only pending or blocked import rejections are eligible");
     }
 
     [Fact]
@@ -257,6 +280,34 @@ public class ScanQueueForBlocklistTests
         var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().ContainSingle().Which.Should().Be(42);
+    }
+
+    [Theory]
+    [InlineData("importPending", true, true, false)]
+    [InlineData("importBlocked", true, true, true)]
+    [InlineData("importBlocked", true, false, true)]
+    [InlineData("importBlocked", false, true, true)]
+    public async Task SonarrBlockedRejectionRequiresConfiguredMessageAndHnrClearance(string state, bool configured, bool allowed, bool sonarrV5)
+    {
+        var cfg = new ArrInstanceConfig { Type = "sonarr", ArrErrorCodesToBlocklist = ["Not a Custom Format upgrade for existing episode file(s)."] };
+        var message = configured ? "Not a Custom Format upgrade for existing episode file(s). New: [] (-1) do not improve on Existing: [HD] (20)"
+            : "Series title mismatch; automatic import is not possible.";
+        var deleted = await RunQueueAsync(cfg, [Item(42, "hashX", "completed", "warning", state,
+            [new StatusMessage { Messages = [message] }])], allowed, sonarrV5: sonarrV5);
+        if (configured && allowed) deleted.Should().ContainSingle().Which.Should().Be(42);
+        else deleted.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("IOException: An affected Arr queue row is not a configured rejection.", true)]
+    [InlineData("IOException: An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.", false)]
+    public async Task VerifiedBlockedRejectionRetiresOnlyOldClassificationErrorDuringHnrWait(string priorHold, bool resolvePriorHold)
+    {
+        var cfg = new ArrInstanceConfig { Type = "sonarr", ArrErrorCodesToBlocklist = ["Not a Custom Format upgrade for existing episode file(s)."] };
+        var deleted = await RunQueueAsync(cfg, [Item(42, "hashX", "completed", "warning", "importBlocked",
+            [new StatusMessage { Messages = ["Not a Custom Format upgrade for existing episode file(s). New: [] (-1) do not improve on Existing: [HD] (20)"] }])],
+            allowed: false, sonarrV5: true, priorHold: priorHold, resolvePriorHold: resolvePriorHold);
+        deleted.Should().BeEmpty();
     }
 
     [Fact]
