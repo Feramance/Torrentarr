@@ -136,6 +136,40 @@ public sealed class OperationalIssueMonitorTests
     }
 
     [Fact]
+    public async Task ConfigChangeRechecksPreviewIssueBeforeOldBackoffExpires()
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["fixture"] = new();
+        var fixedConfig = new TorrentarrConfig();
+        fixedConfig.TorrentClients["fixture"] = new() { Maintenance = new() { PathMappings = [new() { ClientPath = "/client", LocalPath = "/local" }] } };
+        var inventory = new Mock<ITorrentInventoryService>();
+        inventory.Setup(m => m.CollectAsync(It.IsAny<IReadOnlyDictionary<string, Torrentarr.Core.Models.InventoryRequirements>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>()))
+            .ReturnsAsync(() => config.TorrentClients["fixture"].Maintenance.PathMappings.Count == 0
+                ? new Torrentarr.Core.Models.TorrentInventory { InspectedClients = { "fixture" }, Diagnostics = { new() { ClientInstanceId = "fixture", Code = "missing-mapping" } } }
+                : new Torrentarr.Core.Models.TorrentInventory { InspectedClients = { "fixture" } });
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(inventory.Object).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, config, NullLogger<OperationalIssueMonitor>.Instance);
+        await reporter.ReportAsync(new("maintenance.preview.missing-mapping", "automation", "Missing mapping", "", "", ClientInstance: "fixture", SubjectType: "preview"));
+        var now = DateTime.UtcNow.AddSeconds(1);
+        await monitor.RecheckPreviewIssuesAsync(now, default);
+        var issue = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        issue.ResolvedAt.Should().BeNull();
+        monitor.RepairProgress(issue)!.NextAttemptAt.Should().BeOnOrAfter(new DateTimeOffset(now.AddMinutes(1)));
+        await monitor.RecheckPreviewIssuesAsync(now.AddSeconds(1), default);
+        inventory.Invocations.Should().ContainSingle();
+        config.Apply(fixedConfig, config.Revision + 1);
+        await monitor.RecheckPreviewIssuesAsync(now.AddSeconds(2), default);
+        inventory.Invocations.Should().HaveCount(2);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().NotBeNull();
+    }
+
+    [Fact]
     public void NetworkIncidentsIncludeDisabledPoliciesButKeepIndependentTrackerRejections()
     {
         var failures = new[] { "first.example", "second.example" }.Select(host => new Torrentarr.Core.Models.ProtectionDecision

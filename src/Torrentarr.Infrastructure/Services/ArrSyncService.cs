@@ -1334,6 +1334,9 @@ public class ArrSyncService
         }
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
+        await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums,
+            !suspectAlbumCatalog && trustedAlbumIdentities, metadataObservedAt, ct);
+
         // When albums API returned empty (delete guarded) but DB still has rows, resolve track FKs from DB.
         foreach (var album in dbAlbums.Values)
         {
@@ -1392,8 +1395,6 @@ public class ArrSyncService
             else tracksUnchanged++;
         }
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
-        await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums,
-            !suspectAlbumCatalog && trustedAlbumIdentities, metadataObservedAt, ct);
         _logger.LogInformation("[{Instance}] ArrSyncService: Lidarr {Name} synced - Artists: Added: {ArtistsAdded}, Existing checked: {ArtistsUpdated}, Removal candidates: {ArtistsDeleted} | Albums: Added: {AlbumsAdded}, Existing checked: {AlbumsUpdated}, Removal candidates: {AlbumsDeleted} | Tracks Added: {TracksAdded}, Updated: {TracksUpdated}, Deleted: {TracksDeleted}, Unchanged: {TracksUnchanged}",
             instanceName, instanceName, artistsAdded, artistsUpdated, artistsToDelete.Count, albumsAdded, albumsUpdated, albumsToDelete.Count, tracksAdded, tracksUpdated, removedTracks.Count, tracksUnchanged);
         _logger.LogInformation("Finished updating database for Lidarr instance {Name}", instanceName);

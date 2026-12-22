@@ -28,32 +28,36 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     private readonly ConcurrentDictionary<string, (long Sweep, long AddedOn)> _trackerFetchAttempts = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _nextFullInspection = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastInspection = new();
-    private sealed record InventoryEntry(string Hash, long AddedOn, string Name, string Category, string State, string Tags);
+    private readonly ConcurrentDictionary<string, (long Revision, ITorrentClient Client)> _inspectionSources = new(StringComparer.OrdinalIgnoreCase);
+    private sealed record InventoryEntry(string Hash, long AddedOn, string Name, string Category, string State, string Tags, string? EndpointBinding);
     private sealed record InventoryObservation(DateTimeOffset Started, long Revision, ITorrentClient Client,
         IReadOnlyDictionary<string, InventoryEntry> Torrents);
     private readonly ConcurrentDictionary<string, InventoryObservation> _lastInventory = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, HashSet<string>> _excludedTorrents = new(StringComparer.OrdinalIgnoreCase);
     internal bool IsExcluded(string client, string hash) =>
-        _excludedTorrents.TryGetValue(client, out var hashes) && hashes.Contains(hash);
+        CurrentInventory(client) != null && _excludedTorrents.TryGetValue(client, out var hashes) && hashes.Contains(hash);
 
     private readonly ConcurrentDictionary<string, byte> _observedFullInventory = new(StringComparer.OrdinalIgnoreCase);
-    internal DateTimeOffset LastInventoryStartedAt(string client) => _lastInventory.GetValueOrDefault(client)?.Started ?? default;
+    private InventoryObservation? CurrentInventory(string client)
+        => _lastInventory.TryGetValue(client, out var observation) && observation.Revision == _config.LatestRevision
+            && ReferenceEquals(observation.Client, _registry.GetClient(client)) ? observation : null;
+    private bool CurrentInspectionSource(string client) => _inspectionSources.TryGetValue(client, out var source)
+        && source.Revision == _config.LatestRevision && ReferenceEquals(source.Client, _registry.GetClient(client));
+    internal DateTimeOffset LastInventoryStartedAt(string client) => CurrentInventory(client)?.Started ?? default;
     internal TorrentSubjectDisplay? ObservedSubject(string client, string hash)
-        => _lastInventory.TryGetValue(client, out var inventory) && inventory.Revision == _config.LatestRevision
-            && ReferenceEquals(inventory.Client, _registry.GetClient(client))
-            && inventory.Torrents.TryGetValue(hash, out var subject)
+        => CurrentInventory(client) is { } inventory && inventory.Torrents.TryGetValue(hash, out var subject)
             ? new(client, hash, subject.Name, subject.Category) : null;
-    internal bool HasObservedFullInventory(string client) => _observedFullInventory.ContainsKey(client);
+    internal bool HasObservedFullInventory(string client) => CurrentInventory(client) != null && _observedFullInventory.ContainsKey(client);
     internal bool HasCurrentTrackerIssueObservation(TorrentAutomationIssue issue)
-        => _trackerInspections.TryGetValue(issue.ClientInstanceId + "|" + issue.TorrentHash, out var observed)
+        => CurrentInventory(issue.ClientInstanceId) is { } inventory && inventory.Torrents.TryGetValue(issue.TorrentHash, out var entry)
+            && entry.AddedOn == issue.AddedOn && _trackerInspections.TryGetValue(issue.ClientInstanceId + "|" + issue.TorrentHash, out var observed)
             && observed.AddedOn == issue.AddedOn && issue.ObservedAt >= observed.At;
 
     internal (DateTime Started, TorrentInfo Torrent)? VerifiedManagedPause(OperationalIssue issue, TorrentarrDbContext db)
     {
         var clientId = _config.GetAllTorrentClients().Keys.FirstOrDefault(id => id.Equals(issue.ClientInstance, StringComparison.OrdinalIgnoreCase));
         if (clientId == null) return null;
-        if (!_lastInventory.TryGetValue(issue.ClientInstance, out var inventory) || inventory.Started.UtcDateTime <= issue.LastObserved
-            || inventory.Revision != _config.LatestRevision || !ReferenceEquals(inventory.Client, _registry.GetClient(clientId))
+        if (CurrentInventory(clientId) is not { } inventory || inventory.Started.UtcDateTime <= issue.LastObserved
             || !inventory.Torrents.TryGetValue(issue.SubjectId, out var entry)) return null;
         var torrent = new TorrentInfo
         {
@@ -63,14 +67,15 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             Name = entry.Name,
             Category = entry.Category,
             State = entry.State,
-            Tags = entry.Tags
+            Tags = entry.Tags,
+            EndpointBinding = entry.EndpointBinding
         };
         return FreeSpacePauseGuard.IsManagedPause(db, torrent) ? (inventory.Started.UtcDateTime, torrent) : null;
     }
 
     internal DateTime? VerifiedDispositionAt(OperationalIssue issue, IEnumerable<string> hashes, long? requiredAddedOn = null)
     {
-        if (!_lastInventory.TryGetValue(issue.ClientInstance, out var inventory) || inventory.Started.UtcDateTime <= issue.LastObserved)
+        if (CurrentInventory(issue.ClientInstance) is not { } inventory || inventory.Started.UtcDateTime <= issue.LastObserved)
             return null;
         var started = inventory.Started;
         foreach (var hash in hashes)
@@ -88,9 +93,8 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     internal DateTime? VerifiedAffectedRegistrationEntriesAbsent(OperationalIssue issue)
     {
         if (issue.Code != "automation.tracker-registration"
-            || !_lastInventory.TryGetValue(issue.ClientInstance, out var inventory)
-            || inventory.Started.UtcDateTime <= issue.LastObserved || inventory.Revision != _config.LatestRevision
-            || !ReferenceEquals(inventory.Client, _registry.GetClient(issue.ClientInstance))) return null;
+            || CurrentInventory(issue.ClientInstance) is not { } inventory
+            || inventory.Started.UtcDateTime <= issue.LastObserved) return null;
         var evidence = issue.Evidence;
         if (evidence is not { TorrentHashes: { Length: > 0 } hashes, AffectedTorrents: > 0 } || hashes.Any(string.IsNullOrWhiteSpace)
             || hashes.Distinct(StringComparer.OrdinalIgnoreCase).Count() < evidence.AffectedTorrents) return null;
@@ -99,7 +103,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
 
     internal (DateTime Started, string Resolution)? VerifiedTrackerRecovery(OperationalIssue issue)
     {
-        if (!_lastInventory.TryGetValue(issue.ClientInstance, out var inventory) || inventory.Started.UtcDateTime <= issue.LastObserved)
+        if (CurrentInventory(issue.ClientInstance) is not { } inventory || inventory.Started.UtcDateTime <= issue.LastObserved)
             return null;
         var evidence = issue.Evidence;
         var samples = evidence?.Files?.Select(f => f.TorrentHash).OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase).ToArray() ?? [];
@@ -138,7 +142,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     {
         if (torrent.IsAutomationExcluded()) return null;
         var key = client + "|" + torrent.Hash;
-        if (_inspectionRevision != _config.LatestRevision
+        if (CurrentInventory(client) is not { } inventory || !inventory.Torrents.TryGetValue(torrent.Hash, out var entry) || entry.AddedOn != torrent.AddedOn
             || !_trackerInspections.TryGetValue(key, out var inspection) || inspection.AddedOn != torrent.AddedOn
             || now < inspection.At || now - inspection.At > TimeSpan.FromMinutes(3)
             || !_protection.TryGetValue(key, out var decisions)) return null;
@@ -173,7 +177,10 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         var trackerIssues = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|tracker-issue")).ToList()
             .Select(s => Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentAutomationIssue>(s.Data) ?? throw new InvalidDataException("Invalid tracker issue evidence."))
             .Where(s => !s.Cleared && !IsExcluded(s.ClientInstanceId, s.TorrentHash)).ToList();
-        var protection = _protection.Values.SelectMany(decisions => decisions).ToList();
+        var protection = _protection.Values.SelectMany(decisions => decisions)
+            .Where(d => CurrentInventory(d.ClientInstanceId) is { } inventory && inventory.Torrents.TryGetValue(d.TorrentHash, out var entry)
+                && _trackerInspections.TryGetValue(d.ClientInstanceId + "|" + d.TorrentHash, out var tracker) && tracker.AddedOn == entry.AddedOn)
+            .ToList();
         var protectionIssues = OperationalIssueMonitor.TrackerAccountingIssues(protection)
             .Concat(OperationalIssueMonitor.ProtectionIssues(protection))
             .Select(r => new ProtectionIssueSummary(r.ClientInstance, r.Code, r.SubjectId, r.Title, r.Evidence?.AffectedTorrents ?? 1)).ToList();
@@ -183,13 +190,17 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             TrackerIssues = trackerIssues,
             Protection = protection,
             Recovery = recovery,
-            Inspections = _config.GetAllTorrentClients().Keys.Select(id => new MaintenanceInspectionStatus
+            Inspections = _config.GetAllTorrentClients().Keys.Select(id =>
             {
-                ClientInstanceId = id,
-                LastSucceededAt = _lastInspection.TryGetValue(id, out var at) ? at : null,
-                NextAttempt = _nextInspection.TryGetValue(id, out var next) ? next : null,
-                ConsecutiveFailures = _inspectionFailures.GetValueOrDefault(id),
-                LastError = _inspectionErrors.GetValueOrDefault(id)
+                var current = CurrentInspectionSource(id);
+                return new MaintenanceInspectionStatus
+                {
+                    ClientInstanceId = id,
+                    LastSucceededAt = current && CurrentInventory(id) != null && _lastInspection.TryGetValue(id, out var at) ? at : null,
+                    NextAttempt = current && _nextInspection.TryGetValue(id, out var next) ? next : null,
+                    ConsecutiveFailures = current ? _inspectionFailures.GetValueOrDefault(id) : 0,
+                    LastError = current ? _inspectionErrors.GetValueOrDefault(id) : null
+                };
             }).ToList()
         };
     }
@@ -216,16 +227,42 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         using var configuration = _config.BeginOperation();
         using var processing = ConfigMutationGuard.EnterProcessing();
         if (_inspectionRevision != _config.Revision)
-        { _nextInspection.Clear(); _nextFullInspection.Clear(); _trackerInspections.Clear(); _trackerFetchAttempts.Clear(); _lastInventory.Clear(); _observedFullInventory.Clear(); _inspectionRevision = _config.Revision; }
+        {
+            _nextInspection.Clear(); _nextFullInspection.Clear(); _trackerInspections.Clear(); _trackerFetchAttempts.Clear();
+            _lastInventory.Clear(); _observedFullInventory.Clear(); _protection.Clear(); _excludedTorrents.Clear();
+            _lastInspection.Clear(); _inspectionFailures.Clear(); _inspectionErrors.Clear(); _inspectionSources.Clear();
+            _inspectionRevision = _config.Revision;
+        }
         await Task.WhenAll(_config.GetAllTorrentClients().Select(async configuredClient =>
         {
             var (id, cfg) = configuredClient;
             var client = _registry.GetClient(id);
+            if (_inspectionSources.TryGetValue(id, out var previousSource) && client != null && !ReferenceEquals(previousSource.Client, client))
+            {
+                _inspectionSources.TryRemove(id, out _);
+                _lastInventory.TryRemove(id, out _);
+                _nextInspection.TryRemove(id, out _);
+                _nextFullInspection.TryRemove(id, out _);
+                _lastInspection.TryRemove(id, out _);
+                _inspectionFailures.TryRemove(id, out _);
+                _inspectionErrors.TryRemove(id, out _);
+                _observedFullInventory.TryRemove(id, out _);
+                _excludedTorrents.TryRemove(id, out _);
+                var prefix = id + "|";
+                foreach (var key in _trackerInspections.Keys.Concat(_trackerFetchAttempts.Keys).Concat(_protection.Keys).Distinct(StringComparer.OrdinalIgnoreCase))
+                    if (key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _trackerInspections.TryRemove(key, out _);
+                        _trackerFetchAttempts.TryRemove(key, out _);
+                        _protection.TryRemove(key, out _);
+                    }
+            }
             if (cfg.Disabled || client == null || _nextInspection.GetValueOrDefault(id) > Clock.GetUtcNow())
             {
                 _logger.LogTrace("Protection inspection deferred for {ClientInstance}: disabled={Disabled}; connected={Connected}; nextAttempt={NextAttempt:O}", id, cfg.Disabled, client != null, _nextInspection.GetValueOrDefault(id));
                 return;
             }
+            _inspectionSources[id] = (_config.Revision, client);
             using var inspectionScope = _logger.BeginScope(new Dictionary<string, object> { ["Operation"] = "ProtectionInspection", ["ClientInstance"] = id, ["CycleId"] = Guid.NewGuid().ToString("N") });
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             _logger.LogInformation("Protection inspection started for {ClientInstance}", id);
@@ -257,7 +294,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 foreach (var torrent in torrents) torrent.ObservedAtUnixSeconds = observedAt;
                 await PersistedTorrentTimers.ForgetMissingAsync(db, id, null, torrents, observedAt, inspectionCt);
                 _lastInventory[id] = new(inspectionStarted, _config.Revision, client, torrents.DistinctBy(t => t.Hash, StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(t => t.Hash, t => new InventoryEntry(t.Hash, t.AddedOn, t.Name, t.Category, t.State, t.Tags), StringComparer.OrdinalIgnoreCase));
+                    .ToDictionary(t => t.Hash, t => new InventoryEntry(t.Hash, t.AddedOn, t.Name, t.Category, t.State, t.Tags, t.EndpointBinding), StringComparer.OrdinalIgnoreCase));
                 var excluded = torrents.Where(t => t.IsAutomationExcluded()).Select(t => t.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 _excludedTorrents[id] = excluded;
                 foreach (var hash in excluded)
@@ -389,7 +426,9 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                                     {
                                         var owner = MaintenancePersistence.Read<PauseOwnership>(db, MaintenancePersistence.Key(id, torrent.Hash, "routine-pause"));
                                         if (!owner.Owned || !owner.Matches(torrent))
-                                            decision.Reason += " Pause is not owned by Torrentarr; automatic resume is withheld.";
+                                            decision.Reason += cfg.AutoResume
+                                                ? " Pause is not owned by Torrentarr. Automatic resumption requires fresh safety checks and the configured policy."
+                                                : " Pause is not owned by Torrentarr. Automatic resumption is disabled.";
                                     }
                                 }
                                 urgent |= NeedsFreshInspection(decision);

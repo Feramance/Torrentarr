@@ -297,12 +297,14 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData("tag", true)]
-    [InlineData("tagless", true)]
-    [InlineData("ownership", true)]
-    [InlineData("old-incarnation", false)]
-    public async Task ManagedStoragePause_KeepsHnrDeadlineRiskInManageUntilActivityResumes(string marker, bool managed)
+    [InlineData("tag", true, true)]
+    [InlineData("tagless", true, true)]
+    [InlineData("ownership", true, true)]
+    [InlineData("old-incarnation", false, true)]
+    [InlineData("old-incarnation", false, false)]
+    public async Task ManagedStoragePause_KeepsHnrDeadlineRiskInManageUntilActivityResumes(string marker, bool managed, bool autoResume)
     {
+        ClientConfig.AutoResume = autoResume;
         _config.Settings.Tagless = marker == "tagless" || marker == "old-incarnation";
         var torrent = AddTorrent();
         torrent.IsPrivate = true;
@@ -334,6 +336,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var status = automation.GetStatus();
         var storagePause = status.Protection.Should().ContainSingle().Which;
         storagePause.StoragePauseRisk.Should().Be(managed);
+        if (!managed) storagePause.Reason.Should().Contain(autoResume
+            ? "Automatic resumption requires fresh safety checks" : "Automatic resumption is disabled");
         storagePause.DeadlineMissed.Should().BeTrue();
         status.ProtectionIssues.Should().HaveCount(managed ? 0 : 1);
         torrent.State = "downloading";

@@ -18,6 +18,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     // Completion cursor per scope; equal timestamps retain IDs to avoid losing simultaneous runs.
     private readonly Dictionary<string, (DateTimeOffset CompletedAt, HashSet<string> RunIds)> _maintenanceRuns = new();
     private readonly Dictionary<string, (DateTime Next, int DelayMinutes)> _previewRetries = new(StringComparer.OrdinalIgnoreCase);
+    private long _previewRetryRevision = -1;
 
     private const string VerifiedResolution = "Verified by background maintenance inspection";
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, OperationalRepairProgress> _previewProgress = new();
@@ -115,6 +116,12 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     {
         using var scope = scopes.CreateScope();
         using var operation = config.BeginOperation();
+        if (_previewRetryRevision != config.Revision)
+        {
+            _previewRetryRevision = config.Revision;
+            _previewRetries.Clear();
+            _previewProgress.Clear();
+        }
         var services = scope.ServiceProvider;
         if (services.GetService<ITorrentInventoryService>() is not { } inventory
             || services.GetService<TorrentarrDbContext>() is not { } db) return;
@@ -480,9 +487,10 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target), ct);
             }
         }
-        if (services.GetService<TorrentAutomationService>() is { } automation)
+        if (services.GetService<TorrentAutomationService>() is { } automation && config.IsOperationCurrent())
         {
             var state = automation.GetStatus();
+            if (!config.IsOperationCurrent()) return;
             var current = TrackerAccountingIssues(state.Protection).ToList();
             foreach (var tracker in state.TrackerIssues.Where(t => t.RequiresAttention
                 && automation.HasCurrentTrackerIssueObservation(t) && !state.Protection.Any(p =>

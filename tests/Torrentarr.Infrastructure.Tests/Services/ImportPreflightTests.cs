@@ -699,6 +699,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     [Theory]
     [InlineData("detail", true)]
     [InlineData("detail-wrong-artist", false)]
+    [InlineData("duplicate-inventory", false)]
     [InlineData("fallback-weighted", true)]
     [InlineData("fallback-wrong-album", false)]
     [InlineData("fallback-no-score", false)]
@@ -718,6 +719,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             _resources[$"trackfile/{100 + id}"] = new JObject { ["id"] = 100 + id, ["customFormatScore"] = id == 1 ? 900 : 1100 };
         }
         if (scheme == "detail-wrong-artist") _resources["trackfile/101"]["artistId"] = 11;
+        if (scheme == "duplicate-inventory") ((JArray)_resources["trackfile?albumId=20"]).Add(new JObject { ["id"] = 101 });
         if (scheme.StartsWith("fallback-", StringComparison.Ordinal))
         {
             _failedGetRoute = "trackfile/101";
@@ -768,6 +770,55 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         }
         await Service().TriggerImportAsync(_torrent, "media");
         _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("lidarr", true)]
+    [InlineData("readarr", true)]
+    [InlineData("readarr", false)]
+    public async Task LiveFormatAssessmentRequiresUniqueCompleteFileInventory(string type, bool duplicate)
+    {
+        _config.ArrInstances["Arr"].Type = type;
+        var lidarr = type == "lidarr";
+        var parent = lidarr ? "artist" : "author";
+        var media = lidarr ? "album" : "book";
+        var resource = lidarr ? "trackfile" : "bookfile";
+        var count = lidarr ? "trackFileCount" : "bookFileCount";
+        _queueRows = [new JObject { ["id"] = 5, ["downloadId"] = _torrent.Hash, [media + "Id"] = 20, ["customFormatScore"] = 900 }];
+        _resources[$"{parent}/10"] = new JObject { ["id"] = 10, ["qualityProfileId"] = 1 };
+        _resources[$"{media}/20"] = new JObject { ["id"] = 20, [parent + "Id"] = 10, ["statistics"] = new JObject { [count] = 2 } };
+        var file = new JObject { ["id"] = 100, [media + "Id"] = 20, ["customFormatScore"] = 1000 };
+        _resources[$"{resource}?{media}Id=20"] = duplicate ? new JArray(file, file.DeepClone()) : new JArray(file);
+        var service = Service();
+        (await service.AssessTorrentCustomFormatAsync(_torrent.Hash, "media", true, default)).Should().Be(ArrImportService.FormatAssessment.Unavailable);
+        _resources[$"{resource}?{media}Id=20"] = lidarr ? new JArray(file.DeepClone()) : new JArray(file.DeepClone(), new JObject { ["id"] = 101, [media + "Id"] = 20, ["customFormatScore"] = 1000 });
+        (await service.AssessTorrentCustomFormatAsync(_torrent.Hash, "media", true, default)).Should().Be(ArrImportService.FormatAssessment.BelowCurrent);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReadarrPreflightRequiresUniqueCompleteFileInventory(bool duplicate)
+    {
+        _config.ArrInstances["Arr"].Type = "readarr";
+        var candidate = AddEpisode("book.epub", [1], 1000);
+        candidate.Remove("series"); candidate.Remove("episodes");
+        candidate["author"] = new JObject { ["id"] = 10 };
+        candidate["book"] = new JObject { ["id"] = 1 }; candidate["foreignEditionId"] = "edition";
+        _resources["author/10"] = new JObject { ["id"] = 10, ["qualityProfileId"] = 1 };
+        _resources["book/1"] = new JObject { ["id"] = 1, ["authorId"] = 10, ["statistics"] = new JObject { ["bookFileCount"] = 2 } };
+        var file = new JObject { ["id"] = 100, ["bookId"] = 1, ["authorId"] = 10, ["customFormatScore"] = 900 };
+        _resources["bookfile?bookId=1"] = duplicate ? new JArray(file, file.DeepClone()) : new JArray(file);
+        (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeFalse();
+        _posts.Should().BeEmpty();
+        _resources["bookfile?bookId=1"] = new JArray(file.DeepClone(), new JObject { ["id"] = 101, ["bookId"] = 1, ["authorId"] = 10, ["customFormatScore"] = 900 });
+        Advance();
+        (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeFalse("the first verified payload must fence earlier history");
+        Receipt().Files.Single().HistoryNotBefore.Should().Be(_clock.Now.ToUnixTimeSeconds() + 1);
+        _posts.Should().BeEmpty();
+        Advance(2);
+        (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        _posts.Should().ContainSingle();
     }
 
     [Theory]

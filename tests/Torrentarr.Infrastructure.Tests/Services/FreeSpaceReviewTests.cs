@@ -1614,6 +1614,103 @@ public sealed class FreeSpaceReviewTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task ProtectionVerificationRejectsSupersededInventory(bool replaceClient)
+    {
+        var torrent = new TorrentInfo { Hash = "present", ClientInstanceId = "one", AddedOn = 1, State = "uploading", Category = "movies", IsPrivate = true, RatioLimit = -1, SeedingTimeLimit = -1 };
+        var client = Client("one", true, torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        _config.TorrentClients["one"].Trackers = [new() { Uri = "https://tracker.example", Protection = new() { MinimumSeedHours = 48 } }];
+        var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, _config, _registry.Object);
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<Torrentarr.Core.Services.ISeedingService>(seeding).BuildServiceProvider();
+        using var automation = new TorrentAutomationService(_config, _registry.Object, services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        var issue = new Torrentarr.Infrastructure.Database.Models.OperationalIssue { ClientInstance = "one", SubjectType = "torrent", SubjectId = "present", LastObserved = DateTime.UtcNow.AddSeconds(-1) };
+        await automation.InspectProtectionAsync(default);
+        automation.LastInventoryStartedAt("one").Should().NotBe(default);
+        automation.VerifiedDispositionAt(issue, [torrent.Hash]).Should().NotBeNull();
+        automation.VerifiedTrackerRecovery(issue).Should().NotBeNull();
+        automation.GetStatus().Inspections.Single().LastSucceededAt.Should().NotBeNull();
+        automation.GetStatus().Protection.Should().NotBeEmpty();
+
+        client.Invocations.Clear();
+        if (replaceClient)
+        {
+            var trackers = _config.TorrentClients["one"].Trackers;
+            client = Client("one", true, torrent);
+            _config.TorrentClients["one"].Trackers = trackers;
+            client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        }
+        else _config.Apply(_config, _config.Revision + 1);
+        automation.LastInventoryStartedAt("one").Should().Be(default);
+        automation.HasObservedFullInventory("one").Should().BeFalse();
+        automation.VerifiedDispositionAt(issue, [torrent.Hash]).Should().BeNull();
+        automation.VerifiedTrackerRecovery(issue).Should().BeNull();
+        automation.GetStatus().Inspections.Single().LastSucceededAt.Should().BeNull();
+        automation.GetStatus().Protection.Should().BeEmpty();
+        await automation.InspectProtectionAsync(default);
+        client.Verify(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Once());
+        automation.VerifiedDispositionAt(issue, [torrent.Hash]).Should().NotBeNull();
+        automation.VerifiedTrackerRecovery(issue).Should().NotBeNull();
+        automation.GetStatus().Protection.Should().NotBeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ProtectionFailureBackoffDoesNotBelongToReplacementConfigOrClient(bool replaceClient)
+    {
+        var client = Client("one", true);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("fixture unavailable"));
+        var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, _config, _registry.Object);
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<Torrentarr.Core.Services.ISeedingService>(seeding).BuildServiceProvider();
+        using var automation = new TorrentAutomationService(_config, _registry.Object, services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await automation.InspectProtectionAsync(default);
+        automation.GetStatus().Inspections.Single().ConsecutiveFailures.Should().Be(1);
+        if (replaceClient) client = Client("one", true);
+        else
+        {
+            _config.Apply(_config, _config.Revision + 1);
+            client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        }
+        client.Invocations.Clear();
+        automation.GetStatus().Inspections.Single().ConsecutiveFailures.Should().Be(0);
+        automation.GetStatus().Inspections.Single().LastError.Should().BeNull();
+        await automation.InspectProtectionAsync(default);
+        client.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once());
+        automation.GetStatus().Inspections.Single().LastSucceededAt.Should().NotBeNull();
+    }
+
+    [Theory]
+    [InlineData("current", true)]
+    [InlineData("previous", false)]
+    public async Task VerifiedManagedPauseRequiresObservedEndpoint(string savedEndpoint, bool verified)
+    {
+        var torrent = new TorrentInfo
+        {
+            Hash = "owned",
+            ClientInstanceId = "one",
+            EndpointBinding = "current",
+            AddedOn = 1,
+            State = "stoppedDL",
+            Category = "movies",
+            AmountLeft = 1,
+            IsPrivate = false
+        };
+        var client = Client("one", false, torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", FreeSpacePaused = true, TorrentAddedOn = 1 });
+        await _db.SaveChangesAsync();
+        MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership { Owned = true, AddedOn = 1, EndpointBinding = savedEndpoint });
+        var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, _config, _registry.Object);
+        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton<Torrentarr.Core.Services.ISeedingService>(seeding).BuildServiceProvider();
+        using var automation = new TorrentAutomationService(_config, _registry.Object, services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        var issue = new Torrentarr.Infrastructure.Database.Models.OperationalIssue { ClientInstance = "one", SubjectId = torrent.Hash, LastObserved = DateTime.UtcNow.AddSeconds(-1) };
+        await automation.InspectProtectionAsync(default);
+        (automation.VerifiedManagedPause(issue, _db) != null).Should().Be(verified);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task OwnedSubcategory_ResumesAfterSpaceRecovers(bool tags)
     {
         var torrent = new TorrentInfo { Hash = "child", Category = "movies/4k", State = "pausedDL", Tags = "qBitrr-free_space_paused", AmountLeft = 89 };

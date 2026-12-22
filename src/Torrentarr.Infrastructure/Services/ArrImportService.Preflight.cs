@@ -676,9 +676,9 @@ public partial class ArrImportService
         return detail;
     }
 
-    private static bool ReadarrReportsInstalledBook(JToken book) =>
-        book["hasFile"]?.Value<bool?>() == true
-        || book["statistics"] is JObject statistics && statistics["bookFileCount"]?.Value<int?>() is > 0;
+    private static bool ReadarrBookInventoryIncomplete(JToken book, int count) =>
+        count == 0 && book["hasFile"]?.Value<bool?>() == true
+        || book["statistics"] is JObject statistics && statistics["bookFileCount"]?.Value<int?>() > count;
 
     private static async Task<JObject?> PrepareImportTargetAsync(string type, JObject candidate, ImportPlanFile decision,
         bool enforceMinimum, Func<string, Task<JToken>> read, CancellationToken ct)
@@ -722,7 +722,8 @@ public partial class ArrImportService
             if (type == "readarr")
             {
                 bookFiles = await read($"bookfile?bookId={id}") as JArray ?? throw new IOException("Missing current book files.");
-                if (bookFiles.Count == 0 && ReadarrReportsInstalledBook(current)) throw new IOException("Book inventory is incomplete.");
+                ValidateInstalledFileInventory(bookFiles, "bookId", id);
+                if (ReadarrBookInventoryIncomplete(current, bookFiles.Count)) throw new IOException("Book inventory is incomplete.");
             }
             if (type != "readarr" && fileId == null) throw new IOException("Missing current file identity.");
             if (hasFile == true && fileId == 0) throw new IOException("Current file inventory is inconsistent.");
@@ -764,6 +765,7 @@ public partial class ArrImportService
             if (albumId is not > 0) { decision.Reason = "Arr has not identified the album."; return null; }
             var album = await read($"album/{albumId}");
             var albumFiles = await read($"trackfile?albumId={albumId}") as JArray ?? throw new IOException("Missing current album file inventory.");
+            ValidateInstalledFileInventory(albumFiles, "albumId", albumId.Value);
             if (album["id"]?.Value<int?>() != albumId || album["artistId"]?.Value<int?>() != parentId
                 || album["releases"] is not JArray releases) throw new IOException("Missing current album release identity.");
             if (albumFiles.Count > 0 && !releases.Any(release => release["monitored"]?.Value<bool?>() == true

@@ -248,6 +248,39 @@ public class ArrSyncSearchProgressTests
         candidates.Should().ContainSingle().Which.Reason.Should().Be("Missing");
     }
 
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("[{\"id\":1,\"albumId\":999}]")]
+    public async Task LidarrAlbumMetadataIssuesReconcileWhenTrackInventoryIsWithheld(string trackResponse)
+    {
+        using var api = new ArrSyncStub();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var issues = new Moq.Mock<Torrentarr.Core.Services.IOperationalIssueReporter>();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+        await sync.SyncAsync("Test");
+        issues.Invocations.Clear();
+        db.ChangeTracker.Clear();
+
+        api.Responses["album"] = """[{"id":1,"foreignAlbumId":"album","title":"Album","artistId":1,"monitored":true,"qualityProfileId":1,"statistics":{"trackFileCount":1,"percentOfTracks":100}}]""";
+        api.Responses["track"] = trackResponse;
+        api.Responses["trackfile"] = "[]";
+        await sync.SyncAsync("Test");
+        (await db.Albums.SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        (await db.Tracks.SingleAsync()).ArrId.Should().Be(1);
+        issues.Verify(r => r.ReportAsync(Moq.It.Is<Torrentarr.Core.Services.OperationalIssueReport>(r => r.Code == "arr.sync.installed-file-metadata"), Moq.It.IsAny<CancellationToken>()), Moq.Times.Once());
+
+        api.Responses["trackfile"] = """[{"id":71,"albumId":1,"artistId":1,"customFormatScore":13}]""";
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        (await db.Albums.SingleAsync()).Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
+        (await db.Tracks.SingleAsync()).ArrId.Should().Be(1);
+        issues.Verify(r => r.ResolveVerifiedAsync(Moq.It.Is<Torrentarr.Core.Services.OperationalIssueReport>(r => r.Code == "arr.sync.installed-file-metadata"), Moq.It.IsAny<DateTime>(), Moq.It.IsAny<string>(), Moq.It.IsAny<CancellationToken>()), Moq.Times.Once());
+    }
+
     [Fact]
     public async Task Tracks_LegacyTransitionUpdatesAndRemovalsStayWithinInstance()
     {
