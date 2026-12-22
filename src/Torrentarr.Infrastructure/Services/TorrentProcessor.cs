@@ -1848,8 +1848,9 @@ public partial class TorrentProcessor : ITorrentProcessor
         if (torrent.IsAutomationExcluded() || TorrentTags.Has(torrent.Tags, FreeSpacePausedTag)) return true;
         if (DownloadStallTracker.IsMetadata(torrent)) return false;
         var state = ParseTorrentState(torrent.State ?? "");
-        return state is not (TorrentState.Unknown or TorrentState.StalledDownloading or TorrentState.Downloading or TorrentState.ForcedDownloading)
-            || state is (TorrentState.Downloading or TorrentState.ForcedDownloading) && torrent.ReportedAvailability is >= 1;
+        // Additional payload grace belongs to Arr-managed stalls; standalone forced downloads only use the base timer.
+        return state is not (TorrentState.Unknown or TorrentState.StalledDownloading or TorrentState.Downloading)
+            || state == TorrentState.Downloading && (torrent.Progress >= 1 || torrent.ReportedAvailability is >= 1);
     }
 
     internal static bool AvailabilityIndicatesStall(TorrentInfo torrent, ArrInstanceConfig? arr)

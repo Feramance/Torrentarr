@@ -712,6 +712,32 @@ public sealed class PersistedTorrentTimerTests
         Assert.Equal(interrupted ? 0 : 100, db.TorrentTimers.AsNoTracking().Single().StartedAtUtc);
     }
 
+    [Theory]
+    [InlineData("forcedDL", 0.3, true)]
+    [InlineData("downloading", 1.0, true)]
+    [InlineData("downloading", 0.3, false)]
+    [InlineData("unknown", 0.3, false)]
+    public async Task PayloadObservationDoesNotCarryAcrossDefinitelyIneligibleArrStates(string observedState, double progress, bool interrupted)
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var torrent = Item();
+        torrent.State = "stalledDL";
+        torrent.Progress = 0.3;
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.DownloadObservation, "fixture", 100, 100, 60));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Download, "base", 100, 100, 60));
+        torrent.State = observedState;
+        torrent.Progress = progress;
+        torrent.Availability = 0.5;
+        await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, [torrent], 120, default);
+        Assert.Equal(interrupted ? 0 : 100, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.DownloadObservation).StartedAtUtc);
+        Assert.Equal(160, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Download).ExpiresAtUtc);
+        torrent.State = "stalledDL";
+        torrent.Progress = 0.3;
+        Assert.Equal(interrupted ? 121 : 100,
+            PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.DownloadObservation, "fixture", 121, 121, 60)!.StartedAtUtc);
+    }
+
     private sealed class TestClock : TimeProvider
     {
         public DateTimeOffset Now { get; set; }
