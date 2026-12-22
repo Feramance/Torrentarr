@@ -492,8 +492,11 @@ Each defaults to `0` or `false`.
 | `ResetStallOnDownloadProgress` | With a positive `StalledDelay`, requires a continuous payload stall. Torrentarr resets the window when downloaded bytes increase together with a decrease in remaining bytes. Rechecks and missing observations reset continuity. |
 | `RespectAlternateSpeedLimits` | Holds slow ETA cleanup when qBittorrent reports its alternate limits are active or the current limit mode is unavailable. Other torrent workflows continue under their own rules. |
 
-Stall windows restart on worker restart, configuration change, or a gap between
-samples exceeding twice the client's configured scan interval. Debug logs show elapsed time,
+Persisted stall timestamps survive worker restarts and deployments. An observed
+loss of eligibility, relevant progress, or an unsuccessful client read resets the
+additional observation window. The ordinary stall threshold remains independent.
+Torrentarr requires a fresh observation within twice the client's configured scan
+interval before relying on a persisted deadline. Debug logs show elapsed time,
 threshold and resets. [qBittorrent WebAPI transfer methods](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29#get-alternative-speed-limits-state)
 
 ### ReSearchStalled

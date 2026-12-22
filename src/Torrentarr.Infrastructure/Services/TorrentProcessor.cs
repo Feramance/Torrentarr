@@ -218,6 +218,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _downloadStalls?.InvalidateClient(id);
+            await PersistedTorrentTimers.ForgetAdditionalForClientAsync(_dbContext, id,
+                _clock.GetUtcNow().ToUnixTimeSeconds(), ct, _logger, _issues);
             _stalledUploads?.ForgetDisconnected(id);
             await RetirementGuard.ForgetAsync(_dbContext, _config, id, null, null, ct);
             _logger.LogWarning(ex, "Unable to read torrent client {Instance}", id);
@@ -251,6 +253,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         foreach (var id in missingClients)
         {
             _downloadStalls?.InvalidateClient(id);
+            await PersistedTorrentTimers.ForgetAdditionalForClientAsync(_dbContext, id,
+                _clock.GetUtcNow().ToUnixTimeSeconds(), cancellationToken, _logger, _issues);
             _stalledUploads?.ForgetDisconnected(id);
             await RetirementGuard.ForgetAsync(_dbContext, _config, id, null, null, cancellationToken);
         }
@@ -804,6 +808,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
         if (fresh && !stallState)
             await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => { DownloadStallTracker.Reset(_dbContext, torrent, observedAt); return true; }, ct, _logger, _issues);
+        else if (fresh && !continuousStall)
+            await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => { DownloadStallTracker.ResetAdditional(_dbContext, torrent, observedAt); return true; }, ct, _logger, _issues);
         var continuousStallHold = continuousStall && (_dbContext.Database.IsSqlite()
             ? await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => DownloadStallTracker.ObserveDeadline(_dbContext, clientConfig, torrent, timeNow, pause.ResumedAt,
                 additionalGrace, additional: true), ct, _logger, _issues) is not { } expiry || timeNow < expiry

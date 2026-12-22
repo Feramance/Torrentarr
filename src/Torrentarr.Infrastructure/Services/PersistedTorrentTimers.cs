@@ -90,6 +90,21 @@ internal static class PersistedTorrentTimers
             .SetProperty(t => t.ExpiresAtUtc, 0).SetProperty(t => t.Evidence, "")) : 0);
     }
 
+    internal static Task ForgetAdditionalForClientAsync(TorrentarrDbContext db, string clientId, long observedAt,
+        CancellationToken ct, ILogger? logger = null, IOperationalIssueReporter? issues = null)
+    {
+        if (!db.Database.IsSqlite()) return Task.CompletedTask;
+        var client = clientId.ToUpperInvariant();
+        var query = db.TorrentTimers.Where(t => t.Client == client
+            && (t.Kind == MetadataObservation || t.Kind == DownloadObservation)
+            && (t.ObservedAtUtc < observedAt || t.ObservedAtUtc == observedAt && t.StartedAtUtc > 0));
+        return SqliteWriteRetry.RunAsync(db, Operation, async token =>
+            await query.AnyAsync(token) ? await query.ExecuteUpdateAsync(update => update
+                .SetProperty(t => t.ObservedAtUtc, observedAt).SetProperty(t => t.StartedAtUtc, 0)
+                .SetProperty(t => t.ExpiresAtUtc, 0).SetProperty(t => t.Evidence, ""), token) : 0,
+            ct, logger, issues, client: clientId);
+    }
+
     internal static async Task ForgetMissingAsync(TorrentarrDbContext db, string clientId, string? category,
         IReadOnlyList<TorrentInfo> inventory, long observedAt, CancellationToken ct)
     {

@@ -41,6 +41,10 @@ public sealed class DownloadStallTracker
         => PersistedTorrentTimers.Forget(db, torrent, observedAt, PersistedTorrentTimers.Download,
             PersistedTorrentTimers.MetadataObservation, PersistedTorrentTimers.DownloadObservation);
 
+    internal static void ResetAdditional(TorrentarrDbContext db, TorrentInfo torrent, long observedAt)
+        => PersistedTorrentTimers.Forget(db, torrent, observedAt,
+            PersistedTorrentTimers.MetadataObservation, PersistedTorrentTimers.DownloadObservation);
+
     internal (long Seconds, bool Progress) Observe(TorrentInfo torrent, bool stalled, long now,
         int gapSeconds, long configRevision, long resumedAt = 0)
     {

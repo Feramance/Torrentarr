@@ -2072,6 +2072,94 @@ public sealed class TorrentProcessorTests : IDisposable
             deletion.VerifyAll();
     }
 
+    [Theory]
+    [InlineData("ineligible", true)]
+    [InlineData("failed-read", true)]
+    [InlineData("missing-client", true)]
+    [InlineData("ineligible", false)]
+    [InlineData("failed-read", false)]
+    [InlineData("missing-client", false)]
+    public async Task AdditionalStallEvidenceResetsAfterObservedInterruption(string interruption, bool metadata)
+    {
+        var clock = new Mock<TimeProvider>();
+        var now = DateTimeOffset.UtcNow;
+        clock.Setup(c => c.GetUtcNow()).Returns(() => now);
+        var torrent = new TorrentInfo
+        {
+            Hash = "synthetic",
+            Name = "Synthetic",
+            Category = "tv",
+            State = metadata ? "metaDL" : "stalledDL",
+            ClientInstanceId = "qBit",
+            AddedOn = now.AddHours(-1).ToUnixTimeSeconds(),
+            LastActivity = now.AddSeconds(-10).ToUnixTimeSeconds(),
+            AmountLeft = 100
+        };
+        var first = now.ToUnixTimeSeconds();
+        var config = new TorrentarrConfig();
+        config.Settings.Tagless = true;
+        config.TorrentClients["qBit"] = new TorrentClientInstanceConfig { Host = "fixture", ManagedCategories = ["tv"] };
+        config.ArrInstances["Sonarr"] = new ArrInstanceConfig { Category = "tv", Type = "sonarr" };
+        config.ArrInstances["Sonarr"].Torrent.StalledDelay = metadata ? -1 : 1;
+        config.ArrInstances["Sonarr"].Torrent.MetadataStallMinutes = metadata ? 1 : 0;
+        config.ArrInstances["Sonarr"].Torrent.ResetStallOnDownloadProgress = !metadata;
+        var registry = new Mock<ITorrentClientRegistry>();
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("synthetic read interruption"));
+        client.Setup(c => c.GetTorrentFilesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient>());
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(), clock: clock.Object);
+        var process = typeof(TorrentProcessor).GetMethod("ProcessSingleTorrentAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        async Task ObserveAsync()
+        {
+            torrent.ObservedAtUnixSeconds = now.ToUnixTimeSeconds();
+            await (Task)process.Invoke(processor, [torrent, "tv", new TorrentProcessingStats(), CancellationToken.None])!;
+        }
+
+        torrent.ObservedAtUnixSeconds = first;
+        var clientConfig = config.GetTorrentClient("qBit");
+        Assert.Equal(first + 60, DownloadStallTracker.ObserveDeadline(_db, clientConfig, torrent, first, 0, 60, additional: true));
+        var baseDeadline = DownloadStallTracker.ObserveDeadline(_db, clientConfig, torrent, first, 0, 60, additional: false);
+        Assert.NotNull(baseDeadline);
+        var sibling = new TorrentInfo { ClientInstanceId = "other", Hash = torrent.Hash, Category = "tv", AddedOn = torrent.AddedOn, State = torrent.State, LastActivity = torrent.LastActivity };
+        sibling.ObservedAtUnixSeconds = first;
+        Assert.NotNull(DownloadStallTracker.ObserveDeadline(_db, null, sibling, first, 0, 60, additional: true));
+
+        now = now.AddSeconds(30);
+        if (interruption == "failed-read")
+        {
+            var read = typeof(TorrentProcessor).GetMethod("ReadClientTorrentsAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var failures = new List<Exception>();
+            Assert.Empty(await (Task<List<TorrentInfo>>)read.Invoke(processor, ["qBit", client.Object, "tv", failures, new HashSet<string>(), CancellationToken.None])!);
+            Assert.Single(failures);
+        }
+        else if (interruption == "missing-client")
+            await Assert.ThrowsAsync<TorrentProcessingUnavailableException>(() => processor.ProcessTorrentsAsync("tv"));
+        else
+        {
+            config.ArrInstances["Sonarr"].Torrent.MetadataStallMinutes = 0;
+            config.ArrInstances["Sonarr"].Torrent.ResetStallOnDownloadProgress = false;
+            await ObserveAsync();
+            config.ArrInstances["Sonarr"].Torrent.MetadataStallMinutes = metadata ? 1 : 0;
+            config.ArrInstances["Sonarr"].Torrent.ResetStallOnDownloadProgress = !metadata;
+        }
+        var kind = metadata ? PersistedTorrentTimers.MetadataObservation : PersistedTorrentTimers.DownloadObservation;
+        var marker = _db.TorrentTimers.AsNoTracking().Single(t => t.Client == "QBIT" && t.Kind == kind);
+        Assert.Equal((0L, 0L), (marker.StartedAtUtc, marker.ExpiresAtUtc));
+        var baseTimer = _db.TorrentTimers.AsNoTracking().Single(t => t.Client == "QBIT" && t.Kind == PersistedTorrentTimers.Download);
+        Assert.Equal(baseDeadline!.Value, baseTimer.ExpiresAtUtc);
+        Assert.Equal(baseDeadline.Value - 60, baseTimer.StartedAtUtc);
+        Assert.Equal(first, _db.TorrentTimers.AsNoTracking().Single(t => t.Client == "OTHER").StartedAtUtc);
+
+        now = now.AddSeconds(35);
+        torrent.ObservedAtUnixSeconds = now.ToUnixTimeSeconds();
+        Assert.Equal(now.ToUnixTimeSeconds() + 60, DownloadStallTracker.ObserveDeadline(_db, clientConfig, torrent, now.ToUnixTimeSeconds(), 0, 60, additional: true));
+    }
+
     [Fact]
     public async Task FailedSafeDeletion_LogsExactReasonOncePerThrottleWindow()
     {
