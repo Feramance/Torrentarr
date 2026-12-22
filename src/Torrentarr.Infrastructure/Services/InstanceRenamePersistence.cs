@@ -71,6 +71,10 @@ public static class InstanceRenamePersistence
             ? ConfigMutationGuard.EnterMutation(path) : ConfigMutationGuard.EnterPublication(path);
         Validate(current, updated, renames);
         if (renames == null || !renames.HasValues) { loader.SaveConfig(updated, path); publish?.Invoke(); return; }
+        // Persist pending client interruption evidence under the old identity before moving timer rows.
+        foreach (var rename in renames.Properties().Where(p => current.GetTorrentClient(p.Name) != null))
+            if (!await PendingAdditionalStallReset.FlushAsync(db, rename.Name, ct, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, null))
+                throw new ConfigurationBusyException("A client stall interruption is awaiting reconciliation; retry the rename.");
         var connection = db.Database.GetDbConnection();
         var close = connection.State != ConnectionState.Open;
         if (close) await connection.OpenAsync(ct);

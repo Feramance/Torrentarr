@@ -11,6 +11,7 @@ Torrentarr uses a **single consolidated SQLite database** to maintain persistent
 | `torrentarr.db` | **Single consolidated database** for all Arr instances and WebUI data | `~/config/` or `./config/` (native), `/config/` (Docker) |
 | `torrentarr.db-wal` | Write-Ahead Log (uncommitted changes) | Same directory |
 | `torrentarr.db-shm` | Shared memory index for WAL mode | Same directory |
+| `torrentarr.db.stall-interruptions/` (when present) | Pending stall-observation recovery receipts during database contention | Same directory |
 
 !!! success "Database (qBitrr compatible)"
     `torrentarr.db` is operational state, not just an Arr catalog cache. Imports and search receipts, pause ownership, tracker protection history, issues and maintenance/recycle records may not be reconstructable from Arr or the client. Preserve the database, sidecars and recovery journals before a restore.
@@ -328,7 +329,8 @@ If a catalog request detects corruption, it returns HTTP 503. Recovery is an off
 
 Before recovery, stop the Torrentarr Host, all workers and any standalone WebUI using
 the data directory. Copy `torrentarr.db` and
-any matching `torrentarr.db-wal` and `torrentarr.db-shm` files together to a separate
+any matching `torrentarr.db-wal` and `torrentarr.db-shm` files, plus the
+`torrentarr.db.stall-interruptions/` recovery receipts if present, together to a separate
 directory. Keep that copy intact. Verify that `PRAGMA integrity_check` returns `ok`
 on a backup or recovered copy before installing it. Move the original database
 and any remaining sidecar files aside together before installing the verified

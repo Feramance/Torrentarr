@@ -197,8 +197,53 @@ public partial class TorrentProcessor : ITorrentProcessor
         return accepted;
     }
 
+    private async Task<bool> FlushStallInterruptionAsync(string clientId, List<Exception> failures, CancellationToken ct)
+    {
+        try
+        {
+            if (await PendingAdditionalStallReset.FlushAsync(_dbContext, clientId, ct, _logger, _issues)) return true;
+            throw new IOException("Additional stall evidence has a new pending interruption; retry the client scan.");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            failures.Add(ex);
+            _logger.LogWarning(ex, "Additional stall evidence remains held for {Client}; other clients can continue", clientId);
+            return false;
+        }
+    }
+
+    private async Task RecordClientInterruptionAsync(string clientId, List<Exception> failures, CancellationToken ct)
+    {
+        _downloadStalls?.InvalidateClient(clientId);
+        PendingAdditionalStallReset.Record(_dbContext, clientId, _clock.GetUtcNow().ToUnixTimeSeconds(), _logger);
+        await FlushStallInterruptionAsync(clientId, failures, ct);
+        _stalledUploads?.ForgetDisconnected(clientId);
+        try { await RetirementGuard.ForgetAsync(_dbContext, _config, clientId, null, null, ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException) { failures.Add(ex); }
+    }
+
+    private async Task ResetObservedStallAsync(TorrentInfo torrent, long observedAt, bool includeBase, CancellationToken ct)
+    {
+        try
+        {
+            await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () =>
+            {
+                if (includeBase) DownloadStallTracker.Reset(_dbContext, torrent, observedAt);
+                else DownloadStallTracker.ResetAdditional(_dbContext, torrent, observedAt);
+                return true;
+            }, ct, _logger, _issues);
+        }
+        catch (SqliteWriteBusyException)
+        {
+            PendingAdditionalStallReset.Record(_dbContext, torrent.ClientInstanceId,
+                observedAt > 0 ? observedAt : _clock.GetUtcNow().ToUnixTimeSeconds(), _logger);
+            throw;
+        }
+    }
+
     private async Task<List<TorrentInfo>> ReadClientTorrentsAsync(string id, ITorrentClient client, string? category, List<Exception> failures, HashSet<string> observedClients, CancellationToken ct)
     {
+        if (!await FlushStallInterruptionAsync(id, failures, ct)) return [];
         try
         {
             var torrents = await client.GetTorrentsAsync(category, cancellationToken: ct);
@@ -217,11 +262,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
-            _downloadStalls?.InvalidateClient(id);
-            await PersistedTorrentTimers.ForgetAdditionalForClientAsync(_dbContext, id,
-                _clock.GetUtcNow().ToUnixTimeSeconds(), ct, _logger, _issues);
-            _stalledUploads?.ForgetDisconnected(id);
-            await RetirementGuard.ForgetAsync(_dbContext, _config, id, null, null, ct);
+            await RecordClientInterruptionAsync(id, failures, ct);
             _logger.LogWarning(ex, "Unable to read torrent client {Instance}", id);
             failures.Add(ex);
             return [];
@@ -250,14 +291,9 @@ public partial class TorrentProcessor : ITorrentProcessor
             && (clientIds == null || clientIds.Contains(p.Key))
             && CategoryOwnershipHelper.ResolveOwningCategory(_config, category, p.Key) == category
             && !allClients.ContainsKey(p.Key)).Select(p => p.Key).ToList();
+        var failures = new List<Exception>();
         foreach (var id in missingClients)
-        {
-            _downloadStalls?.InvalidateClient(id);
-            await PersistedTorrentTimers.ForgetAdditionalForClientAsync(_dbContext, id,
-                _clock.GetUtcNow().ToUnixTimeSeconds(), cancellationToken, _logger, _issues);
-            _stalledUploads?.ForgetDisconnected(id);
-            await RetirementGuard.ForgetAsync(_dbContext, _config, id, null, null, cancellationToken);
-        }
+            await RecordClientInterruptionAsync(id, failures, cancellationToken);
         if (allClients.Count == 0)
             throw new TorrentProcessingUnavailableException("No connected torrent client is available for the requested scan.");
         try
@@ -270,7 +306,6 @@ public partial class TorrentProcessor : ITorrentProcessor
                     await EnsureTagsExistAsync(c, cancellationToken);
             }
 
-            var failures = new List<Exception>();
             var observedClients = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             // Gather torrents (MatchSubcategories-aware — qBitrr _get_torrents_from_all_instances)
             var fetchAll = allClients.ToDictionary(
@@ -413,6 +448,7 @@ public partial class TorrentProcessor : ITorrentProcessor
 
         if (torrent != null)
         {
+            if (!await FlushStallInterruptionAsync(torrent.ClientInstanceId, [], cancellationToken)) return;
             torrent.ObservedAtUnixSeconds = _clock.GetUtcNow().ToUnixTimeSeconds();
             await ProcessObservedTorrentAsync(torrent, ResolveOwner(torrent) ?? torrent.Category, new TorrentProcessingStats(), observedAt, cancellationToken);
         }
@@ -773,7 +809,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             && FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, torrent, pause))
         {
             _downloadStalls?.Observe(torrent, false, 0, 0, _config.Revision);
-            await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => { DownloadStallTracker.Reset(_dbContext, torrent, torrent.ObservedAtUnixSeconds); return true; }, ct, _logger, _issues);
+            await ResetObservedStallAsync(torrent, torrent.ObservedAtUnixSeconds, includeBase: true, ct);
             UpdateStats(state, stats);
             _logger.LogDebug("Torrent {Client}/{Hash} is protected by a free-space pause", torrent.ClientInstanceId, torrent.Hash);
             return;
@@ -807,9 +843,9 @@ public partial class TorrentProcessor : ITorrentProcessor
             }
         }
         if (fresh && !stallState)
-            await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => { DownloadStallTracker.Reset(_dbContext, torrent, observedAt); return true; }, ct, _logger, _issues);
+            await ResetObservedStallAsync(torrent, observedAt, includeBase: true, ct);
         else if (fresh && !continuousStall)
-            await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => { DownloadStallTracker.ResetAdditional(_dbContext, torrent, observedAt); return true; }, ct, _logger, _issues);
+            await ResetObservedStallAsync(torrent, observedAt, includeBase: false, ct);
         var continuousStallHold = continuousStall && (_dbContext.Database.IsSqlite()
             ? await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => DownloadStallTracker.ObserveDeadline(_dbContext, clientConfig, torrent, timeNow, pause.ResumedAt,
                 additionalGrace, additional: true), ct, _logger, _issues) is not { } expiry || timeNow < expiry

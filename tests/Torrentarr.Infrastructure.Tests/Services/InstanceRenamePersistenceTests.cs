@@ -406,6 +406,22 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         (await _db.TorrentTimers.AsNoTracking().SingleAsync(t => t.Client == "OTHER")).ExpiresAtUtc.Should().Be(300);
     }
 
+    [Fact]
+    public async Task Rename_ReconcilesPendingInterruptionBeforeMovingAdditionalTimer()
+    {
+        var torrent = new TorrentInfo { ClientInstanceId = "qBit-before", Hash = "abc", Category = "movies", AddedOn = 1 };
+        Assert.NotNull(PersistedTorrentTimers.Observe(_db, torrent, PersistedTorrentTimers.MetadataObservation, "fixture", 100, 100, 60));
+        PendingAdditionalStallReset.Record(_db, torrent.ClientInstanceId, 120, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        Assert.Single(Directory.GetFiles(_root, "*.pending", SearchOption.AllDirectories));
+        await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+        var timer = await _db.TorrentTimers.AsNoTracking().SingleAsync();
+        (timer.Client, timer.StartedAtUtc, timer.ExpiresAtUtc, timer.ObservedAtUtc)
+            .Should().Be(("QBIT-AFTER", 0L, 0L, 120L));
+        Assert.Empty(Directory.GetFiles(_root, "*.pending", SearchOption.AllDirectories));
+        torrent.ClientInstanceId = "qBit-after";
+        Assert.Null(PersistedTorrentTimers.Observe(_db, torrent, PersistedTorrentTimers.MetadataObservation, "fixture", 119, 100, 60));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

@@ -784,6 +784,136 @@ public sealed class TorrentProcessorTests : IDisposable
         (await _db.TorrentLibrary.SingleAsync()).Hash.Should().Be("healthy");
     }
 
+    [Fact]
+    public async Task BusyClientInterruptionDoesNotStarveHealthyClientOrRegrantOldEvidence()
+    {
+        var path = Directory.CreateTempSubdirectory("torrentarr-stall-interruption-").FullName;
+        try
+        {
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={Path.Combine(path, "test.db")};Pooling=False").Options;
+            using var db = new TorrentarrDbContext(options);
+            db.Database.EnsureCreated();
+            db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+            using var writer = new TorrentarrDbContext(options);
+            var now = DateTimeOffset.UtcNow;
+            var clock = new Mock<TimeProvider>();
+            clock.Setup(c => c.GetUtcNow()).Returns(() => now);
+            var first = now.ToUnixTimeSeconds();
+            var config = new TorrentarrConfig(); config.Settings.Tagless = true;
+            config.TorrentClients["bad"] = new() { Host = "fixture-bad", ManagedCategories = ["autobrr"] };
+            config.TorrentClients["good"] = new() { Host = "fixture-good", ManagedCategories = ["autobrr"] };
+            var interrupted = new TorrentInfo
+            {
+                Hash = "interrupted",
+                ClientInstanceId = "bad",
+                Category = "autobrr",
+                State = "metaDL",
+                AddedOn = first - 3600,
+                ObservedAtUnixSeconds = first
+            };
+            var good = new TorrentInfo { Hash = "healthy", ClientInstanceId = "good", Category = "autobrr", State = "checkingUP" };
+            var badCfg = config.GetTorrentClient("bad");
+            Assert.Equal(first + 60, DownloadStallTracker.ObserveDeadline(db, badCfg, interrupted, first, 0, 60, additional: true));
+            using var held = writer.Database.BeginTransaction();
+            writer.Database.ExecuteSqlRaw("UPDATE torrentarr_timers SET ObservedAtUtc=ObservedAtUtc");
+            now = now.AddSeconds(30);
+            var bad = new Mock<ITorrentClient>();
+            bad.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new HttpRequestException("synthetic read interruption"));
+            var healthy = new Mock<ITorrentClient>();
+            healthy.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() => { held.Commit(); return [good]; });
+            healthy.Setup(c => c.GetTorrentFilesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+            healthy.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+            var registry = new Mock<ITorrentClientRegistry>();
+            registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["bad"] = bad.Object, ["good"] = healthy.Object });
+            registry.Setup(r => r.GetClient("good")).Returns(healthy.Object);
+            TorrentProcessor Processor(TorrentarrDbContext context) => new(NullLogger<TorrentProcessor>.Instance, registry.Object, context, config,
+                new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), clock: clock.Object);
+            await Assert.ThrowsAsync<AggregateException>(() => Processor(db).ProcessTorrentsAsync("autobrr"));
+            (await db.TorrentLibrary.SingleAsync()).Hash.Should().Be("healthy");
+            healthy.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
+
+            // A new context/process must not reuse interrupted evidence; remove the process-local cache
+            // to verify the recovery proof comes from the actual durable receipt.
+            Assert.Single(Directory.GetFiles(path, "*.pending", SearchOption.AllDirectories));
+            var pending = (System.Collections.Concurrent.ConcurrentDictionary<(string Database, string Client), long>)
+                typeof(PendingAdditionalStallReset).GetField("Pending", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
+            pending.TryRemove((Path.Combine(path, "test.db"), "BAD"), out _);
+            using var reopened = new TorrentarrDbContext(options);
+            now = now.AddSeconds(35);
+            interrupted.ObservedAtUnixSeconds = now.ToUnixTimeSeconds();
+            Assert.Null(DownloadStallTracker.ObserveDeadline(reopened, badCfg, interrupted, now.ToUnixTimeSeconds(), 0, 60, additional: true));
+            bad.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([interrupted]);
+            var read = typeof(TorrentProcessor).GetMethod("ReadClientTorrentsAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            Assert.Single(await (Task<List<TorrentInfo>>)read.Invoke(Processor(reopened),
+                ["bad", bad.Object, "autobrr", new List<Exception>(), new HashSet<string>(), CancellationToken.None])!);
+            Assert.Empty(Directory.GetFiles(path, "*.pending", SearchOption.AllDirectories));
+            now = now.AddSeconds(1);
+            interrupted.ObservedAtUnixSeconds = now.ToUnixTimeSeconds();
+            Assert.Equal(now.ToUnixTimeSeconds() + 60, DownloadStallTracker.ObserveDeadline(reopened, badCfg, interrupted, now.ToUnixTimeSeconds(), 0, 60, additional: true));
+        }
+        finally { Directory.Delete(path, recursive: true); }
+    }
+
+    [Fact]
+    public async Task BusyObservedIneligibilityRetainsPendingReceiptUntilFreshEvidence()
+    {
+        var path = Directory.CreateTempSubdirectory("torrentarr-stall-ineligible-").FullName;
+        try
+        {
+            var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite($"Data Source={Path.Combine(path, "test.db")};Pooling=False").Options;
+            using var db = new TorrentarrDbContext(options);
+            db.Database.EnsureCreated();
+            db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+            using var writer = new TorrentarrDbContext(options);
+            var now = DateTimeOffset.UtcNow;
+            var clock = new Mock<TimeProvider>();
+            clock.Setup(c => c.GetUtcNow()).Returns(() => now);
+            var first = now.ToUnixTimeSeconds();
+            var config = new TorrentarrConfig(); config.Settings.Tagless = true;
+            config.TorrentClients["bad"] = new() { Host = "fixture", ManagedCategories = ["tv"] };
+            config.ArrInstances["Sonarr"] = new ArrInstanceConfig { Category = "tv", Type = "sonarr" };
+            config.ArrInstances["Sonarr"].Torrent.StalledDelay = -1;
+            var torrent = new TorrentInfo
+            {
+                Hash = "interrupted",
+                ClientInstanceId = "bad",
+                Category = "tv",
+                State = "metaDL",
+                AddedOn = first - 3600,
+                ObservedAtUnixSeconds = first
+            };
+            var clientConfig = config.GetTorrentClient("bad");
+            Assert.Equal(first + 60, DownloadStallTracker.ObserveDeadline(db, clientConfig, torrent, first, 0, 60, additional: true));
+            var baseDeadline = DownloadStallTracker.ObserveDeadline(db, clientConfig, torrent, first, 0, 60, additional: false);
+            Assert.NotNull(baseDeadline);
+            using var held = writer.Database.BeginTransaction();
+            writer.Database.ExecuteSqlRaw("UPDATE torrentarr_timers SET ObservedAtUtc=ObservedAtUtc");
+            now = now.AddSeconds(30);
+            torrent.ObservedAtUnixSeconds = now.ToUnixTimeSeconds();
+            var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, new Mock<ITorrentClientRegistry>().Object,
+                db, config, new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), clock: clock.Object);
+            var process = typeof(TorrentProcessor).GetMethod("ProcessSingleTorrentAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            await Assert.ThrowsAsync<SqliteWriteBusyException>(async () =>
+                await (Task)process.Invoke(processor, [torrent, "tv", new TorrentProcessingStats(), CancellationToken.None])!);
+            held.Commit();
+            Assert.Single(Directory.GetFiles(path, "*.pending", SearchOption.AllDirectories));
+
+            using var reopened = new TorrentarrDbContext(options);
+            now = now.AddSeconds(35);
+            torrent.ObservedAtUnixSeconds = now.ToUnixTimeSeconds();
+            Assert.Null(DownloadStallTracker.ObserveDeadline(reopened, clientConfig, torrent, now.ToUnixTimeSeconds(), 0, 60, additional: true));
+            Assert.True(await PendingAdditionalStallReset.FlushAsync(reopened, "bad", default, NullLogger<TorrentProcessor>.Instance, null));
+            Assert.Empty(Directory.GetFiles(path, "*.pending", SearchOption.AllDirectories));
+            Assert.Equal(baseDeadline!.Value, reopened.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Download).ExpiresAtUtc);
+            Assert.Equal(now.ToUnixTimeSeconds() + 60, DownloadStallTracker.ObserveDeadline(reopened, clientConfig, torrent, now.ToUnixTimeSeconds(), 0, 60, additional: true));
+        }
+        finally { Directory.Delete(path, recursive: true); }
+    }
+
     [Theory]
     [InlineData(true, "", false, false, "none", 1)]
     [InlineData(false, "", false, false, "none", 0)]
