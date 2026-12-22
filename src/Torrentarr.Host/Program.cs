@@ -2337,7 +2337,7 @@ class ProcessOrchestratorService : BackgroundService
                 using var recoveryScope = _scopeFactory.CreateScope();
                 var recoveryDb = recoveryScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
                 var allTorrents = await client.GetTorrentsAsync(cancellationToken: cancellationToken);
-                MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, _config.Settings.RecheckCategory);
+                MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, _config.Settings.RecheckCategory, client);
                 var failedTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && t.Category.Equals(_config.Settings.FailedCategory, StringComparison.OrdinalIgnoreCase)).ToList();
                 var recheckTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && t.Category.Equals(_config.Settings.RecheckCategory, StringComparison.OrdinalIgnoreCase)).ToList();
                 _specialCategoryCounts[instanceName] = (failedTorrents.Count, recheckTorrents.Count);

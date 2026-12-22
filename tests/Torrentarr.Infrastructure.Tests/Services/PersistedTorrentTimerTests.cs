@@ -209,6 +209,73 @@ public sealed class PersistedTorrentTimerTests
         Assert.Contains(guarded.Blockers, b => b.Code.StartsWith("hnr.", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(true, 0, 0, 0)]
+    [InlineData(false, 0, 0, 0)]
+    [InlineData(true, 1, null, 0)]
+    [InlineData(false, 1, null, 0)]
+    [InlineData(true, null, null, 10)]
+    [InlineData(false, null, null, 10)]
+    public async Task LegacyUploadDeadlineRestartsAfterIneligibleObservation(bool prune, int? seeds, int? leechers, long speed)
+    {
+        using var fixture = new Fixture();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new()
+        {
+            Host = "fixture",
+            TorrentScanIntervalSeconds = 5,
+            CategorySeeding = new() { RemoveTorrent = 2, MaxSeedingTime = 60 }
+        };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        var clock = new TestClock { Now = DateTimeOffset.UtcNow.AddMinutes(-3) };
+        var start = clock.Now.ToUnixTimeSeconds();
+        TorrentInfo Observation(long offset, int? observedSeeds = null, int? observedLeechers = null, long uploadSpeed = 0)
+        {
+            var torrent = new TorrentInfo
+            {
+                ClientInstanceId = "one",
+                Hash = "example",
+                AddedOn = start - 300,
+                Category = "tv",
+                State = "stalledUP",
+                Progress = 1,
+                Uploaded = 0,
+                IsPrivate = false,
+                ObservedAtUnixSeconds = start + offset,
+                UploadSpeed = uploadSpeed
+            };
+            if (observedSeeds.HasValue) torrent.NumSeeds = observedSeeds.Value;
+            if (observedLeechers.HasValue) torrent.NumLeechs = observedLeechers.Value;
+            return torrent;
+        }
+        using var db = fixture.Open();
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config,
+            registry.Object, new StalledUploadTracker(clock), clock);
+        Assert.False(await service.SeedingLimitsMetAsync(Observation(0)));
+        Assert.Equal(start, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.LegacyUpload).StartedAtUtc);
+        clock.Now = DateTimeOffset.FromUnixTimeSeconds(start + 30);
+        var interrupted = Observation(30, seeds, leechers, speed);
+        if (prune)
+            await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, [interrupted], start + 30, default);
+        else
+            Assert.False(await service.SeedingLimitsMetAsync(interrupted));
+        Assert.DoesNotContain(db.TorrentTimers.AsNoTracking(), t => t.Kind == PersistedTorrentTimers.LegacyUpload);
+
+        clock.Now = DateTimeOffset.FromUnixTimeSeconds(start + 65);
+        Assert.False(await service.SeedingLimitsMetAsync(Observation(65)));
+        Assert.Equal(start + 65, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.LegacyUpload).StartedAtUtc);
+        // An older observation must not erase the fresh interval.
+        await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, [interrupted], start + 30, default);
+        Assert.Equal(start + 65, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.LegacyUpload).StartedAtUtc);
+        clock.Now = DateTimeOffset.FromUnixTimeSeconds(start + 125);
+        Assert.True(await service.SeedingLimitsMetAsync(Observation(125)));
+    }
+
     private sealed class TestClock : TimeProvider
     {
         public DateTimeOffset Now { get; set; }

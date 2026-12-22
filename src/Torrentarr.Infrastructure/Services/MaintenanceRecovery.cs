@@ -26,6 +26,7 @@ public sealed class RecoveryIncident
     public DateTimeOffset? HealthySince { get; set; }
     public int Attempts { get; set; }
     public long AddedOn { get; set; }
+    public string? EndpointBinding { get; set; }
 }
 
 internal sealed class RegistrationObservation
@@ -98,12 +99,43 @@ public static class MaintenanceRecovery
         && torrent.UploadSpeed == 0 && torrent.NumLeechs == 0 && torrent.NumSeeds == 0 && !torrent.SuperSeeding
         && !torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase);
     public static bool HealthyTracker(IEnumerable<TorrentTracker> trackers) => trackers.Any(t => t.Tier >= 0 && t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg));
+    private static string Key(TorrentInfo torrent, string kind)
+        => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, torrent.EndpointBinding == null
+            ? "recovery:" + kind : "endpoint:" + torrent.EndpointBinding + "|recovery:" + kind);
+
     public static RecoveryIncident Read(TorrentarrDbContext db, TorrentInfo torrent, string kind)
-        => ReadIncident(MaintenancePersistence.Read<RecoveryIncident>(db,
-            MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:" + kind)), torrent);
+    {
+        var key = Key(torrent, kind);
+        var legacy = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:" + kind);
+        var data = db.MaintenanceState.AsNoTracking().Where(s => s.Key == key || s.Key == legacy)
+            .OrderByDescending(s => s.Key == key).Select(s => s.Data).FirstOrDefault();
+        return data == null ? new() : ReadIncident(JsonConvert.DeserializeObject<RecoveryIncident>(data)
+            ?? throw new InvalidDataException("Invalid maintenance state; refusing to discard protection evidence."), torrent);
+    }
+
+    private static bool DifferentEndpoint(RecoveryIncident state, TorrentInfo torrent)
+        => state.EndpointBinding != null && torrent.EndpointBinding != null && state.EndpointBinding != torrent.EndpointBinding;
 
     private static RecoveryIncident ReadIncident(RecoveryIncident state, TorrentInfo torrent)
-        => state.AddedOn != 0 && state.AddedOn != torrent.AddedOn ? new() : state;
+    {
+        if (DifferentEndpoint(state, torrent) || state.AddedOn > 0 && torrent.AddedOn > 0 && state.AddedOn != torrent.AddedOn)
+            return new();
+        if ((state.EndpointBinding != torrent.EndpointBinding || torrent.EndpointBinding != null && (state.AddedOn <= 0 || torrent.AddedOn <= 0))
+            && (state.Stage != "new" || state.Attempts > 0 || state.RequestedAt.HasValue || state.CompletedAt.HasValue))
+        {
+            // Old, unbound evidence may represent an undiscovered accepted recheck, but cannot prove completion.
+            return new()
+            {
+                Stage = "unconfirmed",
+                Attempts = Math.Max(1, state.Attempts),
+                RequestedAt = state.RequestedAt,
+                RequestExpiresAt = state.RequestExpiresAt,
+                AddedOn = state.AddedOn,
+                EndpointBinding = state.EndpointBinding
+            };
+        }
+        return state;
+    }
 
     internal static Task<bool> ObserveAsync(TorrentarrDbContext db, TorrentInfo torrent, string kind, bool error,
         ErrorRecoveryConfig cfg, DateTimeOffset now, CancellationToken ct, ILogger? logger = null, IOperationalIssueReporter? issues = null,
@@ -120,8 +152,8 @@ public static class MaintenanceRecovery
         using var transaction = db.Database.BeginTransaction();
         var state = Read(db, torrent, kind);
         if (state.LastObserved > now) return;
-        if (state.AddedOn != 0 && state.AddedOn != torrent.AddedOn) state = new();
         state.AddedOn = torrent.AddedOn;
+        state.EndpointBinding = torrent.EndpointBinding;
         state.TorrentName = torrent.Name;
         var contiguous = state.LastObserved is { } last && now >= last && now - last <= TimeSpan.FromMinutes(6);
         if (state.CompletedAt.HasValue && state.Stage is "checking" or "requested")
@@ -148,7 +180,9 @@ public static class MaintenanceRecovery
             if (now - state.HealthySince >= TimeSpan.FromMinutes(cfg.HealthyResetMinutes)) state = new();
         }
         state.LastObserved = now;
-        MaintenancePersistence.Write(db, MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:" + kind), state);
+        state.AddedOn = torrent.AddedOn;
+        state.EndpointBinding = torrent.EndpointBinding;
+        MaintenancePersistence.Write(db, Key(torrent, kind), state);
         transaction.Commit();
     }
 
@@ -182,17 +216,19 @@ public static class MaintenanceRecovery
 
     internal static bool HasPendingRecheck(TorrentarrDbContext db, TorrentInfo torrent)
     {
-        var prefix = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:");
-        return db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix)).Select(s => s.Data).AsEnumerable()
-            .Select(data => Newtonsoft.Json.JsonConvert.DeserializeObject<RecoveryIncident>(data))
-            .Any(s => s is { Stage: "requested" or "checking", RequestedAt: not null, CompletedAt: null }
-                && s.AddedOn == torrent.AddedOn
+        var prefix = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "");
+        return db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix) && s.Key.Contains("|recovery:")).Select(s => s.Key)
+            .ToList().Select(key => key.Split("|recovery:")[1]).Distinct()
+            .Select(kind => Read(db, torrent, kind))
+            .Any(s => s is { Stage: "requested" or "checking" or "unconfirmed", RequestedAt: not null, CompletedAt: null }
                 && DateTimeOffset.UtcNow < (s.RequestExpiresAt ?? s.RequestedAt.Value.AddHours(1)));
     }
 
     public static async Task<SafeDeletionResult> RequestWithResultAsync(TorrentarrDbContext db, ITorrentClient client, TorrentInfo torrent, string kind, ErrorRecoveryConfig cfg, CancellationToken ct)
     {
-        var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:" + kind);
+        var key = Key(torrent, kind);
+        if (torrent.EndpointBinding != null && torrent.AddedOn <= 0)
+            return new(false, true, 0, "Recheck deferred: the torrent addition time is unverified.", Deferred: true);
         if ((await client.GetTorrentsAsync(cancellationToken: ct)).Any(t => t.State.Contains("checking", StringComparison.OrdinalIgnoreCase)))
             return new(false, true, 0, "Another recheck is active on this client; retry after it completes.", Deferred: true);
         // Retry only the local admission transaction, never the remote recheck.
@@ -206,13 +242,22 @@ public static class MaintenanceRecovery
                     .Select(row => row.Data).SingleOrDefaultAsync(token);
                 (string? Previous, string? Claim, SafeDeletionResult? Deferred) Hold(string reason)
                     => (previousClaim, null, new(false, true, 0, reason, Deferred: true));
-                var state = previousClaim == null ? new RecoveryIncident() : ReadIncident(JsonConvert.DeserializeObject<RecoveryIncident>(previousClaim)
-                    ?? throw new InvalidDataException("Invalid maintenance state; refusing to discard protection evidence."), torrent);
+                var state = Read(db, torrent, kind);
                 var prefix = torrent.ClientInstanceId.ToUpperInvariant() + "|";
-                var active = db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix) && s.Key.Contains("|recovery:") && s.Key != key).ToList()
-                    .Select(s => Newtonsoft.Json.JsonConvert.DeserializeObject<RecoveryIncident>(s.Data))
-                    .Any(s => s is { Stage: "requested" or "checking", CompletedAt: null, RequestedAt: not null }
-                        && DateTimeOffset.UtcNow < (s.RequestExpiresAt ?? s.RequestedAt.Value.AddHours(1)));
+                var records = db.MaintenanceState.AsNoTracking().Where(s => s.Key.StartsWith(prefix) && s.Key.Contains("|recovery:")).ToList();
+                var currentHash = torrent.Hash.ToUpperInvariant();
+                var active = records.GroupBy(s => (Hash: s.Key.Split('|')[1], Kind: s.Key.Split("|recovery:")[1]))
+                    .Where(g => g.Key.Hash != currentHash || g.Key.Kind != kind).Any(g =>
+                    {
+                        if (g.Key.Hash == currentHash)
+                            return Read(db, torrent, g.Key.Kind).Stage is "requested" or "checking" or "unconfirmed";
+                        var currentKey = prefix + g.Key.Hash + (torrent.EndpointBinding == null ? "" : "|endpoint:" + torrent.EndpointBinding) + "|recovery:" + g.Key.Kind;
+                        var record = g.FirstOrDefault(s => s.Key == currentKey) ?? g.FirstOrDefault(s => s.Key.Split('|').Length == 3);
+                        return record != null
+                            && JsonConvert.DeserializeObject<RecoveryIncident>(record.Data) is { Stage: "requested" or "checking", CompletedAt: null, RequestedAt: not null } incident
+                            && !DifferentEndpoint(incident, torrent)
+                            && DateTimeOffset.UtcNow < (incident.RequestExpiresAt ?? incident.RequestedAt.Value.AddHours(1));
+                    });
                 if (active || TorrentStateCommands.PendingCommand(db, torrent) != null
                     || state.Stage is "requested" or "checking" or "unconfirmed")
                     return Hold("Recheck deferred: a recovery claim is active or its outcome is unconfirmed.");
@@ -224,6 +269,7 @@ public static class MaintenanceRecovery
                     return Hold("Recheck deferred: waiting for the configured retry interval.");
                 // A durable claim prevents workers and maintenance from submitting the same check.
                 state.AddedOn = torrent.AddedOn;
+                state.EndpointBinding = torrent.EndpointBinding;
                 state.CheckingAt = null; state.CompletedAt = null; state.FailureSince = null; state.HealthySince = null;
                 state.Attempts++; state.RequestedAt = DateTimeOffset.UtcNow; state.RequestExpiresAt = DateTimeOffset.UtcNow.AddMinutes(cfg.RecheckTimeoutMinutes); state.TorrentName = torrent.Name; state.Stage = "requested";
                 var claimed = JsonConvert.SerializeObject(state);
@@ -279,7 +325,7 @@ public static class MaintenanceRecovery
             && TorrentTags.MatchAny(torrent.Tags, config.ExcludedTags) == null
             && torrent.AddedOn > 0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds() - torrent.AddedOn >= Math.Max(minimumAgeSeconds, config.MinimumTorrentAgeMinutes * 60L);
         state.Reason = eligible ? "Repair is pending or exhausted; torrent is kept." : "Automatic repair is disabled, excluded, or waiting for its age grace; torrent is kept.";
-        MaintenancePersistence.Write(db, MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "recovery:ErrorRecovery"), state);
+        MaintenancePersistence.Write(db, Key(torrent, "ErrorRecovery"), state);
         if (!eligible || !withinBudget || config.MaxPerRun == 0) return false;
         if (state.Stage is not ("new" or "rejected" or "checked" or "recurring") || state.Attempts >= config.MaxRepairAttempts) return false;
         var previousRequest = state.RequestedAt;
@@ -294,16 +340,32 @@ public static class MaintenanceRecovery
         return await RequestAsync(db, client, torrent, "ExplicitRecheck", config, ct);
     }
 
-    public static void ObserveExplicitExits(TorrentarrDbContext db, string client, IReadOnlyList<TorrentInfo> torrents, string recheckCategory)
+    public static void ObserveExplicitExits(TorrentarrDbContext db, string client, IReadOnlyList<TorrentInfo> torrents, string recheckCategory, ITorrentClient? connection = null)
     {
         var prefix = client.ToUpperInvariant() + "|";
         var active = torrents.Where(t => t.Category.Equals(recheckCategory, StringComparison.OrdinalIgnoreCase)).Select(t => t.Hash.ToUpperInvariant()).ToHashSet();
+        var endpoint = (connection as RegisteredTorrentClient)?.EndpointBinding ?? torrents.FirstOrDefault()?.EndpointBinding;
+        var suffix = endpoint == null ? "|recovery:ExplicitRecheck" : "|endpoint:" + endpoint + "|recovery:ExplicitRecheck";
         var records = db.MaintenanceState.Where(s => s.Key.StartsWith(prefix) && s.Key.EndsWith("|recovery:ExplicitRecheck")).ToList();
-        foreach (var record in records)
+        foreach (var group in records.GroupBy(s => s.Key.Split('|')[1]))
         {
-            var hash = record.Key.Split('|')[1];
-            if (!active.Contains(hash)) { db.MaintenanceState.Remove(record); continue; }
-            var torrent = torrents.First(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+            var legacy = group.FirstOrDefault(s => s.Key == prefix + group.Key + "|recovery:ExplicitRecheck");
+            var current = group.FirstOrDefault(s => s.Key == prefix + group.Key + suffix);
+            if (legacy == null && current == null) continue;
+            if (!active.Contains(group.Key))
+            {
+                if (endpoint == null || legacy == null)
+                {
+                    if (current != null) db.MaintenanceState.Remove(current);
+                }
+                else
+                {
+                    // A category exit clears only this endpoint's claim, not unbound historical evidence.
+                    MaintenancePersistence.Write(db, prefix + group.Key + suffix, new RecoveryIncident { EndpointBinding = endpoint });
+                }
+                continue;
+            }
+            var torrent = torrents.First(t => t.Hash.Equals(group.Key, StringComparison.OrdinalIgnoreCase));
             if (torrent.IsAutomationExcluded()) continue;
             torrent.ClientInstanceId = client;
             // Keep completed evidence until category exit, without holding an active recheck claim.

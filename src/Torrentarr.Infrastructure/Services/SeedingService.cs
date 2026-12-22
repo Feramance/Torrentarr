@@ -930,11 +930,15 @@ public class SeedingService : ISeedingService
         var ratioMet = policy.MaxUploadRatio > 0 && torrent.Ratio >= policy.MaxUploadRatio;
         var state = stateOverride ?? torrent.State;
         var disconnected = DisconnectedUploadElapsed(torrent, trackers, policy.MaxSeedingTime, stateOverride);
-        var legacyStall = (torrent.ObservedConnectedSeeds == null || torrent.ObservedConnectedLeechers == null)
-            && IsStalledUploadState(state) && (_dbContext.Database.IsSqlite()
-                ? ObserveUploadDeadline(torrent, policy.MaxSeedingTime, legacy: true, stateOverride) is { } deadline
-                    && deadline <= _stalledUploads.UtcNow.ToUnixTimeSeconds()
-                : _stalledUploads.IdleMeets(torrent.ClientInstanceId, torrent.Hash, policy.MaxSeedingTime));
+        var legacyEligible = _dbContext.Database.IsSqlite()
+            ? CanObserveLegacyUpload(torrent, state)
+            : (torrent.ObservedConnectedSeeds == null || torrent.ObservedConnectedLeechers == null) && IsStalledUploadState(state);
+        if (!legacyEligible)
+            PersistedTorrentTimers.Forget(_dbContext, torrent, torrent.ObservedAtUnixSeconds, PersistedTorrentTimers.LegacyUpload);
+        var legacyStall = legacyEligible && (_dbContext.Database.IsSqlite()
+            ? ObserveUploadDeadline(torrent, policy.MaxSeedingTime, legacy: true, stateOverride) is { } deadline
+                && deadline <= _stalledUploads.UtcNow.ToUnixTimeSeconds()
+            : _stalledUploads.IdleMeets(torrent.ClientInstanceId, torrent.Hash, policy.MaxSeedingTime));
         var timeMet = policy.MaxSeedingTime > 0 && (disconnected ?? (torrent.SeedingTime >= policy.MaxSeedingTime || legacyStall));
         var met = policy.RemoveTorrent switch
         {
@@ -981,6 +985,13 @@ public class SeedingService : ISeedingService
         return StalledUploadTracker.CanObserveDisconnected(torrent, stateOverride ?? torrent.State)
             ? ObserveUploadDeadline(torrent, duration, legacy: false, stateOverride) : null;
     }
+
+    internal static bool CanObserveLegacyUpload(TorrentInfo torrent, string state)
+        => IsStalledUploadState(state) && torrent.Progress == 1 && torrent.AmountLeft == 0 && torrent.AddedOn > 0
+            && !torrent.SuperSeeding && !torrent.IsAutomationExcluded() && torrent.UploadSpeed == 0
+            && (torrent.ObservedConnectedSeeds == null || torrent.ObservedConnectedLeechers == null)
+            && torrent.ObservedConnectedSeeds is null or 0 && torrent.ObservedConnectedLeechers is null or 0
+            && (torrent.ObservedUploaded is >= 0 || torrent.LastActivity > 0);
 
     private long? ObserveUploadDeadline(TorrentInfo torrent, int duration, bool legacy, string? stateOverride)
     {

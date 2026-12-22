@@ -162,7 +162,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
         // belongs in the active issue count. A missing observation is not proof of recovery.
         const string unverified = " Awaiting verification against the current torrent inventory and observations.";
         var clients = _config.GetAllTorrentClients();
-        bool? CurrentIdentity(string client, string hash, long addedOn, DateTimeOffset? observedAt)
+        bool? CurrentIdentity(string client, string hash, long addedOn, DateTimeOffset? observedAt, bool requireEndpoint = false, string? endpoint = null)
         {
             if (clients.GetValueOrDefault(client) is not { Disabled: false }) return false;
             var clientId = clients.Keys.First(id => id.Equals(client, StringComparison.OrdinalIgnoreCase));
@@ -170,12 +170,19 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
             if (!inventory.Torrents.TryGetValue(hash, out var torrent))
                 return observedAt > inventory.Started ? null : false;
             if (torrent.AddedOn <= 0 || addedOn <= 0) return null;
-            return torrent.AddedOn == addedOn ? true : observedAt > inventory.Started ? null : false;
+            if (torrent.AddedOn != addedOn) return observedAt > inventory.Started ? null : false;
+            if (!requireEndpoint) return true;
+            if (torrent.EndpointBinding == null || endpoint == null) return null;
+            return torrent.EndpointBinding == endpoint ? true : observedAt > inventory.Started ? null : false;
         }
-        var recovery = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|recovery:ErrorRecovery")).ToList()
+        var recoveryRows = db.MaintenanceState.AsNoTracking().Where(s => s.Key.EndsWith("|recovery:ErrorRecovery")).ToList()
             .Select(s => (Parts: s.Key.Split('|'), State: Newtonsoft.Json.JsonConvert.DeserializeObject<RecoveryIncident>(s.Data)!))
-            .Where(s => !IsExcluded(s.Parts[0], s.Parts[1]) && (s.State.Stage != "new" || s.State.Reason.Length > 0))
-            .Select(s => (s.Parts, s.State, Identity: CurrentIdentity(s.Parts[0], s.Parts[1], s.State.AddedOn, s.State.LastObserved)))
+            .Select(s => (s.Parts, s.State, Identity: CurrentIdentity(s.Parts[0], s.Parts[1], s.State.AddedOn, s.State.LastObserved, true, s.State.EndpointBinding))).ToList();
+        var verifiedRecovery = recoveryRows.Where(s => s.Parts.Length > 3 && s.Identity == true)
+            .Select(s => (s.Parts[0], s.Parts[1])).ToHashSet();
+        var recovery = recoveryRows
+            .Where(s => !IsExcluded(s.Parts[0], s.Parts[1]) && (s.State.Stage != "new" || s.State.Reason.Length > 0)
+                && (s.Parts.Length > 3 || !verifiedRecovery.Contains((s.Parts[0], s.Parts[1]))))
             .Where(s => s.Identity != false)
             .Select(s => new MaintenanceRecoveryStatus
             {

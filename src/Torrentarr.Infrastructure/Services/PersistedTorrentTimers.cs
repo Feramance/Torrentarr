@@ -104,7 +104,7 @@ internal static class PersistedTorrentTimers
                     .Where(t => !active.TryGetValue((t.Hash, t.AddedOn), out var item) || t.Kind switch
                     {
                         Upload => !StalledUploadTracker.CanObserveDisconnected(item, item.State),
-                        LegacyUpload => !SeedingService.IsStalledUploadState(item.State),
+                        LegacyUpload => !SeedingService.CanObserveLegacyUpload(item, item.State),
                         MetadataObservation => !DownloadStallTracker.IsMetadata(item),
                         DownloadObservation => DownloadStallTracker.IsMetadata(item),
                         _ => false
