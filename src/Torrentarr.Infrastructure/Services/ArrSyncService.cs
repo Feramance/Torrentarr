@@ -1277,6 +1277,7 @@ public class ArrSyncService
                         || trackFiles.Any(file => file == null || file.Id <= 0
                             || file.AlbumId > 0 && file.AlbumId != lidarrAlbumId
                             || file.ArtistId > 0 && file.ArtistId != albumEntity.ArtistId)
+                        || trackFiles.Select(file => file.Id).Distinct().Count() != trackFiles.Count
                         || trackFiles.Count == 0 && stats?.TrackFileCount > 0;
                     if (!installedFilesUnverified && trackFiles!.Count > 0)
                     {
@@ -1649,11 +1650,11 @@ public class ArrSyncService
             var hasVerifiedFiles = bookFiles is { Count: > 0 };
             var authorObserved = observedAuthors.Contains(bookEntity.ArrAuthorId);
             var installedFilesUnverified = !hasBook
-                || fileCount != 0 && (!authorObserved || fileCount > 0 && !hasVerifiedFiles)
+                || fileCount != 0 && (!authorObserved || fileCount > (bookFiles?.Count ?? 0))
                 || fileCount == 0 && hasVerifiedFiles;
-            if (hasVerifiedFiles)
+            if (hasVerifiedFiles) bookEntity.HasFile = true;
+            if (hasVerifiedFiles && !installedFilesUnverified)
             {
-                bookEntity.HasFile = true;
                 // qBitrr uses the first book file's customFormatScore (not an average).
                 bookEntity.CustomFormatScore = bookFiles![0].CustomFormatScore;
                 bookEntity.CustomFormatNames = GetCustomFormatNames([bookFiles[0].CustomFormats]);

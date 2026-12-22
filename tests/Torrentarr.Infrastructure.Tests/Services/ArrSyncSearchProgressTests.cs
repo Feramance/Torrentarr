@@ -125,11 +125,13 @@ public class ArrSyncSearchProgressTests
     }
 
     [Theory]
-    [InlineData("lidarr", false)]
-    [InlineData("lidarr", true)]
-    [InlineData("readarr", false)]
-    [InlineData("readarr", true)]
-    public async Task ConflictingInstalledFileEvidenceHoldsSearchUntilCatalogRecovery(string type, bool wrongOwner)
+    [InlineData("lidarr", false, false)]
+    [InlineData("lidarr", true, false)]
+    [InlineData("lidarr", false, true)]
+    [InlineData("readarr", false, false)]
+    [InlineData("readarr", true, false)]
+    [InlineData("readarr", false, true)]
+    public async Task ConflictingInstalledFileEvidenceHoldsSearchUntilCatalogRecovery(string type, bool wrongOwner, bool incompleteInventory)
     {
         using var api = new ArrSyncStub();
         var lidarr = type == "lidarr";
@@ -145,13 +147,17 @@ public class ArrSyncSearchProgressTests
                 [lidarr ? "trackFileCount" : "bookFileCount"] = count.Value, ["percentOfTracks"] = 100
             }
         } });
-        string Files(int ownerId) => JsonSerializer.Serialize(new[] { new Dictionary<string, object>
+        string Files(int ownerId, int copies = 1) => JsonSerializer.Serialize(Enumerable.Repeat(new Dictionary<string, object>
         {
-            ["id"] = 71, [kind + "Id"] = 1, [owner + "Id"] = ownerId, ["customFormatScore"] = 13
-        } });
+            ["id"] = 71,
+            [kind + "Id"] = 1,
+            [owner + "Id"] = ownerId,
+            ["customFormatScore"] = 13
+        }, copies));
 
-        api.Responses[kind] = Media(1);
-        api.Responses[fileResource] = wrongOwner ? Files(2) : "[]";
+        // Lidarr counts tracks with files, not unique physical files. Duplicate file IDs, not this count, prove a malformed response.
+        api.Responses[kind] = Media(incompleteInventory && !lidarr ? 2 : 1);
+        api.Responses[fileResource] = wrongOwner ? Files(2) : incompleteInventory ? Files(1, lidarr ? 2 : 1) : "[]";
         var config = new TorrentarrConfig();
         config.ArrInstances["Test"] = new()
         {
@@ -177,11 +183,12 @@ public class ArrSyncSearchProgressTests
 
         await sync.SyncAsync("Test");
         var held = lidarr
-            ? await db.Albums.Select(a => new { a.HasFile, a.Reason, a.Searched }).SingleAsync()
-            : await db.Books.Select(b => new { b.HasFile, b.Reason, b.Searched }).SingleAsync();
+            ? await db.Albums.Select(a => new { a.HasFile, a.Reason, a.Searched, a.CustomFormatScore }).SingleAsync()
+            : await db.Books.Select(b => new { b.HasFile, b.Reason, b.Searched, b.CustomFormatScore }).SingleAsync();
         held.HasFile.Should().BeTrue();
         held.Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
         held.Searched.Should().BeTrue();
+        held.CustomFormatScore.Should().BeNull();
         if (lidarr)
         {
             var album = await db.Albums.SingleAsync();
@@ -202,6 +209,7 @@ public class ArrSyncSearchProgressTests
         issues.Verify(r => r.ReportAsync(Moq.It.Is<Torrentarr.Core.Services.OperationalIssueReport>(
             r => r.Code == "arr.sync.installed-file-metadata"), Moq.It.IsAny<CancellationToken>()), Moq.Times.Once());
 
+        api.Responses[kind] = Media(lidarr ? 2 : 1);
         api.Responses[fileResource] = Files(1);
         db.ChangeTracker.Clear();
         await sync.SyncAsync("Test");
