@@ -1023,10 +1023,17 @@ public class SeedingService : ISeedingService
 
     private long? ObserveUploadDeadline(TorrentInfo torrent, int duration, bool legacy, string? stateOverride)
     {
+        if (stateOverride == null && FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, torrent))
+        {
+            var interruptedAt = torrent.ObservedAtUnixSeconds > 0 ? torrent.ObservedAtUnixSeconds : _stalledUploads.UtcNow.ToUnixTimeSeconds();
+            PersistedTorrentTimers.Forget(_dbContext, torrent, interruptedAt,
+                legacy ? PersistedTorrentTimers.LegacyUpload : PersistedTorrentTimers.Upload);
+            _stalledUploads.Evict(torrent.ClientInstanceId, torrent.Hash);
+            return null;
+        }
         if (duration <= 0 || torrent.Progress != 1 || torrent.AmountLeft != 0 || torrent.SuperSeeding
             || torrent.IsAutomationExcluded() || torrent.UploadSpeed != 0
-            || legacy && torrent.ObservedUploaded is not >= 0 && torrent.LastActivity <= 0
-            || stateOverride == null && FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, torrent)) return null;
+            || legacy && torrent.ObservedUploaded is not >= 0 && torrent.LastActivity <= 0) return null;
         var client = _config.GetTorrentClient(torrent.ClientInstanceId);
         var now = _stalledUploads.UtcNow.ToUnixTimeSeconds();
         if (!PersistedTorrentTimers.IsFresh(torrent, now, client?.TorrentScanIntervalSeconds ?? 30)) return null;

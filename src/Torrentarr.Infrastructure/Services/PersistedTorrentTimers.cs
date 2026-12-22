@@ -158,8 +158,10 @@ internal static class PersistedTorrentTimers
                     .Where(t => !active.TryGetValue((t.Hash, t.AddedOn), out var item) || t.Kind switch
                     {
                         Upload => t.Category != CategoryPathHelper.NormalizeCategory(item.Category)
+                            || TorrentTags.Has(item.Tags, TorrentTags.FreeSpacePaused)
                             || !StalledUploadTracker.CanObserveDisconnected(item, item.State),
                         LegacyUpload => t.Category != CategoryPathHelper.NormalizeCategory(item.Category)
+                            || TorrentTags.Has(item.Tags, TorrentTags.FreeSpacePaused)
                             || !SeedingService.CanObserveLegacyUpload(item, item.State),
                         MetadataObservation => t.Category != CategoryPathHelper.NormalizeCategory(item.Category)
                             || !DownloadStallTracker.IsMetadata(item) || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item),
