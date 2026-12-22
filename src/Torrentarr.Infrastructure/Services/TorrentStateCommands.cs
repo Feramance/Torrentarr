@@ -227,14 +227,14 @@ internal static class TorrentStateCommands
     }
 
     // A verified child exit proves only that it can no longer send, not whether the remote accepted.
-    // Timestamp the transition so only observations started after the exit can settle it.
+    // Timestamp the transition so only observations started after the exit can settle it. State and tag receipts share the same owner fields.
     internal static Task<int> MarkExitedWorkerCommandsUncertainAsync(TorrentarrDbContext db, string owner,
         long exitObservedAt, CancellationToken ct)
         => db.Database.IsSqlite()
             ? db.Database.ExecuteSqlInterpolatedAsync($"""
                 UPDATE torrentarr_maintenance_state
                 SET Data=json_set(Data, '$.Stage', 'uncertain', '$.RecordedAt', {exitObservedAt})
-                WHERE Key LIKE '%|state-command'
+                WHERE (Key LIKE '%|state-command' OR Key LIKE '%|tag-command:%')
                     AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END = 'dispatching'
                     AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Owner') END = {owner}
                 """, ct)

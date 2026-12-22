@@ -14,7 +14,8 @@ namespace Torrentarr.Infrastructure.Services;
 // All writes are atomic compare-and-swap statements; HTTP calls occur outside SQLite transactions.
 internal static class TagAssignmentCommands
 {
-    internal sealed record Receipt(string Id, string Kind, string Tag, string? Legacy, long RecordedAt, string Stage);
+    internal sealed record Receipt(string Id, string Kind, string Tag, string? Legacy, long RecordedAt, string Stage,
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? Owner = null);
     internal sealed record Dispatch(string Key, Receipt Receipt, bool Persisted);
 
     internal static string Scope(string endpoint) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint)));
@@ -34,7 +35,7 @@ internal static class TagAssignmentCommands
         string hash, string tag, string kind, CancellationToken ct, string? legacy = null)
     {
         var key = Key(scope, hash, tag);
-        var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, tag, legacy, DateTime.UtcNow.Ticks, "dispatching");
+        var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, tag, legacy, DateTime.UtcNow.Ticks, "dispatching", TorrentCommandProcessOwner.Id);
         if (!db.Database.IsSqlite()) return new(key, receipt, false);
 
         var previousRaw = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
