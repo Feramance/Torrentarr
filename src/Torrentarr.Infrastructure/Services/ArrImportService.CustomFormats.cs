@@ -166,7 +166,7 @@ public partial class ArrImportService
                 profile = await ReadFormatProfileAsync(read, series);
                 foreach (var episodeId in row.Targets)
                 {
-                    var episode = await ReadFormatResourceAsync(read, "episode", episodeId);
+                    var episode = await ReadSonarrEpisodeEvidenceAsync(read, id, episodeId);
                     if (episode["seriesId"]?.Value<int?>() != id) return null;
                     await AddLiveFileScoreAsync(read, "episode", episode, profile, installed);
                 }

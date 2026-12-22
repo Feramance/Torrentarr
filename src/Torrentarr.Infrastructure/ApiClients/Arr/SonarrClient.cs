@@ -1,5 +1,6 @@
 using System.Net;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using RestSharp;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
@@ -78,20 +79,37 @@ public partial class SonarrClient : IArrActivityClient
     /// </summary>
     public async Task<List<SonarrEpisode>> GetEpisodesAsync(int seriesId, CancellationToken ct = default)
     {
-        var request = await CreateRequestAsync("episode", Method.Get, ct);
-        AddApiKeyHeader(request);
-        request.AddQueryParameter("seriesId", seriesId.ToString());
-        request.AddQueryParameter(request.Resource.Contains("/v5/") ? "includeSubresources" : "includeEpisodeFile",
-            request.Resource.Contains("/v5/") ? "episodeFile" : "true");
-
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, $"GET /{request.Resource}");
-
+        async Task<RestResponse> ReadAsync(bool includeFiles)
+        {
+            var request = await CreateRequestAsync("episode", Method.Get, ct);
+            AddApiKeyHeader(request);
+            request.AddQueryParameter("seriesId", seriesId.ToString());
+            var v5 = request.Resource.Contains("/v5/");
+            if (v5 && includeFiles) request.AddQueryParameter("includeSubresources", "episodeFile");
+            else if (!v5) request.AddQueryParameter("includeEpisodeFile", includeFiles ? "true" : "false");
+            return await ArrClientResponse.ExecuteAsync(_client, request, ct, returnInternalServerError: includeFiles);
+        }
+        var response = await ReadAsync(includeFiles: true);
+        // A broken installed-file resource must not prevent reading episode IDs, monitoring and missing state.
+        var fallback = response.StatusCode == HttpStatusCode.InternalServerError;
+        if (fallback) response = await ReadAsync(includeFiles: false);
+        ArrClientResponse.EnsureSuccess(response, "GET Sonarr episode inventory");
         if (string.IsNullOrWhiteSpace(response.Content))
             throw new IOException("Arr returned no episode inventory.");
-
-        return JsonConvert.DeserializeObject<List<SonarrEpisode>>(response.Content)
+        var episodes = JsonConvert.DeserializeObject<List<SonarrEpisode>>(response.Content)
             ?? throw new IOException("Arr returned an invalid episode inventory.");
+        if (fallback)
+        {
+            var basic = JArray.Parse(response.Content);
+            if (basic.Any(row => row is not JObject || row["id"]?.Value<int?>() is not > 0
+                || row["seriesId"]?.Value<int?>() != seriesId || row["hasFile"]?.Type != JTokenType.Boolean
+                || (row["hasFile"]!.Value<bool>() ? row["episodeFileId"]?.Value<int?>() is not > 0
+                    : row["episodeFileId"]?.Value<int?>() is not (null or 0)))
+                || episodes.Select(ep => ep.Id).Distinct().Count() != episodes.Count)
+                throw new IOException("Sonarr basic episode inventory lacks complete media identity or file-presence evidence.");
+            foreach (var episode in episodes) episode.FileMetadataUnavailable = episode.HasFile;
+        }
+        return episodes;
     }
 
     /// <summary>
@@ -371,13 +389,14 @@ public partial class SonarrClient : IArrActivityClient
         return ArrQualityProfileInventory.Read(response);
     }
 
-    public async Task<List<EpisodeFile>> GetEpisodeFilesAsync(int seriesId, CancellationToken ct = default)
+    public async Task<List<EpisodeFile>> GetEpisodeFilesAsync(int seriesId, CancellationToken ct = default, bool returnInternalServerError = false)
     {
         var request = await CreateRequestAsync("episodefile", Method.Get, ct);
         AddApiKeyHeader(request);
         request.AddQueryParameter("seriesId", seriesId.ToString());
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
+        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct, returnInternalServerError);
+        if (returnInternalServerError) ArrClientResponse.EnsureSuccess(response, "GET Sonarr episode files");
 
         if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
         {
@@ -516,6 +535,9 @@ public class SonarrEpisode
 
     [JsonProperty("episodeFile")]
     public EpisodeFile? EpisodeFile { get; set; }
+
+    [JsonIgnore]
+    internal bool FileMetadataUnavailable { get; set; }
 
     [JsonProperty("qualityProfileId")]
     public int? QualityProfileId { get; set; }
@@ -663,7 +685,7 @@ public class EpisodeFile
     public int? CustomFormatScore { get; set; }
 
     [JsonProperty("qualityCutoffNotMet")]
-    public bool QualityCutoffNotMet { get; set; }
+    public bool? QualityCutoffNotMet { get; set; }
 
     [JsonProperty("episodeFileId")]
     public int? EpisodeFileId { get; set; }

@@ -18,14 +18,15 @@ internal sealed class MutationNotDispatchedException(string message) : Configura
 public static class HttpRetryHelper
 {
     private static readonly ResiliencePipeline<RestResponse> ArrPipeline = CreatePipeline(5, 0.5, 5.0);
+    private static readonly ResiliencePipeline<RestResponse> ArrMetadataFallbackPipeline = CreatePipeline(5, 0.5, 5.0, returnInternalServerError: true);
     private static readonly ResiliencePipeline<RestResponse> QBitPipeline = CreatePipeline(3, 0.5, 3.0);
     private static readonly ResiliencePropertyKey<string> RequestDescription = new("Torrentarr.HttpOperation");
 
     public static async Task<RestResponse> ExecuteArrAsync(
         RestClient client,
         RestRequest request,
-        CancellationToken ct = default) =>
-        await ExecuteAsync(client, request, ArrPipeline, "Arr", ct);
+        CancellationToken ct = default, bool returnInternalServerError = false) =>
+        await ExecuteAsync(client, request, returnInternalServerError ? ArrMetadataFallbackPipeline : ArrPipeline, "Arr", ct);
 
     public static async Task<RestResponse> ExecuteQBitAsync(
         RestClient client,
@@ -107,7 +108,7 @@ public static class HttpRetryHelper
         finally { ResilienceContextPool.Shared.Return(context); }
     }
 
-    private static ResiliencePipeline<RestResponse> CreatePipeline(int maxAttempts, double backoffSeconds, double maxBackoffSeconds)
+    private static ResiliencePipeline<RestResponse> CreatePipeline(int maxAttempts, double backoffSeconds, double maxBackoffSeconds, bool returnInternalServerError = false)
     {
         return new ResiliencePipelineBuilder<RestResponse>()
             .AddRetry(new RetryStrategyOptions<RestResponse>
@@ -139,7 +140,7 @@ public static class HttpRetryHelper
                             or HttpStatusCode.BadGateway
                             or HttpStatusCode.ServiceUnavailable
                             or HttpStatusCode.GatewayTimeout
-                        || (int)r.StatusCode >= 500)
+                        || (int)r.StatusCode >= 500 && !(returnInternalServerError && r.StatusCode == HttpStatusCode.InternalServerError))
             })
             .Build();
     }

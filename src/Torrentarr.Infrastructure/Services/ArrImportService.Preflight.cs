@@ -265,8 +265,20 @@ public partial class ArrImportService
             }
             foreach (var item in ready) item.Decision.DispatchMode = importMode.ToLowerInvariant();
             SetPlanState(next);
-            await ObserveAsync("preflight", category, torrent.Hash, true, ct);
             if (!await StoreImportPlanAsync(key, next, previous, ct)) return Held("Another observer owns this import decision.");
+            if (next.Files.Any(file => file.Reason == SonarrInstalledFileUnavailable))
+            {
+                if (_issues != null)
+                    await _issues.ReportAsync(ImportIssue("preflight", category, torrent.Hash) with
+                    {
+                        Title = "Sonarr installed-file metadata unavailable",
+                        Impact = "Import replacement is held because the existing episode file could not be verified.",
+                        Remediation = "Check Sonarr's episode-file API/database errors. Torrentarr preserves the existing files and rechecks automatically.",
+                        Severity = "warning",
+                        Evidence = new(Detail: SonarrInstalledFileUnavailable, Failure: FailureDiagnostics.Create("Arr", "GET installed episode file", "service", 500))
+                    }, ct);
+            }
+            else await ObserveAsync("preflight", category, torrent.Hash, true, ct);
             var changed = receipt == null || receipt.State != next.State || JsonConvert.SerializeObject(receipt.Files) != JsonConvert.SerializeObject(next.Files);
             if (changed)
                 await RecordImportPlanAsync(torrent, next, next.State);
@@ -575,6 +587,29 @@ public partial class ArrImportService
 
     private static string ImportFingerprint(params object?[] parts) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(parts))));
 
+    internal const string SonarrInstalledFileUnavailable = "Sonarr installed-file metadata is unavailable (HTTP 500); preserve existing files and retry.";
+
+    private static async Task<JObject> ReadSonarrEpisodeEvidenceAsync(Func<string, Task<JToken>> read, int seriesId, int episodeId)
+    {
+        JToken current;
+        try { current = await read($"episode/{episodeId}"); }
+        catch (ArrApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.InternalServerError)
+        {
+            var inventory = await read($"episode?seriesId={seriesId}") as JArray ?? throw new IOException("Missing current Sonarr episode inventory.");
+            if (inventory.Any(item => item is not JObject || item["id"]?.Value<int?>() is not > 0 || item["seriesId"]?.Value<int?>() != seriesId)
+                || inventory.Select(item => item["id"]!.Value<int>()).Distinct().Count() != inventory.Count)
+                throw new IOException("Sonarr episode inventory is incomplete or ambiguous.");
+            current = inventory.SingleOrDefault(item => item["id"]?.Value<int?>() == episodeId)
+                ?? throw new IOException("Missing requested Sonarr episode in its confirmed parent inventory.");
+            if (current["hasFile"]?.Type != JTokenType.Boolean || current["episodeFileId"]?.Value<int?>() is not >= 0
+                || current["hasFile"]!.Value<bool>() != (current["episodeFileId"]!.Value<int>() > 0))
+                throw new IOException("Sonarr sibling inventory did not confirm installed-file presence.");
+        }
+        if (current is not JObject result || result["id"]?.Value<int?>() != episodeId || result["seriesId"]?.Value<int?>() != seriesId)
+            throw new IOException("Sonarr did not verify the current episode identity.");
+        return result;
+    }
+
     private static async Task<JObject?> PrepareImportTargetAsync(string type, JObject candidate, ImportPlanFile decision,
         bool enforceMinimum, Func<string, Task<JToken>> read, CancellationToken ct)
     {
@@ -605,7 +640,7 @@ public partial class ArrImportService
             var childName = type switch { "radarr" => "movie", "sonarr" => "episode", "lidarr" => "track", _ => "book" };
             var current = type == "radarr" ? parent : type == "lidarr"
                 ? (await read($"track?trackIds={id}") as JArray)?.SingleOrDefault() ?? throw new IOException("Missing current track.")
-                : await read($"{childName}/{id}");
+                : type == "sonarr" ? await ReadSonarrEpisodeEvidenceAsync(read, parentId.Value, id) : await read($"{childName}/{id}");
             if (current is not JObject || current["id"]?.Value<int?>() != id
                 || type != "radarr" && current[parentName + "Id"]?.Value<int?>() != parentId
                 || type == "lidarr" && current["albumId"]?.Value<int?>() != candidate["album"]?["id"]?.Value<int?>())
@@ -621,7 +656,13 @@ public partial class ArrImportService
             }
             if (type != "readarr" && fileId == null) throw new IOException("Missing current file identity.");
             if (hasFile == true && fileId == 0) throw new IOException("Current file inventory is inconsistent.");
-            var existingFiles = bookFiles ?? (fileId > 0 ? new JArray(await read($"{childName}file/{fileId}")) : new JArray());
+            JArray existingFiles;
+            try { existingFiles = bookFiles ?? (fileId > 0 ? new JArray(await read($"{childName}file/{fileId}")) : new JArray()); }
+            catch (ArrApiException ex) when (type == "sonarr" && ex.StatusCode == System.Net.HttpStatusCode.InternalServerError)
+            {
+                decision.Reason = SonarrInstalledFileUnavailable;
+                return null;
+            }
             foreach (var existing in existingFiles)
             {
                 if (existing is not JObject || existing["id"]?.Value<int?>() is not > 0

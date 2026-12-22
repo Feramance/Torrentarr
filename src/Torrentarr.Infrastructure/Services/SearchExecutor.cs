@@ -655,6 +655,7 @@ public class SearchExecutor : ISearchExecutor
                             Monitored = episode.Monitored,
                             AirDateUtc = episode.AirDateUtc,
                             HasFile = episode.HasFile,
+                            Reason = episode.FileMetadataUnavailable ? SonarrSearchScope.FileMetadataUnavailable : null,
                             Searched = true,
                             Upgrade = true
                         });

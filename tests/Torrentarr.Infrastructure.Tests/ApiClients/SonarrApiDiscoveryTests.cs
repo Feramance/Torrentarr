@@ -34,6 +34,10 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     private string? _discoveryJson;
     private string? _statusJson;
     private bool _failWrites;
+    private bool _episodeMetadataFixture;
+    private bool _episodeMetadataUnavailable;
+    private bool _incompleteSupplementalFile;
+    private string? _invalidBasicFileEvidence;
     private bool _failSearchWrites;
     private int _searchWriteError = 400;
     private bool _keepQueueAfterDelete;
@@ -154,6 +158,76 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             (await new SonarrClient(_url, _key).SearchEpisodeAsync([1, 2])).Should().BeTrue();
         var operation = await db.ArrActivityOperations.SingleAsync();
         operation.CommandId.Should().Be(42); operation.Instance.Should().Be("Sonarr-test"); operation.ConfirmedAt.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("v3")]
+    [InlineData("v5")]
+    public async Task EpisodeFileMetadataFailureFallsBackOnceAndRecoversOnLaterRead(string version)
+    {
+        _version = version;
+        _episodeMetadataFixture = true;
+        _episodeMetadataUnavailable = true;
+        var client = new SonarrClient(_url, _key);
+        var first = await client.GetEpisodesAsync(1);
+        first.Should().HaveCount(2);
+        first.Single(ep => ep.HasFile).FileMetadataUnavailable.Should().BeTrue();
+        first.Single(ep => !ep.HasFile).FileMetadataUnavailable.Should().BeFalse();
+        _requests.Count(r => r.Path.Contains("/episode?")).Should().Be(2);
+        _episodeMetadataUnavailable = false;
+        var recovered = await client.GetEpisodesAsync(1);
+        recovered.Single(ep => ep.HasFile).EpisodeFile!.Id.Should().Be(110);
+        recovered.Should().OnlyContain(ep => !ep.FileMetadataUnavailable);
+        _requests.Count(r => r.Path.Contains("/episode?")).Should().Be(3);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("contradictory")]
+    [InlineData("negative")]
+    public async Task BasicEpisodeFallbackRejectsMissingFilePresenceEvidence(string evidence)
+    {
+        _version = "v3";
+        _episodeMetadataFixture = true;
+        _episodeMetadataUnavailable = true;
+        _invalidBasicFileEvidence = evidence;
+        var client = new SonarrClient(_url, _key);
+        var act = () => client.GetEpisodesAsync(1);
+        await act.Should().ThrowAsync<IOException>();
+        _requests.Count(r => r.Path.Contains("/episode?")).Should().Be(2);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CatalogFallbackKeepsMissingEpisodesSearchableAndWithholdsUnverifiedUpgrades(bool incompleteSupplementalFile)
+    {
+        _version = "v3";
+        _episodeMetadataFixture = true;
+        _episodeMetadataUnavailable = true;
+        _incompleteSupplementalFile = incompleteSupplementalFile;
+        var cfg = new TorrentarrConfig();
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv" };
+        arr.Search.SearchMissing = true;
+        arr.Search.QualityUnmetSearch = true;
+        arr.Search.CustomFormatUnmetSearch = true;
+        cfg.ArrInstances["Sonarr-test"] = arr;
+        _profilesJson = """[{"id":1,"name":"Standard","minCustomFormatScore":10,"upgradeAllowed":true}]""";
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var issues = new Mock<IOperationalIssueReporter>();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+        await sync.SyncAsync("Sonarr-test");
+        var episodes = await db.Episodes.AsNoTracking().ToListAsync();
+        episodes.Should().HaveCount(4);
+        episodes.Where(ep => ep.HasFile).Should().OnlyContain(ep => ep.Reason == SonarrSearchScope.FileMetadataUnavailable && ep.CustomFormatScore == null);
+        SonarrSearchScope.Candidates(episodes, arr.Search, DateTime.UtcNow).Should().OnlyContain(c => c.Reason == "Missing").And.HaveCount(2);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.episode-file-metadata"), It.IsAny<CancellationToken>()), Times.Once);
+        _episodeMetadataUnavailable = false;
+        await sync.SyncAsync("Sonarr-test");
+        var recovered = await db.Episodes.AsNoTracking().Where(ep => ep.HasFile).ToListAsync();
+        recovered.Should().HaveCount(2).And.OnlyContain(ep => ep.Reason != SonarrSearchScope.FileMetadataUnavailable && ep.CustomFormatScore == 20);
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.episode-file-metadata"), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Theory]
@@ -1427,8 +1501,36 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                 queue["totalRecords"] = ((JArray)queue["records"]!).Count;
                 json = queue.ToString(Formatting.None);
             }
+            var expanded = ctx.Request.QueryString["includeEpisodeFile"] == "true" || ctx.Request.QueryString["includeSubresources"] == "episodeFile";
+            if (_episodeMetadataFixture && _episodeMetadataUnavailable && _incompleteSupplementalFile
+                && relative.Contains("/episodefile?") && int.TryParse(ctx.Request.QueryString["seriesId"], out var fileSeries))
+            {
+                json = new JArray(new JObject
+                {
+                    ["id"] = fileSeries * 100 + 10,
+                    ["seriesId"] = fileSeries,
+                    ["quality"] = new JObject { ["quality"] = new JObject { ["id"] = 1 } },
+                    ["customFormats"] = new JArray()
+                    // No cutoff or score: file identity alone is not upgrade evidence.
+                }).ToString(Formatting.None);
+            }
+            if (_episodeMetadataFixture && relative.Contains("/episode?") && int.TryParse(ctx.Request.QueryString["seriesId"], out var sid))
+            {
+                var file = new JObject { ["id"] = sid * 100 + 10, ["customFormatScore"] = 20, ["customFormats"] = new JArray(), ["qualityCutoffNotMet"] = false };
+                var installed = new JObject { ["id"] = sid * 100 + 1, ["seriesId"] = sid, ["seasonNumber"] = 1, ["episodeNumber"] = 1, ["monitored"] = true, ["hasFile"] = true, ["episodeFileId"] = sid * 100 + 10, ["airDateUtc"] = "2020-01-01T00:00:00Z" };
+                if (expanded && !_episodeMetadataUnavailable) installed["episodeFile"] = file;
+                var missing = new JObject { ["id"] = sid * 100 + 2, ["seriesId"] = sid, ["seasonNumber"] = 1, ["episodeNumber"] = 2, ["monitored"] = true, ["hasFile"] = false, ["airDateUtc"] = "2020-01-01T00:00:00Z" };
+                if (!expanded)
+                {
+                    if (_invalidBasicFileEvidence == "missing") missing.Remove("hasFile");
+                    if (_invalidBasicFileEvidence == "contradictory") missing["episodeFileId"] = sid * 100 + 10;
+                    if (_invalidBasicFileEvidence == "negative") missing["episodeFileId"] = -1;
+                }
+                json = new JArray(installed, missing).ToString(Formatting.None);
+            }
             ctx.Response.StatusCode = relative switch
             {
+                _ when _episodeMetadataFixture && _episodeMetadataUnavailable && (relative.Contains("/episode?") && expanded || relative.Contains("/episodefile?") && !_incompleteSupplementalFile) => 500,
                 "" => _discoveryStatus,
                 _ when relative.EndsWith("/system/status") => _statusCode,
                 _ when _failWrites && ctx.Request.HttpMethod == "DELETE" => 400,

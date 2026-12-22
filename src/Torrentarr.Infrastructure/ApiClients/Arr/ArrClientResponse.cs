@@ -9,10 +9,10 @@ namespace Torrentarr.Infrastructure.ApiClients.Arr;
 
 internal static class ArrClientResponse
 {
-    internal static async Task<RestResponse> ExecuteAsync(RestClient client, RestRequest request, CancellationToken ct)
+    internal static async Task<RestResponse> ExecuteAsync(RestClient client, RestRequest request, CancellationToken ct, bool returnInternalServerError = false)
     {
         var response = await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
-            () => HttpRetryHelper.ExecuteArrAsync(client, request, ct), ct: ct);
+            () => HttpRetryHelper.ExecuteArrAsync(client, request, ct, returnInternalServerError), ct: ct);
         await Torrentarr.Infrastructure.Services.ArrActivityTracking.RecordAcceptedAsync(request, response, ConfigMutationGuard.DispatchedActionToken(ct));
         return response;
     }

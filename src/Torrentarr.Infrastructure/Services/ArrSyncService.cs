@@ -594,6 +594,7 @@ public class ArrSyncService
         var episodesUpdated = 0;
         var episodesDeleted = 0;
         var episodesUnchanged = 0;
+        var unverifiedInstalledEpisodes = 0;
         var attempted = 0;
         var failed = 0;
         Exception? lastFailure = null;
@@ -642,13 +643,22 @@ public class ArrSyncService
             if (episodes.Any(ep => ep.HasFile && ep.EpisodeFileId > 0
                 && (ep.EpisodeFile?.Id != ep.EpisodeFileId || ep.EpisodeFile.CustomFormatScore is null || ep.EpisodeFile.CustomFormats is null)))
             {
+                var fallback = episodes.Any(ep => ep.FileMetadataUnavailable);
+                var fileObservation = fallback ? FailureObservation.Begin() : null;
                 try
                 {
-                    supplementalFiles = (await client.GetEpisodeFilesAsync(sonarrId, ct)).ToDictionary(file => file.Id);
+                    supplementalFiles = (await client.GetEpisodeFilesAsync(sonarrId, ct, returnInternalServerError: fallback)).ToDictionary(file => file.Id);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     _logger.LogWarning(ex, "Unable to read installed episode file scores for {Instance}/{SeriesId}", instanceName, sonarrId);
+                }
+                finally
+                {
+                    var failure = fileObservation?.Failure;
+                    fileObservation?.Dispose();
+                    // The specific fallback warning tracks this file-metadata 500; unrelated failures still propagate.
+                    if (failure != null && failure.HttpStatus != 500) FailureObservation.Record(failure);
                 }
             }
 
@@ -656,14 +666,27 @@ public class ArrSyncService
             {
                 var embeddedFile = ep.HasFile && ep.EpisodeFileId > 0 && ep.EpisodeFile?.Id == ep.EpisodeFileId ? ep.EpisodeFile : null;
                 var file = ep.HasFile ? supplementalFiles.GetValueOrDefault(ep.EpisodeFileId) : null;
-                var cfScore = file?.CustomFormatScore ?? embeddedFile?.CustomFormatScore;
-                var qualityMet = !ep.HasFile || !(ep.EpisodeFile?.QualityCutoffNotMet ?? false);
-                var customFormatMet = !ep.HasFile || !(cfScore < minCfScore);
-                var isAvailable = CheckEpisodeAvailability(ep.AirDateUtc, ep.Title ?? "Unknown", _logger);
-                var reason = DetermineReasonWithAvailability(ep.HasFile, qualityMet, customFormatMet, isAvailable, searchConfig);
-                var searched = DetermineSearched(ep.HasFile, qualityMet, customFormatMet, searchConfig);
-
                 var previous = previousEpisodes.GetValueOrDefault(ep.Id);
+                var cfScore = file?.CustomFormatScore ?? embeddedFile?.CustomFormatScore;
+                var installedFile = file ?? embeddedFile;
+                var metadataUnavailable = ep.FileMetadataUnavailable && (installedFile?.Quality?.QualityDefinition?.Id is not > 0
+                    || installedFile.SeriesId != sonarrId || installedFile.QualityCutoffNotMet == null
+                    || cfScore == null && minCfScore.HasValue && searchConfig.CustomFormatUnmetSearch);
+                var sameFileAndProfile = previous != null && ep.EpisodeFileId > 0 && previous.EpisodeFileId == ep.EpisodeFileId
+                    && previous.QualityProfileId == seriesProfileId;
+                var qualityMet = metadataUnavailable ? sameFileAndProfile && previous!.QualityMet
+                    : !ep.HasFile || !(file?.QualityCutoffNotMet ?? embeddedFile?.QualityCutoffNotMet ?? false);
+                var customFormatMet = metadataUnavailable ? sameFileAndProfile && previous!.CustomFormatMet
+                    : !ep.HasFile || !(cfScore < minCfScore);
+                if (metadataUnavailable)
+                {
+                    unverifiedInstalledEpisodes++;
+                    if (sameFileAndProfile) cfScore ??= previous!.CustomFormatScore;
+                }
+                var isAvailable = CheckEpisodeAvailability(ep.AirDateUtc, ep.Title ?? "Unknown", _logger);
+                var reason = metadataUnavailable ? SonarrSearchScope.FileMetadataUnavailable
+                    : DetermineReasonWithAvailability(ep.HasFile, qualityMet, customFormatMet, isAvailable, searchConfig);
+                var searched = metadataUnavailable || DetermineSearched(ep.HasFile, qualityMet, customFormatMet, searchConfig);
                 var unchanged = previous is not null
                     && (previous.HasFile, previous.Monitored == true, previous.QualityProfileId, previous.QualityMet, previous.CustomFormatMet, previous.Reason)
                         == (ep.HasFile, ep.Monitored, (int?)seriesProfileId, qualityMet, customFormatMet, reason);
@@ -686,7 +709,8 @@ public class ArrSyncService
                 entity.ArrSeriesId = sonarrId;
                 entity.HasFile = ep.HasFile;
                 entity.CustomFormatScore = cfScore;
-                entity.CustomFormatNames = GetCustomFormatNames([file?.CustomFormats ?? embeddedFile?.CustomFormats]);
+                entity.CustomFormatNames = GetCustomFormatNames([file?.CustomFormats ?? embeddedFile?.CustomFormats])
+                    ?? (metadataUnavailable && sameFileAndProfile ? previous!.CustomFormatNames : null);
                 entity.QualityMet = qualityMet;
                 entity.MinCustomFormatScore = minCfScore;
                 entity.CustomFormatMet = customFormatMet;
@@ -704,6 +728,15 @@ public class ArrSyncService
         }
 
         ArrClientResponse.RaiseIfAllEpisodeFetchesFailed(attempted, failed, lastFailure);
+        if (_issues != null)
+        {
+            var issue = new OperationalIssueReport("arr.sync.episode-file-metadata", "system", "Sonarr installed-file information unavailable",
+                "Basic episode inventory is available; upgrades for episodes with unverified installed-file information are held.",
+                "Check Sonarr's episode-file API/database errors. Torrentarr will recheck automatically.", ArrInstance: instanceName, Severity: "warning");
+            if (unverifiedInstalledEpisodes > 0)
+                await _issues.ReportAsync(issue.WithEvidence($"Installed episodes awaiting fresh file metadata: {unverifiedInstalledEpisodes}."), ct);
+            else if (failed == 0) await _issues.ResolveAsync(issue, ct);
+        }
 
         _logger.LogInformation("[{Instance}] ArrSyncService: Sonarr {Name} synced {SeriesCount} series - Series Added: {SeriesAdded}, Existing checked: {SeriesUpdated}, Removal candidates: {SeriesDeleted}, Episodes Added: {EpisodesAdded}, Updated: {EpisodesUpdated}, Deleted: {EpisodesDeleted}, Unchanged: {EpisodesUnchanged}",
             instanceName, instanceName, seriesList.Count, seriesAdded, seriesUpdated, seriesToDelete.Count, episodesAdded, episodesUpdated, episodesDeleted, episodesUnchanged);

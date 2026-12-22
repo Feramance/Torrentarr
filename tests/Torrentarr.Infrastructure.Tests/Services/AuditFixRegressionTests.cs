@@ -666,6 +666,12 @@ public sealed class AuditFixRegressionTests
     [InlineData("legacy deleted main", 99, 11, 99, 0, true)]
     [InlineData("manual edit", 11, 7, 66, 0, false)]
     [InlineData("different endpoint", 99, 7, 66, 0, false)]
+    [InlineData("verified endpoint change", 99, 7, 99, 0, true)]
+    [InlineData("verified endpoint change without issue", 99, 7, 99, 0, true)]
+    [InlineData("endpoint wrong media", 99, 7, 99, 0, false)]
+    [InlineData("endpoint changed mapping", 99, 7, 66, 0, false)]
+    [InlineData("endpoint external edit", 11, 7, 99, 0, false)]
+    [InlineData("endpoint ambiguous mapping", 99, 7, 99, 0, false)]
     [InlineData("ambiguous main", 99, 11, 99, 0, false)]
     [InlineData("restore deleted main", 99, 11, 99, 1, true)]
     public async Task VerifiedCorrectedMappingRepairsOnlyStuckItems(string scenario, int observed, int main, int temp, int puts, bool resolves)
@@ -680,13 +686,15 @@ public sealed class AuditFixRegressionTests
                 : """[{"id":7,"name":"HD"},{"id":99,"name":"Any"},{"id":66,"name":"SD"},{"id":11,"name":"Other"}]""");
         cfg.Search.QualityProfileMappings.Clear();
         cfg.Search.QualityProfileMappings[mainDeleted ? "New Main" : "HD"] = temp == 99 ? "Any" : "SD";
-        if (scenario == "ambiguous main") cfg.Search.QualityProfileMappings["Other"] = "Any";
+        if (scenario is "ambiguous main" or "endpoint ambiguous mapping") cfg.Search.QualityProfileMappings["Other"] = "Any";
         var restore = scenario == "restore deleted main";
         await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
         await connection.OpenAsync();
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
         await db.Database.EnsureCreatedAsync();
         var binding = QualityProfileSwitcherService.BindingPrefix(cfg) + "42";
+        var oldBinding = QualityProfileSwitcherService.BindingPrefix(Config("radarr", "http://old-arr.invalid"))
+            + (scenario == "endpoint wrong media" ? "777" : "42");
         db.Movies.Add(new()
         {
             ArrId = 42,
@@ -697,10 +705,11 @@ public sealed class AuditFixRegressionTests
             QualityProfileId = observed,
             OriginalProfileId = 7,
             CurrentProfileId = 99,
-            ProfileRecoveryBinding = scenario == "legacy deleted main" ? null : scenario == "different endpoint" ? "radarr:other:42" : binding
+            ProfileRecoveryBinding = scenario == "legacy deleted main" ? null : scenario == "different endpoint" ? "radarr:other:42"
+                : scenario.Contains("endpoint") ? oldBinding : binding
         });
         db.Movies.Add(new() { ArrId = 51, TmdbId = 51, ArrInstance = "Arr", Monitored = true, Reason = "Missing", QualityProfileId = 7 });
-        if (scenario != "stale receipt without issue")
+        if (!scenario.EndsWith("without issue", StringComparison.Ordinal))
             db.OperationalIssues.Add(new() { ArrInstance = "Arr", SubjectType = "profile", SubjectId = "42", Code = restore ? "profile.restore" : "profile.prepare" });
         await db.SaveChangesAsync();
         var reporter = new Mock<IOperationalIssueReporter>();
@@ -712,6 +721,7 @@ public sealed class AuditFixRegressionTests
         row.OriginalProfileId.Should().Be(resolves ? (restore ? null : main) : 7);
         row.CurrentProfileId.Should().Be(resolves ? (restore ? main : temp) : 99);
         if (resolves && !restore) row.ProfileRecoveryBinding.Should().Be(binding);
+        if (!resolves && scenario.StartsWith("endpoint", StringComparison.Ordinal)) row.ProfileRecoveryBinding.Should().Be(oldBinding);
         (await db.Movies.AsNoTracking().SingleAsync(m => m.ArrId == 51)).OriginalProfileId.Should().BeNull();
         reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == (restore ? "profile.restore" : "profile.prepare") && i.SubjectId == "42"), It.IsAny<CancellationToken>()), resolves ? Times.AtLeastOnce() : Times.Never());
     }

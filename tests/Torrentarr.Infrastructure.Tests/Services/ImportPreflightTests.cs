@@ -43,6 +43,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     private Action? _afterPost;
     private bool _changePreviewOnRefresh;
     private string? _failedGetRoute;
+    private string? _failedAdditionalGetRoute;
     private string _apiVersion = "v3";
     private const string Type = "sonarr";
 
@@ -127,6 +128,30 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         };
         _preview.Add(candidate);
         return candidate;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BrokenSingleSonarrEpisodeEvidenceUsesOnlyUniqueSiblingAndHoldsUnverifiedInstalledFile(bool fileUnavailable)
+    {
+        AddEpisode("episode.mkv", [1], 2306, 2206);
+        _failedGetRoute = "episode/1";
+        if (fileUnavailable) _failedAdditionalGetRoute = "episodefile/101";
+        var issues = new Mock<IOperationalIssueReporter>();
+        var service = new ArrImportService(NullLogger<ArrImportService>.Instance, _config, _registry.Object, _db, clock: _clock, issues: issues.Object);
+        var result = await service.TriggerImportAsync(_torrent, "media");
+        result.Success.Should().Be(!fileUnavailable);
+        if (!fileUnavailable) { _posts.Should().ContainSingle(); return; }
+        _posts.Should().BeEmpty();
+        Receipt().Files.Single().Reason.Should().Be(ArrImportService.SonarrInstalledFileUnavailable);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.preflight" && r.Severity == "warning"), It.IsAny<CancellationToken>()), Times.Once);
+        File.Exists(Path.Combine(_root, "Pack", "episode.mkv")).Should().BeTrue();
+        _failedAdditionalGetRoute = null;
+        Advance();
+        (await service.TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        _posts.Should().ContainSingle();
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "import.preflight"), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Theory]
@@ -1590,7 +1615,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
                 var route = context.Request.Url!.AbsolutePath.Split('/', 4).Last();
                 _reads.Enqueue(route);
                 JToken response;
-                if (_failedGetRoute != null && route == _failedGetRoute && context.Request.HttpMethod == "GET")
+                if ((route == _failedGetRoute || route == _failedAdditionalGetRoute) && context.Request.HttpMethod == "GET")
                 {
                     context.Response.StatusCode = 500;
                     response = new JObject { ["message"] = "Fixture internal error." };

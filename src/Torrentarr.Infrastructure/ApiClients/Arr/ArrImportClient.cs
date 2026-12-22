@@ -26,9 +26,9 @@ internal static class ArrImportClient
         _ => throw new InvalidOperationException("Unknown Arr type: " + config.Type)
     };
 
-    internal static async Task<JToken> ReadAsync(RestClient client, RestRequest request, CancellationToken ct)
+    internal static async Task<JToken> ReadAsync(RestClient client, RestRequest request, CancellationToken ct, bool returnInternalServerError = false)
     {
-        var response = await ArrClientResponse.ExecuteAsync(client, request, ct);
+        var response = await ArrClientResponse.ExecuteAsync(client, request, ct, returnInternalServerError);
         var query = request.Resource.IndexOfAny(['?', '#']);
         var route = query < 0 ? request.Resource : request.Resource[..query];
         ArrClientResponse.EnsureSuccess(response, $"GET {route}");
@@ -75,7 +75,10 @@ public partial class SonarrClient : IArrImportClient
     {
         var request = await CreateRequestAsync(resource, Method.Get, ct);
         AddApiKeyHeader(request);
-        return await ArrImportClient.ReadAsync(_client, request, ct);
+        var episodeInventory = resource.StartsWith("episode?seriesId=", StringComparison.Ordinal);
+        if (episodeInventory && request.Resource.Contains("/v3/")) request.AddQueryParameter("includeEpisodeFile", "false");
+        var episodeEvidence = episodeInventory || resource.StartsWith("episode/", StringComparison.Ordinal) || resource.StartsWith("episodefile/", StringComparison.Ordinal);
+        return await ArrImportClient.ReadAsync(_client, request, ct, returnInternalServerError: episodeEvidence);
     }
 
     async Task<int> IArrImportClient.SubmitImportAsync(JArray files, string mode, CancellationToken ct)

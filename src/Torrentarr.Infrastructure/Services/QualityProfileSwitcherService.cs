@@ -91,7 +91,10 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         var mappings = profiles.Where(p => config.Search.QualityProfileMappings.ContainsKey(p.Name))
             .ToDictionary(p => p.Id, p => profiles.Where(t => t.Name.Equals(config.Search.QualityProfileMappings[p.Name], StringComparison.OrdinalIgnoreCase))
                 .Select(t => (int?)t.Id).Take(2).ToArray());
-        return rows.Where(row => string.IsNullOrEmpty(row.Binding) || !mappings.TryGetValue(row.Main!.Value, out var target) || target.Length != 1 || target[0] != row.Temp)
+        var server = BindingPrefix(config);
+        var canRebind = typeof(T) == typeof(MoviesFilesModel) || typeof(T) == typeof(SeriesFilesModel);
+        return rows.Where(row => string.IsNullOrEmpty(row.Binding) || canRebind && !row.Binding.StartsWith(server, StringComparison.Ordinal)
+                || !mappings.TryGetValue(row.Main!.Value, out var target) || target.Length != 1 || target[0] != row.Temp)
             .Select(row => row.Id).Where(id => id > 0).ToList();
     }
 
@@ -240,12 +243,46 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             try
             {
                 var legacyPrepare = ids != null && original.CurrentValue.HasValue && string.IsNullOrEmpty(binding.CurrentValue);
-                if (original.CurrentValue.HasValue && !legacyPrepare && binding.CurrentValue?.StartsWith(server, StringComparison.Ordinal) != true)
+                var endpointChanged = original.CurrentValue.HasValue && !legacyPrepare
+                    && binding.CurrentValue?.StartsWith(server, StringComparison.Ordinal) != true;
+                // Only a new eligible preparation can adopt a verified, currently active configured temporary profile.
+                // A restore must never apply a receipt from a different endpoint.
+                if (endpointChanged && (ids == null || row is not (MoviesFilesModel or SeriesFilesModel)))
                     throw new InvalidOperationException("Saved profile intent has no verified Arr endpoint or belongs to a different endpoint; manual reconciliation required.");
                 var (profile, media) = await read(id);
                 var observed = profile ?? throw new IOException("Current Arr profile is unknown.");
                 if (string.IsNullOrWhiteSpace(media)) throw new IOException("Arr media identity is unknown.");
                 var verifiedBinding = server + media;
+                if (endpointChanged)
+                {
+                    ValidateCatalogMedia(row, media);
+                    var parts = binding.CurrentValue?.Split(':');
+                    if (parts is not { Length: 3 } || parts[0] != config.Type.ToLowerInvariant()
+                        || parts[1].Length != 64 || !parts[1].All(Uri.IsHexDigit) || parts[2] != media
+                        || observed != temporary.CurrentValue || observed == original.CurrentValue)
+                        throw new InvalidOperationException("Saved profile intent cannot be verified against current Arr media and profile.");
+                    available ??= await profiles(ct);
+                    var main = available.SingleOrDefault(p => p.Id == original.CurrentValue);
+                    var live = available.SingleOrDefault(p => p.Id == observed);
+                    if (main == null || live == null || !config.Search.QualityProfileMappings.TryGetValue(main.Name, out var targetName)
+                        || !live.Name.Equals(targetName, StringComparison.OrdinalIgnoreCase)
+                        || available.Count(p => p.Name.Equals(main.Name, StringComparison.OrdinalIgnoreCase)) != 1
+                        || available.Count(p => p.Name.Equals(targetName, StringComparison.OrdinalIgnoreCase)) != 1
+                        || config.Search.QualityProfileMappings.ContainsKey(live.Name)
+                        || config.Search.QualityProfileMappings.Count(p => p.Value.Equals(live.Name, StringComparison.OrdinalIgnoreCase)) != 1)
+                        throw new InvalidOperationException("Saved profile intent cannot be verified against current configured mapping.");
+                    // The newly verified intent is already satisfied; persist the identity without any remote mutation.
+                    binding.CurrentValue = verifiedBinding;
+                    await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
+                    await WorkerHistory.RecordAsync(new()
+                    {
+                        Type = "temp-profile",
+                        SubjectType = "profile",
+                        SubjectId = id.ToString(),
+                        Outcome = "completed",
+                        Summary = "Reconciled temporary profile intent after verified endpoint change"
+                    });
+                }
                 if (original.CurrentValue.HasValue && !legacyPrepare && binding.CurrentValue != verifiedBinding)
                     throw new InvalidOperationException("Saved profile intent belongs to different Arr media; manual reconciliation required.");
                 if (legacyPrepare || (verifiedProfiles != null && original.CurrentValue.HasValue))
