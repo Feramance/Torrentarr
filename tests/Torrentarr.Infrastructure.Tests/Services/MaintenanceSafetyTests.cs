@@ -2603,6 +2603,63 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task CompletedDefinitiveRegistrationLossRevalidatesPeerActivityBeforeNativeRemoval(bool newPeer, bool trackerRecovers)
+    {
+        var torrent = AddTorrent();
+        torrent.State = "stalledUP";
+        torrent.NumSeeds = torrent.NumLeechs = 0;
+        torrent.UploadSpeed = 0;
+        torrent.Uploaded = 0;
+        torrent.IsPrivate = true;
+        torrent.Ratio = 0;
+        torrent.SeedingTime = 0;
+        ClientConfig.CategorySeeding.RemoveTorrent = 4;
+        ClientConfig.CategorySeeding.MaxUploadRatio = 2;
+        ClientConfig.CategorySeeding.MaxSeedingTime = 1209600;
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        var checks = 0;
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                var repeated = ++checks > 1;
+                if (repeated && newPeer) torrent.NumLeechs = 1;
+                return [new TorrentTracker { Url = "https://tracker.example/announce", Status = repeated && trackerRecovers ? 2 : 5,
+                    Msg = repeated && trackerRecovers ? "" : "Torrent has been deleted." }];
+            });
+        var result = await _deletion.RemoveTorrentAsync("one", torrent.Hash, true);
+        result.Success.Should().Be(!newPeer && !trackerRecovers, result.Error ?? "");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
+            !newPeer && !trackerRecovers ? Times.Once() : Times.Never());
+    }
+
+    [Fact]
+    public async Task CompletedDefinitiveRegistrationLossPreservesSharedPayloadWithoutRecycling()
+    {
+        var torrent = AddTorrent();
+        var sibling = AddTorrent("sibling");
+        sibling.Tags = TorrentInfo.ManualIgnoreTag;
+        torrent.State = "stalledUP";
+        torrent.NumSeeds = torrent.NumLeechs = 0;
+        torrent.UploadSpeed = 0;
+        torrent.Uploaded = 0;
+        torrent.IsPrivate = true;
+        torrent.Ratio = 0;
+        ClientConfig.CategorySeeding.RemoveTorrent = 1;
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 5, Msg = "Torrent not found." }]);
+        var result = await _deletion.RemoveTorrentAsync("one", torrent.Hash, true);
+        result.Success.Should().BeTrue(result.Error ?? "");
+        result.ContentPreserved.Should().BeTrue();
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Never);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.Is<List<string>>(h => h.SequenceEqual(new[] { torrent.Hash })), false, It.IsAny<CancellationToken>()), Times.Once());
+        File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
+    }
+
     [Fact]
     public async Task RegistrationCleanupProtectsTheKeptFilesFromOrphanScans()
     {

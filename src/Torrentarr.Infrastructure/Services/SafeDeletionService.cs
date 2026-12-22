@@ -169,6 +169,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             return new(false, true, 0, clearance.Reason) { RemovalDecision = clearance };
         }
 
+        var needsRegistrationOwnership = registrationCleanup || clearance.RegistrationLossRetirement;
         using var commandScope = _scopes?.CreateScope();
         var commandDb = commandScope?.ServiceProvider.GetService<TorrentarrDbContext>();
         var sharedFilters = commandScope?.ServiceProvider.GetService<SharedFileFilterService>();
@@ -242,7 +243,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     : new(false, true, 0, "Torrent client did not confirm removal.");
             }
 
-            if (!cfg.Maintenance.RecycleBin.Enabled && !allowUnconfirmedImport && !registrationCleanup)
+            if (!cfg.Maintenance.RecycleBin.Enabled && !allowUnconfirmedImport && !needsRegistrationOwnership)
                 return await RemoveNativeAsync(deleteFiles: true);
 
             async Task<SafeDeletionResult> RemoveNativeAsync(bool deleteFiles)
@@ -258,10 +259,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     return new(false, true, 0, payloadChanged, Deferred: true);
                 if (!await ImportPayloadStillMatchesAsync(expected))
                     return new(false, true, 0, importPayloadChanged, Deferred: true);
-                if (intent == TorrentRemovalIntent.UnregisteredDownload)
+                if (registrationCleanup || SeedingService.HasVerifiedNoPeerTransfers(expected))
                 {
-                    var final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent);
+                    var final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport);
                     if (!final.Allowed) return new(false, true, 0, final.Reason, Deferred: true) { RemovalDecision = final };
+                    if (deleteFiles && final.RegistrationLossRetirement && !needsRegistrationOwnership && !allowUnconfirmedImport)
+                        return new(false, true, 0, "Fresh registration loss requires a new ownership inspection.", Deferred: true);
                 }
                 await RecordQueueDeletionAsync(rejected: false, ct);
                 if (!await SlowTriggerStillPresentAsync()) return new(false, true, 0, slowTriggerChanged, Deferred: true);
@@ -273,14 +276,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
             Task<TorrentInventory> CollectOwnershipAsync() => _inventory.CollectAsync(_config.GetAllTorrentClients()
                 .Where(pair => !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME")
                 .ToDictionary(pair => pair.Key, _ => FileOwnership, StringComparer.OrdinalIgnoreCase), ct);
-            var inventory = validatedInventory ?? (allowUnconfirmedImport || registrationCleanup
+            var inventory = validatedInventory ?? (allowUnconfirmedImport || needsRegistrationOwnership
                 ? await CollectOwnershipAsync()
                 : await _inventory.BuildAsync(ct: ct));
             if (!inventory.IsComplete)
             {
                 var mappings = inventory.Diagnostics.Where(d => d.Code is "missing-mapping" or "unmatched-prefix" or "invalid-mapping" or "inaccessible-local-root")
                     .Select(d => $"Client '{d.ClientInstanceId}', client path '{d.Examples.FirstOrDefault()?.ClientPath ?? "unavailable"}': configure this client's Maintenance.PathMappings (ClientPath -> LocalPath) and ensure the local root is mounted and accessible inside Torrentarr. Identical client/local paths also require an explicit mapping.");
-                var operation = registrationCleanup ? "Registration-loss removal" : allowUnconfirmedImport ? "Pre-confirmation removal" : "Recycling";
+                var operation = needsRegistrationOwnership ? "Registration-loss removal" : allowUnconfirmedImport ? "Pre-confirmation removal" : "Recycling";
                 return new(false, true, 0, DiagnosticText.Safe($"{operation} blocked because global file ownership inventory is incomplete: {string.Join("; ", inventory.Warnings)} {string.Join(" ", mappings)}"));
             }
             var item = inventory.Torrents.FirstOrDefault(t =>
@@ -288,22 +291,22 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 && t.Torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
             if (item == null) return new(false, true, 0, "Torrent no longer exists.");
 
-            if (allowUnconfirmedImport || registrationCleanup)
+            if (allowUnconfirmedImport || needsRegistrationOwnership)
             {
                 if (!SameInspectedPayload(item.Torrent) || !SeedingService.SameRemovalCandidate(expected, item.Torrent))
                     return new(false, true, 0, payloadChanged, Deferred: true);
-                if (!item.FilesComplete || !registrationCleanup && !item.Files.Any(file => !file.ExpectedMissing)
+                if (!item.FilesComplete || !needsRegistrationOwnership && !item.Files.Any(file => !file.ExpectedMissing)
                     || item.Files.Any(file => file.LocalPath == null || file.ExpectedLocalPath == null))
                     return new(false, true, 0, "Removal requires verified mapped paths for every torrent file.", Deferred: true);
 
                 var sharedPayload = inventory.LocalPathReferences.Values.Any(owners =>
                     owners.Contains(item) && owners.Any(IsOtherOwner));
-                if (sharedPayload || !cfg.Maintenance.RecycleBin.Enabled || registrationCleanup && item.Files.Count == 0)
+                if (sharedPayload || !cfg.Maintenance.RecycleBin.Enabled || needsRegistrationOwnership && item.Files.Count == 0)
                 {
                     var finalClearance = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport);
                     if (!finalClearance.Allowed)
                         return new(false, true, 0, finalClearance.Reason) { RemovalDecision = finalClearance };
-                    return await RemoveNativeAsync(deleteFiles: !sharedPayload && (!registrationCleanup || item.Files.Count > 0));
+                    return await RemoveNativeAsync(deleteFiles: !sharedPayload && (!needsRegistrationOwnership || item.Files.Count > 0));
                 }
             }
 
@@ -343,9 +346,9 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (!await InspectedPayloadStillPresentAsync(ct)) return new(false, true, 0, payloadChanged);
                 if (!await ImportPayloadStillMatchesAsync(expected))
                     return new(false, true, 0, importPayloadChanged, Deferred: true);
-                if (intent == TorrentRemovalIntent.UnregisteredDownload)
+                if (registrationCleanup || SeedingService.HasVerifiedNoPeerTransfers(expected))
                 {
-                    var final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent);
+                    var final = await ProtectionDecisionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport);
                     if (!final.Allowed) return new(false, true, 0, final.Reason, Deferred: true) { RemovalDecision = final };
                 }
                 await RecordQueueDeletionAsync(rejected: false, ct);
@@ -770,7 +773,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (stateBeforeOwnedPause != null && (SeedingService.IsStalledUploadState(stateBeforeOwnedPause)
                 || StalledUploadTracker.CanObserveDisconnected(current, stateBeforeOwnedPause) || intent == TorrentRemovalIntent.StalledDownload))
             {
-                if (intent == TorrentRemovalIntent.OrdinaryRetirement) current.ObservedRetirementState = current.State;
+                current.ObservedRetirementState = current.State;
                 current.State = stateBeforeOwnedPause;
             }
             var decision = await seeding.EvaluateRemovalAsync(current, intent, ct);

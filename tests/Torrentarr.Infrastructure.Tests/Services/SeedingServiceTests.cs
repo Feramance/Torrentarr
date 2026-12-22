@@ -932,6 +932,124 @@ public class SeedingServiceTests
     }
 
     [Theory]
+    [InlineData(2, 0, true, true)]
+    [InlineData(3, 0, true, true)]
+    [InlineData(4, 0, true, true)]
+    [InlineData(4, 0, false, true)]
+    [InlineData(4, 2, true, true)]
+    [InlineData(1, 0, true, true)]
+    [InlineData(2, 0, false, true)]
+    [InlineData(-1, 0, false, false)]
+    public async Task DefinitiveRegistrationLossWaivesOnlyRatioAndTimeWhenRemovalIsEnabled(int mode, double ratio, bool exceedsTime, bool allowed)
+    {
+        const int timeLimit = 1209600;
+        var config = TimeOnlySeedingConfig(timeLimit);
+        config.Settings.CategorySeedingRules = [new() { Category = "movies", MinimumRatio = 50, MinimumSeedingTime = 50000 }];
+        var policy = config.QBitInstances["qBit"].CategorySeeding;
+        policy.RemoveTorrent = mode;
+        policy.MaxUploadRatio = 1;
+        policy.Protection = new() { Enabled = true, MinimumSeedHours = 20000 };
+        var now = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var torrent = StalledTorrent(seedingTime: exceedsTime ? 1612257 : 100);
+        torrent.Category = "movies";
+        torrent.IsPrivate = true;
+        torrent.Ratio = ratio;
+        torrent.NumSeeds = torrent.NumLeechs = 0;
+        torrent.Uploaded = 0;
+        var trackers = new List<TorrentTracker>
+        {
+            new() { Tier = -1, Status = 0, Url = "** [DHT] **" },
+            new() { Tier = -1, Status = 0, Url = "** [PeX] **" },
+            new() { Tier = -1, Status = 0, Url = "** [LSD] **" },
+            new() { Tier = 0, Status = 5, Url = "https://tracker.example/announce", Msg = "This torrent does not exist." }
+        };
+        var service = CreateService(config, new StalledUploadTracker(now), observed: torrent, trackerResponses: trackers);
+        (await service.SeedingLimitsMetAsync(torrent)).Should().Be(allowed);
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().Be(allowed);
+        var result = await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit);
+        result.Allowed.Should().Be(allowed, result.Reason);
+        service.IdleSeedingLimitAt(torrent, trackers, now.GetUtcNow()).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("active-peer")]
+    [InlineData("uploading")]
+    [InlineData("missing-peer-count")]
+    [InlineData("other-tracker")]
+    [InlineData("temporary-failure")]
+    public async Task RegistrationLossDoesNotWaiveRatioWhenSeedingMayStillBePossible(string reason)
+    {
+        var config = TimeOnlySeedingConfig(1209600);
+        var policy = config.QBitInstances["qBit"].CategorySeeding;
+        policy.RemoveTorrent = 1;
+        policy.MaxUploadRatio = 1;
+        var torrent = StalledTorrent(seedingTime: 0);
+        torrent.IsPrivate = true;
+        torrent.NumSeeds = 0;
+        if (reason != "missing-peer-count") torrent.NumLeechs = reason == "active-peer" ? 1 : 0;
+        torrent.UploadSpeed = reason == "uploading" ? 1 : 0;
+        torrent.Uploaded = 0;
+        var trackers = new List<TorrentTracker>
+        {
+            new() { Tier = 0, Status = 5, Url = "https://tracker.example/announce",
+                Msg = reason == "temporary-failure" ? "Timed out" : "Torrent has been deleted." }
+        };
+        if (reason == "other-tracker") trackers.Add(new() { Tier = 1, Status = 2, Url = "https://other.example/announce" });
+        var service = CreateService(config, observed: torrent, trackerResponses: trackers);
+        (await service.SeedingLimitsMetAsync(torrent)).Should().BeFalse();
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
+        (await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit)).Allowed.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("pausedUP", 2, null, true)]
+    [InlineData("queuedUP", 4, null, true)]
+    [InlineData("stoppedUP", 1, null, true)]
+    [InlineData("stalledUP", null, null, false)]
+    [InlineData("forcedUP", 2, "torrent.protected-state", false)]
+    [InlineData("stalledUP", 2, "torrent.protected-tag", false)]
+    [InlineData("stalledUP", 2, "torrent.free-space-paused", false)]
+    public async Task DefinitiveLossStillRequiresEnabledRemovalAndRespectsCompletedStateSafeguards(
+        string state, int? mode, string? blocker, bool allowed)
+    {
+        var config = TimeOnlySeedingConfig(1209600);
+        var policy = config.QBitInstances["qBit"].CategorySeeding;
+        policy.RemoveTorrent = mode;
+        policy.MaxUploadRatio = 2;
+        var torrent = StalledTorrent(seedingTime: 0);
+        torrent.IsPrivate = true;
+        torrent.State = state;
+        torrent.Ratio = 0;
+        torrent.NumSeeds = torrent.NumLeechs = 0;
+        torrent.Uploaded = 0;
+        if (blocker == "torrent.protected-tag") torrent.Tags = TorrentInfo.ManualIgnoreTag;
+        if (blocker == "torrent.free-space-paused") torrent.Tags = TorrentTags.FreeSpacePaused;
+        var trackers = new List<TorrentTracker> { new() { Tier = 0, Status = 5, Url = "https://tracker.example/announce", Msg = "Torrent not found." } };
+        var service = CreateService(config, observed: torrent, trackerResponses: trackers);
+        var decision = await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit);
+        decision.Allowed.Should().Be(allowed, decision.Reason);
+        if (blocker != null) decision.Blockers.Should().Contain(b => b.Code == blocker);
+        else if (mode == null) decision.Blockers.Should().Contain(b => b.Code == "seeding.removal-disabled");
+    }
+
+    [Fact]
+    public async Task DefinitiveLossDoesNotWaiveExplicitMinimumReportedSeeders()
+    {
+        var config = TimeOnlySeedingConfig(1209600);
+        config.QBitInstances["qBit"].CategorySeeding.MinimumReportedSeeders = 1;
+        var torrent = StalledTorrent(seedingTime: 0);
+        torrent.IsPrivate = true;
+        torrent.NumSeeds = torrent.NumLeechs = 0;
+        torrent.CompletePeers = -1;
+        torrent.Uploaded = 0;
+        var service = CreateService(config, observed: torrent,
+            trackerResponses: [new() { Tier = 0, Status = 5, Url = "https://tracker.example/announce", Msg = "Torrent not found." }]);
+        var decision = await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.OrdinaryRetirement);
+        decision.Allowed.Should().BeFalse();
+        decision.Blockers.Should().Contain(b => b.Code == "retirement.seeders");
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, true)]
     public async Task ConfirmedRegistrationLossOnlyWaivesThatTrackerAndReinstatesOnRecovery(bool secondLost, bool allEligible)
@@ -988,7 +1106,7 @@ public class SeedingServiceTests
         var service = CreateService(config, new StalledUploadTracker(time),
             trackerResponses: [new() { Status = 4, Msg = message, Url = "https://tracker.example/announce" }]);
 
-        (await service.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().Be(registrationLost);
         time.Advance(TimeSpan.FromSeconds(60));
         (await service.SeedingLimitsMetAsync(torrent)).Should().BeTrue();
         (await service.ShouldRemoveTorrentAsync(torrent)).Should().Be(registrationLost);
