@@ -288,6 +288,49 @@ public sealed class PersistedTorrentTimerTests
         Assert.Equal(275, DownloadStallTracker.ObserveDeadline(db, client, torrent, 215, 213, 60, additional: true));
     }
 
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("tracker-failure")]
+    [InlineData("ineligible")]
+    public async Task KnownUploadObservationInterruptionDoesNotRetainOldContinuity(string interruption)
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new()
+        {
+            Host = "fixture",
+            CategorySeeding = new() { RemoveTorrent = 2, MaxSeedingTime = 60 }
+        };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("synthetic tracker read interruption"));
+        var registry = new Mock<ITorrentClientRegistry>();
+        if (interruption != "missing") registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        var clock = new TestClock { Now = DateTimeOffset.UtcNow.AddMinutes(-3) };
+        var torrent = Item();
+        torrent.IsPrivate = false;
+        torrent.AddedOn = clock.Now.AddHours(-2).ToUnixTimeSeconds();
+        var first = clock.Now.ToUnixTimeSeconds();
+        foreach (var kind in new[] { PersistedTorrentTimers.Upload, PersistedTorrentTimers.LegacyUpload, PersistedTorrentTimers.Download })
+            Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, kind, "fixture", first, first, 60));
+        clock.Now = clock.Now.AddSeconds(30);
+        torrent.ObservedAtUnixSeconds = clock.Now.ToUnixTimeSeconds();
+        if (interruption == "ineligible") torrent.NumLeechs = 1;
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config,
+            registry.Object, new StalledUploadTracker(clock), clock);
+        if (interruption == "tracker-failure")
+            await Assert.ThrowsAsync<HttpRequestException>(() => service.SeedingLimitsMetAsync(torrent));
+        else
+            Assert.False(await service.SeedingLimitsMetAsync(torrent));
+
+        var markers = db.TorrentTimers.AsNoTracking().Where(t => t.Kind != PersistedTorrentTimers.Download).ToList();
+        Assert.Equal(2, markers.Count);
+        Assert.All(markers, row => Assert.Equal((0L, 0L), (row.StartedAtUtc, row.ExpiresAtUtc)));
+        Assert.Equal(first + 60, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Download).ExpiresAtUtc);
+    }
+
     [Fact]
     public async Task ReopenedWorkerAndFinalAuthorizationUseSameUploadDeadlineWithoutWaivingHnr()
     {

@@ -884,27 +884,50 @@ public class SeedingService : ISeedingService
 
     private async Task<bool> ObservedRemovalLimitsMetAsync(TorrentInfo torrent, CancellationToken ct)
     {
-        if (!StalledUploadTracker.CanObserveDisconnected(torrent, torrent.State) && !HasVerifiedNoPeerTransfers(torrent))
-        {
-            var policy = GetEffectiveSeedingConfig(torrent, await GetTrackerConfigAsync(torrent, ct));
-            return await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => RemovalLimitsMet(torrent, policy, null), ct, _logger, _issues);
-        }
         try
         {
+            if (!StalledUploadTracker.CanObserveDisconnected(torrent, torrent.State) && !HasVerifiedNoPeerTransfers(torrent))
+            {
+                var policy = GetEffectiveSeedingConfig(torrent, await GetTrackerConfigAsync(torrent, ct));
+                return await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => RemovalLimitsMet(torrent, policy, null), ct, _logger, _issues);
+            }
             var client = GetClient(torrent);
             if (client == null)
             {
-                _stalledUploads.Evict(torrent.ClientInstanceId, torrent.Hash);
+                await ResetInterruptedUploadAsync(torrent, ct);
                 return false;
             }
             var trackers = await client.GetTorrentTrackersAsync(torrent.Hash, ct);
-            var policy = GetEffectiveSeedingConfig(torrent, SelectTrackerConfig(GetTrackerList(torrent), trackers));
-            return await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => RemovalLimitsMet(torrent, policy, trackers), ct, _logger, _issues);
+            var trackerPolicy = GetEffectiveSeedingConfig(torrent, SelectTrackerConfig(GetTrackerList(torrent), trackers));
+            return await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => RemovalLimitsMet(torrent, trackerPolicy, trackers), ct, _logger, _issues);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && ex is not SqliteWriteBusyException)
+        {
+            await ResetInterruptedUploadAsync(torrent, ct);
+            throw;
         }
         catch
         {
             _stalledUploads.Evict(torrent.ClientInstanceId, torrent.Hash);
             throw;
+        }
+    }
+
+    private async Task ResetInterruptedUploadAsync(TorrentInfo torrent, CancellationToken ct)
+    {
+        _stalledUploads.Evict(torrent.ClientInstanceId, torrent.Hash);
+        var interruptedAt = _stalledUploads.UtcNow.ToUnixTimeSeconds();
+        try
+        {
+            await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () =>
+            {
+                PersistedTorrentTimers.Forget(_dbContext, torrent, interruptedAt, PersistedTorrentTimers.Upload, PersistedTorrentTimers.LegacyUpload);
+                return true;
+            }, ct, _logger, _issues);
+        }
+        catch (SqliteWriteBusyException)
+        {
+            // The upload-specific pending interruption receipt retains the fence for the next scan.
         }
     }
 
@@ -976,14 +999,13 @@ public class SeedingService : ISeedingService
     private long? ReadDisconnectedDeadline(TorrentInfo torrent, IReadOnlyList<TorrentTracker>? trackers, int duration,
         string? stateOverride)
     {
-        if (trackers == null) return null;
-        if (MaintenanceRecovery.HealthyTracker(trackers))
+        if (trackers == null || MaintenanceRecovery.HealthyTracker(trackers)
+            || !StalledUploadTracker.CanObserveDisconnected(torrent, stateOverride ?? torrent.State))
         {
             PersistedTorrentTimers.Forget(_dbContext, torrent, torrent.ObservedAtUnixSeconds, PersistedTorrentTimers.Upload);
             return null;
         }
-        return StalledUploadTracker.CanObserveDisconnected(torrent, stateOverride ?? torrent.State)
-            ? ObserveUploadDeadline(torrent, duration, legacy: false, stateOverride) : null;
+        return ObserveUploadDeadline(torrent, duration, legacy: false, stateOverride);
     }
 
     internal static bool CanObserveLegacyUpload(TorrentInfo torrent, string state)

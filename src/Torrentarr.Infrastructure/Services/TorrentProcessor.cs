@@ -215,7 +215,9 @@ public partial class TorrentProcessor : ITorrentProcessor
     private async Task RecordClientInterruptionAsync(string clientId, List<Exception> failures, CancellationToken ct)
     {
         _downloadStalls?.InvalidateClient(clientId);
-        PendingAdditionalStallReset.Record(_dbContext, clientId, _clock.GetUtcNow().ToUnixTimeSeconds(), _logger);
+        var observedAt = _clock.GetUtcNow().ToUnixTimeSeconds();
+        PendingAdditionalStallReset.Record(_dbContext, clientId, observedAt, _logger);
+        PendingAdditionalStallReset.Record(_dbContext, clientId, observedAt, _logger, upload: true);
         await FlushStallInterruptionAsync(clientId, failures, ct);
         _stalledUploads?.ForgetDisconnected(clientId);
         try { await RetirementGuard.ForgetAsync(_dbContext, _config, clientId, null, null, ct); }
