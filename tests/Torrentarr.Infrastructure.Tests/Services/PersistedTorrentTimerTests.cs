@@ -39,6 +39,35 @@ public sealed class PersistedTorrentTimerTests
     }
 
     [Fact]
+    public void ForgetAbsentTimerDoesNotContendWithAnIndependentWriter()
+    {
+        using var fixture = new Fixture();
+        using var writer = fixture.Open();
+        writer.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+        using var reader = fixture.Open();
+        var unrelated = Item();
+        unrelated.Hash = "unrelated";
+        using var transaction = writer.Database.BeginTransaction();
+        PersistedTorrentTimers.Observe(writer, unrelated, PersistedTorrentTimers.Upload, "idle", 100, 100, 60);
+        // Healthy torrents without a timer need no write lock, even while another worker writes.
+        PersistedTorrentTimers.Forget(reader, Item(), 100, PersistedTorrentTimers.Upload);
+        transaction.Commit();
+        Assert.Equal("UNRELATED", Assert.Single(reader.TorrentTimers).Hash);
+    }
+
+    [Fact]
+    public void ForgetRemovesOnlyMatchingTimersNotNewerEvidence()
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var torrent = Item();
+        PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Upload, "idle", 100, 100, 60);
+        PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.LegacyUpload, "idle", 110, 110, 60);
+        PersistedTorrentTimers.Forget(db, torrent, 105, PersistedTorrentTimers.Upload, PersistedTorrentTimers.LegacyUpload);
+        Assert.Equal(PersistedTorrentTimers.LegacyUpload, Assert.Single(db.TorrentTimers).Kind);
+    }
+
+    [Fact]
     public async Task ReaddedTorrentAndSameHashOnOtherClientAreIndependent()
     {
         using var fixture = new Fixture();

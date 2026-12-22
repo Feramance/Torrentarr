@@ -442,6 +442,20 @@ public class SeedingServiceTests
         decision.IsExpectedPolicyDeferral().Should().Be(expected, "the blockers were {0}", decision.Reason);
     }
 
+    [Theory]
+    [InlineData("hnr.protected", true)]
+    [InlineData("hnr.unknown", true)]
+    [InlineData("allowlist.files-unavailable", false)]
+    [InlineData(null, false)]
+    public void AllowlistHnrContextIsExpectedOnlyWithActualProtectionEvidence(string? protection, bool expected)
+    {
+        List<RemovalBlocker> blockers = [new("allowlist.hnr", "No allowed files remain", "Wait for protection clearance")];
+        if (protection != null) blockers.Add(new(protection, "Protection evidence", "Recheck"));
+        var decision = new RemovalDecision(blockers);
+        decision.IsExpectedPolicyDeferral().Should().Be(expected);
+        decision.Allowed.Should().BeFalse();
+    }
+
     [Fact]
     public void CategoryOverride_ReplacesOnlyExplicitValues()
     {

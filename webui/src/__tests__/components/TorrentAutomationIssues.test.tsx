@@ -46,6 +46,17 @@ it("counts a shared client outage once across sixteen affected torrents", async 
   expect(screen.getByText(/Torrent automation/)).toHaveTextContent(
     /^Torrent automation · 1 issue$/,
   );
+  const issue = screen.getByText(
+    "Torrent client cannot reach multiple trackers",
+  );
+  expect(issue.parentElement).toHaveTextContent("16 affected torrents");
+  const observations = screen
+    .getByText(/Torrent observations \(including issue details\)/)
+    .closest("details");
+  expect(observations).not.toHaveAttribute("open");
+  expect(screen.getByText("Affected torrent 0").closest("details")).toBe(
+    observations,
+  );
 });
 
 it("shows a missed deadline and an estimated local clearance together", async () => {
@@ -295,4 +306,43 @@ it("counts a failed tracker once and displays its network error", async () => {
   await screen.findByText("a");
   expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issue");
   expect(screen.getAllByText(/Host not found/)).toHaveLength(2);
+});
+
+it("keeps routine protection observations separate from actionable tracker issues", async () => {
+  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+    protectionIssues: [],
+    protection: [
+      {
+        clientInstanceId: "client",
+        torrentHash: "normal",
+        torrentName: "Normal protected seeder",
+        tracker: "tracker.example",
+        state: "protected",
+        seedingInProgress: true,
+        reason: "Mandatory observed seeding is in progress.",
+        deadlineRisk: "none",
+        observedSeedSeconds: 100,
+        remainingSeedSeconds: 200,
+        localEstimate: true,
+      },
+    ],
+    trackerIssues: [
+      {
+        clientInstanceId: "client",
+        torrentHash: "attention",
+        torrentName: "Actionable torrent",
+        reason: "Tracker rejection needs attention.",
+        requiresAttention: true,
+      },
+    ],
+    recovery: [],
+    inspections: [],
+  });
+  render(<TorrentAutomationIssues clientId="client" />);
+  const actionable = await screen.findByText("Actionable torrent");
+  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issue");
+  const normal = screen.getByText("Normal protected seeder");
+  const observations = normal.closest("details");
+  expect(observations).not.toHaveAttribute("open");
+  expect(actionable.closest("details")).not.toBe(observations);
 });

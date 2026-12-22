@@ -66,7 +66,8 @@ internal static class PersistedTorrentTimers
         var query = db.TorrentTimers.Where(t => t.Client == client && t.Hash == hash && t.AddedOn == torrent.AddedOn
             && t.ObservedAtUtc <= observedAt);
         if (kinds.Length != 0) query = query.Where(t => kinds.Contains(t.Kind));
-        WithShortTimeout(db, () => query.ExecuteDelete());
+        // Most observations have no matching timer. Do not acquire SQLite's writer lock for a no-op.
+        WithShortTimeout(db, () => query.Any() ? query.ExecuteDelete() : 0);
     }
 
     internal static async Task ForgetMissingAsync(TorrentarrDbContext db, string clientId, string? category,
