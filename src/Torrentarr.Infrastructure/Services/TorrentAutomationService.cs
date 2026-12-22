@@ -438,6 +438,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     }
 
     internal static bool NeedsFreshInspection(ProtectionDecision decision)
-        => decision.State == "unknown" || decision.DeadlineRisk is "warning" or "critical" or "unachievable" || decision.NativeStopLimitRisk || decision.StoragePauseRisk;
+        => decision.State == "unknown" || decision.DeadlineRisk is "warning" or "critical" or "unachievable" || decision.NativeStopLimitRisk || decision.StoragePauseRisk
+            || TrackerRecovery.TorrentRegistrationLost(decision.TrackerStatus, decision.TrackerMessage);
 
 }

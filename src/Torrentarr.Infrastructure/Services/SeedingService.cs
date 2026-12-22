@@ -24,6 +24,7 @@ public class SeedingService : ISeedingService
     {
         "unregistered torrent",
         "torrent not registered",
+        "torrent is not registered",
         "info hash is not authorized",
         "torrent is not authorized",
         "torrent not found",
@@ -256,6 +257,7 @@ public class SeedingService : ISeedingService
 
     private SeedingStats GetSeedingStats(TorrentInfo torrent, IReadOnlyList<TorrentTracker> announces)
     {
+        announces = TrackerRecovery.WithoutLostRegistrations(announces);
         var stats = new SeedingStats
         {
             Hash = torrent.Hash,
@@ -354,7 +356,7 @@ public class SeedingService : ISeedingService
 
     private static TrackerConfig? SelectTrackerConfig(IEnumerable<TrackerConfig> trackers, IReadOnlyList<TorrentTracker> torrentTrackers)
     {
-        var torrentHosts = torrentTrackers
+        var torrentHosts = TrackerRecovery.WithoutLostRegistrations(torrentTrackers)
             .Where(t => t.Tier >= 0 && !string.IsNullOrEmpty(t.Url))
             .Select(t => ExtractTrackerHost(t.Url))
             .Where(h => !string.IsNullOrEmpty(h))
@@ -401,15 +403,35 @@ public class SeedingService : ISeedingService
     {
         // Negative tiers are qBittorrent's synthetic DHT/PeX/LSD entries, not tracker obligations.
         torrentTrackers = torrentTrackers.Where(t => t.Tier >= 0).ToList();
+        var allTrackers = torrentTrackers;
+        var lostHosts = TrackerRecovery.LostRegistrationHosts(allTrackers);
+        torrentTrackers = TrackerRecovery.WithoutLostRegistrations(allTrackers);
+        var decisions = lostHosts.Select(host =>
+        {
+            var response = allTrackers.First(t => ExtractTrackerHost(t.Url) == host);
+            return new ProtectionDecision
+            {
+                ClientInstanceId = torrent.ClientInstanceId,
+                TorrentHash = torrent.Hash,
+                TorrentName = torrent.Name,
+                Tracker = host,
+                TrackerStatus = response.Status,
+                TrackerMessage = DiagnosticText.Safe(response.Msg),
+                TrackerRegistrationRejected = true,
+                State = "eligible",
+                Reason = "The tracker reports that the torrent registration no longer exists. Its protection and seeding overrides do not apply."
+            };
+        }).ToList();
+        if (!observe && lostHosts.Count > 0 && torrentTrackers.Count == 0) return decisions;
         // All configured obligations apply, including different policies for the same tracker.
-        var obligations = TrackerRules.ForTorrent(_config, torrent);
+        var obligations = TrackerRules.ForTorrent(_config, torrent).ToList();
         var matched = obligations.Where(cfg => MatchesTracker(cfg, torrentTrackers)).ToList();
-        var decisions = new List<ProtectionDecision>();
+        var waived = obligations.Where(cfg => !matched.Contains(cfg) && MatchesTracker(cfg, allTrackers)).ToList();
         var now = _clock.GetUtcNow();
         // Urgent inspections run each minute and a large inventory can consume a 55-second sweep.
         var maximumGap = TimeSpan.FromSeconds(Math.Max(180, 2 * (_config.GetTorrentClient(torrent.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30)));
         var peakKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "protection-progress");
-        var tracksProgress = matched.Any(rule => rule.Protection != null) || GetSeedingConfig(torrent).Protection != null;
+        var tracksProgress = matched.Concat(waived).Any(rule => rule.Protection != null) || GetSeedingConfig(torrent).Protection != null;
         var peak = tracksProgress ? MaintenancePersistence.Read<ProtectionObservation>(_dbContext, peakKey) : new();
         if (tracksProgress && peak.AddedOn != torrent.AddedOn)
         {
@@ -460,6 +482,15 @@ public class SeedingService : ISeedingService
             return TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, now, healthy, maximumGap, maximumDownloadPercent: peak.MaximumDownloadPercent);
         }
         var categoryPolicy = GetSeedingConfig(torrent).Protection;
+        if (observe)
+        {
+            // A rejected registration breaks accounting continuity if it is later restored.
+            foreach (var cfg in waived)
+                if (ProtectionOverrideConfig.Merge(categoryPolicy, cfg.Protection)?.Resolve() is { } policy)
+                    Decide(policy, ExtractTrackerHost(cfg.Uri), false);
+            if (torrentTrackers.Count == 0 && lostHosts.Count > 0 && torrent.IsPrivate == false && categoryPolicy != null && waived.Count == 0)
+                Decide(categoryPolicy.Resolve(), "", false);
+        }
         foreach (var cfg in matched)
         {
             var host = ExtractTrackerHost(cfg.Uri);
@@ -481,7 +512,8 @@ public class SeedingService : ISeedingService
         }
         var unmatchedHosts = torrentTrackers.Select(t => ExtractTrackerHost(t.Url)).Distinct()
             .Where(host => !matched.Any(c => TrackerHostMatches(host, ExtractTrackerHost(c.Uri)))).ToArray();
-        if (matched.Count == 0 || torrent.IsPrivate != false && unmatchedHosts.Length > 0)
+        if ((torrentTrackers.Count > 0 || lostHosts.Count == 0)
+            && (matched.Count == 0 || torrent.IsPrivate != false && unmatchedHosts.Length > 0))
         {
             var knownPublic = torrent.IsPrivate == false;
             var healthy = torrentTrackers.Any(t => t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg));
@@ -663,15 +695,36 @@ public class SeedingService : ISeedingService
             if (age < 0 || now - torrent.AddedOn < requiredAge)
                 Block("torrent.minimum-age", $"Age={now - torrent.AddedOn}s; effective IgnoreTorrentsYoungerThan={requiredAge}s; category/Arr value={age}s", "Wait until the minimum age is met or correct the effective age policy.");
             if (intent is not (TorrentRemovalIntent.SeedingLimit or TorrentRemovalIntent.StalledDownload
-                or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat or TorrentRemovalIntent.OrdinaryRetirement))
+                or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat or TorrentRemovalIntent.OrdinaryRetirement
+                or TorrentRemovalIntent.UnregisteredDownload))
             {
                 Block("removal.unsupported-intent", $"Unknown removal intent '{intent}'", "Use a supported removal intent.");
                 return new(blockers);
             }
             var policy = GetEffectiveSeedingConfig(torrent, SelectTrackerConfig(GetTrackerList(torrent), trackers));
             if (policy.RemoveTorrent is not (>= 1 and <= 4) ||
-                TrackerRules.ForTorrent(_config, torrent).Any(rule => rule.RemoveTorrent == -1 && MatchesTracker(rule, trackers)))
+                TrackerRules.ForTorrent(_config, torrent).Any(rule => rule.RemoveTorrent == -1 && MatchesTracker(rule, TrackerRecovery.WithoutLostRegistrations(trackers))))
                 Block("seeding.removal-disabled", $"Removal is disabled by an applicable policy (effective mode={policy.RemoveTorrent}).", "Review the applicable removal modes.");
+            if (intent == TorrentRemovalIntent.UnregisteredDownload)
+            {
+                var current = client == null ? null : (await client.GetTorrentsAsync(cancellationToken: ct))
+                    .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
+                if (current != null) current.ClientInstanceId = torrent.ClientInstanceId;
+                if (!TorrentProcessor.IsInactiveIncompleteDownload(torrent) || !TrackerRecovery.AllRegistrationsLost(trackers)
+                    || current == null || !SameRemovalCandidate(torrent, current)
+                    || !TorrentProcessor.IsInactiveIncompleteDownload(current) || current.Downloaded != torrent.Downloaded
+                    || current.AmountLeft != torrent.AmountLeft || current.IsAutomationExcluded())
+                    Block("registration.trigger-cleared", "The torrent is no longer an inactive incomplete download with every tracker registration rejected.", "Wait for fresh torrent and tracker evidence.");
+                if (!TorrentProcessor.IsUnregisteredCleanupScope(_config, torrent) || current != null && !TorrentProcessor.IsUnregisteredCleanupScope(_config, current))
+                    Block("torrent.protected-category", "The torrent is outside automatic download cleanup scope or is excluded.", "Review its configured category and tags.");
+                if (current != null && FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current))
+                    Block("torrent.free-space-paused", "A fresh free-space pause marker or ownership record prevents cleanup.", "Wait for the free-space policy to resume the torrent.");
+                if (current?.SuperSeeding == true)
+                    Block("torrent.protected-state", "The torrent is now super-seeding.", "Disable super-seeding intentionally before removal.");
+                if (cfg != null && MaintenanceRecovery.BlocksAutomaticRemoval(_dbContext, torrent, cfg.Maintenance.ErrorRecovery))
+                    Block("torrent.recovery", "A recovery incident prevents automatic cleanup.", "Wait for recovery to complete.");
+                return new(blockers);
+            }
             if (torrent.Progress >= 1)
             {
                 if (intent == TorrentRemovalIntent.StalledDownload)
@@ -1501,6 +1554,7 @@ public class SeedingService : ISeedingService
         if (actionTrackers.Count == 0) return;
 
         var torrentTrackers = await client.GetTorrentTrackersAsync(torrent.Hash, ct);
+        var applicableTrackers = TrackerRecovery.WithoutLostRegistrations(torrentTrackers);
 
         var existingTagSet = (torrent.Tags ?? "")
             .Split(',', StringSplitOptions.RemoveEmptyEntries)
@@ -1536,7 +1590,7 @@ public class SeedingService : ISeedingService
                     tagsToAdd.Add(TorrentTags.Canonical(tag));
             }
 
-            if (isPresent && cfg.SuperSeedMode.HasValue) superSeedMode ??= cfg.SuperSeedMode.Value;
+            if (cfg.SuperSeedMode.HasValue && MatchesTracker(cfg, applicableTrackers)) superSeedMode ??= cfg.SuperSeedMode.Value;
         }
         if (client.Capabilities.SuperSeeding && superSeedMode.HasValue && torrent.SuperSeeding != superSeedMode.Value)
         {

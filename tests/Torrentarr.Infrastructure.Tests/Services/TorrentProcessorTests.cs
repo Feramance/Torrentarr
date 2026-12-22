@@ -288,6 +288,92 @@ public sealed class TorrentProcessorTests : IDisposable
             It.IsAny<CancellationToken>()), delay == 0 && !recovers && !freeSpaceOwned ? Times.Once() : Times.Never());
     }
 
+    [Fact]
+    public void RegistrationCleanupDoesNotExpandTheAutomaticCategoryScope()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { ManagedCategories = ["client-only"] };
+        config.ArrInstances["Radarr"] = new() { Category = "movies" };
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Category = "movies" };
+        TorrentProcessor.IsUnregisteredCleanupScope(config, torrent).Should().BeTrue();
+        config.ArrInstances["Radarr"].SearchOnly = true;
+        TorrentProcessor.IsUnregisteredCleanupScope(config, torrent).Should().BeFalse();
+        torrent.Category = config.Settings.FailedCategory;
+        TorrentProcessor.IsUnregisteredCleanupScope(config, torrent).Should().BeFalse();
+        torrent.Category = config.Settings.RecheckCategory;
+        TorrentProcessor.IsUnregisteredCleanupScope(config, torrent).Should().BeFalse();
+        torrent.Category = "unmanaged";
+        TorrentProcessor.IsUnregisteredCleanupScope(config, torrent).Should().BeFalse();
+        torrent.Category = "client-only";
+        TorrentProcessor.IsUnregisteredCleanupScope(config, torrent).Should().BeTrue();
+        torrent.Tags = TorrentInfo.ManualIgnoreTag;
+        TorrentProcessor.IsUnregisteredCleanupScope(config, torrent).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("downloading", -1, 0, true, false, false, true)]
+    [InlineData("pausedDL", 30, 1024, true, false, false, true)]
+    [InlineData("queuedDL", -1, 0, true, false, true, true)]
+    [InlineData("downloading", -1, 1025, true, false, false, false)]
+    [InlineData("downloading", -1, 0, true, true, false, false)]
+    [InlineData("downloading", -1, 0, false, false, false, false)]
+    public async Task UnregisteredCleanupUsesFreshInactiveEvidenceAndConfiguredFailureRoute(string state,
+        int delay, int speed, bool deleted, bool mixed, bool route, bool eligible)
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var config = new TorrentarrConfig { Settings = { Tagless = true } };
+        config.TorrentClients["client"] = new() { Host = "fixture" };
+        config.ArrInstances["Radarr"] = new()
+        {
+            Category = "movies",
+            ReSearch = true,
+            Torrent = { StalledDelay = delay, IgnoreTorrentsYoungerThan = 0, ReSearchStalled = true,
+                FailedTorrentAction = route ? FailedTorrentRouting.Move : FailedTorrentRouting.Existing }
+        };
+        var torrent = new TorrentInfo
+        {
+            Hash = "fixture",
+            ClientInstanceId = "client",
+            Category = "movies",
+            State = state,
+            AddedOn = now - 3600,
+            LastActivity = now - 60,
+            Availability = .5,
+            DownloadSpeed = speed,
+            Progress = .5,
+            AmountLeft = 100
+        };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), null, It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var trackers = new List<TorrentTracker> { new() { Url = "https://first.example/announce", Status = 4,
+            Msg = deleted ? "Torrent has been deleted." : "Timed out" } };
+        if (mixed) trackers.Add(new() { Url = "https://second.example/announce", Status = 2 });
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
+        client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
+        var imports = new Mock<IArrImportService>();
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(s => s.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.UnregisteredDownload,
+            It.IsAny<CancellationToken>())).ReturnsAsync(new RemovalDecision([]));
+        var deletion = new Mock<ISafeDeletionService>();
+        deletion.Setup(s => s.RemoveObservedTorrentAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.UnregisteredDownload,
+            It.IsAny<CancellationToken>())).ReturnsAsync(new SafeDeletionResult(true, false, 0));
+        var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            cache, new(), imports.Object, seeding.Object, safeDeletion: deletion.Object);
+        await processor.ProcessTorrentAsync(torrent.Hash);
+        deletion.Verify(s => s.RemoveObservedTorrentAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.UnregisteredDownload,
+            It.IsAny<CancellationToken>()), eligible && !route ? Times.Once() : Times.Never());
+        imports.Verify(i => i.ParkFailedTorrentAsync(It.IsAny<TorrentInfo>(), "movies", true, true,
+            TorrentRemovalIntent.UnregisteredDownload, It.IsAny<CancellationToken>()), eligible && route ? Times.Once() : Times.Never());
+        imports.Verify(i => i.ProcessStalledBlocklistAsync(It.IsAny<TorrentInfo>(), "movies", true, It.IsAny<CancellationToken>()),
+            eligible && !route ? Times.Once() : Times.Never());
+    }
+
     [Theory]
     [InlineData("pausedUP", "movies", "", "protected", false, false, true)]
     [InlineData("stoppedUP", "movies", "", "unknown", false, false, true)]

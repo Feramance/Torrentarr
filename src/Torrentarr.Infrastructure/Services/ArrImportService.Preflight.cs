@@ -89,7 +89,7 @@ internal sealed class ImportPlanReceipt
             if (receipt.Files.Any(file => file.State == "pending")) return true;
             if (receipt.AddedOn != torrent.AddedOn) return false;
             return (!allowUnconfirmedImport && receipt.State != "confirmed") || intent is TorrentRemovalIntent.StalledDownload
-                or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat;
+                or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat or TorrentRemovalIntent.UnregisteredDownload;
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException) { return true; }
     }

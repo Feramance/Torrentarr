@@ -344,7 +344,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         if (removal.Blockers is { Count: > 0 } blockers)
             return blockers.All(b => b != null && !string.IsNullOrEmpty(b.Code))
                 && blockers.Any(b => b.Code == "torrent.free-space-paused") && new RemovalDecision(blockers).IsExpectedPolicyDeferral();
-        return issue.Code == "torrent.removal.StalledDownload"
+        return issue.Code is "torrent.removal.StalledDownload" or "torrent.removal.UnregisteredDownload"
             && removal.Context?.EndsWith(FreeSpacePauseGuard.StallWaitReason, StringComparison.Ordinal) == true;
     }
 

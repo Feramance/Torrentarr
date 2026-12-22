@@ -77,6 +77,34 @@ public sealed class TrackerRecoveryTests : IDisposable
     }
 
     [Theory]
+    [InlineData(4, "Torrent has been deleted.", true)]
+    [InlineData(5, "unregistered torrent", true)]
+    [InlineData(6, "InfoHash not found.", true)]
+    [InlineData(2, "Torrent has been deleted.", false)]
+    [InlineData(4, "Torrent has not been deleted.", false)]
+    [InlineData(4, "unregistered torrent passkey is invalid", false)]
+    [InlineData(4, "account banned", false)]
+    [InlineData(4, "Timed out", false)]
+    public void RegistrationLossRequiresDefinitiveTorrentSpecificFailure(int status, string message, bool expected)
+    {
+        TrackerRecovery.TorrentRegistrationLost(status, message).Should().Be(expected);
+    }
+
+    [Fact]
+    public void OnlyFullyRejectedRealTrackerHostsAreExempt()
+    {
+        TorrentTracker lost = new() { Url = "https://first.example/announce", Tier = 0, Status = 4, Msg = "Torrent has been deleted." };
+        TorrentTracker sibling = new() { Url = "https://first.example/backup", Tier = 1, Status = 1 };
+        TorrentTracker other = new() { Url = "https://second.example/announce", Tier = 2, Status = 2 };
+        TorrentTracker pseudo = new() { Url = "DHT", Tier = -1, Status = 0 };
+        TrackerRecovery.AllRegistrationsLost([pseudo]).Should().BeFalse();
+        TrackerRecovery.AllRegistrationsLost([lost, pseudo]).Should().BeTrue();
+        TrackerRecovery.AllRegistrationsLost([lost, sibling]).Should().BeFalse();
+        TrackerRecovery.WithoutLostRegistrations([lost, sibling, other]).Should().HaveCount(3);
+        TrackerRecovery.WithoutLostRegistrations([lost, other, pseudo]).Should().Equal(other, pseudo);
+    }
+
+    [Theory]
     [InlineData("InfoHash not found.")]
     [InlineData("Info hash not found")]
     public void MissingInfoHashUsesTheConfiguredTorrentNotFoundPolicy(string message)

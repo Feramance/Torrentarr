@@ -932,10 +932,52 @@ public class SeedingServiceTests
     }
 
     [Theory]
-    [InlineData("torrent has been deleted")]
-    [InlineData("your account has been banned")]
-    [InlineData("Timed out")]
-    public async Task DisconnectedUploadNeverOverridesHnrAtFinalRemoval(string message)
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task ConfirmedRegistrationLossOnlyWaivesThatTrackerAndReinstatesOnRecovery(bool secondLost, bool allEligible)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new()
+        {
+            Trackers = [new() { Uri = "first.example", Priority = 10, Protection = new() { MinimumSeedHours = 48 } },
+                new() { Uri = "second.example", Priority = 1, Protection = new() { MinimumSeedHours = 48 } }]
+        };
+        var torrent = new TorrentInfo
+        {
+            Hash = "fixture",
+            ClientInstanceId = "client",
+            Category = "movies",
+            IsPrivate = true,
+            Progress = 1,
+            AddedOn = 1,
+            Ratio = 0,
+            SeedingTime = 0
+        };
+        var first = new TorrentTracker { Url = "https://first.example/announce", Status = 4, Msg = "Torrent has been deleted." };
+        var second = new TorrentTracker
+        {
+            Url = "https://second.example/announce",
+            Status = secondLost ? 4 : 2,
+            Msg = secondLost ? "Torrent has been deleted." : ""
+        };
+        var trackers = new List<TorrentTracker> { first, second };
+        var service = CreateService(config, trackerResponses: trackers);
+        var decisions = service.GetProtectionDecisions(torrent, trackers);
+        decisions.Single(d => d.Tracker == "first.example").State.Should().Be("eligible");
+        service.HnrAllowsDelete(torrent, trackers).Should().Be(allEligible);
+        var selected = await service.GetTrackerConfigAsync(torrent);
+        if (secondLost) selected.Should().BeNull();
+        else selected!.Uri.Should().Be("second.example");
+        first.Status = 2; first.Msg = "";
+        service.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
+        (await service.GetTrackerConfigAsync(torrent))!.Uri.Should().Be("first.example");
+    }
+
+    [Theory]
+    [InlineData("torrent has been deleted", true)]
+    [InlineData("your account has been banned", false)]
+    [InlineData("Timed out", false)]
+    public async Task DisconnectedUploadRequiresRemainingHnrAtFinalRemoval(string message, bool registrationLost)
     {
         var config = TimeOnlySeedingConfig(60);
         config.QBitInstances["qBit"].CategorySeeding.Protection = new() { Enabled = true };
@@ -949,9 +991,9 @@ public class SeedingServiceTests
         (await service.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
         time.Advance(TimeSpan.FromSeconds(60));
         (await service.SeedingLimitsMetAsync(torrent)).Should().BeTrue();
-        (await service.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().Be(registrationLost);
         (await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit)).Blockers
-            .Should().Contain(b => b.Code.StartsWith("hnr.", StringComparison.Ordinal));
+            .Any(b => b.Code.StartsWith("hnr.", StringComparison.Ordinal)).Should().Be(!registrationLost);
     }
 
     [Fact]

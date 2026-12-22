@@ -18,6 +18,27 @@ internal static class TrackerRecovery
 {
     internal static bool RegistrationFailure(string? message) => SeedingService.TrackerMessageIndicatesDead(message);
 
+    internal static bool TorrentRegistrationLost(int? status, string? message) =>
+        TorrentTracker.IsFailureStatus(status) && message?.Trim().TrimEnd('.', '!').ToLowerInvariant() is
+            ("unregistered torrent" or "torrent not registered" or "torrent is not registered"
+            or "torrent not found" or "torrent has been deleted" or "torrent does not exist"
+            or "infohash not found" or "info hash not found");
+
+    internal static HashSet<string> LostRegistrationHosts(IReadOnlyList<TorrentTracker> trackers) => trackers
+        .Where(t => t.Tier >= 0).GroupBy(t => SeedingService.ExtractTrackerHost(t.Url))
+        .Where(g => g.Key.Length > 0 && g.All(t => TorrentRegistrationLost(t.Status, t.Msg)))
+        .Select(g => g.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    internal static IReadOnlyList<TorrentTracker> WithoutLostRegistrations(IReadOnlyList<TorrentTracker> trackers)
+    {
+        var lost = LostRegistrationHosts(trackers);
+        return lost.Count == 0 ? trackers : trackers.Where(t => t.Tier < 0 || !lost.Contains(SeedingService.ExtractTrackerHost(t.Url))).ToList();
+    }
+
+    internal static bool AllRegistrationsLost(IReadOnlyList<TorrentTracker>? trackers) =>
+        trackers != null && trackers.Any(t => t.Tier >= 0) && trackers.Where(t => t.Tier >= 0)
+            .All(t => SeedingService.ExtractTrackerHost(t.Url).Length > 0 && TorrentRegistrationLost(t.Status, t.Msg));
+
     private static bool Contains(string? message, string[] terms) => terms.Any(term =>
         message?.Contains(term, StringComparison.OrdinalIgnoreCase) == true);
 

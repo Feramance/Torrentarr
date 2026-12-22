@@ -18,6 +18,8 @@ public interface IArrImportService
 
     Task ParkFailedTorrentAsync(TorrentInfo torrent, string category, bool blocklist, bool replace,
         CancellationToken ct = default) => Task.CompletedTask;
+    Task ParkFailedTorrentAsync(TorrentInfo torrent, string category, bool blocklist, bool replace,
+        TorrentRemovalIntent intent, CancellationToken ct = default) => Task.CompletedTask;
 
     Task ReconcileFailedTorrentMovesAsync(string category, CancellationToken ct = default) => Task.CompletedTask;
 
@@ -40,6 +42,8 @@ public interface IArrImportService
     /// Matches qBitrr's process_entries + _process_failed_individual.
     /// </summary>
     Task PrepareStalledBlocklistAsync(TorrentInfo torrent, string category, CancellationToken ct = default)
+        => Task.CompletedTask;
+    Task PrepareStalledBlocklistAsync(TorrentInfo torrent, string category, TorrentRemovalIntent intent, CancellationToken ct = default)
         => Task.CompletedTask;
     Task ProcessStalledBlocklistAsync(TorrentInfo torrent, string category, bool removed, CancellationToken ct = default)
         => Task.CompletedTask;

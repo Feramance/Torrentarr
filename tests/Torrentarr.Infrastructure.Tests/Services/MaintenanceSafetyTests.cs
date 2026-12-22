@@ -2493,16 +2493,114 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var action = plan.Actions.Should().ContainSingle().Subject;
         action.Kind.Should().Be(MaintenanceActionKind.RemoveUnregisteredEntry);
         action.Reason.Should().Contain("Keep its files");
-        (action.BlockedReason != null).Should().Be(protectedTorrent);
+        var held = protectedTorrent && !TrackerRecovery.TorrentRegistrationLost(4, message);
+        (action.BlockedReason != null).Should().Be(held);
         if (trackerRecovers)
             _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
                 .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
 
-        var allowed = !trackerRecovers && !protectedTorrent;
+        var allowed = !trackerRecovers && !held;
         (await Apply(plan)).Applied.Should().Be(allowed ? 1 : 0);
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), Times.Exactly(allowed ? 1 : 0));
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Never);
         File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("downloading", 0, true, false, false, true)]
+    [InlineData("pausedDL", 1024, true, false, false, true)]
+    [InlineData("queuedDL", 1024, true, false, false, true)]
+    [InlineData("downloading", 1025, true, false, false, false)]
+    [InlineData("downloading", null, true, false, false, false)]
+    [InlineData("downloading", 0, false, false, false, false)]
+    [InlineData("downloading", 0, true, true, false, false)]
+    [InlineData("downloading", 0, true, false, true, false)]
+    public async Task DefinitiveInactiveRegistrationLossRespectsOrdinaryGuards(string state, int? speed,
+        bool registrationLost, bool neverRemove, bool excluded, bool allowed)
+    {
+        var torrent = AddTorrent();
+        torrent.State = state;
+        torrent.Progress = .5;
+        torrent.AmountLeft = 2;
+        torrent.IsPrivate = true;
+        if (speed.HasValue) torrent.DownloadSpeed = speed.Value;
+        if (excluded) torrent.Tags = TorrentTags.FreeSpacePaused;
+        ClientConfig.CategorySeeding.RemoveTorrent = neverRemove ? -1 : 1;
+        ClientConfig.CategorySeeding.StalledDelay = -1;
+        ClientConfig.Trackers = [new() { Uri = "tracker.example", Protection = new() { MinimumSeedHours = 48 } }];
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 4,
+                Msg = registrationLost ? "Torrent has been deleted." : "Timed out" }]);
+        var decision = await _seeding.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.UnregisteredDownload);
+        decision.Allowed.Should().Be(allowed, decision.Reason);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task RegistrationLossRemovalRechecksTrackerAndDownloadBeforeDispatch(bool recovered, bool resumed)
+    {
+        var torrent = AddTorrent();
+        torrent.State = "downloading";
+        torrent.Progress = .5;
+        torrent.AmountLeft = 2;
+        torrent.DownloadSpeed = 0;
+        torrent.ObservedAtUnixSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        torrent.IsPrivate = true;
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        ClientConfig.CategorySeeding.RemoveTorrent = 1;
+        ClientConfig.CategorySeeding.StalledDelay = -1;
+        ClientConfig.Trackers = [new() { Uri = "tracker.example", Protection = new() { MinimumSeedHours = 48 } }];
+        var reads = 0;
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                var repeated = ++reads > 1;
+                if (repeated && resumed) torrent.DownloadSpeed = 1025;
+                return [new TorrentTracker { Url = "https://tracker.example/announce", Status = repeated && recovered ? 2 : 4,
+                    Msg = repeated && recovered ? "" : "Torrent has been deleted." }];
+            });
+        var result = await _deletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.UnregisteredDownload);
+        result.Success.Should().Be(!recovered && !resumed, result.Error ?? "");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
+            !recovered && !resumed ? Times.Once() : Times.Never());
+    }
+
+    [Fact]
+    public async Task RegistrationLossWithSharedPayloadRemovesOnlyTheRecord()
+    {
+        var torrent = AddTorrent();
+        var sibling = AddTorrent("sibling");
+        sibling.Tags = TorrentInfo.ManualIgnoreTag;
+        torrent.State = "downloading";
+        torrent.Progress = .5;
+        torrent.AmountLeft = 2;
+        torrent.DownloadSpeed = 0;
+        torrent.ObservedAtUnixSeconds = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 4, Msg = "Torrent has been deleted." }]);
+        var result = await _deletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.UnregisteredDownload);
+        result.Success.Should().BeTrue(result.Error ?? "");
+        result.ContentPreserved.Should().BeTrue();
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Never);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.Is<List<string>>(h => h.SequenceEqual(new[] { torrent.Hash })), false, It.IsAny<CancellationToken>()), Times.Once());
+        File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task RegistrationCleanupPreviewHonorsNeverRemoveEvenAfterRegistrationLoss()
+    {
+        var torrent = AddTorrent();
+        ClientConfig.CategorySeeding.RemoveTorrent = -1;
+        ClientConfig.Maintenance.Unregistered.Enabled = true;
+        await ObserveSustainedRegistrationRejection(torrent);
+        var plan = await Preview(MaintenanceOperation.UnregisteredCleanup);
+        plan.Actions.Should().ContainSingle().Which.BlockedReason.Should().Contain("seeding.removal-disabled");
+        (await Apply(plan)).Applied.Should().Be(0);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Fact]
@@ -3682,7 +3780,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         torrent.Tags = TorrentTags.FreeSpacePaused;
         ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { MinimumSeedHours = 48, FulfillmentHours = 1 } }];
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" }]);
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 4, Msg = "your account has been banned" }]);
         var clock = new AdjustableTimeProvider();
         using var automation = new TorrentAutomationService(_config, _registry.Object,
             _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance)
@@ -3877,7 +3975,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         maintenance.Unregistered.Enabled = true;
         maintenance.Unregistered.CompletedOnly = true;
         maintenance.Unregistered.ParkIncomplete = true;
-        var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" } };
+        var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 4, Msg = protect ? "your account has been banned" : "unregistered torrent" } };
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => trackers);
         _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(accepted);

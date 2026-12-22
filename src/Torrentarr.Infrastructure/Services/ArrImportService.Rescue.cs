@@ -47,7 +47,7 @@ internal sealed class ImportRescueReceipt
         ImportRescueReceipt receipt;
         try { receipt = Parse(data); }
         catch (Exception ex) when (ex is JsonException or InvalidDataException) { return true; }
-        var failed = intent is TorrentRemovalIntent.StalledDownload or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat;
+        var failed = intent is TorrentRemovalIntent.StalledDownload or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat or TorrentRemovalIntent.UnregisteredDownload;
         return receipt.Stage == "pending" || receipt.AddedOn == torrent.AddedOn && receipt.Stage == "confirmed" && failed;
     }
 }

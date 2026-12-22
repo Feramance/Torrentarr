@@ -18,7 +18,7 @@ public partial class ArrImportService
     internal const string VerifiedQueueAbsence = "The Arr queue no longer contains this download.";
     private sealed record StalledQueueAction(string Arr, string Server, string Category, long AddedOn,
         string ClientEndpoint, string Client, string Hash, string TorrentCategory, int[] Rows, SearchCandidate[] Candidates, bool Replace, string Stage,
-        string? ContentPath = null, bool RequireStall = true, int? InFlightRow = null, int[]? ConfirmedRows = null, Dictionary<int, string>? QueueEvidence = null, string? ActionId = null);
+        string? ContentPath = null, bool RequireStall = true, int? InFlightRow = null, int[]? ConfirmedRows = null, Dictionary<int, string>? QueueEvidence = null, string? ActionId = null, bool UnregisteredDownload = false);
 
     private static string StalledQueueKey(TorrentInfo torrent) =>
         MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "stalled-queue");
@@ -36,10 +36,13 @@ public partial class ArrImportService
     public Task PrepareStalledBlocklistAsync(TorrentInfo torrent, string category, CancellationToken ct = default) =>
         PrepareQueueBlocklistAsync(torrent, category, requireStall: true, ct);
 
+    public Task PrepareStalledBlocklistAsync(TorrentInfo torrent, string category, TorrentRemovalIntent intent, CancellationToken ct = default) =>
+        PrepareQueueBlocklistAsync(torrent, category, requireStall: true, ct, unregisteredDownload: intent == TorrentRemovalIntent.UnregisteredDownload);
+
     public Task PreparePostImportBlocklistAsync(TorrentInfo torrent, string category, CancellationToken ct = default) =>
         PrepareQueueBlocklistAsync(torrent, category, requireStall: false, ct);
 
-    private async Task PrepareQueueBlocklistAsync(TorrentInfo torrent, string category, bool requireStall, CancellationToken ct)
+    private async Task PrepareQueueBlocklistAsync(TorrentInfo torrent, string category, bool requireStall, CancellationToken ct, bool unregisteredDownload = false)
     {
         if (!_dbContext.Database.IsSqlite() || torrent.AddedOn <= 0) return;
         using var configuration = _config.BeginOperation();
@@ -58,7 +61,8 @@ public partial class ArrImportService
 
             using var queue = OpenParkingQueue(arr, allowSeriesFallback: true);
             var (rows, current, otherRows) = await ReadOwnedQueueAsync(queue, torrent, removed: false, ct);
-            if (!VerifyQueueBlocklistState(torrent, arr, current!, requireStall)) return;
+            if (!VerifyQueueBlocklistState(torrent, arr, current!, requireStall && !unregisteredDownload)) return;
+            if (unregisteredDownload && (_seedingService == null || (await _seedingService.EvaluateRemovalAsync(current!, TorrentRemovalIntent.UnregisteredDownload, ct))?.Allowed != true)) return;
             var endpoint = ParkingClientIdentity(_config.GetTorrentClient(torrent.ClientInstanceId)!);
             if (rows.Length == 0)
             {
@@ -74,7 +78,8 @@ public partial class ArrImportService
                 category, torrent.AddedOn, endpoint, torrent.ClientInstanceId, torrent.Hash, torrent.Category, rows.Select(row => row.Id).Distinct().ToArray(),
                 candidates, arr.ReSearch, "prepared", QueuePayloadPath(torrent.ContentPath), requireStall,
                 QueueEvidence: rows.ToDictionary(row => row.Id, QueueRowEvidence),
-                ActionId: (old?.AddedOn == torrent.AddedOn ? old.ActionId : null) ?? Guid.NewGuid().ToString("N"));
+                ActionId: (old?.AddedOn == torrent.AddedOn ? old.ActionId : null) ?? Guid.NewGuid().ToString("N"),
+                UnregisteredDownload: unregisteredDownload);
             await WriteStalledQueueActionAsync(key, action, prior, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -115,7 +120,7 @@ public partial class ArrImportService
                 raw = JsonConvert.SerializeObject(action);
             }
             removed |= action.Stage is "removing" or "removed";
-            if (!removed && (!action.RequireStall || !arr.Torrent.ReSearchStalled)) return;
+            if (!removed && (action.UnregisteredDownload || !action.RequireStall || !arr.Torrent.ReSearchStalled)) return;
             using var queue = OpenParkingQueue(arr, allowSeriesFallback: true);
             while (true)
             {
@@ -482,7 +487,7 @@ public partial class ArrImportService
     }
 
     internal static async Task RecordStalledDeletionAsync(TorrentarrDbContext db, TorrentInfo torrent,
-        TorrentClientInstanceConfig settings, bool requireStall, bool rejected, CancellationToken ct)
+        TorrentClientInstanceConfig settings, bool requireStall, bool rejected, CancellationToken ct, bool unregisteredDownload = false)
     {
         if (!db.Database.IsSqlite() || QueuePayloadPath(torrent.ContentPath) is not { } path) return;
         var key = StalledQueueKey(torrent);
@@ -496,6 +501,7 @@ public partial class ArrImportService
                 AND json_extract(Data, '$.ClientEndpoint')={endpoint} AND json_extract(Data, '$.ContentPath')={path}
                 AND json_extract(Data, '$.TorrentCategory')={torrent.Category}
                 AND json_extract(Data, '$.RequireStall')={(requireStall ? 1 : 0)}
+                AND COALESCE(json_extract(Data, '$.UnregisteredDownload'), 0)={(unregisteredDownload ? 1 : 0)}
             """, ct);
     }
 

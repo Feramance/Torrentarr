@@ -14,7 +14,18 @@ configured AND/OR combination and any legacy minimum seeding requirements. Incom
 torrents must pass minimum age and stalled grace: `StalledDelay = -1` holds them indefinitely,
 `0` adds no stalled grace, and positive values require that many idle minutes.
 Custom-format failures, failed categories, missing files, Arr errors, and maintenance actions
-cannot bypass these checks. HnR always retains its own veto. Changed torrent activity,
+cannot bypass these checks. HnR retains its veto for all remaining or unverified registrations.
+
+A real tracker that explicitly reports the torrent deleted, not found, or unregistered
+in a failure response no longer contributes a protection obligation or tracker-specific
+seeding override, but only when every announce URL for that host confirms the loss.
+Authentication failures, network errors, unknown statuses and other tracker obligations
+remain protected. Tracker recovery reinstates its policy. Completed torrents then use
+ordinary client/category/Arr rules. In automatically managed categories, an incomplete
+torrent whose real trackers all confirm registration loss and whose fresh reported speed
+is 0–1,024 B/s may use failed-download handling without the stalled timer. Minimum age,
+Never remove, exclusions, free-space and recovery guards, import and shared-file checks,
+and configured failed-category routing or recycling still apply. Changed torrent activity,
 category, location, or re-addition invalidates an earlier removal decision.
 
 ## Finished uploads that are paused
