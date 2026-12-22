@@ -852,6 +852,34 @@ public sealed class PersistedTorrentTimerTests
         Assert.Equal(first + 21, PersistedTorrentTimers.Observe(db, torrent, kind, "fixture", first + 21, first + 21, 60)!.StartedAtUtc);
     }
 
+    [Fact]
+    public void FreshHostRegistrationLossFencesBothUploadObservationKinds()
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var first = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 120;
+        var clock = new TestClock { Now = DateTimeOffset.FromUnixTimeSeconds(first) };
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Host = "fixture", CategorySeeding = new() { RemoveTorrent = 2, MaxSeedingTime = 60 } };
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, Mock.Of<ITorrentClientRegistry>(), new StalledUploadTracker(clock), clock);
+        var torrent = Item();
+        torrent.AddedOn = first - 3600;
+        torrent.ObservedAtUnixSeconds = first;
+        var unavailable = new List<TorrentTracker> { new() { Tier = 0, Status = 5, Url = "https://tracker.example/announce", Msg = "Connection timed out." } };
+        var rejected = new List<TorrentTracker> { new() { Tier = 0, Status = 5, Url = "https://tracker.example/announce", Msg = "Torrent not found." } };
+        Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(first + 60), service.IdleSeedingLimitAt(torrent, unavailable, clock.Now));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.LegacyUpload, "fixture", first, first, 60));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Download, "base", first, first, 60));
+        clock.Now = clock.Now.AddSeconds(20);
+        torrent.ObservedAtUnixSeconds = first + 20;
+        Assert.Null(service.IdleSeedingLimitAt(torrent, rejected, clock.Now));
+        Assert.All(db.TorrentTimers.AsNoTracking().Where(t => t.Kind != PersistedTorrentTimers.Download), row => Assert.Equal(0, row.StartedAtUtc));
+        Assert.Equal(first + 60, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Download).ExpiresAtUtc);
+        clock.Now = clock.Now.AddSeconds(1);
+        torrent.ObservedAtUnixSeconds = first + 21;
+        Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(first + 81), service.IdleSeedingLimitAt(torrent, unavailable, clock.Now));
+    }
+
     private sealed class TestClock : TimeProvider
     {
         public DateTimeOffset Now { get; set; }

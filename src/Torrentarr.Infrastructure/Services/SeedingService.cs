@@ -944,6 +944,13 @@ public class SeedingService : ISeedingService
     private static bool RegistrationLossPrecludesSeeding(TorrentInfo torrent, IReadOnlyList<TorrentTracker>? trackers) =>
         HasVerifiedNoPeerTransfers(torrent) && TrackerRecovery.AllRegistrationsLost(trackers);
 
+    private void FenceRegistrationLossObservation(TorrentInfo torrent, long observedAt)
+    {
+        _stalledUploads.Evict(torrent.ClientInstanceId, torrent.Hash);
+        PersistedTorrentTimers.Forget(_dbContext, torrent, observedAt,
+            PersistedTorrentTimers.Upload, PersistedTorrentTimers.LegacyUpload);
+    }
+
     private bool RemovalLimitsMet(TorrentInfo torrent, CategorySeedingConfig policy, IReadOnlyList<TorrentTracker>? trackers,
         string? stateOverride = null)
     {
@@ -951,9 +958,7 @@ public class SeedingService : ISeedingService
         // A definitive loss of every registration with no peers cannot earn more tracker credit.
         if (RegistrationLossPrecludesSeeding(torrent, trackers))
         {
-            _stalledUploads.ForgetDisconnected(torrent.ClientInstanceId, torrent.Hash);
-            PersistedTorrentTimers.Forget(_dbContext, torrent, _stalledUploads.UtcNow.ToUnixTimeSeconds(),
-                PersistedTorrentTimers.Upload, PersistedTorrentTimers.LegacyUpload);
+            FenceRegistrationLossObservation(torrent, _stalledUploads.UtcNow.ToUnixTimeSeconds());
             return policy.RemoveTorrent is >= 1 and <= 4;
         }
         var ratioMet = policy.MaxUploadRatio > 0 && torrent.Ratio >= policy.MaxUploadRatio;
@@ -1046,7 +1051,11 @@ public class SeedingService : ISeedingService
 
     internal DateTimeOffset? IdleSeedingLimitAt(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers, DateTimeOffset now)
     {
-        if (RegistrationLossPrecludesSeeding(torrent, trackers)) return null;
+        if (RegistrationLossPrecludesSeeding(torrent, trackers))
+        {
+            FenceRegistrationLossObservation(torrent, now.ToUnixTimeSeconds());
+            return null;
+        }
         var policy = GetEffectiveSeedingConfig(torrent, SelectTrackerConfig(GetTrackerList(torrent), trackers));
         if (policy.RemoveTorrent is not (2 or 3 or 4) || policy.MaxSeedingTime <= 0) return null;
         if (_dbContext.Database.IsSqlite())
