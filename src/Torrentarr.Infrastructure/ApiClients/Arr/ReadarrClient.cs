@@ -334,7 +334,7 @@ public class ReadarrBook
 public class ReadarrBookStatistics
 {
     [JsonProperty("bookFileCount")]
-    public int BookFileCount { get; set; }
+    public int? BookFileCount { get; set; }
 
     [JsonProperty("sizeOnDisk")]
     public long SizeOnDisk { get; set; }

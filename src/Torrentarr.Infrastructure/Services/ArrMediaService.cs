@@ -270,7 +270,8 @@ public class ArrMediaService : IArrMediaService
             {
                 case "radarr":
                     var movies = await _dbContext.Movies
-                        .Where(m => m.ArrInstance == instanceName && m.Monitored && m.HasFile && !m.CustomFormatMet)
+                        .Where(m => m.ArrInstance == instanceName && m.Monitored && m.HasFile && !m.CustomFormatMet
+                            && m.CustomFormatScore.HasValue && m.Reason != ArrSyncService.MovieFileMetadataUnavailable)
                         .ToListAsync(cancellationToken);
                     foreach (var movie in movies)
                     {
@@ -310,7 +311,8 @@ public class ArrMediaService : IArrMediaService
 
                 case "lidarr":
                     var albums = await _dbContext.Albums
-                        .Where(a => a.ArrInstance == instanceName && a.Monitored && a.HasFile && !a.CustomFormatMet)
+                        .Where(a => a.ArrInstance == instanceName && a.Monitored && a.HasFile && !a.CustomFormatMet
+                            && a.Reason != SonarrSearchScope.FileMetadataUnavailable)
                         .ToListAsync(cancellationToken);
                     foreach (var album in albums)
                     {
@@ -330,7 +332,8 @@ public class ArrMediaService : IArrMediaService
 
                 case "readarr":
                     var books = await _dbContext.Books
-                        .Where(b => b.ArrInstance == instanceName && b.Monitored && b.HasFile && !b.CustomFormatMet)
+                        .Where(b => b.ArrInstance == instanceName && b.Monitored && b.HasFile && !b.CustomFormatMet
+                            && b.Reason != SonarrSearchScope.FileMetadataUnavailable)
                         .ToListAsync(cancellationToken);
                     foreach (var book in books)
                     {
@@ -411,7 +414,8 @@ public class ArrMediaService : IArrMediaService
 
                     foreach (var album in albums)
                     {
-                        if ((!searchConfig.Unmonitored && album.Monitored != true) || album.Searched)
+                        if (album.Reason == SonarrSearchScope.FileMetadataUnavailable
+                            || (!searchConfig.Unmonitored && album.Monitored != true) || album.Searched)
                         {
                             _logger.LogDebug("Search skipped for {Title} [id={ArrId}, instance={Instance}]: monitored={Monitored}, searched={Searched}", album.Title, album.ArrId, instanceName, album.Monitored, album.Searched);
                             continue;
@@ -440,7 +444,8 @@ public class ArrMediaService : IArrMediaService
 
                     foreach (var book in books)
                     {
-                        if ((!searchConfig.Unmonitored && book.Monitored != true) || book.Searched)
+                        if (book.Reason == SonarrSearchScope.FileMetadataUnavailable
+                            || (!searchConfig.Unmonitored && book.Monitored != true) || book.Searched)
                         {
                             _logger.LogDebug("Search skipped for {Title} [id={ArrId}, instance={Instance}]: monitored={Monitored}, searched={Searched}", book.Title, book.ArrId, instanceName, book.Monitored, book.Searched);
                             continue;
@@ -491,7 +496,8 @@ public class ArrMediaService : IArrMediaService
 
                 foreach (var movie in movies)
                 {
-                    if (movie.Monitored != true || !movie.HasFile || (searchConfig.DoUpgradeSearch ? movie.Upgrade : movie.Searched))
+                    if (movie.Monitored != true || !movie.HasFile || movie.Reason == ArrSyncService.MovieFileMetadataUnavailable
+                        || (searchConfig.DoUpgradeSearch ? movie.Upgrade : movie.Searched))
                     {
                         _logger.LogDebug("Upgrade search skipped for {Title} [id={ArrId}, instance={Instance}]: monitored={Monitored}, hasFile={HasFile}, upgrade={Upgrade}, searched={Searched}", movie.Title, movie.ArrId, instanceName, movie.Monitored, movie.HasFile, movie.Upgrade, movie.Searched);
                         continue;
@@ -526,7 +532,7 @@ public class ArrMediaService : IArrMediaService
 
                 foreach (var album in albums)
                 {
-                    if (album.Monitored != true || !album.HasFile || (searchConfig.DoUpgradeSearch ? album.Upgrade : album.Searched))
+                    if (album.Reason == SonarrSearchScope.FileMetadataUnavailable || album.Monitored != true || !album.HasFile || (searchConfig.DoUpgradeSearch ? album.Upgrade : album.Searched))
                     {
                         _logger.LogDebug("Upgrade search skipped for {Title} [id={ArrId}, instance={Instance}]: monitored={Monitored}, hasFile={HasFile}, upgrade={Upgrade}, searched={Searched}", album.Title, album.ArrId, instanceName, album.Monitored, album.HasFile, album.Upgrade, album.Searched);
                         continue;
@@ -557,7 +563,7 @@ public class ArrMediaService : IArrMediaService
 
                 foreach (var book in books)
                 {
-                    if (book.Monitored != true || !book.HasFile || (searchConfig.DoUpgradeSearch ? book.Upgrade : book.Searched))
+                    if (book.Reason == SonarrSearchScope.FileMetadataUnavailable || book.Monitored != true || !book.HasFile || (searchConfig.DoUpgradeSearch ? book.Upgrade : book.Searched))
                     {
                         _logger.LogDebug("Upgrade search skipped for {Title} [id={ArrId}, instance={Instance}]: monitored={Monitored}, hasFile={HasFile}, upgrade={Upgrade}, searched={Searched}", book.Title, book.ArrId, instanceName, book.Monitored, book.HasFile, book.Upgrade, book.Searched);
                         continue;

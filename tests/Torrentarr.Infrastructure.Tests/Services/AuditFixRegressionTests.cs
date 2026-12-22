@@ -1241,6 +1241,7 @@ public sealed class AuditFixRegressionTests
                             qualityProfileId = a.Explicit,
                             artist = new { id = a.Artist, qualityProfileId = a.Artist == 42 ? Profile : 7 },
                             foreignAlbumId = $"album-{a.Id}",
+                            statistics = new { trackFileCount = 0, percentOfTracks = 0 },
                             title = $"Fixture {a.Id}",
                             monitored = a.Id != 105 || !ExplicitExternalAlbum
                         }));

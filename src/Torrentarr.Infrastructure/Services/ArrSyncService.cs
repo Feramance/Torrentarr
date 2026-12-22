@@ -308,15 +308,20 @@ public class ArrSyncService
             : null;
     }
 
+    internal const string MovieFileMetadataUnavailable = "FileMetadataUnavailable";
+
     private static int InstalledMovieFileId(RadarrMovie movie) => !movie.HasFile ? 0
         : movie.MovieFileId > 0 ? movie.MovieFileId : movie.MovieFile?.Id ?? 0;
+
+    private static bool MatchesInstalledMovieFile(MovieFile? file, RadarrMovie movie, int fileId) =>
+        file?.Id == fileId && (file.MovieId is null or 0 || file.MovieId == movie.Id);
 
     internal static MovieFile? ResolveInstalledMovieFile(RadarrMovie movie, int fileId, IReadOnlyDictionary<int, MovieFile> installedFiles)
     {
         if (!movie.HasFile || fileId <= 0) return null;
         var file = installedFiles.GetValueOrDefault(fileId);
-        if (file?.Id == fileId && (file.MovieId == 0 || file.MovieId == movie.Id)) return file;
-        return movie.MovieFile?.Id == fileId ? movie.MovieFile : null;
+        if (MatchesInstalledMovieFile(file, movie, fileId)) return file;
+        return MatchesInstalledMovieFile(movie.MovieFile, movie, fileId) ? movie.MovieFile : null;
     }
 
     // ── Radarr ──────────────────────────────────────────────────────────────
@@ -354,6 +359,7 @@ public class ArrSyncService
         var apiTmdbIds = new HashSet<int>();
         var added = 0;
         var updated = 0;
+        var unverifiedInstalledMovies = 0;
 
         foreach (var movie in movies)
         {
@@ -365,11 +371,16 @@ public class ArrSyncService
             var file = ResolveInstalledMovieFile(movie, fileId, installedFiles);
             var cfScore = file?.CustomFormatScore;
             var formatNames = GetCustomFormatNames([file?.CustomFormats]);
-            var qualityMet = !movie.HasFile || !(movie.MovieFile?.QualityCutoffNotMet ?? false);
-            var customFormatMet = !movie.HasFile || !(cfScore < minCfScore);
+            var embedded = fileId > 0 && MatchesInstalledMovieFile(movie.MovieFile, movie, fileId) ? movie.MovieFile : null;
+            var cutoffNotMet = file?.QualityCutoffNotMet ?? embedded?.QualityCutoffNotMet;
+            var metadataUnavailable = movie.HasFile && (!cutoffNotMet.HasValue || !cfScore.HasValue);
+            if (metadataUnavailable) unverifiedInstalledMovies++;
+            var qualityMet = !movie.HasFile || cutoffNotMet == false;
+            var customFormatMet = !movie.HasFile || cfScore.HasValue && !(cfScore < minCfScore);
             var isAvailable = MinimumAvailabilityCheck(movie.MinimumAvailability, movie.InCinemas, movie.DigitalRelease, movie.PhysicalRelease, movie.Year, movie.Title, _logger);
-            var reason = DetermineReasonWithAvailability(movie.HasFile, qualityMet, customFormatMet, isAvailable, searchConfig);
-            var searched = DetermineSearched(movie.HasFile, qualityMet, customFormatMet, searchConfig);
+            var reason = metadataUnavailable ? MovieFileMetadataUnavailable
+                : DetermineReasonWithAvailability(movie.HasFile, qualityMet, customFormatMet, isAvailable, searchConfig);
+            var searched = metadataUnavailable || DetermineSearched(movie.HasFile, qualityMet, customFormatMet, searchConfig);
 
             if (dbMovies.TryGetValue(movie.TmdbId, out var existing))
             {
@@ -438,6 +449,16 @@ public class ArrSyncService
         }
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        if (_issues != null && _config.IsOperationCurrent())
+        {
+            var issue = new OperationalIssueReport("arr.sync.movie-file-metadata", "system", "Radarr installed-file information unavailable",
+                "Upgrades for movies with unverified installed-file information are held.",
+                "Check Radarr's movie-file API/database errors. Torrentarr will recheck automatically.", ArrInstance: instanceName, Severity: "warning");
+            if (unverifiedInstalledMovies > 0)
+                await _issues.ReportAsync(issue.WithEvidence($"Installed movies awaiting verified file metadata: {unverifiedInstalledMovies}."), ct);
+            else if (!suspectCatalog)
+                await _issues.ResolveVerifiedAsync(issue, catalogStartedAt, "All current installed movie metadata verified.", ct);
+        }
         if (!suspectCatalog && _issues != null)
             await ReconcileMissingMovieProfileIssuesAsync(instanceName, movies, catalogStartedAt, ct);
         _logger.LogInformation("[{Instance}] ArrSyncService: Radarr {Name} synced {Count} movies - Added: {Added}, Existing checked: {Updated}, Removal candidates: {Deleted}", instanceName, instanceName, movies.Count, added, updated, toDelete.Count);
@@ -622,7 +643,8 @@ public class ArrSyncService
             cursor.Series = previousCursor.Series;
             cursor.Files = previousCursor.Files.Where(pair => !completeInventory || apiIds.Contains(pair.Key)).ToDictionary();
         }
-        var recovery = new SonarrEpisodeMetadataRecovery(client, cursor, _logger, instanceName);
+        var legacyApp = (await client.GetApiInfoAsync(ct)).IsLegacyApp;
+        var recovery = new SonarrEpisodeMetadataRecovery(client, cursor, _logger, instanceName, legacyApp);
         // Schedule the next series first after spending the previous cycle's bounded fallback budget.
         foreach (var (sonarrId, seriesEntity) in entityBySonarrId.OrderBy(pair => pair.Key <= previousCursor.Series && previousCursor.Server == server)
             .ThenBy(pair => pair.Key))
@@ -667,11 +689,11 @@ public class ArrSyncService
 
             var seriesProfileId = seriesProfileById.GetValueOrDefault(sonarrId);
             profileDict.TryGetValue(seriesProfileId, out var seriesProfile);
-            var minCfScore = seriesProfile?.MinCustomFormatScore;
+            var minCfScore = legacyApp ? null : seriesProfile?.MinCustomFormatScore;
             var files = new Dictionary<int, EpisodeFile>();
             var installedIds = episodes.Where(ep => ep.HasFile && ep.EpisodeFileId > 0).Select(ep => ep.EpisodeFileId).ToHashSet();
             foreach (var ep in episodes.Where(ep => ep.HasFile))
-                if (SonarrEpisodeMetadataRecovery.Verified(ep.EpisodeFile, sonarrId, ep.EpisodeFileId))
+                if (recovery.Verified(ep.EpisodeFile, sonarrId, ep.EpisodeFileId))
                     files.TryAdd(ep.EpisodeFileId, ep.EpisodeFile!);
             if (installedIds.Any(id => !files.ContainsKey(id)))
             {
@@ -682,7 +704,7 @@ public class ArrSyncService
                 {
                     var supplemental = await client.GetEpisodeFilesAsync(sonarrId, ct, returnInternalServerError: true);
                     foreach (var file in supplemental)
-                        if (installedIds.Contains(file.Id) && SonarrEpisodeMetadataRecovery.Verified(file, sonarrId, file.Id))
+                        if (installedIds.Contains(file.Id) && recovery.Verified(file, sonarrId, file.Id))
                             files.TryAdd(file.Id, file);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
@@ -703,15 +725,15 @@ public class ArrSyncService
                 var metadataUnavailable = ep.HasFile && file == null;
                 var sameFileAndProfile = previous != null && ep.EpisodeFileId > 0 && previous.EpisodeFileId == ep.EpisodeFileId
                     && previous.QualityProfileId == seriesProfileId;
-                var cfScore = file?.CustomFormatScore;
+                var cfScore = legacyApp ? null : file?.CustomFormatScore;
                 var qualityMet = metadataUnavailable ? sameFileAndProfile && previous!.QualityMet
                     : !ep.HasFile || file!.QualityCutoffNotMet == false;
-                var customFormatMet = metadataUnavailable ? sameFileAndProfile && previous!.CustomFormatMet
-                    : !ep.HasFile || !(cfScore < minCfScore);
+                var customFormatMet = legacyApp || (metadataUnavailable ? sameFileAndProfile && previous!.CustomFormatMet
+                    : !ep.HasFile || !(cfScore < minCfScore));
                 if (metadataUnavailable)
                 {
                     unverifiedInstalledEpisodes++;
-                    if (sameFileAndProfile) cfScore = previous!.CustomFormatScore;
+                    if (!legacyApp && sameFileAndProfile) cfScore = previous!.CustomFormatScore;
                 }
                 var isAvailable = CheckEpisodeAvailability(ep.AirDateUtc, ep.Title ?? "Unknown", _logger);
                 var reason = metadataUnavailable ? SonarrSearchScope.FileMetadataUnavailable
@@ -739,7 +761,7 @@ public class ArrSyncService
                 entity.ArrSeriesId = sonarrId;
                 entity.HasFile = ep.HasFile;
                 entity.CustomFormatScore = cfScore;
-                entity.CustomFormatNames = GetCustomFormatNames([file?.CustomFormats])
+                entity.CustomFormatNames = legacyApp ? null : GetCustomFormatNames([file?.CustomFormats])
                     ?? (metadataUnavailable && sameFileAndProfile ? previous!.CustomFormatNames : null);
                 entity.QualityMet = qualityMet;
                 entity.MinCustomFormatScore = minCfScore;
@@ -775,6 +797,17 @@ public class ArrSyncService
             }
             if (_issues != null)
             {
+                var unsupportedFormats = new OperationalIssueReport("arr.sonarr.custom-formats-unsupported", "system",
+                    "Sonarr v3 does not support custom formats",
+                    "This Sonarr version cannot supply custom-format evidence for searches or minimum-score enforcement.",
+                    "Disable the custom-format settings for this instance or upgrade Sonarr. Quality and missing searches remain available.",
+                    ArrInstance: instanceName, Severity: "warning");
+                if (legacyApp && (searchConfig.CustomFormatUnmetSearch || searchConfig.ForceMinimumCustomFormat))
+                    await _issues.ReportAsync(unsupportedFormats, ct);
+                else
+                    await _issues.ResolveVerifiedAsync(unsupportedFormats, metadataCheckStarted,
+                        "The Sonarr version and current configuration do not require unavailable custom-format support.", ct);
+
                 var issue = new OperationalIssueReport("arr.sync.episode-file-metadata", "system", "Sonarr installed-file information unavailable",
                     "Basic episode inventory is available; upgrades for episodes with unverified installed-file information are held.",
                     "Check Sonarr's episode-file API/database errors. Torrentarr will recheck automatically.", ArrInstance: instanceName, Severity: "warning");
@@ -1111,6 +1144,7 @@ public class ArrSyncService
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
         // Fetch all albums at once
+        var metadataObservedAt = DateTime.UtcNow;
         var albums = await client.GetAlbumsAsync(ct: ct);
         var revision = _config.GetComponentRevision(instanceName);
         var receipts = _lidarrTransitions?.TakeForCatalog(instanceName, revision);
@@ -1132,7 +1166,7 @@ public class ArrSyncService
         var apiForeignIds = new HashSet<string>();
         // Track Lidarr album ID → EF entity for track sync
         var albumEntityByLidarrId = new Dictionary<int, AlbumFilesModel>();
-        var percentOfTracksByArrId = new Dictionary<int, double>();
+        var albumStats = new Dictionary<int, AlbumStatistics?>();
         var albumsAdded = 0;
         var albumsUpdated = 0;
 
@@ -1140,7 +1174,7 @@ public class ArrSyncService
         {
             ct.ThrowIfCancellationRequested();
             apiForeignIds.Add(album.ForeignAlbumId);
-            percentOfTracksByArrId[album.Id] = album.Statistics?.PercentOfTracks ?? 0;
+            albumStats[album.Id] = album.Statistics;
             artistNameById.TryGetValue(album.ArtistId, out var artistName);
             var albumProfileId = album.QualityProfileId
                 ?? (artistProfileById.TryGetValue(album.ArtistId, out var ap) ? ap : 0);
@@ -1156,7 +1190,8 @@ public class ArrSyncService
                 existing.ArrArtistId = album.ArtistId;
                 existing.ArtistTitle = artistName;
                 existing.ArrId = album.Id;
-                existing.HasFile = album.Statistics?.TrackFileCount > 0;
+                if (album.Statistics?.TrackFileCount is { } fileCount)
+                    existing.HasFile = fileCount > 0;
 
                 albumEntityByLidarrId[album.Id] = existing;
                 albumsUpdated++;
@@ -1187,7 +1222,8 @@ public class ArrSyncService
         var albumsToDelete = dbAlbums.Values
             .Where(a => !apiForeignIds.Contains(a.ForeignAlbumId))
             .ToList();
-        if (albumsToDelete.Count > 0 && !ShouldSkipDestructiveDelete(albums.Count, dbAlbums.Count, instanceName, "albums"))
+        var suspectAlbumCatalog = ShouldSkipDestructiveDelete(albums.Count, dbAlbums.Count, instanceName, "albums");
+        if (albumsToDelete.Count > 0 && !suspectAlbumCatalog)
         {
             var deleteIds = albumsToDelete.Select(a => a.EntryId).ToList();
             var orphanedTracks = await _db.Tracks
@@ -1200,6 +1236,8 @@ public class ArrSyncService
         // Save so EF Core assigns EntryId to new album rows
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
+        var unverifiedInstalledAlbums = 0;
+        var artistFiles = new Dictionary<int, ILookup<int, TrackFile>?>();
         // Compute search metadata for each album using bulk track files (one API call per album)
         foreach (var (lidarrAlbumId, albumEntity) in albumEntityByLidarrId)
         {
@@ -1209,38 +1247,60 @@ public class ArrSyncService
             albumEntity.MinCustomFormatScore = minCfScore;
             albumEntity.CustomFormatNames = null;
 
-            var hasAllTracks = percentOfTracksByArrId.GetValueOrDefault(lidarrAlbumId) == 100;
+            var stats = albumStats[lidarrAlbumId];
+            var installedFilesUnverified = false;
+            var hasAllTracks = stats?.PercentOfTracks == 100;
 
-            if (albumEntity.HasFile)
+            if (stats?.TrackFileCount != 0)
             {
                 try
                 {
-                    var trackFiles = await client.GetTrackFilesByAlbumAsync(lidarrAlbumId, ct);
-                    if (trackFiles.Count > 0)
+                    List<TrackFile>? trackFiles;
+                    if (stats?.TrackFileCount == null)
                     {
+                        if (!artistFiles.TryGetValue(albumEntity.ArtistId, out var files))
+                        {
+                            artistFiles[albumEntity.ArtistId] = null;
+                            if (albumEntity.ArtistId <= 0) throw new IOException("Missing Lidarr artist identity.");
+                            var artistInventory = await client.ReadTrackFilesByArtistAsync(albumEntity.ArtistId, ct);
+                            if (artistInventory.Any(file => file == null || file.Id <= 0 || file.AlbumId <= 0
+                                || file.ArtistId > 0 && file.ArtistId != albumEntity.ArtistId)
+                                || artistInventory.Select(file => file.Id).Distinct().Count() != artistInventory.Count)
+                                throw new IOException("Lidarr returned files outside the verified artist inventory.");
+                            artistFiles[albumEntity.ArtistId] = files = artistInventory.ToLookup(file => file.AlbumId);
+                        }
+                        trackFiles = files?[lidarrAlbumId].ToList();
+                    }
+                    else trackFiles = await client.GetTrackFilesByAlbumAsync(lidarrAlbumId, ct);
+
+                    installedFilesUnverified = trackFiles == null
+                        || trackFiles.Any(file => file == null || file.Id <= 0
+                            || file.AlbumId > 0 && file.AlbumId != lidarrAlbumId
+                            || file.ArtistId > 0 && file.ArtistId != albumEntity.ArtistId)
+                        || trackFiles.Count == 0 && stats?.TrackFileCount > 0;
+                    if (!installedFilesUnverified && trackFiles!.Count > 0)
+                    {
+                        albumEntity.HasFile = true;
                         albumEntity.CustomFormatNames = GetCustomFormatNames(trackFiles.Select(file => file.CustomFormats));
                         albumEntity.CustomFormatScore = trackFiles.All(file => file.CustomFormatScore.HasValue)
                             ? (int)(trackFiles.Sum(file => (long)file.CustomFormatScore!.Value) / trackFiles.Count) : null;
-                        albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, trackFiles);
+                        installedFilesUnverified = stats?.PercentOfTracks == null;
+                        if (!installedFilesUnverified)
+                            albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, trackFiles);
                         albumEntity.CustomFormatMet = !(albumEntity.CustomFormatScore < minCfScore);
                     }
-                    else
-                    {
-                        albumEntity.CustomFormatScore = null;
-                        albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, trackFiles);
-                        albumEntity.CustomFormatMet = true;
-                    }
+                    else if (!installedFilesUnverified) albumEntity.HasFile = false;
+                    else albumEntity.CustomFormatScore = null;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     _logger.LogDebug(ex, "ArrSyncService: failed to get track files for album {Id}", lidarrAlbumId);
                     albumEntity.CustomFormatScore = null;
-                    // API errors → treat quality unmet as false (QualityMet = hasAllTracks)
-                    albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, trackFiles: null);
-                    albumEntity.CustomFormatMet = true;
+                    installedFilesUnverified = true;
                 }
             }
-            else
+
+            if (!installedFilesUnverified && !albumEntity.HasFile)
             {
                 albumEntity.CustomFormatScore = null;
                 albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, Array.Empty<TrackFile>());
@@ -1248,7 +1308,8 @@ public class ArrSyncService
             }
 
             var isAvailable = CheckAlbumAvailability(albumEntity.ReleaseDate, albumEntity.Title ?? "Unknown", _logger);
-            albumEntity.Reason = DetermineReasonWithAvailability(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, isAvailable, searchConfig);
+            if (installedFilesUnverified) unverifiedInstalledAlbums++;
+            albumEntity.Reason = installedFilesUnverified ? SonarrSearchScope.FileMetadataUnavailable : DetermineReasonWithAvailability(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, isAvailable, searchConfig);
             var observation = observedProfiles[lidarrAlbumId];
             var acknowledged = trustedAlbumIdentities && observation.Inherited
                 && receipts?.GetValueOrDefault(albumEntity.ArtistId) is { } receipt
@@ -1267,7 +1328,7 @@ public class ArrSyncService
             albumEntity.QualityProfileId = observation.Profile;
             albumEntity.QualityProfileName = profileDict.GetValueOrDefault(observation.Profile)?.Name;
             (albumEntity.Searched, albumEntity.Upgrade) = SyncedSearchFlags(
-                DetermineSearched(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, searchConfig),
+                installedFilesUnverified || DetermineSearched(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, searchConfig),
                 unchanged, previous.Searched, previous.Upgrade);
         }
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
@@ -1330,6 +1391,8 @@ public class ArrSyncService
             else tracksUnchanged++;
         }
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums,
+            !suspectAlbumCatalog && trustedAlbumIdentities, metadataObservedAt, ct);
         _logger.LogInformation("[{Instance}] ArrSyncService: Lidarr {Name} synced - Artists: Added: {ArtistsAdded}, Existing checked: {ArtistsUpdated}, Removal candidates: {ArtistsDeleted} | Albums: Added: {AlbumsAdded}, Existing checked: {AlbumsUpdated}, Removal candidates: {AlbumsDeleted} | Tracks Added: {TracksAdded}, Updated: {TracksUpdated}, Deleted: {TracksDeleted}, Unchanged: {TracksUnchanged}",
             instanceName, instanceName, artistsAdded, artistsUpdated, artistsToDelete.Count, albumsAdded, albumsUpdated, albumsToDelete.Count, tracksAdded, tracksUpdated, removedTracks.Count, tracksUnchanged);
         _logger.LogInformation("Finished updating database for Lidarr instance {Name}", instanceName);
@@ -1462,8 +1525,10 @@ public class ArrSyncService
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
+        var metadataObservedAt = DateTime.UtcNow;
         var books = await client.GetBooksAsync(ct: ct);
 
+        var fileCountByBook = books.ToDictionary(book => book.Id, book => book.Statistics?.BookFileCount);
         var authorNameById = authors.ToDictionary(a => a.Id, a => a.AuthorName);
 
         var dbBooks = await _db.Books
@@ -1496,8 +1561,11 @@ public class ArrSyncService
                 existing.QualityProfileId = bookProfileId;
                 existing.QualityProfileName = profileDict.GetValueOrDefault(bookProfileId)?.Name;
                 existing.ArrId = book.Id;
-                existing.HasFile = hasFile;
-                existing.BookFileId = hasFile ? Math.Max(existing.BookFileId, 1) : 0;
+                if (book.Statistics?.BookFileCount is not null)
+                {
+                    existing.HasFile = hasFile;
+                    existing.BookFileId = hasFile ? Math.Max(existing.BookFileId, 1) : 0;
+                }
 
                 booksUpdated++;
             }
@@ -1526,32 +1594,37 @@ public class ArrSyncService
         var booksToDelete = dbBooks.Values
             .Where(b => !apiForeignIds.Contains(b.ForeignBookId))
             .ToList();
-        if (booksToDelete.Count > 0 && !ShouldSkipDestructiveDelete(books.Count, dbBooks.Count, instanceName, "books"))
+        var suspectBookCatalog = ShouldSkipDestructiveDelete(books.Count, dbBooks.Count, instanceName, "books");
+        if (booksToDelete.Count > 0 && !suspectBookCatalog)
             _db.Books.RemoveRange(booksToDelete);
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
         var allBooks = await _db.Books.Where(b => b.ArrInstance == instanceName).ToListAsync(ct);
 
-        var filesByBookId = new Dictionary<int, List<ReadarrBookFile>>();
+        var filesByBook = new Dictionary<(int AuthorId, int BookId), List<ReadarrBookFile>>();
         var observedAuthors = new HashSet<int>();
-        var authorIdsWithFiles = allBooks
-            .Where(b => b.HasFile && b.ArrAuthorId > 0)
+        var authorsToInspect = allBooks
+            .Where(b => b.ArrAuthorId > 0 && fileCountByBook.TryGetValue(b.ArrId, out var count) && count != 0)
             .Select(b => b.ArrAuthorId)
             .Distinct()
             .ToList();
-        foreach (var authorId in authorIdsWithFiles)
+        foreach (var authorId in authorsToInspect)
         {
             try
             {
                 var files = await client.GetBookFilesByAuthorAsync(authorId, ct);
+                if (files.Any(file => file == null || file.Id <= 0 || file.BookId <= 0
+                    || file.AuthorId > 0 && file.AuthorId != authorId)
+                    || files.Select(file => file.Id).Distinct().Count() != files.Count)
+                    throw new IOException("Readarr returned book files without verified author and book identities.");
                 observedAuthors.Add(authorId);
                 foreach (var file in files)
                 {
-                    if (!filesByBookId.TryGetValue(file.BookId, out var list))
+                    if (!filesByBook.TryGetValue((authorId, file.BookId), out var list))
                     {
                         list = [];
-                        filesByBookId[file.BookId] = list;
+                        filesByBook[(authorId, file.BookId)] = list;
                     }
                     list.Add(file);
                 }
@@ -1562,6 +1635,7 @@ public class ArrSyncService
             }
         }
 
+        var unverifiedInstalledBooks = 0;
         foreach (var bookEntity in allBooks)
         {
             authorProfileById.TryGetValue(bookEntity.ArrAuthorId, out var authorProfileId);
@@ -1570,49 +1644,50 @@ public class ArrSyncService
             bookEntity.MinCustomFormatScore = minCfScore;
             bookEntity.CustomFormatNames = null;
 
-            if (bookEntity.HasFile)
+            var hasBook = fileCountByBook.TryGetValue(bookEntity.ArrId, out var fileCount);
+            filesByBook.TryGetValue((bookEntity.ArrAuthorId, bookEntity.ArrId), out var bookFiles);
+            var hasVerifiedFiles = bookFiles is { Count: > 0 };
+            var authorObserved = observedAuthors.Contains(bookEntity.ArrAuthorId);
+            var installedFilesUnverified = !hasBook
+                || fileCount != 0 && (!authorObserved || fileCount > 0 && !hasVerifiedFiles)
+                || fileCount == 0 && hasVerifiedFiles;
+            if (hasVerifiedFiles)
             {
-                if (filesByBookId.TryGetValue(bookEntity.ArrId, out var bookFiles) && bookFiles.Count > 0)
-                {
-                    // qBitrr uses the first book file's customFormatScore (not an average).
-                    bookEntity.CustomFormatScore = bookFiles[0].CustomFormatScore;
-                    bookEntity.CustomFormatNames = GetCustomFormatNames([bookFiles[0].CustomFormats]);
-                    bookEntity.BookFileId = bookFiles[0].Id > 0 ? bookFiles[0].Id : Math.Max(bookEntity.BookFileId, 1);
-                    bookEntity.QualityMet = !bookFiles.Any(f => f.QualityCutoffNotMet);
-                    bookEntity.CustomFormatMet = !(bookEntity.CustomFormatScore < minCfScore);
-                }
-                else if (observedAuthors.Contains(bookEntity.ArrAuthorId))
-                {
-                    // Stats claimed files but none were returned — treat as missing (qBitrr parity).
-                    bookEntity.HasFile = false;
-                    bookEntity.BookFileId = 0;
-                    bookEntity.CustomFormatScore = null;
-                    bookEntity.QualityMet = true;
-                    bookEntity.CustomFormatMet = true;
-                }
-                else
-                {
-                    bookEntity.CustomFormatScore = null;
-                    bookEntity.CustomFormatMet = true;
-                }
+                bookEntity.HasFile = true;
+                // qBitrr uses the first book file's customFormatScore (not an average).
+                bookEntity.CustomFormatScore = bookFiles![0].CustomFormatScore;
+                bookEntity.CustomFormatNames = GetCustomFormatNames([bookFiles[0].CustomFormats]);
+                bookEntity.BookFileId = bookFiles[0].Id;
+                bookEntity.QualityMet = !bookFiles.Any(f => f.QualityCutoffNotMet);
+                bookEntity.CustomFormatMet = !(bookEntity.CustomFormatScore < minCfScore);
             }
             else
             {
                 bookEntity.CustomFormatScore = null;
-                bookEntity.QualityMet = true;
-                bookEntity.CustomFormatMet = true;
+                if (!installedFilesUnverified)
+                {
+                    bookEntity.HasFile = false;
+                    bookEntity.BookFileId = 0;
+                    bookEntity.QualityMet = true;
+                    bookEntity.CustomFormatMet = true;
+                }
             }
 
             var isAvailable = CheckAlbumAvailability(bookEntity.ReleaseDate, bookEntity.Title ?? "Unknown", _logger);
-            bookEntity.Reason = DetermineReasonWithAvailability(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, isAvailable, searchConfig);
+            if (installedFilesUnverified) unverifiedInstalledBooks++;
+            bookEntity.Reason = installedFilesUnverified ? SonarrSearchScope.FileMetadataUnavailable : DetermineReasonWithAvailability(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, isAvailable, searchConfig);
             var unchanged = previousBooks.TryGetValue(bookEntity.ForeignBookId, out var previous)
                 && previous.Eligibility == (bookEntity.HasFile, bookEntity.Monitored, bookEntity.QualityProfileId, bookEntity.QualityMet, bookEntity.CustomFormatMet, bookEntity.Reason);
             (bookEntity.Searched, bookEntity.Upgrade) = SyncedSearchFlags(
-                DetermineSearched(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, searchConfig),
+                installedFilesUnverified || DetermineSearched(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, searchConfig),
                 unchanged, previous.Searched, previous.Upgrade);
         }
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        var trustedBookIdentities = books.All(book => book.Id > 0 && !string.IsNullOrWhiteSpace(book.ForeignBookId))
+            && books.Select(book => book.Id).Distinct().Count() == books.Count && apiForeignIds.Count == books.Count;
+        await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledBooks,
+            !suspectBookCatalog && trustedBookIdentities, metadataObservedAt, ct);
         _logger.LogInformation("[{Instance}] ArrSyncService: Readarr {Name} synced - Authors: Added: {AuthorsAdded}, Existing checked: {AuthorsUpdated}, Removal candidates: {AuthorsDeleted} | Books: Added: {BooksAdded}, Existing checked: {BooksUpdated}, Removal candidates: {BooksDeleted}",
             instanceName, instanceName, authorsAdded, authorsUpdated, authorsToDelete.Count, booksAdded, booksUpdated, booksToDelete.Count);
         return mappingValid ? inventory.Profiles : null;
@@ -1679,6 +1754,18 @@ public class ArrSyncService
     }
 
     // ── Helper Methods ────────────────────────────────────────────────────────
+
+    private async Task ObserveInstalledFileInventoryAsync(string instance, int unverified, bool complete, DateTime observedAt, CancellationToken ct)
+    {
+        if (_issues == null || !_config.IsOperationCurrent()) return;
+        var issue = new OperationalIssueReport("arr.sync.installed-file-metadata", "system", "Arr installed-file information unavailable",
+            "Arr did not provide consistent file or coverage evidence. Searches for affected items are held.",
+            "Check the Arr installation's file inventory. Torrentarr will recheck automatically.", ArrInstance: instance, Severity: "warning");
+        if (unverified > 0)
+            await _issues.ReportAsync(issue.WithEvidence($"Catalog items awaiting verified inventory: {unverified}."), ct);
+        else if (complete)
+            await _issues.ResolveVerifiedAsync(issue, observedAt, "Current installed-file inventory was verified.", ct);
+    }
 
     private static string DetermineReason(bool hasFile, bool qualityMet, bool customFormatMet, SearchConfig searchConfig)
     {

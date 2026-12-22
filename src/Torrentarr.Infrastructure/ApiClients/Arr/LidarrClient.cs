@@ -384,6 +384,18 @@ public partial class LidarrClient : IArrActivityClient
         return new List<TrackFile>();
     }
 
+    internal async Task<List<TrackFile>> ReadTrackFilesByArtistAsync(int artistId, CancellationToken ct)
+    {
+        var request = new RestRequest("/api/v1/trackfile", Method.Get);
+        AddApiKeyHeader(request);
+        request.AddQueryParameter("artistId", artistId.ToString());
+
+        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
+        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/trackfile");
+        return JsonConvert.DeserializeObject<List<TrackFile>>(response.Content ?? "")
+            ?? throw new IOException("Lidarr did not return an artist file inventory.");
+    }
+
     /// <summary>§6.7: Trigger a full library rescan (RescanArtist command)</summary>
     public async Task<bool> RescanAsync(CancellationToken ct = default)
     {
@@ -484,7 +496,7 @@ public class LidarrAlbum
 public class AlbumStatistics
 {
     [JsonProperty("trackFileCount")]
-    public int TrackFileCount { get; set; }
+    public int? TrackFileCount { get; set; }
 
     [JsonProperty("trackCount")]
     public int TrackCount { get; set; }
@@ -496,7 +508,7 @@ public class AlbumStatistics
     public long SizeOnDisk { get; set; }
 
     [JsonProperty("percentOfTracks")]
-    public double PercentOfTracks { get; set; }
+    public double? PercentOfTracks { get; set; }
 }
 
 public class WantedAlbumResponse

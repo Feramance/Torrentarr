@@ -186,7 +186,7 @@ public partial class ArrImportService
                 if (book["authorId"]?.Value<int?>() is not > 0) return null;
                 profile = await ReadFormatProfileAsync(read, await ReadFormatResourceAsync(read, "author", book["authorId"]!.Value<int>()));
                 installed = await ReadFormatFileListAsync(read, "bookfile", "bookId", id, profile);
-                if (installed.Count == 0 && book["hasFile"]?.Value<bool?>() == true) return null;
+                if (installed.Count == 0 && ReadarrReportsInstalledBook(book)) return null;
                 break;
             default:
                 return null;

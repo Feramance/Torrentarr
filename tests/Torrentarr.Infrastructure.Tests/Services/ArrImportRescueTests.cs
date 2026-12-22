@@ -42,6 +42,12 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     private JArray _commandInventory = [new JObject { ["id"] = 100, ["name"] = "ManualImport", ["status"] = "completed" }];
     private int _movieFileId;
     private int? _installedScore = 1730;
+    private JObject? _fileMediaInfo;
+    private bool? _installedCutoff;
+    private bool? _embeddedCutoff;
+    private int? _fileMovieId = 10;
+    private int? _embeddedMovieId;
+    private string _serverVersion = "4.0.20.3014";
     private bool _batchUnsupported;
     private bool _emptyMovieCatalog;
     private int _movieCatalogStatus = 200;
@@ -158,6 +164,73 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task RadarrMovieMetadataUsesVerifiedFileWithLegacyOrStreamMediaInfo(bool streamMetadata, bool batchUnsupported)
+    {
+        _serverVersion = streamMetadata ? "7.1.2.11103" : "6.4.4.10685";
+        _fileMediaInfo = streamMetadata
+            ? JObject.Parse("""{"resolution":"1920x1080","audioStreams":[{"codec":"AAC","language":"eng"}],"subtitleStreams":[{"language":"eng"}]}""")
+            : JObject.Parse("""{"resolution":"1920x1080","audioCodec":"AAC","audioLanguages":"eng","subtitles":"eng"}""");
+        _batchUnsupported = batchUnsupported;
+        _movieFileId = 6755;
+        _installedCutoff = true;
+        _embeddedCutoff = false;
+        using var client = new RadarrClient(_config.ArrInstances["Radarr-Movies"].URI, "fixture-secret");
+        (await client.GetSystemInfoAsync()).Version.Should().Be(_serverVersion);
+
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Radarr-Movies");
+        var movie = await _db.Movies.AsNoTracking().SingleAsync();
+        movie.MovieFileId.Should().Be(6755);
+        movie.QualityMet.Should().BeFalse("the scoped installed file supersedes the embedded cutoff");
+        movie.CustomFormatScore.Should().Be(1730);
+        movie.CustomFormatNames.Should().Equal("HDR");
+        _fileBatches.Should().ContainSingle().Which.Should().Equal(6755);
+    }
+
+    [Fact]
+    public async Task RadarrMovieMetadataDoesNotUseContradictoryParents()
+    {
+        _movieFileId = 6755;
+        _installedCutoff = _embeddedCutoff = true;
+        _fileMovieId = 11;
+        _embeddedMovieId = 12;
+        var issues = new Mock<IOperationalIssueReporter>();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+        await sync.SyncAsync("Radarr-Movies");
+        var movie = await _db.Movies.AsNoTracking().SingleAsync();
+        movie.MovieFileId.Should().Be(6755);
+        movie.QualityMet.Should().BeFalse("unattributed metadata cannot prove the cutoff is met");
+        movie.CustomFormatScore.Should().BeNull();
+        movie.CustomFormatNames.Should().BeNull();
+        movie.Reason.Should().Be(ArrSyncService.MovieFileMetadataUnavailable);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.movie-file-metadata"), It.IsAny<CancellationToken>()), Times.Once());
+        var arr = _config.ArrInstances["Radarr-Movies"];
+        arr.Search.SearchMissing = true;
+        await _db.Movies.ExecuteUpdateAsync(query => query.SetProperty(row => row.Monitored, true));
+        var executor = new Mock<ISearchExecutor>(MockBehavior.Strict);
+        executor.Setup(item => item.ExecuteSearchesAsync("Radarr-Movies",
+            It.Is<IEnumerable<SearchCandidate>>(items => !items.Any()), It.IsAny<CancellationToken>())).ReturnsAsync(new SearchResult());
+        var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, _db, _config, executor.Object, sync);
+        await media.SearchMissingMediaAsync("movies");
+        arr.Search.DoUpgradeSearch = true;
+        await media.SearchQualityUpgradesAsync("movies");
+        (await media.GetCustomFormatUnmetMediaAsync("movies")).UnmetMedia.Should().BeEmpty();
+
+        _fileMovieId = null; // Earlier/partial compatible resources may omit the parent while the movie links the exact file ID.
+        _installedCutoff = true;
+        await sync.SyncAsync("Radarr-Movies");
+        movie = await _db.Movies.AsNoTracking().SingleAsync();
+        movie.QualityMet.Should().BeFalse();
+        movie.CustomFormatScore.Should().Be(1730);
+        movie.Reason.Should().NotBe(ArrSyncService.MovieFileMetadataUnavailable);
+        issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.movie-file-metadata"), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once());
+    }
+
+    [Theory]
     [InlineData(200, false)]
     [InlineData(200, true)]
     [InlineData(403, false)]
@@ -188,7 +261,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
             await FluentActions.Awaiting(() => sync.SyncAsync(instance)).Should().ThrowAsync<ArrApiException>();
 
         var resolved = _issues.Invocations.Where(i => i.Method.Name == nameof(IOperationalIssueReporter.ResolveVerifiedAsync))
-            .Select(i => (OperationalIssueReport)i.Arguments[0]!).ToList();
+            .Select(i => (OperationalIssueReport)i.Arguments[0]!).Where(report => report.SubjectType == "profile").ToList();
         if (catalogStatus == 200 && !emptyCatalog)
         {
             resolved.Select(r => r.SubjectId).Should().BeEquivalentTo(["11", "12"]);
@@ -931,7 +1004,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                         response = new JObject { ["current"] = "v3" };
                         break;
                     case "/api/v3/system/status":
-                        response = new JObject { ["version"] = "4.0.20.3014" };
+                        response = new JObject { ["version"] = _serverVersion };
                         break;
                     case "/api/v3/series/10":
                         response = new JObject { ["id"] = 10, ["qualityProfileId"] = 2 };
@@ -992,13 +1065,20 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         ["qualityProfileId"] = 2,
         ["movieFileId"] = _movieFileId,
         ["hasFile"] = _movieFileId > 0,
-        ["movieFile"] = new JObject { ["id"] = _movieFileId }
+        ["movieFile"] = new JObject
+        {
+            ["id"] = _movieFileId,
+            ["movieId"] = _embeddedMovieId,
+            ["qualityCutoffNotMet"] = _embeddedCutoff
+        }
     };
 
     private JObject MovieFileEvidence() => new()
     {
         ["id"] = _movieFileId,
-        ["movieId"] = 10,
+        ["movieId"] = _fileMovieId,
+        ["qualityCutoffNotMet"] = _installedCutoff,
+        ["mediaInfo"] = _fileMediaInfo?.DeepClone(),
         ["customFormatScore"] = _installedScore,
         ["customFormats"] = _installedScore.HasValue
             ? new JArray(new JObject { ["id"] = 8, ["name"] = "HDR" }) : null

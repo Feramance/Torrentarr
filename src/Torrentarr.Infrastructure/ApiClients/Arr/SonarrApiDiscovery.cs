@@ -7,7 +7,11 @@ using Newtonsoft.Json.Linq;
 
 namespace Torrentarr.Infrastructure.ApiClients.Arr;
 
-public sealed record SonarrApiInfo(string ApiVersion, SystemInfo SystemInfo);
+public sealed record SonarrApiInfo(string ApiVersion, SystemInfo SystemInfo)
+{
+    internal bool IsLegacyApp => ApiVersion == "v3"
+        && SystemInfo.Version?.StartsWith("3.", StringComparison.Ordinal) == true;
+}
 
 public static class SonarrApiDiscovery
 {

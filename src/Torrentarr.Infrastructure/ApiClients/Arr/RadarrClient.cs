@@ -529,7 +529,7 @@ public class MovieFile
     public int? CustomFormatScore { get; set; }
 
     [JsonProperty("qualityCutoffNotMet")]
-    public bool QualityCutoffNotMet { get; set; }
+    public bool? QualityCutoffNotMet { get; set; }
 
     [JsonProperty("movieId")]
     public int? MovieId { get; set; }

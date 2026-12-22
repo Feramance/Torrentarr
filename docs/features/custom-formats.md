@@ -1,6 +1,6 @@
 ﻿# Custom Formats
 
-Custom formats provide advanced filtering and scoring for media releases in Radarr and Sonarr v3+, allowing you to prioritize specific codecs, release groups, HDR formats, and more. Torrentarr integrates seamlessly with custom formats for automated quality enforcement.
+Custom formats provide advanced filtering and scoring for media releases in compatible Arr versions, allowing you to prioritize specific codecs, release groups, HDR formats, and more. Torrentarr uses the scores reported by the Arr instance for automated quality enforcement.
 
 ---
 
@@ -24,12 +24,12 @@ Custom formats are an advanced Radarr/Sonarr feature that lets you:
 - Supports custom format-based upgrade searches
 
 !!! note "Arr Version Requirements"
-    Custom formats are only available in:
+    Custom-format scoring is supported in:
 
     - Radarr v3+
-    - Sonarr v3+
+    - Sonarr v4+
 
-    Lidarr has limited custom format support (profiles only, not scoring).
+    Lidarr custom-format scoring depends on the installed version and the evidence returned by its API. Sonarr v3 and stock Readarr do not provide custom-format scores; Torrentarr does not substitute zero for unsupported or unavailable scores.
 
 ---
 

@@ -656,6 +656,30 @@ public partial class ArrImportService
         return result;
     }
 
+    private static async Task<JToken> ReadLidarrTrackFileAsync(Func<string, Task<JToken>> read, int fileId, int artistId, int albumId)
+    {
+        JToken detail;
+        try { detail = await read($"trackfile/{fileId}"); }
+        catch (ArrApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.InternalServerError)
+        {
+            // Lidarr's detail endpoint also reads audio tags; the ID-filtered list returns the scored resource without that extra read.
+            if (await read($"trackfile?trackFileIds={fileId}") is JArray { Count: 1 } files
+                && files[0] is JObject file && file["id"]?.Value<int?>() == fileId
+                && file["artistId"]?.Value<int?>() == artistId && file["albumId"]?.Value<int?>() == albumId)
+                return file;
+            throw new IOException("Lidarr did not verify the installed track file and its album.");
+        }
+        if (detail is not JObject || detail["id"]?.Value<int?>() != fileId
+            || detail["artistId"]?.Value<int?>() is int reportedArtist && reportedArtist != artistId
+            || detail["albumId"]?.Value<int?>() is int reportedAlbum && reportedAlbum != albumId)
+            throw new IOException("Lidarr did not verify the installed track file and its album.");
+        return detail;
+    }
+
+    private static bool ReadarrReportsInstalledBook(JToken book) =>
+        book["hasFile"]?.Value<bool?>() == true
+        || book["statistics"] is JObject statistics && statistics["bookFileCount"]?.Value<int?>() is > 0;
+
     private static async Task<JObject?> PrepareImportTargetAsync(string type, JObject candidate, ImportPlanFile decision,
         bool enforceMinimum, Func<string, Task<JToken>> read, CancellationToken ct)
     {
@@ -698,12 +722,19 @@ public partial class ArrImportService
             if (type == "readarr")
             {
                 bookFiles = await read($"bookfile?bookId={id}") as JArray ?? throw new IOException("Missing current book files.");
-                if (bookFiles.Count == 0 && hasFile == true) throw new IOException("Book inventory is incomplete.");
+                if (bookFiles.Count == 0 && ReadarrReportsInstalledBook(current)) throw new IOException("Book inventory is incomplete.");
             }
             if (type != "readarr" && fileId == null) throw new IOException("Missing current file identity.");
             if (hasFile == true && fileId == 0) throw new IOException("Current file inventory is inconsistent.");
             JArray existingFiles;
-            try { existingFiles = bookFiles ?? (fileId > 0 ? new JArray(await read($"{childName}file/{fileId}")) : new JArray()); }
+            try
+            {
+                existingFiles = bookFiles ?? (fileId > 0
+                    ? new JArray(type == "lidarr" && candidate["album"]?["id"]?.Value<int?>() is > 0 and var albumId
+                        ? await ReadLidarrTrackFileAsync(read, fileId.Value, parentId.Value, albumId)
+                        : await read($"{childName}file/{fileId}"))
+                    : new JArray());
+            }
             catch (ArrApiException ex) when (type == "sonarr" && ex.StatusCode == System.Net.HttpStatusCode.InternalServerError)
             {
                 decision.Reason = SonarrInstalledFileUnavailable;
@@ -712,7 +743,9 @@ public partial class ArrImportService
             foreach (var existing in existingFiles)
             {
                 if (existing is not JObject || existing["id"]?.Value<int?>() is not > 0
-                    || type != "readarr" && existing["id"]?.Value<int?>() != fileId) throw new IOException("Missing current file metadata.");
+                    || type != "readarr" && existing["id"]?.Value<int?>() != fileId
+                    || type == "readarr" && (existing["bookId"]?.Value<int?>() is int bookOwner && bookOwner != id
+                        || existing["authorId"]?.Value<int?>() is int authorOwner && authorOwner != parentId)) throw new IOException("Missing current file metadata.");
                 fileIds.Add(existing["id"]!.Value<int>());
                 existingScores.Add(CustomFormatScore(existing, profile));
             }

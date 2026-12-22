@@ -391,29 +391,35 @@ public partial class SonarrClient : IArrActivityClient
 
     public async Task<List<EpisodeFile>> GetEpisodeFilesAsync(int seriesId, CancellationToken ct = default, bool returnInternalServerError = false)
     {
-        var request = await CreateRequestAsync("episodefile", Method.Get, ct);
+        var info = await GetApiInfoAsync(ct);
+        var request = new RestRequest($"api/{info.ApiVersion}/episodefile", Method.Get);
         AddApiKeyHeader(request);
         request.AddQueryParameter("seriesId", seriesId.ToString());
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct, returnInternalServerError);
         if (returnInternalServerError) ArrClientResponse.EnsureSuccess(response, "GET Sonarr episode files");
-        return ReadEpisodeFileRows(response);
+        return ReadEpisodeFileRows(response, info.IsLegacyApp);
     }
 
     internal async Task<List<EpisodeFile>> GetEpisodeFilesByIdsAsync(int[] ids, CancellationToken ct)
     {
-        var request = await CreateRequestAsync("episodefile", Method.Get, ct);
+        var info = await GetApiInfoAsync(ct);
+        var request = new RestRequest($"api/{info.ApiVersion}/episodefile", Method.Get);
         AddApiKeyHeader(request);
-        foreach (var id in ids)
-            request.AddQueryParameter("episodeFileIds", id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        var values = ids.Select(id => id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        if (info.IsLegacyApp)
+            request.AddQueryParameter("episodeFileIds", string.Join(",", values));
+        else
+            foreach (var value in values)
+                request.AddQueryParameter("episodeFileIds", value);
         // Isolation already retries a failing batch by splitting it. Never replay a physical GET here.
         var response = await WorkerHistory.ExecuteAsync(request, () => _client.ExecuteAsync(request, ct), ct: ct);
         ct.ThrowIfCancellationRequested();
         ArrClientResponse.EnsureSuccess(response, "GET Sonarr episode files by ID");
-        return ReadEpisodeFileRows(response);
+        return ReadEpisodeFileRows(response, info.IsLegacyApp);
     }
 
-    private static List<EpisodeFile> ReadEpisodeFileRows(RestResponse response)
+    private static List<EpisodeFile> ReadEpisodeFileRows(RestResponse response, bool legacyApp)
     {
         if (!response.IsSuccessful || string.IsNullOrWhiteSpace(response.Content)) return [];
         var rows = JArray.Parse(response.Content);
@@ -430,9 +436,9 @@ public partial class SonarrClient : IArrActivityClient
                 || row["quality"] is not JObject wrapper || wrapper["quality"] is not JObject quality
                 || quality["id"]?.Type != JTokenType.Integer
                 || row["qualityCutoffNotMet"]?.Type != JTokenType.Boolean
-                || row["customFormatScore"]?.Type != JTokenType.Integer
-                || row["customFormats"] is not JArray formats
-                || formats.Any(format => format is not JObject item || item["name"]?.Type != JTokenType.String))
+                || (!legacyApp && (row["customFormatScore"]?.Type != JTokenType.Integer
+                    || row["customFormats"] is not JArray formats
+                    || formats.Any(format => format is not JObject item || item["name"]?.Type != JTokenType.String))))
                 continue;
             try
             {
@@ -459,9 +465,12 @@ public partial class SonarrClient : IArrActivityClient
         return response.IsSuccessful;
     }
 
+    internal Task<SonarrApiInfo> GetApiInfoAsync(CancellationToken ct)
+        => SonarrApiDiscovery.ResolveAsync(_baseUrl, _apiKey, _skipTlsVerify, ct);
+
     private async Task<RestRequest> CreateRequestAsync(string path, Method method, CancellationToken ct)
     {
-        var info = await SonarrApiDiscovery.ResolveAsync(_baseUrl, _apiKey, _skipTlsVerify, ct);
+        var info = await GetApiInfoAsync(ct);
         // Sonarr v5 accepts multiple download IDs for a manual-import preview.
         if (info.ApiVersion == "v5" && path.StartsWith("manualimport?", StringComparison.Ordinal))
             path = path.Replace("?downloadId=", "?downloadIds=", StringComparison.Ordinal)

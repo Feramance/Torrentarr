@@ -8,6 +8,8 @@ Sonarr v3, v4, and v5 are supported. Torrentarr discovers each instance's API au
 
 The v5 integration handles multi-episode queue entries, updated queue-removal parameters, and episode-file inclusion. Existing configuration and database formats remain unchanged. Discovery failures stop the operation rather than guessing an API version.
 
+Sonarr v3 provides installed-file quality information but does not support custom formats. Missing and quality-based searches remain available; custom-format settings require a compatible Sonarr version. Torrentarr accepts supported older and newer file metadata responses, holding decisions that require evidence the server cannot provide. An HTTP 500 from Sonarr itself cannot be repaired by changing the client API format: check Sonarr's logs and use a Sonarr version compatible with its database. Avoid downgrading an instance with a database already written by a newer version.
+
 ---
 
 ## Quick Start

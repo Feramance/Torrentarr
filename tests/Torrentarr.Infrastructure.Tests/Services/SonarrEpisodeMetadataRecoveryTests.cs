@@ -59,6 +59,60 @@ public class SonarrEpisodeMetadataRecoveryTests
             It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
     }
 
+    [Theory]
+    [InlineData(3, false, false)]
+    [InlineData(3, true, true)]
+    [InlineData(4, false, false)]
+    [InlineData(4, true, false)]
+    [InlineData(5, false, false)]
+    [InlineData(5, true, false)]
+    public async Task UsesVersionedFileContractWithoutInventingCustomFormatScore(int major, bool useFallback, bool requireCustomFormats)
+    {
+        await using var api = new SonarrFixture(1, 2)
+        {
+            AppMajor = major,
+            FullExpansion = !useFallback,
+            ExpandedFails = useFallback,
+            Healed = true,
+            QualityUnmet = true
+        };
+        await using var db = await OpenDb();
+        var (sync, config, issues) = Sync(api, db);
+        config.Search.CustomFormatUnmetSearch = requireCustomFormats;
+        config.Search.QualityUnmetSearch = true;
+
+        await sync.SyncAsync("Sonarr");
+
+        var episodes = await db.Episodes.AsNoTracking().ToListAsync();
+        episodes.Where(ep => ep.HasFile).Should().HaveCount(2).And.OnlyContain(ep =>
+            ep.CustomFormatScore == (major == 3 ? (int?)null : 23)
+            && !ep.QualityMet && ep.Reason == "Quality");
+        SonarrSearchScope.Candidates(episodes, config.Search, DateTime.UtcNow)
+            .Select(c => c.Reason).Should().BeEquivalentTo(["Missing", "Quality", "Quality"]);
+        api.BatchRequests.Count.Should().Be(useFallback ? 1 : 0);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.episode-file-metadata"),
+            It.IsAny<CancellationToken>()), Times.Never());
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sonarr.custom-formats-unsupported"),
+            It.IsAny<CancellationToken>()), requireCustomFormats ? Times.Once() : Times.Never());
+
+        if (!requireCustomFormats) return;
+        // A prior modern Sonarr run may have left CF data before migration back to v3.
+        foreach (var episode in db.Episodes.Local.Where(ep => ep.HasFile))
+        {
+            episode.CustomFormatScore = 23;
+            episode.CustomFormatNames = ["Old format"];
+        }
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        config.Search.CustomFormatUnmetSearch = false;
+        api.AllBroken = true;
+        await sync.SyncAsync("Sonarr");
+        (await db.Episodes.AsNoTracking().Where(ep => ep.HasFile).ToListAsync()).Should().OnlyContain(ep =>
+            ep.CustomFormatScore == null && ep.CustomFormatNames == null && ep.Reason == SonarrSearchScope.FileMetadataUnavailable);
+        issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sonarr.custom-formats-unsupported"),
+            It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once());
+    }
+
     [Fact]
     public async Task AllBrokenFilesBoundExtraGetsAndRotateAcrossSeriesAndFileIds()
     {
@@ -118,8 +172,12 @@ public class SonarrEpisodeMetadataRecoveryTests
         private volatile bool _stopping;
         public string Url { get; }
         public bool ExpandedFails { get; init; }
+        public bool FullExpansion { get; init; }
+        public bool QualityUnmet { get; init; }
+        public int AppMajor { get; init; } = 4;
+        private string ApiVersion => AppMajor == 5 ? "v5" : "v3";
         public string? Malformed { get; init; }
-        public bool AllBroken { get; init; }
+        public bool AllBroken { get; set; }
         public volatile bool Healed;
         public int BulkRequests;
         public ConcurrentQueue<int[]> BatchRequests { get; } = new();
@@ -154,16 +212,18 @@ public class SonarrEpisodeMetadataRecoveryTests
         private (int Status, string Json) Read(string path, HttpListenerRequest request)
         {
             if (request.HttpMethod != "GET") return (405, "{}");
-            if (path == "/api") return (200, """{"current":"v3"}""");
-            if (path.EndsWith("/system/status", StringComparison.Ordinal)) return (200, """{"version":"4.0.20.3014"}""");
+            if (path == "/api") return AppMajor == 3 ? (404, "{}") : (200, JsonSerializer.Serialize(new { current = ApiVersion }));
+            if (!path.StartsWith($"/api/{ApiVersion}/", StringComparison.Ordinal)) return (404, "{}");
+            if (path.EndsWith("/system/status", StringComparison.Ordinal)) return (200, JsonSerializer.Serialize(new { version = $"{AppMajor}.0.0.1" }));
             if (path.EndsWith("/qualityprofile", StringComparison.Ordinal)) return (200, """[{"id":1,"name":"Fixture","minCustomFormatScore":10}]""");
             if (path.EndsWith("/series", StringComparison.Ordinal))
                 return (200, JsonSerializer.Serialize(Enumerable.Range(1, _seriesCount)
                     .Select(id => new { id, tvdbId = id, qualityProfileId = 1, title = "Fixture", monitored = true })));
             if (path.EndsWith("/episode", StringComparison.Ordinal) && int.TryParse(request.QueryString["seriesId"], out var series))
             {
-                var expanded = request.QueryString["includeEpisodeFile"] == "true";
-                if (expanded && ExpandedFails) return (500, "{}");
+                var expanded = AppMajor == 5 ? request.QueryString["includeSubresources"] == "episodeFile"
+                    : request.QueryString["includeEpisodeFile"] == "true";
+                if (AppMajor != 3 && expanded && ExpandedFails) return (500, "{}");
                 var items = new JArray();
                 for (var i = 1; i <= _installedPerSeries + 1; i++)
                 {
@@ -182,7 +242,7 @@ public class SonarrEpisodeMetadataRecoveryTests
                     if (hasFile)
                     {
                         row["episodeFileId"] = id;
-                        if (expanded) row["episodeFile"] = new JObject { ["id"] = id }; // HTTP 200 yet incomplete expansion.
+                        if (AppMajor != 3 && expanded) row["episodeFile"] = FullExpansion ? File(id) : new JObject { ["id"] = id };
                     }
                     items.Add(row);
                 }
@@ -190,25 +250,21 @@ public class SonarrEpisodeMetadataRecoveryTests
             }
             if (path.EndsWith("/episodefile", StringComparison.Ordinal))
             {
-                var ids = request.QueryString.GetValues("episodeFileIds")?.Select(int.Parse).ToArray();
+                var rawIds = request.QueryString.GetValues("episodeFileIds");
+                if (AppMajor == 3 && rawIds is { Length: > 1 }) return (400, "{}");
+                var ids = (AppMajor == 3 ? rawIds?.Single().Split(',') : rawIds)?.Select(int.Parse).ToArray();
                 if (ids == null)
                 {
                     Interlocked.Increment(ref BulkRequests);
+                    if (AppMajor == 3 && FullExpansion && !AllBroken && int.TryParse(request.QueryString["seriesId"], out var bulkSeries))
+                        return (200, new JArray(Enumerable.Range(1, _installedPerSeries).Select(i => File(bulkSeries * 100 + i))).ToString());
                     return (500, "{}");
                 }
                 BatchRequests.Enqueue(ids);
                 if (AllBroken || !Healed && Malformed == null && ids.Contains(102)) return (500, "{}");
                 var rows = new JArray(ids.Select(id =>
                 {
-                    var row = new JObject
-                    {
-                        ["id"] = id,
-                        ["seriesId"] = id / 100,
-                        ["quality"] = new JObject { ["quality"] = new JObject { ["id"] = 1 } },
-                        ["qualityCutoffNotMet"] = false,
-                        ["customFormatScore"] = Healed ? 23 : 42,
-                        ["customFormats"] = new JArray()
-                    };
+                    var row = File(id);
                     if (!Healed && id == 102)
                         switch (Malformed)
                         {
@@ -224,6 +280,26 @@ public class SonarrEpisodeMetadataRecoveryTests
                 return (200, rows.ToString());
             }
             return (404, "{}");
+        }
+
+        private JObject File(int id)
+        {
+            var row = new JObject
+            {
+                ["id"] = id,
+                ["seriesId"] = id / 100,
+                ["quality"] = new JObject { ["quality"] = new JObject { ["id"] = 1 } },
+                ["qualityCutoffNotMet"] = QualityUnmet,
+                ["mediaInfo"] = AppMajor == 5
+                    ? JObject.Parse("""{"audioStreams":[],"subtitleStreams":[{"language":"und"}]}""")
+                    : JObject.Parse("""{"audioLanguages":"und","subtitles":"und"}""")
+            };
+            if (AppMajor != 3)
+            {
+                row["customFormatScore"] = Healed ? 23 : 42;
+                row["customFormats"] = new JArray();
+            }
+            return row;
         }
 
         public async ValueTask DisposeAsync()

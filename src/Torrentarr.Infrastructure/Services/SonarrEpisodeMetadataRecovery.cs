@@ -7,7 +7,7 @@ using Torrentarr.Infrastructure.ApiClients.Arr;
 namespace Torrentarr.Infrastructure.Services;
 
 /// <summary>One catalog cycle's bounded, read-only fallback for installed Sonarr files.</summary>
-internal sealed class SonarrEpisodeMetadataRecovery(SonarrClient client, SonarrEpisodeMetadataRecovery.Cursor cursor, ILogger logger, string instance)
+internal sealed class SonarrEpisodeMetadataRecovery(SonarrClient client, SonarrEpisodeMetadataRecovery.Cursor cursor, ILogger logger, string instance, bool legacyApp)
 {
     // Large healthy batches take one read; the cursor rotates even when a bad batch exhausts the split budget.
     internal const int RequestLimit = 15;
@@ -21,10 +21,11 @@ internal sealed class SonarrEpisodeMetadataRecovery(SonarrClient client, SonarrE
         public Dictionary<int, int> Files { get; set; } = [];
     }
 
-    internal static bool Verified(EpisodeFile? file, int series, int id)
+    internal bool Verified(EpisodeFile? file, int series, int id)
         => id > 0 && file?.Id == id && file.SeriesId == series && file.Quality?.QualityDefinition?.Id is > 0
-            && file.QualityCutoffNotMet.HasValue && file.CustomFormatScore.HasValue
-            && file.CustomFormats is { } formats && formats.All(format => !string.IsNullOrWhiteSpace(format?.Name));
+            && file.QualityCutoffNotMet.HasValue
+            && (legacyApp || (file.CustomFormatScore.HasValue
+                && file.CustomFormats is { } formats && formats.All(format => !string.IsNullOrWhiteSpace(format?.Name))));
 
     internal async Task FillAsync(int series, IEnumerable<int> missing, Dictionary<int, EpisodeFile> files, CancellationToken ct)
     {

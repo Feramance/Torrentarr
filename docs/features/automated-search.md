@@ -613,7 +613,7 @@ Search for media that hasn't met custom format score requirements.
 
 **What are custom formats?**
 
-Radarr/Sonarr v3+ feature for advanced filtering:
+Radarr v3+ and Sonarr v4+ feature for advanced filtering:
 
 - Proper/Repack releases
 - Scene vs P2P

@@ -696,8 +696,13 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         if (accepted) _posts.Single()["files"]![0]!["movieId"]!.Value<int>().Should().Be(10);
     }
 
-    [Fact]
-    public async Task LidarrComparesTracksIndividuallyAndUsesItsAlbumReleaseContract()
+    [Theory]
+    [InlineData("detail", true)]
+    [InlineData("detail-wrong-artist", false)]
+    [InlineData("fallback-weighted", true)]
+    [InlineData("fallback-wrong-album", false)]
+    [InlineData("fallback-no-score", false)]
+    public async Task LidarrComparesTracksIndividuallyAndUsesItsAlbumReleaseContract(string scheme, bool accepted)
     {
         _config.ArrInstances["Arr"].Type = "lidarr";
         _resources["artist/10"] = new JObject { ["id"] = 10, ["qualityProfileId"] = 1 };
@@ -712,7 +717,25 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             _resources[$"track?trackIds={id}"] = new JArray(new JObject { ["id"] = id, ["artistId"] = 10, ["albumId"] = 20, ["trackFileId"] = 100 + id });
             _resources[$"trackfile/{100 + id}"] = new JObject { ["id"] = 100 + id, ["customFormatScore"] = id == 1 ? 900 : 1100 };
         }
+        if (scheme == "detail-wrong-artist") _resources["trackfile/101"]["artistId"] = 11;
+        if (scheme.StartsWith("fallback-", StringComparison.Ordinal))
+        {
+            _failedGetRoute = "trackfile/101";
+            var fallback = new JObject
+            {
+                ["id"] = 101,
+                ["artistId"] = 10,
+                ["albumId"] = scheme == "fallback-wrong-album" ? 21 : 20,
+                ["mediaInfo"] = new JObject { ["audioChannels"] = 2m, ["audioBits"] = "24", ["audioSampleRate"] = "48" },
+                ["quality"] = new JObject { ["quality"] = new JObject { ["id"] = 4, ["name"] = "FLAC" } }
+            };
+            if (scheme != "fallback-no-score") fallback["customFormats"] = new JArray(new JObject { ["id"] = 7 });
+            _resources["trackfile?trackFileIds=101"] = new JArray(fallback);
+        }
         await Service().TriggerImportAsync(_torrent, "media");
+        if (scheme.StartsWith("fallback-", StringComparison.Ordinal)) _reads.Should().Contain("trackfile?trackFileIds=101");
+        else _reads.Should().NotContain("trackfile?trackFileIds=101");
+        if (!accepted) { _posts.Should().BeEmpty(); return; }
         var payload = (JObject)((JArray)_posts.Single()["files"]!).Single();
         payload["trackIds"]!.Values<int>().Should().Equal(1);
         payload["albumId"]!.Value<int>().Should().Be(20);
@@ -747,20 +770,34 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         _posts.Should().BeEmpty();
     }
 
-    [Fact]
-    public async Task ReadarrUsesSingularBookAndEditionAndHoldsUnscoredReplacements()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReadarrUsesSingularBookAndEditionAndHoldsUnscoredReplacements(bool audiobook)
     {
         _config.ArrInstances["Arr"].Type = "readarr";
-        var candidate = AddEpisode("book.epub", [1], null);
+        var candidate = AddEpisode(audiobook ? "book.m4b" : "book.epub", [1], null);
         candidate.Remove("series"); candidate.Remove("episodes");
         candidate["author"] = new JObject { ["id"] = 10 };
         candidate["book"] = new JObject { ["id"] = 1 }; candidate["foreignEditionId"] = "edition";
         _resources["author/10"] = new JObject { ["id"] = 10, ["qualityProfileId"] = 1 };
-        _resources["book/1"] = new JObject { ["id"] = 1, ["authorId"] = 10 };
-        _resources["bookfile?bookId=1"] = new JArray(new JObject { ["id"] = 100 });
+        var statistics = new JObject { ["bookFileCount"] = 1 };
+        _resources["book/1"] = new JObject { ["id"] = 1, ["authorId"] = 10, ["statistics"] = statistics };
+        _resources["bookfile?bookId=1"] = new JArray(new JObject
+        {
+            ["id"] = 100,
+            ["bookId"] = 1,
+            ["authorId"] = 10,
+            ["mediaInfo"] = audiobook ? new JObject { ["audioChannels"] = 2m, ["audioCodec"] = "AAC" } : JValue.CreateNull()
+        });
         await Service().TriggerImportAsync(_torrent, "media");
         _posts.Should().BeEmpty();
         _resources["bookfile?bookId=1"] = new JArray();
+        Advance();
+        (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeFalse();
+        _posts.Should().BeEmpty();
+        if (audiobook) statistics["bookFileCount"] = 0;
+        else _resources["book/1"]["statistics"] = JValue.CreateNull();
         Advance();
         (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
         var payload = _posts.Single()["files"]![0]!;
@@ -1779,7 +1816,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             try
             {
                 var route = context.Request.Url!.AbsolutePath.Split('/', 4).Last();
-                _reads.Enqueue(route);
+                _reads.Enqueue(route == "trackfile" ? route + context.Request.Url.Query : route);
                 JToken response;
                 if ((route == _failedGetRoute || route == _failedAdditionalGetRoute) && context.Request.HttpMethod == "GET")
                 {
