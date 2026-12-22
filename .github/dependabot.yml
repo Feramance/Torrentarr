@@ -9,6 +9,22 @@ updates:
   directory: /
   schedule:
     interval: weekly
+  # App targets .NET 10; keep the platform packages on its servicing line.
+  ignore:
+  - dependency-name: Microsoft.AspNetCore.*
+    versions: ['[11.0.0-0,)']
+  - dependency-name: Microsoft.Bcl.Cryptography
+    versions: ['[11.0.0-0,)']
+  - dependency-name: Microsoft.EntityFrameworkCore*
+    versions: ['[11.0.0-0,)']
+  - dependency-name: Microsoft.Extensions.*
+    versions: ['[11.0.0-0,)']
+  - dependency-name: Serilog.AspNetCore
+    versions: ['[11.0.0-0,)']
+  - dependency-name: Serilog.Extensions.Hosting
+    versions: ['[11.0.0-0,)']
+  - dependency-name: System.Text.Json
+    versions: ['[11.0.0-0,)']
 
 - package-ecosystem: npm
   directory: /webui
@@ -19,3 +35,6 @@ updates:
   directory: /
   schedule:
     interval: weekly
+  ignore:
+  - dependency-name: dotnet/*
+    versions: ['>= 11.0']

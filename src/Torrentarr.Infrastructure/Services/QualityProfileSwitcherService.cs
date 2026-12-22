@@ -173,14 +173,43 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             var catalogRebased = false;
             try
             {
-                if (original.CurrentValue.HasValue && binding.CurrentValue?.StartsWith(server, StringComparison.Ordinal) != true)
+                var legacyPrepare = ids != null && original.CurrentValue.HasValue && string.IsNullOrEmpty(binding.CurrentValue);
+                if (original.CurrentValue.HasValue && !legacyPrepare && binding.CurrentValue?.StartsWith(server, StringComparison.Ordinal) != true)
                     throw new InvalidOperationException("Saved profile intent has no verified Arr endpoint or belongs to a different endpoint; manual reconciliation required.");
                 var (profile, media) = await read(id);
                 var observed = profile ?? throw new IOException("Current Arr profile is unknown.");
                 if (string.IsNullOrWhiteSpace(media)) throw new IOException("Arr media identity is unknown.");
                 var verifiedBinding = server + media;
-                if (original.CurrentValue.HasValue && binding.CurrentValue != verifiedBinding)
+                if (original.CurrentValue.HasValue && !legacyPrepare && binding.CurrentValue != verifiedBinding)
                     throw new InvalidOperationException("Saved profile intent belongs to different Arr media; manual reconciliation required.");
+                if (legacyPrepare)
+                {
+                    ValidateCatalogMedia(row, media);
+                    available ??= await profiles(ct);
+                    var main = available.SingleOrDefault(p => p.Id == original.CurrentValue);
+                    if (main == null || !config.Search.QualityProfileMappings.TryGetValue(main.Name, out var targetName))
+                        throw new InvalidOperationException("Legacy profile intent does not match a configured main profile.");
+                    var target = available.SingleOrDefault(p => p.Name.Equals(targetName, StringComparison.OrdinalIgnoreCase))
+                        ?? throw new IOException("Configured temporary quality profile is absent.");
+                    // A fresh missing search may establish a new intent from current policy; it must not guess a prior restoration.
+                    if (target.Id == main.Id || (observed != main.Id && (observed != temporary.CurrentValue || observed != target.Id
+                        || config.Search.QualityProfileMappings.Count(pair => pair.Value.Equals(target.Name, StringComparison.OrdinalIgnoreCase)) != 1
+                        || config.Search.QualityProfileMappings.ContainsKey(target.Name))))
+                        throw new InvalidOperationException("Legacy profile intent cannot be reconciled with the current profile mapping; manual reconciliation required.");
+                    binding.CurrentValue = verifiedBinding;
+                    temporary.CurrentValue = target.Id;
+                    switchedAt.CurrentValue = DateTime.UtcNow;
+                    await db.SaveChangesWithRetryAsync(logger, restartCoordinator, cancellationToken: ct);
+                    await WorkerHistory.RecordAsync(new()
+                    {
+                        Type = "temp-profile",
+                        SubjectType = "profile",
+                        SubjectId = id.ToString(),
+                        Outcome = "completed",
+                        Summary = "Reconciled legacy temporary profile using current configuration",
+                        Details = System.Text.Json.JsonSerializer.Serialize(new { operation = "reconcile", mainProfileId = main.Id, temporaryProfileId = target.Id })
+                    });
+                }
                 logger.LogTrace("Profile decision: observed={Observed}; original={Original}; temporary={Temporary}; lastSwitch={LastSwitch:O}; restoreBefore={Cutoff:O}; retryLimit={RetryLimit}",
                     observed, original.CurrentValue, temporary.CurrentValue, switchedAt.CurrentValue, cutoff, config.Search.ProfileSwitchRetryAttempts);
                 if (original.CurrentValue.HasValue)
@@ -221,15 +250,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                 }
                 else if (ids != null)
                 {
-                    var catalogMediaId = row switch
-                    {
-                        MoviesFilesModel movie => (int?)movie.TmdbId,
-                        SeriesFilesModel series => series.TvdbId,
-                        _ => null
-                    };
-                    if (catalogMediaId.HasValue && (catalogMediaId.Value <= 0
-                        || media != catalogMediaId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)))
-                        throw new IOException("Arr media identity does not match the catalog; refresh the catalog before preparing a temporary profile.");
+                    ValidateCatalogMedia(row, media);
 
                     available ??= await profiles(ct);
                     var currentName = available.FirstOrDefault(p => p.Id == observed)?.Name
@@ -278,6 +299,19 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         if (ok && issues != null) await issues.ResolveAsync(Issue(instance, ids == null ? "restore" : "prepare", ids == null ? "" : string.Join(",", ids.Order())), ct);
         if (missingNames.Count > 0) await RefreshProfileNamesAsync<T>(instance, missingNames, available, profiles, ct);
         return ok;
+    }
+
+    private static void ValidateCatalogMedia(object row, string media)
+    {
+        var catalogMediaId = row switch
+        {
+            MoviesFilesModel movie => (int?)movie.TmdbId,
+            SeriesFilesModel series => series.TvdbId,
+            _ => null
+        };
+        if (catalogMediaId.HasValue && (catalogMediaId.Value <= 0
+            || media != catalogMediaId.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+            throw new IOException("Arr media identity does not match the catalog; refresh the catalog before preparing a temporary profile.");
     }
 
     private async Task RefreshProfileNamesAsync<T>(string instance, List<(int ProfileId, int EntryId)> missingNames,

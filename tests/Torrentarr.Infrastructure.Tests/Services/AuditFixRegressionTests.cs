@@ -48,11 +48,15 @@ public sealed class AuditFixRegressionTests
     }
 
     [Theory]
-    [InlineData("radarr")]
-    [InlineData("sonarr")]
-    [InlineData("lidarr")]
-    [InlineData("readarr")]
-    public async Task ProfileIntentSurvivesRestart_AndConflictingManualProfileIsPreserved(string type)
+    [InlineData("radarr", false)]
+    [InlineData("sonarr", false)]
+    [InlineData("lidarr", false)]
+    [InlineData("readarr", false)]
+    [InlineData("radarr", true)]
+    [InlineData("sonarr", true)]
+    [InlineData("lidarr", true)]
+    [InlineData("readarr", true)]
+    public async Task ProfileIntentSurvivesRestart_AndConflictingManualProfileIsPreserved(string type, bool legacy)
     {
         using var stub = new ArrStub(type);
         var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options;
@@ -72,9 +76,16 @@ public sealed class AuditFixRegressionTests
         db.Entry(row).Property("OriginalProfileId").CurrentValue.Should().Be(7, "the remote profile wins over stale catalog data");
         stub.Profile.Should().Be(99); stub.Puts.Should().Be(1);
         // A new switcher/context owner must use durable intent rather than replacing the original.
+        if (legacy)
+        {
+            db.Entry(row).Property("ProfileRecoveryBinding").CurrentValue = null;
+            await db.SaveChangesAsync();
+        }
         await using var restartedDb = new TorrentarrDbContext(options);
         (await new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, restartedDb, new()).SwitchToTempProfilesAsync("Arr", cfg, candidates)).Should().BeTrue();
         stub.Puts.Should().Be(1);
+        // Observe the newly bound recovery record before the original context attempts restoration.
+        await db.Entry(row).ReloadAsync();
         stub.Profile = 11;
         (await switcher.SwitchToTempProfilesAsync("Arr", cfg, candidates)).Should().BeFalse();
         await switcher.ForceResetAllTempProfilesAsync("Arr", cfg);
@@ -502,6 +513,64 @@ public sealed class AuditFixRegressionTests
         movie.QualityProfileName.Should().Be(namesAvailable ? "Any" : null);
         movie.Searched.Should().BeTrue();
         movie.Upgrade.Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("already temp", 99, 99, true, 0)]
+    [InlineData("main", 7, 99, true, 1)]
+    [InlineData("changed mapping", 7, 66, true, 1)]
+    [InlineData("old temp", 99, 66, false, 0)]
+    [InlineData("manual edit", 11, 99, false, 0)]
+    [InlineData("ambiguous reverse", 99, 99, false, 0)]
+    [InlineData("different media", 99, 99, false, 0)]
+    [InlineData("different endpoint", 99, 99, false, 0)]
+    public async Task LegacyProfilePreparationUsesOnlyCurrentConfiguredPolicy(string scenario, int observed, int target, bool prepared, int puts)
+    {
+        using var stub = new ArrStub("radarr")
+        {
+            Profile = observed,
+            ProfilesResponse = """[{"id":7,"name":"HD"},{"id":99,"name":"Any"},{"id":66,"name":"SD"},{"id":11,"name":"Other"}]"""
+        };
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        var cfg = Config("radarr", stub.Url);
+        cfg.Search.QualityProfileMappings["HD"] = target == 66 ? "SD" : "Any";
+        if (scenario == "ambiguous reverse") cfg.Search.QualityProfileMappings["Other"] = "Any";
+        if (scenario == "different media") stub.MediaOverride = 777;
+        var oldBinding = scenario == "different endpoint" ? "radarr:other-endpoint:42" : null;
+        await using (var before = new TorrentarrDbContext(options))
+        {
+            await before.Database.EnsureCreatedAsync();
+            before.Movies.Add(new()
+            {
+                ArrId = 42,
+                TmdbId = 42,
+                ArrInstance = "Arr",
+                OriginalProfileId = 7,
+                CurrentProfileId = 99,
+                QualityProfileId = observed,
+                LastProfileSwitchTime = DateTime.UtcNow.AddDays(-1),
+                ProfileRecoveryBinding = oldBinding
+            });
+            await before.SaveChangesAsync();
+        }
+        await using var db = new TorrentarrDbContext(options);
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        (await service.SwitchToTempProfilesAsync("Arr", cfg, [new SearchCandidate { ArrId = 42, Reason = "Missing" }])).Should().Be(prepared);
+        stub.Puts.Should().Be(puts);
+        stub.Profile.Should().Be(prepared ? target : observed);
+        var row = await db.Movies.AsNoTracking().SingleAsync();
+        row.OriginalProfileId.Should().Be(7);
+        row.CurrentProfileId.Should().Be(prepared ? target : 99);
+        row.ProfileRecoveryBinding.Should().Be(prepared ? QualityProfileSwitcherService.BindingPrefix(cfg) + "42" : oldBinding);
+        if (prepared)
+        {
+            await service.ForceResetAllTempProfilesAsync("Arr", cfg);
+            stub.Profile.Should().Be(7);
+            stub.Puts.Should().Be(puts + 1);
+            (await db.Movies.AsNoTracking().SingleAsync()).OriginalProfileId.Should().BeNull();
+        }
     }
 
     [Theory]
