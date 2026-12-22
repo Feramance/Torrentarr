@@ -114,7 +114,59 @@ public sealed class PersistedTorrentTimerTests
         PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Upload, "idle", 100, 100, 60);
         PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.LegacyUpload, "idle", 110, 110, 60);
         PersistedTorrentTimers.Forget(db, torrent, 105, PersistedTorrentTimers.Upload, PersistedTorrentTimers.LegacyUpload);
-        Assert.Equal(PersistedTorrentTimers.LegacyUpload, Assert.Single(db.TorrentTimers).Kind);
+        Assert.Equal(PersistedTorrentTimers.LegacyUpload, Assert.Single(db.TorrentTimers.Where(t => t.StartedAtUtc > 0)).Kind);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task InvalidationFencesDelayedObservationsAcrossReopen(bool prune, bool missing)
+    {
+        using var fixture = new Fixture();
+        var torrent = Item();
+        using (var first = fixture.Open())
+        {
+            Assert.NotNull(PersistedTorrentTimers.Observe(first, torrent, PersistedTorrentTimers.Upload, "idle", 100, 100, 60));
+            if (prune)
+            {
+                torrent.State = "uploading";
+                torrent.NumLeechs = 1;
+                await PersistedTorrentTimers.ForgetMissingAsync(first, torrent.ClientInstanceId, null,
+                    missing ? [] : [torrent], 120, default);
+            }
+            else
+                PersistedTorrentTimers.Forget(first, torrent, 120, PersistedTorrentTimers.Upload);
+        }
+
+        using var reopened = fixture.Open();
+        Assert.Null(PersistedTorrentTimers.Observe(reopened, torrent, PersistedTorrentTimers.Upload, "idle", 119, 100, 60));
+        Assert.Null(PersistedTorrentTimers.Observe(reopened, torrent, PersistedTorrentTimers.Upload, "idle", 120, 100, 60));
+        var fresh = PersistedTorrentTimers.Observe(reopened, torrent, PersistedTorrentTimers.Upload, "idle", 121, 100, 60)!;
+        Assert.Equal((121L, 181L), (fresh.StartedAtUtc, fresh.ExpiresAtUtc));
+        PersistedTorrentTimers.Forget(reopened, torrent, 120, PersistedTorrentTimers.Upload);
+        var later = PersistedTorrentTimers.Observe(reopened, torrent, PersistedTorrentTimers.Upload, "idle", 130, 130, 60)!;
+        Assert.Equal((121L, 181L), (later.StartedAtUtc, later.ExpiresAtUtc));
+    }
+
+    [Fact]
+    public async Task ActiveIdentityKeepsInvalidationFenceBeyondFreshnessWindow()
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var torrent = Item();
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Upload, "idle", 100, 100, 60));
+        PersistedTorrentTimers.Forget(db, torrent, 120, PersistedTorrentTimers.Upload);
+
+        torrent.NumLeechs = 1;
+        await PersistedTorrentTimers.ForgetMissingAsync(db, torrent.ClientInstanceId, null, [torrent], 1000, default);
+        var marker = Assert.Single(db.TorrentTimers.AsNoTracking());
+        Assert.Equal((0L, 0L, 1000L), (marker.StartedAtUtc, marker.ExpiresAtUtc, marker.ObservedAtUtc));
+        Assert.Null(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Upload, "idle", 999, 100, 60));
+
+        torrent.NumLeechs = 0;
+        var fresh = PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Upload, "idle", 1001, 100, 60)!;
+        Assert.Equal((1001L, 1061L), (fresh.StartedAtUtc, fresh.ExpiresAtUtc));
     }
 
     [Fact]
@@ -135,6 +187,11 @@ public sealed class PersistedTorrentTimerTests
         Assert.Equal(110, db.TorrentTimers.Single(t => t.Client == "SECOND").StartedAtUtc);
 
         await PersistedTorrentTimers.ForgetMissingAsync(db, torrent.ClientInstanceId, null, [], 150, default);
+        Assert.Equal("SECOND", Assert.Single(db.TorrentTimers.Where(t => t.StartedAtUtc > 0)).Client);
+        var freshnessWindow = 2L * TorrentScanInterval.AllowedSeconds.Max();
+        await PersistedTorrentTimers.ForgetMissingAsync(db, torrent.ClientInstanceId, null, [], 150 + freshnessWindow, default);
+        Assert.Contains(db.TorrentTimers, t => t.Client == "ONE" && t.AddedOn == torrent.AddedOn && t.StartedAtUtc == 0);
+        await PersistedTorrentTimers.ForgetMissingAsync(db, torrent.ClientInstanceId, null, [], 151 + freshnessWindow, default);
         Assert.Equal("SECOND", Assert.Single(db.TorrentTimers).Client);
     }
 
@@ -264,7 +321,8 @@ public sealed class PersistedTorrentTimerTests
             await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, [interrupted], start + 30, default);
         else
             Assert.False(await service.SeedingLimitsMetAsync(interrupted));
-        Assert.DoesNotContain(db.TorrentTimers.AsNoTracking(), t => t.Kind == PersistedTorrentTimers.LegacyUpload);
+        var marker = db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.LegacyUpload);
+        Assert.Equal((0L, 0L, start + 30), (marker.StartedAtUtc, marker.ExpiresAtUtc, marker.ObservedAtUtc));
 
         clock.Now = DateTimeOffset.FromUnixTimeSeconds(start + 65);
         Assert.False(await service.SeedingLimitsMetAsync(Observation(65)));

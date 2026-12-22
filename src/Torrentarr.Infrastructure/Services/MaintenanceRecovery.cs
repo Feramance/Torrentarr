@@ -32,6 +32,7 @@ public sealed class RecoveryIncident
 internal sealed class RegistrationObservation
 {
     public long AddedOn { get; set; }
+    public string? EndpointBinding { get; set; }
     public string TrackerKey { get; set; } = "";
     public DateTimeOffset FirstRejected { get; set; }
     public DateTimeOffset LastRejected { get; set; }
@@ -58,27 +59,35 @@ public static class MaintenanceRecovery
     internal static RegistrationObservation ReadRegistration(TorrentarrDbContext db, TorrentInfo torrent)
     {
         var state = MaintenancePersistence.Read<RegistrationObservation>(db, RegistrationKey(torrent));
-        return state.AddedOn == torrent.AddedOn ? state : new();
+        return RegistrationIdentityMatches(state, torrent) ? state : new();
     }
+
+    private static bool RegistrationIdentityMatches(RegistrationObservation state, TorrentInfo torrent)
+        => torrent.AddedOn > 0 && !string.IsNullOrEmpty(torrent.EndpointBinding)
+            && state.AddedOn == torrent.AddedOn && state.EndpointBinding == torrent.EndpointBinding;
 
     internal static async Task ObserveRegistrationAsync(TorrentarrDbContext db, TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers,
         UnregisteredMaintenanceConfig config, DateTimeOffset now, CancellationToken ct)
     {
+        if (torrent.AddedOn <= 0 || string.IsNullOrEmpty(torrent.EndpointBinding)) return;
         var key = RegistrationKey(torrent);
-        var state = ReadRegistration(db, torrent);
+        var prior = MaintenancePersistence.Read<RegistrationObservation>(db, key);
+        if (now < prior.LastRejected) return;
+        var sameIdentity = RegistrationIdentityMatches(prior, torrent);
+        var state = sameIdentity ? prior : new();
         var healthy = HealthyTracker(trackers);
         var rejected = healthy ? [] : trackers.Where(t => MatchesUnregistered(t, config))
             .Select(RegistrationTrackerKey).Order(StringComparer.Ordinal).ToArray();
         if (rejected.Length == 0)
         {
-            if (state.TrackerKey.Length > 0 && (healthy || now - state.LastRejected > TimeSpan.FromMinutes(6) || trackers.Any(t => t.Tier >= 0
-                && RegistrationTrackerKey(t) == state.TrackerKey && !string.IsNullOrWhiteSpace(t.Msg))))
+            if (prior.TrackerKey.Length > 0 && (!sameIdentity || healthy || now - prior.LastRejected > TimeSpan.FromMinutes(6) || trackers.Any(t => t.Tier >= 0
+                && RegistrationTrackerKey(t) == prior.TrackerKey && !string.IsNullOrWhiteSpace(t.Msg))))
                 await MaintenancePersistence.DeleteAsync(db, key, ct);
             return;
         }
         if (now <= state.LastRejected) return;
         if (!rejected.Contains(state.TrackerKey) || now - state.LastRejected > TimeSpan.FromMinutes(6))
-            state = new() { AddedOn = torrent.AddedOn, TrackerKey = rejected[0], FirstRejected = now };
+            state = new() { AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding, TrackerKey = rejected[0], FirstRejected = now };
         state.LastRejected = now;
         MaintenancePersistence.Write(db, key, state);
     }

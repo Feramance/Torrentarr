@@ -49,25 +49,29 @@ internal static class PersistedTorrentTimers
                 && t.AddedOn == torrent.AddedOn && t.Kind == kind);
             var existing = query.SingleOrDefault();
             if (existing != null && (existing.ObservedAtUtc > observedAt
-                || existing.ObservedAtUtc == observedAt && existing.Category == category && existing.Evidence == evidence
+                || existing.ObservedAtUtc == observedAt && (existing.StartedAtUtc == 0
+                    || existing.Category == category && existing.Evidence == evidence
                     && existing.StartedAtUtc >= resetBefore && existing.StartedAtUtc <= observedAt
-                    && existing.ExpiresAtUtc == existing.StartedAtUtc + duration)) return existing;
+                    && existing.ExpiresAtUtc == existing.StartedAtUtc + duration))) return existing;
             db.Database.ExecuteSqlInterpolated($"""
                 INSERT INTO torrentarr_timers (Client, Hash, AddedOn, Kind, Category, Evidence, ObservedAtUtc, StartedAtUtc, ExpiresAtUtc)
                 VALUES ({client}, {hash}, {torrent.AddedOn}, {kind}, {category}, {evidence}, {observedAt}, {start}, {expires})
                 ON CONFLICT (Client, Hash, AddedOn, Kind) DO UPDATE SET
-                    StartedAtUtc = CASE WHEN Category = excluded.Category AND Evidence = excluded.Evidence
+                    StartedAtUtc = CASE WHEN StartedAtUtc = 0 THEN excluded.ObservedAtUtc
+                        WHEN Category = excluded.Category AND Evidence = excluded.Evidence
                         AND StartedAtUtc >= {resetBefore} AND StartedAtUtc <= excluded.ObservedAtUtc
                         THEN StartedAtUtc ELSE excluded.StartedAtUtc END,
-                    ExpiresAtUtc = CASE WHEN Category = excluded.Category AND Evidence = excluded.Evidence
+                    ExpiresAtUtc = CASE WHEN StartedAtUtc = 0 THEN excluded.ObservedAtUtc + {duration}
+                        WHEN Category = excluded.Category AND Evidence = excluded.Evidence
                         AND StartedAtUtc >= {resetBefore} AND StartedAtUtc <= excluded.ObservedAtUtc
                         THEN StartedAtUtc + {duration} ELSE excluded.ExpiresAtUtc END,
                     Category = excluded.Category, Evidence = excluded.Evidence, ObservedAtUtc = excluded.ObservedAtUtc
-                WHERE excluded.ObservedAtUtc >= ObservedAtUtc
+                WHERE excluded.ObservedAtUtc > ObservedAtUtc
+                    OR (excluded.ObservedAtUtc = ObservedAtUtc AND StartedAtUtc > 0)
                 """);
             return query.SingleOrDefault();
         });
-        return row != null && row.ObservedAtUtc == observedAt && row.Evidence == evidence && row.Category == category
+        return row != null && row.StartedAtUtc > 0 && row.ObservedAtUtc == observedAt && row.Evidence == evidence && row.Category == category
             ? row : null;
     }
 
@@ -77,10 +81,13 @@ internal static class PersistedTorrentTimers
         var client = torrent.ClientInstanceId.ToUpperInvariant();
         var hash = torrent.Hash.ToUpperInvariant();
         var query = db.TorrentTimers.Where(t => t.Client == client && t.Hash == hash && t.AddedOn == torrent.AddedOn
-            && t.ObservedAtUtc <= observedAt);
+            && (t.ObservedAtUtc < observedAt || t.ObservedAtUtc == observedAt && t.StartedAtUtc > 0));
         if (kinds.Length != 0) query = query.Where(t => kinds.Contains(t.Kind));
-        // Most observations have no matching timer. Do not acquire SQLite's writer lock for a no-op.
-        WithShortTimeout(db, () => query.Any() ? query.ExecuteDelete() : 0);
+        // Keep the invalidation timestamp so an older in-flight observation cannot recreate a cleared timer.
+        // Never-observed timers remain a no-op and do not acquire SQLite's writer lock.
+        WithShortTimeout(db, () => query.Any() ? query.ExecuteUpdate(update => update
+            .SetProperty(t => t.ObservedAtUtc, observedAt).SetProperty(t => t.StartedAtUtc, 0)
+            .SetProperty(t => t.ExpiresAtUtc, 0).SetProperty(t => t.Evidence, "")) : 0);
     }
 
     internal static async Task ForgetMissingAsync(TorrentarrDbContext db, string clientId, string? category,
@@ -110,8 +117,18 @@ internal static class PersistedTorrentTimers
                         _ => false
                     }).ToArray();
                 foreach (var t in expired)
-                    await query.Where(r => r.Hash == t.Hash && r.AddedOn == t.AddedOn && r.Kind == t.Kind
-                        && r.ObservedAtUtc == t.ObservedAtUtc).ExecuteDeleteAsync(token);
+                {
+                    var current = query.Where(r => r.Hash == t.Hash && r.AddedOn == t.AddedOn && r.Kind == t.Kind);
+                    var present = active.ContainsKey((t.Hash, t.AddedOn));
+                    // A concurrently stored but older observation must still be invalidated.
+                    await current.Where(r => r.StartedAtUtc > 0 || present && r.ObservedAtUtc < observedAt)
+                        .ExecuteUpdateAsync(update => update.SetProperty(r => r.ObservedAtUtc, observedAt)
+                            .SetProperty(r => r.StartedAtUtc, 0).SetProperty(r => r.ExpiresAtUtc, 0)
+                            .SetProperty(r => r.Evidence, ""), token);
+                    // Prune only absent identities whose pre-invalidation observations are outside every supported freshness window.
+                    if (!present && t.StartedAtUtc == 0 && observedAt - t.ObservedAtUtc > 2L * TorrentScanInterval.AllowedSeconds.Max())
+                        await current.Where(r => r.StartedAtUtc == 0 && r.ObservedAtUtc == t.ObservedAtUtc).ExecuteDeleteAsync(token);
+                }
                 return expired.Length;
             }, ct);
         }

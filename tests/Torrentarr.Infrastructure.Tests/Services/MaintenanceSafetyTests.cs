@@ -966,7 +966,14 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("one", "fake"));
         _client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => JsonConvert.DeserializeObject<List<TorrentInfo>>(JsonConvert.SerializeObject(_torrents))!);
+            .ReturnsAsync(() =>
+            {
+                var originals = _torrents.ToArray();
+                var snapshot = JsonConvert.DeserializeObject<List<TorrentInfo>>(JsonConvert.SerializeObject(originals))!;
+                for (var index = 0; index < snapshot.Count; index++)
+                    snapshot[index].EndpointBinding = originals[index].EndpointBinding;
+                return snapshot;
+            });
         _client.Setup(c => c.GetTorrentFilesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync((string hash, CancellationToken _) => _files.GetValueOrDefault(hash) ?? []);
         _client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
@@ -1273,6 +1280,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         string message = "unregistered torrent")
     {
         var maintenance = ClientConfig.Maintenance;
+        torrent.EndpointBinding ??= "fixture-endpoint";
         maintenance.ErrorRecovery.SustainedFailureMinutes = 2;
         var trackers = new List<TorrentTracker> { new() { Url = url, Status = 4, Msg = message } };
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
@@ -2876,6 +2884,91 @@ public sealed class MaintenanceSafetyTests : IDisposable
         MaintenanceRecovery.RegistrationConfirmed(state, maintenance.ErrorRecovery, now).Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData("endpoint-a", "endpoint-b")]
+    [InlineData(null, "endpoint-b")]
+    public async Task RegistrationEvidenceRestartsWhenEndpointChanges(string? originalEndpoint, string currentEndpoint)
+    {
+        var torrent = AddTorrent();
+        torrent.EndpointBinding = originalEndpoint;
+        var maintenance = ClientConfig.Maintenance;
+        var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" } };
+        var first = DateTimeOffset.UtcNow.AddMinutes(-3);
+        var second = first.AddMinutes(2);
+        maintenance.ErrorRecovery.SustainedFailureMinutes = 2;
+        if (originalEndpoint == null)
+        {
+            // Existing pre-migration records did not bind evidence to an endpoint.
+            MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "tracker-registration"),
+                new RegistrationObservation
+                {
+                    AddedOn = torrent.AddedOn,
+                    TrackerKey = MaintenanceRecovery.RegistrationTrackerKey(trackers[0]),
+                    FirstRejected = first,
+                    LastRejected = second
+                });
+            MaintenanceRecovery.RegistrationConfirmed(MaintenanceRecovery.ReadRegistration(_db, torrent), maintenance.ErrorRecovery, second).Should().BeFalse();
+        }
+        else
+        {
+            await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, trackers, maintenance.Unregistered, first, default);
+            await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, trackers, maintenance.Unregistered, second, default);
+            MaintenanceRecovery.RegistrationConfirmed(MaintenanceRecovery.ReadRegistration(_db, torrent), maintenance.ErrorRecovery, second).Should().BeTrue();
+        }
+
+        torrent.EndpointBinding = currentEndpoint;
+        var fresh = second.AddSeconds(1);
+        MaintenanceRecovery.RegistrationConfirmed(MaintenanceRecovery.ReadRegistration(_db, torrent), maintenance.ErrorRecovery, fresh).Should().BeFalse();
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, trackers, maintenance.Unregistered, fresh, default);
+        var state = MaintenanceRecovery.ReadRegistration(_db, torrent);
+        state.FirstRejected.Should().Be(fresh);
+        MaintenanceRecovery.RegistrationConfirmed(state, maintenance.ErrorRecovery, fresh).Should().BeFalse();
+
+        // Only fresh matching-endpoint observations can accumulate evidence.
+        var later = fresh.AddMinutes(2);
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, trackers, maintenance.Unregistered, later, default);
+        MaintenanceRecovery.RegistrationConfirmed(MaintenanceRecovery.ReadRegistration(_db, torrent), maintenance.ErrorRecovery, later).Should().BeTrue();
+    }
+
+    [Fact]
+    public async Task RegistrationEvidenceDoesNotSurviveObservationOnDifferentEndpoint()
+    {
+        var torrent = AddTorrent();
+        torrent.EndpointBinding = "endpoint-a";
+        var maintenance = ClientConfig.Maintenance;
+        maintenance.ErrorRecovery.SustainedFailureMinutes = 2;
+        var rejected = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" } };
+        var first = DateTimeOffset.UtcNow.AddMinutes(-3);
+        var second = first.AddMinutes(2);
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, rejected, maintenance.Unregistered, first, default);
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, rejected, maintenance.Unregistered, second, default);
+        torrent.EndpointBinding = "endpoint-b";
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, [new() { Url = "https://tracker.example/announce", Status = 2 }],
+            maintenance.Unregistered, second.AddSeconds(1), default);
+        torrent.EndpointBinding = "endpoint-a";
+        MaintenanceRecovery.RegistrationConfirmed(MaintenanceRecovery.ReadRegistration(_db, torrent), maintenance.ErrorRecovery, second.AddSeconds(2))
+            .Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RegistrationEvidenceRequiresKnownIdentity(bool missingEpoch)
+    {
+        var torrent = AddTorrent();
+        torrent.EndpointBinding = missingEpoch ? "endpoint-a" : null;
+        if (missingEpoch) torrent.AddedOn = 0;
+        var maintenance = ClientConfig.Maintenance;
+        maintenance.ErrorRecovery.SustainedFailureMinutes = 2;
+        var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" } };
+        var first = DateTimeOffset.UtcNow.AddMinutes(-3);
+        var later = first.AddMinutes(2);
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, trackers, maintenance.Unregistered, first, default);
+        await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrent, trackers, maintenance.Unregistered, later, default);
+        MaintenanceRecovery.ReadRegistration(_db, torrent).TrackerKey.Should().BeEmpty();
+        MaintenanceRecovery.RegistrationConfirmed(MaintenanceRecovery.ReadRegistration(_db, torrent), maintenance.ErrorRecovery, later).Should().BeFalse();
+    }
+
     [Fact]
     public async Task SharedContent_RemovesOnlyTorrentRecord()
     {
@@ -3954,6 +4047,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     public async Task RecoveryInspection_TracksRegistrationWithoutStartingAFileRecheck()
     {
         var torrent = AddTorrent();
+        torrent.EndpointBinding = "fixture-endpoint";
         ClientConfig.Maintenance.Unregistered.Enabled = true;
         var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" } };
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => trackers);
