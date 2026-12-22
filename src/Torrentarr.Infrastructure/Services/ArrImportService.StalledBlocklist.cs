@@ -23,6 +23,16 @@ public partial class ArrImportService
     private static string StalledQueueKey(TorrentInfo torrent) =>
         MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "stalled-queue");
 
+    internal static bool CanDeferStalledQueueIssue(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        var key = StalledQueueKey(torrent);
+        var raw = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
+        if (raw == null) return true;
+        var action = JsonConvert.DeserializeObject<StalledQueueAction>(raw);
+        return action is { InFlightRow: null } && (action.Stage == "done" || action.Stage == "prepared"
+            && action.ContentPath != null && action.QueueEvidence != null && action.ConfirmedRows is not { Length: > 0 });
+    }
+
     public Task PrepareStalledBlocklistAsync(TorrentInfo torrent, string category, CancellationToken ct = default) =>
         PrepareQueueBlocklistAsync(torrent, category, requireStall: true, ct);
 
@@ -48,7 +58,7 @@ public partial class ArrImportService
 
             using var queue = OpenParkingQueue(arr, allowSeriesFallback: true);
             var (rows, current, otherRows) = await ReadOwnedQueueAsync(queue, torrent, removed: false, ct);
-            VerifyQueueBlocklistState(torrent, arr, current!, requireStall);
+            if (!VerifyQueueBlocklistState(torrent, arr, current!, requireStall)) return;
             var endpoint = ParkingClientIdentity(_config.GetTorrentClient(torrent.ClientInstanceId)!);
             if (rows.Length == 0)
             {
@@ -110,9 +120,9 @@ public partial class ArrImportService
             while (true)
             {
                 var (rows, current, _) = await ReadOwnedQueueAsync(queue, torrent, removed, ct);
-                if (!removed) VerifyQueueBlocklistState(torrent, arr, current!, action.RequireStall);
                 if (action.InFlightRow.HasValue)
                     throw new IOException("An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.");
+                if (!removed && !VerifyQueueBlocklistState(torrent, arr, current!, action.RequireStall)) return;
                 var confirmed = action.ConfirmedRows ?? [];
                 if (rows.Any(row => !action.QueueEvidence.TryGetValue(row.Id, out var savedRow)
                         || !MatchesQueueRowEvidence(row, savedRow) || confirmed.Contains(row.Id))
@@ -453,7 +463,7 @@ public partial class ArrImportService
         return routes;
     }
 
-    private void VerifyQueueBlocklistState(TorrentInfo expected, ArrInstanceConfig arr, TorrentInfo current, bool requireStall)
+    private bool VerifyQueueBlocklistState(TorrentInfo expected, ArrInstanceConfig arr, TorrentInfo current, bool requireStall)
     {
         if (!CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current))
             throw new IOException("The torrent moved outside the verified Arr category.");
@@ -461,9 +471,14 @@ public partial class ArrImportService
         var scanInterval = _config.GetTorrentClient(expected.ClientInstanceId)?.TorrentScanIntervalSeconds ?? 30;
         var (stalledDelay, _) = TorrentProcessor.ResolveStalledSettings(_config, current, arr);
         if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current, pause)
-            || requireStall && (!FreeSpacePauseGuard.StallObservationIsCurrent(expected, pause, scanInterval, stalledDelay)
-                || !TorrentProcessor.HasExplicitStalledState(current) && !TorrentProcessor.AvailabilityIndicatesStall(current, arr)))
-            throw new IOException("The torrent recovered or was paused for free space.");
+            || requireStall && !FreeSpacePauseGuard.StallObservationIsCurrent(expected, pause, scanInterval, stalledDelay))
+        {
+            _logger.LogDebug("Queue blocklisting deferred by free-space protection for {Client}/{Hash}", current.ClientInstanceId, current.Hash);
+            return false;
+        }
+        if (requireStall && !TorrentProcessor.HasExplicitStalledState(current) && !TorrentProcessor.AvailabilityIndicatesStall(current, arr))
+            throw new IOException("The torrent recovered before blocklisting.");
+        return true;
     }
 
     internal static async Task RecordStalledDeletionAsync(TorrentarrDbContext db, TorrentInfo torrent,

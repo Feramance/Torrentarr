@@ -1438,12 +1438,6 @@ public partial class TorrentProcessor : ITorrentProcessor
             await Block(change.Reason, decision: change);
             return false;
         }
-        if (requireObservation && (torrent.ObservedAtUnixSeconds <= 0 || torrent.Downloaded != current.Downloaded
-            || torrent.AmountLeft != current.AmountLeft))
-        {
-            await Block("Download evidence changed or is missing. Wait for a fresh stall evaluation.");
-            return false;
-        }
         current.ClientInstanceId = torrent.ClientInstanceId;
         current.ObservedAtUnixSeconds = requireObservation ? torrent.ObservedAtUnixSeconds : 0;
         if (intent == TorrentRemovalIntent.StalledDownload)
@@ -1455,9 +1449,17 @@ public partial class TorrentProcessor : ITorrentProcessor
             if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current, pause)
                 || !FreeSpacePauseGuard.StallObservationIsCurrent(torrent, pause, scanInterval, stalledDelay))
             {
-                await Block("Free-space pause or resume requires a fresh stall evaluation.", "torrent.free-space-paused");
+                var wait = new RemovalDecision([new("torrent.free-space-paused", FreeSpacePauseGuard.StallWaitReason,
+                    "Wait for the free-space policy and a fresh stall observation.")]);
+                await Block(wait.Reason, decision: wait);
                 return false;
             }
+        }
+        if (requireObservation && (torrent.ObservedAtUnixSeconds <= 0 || torrent.Downloaded != current.Downloaded
+            || torrent.AmountLeft != current.AmountLeft))
+        {
+            await Block("Download evidence changed or is missing. Wait for a fresh stall evaluation.");
+            return false;
         }
         if (_seedingService == null)
         {

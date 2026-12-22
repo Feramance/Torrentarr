@@ -94,8 +94,10 @@ export function TorrentAutomationIssues({
       protection.filter(
         (item) =>
           item.nativeStopLimitRisk ||
-          item.storagePauseRisk ||
-          ["warning", "critical", "unachievable"].includes(item.deadlineRisk),
+          (!item.storagePauseRisk &&
+            ["warning", "critical", "unachievable"].includes(
+              item.deadlineRisk,
+            )),
       ).length;
   const issueCount =
     protectionIssueCount +
@@ -167,7 +169,9 @@ export function TorrentAutomationIssues({
             {item.reason}
             {"deadlineMissed" in item &&
               item.deadlineMissed &&
-              " The configured deadline has passed. Keep the torrent seeding while the obligation is outstanding."}
+              (item.storagePauseRisk
+                ? " The configured deadline has passed. The tracker obligation remains outstanding."
+                : " The configured deadline has passed. Keep the torrent seeding while the obligation is outstanding.")}
             {"estimatedLocalClearance" in item &&
               item.estimatedLocalClearance &&
               ` Estimated local clearance ${new Date(item.estimatedLocalClearance).toLocaleString()} if seeding continues.`}
@@ -188,7 +192,7 @@ export function TorrentAutomationIssues({
               " Review the exclusion. If a recovery manifest owns the hold, verify the payload and announce before releasing it."}
             {"storagePauseRisk" in item &&
               item.storagePauseRisk &&
-              " Restore free space above the configured reserve so Torrentarr can resume this torrent."}
+              " Waiting for capacity. Torrentarr manages resumption when sufficient space is available."}
             {"trackerReviewRequired" in item &&
               item.trackerReviewRequired &&
               " Preserve the entry and its files while the tracker rejects registration."}

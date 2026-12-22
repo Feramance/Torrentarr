@@ -1938,6 +1938,32 @@ public sealed class TorrentProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task StalledRemoval_DefersManagedFreeSpacePauseWithoutWarning()
+    {
+        var torrent = new TorrentInfo
+        {
+            Hash = "storage-paused",
+            Category = "tv",
+            State = "stalledDL",
+            ClientInstanceId = "qBit",
+            AddedOn = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds(),
+            Tags = TorrentTags.FreeSpacePaused
+        };
+        var issues = new Mock<IOperationalIssueReporter>();
+        var deletion = new Mock<ISafeDeletionService>();
+        var logger = new Mock<Microsoft.Extensions.Logging.ILogger<TorrentProcessor>>();
+        var processor = new TorrentProcessor(logger.Object,
+            new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance), _db, new TorrentarrConfig(),
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(),
+            safeDeletion: deletion.Object, issues: issues.Object);
+        (await processor.DeleteTorrentFromClientAsync(new StubQBittorrentClient(torrent), torrent, true, CancellationToken.None,
+            intent: TorrentRemovalIntent.StalledDownload)).Should().BeFalse();
+        deletion.Invocations.Should().BeEmpty();
+        issues.Verify(r => r.ReportAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()), Times.Never);
+        logger.Invocations.Where(i => i.Method.Name == "Log" && i.Arguments[0] is Microsoft.Extensions.Logging.LogLevel.Warning).Should().BeEmpty();
+    }
+
+    [Fact]
     public async Task StalledRemoval_ForwardsIntentToSafeDeletion()
     {
         var torrent = new TorrentInfo

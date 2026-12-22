@@ -130,31 +130,45 @@ it("opens the selected client's registration group and shows protected rejection
   expect(screen.queryByText("Storage pause")).not.toBeInTheDocument();
 });
 
-it("counts an emergency storage pause that interrupts HnR obligations", async () => {
-  vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
-    protection: [
-      {
-        clientInstanceId: "client",
-        torrentHash: "abc",
-        torrentName: "Protected torrent",
-        tracker: "tracker.example",
-        state: "protected",
-        deadlineRisk: "none",
-        storagePauseRisk: true,
-        reason: "Emergency storage pause interrupts tracker obligations.",
-        observedSeedSeconds: 0,
-        remainingSeedSeconds: 3600,
-        localEstimate: true,
-      },
-    ],
-    recovery: [],
-    inspections: [],
-  });
-  render(<TorrentAutomationIssues clientId="client" />);
-  await screen.findByText("Protected torrent");
-  expect(screen.getByText(/Torrent automation/)).toHaveTextContent("1 issue");
-  expect(screen.getByText(/Emergency storage pause/)).toBeInTheDocument();
-});
+it.each([
+  ["none", false, "0 issues"],
+  ["warning", false, "0 issues"],
+  ["critical", false, "0 issues"],
+  ["unachievable", false, "0 issues"],
+  ["unachievable", true, "1 issue"],
+] as const)(
+  "shows a managed storage pause with %s deadline risk and native limit=%s",
+  async (deadlineRisk, nativeStopLimitRisk, count) => {
+    vi.mocked(getTorrentAutomationStatus).mockResolvedValue({
+      protection: [
+        {
+          clientInstanceId: "client",
+          torrentHash: "abc",
+          torrentName: "Protected torrent",
+          tracker: "tracker.example",
+          state: "protected",
+          deadlineRisk,
+          deadlineMissed: deadlineRisk === "unachievable",
+          storagePauseRisk: true,
+          nativeStopLimitRisk,
+          reason: "Paused by the free-space allocator.",
+          observedSeedSeconds: 0,
+          remainingSeedSeconds: 3600,
+          localEstimate: true,
+        },
+      ],
+      recovery: [],
+      inspections: [],
+    });
+    render(<TorrentAutomationIssues clientId="client" />);
+    const item = (await screen.findByText("Protected torrent")).parentElement;
+    expect(screen.getByText(/Torrent automation/)).toHaveTextContent(count);
+    expect(item).toHaveTextContent("Waiting for capacity");
+    if (deadlineRisk === "unachievable") {
+      expect(item).toHaveTextContent("The configured deadline has passed.");
+    }
+  },
+);
 
 it("shows handled tracker rejections without counting them as issues", async () => {
   vi.mocked(getTorrentAutomationStatus).mockResolvedValue({

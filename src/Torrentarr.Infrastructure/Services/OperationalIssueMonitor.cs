@@ -222,8 +222,8 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     private static bool DeadlineRisk(ProtectionDecision p) => p.DeadlineRisk is "warning" or "critical" or "unachievable";
     private static bool RoutineCooldown(ProtectionDecision p) =>
         p.AnnounceCooldownUntil > DateTimeOffset.UtcNow && TrackerRecovery.RateLimited(p.TrackerMessage);
-    private static bool SeparateProtectionRisk(ProtectionDecision p) => p.NativeStopLimitRisk || p.StoragePauseRisk && DeadlineRisk(p)
-        || DeadlineRisk(p) && !p.SeedingInProgress && !RoutineCooldown(p)
+    private static bool SeparateProtectionRisk(ProtectionDecision p) => p.NativeStopLimitRisk
+        || !p.StoragePauseRisk && DeadlineRisk(p) && !p.SeedingInProgress && !RoutineCooldown(p)
             && (!AccountingBlocked(p) || !NeedsAccountingAttention(p));
     private static bool NeedsAccountingAttention(ProtectionDecision p) => TorrentTracker.IsFailureStatus(p.TrackerStatus)
         || !string.IsNullOrWhiteSpace(p.TrackerMessage);
@@ -333,6 +333,29 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         catch (System.Text.Json.JsonException) { return false; }
     }
 
+    private static bool IsFreeSpaceDeferral(OperationalIssue issue)
+    {
+        var evidence = issue.Evidence;
+        if (issue.Code == "import.stalled-blocklist")
+            return evidence?.Detail == "IOException: The torrent recovered or was paused for free space.";
+        if (issue.Code == "torrent.failed-category")
+            return evidence?.Detail == "IOException: Free-space protection is holding the failed-category move.";
+        if (evidence?.Removal is not { } removal) return false;
+        if (removal.Blockers is { Count: > 0 } blockers)
+            return blockers.All(b => b != null && !string.IsNullOrEmpty(b.Code))
+                && blockers.Any(b => b.Code == "torrent.free-space-paused") && new RemovalDecision(blockers).IsExpectedPolicyDeferral();
+        return issue.Code == "torrent.removal.StalledDownload"
+            && removal.Context?.EndsWith(FreeSpacePauseGuard.StallWaitReason, StringComparison.Ordinal) == true;
+    }
+
+    private static bool CanDeferFreeSpaceIssue(OperationalIssue issue, TorrentarrDbContext db, TorrentInfo torrent)
+        => issue.Code switch
+        {
+            "import.stalled-blocklist" => ArrImportService.CanDeferStalledQueueIssue(db, torrent),
+            "torrent.failed-category" => ArrImportService.CanDeferParkingIssue(db, torrent),
+            _ => true
+        };
+
     internal async Task InspectAsync(CancellationToken ct)
     {
         using var scope = scopes.CreateScope();
@@ -427,11 +450,24 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             var inspected = state.Inspections.Where(i => i.ConsecutiveFailures == 0 && i.LastSucceededAt.HasValue
                 && automation.HasObservedFullInventory(i.ClientInstanceId)).Select(i => i.ClientInstanceId).ToList();
             var db = services.GetRequiredService<TorrentarrDbContext>();
-            var removalDeferrals = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null
-                && inspected.Contains(i.ClientInstance) && i.Code.StartsWith("torrent.removal.")).ToListAsync(ct);
-            foreach (var old in removalDeferrals.Where(i => CanResolveHnrDeferral(i, state)))
-                await issues.ResolveAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation,
-                    old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target), ct);
+            var deferrals = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && i.SubjectType == "torrent"
+                && (i.Code.StartsWith("torrent.removal.") || i.Code == "import.stalled-blocklist" || i.Code == "torrent.failed-category")).ToListAsync(ct);
+            foreach (var old in deferrals)
+            {
+                try
+                {
+                    if (IsFreeSpaceDeferral(old) && automation.VerifiedManagedPause(old, db) is { } paused
+                        && CanDeferFreeSpaceIssue(old, db, paused.Torrent))
+                        await issues.ResolveVerifiedAsync(ReportFor(old), paused.Started,
+                            "Tracked in Manage; the free-space allocator is still managing the pause", ct);
+                    else if (inspected.Contains(old.ClientInstance) && CanResolveHnrDeferral(old, state))
+                        await issues.ResolveAsync(ReportFor(old), ct);
+                }
+                catch (Exception ex) when (ex is System.Text.Json.JsonException or Newtonsoft.Json.JsonException or InvalidDataException)
+                {
+                    logger.LogDebug("Unable to verify pause deferral for issue {Id}: {ErrorType}", old.Id, ex.GetType().Name);
+                }
+            }
             var previous = await db.OperationalIssues.AsNoTracking().Where(i => i.ResolvedAt == null && inspected.Contains(i.ClientInstance) && (i.Code == "automation.tracker" || i.Code == "automation.recovery" || i.Code == "automation.protection" || i.Code == "automation.tracker-accounting" || i.Code == "automation.client-network" || i.Code == "automation.tracker-peer-limit" || i.Code == "automation.tracker-registration")).ToListAsync(ct);
             foreach (var issue in current)
             {

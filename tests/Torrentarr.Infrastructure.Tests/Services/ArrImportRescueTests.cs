@@ -669,6 +669,23 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ManagedStoragePauseDefersParkingWithoutReportingAnIssue(bool tagged)
+    {
+        EnableParking();
+        _torrent.State = "stoppedDL";
+        if (tagged) _torrent.Tags = TorrentTags.FreeSpacePaused;
+        else MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(_torrent), new PauseOwnership { Owned = true, AddedOn = _torrent.AddedOn });
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+        _torrent.Category.Should().Be("movies");
+        _queueDeletes.Should().BeEmpty();
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        _issues.Verify(reporter => reporter.ReportAsync(It.Is<OperationalIssueReport>(report => report.Code == "torrent.failed-category"),
+            It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ParkingPreservesCategoryWhileHnrIsUnmetOrClearanceChanges(bool changes)

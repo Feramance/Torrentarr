@@ -28,7 +28,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     private readonly ConcurrentDictionary<string, (long Sweep, long AddedOn)> _trackerFetchAttempts = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _nextFullInspection = new();
     private readonly ConcurrentDictionary<string, DateTimeOffset> _lastInspection = new();
-    private sealed record InventoryEntry(long AddedOn, string Name, string Category);
+    private sealed record InventoryEntry(string Hash, long AddedOn, string Name, string Category, string State, string Tags);
     private sealed record InventoryObservation(DateTimeOffset Started, long Revision, ITorrentClient Client,
         IReadOnlyDictionary<string, InventoryEntry> Torrents);
     private readonly ConcurrentDictionary<string, InventoryObservation> _lastInventory = new(StringComparer.OrdinalIgnoreCase);
@@ -47,6 +47,26 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
     internal bool HasCurrentTrackerIssueObservation(TorrentAutomationIssue issue)
         => _trackerInspections.TryGetValue(issue.ClientInstanceId + "|" + issue.TorrentHash, out var observed)
             && observed.AddedOn == issue.AddedOn && issue.ObservedAt >= observed.At;
+
+    internal (DateTime Started, TorrentInfo Torrent)? VerifiedManagedPause(OperationalIssue issue, TorrentarrDbContext db)
+    {
+        var clientId = _config.GetAllTorrentClients().Keys.FirstOrDefault(id => id.Equals(issue.ClientInstance, StringComparison.OrdinalIgnoreCase));
+        if (clientId == null) return null;
+        if (!_lastInventory.TryGetValue(issue.ClientInstance, out var inventory) || inventory.Started.UtcDateTime <= issue.LastObserved
+            || inventory.Revision != _config.LatestRevision || !ReferenceEquals(inventory.Client, _registry.GetClient(clientId))
+            || !inventory.Torrents.TryGetValue(issue.SubjectId, out var entry)) return null;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = clientId,
+            Hash = entry.Hash,
+            AddedOn = entry.AddedOn,
+            Name = entry.Name,
+            Category = entry.Category,
+            State = entry.State,
+            Tags = entry.Tags
+        };
+        return FreeSpacePauseGuard.IsManagedPause(db, torrent) ? (inventory.Started.UtcDateTime, torrent) : null;
+    }
 
     internal DateTime? VerifiedDispositionAt(OperationalIssue issue, IEnumerable<string> hashes, long? requiredAddedOn = null)
     {
@@ -220,7 +240,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                 var inspectionCt = inspection.Token;
                 var torrents = inventory = await client.GetTorrentsAsync(cancellationToken: inspectionCt);
                 _lastInventory[id] = new(inspectionStarted, _config.Revision, client, torrents.DistinctBy(t => t.Hash, StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(t => t.Hash, t => new InventoryEntry(t.AddedOn, t.Name, t.Category), StringComparer.OrdinalIgnoreCase));
+                    .ToDictionary(t => t.Hash, t => new InventoryEntry(t.Hash, t.AddedOn, t.Name, t.Category, t.State, t.Tags), StringComparer.OrdinalIgnoreCase));
                 var excluded = torrents.Where(t => t.IsAutomationExcluded()).Select(t => t.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 _excludedTorrents[id] = excluded;
                 foreach (var hash in excluded)
@@ -339,16 +359,15 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                                     decision.NativeStopLimitRisk = false;
                                     decision.Reason = decision.Reason.Replace(" Native stop limits may interrupt seeding; changes require verification.", "");
                                 }
+                            var paused = TorrentStateCommands.IsPaused(torrent);
+                            var managedPause = paused && decisions.Any(d => d.State != "eligible") && FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent);
                             foreach (var decision in decisions)
                             {
-                                if (decision.State != "eligible" && (torrent.IsStopped || torrent.State.Contains("paused", StringComparison.OrdinalIgnoreCase)))
+                                if (decision.State != "eligible" && paused)
                                 {
-                                    decision.StoragePauseRisk = FreeSpaceService.OwnsStoragePause(torrent, id, db)
-                                        || TorrentTags.Has(torrent.Tags, TorrentTags.FreeSpacePaused)
-                                        || (_config.Settings.Tagless || !client.Capabilities.Tags)
-                                            && await db.TorrentLibrary.AsNoTracking().AnyAsync(t => t.QbitInstance == id && t.Hash == torrent.Hash && t.FreeSpacePaused, inspectionCt);
+                                    decision.StoragePauseRisk = managedPause;
                                     if (decision.StoragePauseRisk)
-                                        decision.Reason += " Emergency storage pause interrupts tracker obligations; restore capacity so coordinated allocation can resume the torrent.";
+                                        decision.Reason += " Paused by the free-space allocator while waiting for capacity; tracker obligations remain outstanding.";
                                     else
                                     {
                                         var owner = MaintenancePersistence.Read<PauseOwnership>(db, MaintenancePersistence.Key(id, torrent.Hash, "routine-pause"));

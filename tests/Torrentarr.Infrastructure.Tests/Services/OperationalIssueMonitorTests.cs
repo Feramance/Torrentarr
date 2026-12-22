@@ -128,8 +128,11 @@ public sealed class OperationalIssueMonitorTests
 
     [Theory]
     [InlineData("none", false, false)]
-    [InlineData("warning", false, true)]
+    [InlineData("warning", false, false)]
+    [InlineData("critical", false, false)]
+    [InlineData("unachievable", false, false)]
     [InlineData("none", true, true)]
+    [InlineData("unachievable", true, true)]
     public void StoragePauseOnlyNeedsAnIssueWhenThereIsAnActionableProtectionRisk(string deadline, bool nativeLimit, bool reported)
     {
         var decision = new Torrentarr.Core.Models.ProtectionDecision
@@ -139,12 +142,18 @@ public sealed class OperationalIssueMonitorTests
             Tracker = "tracker.example",
             State = "unknown",
             UnknownReason = "tracker-accounting-unconfirmed",
-            TrackerStatus = 4,
+            TrackerStatus = 1,
             StoragePauseRisk = true,
             DeadlineRisk = deadline,
             NativeStopLimitRisk = nativeLimit
         };
         OperationalIssueMonitor.ProtectionIssues([decision]).Should().HaveCount(reported ? 1 : 0);
+        decision.StoragePauseRisk = false;
+        OperationalIssueMonitor.ProtectionIssues([decision]).Should().HaveCount(nativeLimit || deadline != "none" ? 1 : 0);
+        decision.StoragePauseRisk = true;
+        decision.TrackerStatus = 4;
+        decision.TrackerMessage = "Host not found";
+        OperationalIssueMonitor.TrackerAccountingIssues([decision]).Should().ContainSingle();
     }
 
     [Fact]

@@ -52,6 +52,17 @@ public partial class ArrImportService
         public void Dispose() => Adapter.Dispose();
     }
 
+    internal static bool CanDeferParkingIssue(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        if (TorrentStateCommands.PendingCommand(db, torrent)?.Kind == TorrentStateCommands.Park) return false;
+        var key = FailedTorrentReceipt.Key(torrent);
+        var raw = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
+        if (raw == null) return true;
+        var receipt = FailedTorrentReceipt.Parse(raw);
+        return receipt.Stage == "done" || receipt.Stage == "moving" && receipt.QueueEvidence != null
+            && receipt.AttemptedQueueIds is not { Length: > 0 } && receipt.ConfirmedQueueIds is not { Length: > 0 };
+    }
+
     public async Task ParkFailedTorrentAsync(TorrentInfo expected, string category, bool blocklist, bool replace,
         CancellationToken ct = default)
     {
@@ -80,11 +91,12 @@ public partial class ArrImportService
 
             using var queue = OpenParkingQueue(arr);
             var current = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
-            if (!SameParkingPayload(expected, current) || !SeedingService.SameRemovalCandidate(expected, current!)
-                || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current!))
+            if (!SameParkingPayload(expected, current) || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current!))
                 throw new IOException("The source torrent, its ownership, or its payload changed.");
             if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current!))
-                throw new IOException("Free-space protection is holding the failed-category move.");
+                return;
+            if (!SeedingService.SameRemovalCandidate(expected, current!))
+                throw new IOException("The source torrent, its ownership, or its payload changed.");
             if (_seedingService == null || !await _seedingService.HnrAllowsDeleteAsync(current!, "failed torrent parking", token))
                 throw new IOException("HnR obligations must clear before moving a torrent out of its monitored category.");
             var categories = await client.GetCategoriesAsync(token);
@@ -132,8 +144,10 @@ public partial class ArrImportService
             if (!_config.IsOperationCurrent()) return;
             // Re-read after recording the intent. A manually managed torrent retains its storage path on category change.
             current = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
-            if (!SameParkingPayload(expected, current) || current!.Category != receipt.Source
-                || !SeedingService.SameRemovalCandidate(expected, current) || FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current))
+            if (!SameParkingPayload(expected, current) || current!.Category != receipt.Source)
+                throw new IOException("The torrent changed before the category update.");
+            if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current)) return;
+            if (!SeedingService.SameRemovalCandidate(expected, current))
                 throw new IOException("The torrent changed before the category update.");
             if (_seedingService == null || !await _seedingService.HnrAllowsDeleteAsync(current!, "failed torrent parking", token))
                 throw new IOException("HnR clearance changed before the category update; preserving the source category.");

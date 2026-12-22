@@ -6,6 +6,8 @@ namespace Torrentarr.Infrastructure.Services;
 
 internal static class FreeSpacePauseGuard
 {
+    internal const string StallWaitReason = "Free-space pause or resume requires a fresh stall evaluation.";
+
     internal static string Key(TorrentInfo torrent) =>
         MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "free-space-pause");
 
@@ -18,6 +20,9 @@ internal static class FreeSpacePauseGuard
     internal static bool IsOwnedOrMarked(TorrentarrDbContext db, TorrentInfo torrent, PauseOwnership? claim = null) =>
         TorrentTags.Has(torrent.Tags, TorrentTags.FreeSpacePaused) || (claim ?? Read(db, torrent)).Owned
         || IsTaglessMarked(db, torrent);
+
+    internal static bool IsManagedPause(TorrentarrDbContext db, TorrentInfo torrent) =>
+        TorrentStateCommands.IsPaused(torrent) && IsOwnedOrMarked(db, torrent);
 
     internal static bool IsTaglessMarked(TorrentarrDbContext db, TorrentInfo torrent)
     {

@@ -260,33 +260,50 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task EmergencyStoragePause_ReportsHnrRiskUntilActivityResumes(bool tagless)
+    [InlineData("tag", true)]
+    [InlineData("tagless", true)]
+    [InlineData("ownership", true)]
+    [InlineData("old-incarnation", false)]
+    public async Task ManagedStoragePause_KeepsHnrDeadlineRiskInManageUntilActivityResumes(string marker, bool managed)
     {
-        _config.Settings.Tagless = tagless;
+        _config.Settings.Tagless = marker == "tagless" || marker == "old-incarnation";
         var torrent = AddTorrent();
         torrent.IsPrivate = true;
         torrent.Ratio = 0;
-        torrent.Tags = tagless ? "" : "qBitrr-free_space_paused";
-        if (tagless)
+        torrent.RatioLimit = torrent.SeedingTimeLimit = -1;
+        torrent.State = "stoppedDL";
+        torrent.Progress = 0.5;
+        torrent.AmountLeft = 2;
+        torrent.Tags = marker == "tag" ? TorrentTags.FreeSpacePaused : "";
+        if (_config.Settings.Tagless)
         {
-            _db.TorrentLibrary.Add(new() { Hash = torrent.Hash, QbitInstance = "one", FreeSpacePaused = true });
+            _db.TorrentLibrary.Add(new()
+            {
+                Hash = torrent.Hash,
+                QbitInstance = "one",
+                FreeSpacePaused = true,
+                TorrentAddedOn = marker == "old-incarnation" ? 2 : torrent.AddedOn
+            });
             await _db.SaveChangesAsync();
         }
-        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { MinimumSeedHours = 48 } }];
+        if (marker == "ownership") MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent),
+            new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn, PauseObserved = true });
+        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { MinimumSeedHours = 48, FulfillmentHours = 1 } }];
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
         using var automation = new TorrentAutomationService(_config, _registry.Object,
             _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
         await Inspect(automation, default);
-        var storagePause = automation.GetStatus().Protection.Should().ContainSingle().Which;
-        storagePause.StoragePauseRisk.Should().BeTrue();
-        storagePause.Reason.Should().NotContain("Pause is not owned");
-        torrent.State = "uploading";
+        var status = automation.GetStatus();
+        var storagePause = status.Protection.Should().ContainSingle().Which;
+        storagePause.StoragePauseRisk.Should().Be(managed);
+        storagePause.DeadlineMissed.Should().BeTrue();
+        status.ProtectionIssues.Should().HaveCount(managed ? 0 : 1);
+        torrent.State = "downloading";
         AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
         await Inspect(automation, default);
         automation.GetStatus().Protection.Should().ContainSingle().Which.StoragePauseRisk.Should().BeFalse();
+        automation.GetStatus().ProtectionIssues.Should().ContainSingle();
     }
 
     private readonly ITestOutputHelper _output;
@@ -3663,6 +3680,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         torrent.IsPrivate = true;
         torrent.RatioLimit = torrent.SeedingTimeLimit = -1;
         torrent.Tags = TorrentTags.FreeSpacePaused;
+        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { MinimumSeedHours = 48, FulfillmentHours = 1 } }];
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" }]);
         var clock = new AdjustableTimeProvider();
@@ -3677,12 +3695,29 @@ public sealed class MaintenanceSafetyTests : IDisposable
             ClientInstance: "one", SubjectType: "tracker", SubjectId: "tracker.example"));
         await reporter.ReportAsync(new("automation.tracker", "automation", "Tracker warning", "", "",
             ClientInstance: "one", SubjectType: "torrent", SubjectId: torrent.Hash));
+        var pauseDeferrals = new OperationalIssueReport[]
+        {
+            new("torrent.removal.StalledDownload", "automation", "Stalled removal", "", "",
+                ClientInstance: "one", SubjectType: "torrent", SubjectId: torrent.Hash,
+                Evidence: new IssueEvidence(Removal: new(torrent.Name, torrent.Category, "StalledDownload", FreeSpacePauseGuard.StallWaitReason, []))),
+            new OperationalIssueReport("import.stalled-blocklist", "automation", "Queue hold", "", "", ArrInstance: "Radarr-Movies",
+                ClientInstance: "one", SubjectType: "torrent", SubjectId: torrent.Hash)
+                .WithEvidence("IOException: The torrent recovered or was paused for free space."),
+            new OperationalIssueReport("torrent.failed-category", "automation", "Parking hold", "", "", ArrInstance: "Radarr-Movies",
+                ClientInstance: "one", SubjectType: "torrent", SubjectId: torrent.Hash.ToUpperInvariant())
+                .WithEvidence("IOException: Free-space protection is holding the failed-category move.")
+        };
+        foreach (var deferral in pauseDeferrals) await reporter.ReportAsync(deferral);
+        var independent = pauseDeferrals[1] with { ArrInstance = "Other-Arr", Evidence = new IssueEvidence(Detail: "IOException: An earlier blocklist response is uncertain.") };
+        await reporter.ReportAsync(independent);
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "tracker-issue"),
             new TorrentAutomationIssue("one", torrent.Hash, torrent.Name, "Previously actionable", torrent.AddedOn)
             { ObservedAt = clock.Now.AddMinutes(-1) });
         await monitor.InspectAsync(default);
         (await _db.OperationalIssues.AsNoTracking().Where(i => i.Code.StartsWith("automation.")).ToListAsync())
             .Should().OnlyContain(i => i.ResolvedAt == null && i.Occurrences == 1);
+        (await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == "import.stalled-blocklist" || i.Code == "torrent.failed-category"
+            || i.Code == "torrent.removal.StalledDownload").ToListAsync()).Should().HaveCount(4).And.OnlyContain(i => i.ResolvedAt == null);
 
         clock.Now = clock.Now.AddMinutes(1);
         await Inspect(automation, default);
@@ -3691,6 +3726,11 @@ public sealed class MaintenanceSafetyTests : IDisposable
         issues.Should().HaveCount(2).And.OnlyContain(i => i.ResolvedAt != null);
         issues.Single(i => i.Code == "automation.protection").Resolution.Should().Contain("allocator is still managing");
         issues.Single(i => i.Code == "automation.tracker").Resolution.Should().Contain("HnR protection still holds");
+        var deferrals = await _db.OperationalIssues.AsNoTracking().Where(i => i.Code == "torrent.removal.StalledDownload"
+            || i.Code == "import.stalled-blocklist" || i.Code == "torrent.failed-category").ToListAsync();
+        deferrals.Where(i => i.ArrInstance != independent.ArrInstance).Should().HaveCount(3).And.OnlyContain(i => i.ResolvedAt != null
+            && i.Resolution!.Contains("allocator is still managing"));
+        deferrals.Single(i => i.ArrInstance == independent.ArrInstance).ResolvedAt.Should().BeNull();
         automation.GetStatus().TrackerIssues.Should().ContainSingle().Which.HeldByHnr.Should().BeTrue();
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }

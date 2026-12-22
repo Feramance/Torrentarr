@@ -362,13 +362,17 @@ public sealed class ReauditRegressionTests
             MaintenancePersistence.Write(db, FreeSpacePauseGuard.Key(torrent),
                 new PauseOwnership { AddedOn = torrent.AddedOn, ResumedAt = resumedAt });
         }
-        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
+        var issues = new Mock<IOperationalIssueReporter>();
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db, issues: issues.Object);
         if (scenario is "before-dispatch" or "after-dispatch" or "readded-after-dispatch" or "row-changed" or "cross-mount-changed")
             await imports.ReconcileImportRescuesAsync("media");
         else
             await imports.ProcessStalledBlocklistAsync(torrent, "media", removed: scenario == "removed");
 
         stub.Deletes.Should().Be(shouldBlocklist ? 1 : 0);
+        if (scenario is "tagged-after-prepare" or "tagless-after-prepare" or "storage-claim-past-stall-delay"
+            or "stale-after-resume" or "delay-not-met-after-resume")
+            issues.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "import.stalled-blocklist"), It.IsAny<CancellationToken>()), Times.Never);
         var retries = await db.SonarrSearchRetries.ToListAsync();
         if (shouldBlocklist)
         {
