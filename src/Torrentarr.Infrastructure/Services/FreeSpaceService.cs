@@ -239,7 +239,7 @@ public class FreeSpaceService(
             return new(0, 0, 0, false);
         }
         logger.LogInformation("FreeSpace: cycle started; managedCategories={Count}", managedCategories.Count);
-        var inventory = await FreeSpaceInventory.ReadAsync(config, registry, logger, cancellationToken);
+        var inventory = await FreeSpaceInventory.ReadAsync(config, registry, logger, cancellationToken, db);
         // A confirmed resume is reconciled before its commitment is released. Preserve
         // the command evidence if updating its pause markers or timestamp fails.
         foreach (var item in inventory.Torrents)

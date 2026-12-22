@@ -15,6 +15,91 @@ namespace Torrentarr.Host.Tests;
 
 public class ProcessOrchestratorServiceTests
 {
+    [Theory]
+    [InlineData("special", "success")]
+    [InlineData("special", "failure")]
+    [InlineData("category", "success")]
+    [InlineData("category", "failure")]
+    [InlineData("priority", "success")]
+    [InlineData("priority", "fallback")]
+    [InlineData("priority", "failure")]
+    [InlineData("category", "shutdown")]
+    public async Task InventoryObservation_FencesOnlyAuthoritativeScope(string operation, string outcome)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Host = "fixture" };
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection(); db.Database.EnsureCreated();
+        var seen = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 10;
+        foreach (var (client, hash, category) in new[] { ("ONE", "MISSING", "movies"), ("ONE", "OTHER", "tv"), ("ONE", "PRESENT", "tv"), ("SIBLING", "MISSING", "movies") })
+        {
+            foreach (var kind in new[] { "download-observation", "upload", "download" })
+                db.TorrentTimers.Add(new()
+                {
+                    Client = client,
+                    Hash = hash,
+                    AddedOn = 1,
+                    Category = category,
+                    Kind = kind,
+                    Evidence = "fixture",
+                    ObservedAtUtc = seen,
+                    StartedAtUtc = seen,
+                    ExpiresAtUtc = seen + 60
+                });
+        }
+        await db.SaveChangesAsync();
+        using var ct = new CancellationTokenSource();
+        var clientMock = new Mock<ITorrentClient>();
+        // The complete response contains an unmanaged category; local filtering must not retire it.
+        List<TorrentInfo> full = [new() { Hash = "present", AddedOn = 1, Category = "tv", State = "stalledUP",
+            Progress = 1, NumSeeds = 0, NumLeechs = 0, Uploaded = 0 }];
+        clientMock.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string? category, string? _, CancellationToken _) => category == null ? full : []);
+        if (outcome == "failure")
+            clientMock.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new IOException("fixture read failure"));
+        if (outcome == "fallback")
+            clientMock.Setup(c => c.GetTorrentsAsync(null, "priority", It.IsAny<CancellationToken>())).ThrowsAsync(new NotSupportedException());
+        if (outcome == "shutdown") ct.Cancel();
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["one"] = clientMock.Object });
+        var seeding = Mock.Of<ISeedingService>();
+        using var provider = new ServiceCollection().AddSingleton(db).AddSingleton(seeding).BuildServiceProvider();
+        using var service = new ProcessOrchestratorService(NullLogger<ProcessOrchestratorService>.Instance,
+            config, registry.Object, provider.GetRequiredService<IServiceScopeFactory>(), new ProcessStateManager(), Mock.Of<ISafeDeletionService>());
+        var categories = new HashSet<string> { "movies" };
+        var clients = new HashSet<string> { "one" };
+        var method = typeof(ProcessOrchestratorService).GetMethod(operation switch
+        {
+            "special" => "ProcessSpecialCategoriesAsync",
+            "category" => "PreSortTrackerTagSyncAsync",
+            _ => "SortManagedTorrentsByTrackerPriorityAsync"
+        },
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        object[] args = operation switch
+        {
+            "special" => [ct.Token, clients],
+            "category" => [seeding, categories, clients, ct.Token],
+            _ => [categories, clients, ct.Token]
+        };
+        if (outcome == "shutdown")
+            await FluentActions.Awaiting(() => (Task)method.Invoke(service, args)!).Should().ThrowAsync<OperationCanceledException>();
+        else await (Task)method.Invoke(service, args)!;
+        var timers = db.TorrentTimers.AsNoTracking().ToList();
+        timers.Where(t => t.Client == "SIBLING").Should().OnlyContain(t => t.StartedAtUtc == seen);
+        foreach (var timer in timers.Where(t => t.Client == "ONE"))
+        {
+            bool reset = outcome == "failure" ? timer.Kind != "download"
+                : outcome != "shutdown" && (operation != "category" || timer.Category == "movies")
+                    && timer.Hash != "PRESENT";
+            // A complete missing identity invalidates base timers as well; interruption only resets observation kinds.
+            timer.StartedAtUtc.Should().Be(reset ? 0 : seen, $"{operation}/{outcome}/{timer.Hash}/{timer.Kind}");
+        }
+        if (outcome == "fallback")
+            clientMock.Verify(c => c.GetTorrentsAsync(null, "added_on", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task TrackerSort_OnlyMovesTorrentsMatchingAnEnabledRule()
     {
@@ -43,7 +128,8 @@ public class ProcessOrchestratorServiceTests
             .Callback<string, CancellationToken>((hash, _) => moved.Add(hash)).ReturnsAsync(true);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["one"] = client.Object });
-        using var provider = new ServiceCollection().BuildServiceProvider();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        using var provider = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
         using var service = new ProcessOrchestratorService(NullLogger<ProcessOrchestratorService>.Instance, config, registry.Object,
             provider.GetRequiredService<IServiceScopeFactory>(), new ProcessStateManager(), Mock.Of<ISafeDeletionService>());
         var method = typeof(ProcessOrchestratorService).GetMethod("SortManagedTorrentsByTrackerPriorityAsync",

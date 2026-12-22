@@ -98,6 +98,16 @@ public sealed class SafeDeletionService : ISafeDeletionService
         string trackerKey, CancellationToken ct = default)
         => RemoveAsync(clientInstanceId, hash, false, inventory, ct, registrationTrackerKey: trackerKey);
 
+    private async Task<List<TorrentInfo>> ReadObservedInventoryAsync(string instanceId, ITorrentClient client, CancellationToken ct)
+    {
+        using var scope = _scopes?.CreateScope();
+        var db = scope?.ServiceProvider.GetService<TorrentarrDbContext>();
+        return db == null
+            ? await client.GetTorrentsAsync(cancellationToken: ct)
+            : await AutomationInventoryObservation.ReadAsync(db, instanceId, client, null, TimeProvider.System, ct, _logger,
+                scope!.ServiceProvider.GetService<IOperationalIssueReporter>(), authoritative: false);
+    }
+
     private async Task<SafeDeletionResult> RemoveAsync(string clientInstanceId, string hash, bool removeContent,
         TorrentInventory? validatedInventory, CancellationToken ct, TorrentRemovalIntent intent = TorrentRemovalIntent.SeedingLimit,
         TorrentInfo? observedTorrent = null, string? registrationTrackerKey = null, bool allowUnconfirmedImport = false,
@@ -118,7 +128,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var expected = observedTorrent ?? validatedInventory?.Torrents.FirstOrDefault(t =>
             t.Torrent.ClientInstanceId.Equals(clientInstanceId, StringComparison.OrdinalIgnoreCase)
             && t.Torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))?.Torrent
-            ?? (await client.GetTorrentsAsync(cancellationToken: ct))
+            ?? (await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                 .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
         if (expected == null) return new(false, true, 0, "Torrent no longer exists in the client.");
         expected.ClientInstanceId = clientInstanceId;
@@ -139,7 +149,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         async Task<bool> SlowTriggerStillPresentAsync()
         {
             if (maxSlowEta == null) return true;
-            var current = (await client.GetTorrentsAsync(cancellationToken: ct))
+            var current = (await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                 .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
             return StillSlow(current) && (!respectAlternateSpeedLimits
                 || await TorrentProcessor.AllowsSlowCleanupAsync(client, expected, _logger, ct));
@@ -174,7 +184,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (verified == true)
                 {
                     verified = null;
-                    var current = (await client.GetTorrentsAsync(cancellationToken: ct))
+                    var current = (await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                         .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
                     if (SameInspectedPayload(current) && SeedingService.SameRemovalCandidate(expected, current!)) return;
                     verified = false;
@@ -275,7 +285,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     var preservedPaths = await InspectRegistrationFilesAsync(expected, cfg, ct);
                     if (preservedPaths == null)
                         return new(false, true, 0, "File paths could not be verified and preserved from orphan cleanup.", Deferred: true);
-                    var current = (await client.GetTorrentsAsync(cancellationToken: ct))
+                    var current = (await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                         .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
                     if (current == null || !SeedingService.SameRemovalCandidate(expected, current)
                         || !MaintenanceRecovery.CanRetireRejectedEntry(current) || current.IsAutomationExcluded())
@@ -308,7 +318,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         }, ct, _logger, scope?.ServiceProvider.GetService<IOperationalIssueReporter>(), client: clientInstanceId);
                     }
                 }
-                if (expected.AddedOn > 0 && !SameInspectedPayload((await client.GetTorrentsAsync(cancellationToken: ct))
+                if (expected.AddedOn > 0 && !SameInspectedPayload((await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                     .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))))
                     return new(false, true, 0, payloadChanged, Deferred: true);
                 if (!await ImportPayloadStillMatchesAsync(expected))
@@ -329,7 +339,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
                     return new(false, true, 0, "Configuration changed before removal.", Deferred: true);
                 if (!trackPostImportQueue && !allowUnconfirmedImport && expected.AddedOn > 0
-                    && !SameInspectedPayload((await client.GetTorrentsAsync(cancellationToken: ct))
+                    && !SameInspectedPayload((await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                         .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))))
                     return new(false, true, 0, payloadChanged, Deferred: true);
                 if (!await ImportPayloadStillMatchesAsync(expected))
@@ -466,7 +476,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             try
             {
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport);
-                var current = (await client.GetTorrentsAsync(cancellationToken: ct))
+                var current = (await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                     .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))
                     ?? throw new IOException("Torrent no longer exists.");
                 if (current.IsAutomationExcluded()) throw new IOException("Torrent is excluded from automation.");
@@ -486,7 +496,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     pausedForRecycle = true;
                     for (var attempt = 0; ; attempt++)
                     {
-                        current = (await client.GetTorrentsAsync(cancellationToken: ct))
+                        current = (await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                             .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))
                             ?? throw new IOException("Torrent disappeared while pausing.");
                         if ((trackPostImportQueue || allowUnconfirmedImport || expected.AddedOn > 0) && !SameInspectedPayload(current)) throw new IOException(payloadChanged);
@@ -583,7 +593,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         try
                         {
                             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                            var stopped = (await client.GetTorrentsAsync(cancellationToken: deadline.Token))
+                            var stopped = (await ReadObservedInventoryAsync(clientInstanceId, client, deadline.Token))
                                 .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
                             if (!SameInspectedPayload(stopped) || (!stopped!.IsStopped
                                 && !stopped.State.Contains("paused", StringComparison.OrdinalIgnoreCase))) return;
@@ -808,7 +818,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             async Task<TorrentInfo?> ReadCurrentAsync()
             {
                 readStartedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-                var observed = (await client.GetTorrentsAsync(cancellationToken: ct))
+                var observed = (await ReadObservedInventoryAsync(instanceId, client, ct))
                     .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
                 readCompletedAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
                 return observed;

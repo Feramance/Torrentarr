@@ -2336,7 +2336,8 @@ class ProcessOrchestratorService : BackgroundService
             {
                 using var recoveryScope = _scopeFactory.CreateScope();
                 var recoveryDb = recoveryScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
-                var allTorrents = await client.GetTorrentsAsync(cancellationToken: cancellationToken);
+                var allTorrents = await ReadObservedInventoryAsync(recoveryScope.ServiceProvider, instanceName, null,
+                    () => client.GetTorrentsAsync(cancellationToken: cancellationToken), cancellationToken);
                 MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, _config.Settings.RecheckCategory, client);
                 var failedTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && t.Category.Equals(_config.Settings.FailedCategory, StringComparison.OrdinalIgnoreCase)).ToList();
                 var recheckTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && t.Category.Equals(_config.Settings.RecheckCategory, StringComparison.OrdinalIgnoreCase)).ToList();
@@ -2434,9 +2435,11 @@ class ProcessOrchestratorService : BackgroundService
                 List<TorrentInfo> torrents;
                 try
                 {
-                    torrents = await client.GetTorrentsAsync(category, cancellationToken: cancellationToken);
+                    using var inventoryScope = _scopeFactory.CreateScope();
+                    torrents = await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, category,
+                        () => client.GetTorrentsAsync(category, cancellationToken: cancellationToken), cancellationToken);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
                     _logger.LogDebug(ex, "[{Instance}] Pre-sort sync: skip category {Category}", instanceName, category);
                     continue;
@@ -2478,6 +2481,14 @@ class ProcessOrchestratorService : BackgroundService
         });
     }
 
+    private Task<List<TorrentInfo>> ReadObservedInventoryAsync(IServiceProvider services, string clientId,
+        string? category, Func<Task<List<TorrentInfo>>> read, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return AutomationInventoryObservation.ReadAsync(services.GetRequiredService<TorrentarrDbContext>(), clientId, category, read,
+            TimeProvider.System, ct, _logger, services.GetService<IOperationalIssueReporter>());
+    }
+
     internal static async Task<List<TorrentTracker>?> ReadTrackersForSortAsync(
         ITorrentClient client, string hash, CancellationToken cancellationToken)
     {
@@ -2506,16 +2517,18 @@ class ProcessOrchestratorService : BackgroundService
         {
             try
             {
-                List<TorrentInfo> torrentList;
-                try
-                {
-                    torrentList = await client.GetTorrentsAsync(category: null, "priority", cancellationToken);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _logger.LogDebug(ex, "[{Instance}] SortTorrents: falling back to added_on sort", instanceName);
-                    torrentList = await client.GetTorrentsAsync(category: null, "added_on", cancellationToken);
-                }
+                using var inventoryScope = _scopeFactory.CreateScope();
+                var torrentList = await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, null,
+                    async () =>
+                    {
+                        try { return await client.GetTorrentsAsync(category: null, "priority", cancellationToken); }
+                        catch (Exception ex) when (ex is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
+                        {
+                            _logger.LogDebug(ex, "[{Instance}] SortTorrents: falling back to added_on sort", instanceName);
+                            cancellationToken.ThrowIfCancellationRequested();
+                            return await client.GetTorrentsAsync(category: null, "added_on", cancellationToken);
+                        }
+                    }, cancellationToken);
 
                 torrentList = torrentList
                     .Where(t => !t.IsAutomationExcluded() && !string.IsNullOrEmpty(t.Category) && managedCategories.Contains(t.Category))

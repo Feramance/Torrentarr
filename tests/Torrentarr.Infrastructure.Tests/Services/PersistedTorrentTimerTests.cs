@@ -529,6 +529,99 @@ public sealed class PersistedTorrentTimerTests
         Assert.True(await service.SeedingLimitsMetAsync(Observation(125)));
     }
 
+    [Theory]
+    [InlineData("tags-failed")]
+    [InlineData("removal-failed")]
+    [InlineData("tags-missing")]
+    [InlineData("removal-missing")]
+    [InlineData("privacy-failed")]
+    public async Task SecondaryAutomationReadsInvalidateInterruptedObservations(string operation)
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var config = new TorrentarrConfig();
+        config.Settings.Tagless = true;
+        config.TorrentClients["one"] = new() { Host = "fixture" };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["one"] = client.Object });
+        var clock = new TestClock { Now = DateTimeOffset.UtcNow.AddMinutes(-3) };
+        var first = clock.Now.ToUnixTimeSeconds();
+        var torrent = Item();
+        torrent.AddedOn = first - 3600;
+        torrent.IsPrivate = operation == "privacy-failed" ? null : false;
+        foreach (var kind in new[] { PersistedTorrentTimers.Upload, PersistedTorrentTimers.LegacyUpload, PersistedTorrentTimers.DownloadObservation })
+            Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, kind, "fixture", first, first, 60));
+        clock.Now = clock.Now.AddSeconds(30);
+        torrent.ObservedAtUnixSeconds = clock.Now.ToUnixTimeSeconds();
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object, new StalledUploadTracker(clock), clock);
+        var inventory = client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()));
+        if (operation is "tags-failed" or "removal-failed")
+            inventory.ThrowsAsync(new HttpRequestException("synthetic inventory read failure"));
+        else
+            inventory.ReturnsAsync([]);
+        client.Setup(c => c.GetTorrentPropertiesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("synthetic privacy read failure"));
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        if (operation == "tags-failed")
+            await Assert.ThrowsAsync<AggregateException>(() => service.UpdateSeedingTagsAsync("tv"));
+        else if (operation == "tags-missing")
+            await service.UpdateSeedingTagsAsync("tv");
+        else if (operation.StartsWith("removal", StringComparison.Ordinal))
+            await service.RemoveCompletedTorrentsAsync("tv");
+        else
+            await service.ApplySeedingLimitsAsync(torrent);
+        var rows = db.TorrentTimers.AsNoTracking().ToList();
+        Assert.All(rows.Where(row => operation != "privacy-failed" || row.Kind != PersistedTorrentTimers.DownloadObservation),
+            row => Assert.Equal((0L, 0L), (row.StartedAtUtc, row.ExpiresAtUtc)));
+        if (operation == "privacy-failed")
+            Assert.Equal(first + 60, rows.Single(row => row.Kind == PersistedTorrentTimers.DownloadObservation).ExpiresAtUtc);
+    }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("timeout")]
+    [InlineData("shutdown")]
+    public async Task InventoryObservationSeparatesCategoryScopeAndClientFailure(string operation)
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var clock = new TestClock { Now = DateTimeOffset.UtcNow.AddMinutes(-3) };
+        var first = clock.Now.ToUnixTimeSeconds();
+        var firstTorrent = Item();
+        firstTorrent.AddedOn = first - 3600;
+        var sibling = Item();
+        sibling.AddedOn = firstTorrent.AddedOn;
+        sibling.Hash = "sibling";
+        sibling.Category = "movies";
+        var other = Item();
+        other.AddedOn = firstTorrent.AddedOn;
+        other.ClientInstanceId = "other";
+        foreach (var torrent in new[] { firstTorrent, sibling, other })
+            foreach (var kind in new[] { PersistedTorrentTimers.DownloadObservation, PersistedTorrentTimers.Upload, PersistedTorrentTimers.Download })
+                Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, kind, "fixture", first, first, 60));
+        clock.Now = clock.Now.AddSeconds(30);
+        var client = new Mock<ITorrentClient>();
+        using var cancellation = new CancellationTokenSource();
+        var read = client.Setup(c => c.GetTorrentsAsync("tv", null, It.IsAny<CancellationToken>()));
+        if (operation == "success") read.ReturnsAsync([]);
+        else read.ThrowsAsync(new OperationCanceledException("synthetic interruption"));
+        if (operation == "shutdown") cancellation.Cancel();
+        if (operation == "success")
+            await AutomationInventoryObservation.ReadAsync(db, "one", client.Object, "tv", clock, cancellation.Token, NullLogger.Instance);
+        else
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => AutomationInventoryObservation.ReadAsync(db, "one", client.Object, "tv", clock, cancellation.Token, NullLogger.Instance));
+        var rows = db.TorrentTimers.AsNoTracking().ToList();
+        Assert.All(rows, row =>
+        {
+            var reset = row.Client == "ONE" && (operation == "success" && row.Hash == "EXAMPLE"
+                || operation == "timeout" && row.Kind != PersistedTorrentTimers.Download);
+            Assert.Equal(reset ? 0 : first + 60, row.ExpiresAtUtc);
+        });
+    }
+
     private sealed class TestClock : TimeProvider
     {
         public DateTimeOffset Now { get; set; }

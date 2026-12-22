@@ -3,6 +3,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -35,34 +36,48 @@ public sealed class FreeSpaceInventory
     }
 
     public static async Task<FreeSpaceInventory> ReadAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
-        ILogger logger, CancellationToken ct)
+        ILogger logger, CancellationToken ct, TorrentarrDbContext? db = null)
     {
+        ct.ThrowIfCancellationRequested();
         var result = new FreeSpaceInventory();
         var clients = registry.GetAllClients();
         foreach (var (id, cfg) in config.GetAllTorrentClients())
             if (!string.IsNullOrWhiteSpace(cfg.Host) && cfg.Host != "CHANGE_ME" && !cfg.Disabled && !clients.ContainsKey(id))
+            {
                 result.FailedClients.Add(id);
+                if (db != null)
+                    await AutomationInventoryObservation.RecordFailureAsync(db, id, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct, logger);
+            }
         foreach (var (id, client) in clients)
         {
             if (config.GetTorrentClient(id) is not { Disabled: false }) continue;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(10));
+            ct.ThrowIfCancellationRequested();
+            // One complete response avoids publishing a client's partially read categories.
+            var observedAt = DateTime.UtcNow.Ticks;
+            List<TorrentInfo> torrents;
             try
             {
-                // One complete response avoids publishing a client's partially read categories.
-                var observedAt = DateTime.UtcNow.Ticks;
-                var torrents = await client.GetTorrentsAsync(cancellationToken: timeout.Token);
-                foreach (var torrent in torrents) torrent.QBitInstanceName = id;
-                result.Torrents.AddRange(torrents.Select(t => new FreeSpaceTorrent(id, client, t, observedAt)));
-                result.ObservedClients[id] = observedAt;
-                result.ObservedEndpoints[id] = (client as RegisteredTorrentClient)?.EndpointBinding ?? torrents.FirstOrDefault()?.EndpointBinding;
+                torrents = await client.GetTorrentsAsync(cancellationToken: timeout.Token)
+                    ?? throw new IOException("Torrent inventory was not returned.");
             }
-            catch (Exception ex) when (!ct.IsCancellationRequested
-                && (ex is not OperationCanceledException || timeout.IsCancellationRequested))
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
+                var unexplainedCancellation = ex is OperationCanceledException && !timeout.IsCancellationRequested;
+                if (db != null)
+                    await AutomationInventoryObservation.RecordFailureAsync(db, id, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct, logger);
+                if (unexplainedCancellation) throw;
                 result.FailedClients.Add(id);
                 logger.LogWarning(ex, "[{Instance}] FreeSpace: unable to enumerate torrents", id);
+                continue;
             }
+            if (db != null)
+                await AutomationInventoryObservation.ObserveAsync(db, id, null, torrents, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct, logger);
+            foreach (var torrent in torrents) torrent.QBitInstanceName = id;
+            result.Torrents.AddRange(torrents.Select(t => new FreeSpaceTorrent(id, client, t, observedAt)));
+            result.ObservedClients[id] = observedAt;
+            result.ObservedEndpoints[id] = (client as RegisteredTorrentClient)?.EndpointBinding ?? torrents.FirstOrDefault()?.EndpointBinding;
         }
         if (!result.Complete) logger.LogWarning("FreeSpace: incomplete download inventory for {Clients}; allocating only for reachable clients", string.Join(", ", result.FailedClients));
         return result;

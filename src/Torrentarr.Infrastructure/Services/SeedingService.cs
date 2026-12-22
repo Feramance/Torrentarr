@@ -319,6 +319,16 @@ public class SeedingService : ISeedingService
         }
     }
 
+    private async Task<List<TorrentInfo>> ReadInventoryAsync(string clientId, ITorrentClient client, string? category, CancellationToken ct, bool authoritative = true)
+    {
+        try { return await AutomationInventoryObservation.ReadAsync(_dbContext, clientId, client, category, _clock, ct, _logger, _issues, authoritative); }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            _stalledUploads.ForgetDisconnected(clientId);
+            throw;
+        }
+    }
+
     private async Task<List<TorrentTracker>> ReadTrackerEvidenceAsync(ITorrentClient client, TorrentInfo torrent,
         CancellationToken ct, bool readPrivacy = false)
     {
@@ -562,7 +572,7 @@ public class SeedingService : ISeedingService
         IReadOnlyCollection<string> requested, CancellationToken ct)
     {
         if (!client.Capabilities.TrackerMutation || requested.Count == 0) return;
-        var current = (await client.GetTorrentsAsync(cancellationToken: ct))
+        var current = (await ReadInventoryAsync(torrent.ClientInstanceId, client, null, ct, authoritative: false))
             .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
         if (current == null || !SameRemovalCandidate(torrent, current)) return;
         current.ClientInstanceId = torrent.ClientInstanceId;
@@ -723,7 +733,7 @@ public class SeedingService : ISeedingService
                 Block("seeding.removal-disabled", $"Removal is disabled by an applicable policy (effective mode={policy.RemoveTorrent}).", "Review the applicable removal modes.");
             if (intent == TorrentRemovalIntent.UnregisteredDownload)
             {
-                var current = client == null ? null : (await client.GetTorrentsAsync(cancellationToken: ct))
+                var current = client == null ? null : (await ReadInventoryAsync(torrent.ClientInstanceId, client, null, ct, authoritative: false))
                     .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
                 if (current != null) current.ClientInstanceId = torrent.ClientInstanceId;
                 if (!TorrentProcessor.IsInactiveIncompleteDownload(torrent) || !TrackerRecovery.AllRegistrationsLost(trackers)
@@ -748,7 +758,7 @@ public class SeedingService : ISeedingService
                 var registrationLossRetirement = RegistrationLossPrecludesSeeding(torrent, trackers);
                 if (registrationLossRetirement && client != null)
                 {
-                    var current = (await client.GetTorrentsAsync(cancellationToken: ct))
+                    var current = (await ReadInventoryAsync(torrent.ClientInstanceId, client, null, ct, authoritative: false))
                         .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
                     if (current != null) current.ClientInstanceId = torrent.ClientInstanceId;
                     if (current == null || !SameRemovalCandidate(torrent, current, torrent.ObservedRetirementState)
@@ -770,7 +780,7 @@ public class SeedingService : ISeedingService
                     Block("seeding.limit", $"RemoveTorrent={policy.RemoveTorrent}; ratio={torrent.Ratio:F3}/{policy.MaxUploadRatio}; seed={torrent.SeedingTime}/{policy.MaxSeedingTime}s; state={torrent.State}", "Meet the effective ratio/time removal limits.");
                 if (intent == TorrentRemovalIntent.OrdinaryRetirement && client != null && blockers.Count == 0)
                 {
-                    var current = (await client.GetTorrentsAsync(cancellationToken: ct))
+                    var current = (await ReadInventoryAsync(torrent.ClientInstanceId, client, null, ct, authoritative: false))
                         .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
                     if (current == null || current.AmountLeft != 0 || !SameRemovalCandidate(torrent, current, torrent.ObservedRetirementState)
                         || !double.IsFinite(current.Ratio) || current.Ratio < torrent.Ratio || current.SeedingTime < torrent.SeedingTime)
@@ -1151,7 +1161,7 @@ public class SeedingService : ISeedingService
                 && CategoryOwnershipHelper.PrefixMatchAllowedForOwner(_config, category, instanceName);
             try
             {
-                torrents = await client.GetTorrentsAsync(includeSubcategories ? null : category, cancellationToken: cancellationToken);
+                torrents = await ReadInventoryAsync(instanceName, client, includeSubcategories ? null : category, cancellationToken);
                 if (includeSubcategories)
                     torrents = torrents.Where(t => CategoryPathHelper.CategoryEquals(
                         CategoryOwnershipHelper.ResolveOwningCategory(_config, t.Category, instanceName), category)).ToList();
@@ -1231,7 +1241,7 @@ public class SeedingService : ISeedingService
 
                 var imported = entry?.Imported == true && entry.AutoDeletePendingAddedOn == null
                     && torrent.AddedOn > 0 && entry.TorrentAddedOn == torrent.AddedOn;
-                var current = (await client.GetTorrentsAsync(cancellationToken: cancellationToken))
+                var current = (await ReadInventoryAsync(instanceName, client, null, cancellationToken, authoritative: false))
                     .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
                 if (current != null) current.ClientInstanceId = instanceName;
                 var sameCandidate = imported && current != null && !current.IsAutomationExcluded() && SameRemovalCandidate(torrent, current);
@@ -1292,7 +1302,7 @@ public class SeedingService : ISeedingService
                 catch (Exception ex) when (ex is not OperationCanceledException) { failures.Add(ex); }
             try
             {
-                var torrents = await client.GetTorrentsAsync(category, cancellationToken: cancellationToken);
+                var torrents = await ReadInventoryAsync(instanceName, client, category, cancellationToken);
                 var skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                 async Task RecordFailureAsync(TorrentInfo torrent, string operation, Exception error)
@@ -1302,7 +1312,7 @@ public class SeedingService : ISeedingService
                         skip.Add(torrent.Hash);
                         try
                         {
-                            var current = await client.GetTorrentsAsync(cancellationToken: cancellationToken);
+                            var current = await ReadInventoryAsync(instanceName, client, null, cancellationToken, authoritative: false);
                             if (!current.Any(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)))
                             {
                                 _stalledUploads.Evict(instanceName, torrent.Hash);
@@ -1439,8 +1449,9 @@ public class SeedingService : ISeedingService
             {
                 torrent.IsPrivate = (await client.GetTorrentPropertiesAsync(torrent.Hash, cancellationToken))?.IsPrivate;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
+                await ResetInterruptedUploadAsync(torrent, cancellationToken);
                 _logger.LogWarning(ex, "Error getting privacy evidence for torrent {Hash}", torrent.Hash);
             }
         }

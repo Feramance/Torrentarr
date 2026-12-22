@@ -14,10 +14,19 @@ public partial class TorrentProcessor
 
     private async Task<TorrentInfo?> ReadPausedUploadAsync(ITorrentClient client, TorrentInfo observed, CancellationToken ct)
     {
-        var current = await client.GetTorrentAsync(observed.Hash, ct);
+        TorrentInfo? current;
+        try { current = await client.GetTorrentAsync(observed.Hash, ct); }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            await TrackerObservation.ResetInterruptedUploadAsync(_dbContext, observed, _clock.GetUtcNow().ToUnixTimeSeconds(), ct, _logger, _issues);
+            throw;
+        }
         if (current == null || current.AddedOn <= 0 || !SeedingService.SameRemovalCandidate(observed, current)
             || !IsFinishedPausedUpload(current) || current.IsAutomationExcluded())
+        {
+            await TrackerObservation.ResetInterruptedUploadAsync(_dbContext, observed, _clock.GetUtcNow().ToUnixTimeSeconds(), ct, _logger, _issues);
             return null;
+        }
 
         current.ClientInstanceId = observed.ClientInstanceId;
         return current;

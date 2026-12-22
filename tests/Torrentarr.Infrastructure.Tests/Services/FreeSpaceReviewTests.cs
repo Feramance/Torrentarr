@@ -1160,6 +1160,50 @@ public sealed class FreeSpaceReviewTests : IDisposable
         client.Verify(c => c.ResumeTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    [Theory]
+    [InlineData("disconnected")]
+    [InlineData("failed")]
+    [InlineData("empty")]
+    [InlineData("shutdown")]
+    public async Task FullStorageInventory_FencesOnlyAuthoritativeClientObservations(string outcome)
+    {
+        var affected = Client("one", true);
+        var healthy = new TorrentInfo
+        {
+            Hash = "present",
+            ClientInstanceId = "two",
+            AddedOn = 1,
+            Category = "unmanaged",
+            State = "stalledUP",
+            Progress = 1,
+            NumSeeds = 0,
+            NumLeechs = 0,
+            Uploaded = 0
+        };
+        Client("two", true, healthy);
+        var seen = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 10;
+        var old = new TorrentInfo { Hash = "missing", ClientInstanceId = "one", AddedOn = 1, Category = "movies" };
+        foreach (var item in new[] { old, healthy })
+            PersistedTorrentTimers.Observe(_db, item, PersistedTorrentTimers.Upload, "fixture", seen, seen, 60).Should().NotBeNull();
+        PersistedTorrentTimers.Observe(_db, old, PersistedTorrentTimers.DownloadObservation, "fixture", seen, seen, 60).Should().NotBeNull();
+        PersistedTorrentTimers.Observe(_db, old, PersistedTorrentTimers.Download, "fixture", seen, seen, 60).Should().NotBeNull();
+        using var ct = new CancellationTokenSource();
+        if (outcome == "disconnected") _clients.Remove("one");
+        else if (outcome == "failed") affected.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("fixture read failure"));
+        else if (outcome == "shutdown") ct.Cancel();
+        var categories = new HashSet<string> { "movies" };
+        if (outcome == "shutdown")
+            await FluentActions.Awaiting(() => Service().ProcessAsync(categories, ct.Token)).Should().ThrowAsync<OperationCanceledException>();
+        else await Service().ProcessAsync(categories, ct.Token);
+        var rows = _db.TorrentTimers.AsNoTracking().ToList();
+        rows.Single(r => r.Client == "TWO").StartedAtUtc.Should().Be(seen);
+        rows.Where(r => r.Client == "ONE" && r.Kind != PersistedTorrentTimers.Download).Should().HaveCount(2)
+            .And.OnlyContain(r => r.StartedAtUtc == (outcome == "shutdown" ? seen : 0));
+        rows.Single(r => r.Client == "ONE" && r.Kind == PersistedTorrentTimers.Download).StartedAtUtc
+            .Should().Be(outcome == "empty" ? 0 : seen);
+    }
+
     [Fact]
     public async Task Cancellation_IsNotAnEmptyInventory()
     {
