@@ -23,6 +23,8 @@ public interface IArrImportService
 
     Task ReconcileFailedTorrentMovesAsync(string category, CancellationToken ct = default) => Task.CompletedTask;
 
+    Task ReconcilePreparedQueueAttributionAsync(string instance, CancellationToken ct = default) => Task.CompletedTask;
+
     Task ReconcileImportRescuesAsync(string category, CancellationToken ct = default) => Task.CompletedTask;
 
     Task<ImportRescueOutcome> TryRescueImportAsync(TorrentInfo torrent, string category, CancellationToken ct = default)

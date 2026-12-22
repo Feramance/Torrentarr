@@ -28,11 +28,25 @@ internal static class TorrentStateCommands
 
     internal sealed record Receipt(string ActionId, string Kind, long AddedOn, string Stage, string? TargetCategory,
         long RecordedAt, string Category, string SavePath, string ContentPath,
-        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? Owner = null);
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? Owner = null,
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? EndpointBinding = null);
     internal sealed record Dispatch(string Key, Receipt Receipt, bool Persisted);
 
     private static string Key(TorrentInfo torrent) =>
-        MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "state-command");
+        MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, torrent.EndpointBinding == null
+            ? "state-command" : "endpoint:" + torrent.EndpointBinding + "|state-command");
+
+    private static Receipt? PendingUnboundCommand(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        if (torrent.EndpointBinding == null) return null;
+        var legacy = ReadRaw(db, MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "state-command"));
+        if (legacy == null) return null;
+        var receipt = Parse(legacy);
+        // Existing uncertain commands remain a hold, never proof that this endpoint
+        // accepted the action or permission to replay it.
+        return (receipt.AddedOn >= torrent.AddedOn && Pending(receipt) || receipt.AddedOn == torrent.AddedOn && receipt.Kind == ProtectedRecycle && receipt.Stage == "confirmed")
+            ? receipt with { Stage = "binding-unverified" } : null;
+    }
 
     private static string? ReadRaw(TorrentarrDbContext db, string key) =>
         db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
@@ -46,9 +60,26 @@ internal static class TorrentStateCommands
     {
         if (!db.Database.IsSqlite()) return null;
         var raw = ReadRaw(db, Key(torrent));
-        if (raw == null) return null;
-        var receipt = Parse(raw);
-        return receipt.AddedOn == torrent.AddedOn && Pending(receipt) ? receipt : null;
+        if (raw != null)
+        {
+            var receipt = Parse(raw);
+            if (receipt.AddedOn == torrent.AddedOn && receipt.EndpointBinding == torrent.EndpointBinding && Pending(receipt))
+                return receipt;
+        }
+        return PendingUnboundCommand(db, torrent);
+    }
+
+    // A legacy/unverified pause marker must not permit a fresh resume while a different endpoint
+    // still has an unresolved command for the same incarnation. This is a hold only, never replay evidence.
+    internal static bool HasUnresolvedCommandInOtherBindings(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        if (!db.Database.IsSqlite() || torrent.EndpointBinding == null) return false;
+        var prefix = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "endpoint:");
+        var current = Key(torrent);
+        return db.MaintenanceState.AsNoTracking().Where(row => row.Key != current && row.Key.StartsWith(prefix)
+                && row.Key.EndsWith("|state-command"))
+            .Select(row => row.Data).AsEnumerable()
+            .Select(Parse).Any(receipt => receipt.AddedOn >= torrent.AddedOn && Pending(receipt));
     }
 
     internal static bool HasPendingStorageCommands(TorrentarrDbContext db) => db.Database.IsSqlite()
@@ -84,15 +115,16 @@ internal static class TorrentStateCommands
     {
         var key = Key(torrent);
         var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, torrent.AddedOn, "dispatching", targetCategory,
-            DateTime.UtcNow.Ticks, torrent.Category, torrent.SavePath, torrent.ContentPath, TorrentCommandProcessOwner.Id);
+            DateTime.UtcNow.Ticks, torrent.Category, torrent.SavePath, torrent.ContentPath, TorrentCommandProcessOwner.Id, torrent.EndpointBinding);
         if (!db.Database.IsSqlite()) return new(key, receipt, false);
 
         using var transaction = db.Database.BeginTransaction();
+        if (PendingUnboundCommand(db, torrent) != null) return null;
         var raw = ReadRaw(db, key);
         if (raw != null)
         {
             var previous = Parse(raw);
-            if (previous.AddedOn > torrent.AddedOn
+            if (previous.EndpointBinding != torrent.EndpointBinding || previous.AddedOn > torrent.AddedOn
                 || previous.AddedOn == torrent.AddedOn
                     && (previous.Kind == ProtectedRecycle && previous.Stage == "confirmed"
                         || Pending(previous) && !CanRetry(previous, kind, observationStartedAt, retryIntervalSeconds))) return null;
@@ -134,7 +166,7 @@ internal static class TorrentStateCommands
         try
         {
             if (ownRoutinePause && !run)
-                MaintenancePersistence.Write(db, key, new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn });
+                MaintenancePersistence.Write(db, key, new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding });
             accepted = run
                 ? await client.ResumeTorrentsAsync([torrent.Hash], ct)
                 : await client.PauseTorrentsAsync([torrent.Hash], ct);
@@ -251,7 +283,7 @@ internal static class TorrentStateCommands
         var raw = ReadRaw(db, key);
         if (raw == null) return;
         var receipt = Parse(raw);
-        if (!Pending(receipt) || receipt.AddedOn > torrent.AddedOn || observationStartedAt <= receipt.RecordedAt
+        if (receipt.EndpointBinding != torrent.EndpointBinding || !Pending(receipt) || receipt.AddedOn > torrent.AddedOn || observationStartedAt <= receipt.RecordedAt
             || onlyKind != null && receipt.Kind != onlyKind
             || nonStorageOnly && receipt.Kind is Pause or Resume) return;
         // A live request can still retry after its target first becomes visible.
@@ -284,7 +316,8 @@ internal static class TorrentStateCommands
             var separator = row.Key.IndexOf('|');
             if (separator <= 0 || !inventory.ObservedClients.TryGetValue(row.Key[..separator], out var observedAt)) continue;
             var receipt = Parse(row.Data);
-            if (!Pending(receipt) || receipt.Kind == ProtectedRecycle || observedAt <= receipt.RecordedAt) continue;
+            if (receipt.EndpointBinding != inventory.ObservedEndpoints.GetValueOrDefault(row.Key[..separator])
+                || !Pending(receipt) || receipt.Kind == ProtectedRecycle || observedAt <= receipt.RecordedAt) continue;
             SetObservedOutcome(db, row.Key, row.Data, receipt, receipt.Kind is Remove or Delete ? "confirmed" : "superseded");
         }
     }
@@ -298,8 +331,11 @@ internal static class TorrentStateCommands
             UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={key} AND Data={raw}
             """);
         if (transaction == null) return;
-        var pauseKey = key[..^"state-command".Length] + "routine-pause";
-        if (updated == 1 && MaintenancePersistence.Read<PauseOwnership>(db, pauseKey).AddedOn == receipt.AddedOn)
+        var clientEnd = key.IndexOf('|');
+        var hashEnd = key.IndexOf('|', clientEnd + 1);
+        var pauseKey = key[..(hashEnd + 1)] + "routine-pause";
+        var claim = MaintenancePersistence.Read<PauseOwnership>(db, pauseKey);
+        if (updated == 1 && claim.AddedOn == receipt.AddedOn && claim.EndpointBinding == receipt.EndpointBinding)
             MaintenancePersistence.Write(db, pauseKey, new PauseOwnership());
         transaction.Commit();
     }

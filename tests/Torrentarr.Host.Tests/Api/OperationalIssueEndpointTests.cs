@@ -30,6 +30,7 @@ public sealed class OperationalIssueEndpointTests
     {
         public IssueClock Clock { get; } = new();
         public ITorrentClientRegistry? Registry { get; init; }
+        public IProcessOrchestrator? Workers { get; init; }
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             base.ConfigureWebHost(builder);
@@ -37,6 +38,7 @@ public sealed class OperationalIssueEndpointTests
             {
                 services.AddSingleton<TimeProvider>(Clock);
                 if (Registry != null) services.AddSingleton<ITorrentClientRegistry>(Registry);
+                if (Workers != null) services.AddSingleton<IProcessOrchestrator>(Workers);
             });
         }
     }
@@ -122,6 +124,43 @@ public sealed class OperationalIssueEndpointTests
         recurrent.GetProperty("resolvedAt").ValueKind.Should().Be(JsonValueKind.Null);
         recurrent.GetProperty("repairProgress").ValueKind.Should().Be(JsonValueKind.Null);
         recurrent.GetProperty("repairHistory")[0].GetProperty("outcome").GetString().Should().Be("verified");
+    }
+
+    [Theory]
+    [InlineData("/web")]
+    [InlineData("/api")]
+    public async Task ActiveWorkerErrorShowsCheckingOnlyWhileItsNewerCycleIsObserved(string prefix)
+    {
+        const string instance = "Sonarr-checking";
+        var state = new ProcessStatus { Name = instance, IsAlive = true };
+        var worker = new Mock<IProcessOrchestrator>(MockBehavior.Strict);
+        worker.Setup(w => w.GetProcessStatusAsync()).ReturnsAsync(new Dictionary<string, ProcessStatus> { [instance] = state });
+        using var factory = new IssueFactory { Workers = worker.Object };
+        using var client = factory.CreateClientWithApiToken();
+        var reporter = factory.Services.GetRequiredService<IOperationalIssueReporter>();
+        var report = new OperationalIssueReport("worker.search", "system", "Worker search recovery fixture", "", "",
+            ArrInstance: instance, SubjectType: "loop", SubjectId: "search");
+        await reporter.ReportAsync(report);
+        factory.Clock.Advance(45);
+        var now = factory.Clock.GetUtcNow();
+        state.ConfigRevision = factory.Services.GetRequiredService<TorrentarrConfig>().LatestRevision;
+        state.LastHeartbeat = now.UtcDateTime;
+        state.Search = new("Running", now.AddSeconds(-5));
+
+        async Task<JsonElement> Sample() =>
+            (await client.GetFromJsonAsync<JsonElement>($"{prefix}/issues?state=active&instance={instance}"))
+            .GetProperty("items").EnumerateArray().Single().GetProperty("examples")[0];
+        var checking = await Sample();
+        checking.GetProperty("severity").GetString().Should().Be("error");
+        checking.GetProperty("resolvedAt").ValueKind.Should().Be(JsonValueKind.Null);
+        checking.GetProperty("repairProgress").GetProperty("state").GetString().Should().Be("checking");
+
+        factory.Clock.Advance(15);
+        var stale = await Sample();
+        stale.GetProperty("repairProgress").ValueKind.Should().Be(JsonValueKind.Null);
+        stale.GetProperty("resolvedAt").ValueKind.Should().Be(JsonValueKind.Null);
+        worker.Verify(w => w.GetProcessStatusAsync(), Times.Exactly(2));
+        worker.VerifyNoOtherCalls();
     }
 
     [Theory]

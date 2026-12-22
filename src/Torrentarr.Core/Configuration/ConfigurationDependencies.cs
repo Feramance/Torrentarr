@@ -17,7 +17,11 @@ public static class ConfigurationDependencies
         var config = JObject.Parse(json);
         config.Remove("WebUI");
         config.Remove("Arrs");
-        if (config["Settings"] is JObject settings) settings.Remove("ConsoleLevel");
+        if (config["Settings"] is JObject settings)
+        {
+            settings.Remove("ConsoleLevel");
+            settings.Remove("Logging");
+        }
 
         var pacing = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         if (config["ArrInstances"] is JObject instances)

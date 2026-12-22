@@ -6,7 +6,7 @@ public sealed record IssueEvidence(string? Detail = null, string[]? Operations =
     int? AffectedFiles = null, int? AffectedTorrents = null, MaintenanceDiagnosticExample[]? Files = null,
     TorrentRemovalEvidence? Removal = null, FailureDiagnosis? Failure = null, string[]? TorrentHashes = null,
     string[]? AffectedArrInstances = null, DateTime? AffectedArrCheckedAt = null, int AffectedArrScanOffset = 0, string? AffectedArrScope = null,
-    TorrentSubjectDisplay? TorrentSubject = null);
+    TorrentSubjectDisplay? TorrentSubject = null, DateTimeOffset? AutomaticRecheckEligibleAt = null);
 
 public sealed record TorrentSubjectDisplay(string ClientInstance, string Hash, string? Name, string? Category)
 {

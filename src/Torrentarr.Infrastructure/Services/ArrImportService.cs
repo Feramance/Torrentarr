@@ -51,13 +51,15 @@ public partial class ArrImportService : IArrImportService
         "Check Arr connectivity, its queue, category ownership and application logs.",
         ArrInstance: CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) ?? "", SubjectType: "torrent", SubjectId: hash.ToUpperInvariant(), Target: "logs");
 
-    private async Task ObserveAsync(string operation, string category, string hash, bool success, CancellationToken ct, string? evidence = null, Exception? error = null)
+    private async Task ObserveAsync(string operation, string category, string hash, bool success, CancellationToken ct, string? evidence = null, Exception? error = null, DateTimeOffset? automaticRecheckEligibleAt = null)
     {
         if (_issues == null) return;
         var issue = ImportIssue(operation, category, hash);
         if (!success) issue = issue.WithFailure(error != null
             ? FailureDiagnostics.FromException(error, "Arr", operation)
             : FailureObservation.Current ?? FailureDiagnostics.Create("Arr", operation, "unknown"));
+        if (!success && automaticRecheckEligibleAt.HasValue)
+            issue = issue with { Evidence = (issue.Evidence ?? new IssueEvidence()) with { AutomaticRecheckEligibleAt = automaticRecheckEligibleAt } };
         if (success) await _issues.ResolveAsync(issue, ct); else await _issues.ReportAsync(issue.WithEvidence($"Operation={operation}; category={category}; torrent={hash}; {evidence ?? "Arr operation returned false without additional response details."}"), ct);
     }
 
@@ -94,12 +96,11 @@ public partial class ArrImportService : IArrImportService
             if (receipt?.State == "pending") return false;
             if (receipt != null && receipt.AddedOn != torrent.AddedOn) receipt = null;
             var type = arr.Type.ToLowerInvariant();
-            if (receipt != null && (!HashMatches(receipt.Hash, torrent.Hash)
-                || !receipt.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
-                || receipt.Server != ArrActivityTracking.ServerKey(arr)
-                || receipt.Instance != section || receipt.Type != type
-                || ClientPathKey(receipt.ContentPath) != ClientPathKey(torrent.ContentPath)
-                || ClientPathKey(receipt.SavePath) != ClientPathKey(torrent.SavePath))) return false;
+            if (receipt != null && !HasImportReceiptScope(receipt, torrent, section, arr)) return false;
+            if (receipt is { State: "confirmed", ClientEndpointBinding: null } && torrent.EndpointBinding != null)
+                return await TryBindLegacyConfirmedImportAsync(key, previous!, receipt, torrent, arr, historySince, cancellationToken);
+            if (receipt != null && !string.Equals(receipt.ClientEndpointBinding, torrent.EndpointBinding, StringComparison.Ordinal))
+                return false;
             if (receipt == null && (string.IsNullOrWhiteSpace(torrent.ClientInstanceId)
                 || torrent.AddedOn is <= 0 or > 253402300799
                 || string.IsNullOrWhiteSpace(torrent.ContentPath)))

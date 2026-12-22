@@ -154,6 +154,10 @@ internal sealed class PauseOwnership
 {
     public bool Owned { get; set; }
     public long AddedOn { get; set; }
+    public string? EndpointBinding { get; set; }
+
+    internal bool Matches(TorrentInfo torrent) => AddedOn == torrent.AddedOn
+        && string.Equals(EndpointBinding, torrent.EndpointBinding, StringComparison.Ordinal);
     public bool PauseObserved { get; set; }
     public long ResumedAt { get; set; }
 }

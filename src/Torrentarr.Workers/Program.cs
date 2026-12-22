@@ -40,6 +40,7 @@ Directory.CreateDirectory(logsPath);
 var levelSwitch = new LoggingLevelSwitch(LogEventLevel.Information);
 
 // Configure Serilog - write to .config/logs/ with process metadata enrichment
+var fileSink = new ServiceLogSink(logsPath, "Worker", waitForConfiguration: true);
 Log.Logger = new LoggerConfiguration()
     .MinimumLevel.ControlledBy(levelSwitch)
     .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
@@ -48,7 +49,7 @@ Log.Logger = new LoggerConfiguration()
     .Enrich.WithProperty("ProcessInstance", instanceName)
     .Enrich.WithProperty("ProcessId", Environment.ProcessId)
     .Enrich.WithProperty("MachineName", Environment.MachineName)
-    .WriteTo.Sink(new ServiceLogSink(logsPath, "Worker"))
+    .WriteTo.Sink(fileSink)
     .WriteTo.Console(new ServiceLogFormatter(colour: true))
     .CreateLogger();
 
@@ -139,6 +140,7 @@ try
                 await Task.Delay(250, monitorCts.Token);
             }
         }
+        fileSink.AttachConfiguration(config);
         levelSwitch.MinimumLevel = LiveConfigurationRuntime.ParseLevel(config.Settings.ConsoleLevel);
         Log.Information("Configuration loaded successfully");
     }
@@ -813,10 +815,15 @@ class ArrWorkerService : BackgroundService
             _logger.LogWarning(ex, "Periodic Arr command failed; continuing torrent processing for {Instance}", _context.InstanceName);
         }
 
-        // Process all torrents for this category (excluding special categories which are handled globally)
+        // A fresh configured Arr rejection takes precedence over futile manual import.
         if (!_instanceConfig.SearchOnly)
+        {
+            using (var queueScope = _serviceProvider.CreateScope())
+                if (queueScope.ServiceProvider.GetService<ArrSyncService>() is { } sync)
+                    await sync.SyncQueueForTorrentCycleAsync(_context.InstanceName, clientIds, cancellationToken);
             if (clientIds == null) await torrentProcessor.ProcessTorrentsAsync(_instanceConfig.Category, cancellationToken);
             else await torrentProcessor.ProcessTorrentsAsync(_instanceConfig.Category, clientIds, cancellationToken);
+        }
 
         try
         {
@@ -861,6 +868,8 @@ class ArrWorkerService : BackgroundService
 
     internal async Task<SearchResult?> ProcessSearchAsync(CancellationToken cancellationToken, DateTimeOffset? deadline)
     {
+        if (_yearCursor.ObserveScope(_context.InstanceName, _instanceConfig))
+            _searchLoopCompleted = false;
         using var scope = _serviceProvider.CreateScope();
         var syncService = scope.ServiceProvider.GetRequiredService<ArrSyncService>();
         var arrMediaService = scope.ServiceProvider.GetRequiredService<IArrMediaService>();

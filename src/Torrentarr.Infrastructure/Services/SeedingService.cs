@@ -451,6 +451,16 @@ public class SeedingService : ISeedingService
         {
             // Versioned observations never promote legacy client counters to trusted seeding credit.
             var policyFingerprint = "protection-v2:" + Newtonsoft.Json.JsonConvert.SerializeObject(policy);
+            if (torrent.EndpointBinding is { } endpoint)
+            {
+                var announces = allTrackers.Where(t => host.Length == 0 || TrackerHostMatches(ExtractTrackerHost(t.Url), host))
+                    .Select(t => t.Url).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+                // Do not store raw announce URLs or carry positive credit across account/endpoint changes.
+                healthy &= announces.Length > 0 && announces.All(url => Uri.TryCreate(url, UriKind.Absolute, out var address)
+                    && !string.IsNullOrEmpty(address.Host));
+                policyFingerprint += ":endpoint:" + endpoint + ":announce:"
+                    + TagAssignmentCommands.Scope(Newtonsoft.Json.JsonConvert.SerializeObject(announces));
+            }
             var key = ObservationKey(torrent, host, policyFingerprint);
             using var transaction = observe ? _dbContext.Database.BeginTransaction() : null;
             var observation = MaintenancePersistence.Read<ProtectionObservation>(_dbContext, key);
@@ -816,7 +826,7 @@ public class SeedingService : ISeedingService
     }
 
     internal static bool SameRemovalCandidate(TorrentInfo expected, TorrentInfo current, string? expectedState = null)
-        => expected.AddedOn == current.AddedOn && expected.Category == current.Category
+        => expected.EndpointBinding == current.EndpointBinding && expected.AddedOn == current.AddedOn && expected.Category == current.Category
             && (expectedState ?? expected.State) == current.State && expected.Progress == current.Progress && expected.LastActivity == current.LastActivity
             && expected.SavePath == current.SavePath && expected.ContentPath == current.ContentPath;
 
@@ -1350,7 +1360,8 @@ public class SeedingService : ISeedingService
         if (torrent.IsAutomationExcluded()) return;
         var client = GetClient(torrent);
         if (client == null || !client.Capabilities.PerTorrentLimits || !_config.IsOperationCurrent()) return;
-        var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "native-limits");
+        var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, torrent.EndpointBinding == null
+            ? "native-limits" : "native-limits:" + torrent.EndpointBinding);
         var state = MaintenancePersistence.Read<ProtectionObservation>(_dbContext, key);
         if (state.AddedOn != torrent.AddedOn) state = new();
         var configured = torrent.IsPrivate != false || HasConfiguredProtection(torrent);

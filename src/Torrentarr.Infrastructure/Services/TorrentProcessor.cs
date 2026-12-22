@@ -103,24 +103,41 @@ public partial class TorrentProcessor : ITorrentProcessor
         return _seedingService != null && await _seedingService.HnrAllowsDeleteAsync(current, "routine pause", ct);
     }
 
-    private bool CanResumeAutomatically(TorrentInfo torrent)
-    {
-        var ownership = MaintenancePersistence.Read<PauseOwnership>(_dbContext,
-            MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause"));
-        var allowed = ownership.Owned && ownership.AddedOn == torrent.AddedOn
-            && !(torrent.Progress < 1 && _config.GetTorrentClient(torrent.ClientInstanceId)?.FreeSpace.Any(m => m.Enabled) == true);
-        _logger.LogInformation("Automatic resume decision for {Hash}: allowed={Allowed}, pauseOwned={Owned}, sameTorrent={SameTorrent}", torrent.Hash, allowed, ownership.Owned, ownership.AddedOn == torrent.AddedOn);
-        return allowed;
-    }
+    private bool CanResumeAutomatically(TorrentInfo torrent) =>
+        _config.GetTorrentClient(torrent.ClientInstanceId) is { Disabled: false, AutoResume: true } settings
+        && torrent.AddedOn > 0 && TorrentStateCommands.IsPaused(torrent) && !torrent.SuperSeeding
+        && !torrent.IsAutomationExcluded() && !HasTag(torrent, IgnoredTag)
+        && !FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, torrent)
+        && !settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
+        && TorrentTags.MatchAny(torrent.Tags, settings.Maintenance.ExcludedTags) == null
+        && FreeSpaceService.AllowsUnallocatedResume(_config, torrent, settings);
 
-    private async Task ResumeOwnedPauseAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
+    private async Task ResumePausedDownloadAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
     {
-        if (IsFinishedPausedUpload(torrent) || !CanResumeAutomatically(torrent)) return;
+        if (ParseTorrentState(torrent.State) != TorrentState.PausedDownloading || torrent.AmountLeft <= 0
+            || !CanResumeAutomatically(torrent)) return;
         var observedAt = DateTime.UtcNow.Ticks;
         var current = (await client.GetTorrentsAsync(cancellationToken: ct))
             .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
-        if (current == null || !SeedingService.SameRemovalCandidate(torrent, current) || current.IsAutomationExcluded()) return;
+        if (current == null || !SeedingService.SameRemovalCandidate(torrent, current) || current.AmountLeft != torrent.AmountLeft) return;
         current.ClientInstanceId = torrent.ClientInstanceId;
+        if (!CanResumeAutomatically(current)) return;
+        if (_seedingService != null)
+        {
+            try
+            {
+                current.IsPrivate ??= (await client.GetTorrentPropertiesAsync(current.Hash, ct))?.IsPrivate;
+                var trackers = await client.GetTorrentTrackersAsync(current.Hash, ct);
+                if (trackers == null || TrackerRecovery.ResumeCooldownActive(_dbContext, current.ClientInstanceId, trackers, _clock.GetUtcNow())
+                    || _seedingService.GetProtectionDecisions(current, trackers)?.Any(d => d.NativeStopLimitRisk) == true)
+                    return;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Automatic resume held for {Hash}: tracker or native stop-limit evidence unavailable", current.Hash);
+                return;
+            }
+        }
         await SetRoutineRunningAsync(client, current, true, observedAt, "resume", ct);
     }
 
@@ -134,7 +151,8 @@ public partial class TorrentProcessor : ITorrentProcessor
     private async Task<bool> SetRoutineRunningAsync(ITorrentClient client, TorrentInfo torrent, bool run,
         long observedAt, string action, CancellationToken ct)
     {
-        if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return false;
+        if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+            || run && !CanResumeAutomatically(torrent)) return false;
         return LogActionResult(torrent, action, await TorrentStateCommands.SetRunningAsync(
             _dbContext, client, torrent, run, observedAt, ct, ownRoutinePause: true));
     }
@@ -143,15 +161,15 @@ public partial class TorrentProcessor : ITorrentProcessor
     {
         if (_seedingService == null || IsFinishedPausedUpload(torrent) || !(torrent.IsStopped || torrent.State.Contains("paused", StringComparison.OrdinalIgnoreCase)) || HasTag(torrent, IgnoredTag)
             || HasTag(torrent, FreeSpacePausedTag) || !_config.IsOperationCurrent()
-            || _config.GetTorrentClient(torrent.ClientInstanceId) is not { Disabled: false } settings
+            || _config.GetTorrentClient(torrent.ClientInstanceId) is not { Disabled: false, AutoResume: true } settings
             || ResolveOwner(torrent) == null) return false;
         var pause = MaintenancePersistence.Read<PauseOwnership>(_dbContext,
             MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause"));
-        if (!settings.TrackerRecoveryEnabled || !pause.Owned || pause.AddedOn != torrent.AddedOn
+        if (!settings.TrackerRecoveryEnabled || !pause.Owned || !pause.Matches(torrent)
             || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
             || TorrentTags.MatchAny(torrent.Tags, settings.Maintenance.ExcludedTags) != null) return false;
         // Download resumes with storage monitors belong to the coordinated allocator.
-        if (torrent.Progress < 1 && settings.FreeSpace.Any(m => m.Enabled)) return false;
+        if (!FreeSpaceService.AllowsUnallocatedResume(_config, torrent, settings)) return false;
         var observedAt = DateTime.UtcNow.Ticks;
         var current = (await client.GetTorrentsAsync(cancellationToken: ct))
             .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
@@ -984,7 +1002,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                     if (pausedUpload)
                         await ResumeFinishedUploadAsync(client, torrent, ignoreYoungerThan, removalDue: true, ct);
                     else if (torrent.IsStopped && leaveAlone && !HasTag(torrent, FreeSpacePausedTag))
-                        await ResumeOwnedPauseAsync(client, torrent, ct);
+                        await ResumePausedDownloadAsync(client, torrent, ct);
                     return;
                 }
             }
@@ -1108,7 +1126,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             _logger.LogInformation("Resuming stopped torrent (leave_alone): [{Name}] | State[{State}] | Hash[{Hash}]",
                 torrent.Name, torrent.State, torrent.Hash);
-            await ResumeOwnedPauseAsync(client, torrent, ct);
+            await ResumePausedDownloadAsync(client, torrent, ct);
         }
         // Branch 8: Stalled DL / MetaDL + not stalled_ignore → stalled processing (qBitrr line 6134-6140)
         else if ((state is TorrentState.MetadataDownloading or TorrentState.ForcedMetaDL
@@ -1156,7 +1174,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 && !HasTag(torrent, IgnoredTag))
             {
                 _logger.LogInformation("Resuming stopped torrent (in ignore cache): [{Name}]", torrent.Name);
-                await ResumeOwnedPauseAsync(client, torrent, ct);
+                await ResumePausedDownloadAsync(client, torrent, ct);
             }
             else
             {
@@ -1185,7 +1203,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             _logger.LogInformation("Resuming incomplete paused download: [{Name}] | Progress[{Progress:P1}] | Hash[{Hash}]",
                 torrent.Name, torrent.Progress, torrent.Hash);
             _cache.AddToIgnoreCache(torrent.QBitInstanceName, torrent.Hash, TimeSpan.FromSeconds(ignoreYoungerThan));
-            await ResumeOwnedPauseAsync(client, torrent, ct);
+            await ResumePausedDownloadAsync(client, torrent, ct);
         }
         // Branch 13: Percentage threshold — high progress, not complete, already filtered (qBitrr line 6174-6181)
         else if (torrent.Progress <= (arrCfg?.Torrent.MaximumDeletablePercentage ?? 0.99)

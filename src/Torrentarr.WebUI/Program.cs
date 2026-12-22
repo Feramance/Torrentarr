@@ -57,6 +57,7 @@ var builder = WebApplication.CreateBuilder(args);
 TrustedProxyConfiguration.Configure(builder.Services);
 
 // Configure Serilog - write to .config/logs/ with process metadata enrichment
+var fileSink = new ServiceLogSink(logsPath, "WebUI", waitForConfiguration: true);
 Log.Logger = new LoggerConfiguration()
     .MinimumLevel.ControlledBy(levelSwitch)
     .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
@@ -65,7 +66,7 @@ Log.Logger = new LoggerConfiguration()
     .Enrich.WithProperty("ProcessType", "WebUI")
     .Enrich.WithProperty("ProcessId", Environment.ProcessId)
     .Enrich.WithProperty("MachineName", Environment.MachineName)
-    .WriteTo.Sink(new ServiceLogSink(logsPath, "WebUI"))
+    .WriteTo.Sink(fileSink)
     .WriteTo.Console(new ServiceLogFormatter(colour: true))
     .CreateLogger();
 
@@ -136,6 +137,7 @@ catch (Exception ex)
     Log.Fatal(ex, "Failed to load configuration");
     Environment.Exit(1);
 }
+fileSink.AttachConfiguration(configForDI);
 if (string.IsNullOrEmpty(configForDI.WebUI.Token))
 {
     var tokenBytes = new byte[32];

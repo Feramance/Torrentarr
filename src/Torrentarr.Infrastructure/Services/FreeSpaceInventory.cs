@@ -13,6 +13,7 @@ public sealed class FreeSpaceInventory
     public List<FreeSpaceTorrent> Torrents { get; } = [];
     public HashSet<string> FailedClients { get; } = new(StringComparer.OrdinalIgnoreCase);
     internal Dictionary<string, long> ObservedClients { get; } = new(StringComparer.OrdinalIgnoreCase);
+    internal Dictionary<string, string?> ObservedEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
     public bool Complete => FailedClients.Count == 0;
 
     public static async Task PauseAndRollbackMarkerAsync(ITorrentClient client, string hash, Func<Task> clearMarker, CancellationToken ct)
@@ -54,6 +55,7 @@ public sealed class FreeSpaceInventory
                 foreach (var torrent in torrents) torrent.QBitInstanceName = id;
                 result.Torrents.AddRange(torrents.Select(t => new FreeSpaceTorrent(id, client, t, observedAt)));
                 result.ObservedClients[id] = observedAt;
+                result.ObservedEndpoints[id] = (client as RegisteredTorrentClient)?.EndpointBinding ?? torrents.FirstOrDefault()?.EndpointBinding;
             }
             catch (Exception ex) when (!ct.IsCancellationRequested
                 && (ex is not OperationCanceledException || timeout.IsCancellationRequested))

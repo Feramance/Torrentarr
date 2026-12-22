@@ -20,6 +20,10 @@ public class TorrentInfo
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public long ObservedAtUnixSeconds { get; set; }
 
+    // Assigned by the registered client adapter, never accepted from client JSON.
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public string? EndpointBinding { get; set; }
+
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public string? ObservedRetirementState { get; set; }
 

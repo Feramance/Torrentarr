@@ -198,9 +198,11 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task CatalogFallbackKeepsMissingEpisodesSearchableAndWithholdsUnverifiedUpgrades(bool incompleteSupplementalFile)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task CatalogFallbackKeepsMissingEpisodesSearchableAndWithholdsUnverifiedUpgrades(bool incompleteSupplementalFile, bool upgradesEnabled)
     {
         _version = "v3";
         _episodeMetadataFixture = true;
@@ -209,8 +211,8 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         var cfg = new TorrentarrConfig();
         var arr = new ArrInstanceConfig { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv" };
         arr.Search.SearchMissing = true;
-        arr.Search.QualityUnmetSearch = true;
-        arr.Search.CustomFormatUnmetSearch = true;
+        arr.Search.QualityUnmetSearch = upgradesEnabled;
+        arr.Search.CustomFormatUnmetSearch = upgradesEnabled;
         cfg.ArrInstances["Sonarr-test"] = arr;
         _profilesJson = """[{"id":1,"name":"Standard","minCustomFormatScore":10,"upgradeAllowed":true}]""";
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
@@ -222,12 +224,15 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         episodes.Should().HaveCount(4);
         episodes.Where(ep => ep.HasFile).Should().OnlyContain(ep => ep.Reason == SonarrSearchScope.FileMetadataUnavailable && ep.CustomFormatScore == null);
         SonarrSearchScope.Candidates(episodes, arr.Search, DateTime.UtcNow).Should().OnlyContain(c => c.Reason == "Missing").And.HaveCount(2);
-        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.episode-file-metadata"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.episode-file-metadata"), It.IsAny<CancellationToken>()), Times.Once());
+        issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.episode-file-metadata"),
+            It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never());
         _episodeMetadataUnavailable = false;
         await sync.SyncAsync("Sonarr-test");
         var recovered = await db.Episodes.AsNoTracking().Where(ep => ep.HasFile).ToListAsync();
         recovered.Should().HaveCount(2).And.OnlyContain(ep => ep.Reason != SonarrSearchScope.FileMetadataUnavailable && ep.CustomFormatScore == 20);
-        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.episode-file-metadata"), It.IsAny<CancellationToken>()), Times.Once);
+        issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.episode-file-metadata"),
+            It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once());
     }
 
     [Theory]
@@ -1516,7 +1521,15 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             }
             if (_episodeMetadataFixture && relative.Contains("/episode?") && int.TryParse(ctx.Request.QueryString["seriesId"], out var sid))
             {
-                var file = new JObject { ["id"] = sid * 100 + 10, ["customFormatScore"] = 20, ["customFormats"] = new JArray(), ["qualityCutoffNotMet"] = false };
+                var file = new JObject
+                {
+                    ["id"] = sid * 100 + 10,
+                    ["seriesId"] = sid,
+                    ["quality"] = new JObject { ["quality"] = new JObject { ["id"] = 1 } },
+                    ["customFormatScore"] = 20,
+                    ["customFormats"] = new JArray(),
+                    ["qualityCutoffNotMet"] = false
+                };
                 var installed = new JObject { ["id"] = sid * 100 + 1, ["seriesId"] = sid, ["seasonNumber"] = 1, ["episodeNumber"] = 1, ["monitored"] = true, ["hasFile"] = true, ["episodeFileId"] = sid * 100 + 10, ["airDateUtc"] = "2020-01-01T00:00:00Z" };
                 if (expanded && !_episodeMetadataUnavailable) installed["episodeFile"] = file;
                 var missing = new JObject { ["id"] = sid * 100 + 2, ["seriesId"] = sid, ["seasonNumber"] = 1, ["episodeNumber"] = 2, ["monitored"] = true, ["hasFile"] = false, ["airDateUtc"] = "2020-01-01T00:00:00Z" };

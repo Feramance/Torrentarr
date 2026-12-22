@@ -27,7 +27,7 @@ public partial class TorrentProcessor
         bool removalDue, CancellationToken ct)
     {
         var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
-        if (_seedingService == null || settings is not { Disabled: false } || ResolveOwner(torrent) == null
+        if (_seedingService == null || settings is not { Disabled: false, AutoResume: true } || ResolveOwner(torrent) == null
             || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
             || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
             return;

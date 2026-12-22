@@ -668,6 +668,10 @@ public sealed class AuditFixRegressionTests
     [InlineData("different endpoint", 99, 7, 66, 0, false)]
     [InlineData("verified endpoint change", 99, 7, 99, 0, true)]
     [InlineData("verified endpoint change without issue", 99, 7, 99, 0, true)]
+    [InlineData("verified endpoint change already searched", 99, 7, 99, 0, true)]
+    [InlineData("verified endpoint change already imported", 99, 7, 99, 0, true)]
+    [InlineData("legacy unbound already searched", 99, 7, 99, 0, true)]
+    [InlineData("legacy unbound already imported", 99, 7, 99, 0, true)]
     [InlineData("endpoint wrong media", 99, 7, 99, 0, false)]
     [InlineData("endpoint changed mapping", 99, 7, 66, 0, false)]
     [InlineData("endpoint external edit", 11, 7, 99, 0, false)]
@@ -701,11 +705,13 @@ public sealed class AuditFixRegressionTests
             TmdbId = 42,
             ArrInstance = "Arr",
             Monitored = true,
-            Reason = "Missing",
+            Searched = scenario.EndsWith("already searched", StringComparison.Ordinal),
+            HasFile = scenario.EndsWith("already imported", StringComparison.Ordinal),
+            Reason = scenario.EndsWith("already imported", StringComparison.Ordinal) ? "None" : "Missing",
             QualityProfileId = observed,
             OriginalProfileId = 7,
             CurrentProfileId = 99,
-            ProfileRecoveryBinding = scenario == "legacy deleted main" ? null : scenario == "different endpoint" ? "radarr:other:42"
+            ProfileRecoveryBinding = scenario == "legacy deleted main" || scenario.StartsWith("legacy unbound", StringComparison.Ordinal) ? null : scenario == "different endpoint" ? "radarr:other:42"
                 : scenario.Contains("endpoint") ? oldBinding : binding
         });
         db.Movies.Add(new() { ArrId = 51, TmdbId = 51, ArrInstance = "Arr", Monitored = true, Reason = "Missing", QualityProfileId = 7 });
@@ -724,6 +730,50 @@ public sealed class AuditFixRegressionTests
         if (!resolves && scenario.StartsWith("endpoint", StringComparison.Ordinal)) row.ProfileRecoveryBinding.Should().Be(oldBinding);
         (await db.Movies.AsNoTracking().SingleAsync(m => m.ArrId == 51)).OriginalProfileId.Should().BeNull();
         reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == (restore ? "profile.restore" : "profile.prepare") && i.SubjectId == "42"), It.IsAny<CancellationToken>()), resolves ? Times.AtLeastOnce() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData("sonarr", true)]
+    [InlineData("sonarr", false)]
+    [InlineData("lidarr", true)]
+    [InlineData("lidarr", false)]
+    [InlineData("readarr", true)]
+    [InlineData("readarr", false)]
+    public async Task ReconcileDormantBoundProfilesWithoutRemoteWrites(string type, bool identityMatches)
+    {
+        using var stub = new ArrStub(type) { Profile = 99 };
+        var cfg = Config(type, stub.Url);
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        object owner = type switch
+        {
+            "sonarr" => new SeriesFilesModel { ArrId = 42, TvdbId = 42, ArrInstance = "Arr" },
+            "lidarr" => new ArtistFilesModel { ArrId = 42, ArrInstance = "Arr" },
+            _ => new AuthorFilesModel { ArrId = 42, ArrInstance = "Arr" }
+        };
+        var media = type == "sonarr" ? "42" : type == "lidarr" ? "artist-42" : "author-42";
+        var oldBinding = QualityProfileSwitcherService.BindingPrefix(Config(type, "http://old-arr.invalid"))
+            + (identityMatches ? media : "unrelated");
+        var entry = db.Add(owner);
+        entry.Property("OriginalProfileId").CurrentValue = 7;
+        entry.Property("CurrentProfileId").CurrentValue = 99;
+        entry.Property("ProfileRecoveryBinding").CurrentValue = oldBinding;
+        await db.SaveChangesAsync();
+
+        var service = new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, db, new());
+        await service.RetryStuckProfilesAsync("Arr", cfg, Newtonsoft.Json.JsonConvert.DeserializeObject<List<QualityProfile>>(stub.ProfilesResponse)!, default);
+        stub.Puts.Should().Be(0);
+        stub.Profile.Should().Be(99);
+        var expected = identityMatches ? QualityProfileSwitcherService.BindingPrefix(cfg) + media : oldBinding;
+        var binding = type switch
+        {
+            "sonarr" => (await db.Series.AsNoTracking().SingleAsync()).ProfileRecoveryBinding,
+            "lidarr" => (await db.Artists.AsNoTracking().SingleAsync()).ProfileRecoveryBinding,
+            _ => (await db.Authors.AsNoTracking().SingleAsync()).ProfileRecoveryBinding
+        };
+        binding.Should().Be(expected);
     }
 
     [Theory]

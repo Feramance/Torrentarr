@@ -179,7 +179,7 @@ internal static class TrackerRecovery
         }
         var ownerKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
         var owner = MaintenancePersistence.Read<PauseOwnership>(db, ownerKey);
-        if (!stopped && owner.Owned && TorrentStateCommands.PendingCommand(db, torrent)?.Kind != TorrentStateCommands.RoutinePause)
+        if (!stopped && owner.Owned && owner.Matches(torrent) && TorrentStateCommands.PendingCommand(db, torrent)?.Kind != TorrentStateCommands.RoutinePause)
             await MaintenancePersistence.DeleteAsync(db, ownerKey, ct);
         // Reannounce affects every tracker on the torrent, so never repeat a definitive rejection.
         if (real.Any(t => PermanentRejection(t.Msg)))
@@ -202,9 +202,11 @@ internal static class TrackerRecovery
             if (decisions.Any(d => d.StoragePauseRisk)
                 || TorrentTags.Has(torrent.Tags, TorrentTags.FreeSpacePaused)
                 || FreeSpaceService.OwnsStoragePause(torrent, torrent.ClientInstanceId, db)
-                || db.TorrentLibrary.Any(t => t.QbitInstance == torrent.ClientInstanceId && t.Hash == torrent.Hash && t.FreeSpacePaused))
+                || FreeSpacePauseGuard.IsTaglessMarked(db, torrent))
             { Describe("Torrentarr paused this torrent for storage. It will resume when the allocator can fit it above the configured reserve."); return false; }
-            if (!owner.Owned || owner.AddedOn != torrent.AddedOn)
+            if (!settings.AutoResume)
+            { Describe("Automatic resume is disabled for this torrent client."); return false; }
+            if (!owner.Owned || !owner.Matches(torrent))
             { Describe("Paused torrent has no Torrentarr pause ownership; automatic resume withheld."); return false; }
             if (torrent.Progress < 1 && settings.FreeSpace.Any(m => m.Enabled))
             { Describe("Waiting for the free-space allocator before resuming."); return false; }

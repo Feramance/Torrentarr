@@ -18,6 +18,8 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
     private bool _retired;
     private bool _disposed;
     internal TorrentClientTagTarget? TagTarget { get; } = tagTarget;
+    internal string? EndpointBinding { get; } = client is QBittorrentClient qbit
+        ? TagAssignmentCommands.Scope("qbittorrent|" + qbit.TagLockEndpoint) : null;
     public TorrentClientIdentity Identity => client.Identity;
     public TorrentClientCapabilities Capabilities => client.Capabilities;
     public string? LastConnectionFailure => client.LastConnectionFailure;
@@ -61,8 +63,20 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
 
     public Task<bool> LoginAsync(CancellationToken ct = default) => UseAsync(() => client.LoginAsync(ct));
     public Task<string> GetVersionAsync(CancellationToken ct = default) => UseAsync(() => client.GetVersionAsync(ct));
-    public Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null, CancellationToken cancellationToken = default) => UseAsync(() => client.GetTorrentsAsync(category, sort, cancellationToken));
-    public Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentAsync(hash, ct));
+    public Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null, CancellationToken cancellationToken = default)
+        => UseAsync(async () =>
+        {
+            var torrents = await client.GetTorrentsAsync(category, sort, cancellationToken);
+            foreach (var torrent in torrents) torrent.EndpointBinding = EndpointBinding;
+            return torrents;
+        });
+    public Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
+        => UseAsync(async () =>
+        {
+            var torrent = await client.GetTorrentAsync(hash, ct);
+            if (torrent != null) torrent.EndpointBinding = EndpointBinding;
+            return torrent;
+        });
     public Task<bool> AddTorrentAsync(string url, string? category = null, string? savePath = null, CancellationToken ct = default) => UseAsync(() => client.AddTorrentAsync(url, category, savePath, ct));
     public Task<bool> DeleteTorrentsAsync(List<string> hashes, bool deleteFiles = false, CancellationToken ct = default) => UseAsync(() => client.DeleteTorrentsAsync(hashes, deleteFiles, ct));
     public Task<bool> PauseTorrentsAsync(List<string> hashes, CancellationToken ct = default) => UseAsync(() => client.PauseTorrentsAsync(hashes, ct));

@@ -47,7 +47,7 @@ When recycling a completed, single-file private torrent with observed seed credi
 
 Recycling records durable source and destination paths and a committed recycling timestamp. Retention starts at that timestamp, rather than the media file's original modification time. Moving files on one filesystem does not reclaim disk space; permanently deleting expired recycled files does.
 
-Incomplete moves and ambiguous ownership preserve files for manual recovery. Legacy recycled content receives a full retention interval when explicitly registered. Purges revalidate reviewed file size and modification time and respect actual file-count budgets. On Linux, macOS, and Windows they also reject files whose native identity changed or cannot be verified after preview. Orphan cleanup requires a fresh ownership inventory across configured clients and excludes recycle, resume-data, database, log, and pending recovery paths.
+Incomplete moves and ambiguous ownership preserve files for manual recovery. Legacy recycled content receives a full retention interval when explicitly registered. Purges revalidate reviewed file size and modification time and respect actual file-count budgets. On Linux, macOS, and Windows they also reject files whose native identity changed or cannot be verified after preview. Orphan cleanup requires a fresh ownership inventory across configured clients and excludes recycle, resume-data, database, log, and pending recovery paths. Recorded recycled payloads remain protected from orphan cleanup even after changing the recycle path or turning recycling off. Retention reports entries outside the current recycle scope for manual recovery and continues with entries it can verify in the current scope.
 
 ## Compatibility
 

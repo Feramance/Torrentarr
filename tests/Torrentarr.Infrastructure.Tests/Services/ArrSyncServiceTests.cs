@@ -320,6 +320,49 @@ public sealed class ArrSyncServiceTests : IDisposable
         attemptedWhileOffline.Should().Equal(remaining, remaining);
     }
 
+    [Theory]
+    [InlineData("disable")]
+    [InlineData("credential")]
+    [InlineData("processing-only")]
+    public async Task CatalogStartupInvalidatesChangedRequestEvidenceBeforeTheNextProviderPoll(string change)
+    {
+        var arr = MakeInstance("radarr");
+        arr.Search.SearchMissing = true;
+        arr.Search.SearchRequestsEvery = 86400;
+        arr.Search.Ombi = new OmbiConfig { SearchOmbiRequests = true, OmbiURI = "http://ombi.test", OmbiAPIKey = "fixture" };
+        arr.Search.Overseerr = new OverseerrConfig { SearchOverseerrRequests = true, OverseerrURI = "http://seerr.test", OverseerrAPIKey = "fixture" };
+        var config = new TorrentarrConfig { ArrInstances = new() { ["Radarr"] = arr } };
+        _db.Movies.AddRange(new[] { 1, 2 }.Select(id =>
+            new MoviesFilesModel { ArrInstance = "Radarr", ArrId = id, TmdbId = id, IsRequest = true }));
+        var ombi = RequestProviderEvidence.Identity(arr, "ombi", arr.Search.Ombi.OmbiURI, arr.Search.Ombi.OmbiAPIKey,
+            arr.Search.Ombi.ApprovedOnly, arr.Search.Ombi.SkipTLSVerify);
+        var seerr = RequestProviderEvidence.Identity(arr, "seerr", arr.Search.Overseerr.OverseerrURI, arr.Search.Overseerr.OverseerrAPIKey,
+            arr.Search.Overseerr.ApprovedOnly, arr.Search.Overseerr.SkipTLSVerify, arr.Search.Overseerr.Is4K);
+        _db.MaintenanceState.Add(new()
+        {
+            Key = RequestProviderEvidence.Key("Radarr"),
+            Data = Newtonsoft.Json.JsonConvert.SerializeObject(
+            new RequestProviderEvidence(RequestProviderEvidence.PolicyKey(ombi, seerr), false, new(ombi, [new(1)]), new(seerr, [new(2)])))
+        });
+        await _db.SaveChangesAsync();
+
+        if (change == "disable") arr.Search.Ombi.SearchOmbiRequests = false;
+        else arr.Search.Ombi.OmbiAPIKey = "rotated-fixture";
+        arr.ProcessingOnly = change == "processing-only";
+        // Stop at the next SyncAsync step after local request-policy reconciliation;
+        // the catalog/Arr are deliberately not contacted in this startup test.
+        var imports = new Mock<IArrImportService>();
+        var sentinel = new IOException("fixture stop before Arr catalog fetch");
+        imports.Setup(service => service.ReconcileImportRescuesAsync("test-cat", It.IsAny<CancellationToken>())).ThrowsAsync(sentinel);
+        await using var reopened = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite($"Data Source={_dbName};Mode=Memory;Cache=Shared").Options);
+        var service = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, reopened, new DatabaseRestartCoordinator(), torrents: null, deletion: null, imports: imports.Object);
+        Func<Task> sync = () => service.SyncAsync("Radarr");
+        (await sync.Should().ThrowAsync<IOException>()).Which.Should().BeSameAs(sentinel);
+        (await reopened.Movies.AsNoTracking().Where(item => item.IsRequest).Select(item => item.TmdbId).ToArrayAsync())
+            .Should().Equal(2);
+    }
+
     [Fact]
     public async Task LegacyAggregateIsNeverAttributedToTheProviderStillEnabledAfterPolicyChanges()
     {

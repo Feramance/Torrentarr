@@ -186,7 +186,7 @@ const string REDACTED_PLACEHOLDER = "[redacted]";
 var levelSwitch = new LoggingLevelSwitch(LogEventLevel.Information);
 
 // Create custom sink for per-worker log files
-var workerSink = new WorkerLogEventSink(logsPath);
+var workerSink = new WorkerLogEventSink(logsPath, waitForConfiguration: true);
 
 // Configure Serilog - write to .config/logs/ (same path as API reads from) with process metadata enrichment
 Log.Logger = new LoggerConfiguration()
@@ -220,6 +220,7 @@ try
     try
     {
         (config, createdDefault) = configLoader.LoadOrCreate();
+        workerSink.AttachConfiguration(config);
 
         if (createdDefault)
             Log.Information("Created default configuration at: {Path}", ConfigurationLoader.GetDefaultConfigPath());

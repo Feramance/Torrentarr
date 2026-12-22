@@ -68,8 +68,12 @@ public partial class ArrImportService
     public Task ParkFailedTorrentAsync(TorrentInfo expected, string category, bool blocklist, bool replace,
         CancellationToken ct = default) => ParkFailedTorrentAsync(expected, category, blocklist, replace, TorrentRemovalIntent.RejectedByAllowlist, ct);
 
-    public async Task ParkFailedTorrentAsync(TorrentInfo expected, string category, bool blocklist, bool replace,
-        TorrentRemovalIntent intent, CancellationToken ct = default)
+    public Task ParkFailedTorrentAsync(TorrentInfo expected, string category, bool blocklist, bool replace,
+        TorrentRemovalIntent intent, CancellationToken ct = default) =>
+        ParkFailedTorrentWithProofAsync(expected, category, blocklist, replace, intent, ct);
+
+    private async Task ParkFailedTorrentWithProofAsync(TorrentInfo expected, string category, bool blocklist, bool replace,
+        TorrentRemovalIntent intent, CancellationToken ct, Func<CancellationToken, Task<bool>>? verify = null)
     {
         if (expected.IsAutomationExcluded()) return;
         using var snapshot = _config.BeginOperation();
@@ -94,6 +98,7 @@ public partial class ArrImportService
             if (ImportRescueReceipt.BlocksRemoval(_dbContext, expected, TorrentRemovalIntent.RejectedByAllowlist))
                 throw new IOException("An import rescue already owns this download.");
 
+            if (verify != null && !await verify(token)) return;
             using var queue = OpenParkingQueue(arr);
             var current = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
             if (!SameParkingPayload(expected, current) || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current!))
@@ -102,11 +107,27 @@ public partial class ArrImportService
                 return;
             if (!SeedingService.SameRemovalCandidate(expected, current!))
                 throw new IOException("The source torrent, its ownership, or its payload changed.");
+            Task RecordRoutineProtectionWaitAsync() => WorkerHistory.RecordAsync(new()
+            {
+                Type = "torrent-removal",
+                SubjectType = "torrent",
+                SubjectId = expected.Hash,
+                ClientInstance = expected.ClientInstanceId,
+                Outcome = "waiting",
+                Summary = "Arr rejection parking deferred until HnR clearance"
+            });
             async Task<bool> AllowsParkingAsync(TorrentInfo item, bool unregistered) => _seedingService != null && (unregistered
                 ? (await _seedingService.EvaluateRemovalAsync(item, TorrentRemovalIntent.UnregisteredDownload, token))?.Allowed == true
                 : await _seedingService.HnrAllowsDeleteAsync(item, "failed torrent parking", token));
             if (!await AllowsParkingAsync(current!, intent == TorrentRemovalIntent.UnregisteredDownload))
+            {
+                if (verify != null && _seedingService != null)
+                {
+                    await RecordRoutineProtectionWaitAsync();
+                    return;
+                }
                 throw new IOException("HnR obligations must clear before moving a torrent out of its monitored category.");
+            }
             var categories = await client.GetCategoriesAsync(token);
             if (!categories.Keys.Contains(destination, StringComparer.Ordinal))
                 throw new IOException("The configured destination does not exist on this client.");
@@ -159,7 +180,15 @@ public partial class ArrImportService
             if (!SeedingService.SameRemovalCandidate(expected, current))
                 throw new IOException("The torrent changed before the category update.");
             if (!await AllowsParkingAsync(current!, receipt.UnregisteredDownload || intent == TorrentRemovalIntent.UnregisteredDownload))
+            {
+                if (verify != null && _seedingService != null)
+                {
+                    await RecordRoutineProtectionWaitAsync();
+                    return;
+                }
                 throw new IOException("HnR clearance changed before the category update; preserving the source category.");
+            }
+            if (verify != null && !await verify(token)) return;
             if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
             var command = TorrentStateCommands.TryDispatch(_dbContext, current!, TorrentStateCommands.Park, destination);
             if (command == null) return;

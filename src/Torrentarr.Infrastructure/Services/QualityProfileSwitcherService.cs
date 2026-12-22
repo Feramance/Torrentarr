@@ -34,6 +34,19 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
 
     internal async Task RetryStuckProfilesAsync(string instance, ArrInstanceConfig config, IReadOnlyList<QualityProfile> profiles, CancellationToken ct)
     {
+        // A configuration change can invalidate receipts for already searched/imported media too.
+        // Re-establish verifiable local bindings before deciding whether any new search or restore is eligible.
+        var endpointOwners = config.Type.ToLowerInvariant() switch
+        {
+            "radarr" => await StaleProfileOwnersAsync<MoviesFilesModel>(instance, config, profiles, ct, endpointOnly: true),
+            "sonarr" => await StaleProfileOwnersAsync<SeriesFilesModel>(instance, config, profiles, ct, endpointOnly: true),
+            "lidarr" => await StaleProfileOwnersAsync<ArtistFilesModel>(instance, config, profiles, ct, endpointOnly: true),
+            "readarr" => await StaleProfileOwnersAsync<AuthorFilesModel>(instance, config, profiles, ct, endpointOnly: true),
+            _ => []
+        };
+        if (endpointOwners.Count > 0)
+            await RunAsync(instance, config, null, null, ct, profiles, endpointOwners.ToHashSet(), rebindOnly: true);
+
         var active = await db.OperationalIssues.AsNoTracking().Where(i => i.ArrInstance == instance && i.ResolvedAt == null
             && i.SubjectType == "profile" && (i.Code == "profile.prepare" || i.Code == "profile.restore"))
             .Select(i => new { i.Code, i.SubjectId }).ToListAsync(ct);
@@ -77,7 +90,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
         if (candidates.Count > 0) await RunAsync(instance, config, candidates, null, ct, profiles);
     }
 
-    private async Task<List<int>> StaleProfileOwnersAsync<T>(string instance, ArrInstanceConfig config, IReadOnlyList<QualityProfile> profiles, CancellationToken ct) where T : class
+    private async Task<List<int>> StaleProfileOwnersAsync<T>(string instance, ArrInstanceConfig config, IReadOnlyList<QualityProfile> profiles, CancellationToken ct, bool endpointOnly = false) where T : class
     {
         var rows = await db.Set<T>().AsNoTracking().Where(e => EF.Property<string>(e, "ArrInstance") == instance
             && EF.Property<int?>(e, "OriginalProfileId") != null)
@@ -88,20 +101,24 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                 Temp = EF.Property<int?>(e, "CurrentProfileId"),
                 Binding = EF.Property<string?>(e, "ProfileRecoveryBinding")
             }).ToListAsync(ct);
+        var server = BindingPrefix(config);
+        // Only movie/series catalog rows independently store stable external IDs for unbound legacy receipts.
+        var catalogIdentity = typeof(T) == typeof(MoviesFilesModel) || typeof(T) == typeof(SeriesFilesModel);
+        if (endpointOnly)
+            return rows.Where(row => string.IsNullOrEmpty(row.Binding) ? catalogIdentity : !row.Binding.StartsWith(server, StringComparison.Ordinal))
+                .Select(row => row.Id).Where(id => id > 0).ToList();
         var mappings = profiles.Where(p => config.Search.QualityProfileMappings.ContainsKey(p.Name))
             .ToDictionary(p => p.Id, p => profiles.Where(t => t.Name.Equals(config.Search.QualityProfileMappings[p.Name], StringComparison.OrdinalIgnoreCase))
                 .Select(t => (int?)t.Id).Take(2).ToArray());
-        var server = BindingPrefix(config);
-        var canRebind = typeof(T) == typeof(MoviesFilesModel) || typeof(T) == typeof(SeriesFilesModel);
-        return rows.Where(row => string.IsNullOrEmpty(row.Binding) || canRebind && !row.Binding.StartsWith(server, StringComparison.Ordinal)
+        return rows.Where(row => string.IsNullOrEmpty(row.Binding) || !row.Binding.StartsWith(server, StringComparison.Ordinal)
                 || !mappings.TryGetValue(row.Main!.Value, out var target) || target.Length != 1 || target[0] != row.Temp)
             .Select(row => row.Id).Where(id => id > 0).ToList();
     }
 
     private async Task<bool> RunAsync(string instance, ArrInstanceConfig config, List<SearchCandidate>? candidates, DateTime? cutoff, CancellationToken ct,
-        IReadOnlyList<QualityProfile>? verifiedProfiles = null, HashSet<int>? recoveryIds = null)
+        IReadOnlyList<QualityProfile>? verifiedProfiles = null, HashSet<int>? recoveryIds = null, bool rebindOnly = false)
     {
-        var subject = candidates == null ? "restore" : "prepare";
+        var subject = candidates == null && !rebindOnly ? "restore" : "prepare";
         using var history = WorkerHistory.ForProfileOperation(subject);
         var ownerIds = candidates?.Select(c => config.Type.ToLowerInvariant() switch
         {
@@ -134,25 +151,25 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                     return await ProcessAsync<MoviesFilesModel>(instance, config, candidates?.Select(c => c.ArrId).ToHashSet(), cutoff,
                         async id => await r.GetMovieAsync(id, ct) is { } media && media.Id == id
                             ? (media.QualityProfileId, media.TmdbId > 0 ? media.TmdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) : null) : (null, null),
-                        r.GetQualityProfilesAsync, (id, profile, expected, media) => r.UpdateMovieQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds);
+                        r.GetQualityProfilesAsync, (id, profile, expected, media) => r.UpdateMovieQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly);
                 case "sonarr":
                     var s = new SonarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
                     return await ProcessAsync<SeriesFilesModel>(instance, config, candidates?.Where(c => c.SeriesId.HasValue).Select(c => c.SeriesId!.Value).ToHashSet(), cutoff,
                         async id => await s.GetSeriesAsync(id, ct) is { } media && media.Id == id
                             ? (media.QualityProfileId, media.TvdbId > 0 ? media.TvdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) : null) : (null, null),
-                        s.GetQualityProfilesAsync, (id, profile, expected, media) => s.UpdateSeriesQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds);
+                        s.GetQualityProfilesAsync, (id, profile, expected, media) => s.UpdateSeriesQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly);
                 case "lidarr":
                     var l = new LidarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
                     return await ProcessAsync<ArtistFilesModel>(instance, config, candidates?.Where(c => c.ArtistId.HasValue).Select(c => c.ArtistId!.Value).ToHashSet(), cutoff,
                         async id => await l.GetArtistAsync(id, ct) is { } media && media.Id == id
                             ? (media.QualityProfileId, media.ForeignArtistId) : (null, null),
-                        l.GetQualityProfilesAsync, (id, profile, expected, media) => UpdateLidarrAsync(l, instance, id, expected, profile, media, ct), ct, verifiedProfiles, recoveryIds);
+                        l.GetQualityProfilesAsync, (id, profile, expected, media) => UpdateLidarrAsync(l, instance, id, expected, profile, media, ct), ct, verifiedProfiles, recoveryIds, rebindOnly);
                 case "readarr":
                     var b = new ReadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
                     return await ProcessAsync<AuthorFilesModel>(instance, config, candidates?.Where(c => c.AuthorId.HasValue).Select(c => c.AuthorId!.Value).ToHashSet(), cutoff,
                         async id => await b.GetAuthorAsync(id, ct) is { } media && media.Id == id
                             ? (media.QualityProfileId, media.ForeignAuthorId) : (null, null),
-                        b.GetQualityProfilesAsync, (id, profile, expected, media) => b.UpdateAuthorQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds);
+                        b.GetQualityProfilesAsync, (id, profile, expected, media) => b.UpdateAuthorQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly);
                 default: return false;
             }
         }
@@ -209,8 +226,9 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
     // All four catalog owners use the same mapped recovery columns and failure rules.
     private async Task<bool> ProcessAsync<T>(string instance, ArrInstanceConfig config, HashSet<int>? ids, DateTime? cutoff,
         Func<int, Task<(int? Profile, string? Media)>> read, Func<CancellationToken, Task<List<QualityProfile>>> profiles, Func<int, int, int, string, Task<bool>> update, CancellationToken ct,
-        IReadOnlyList<QualityProfile>? verifiedProfiles, HashSet<int>? recoveryIds) where T : class
+        IReadOnlyList<QualityProfile>? verifiedProfiles, HashSet<int>? recoveryIds, bool rebindOnly) where T : class
     {
+        var subject = ids == null && !rebindOnly ? "restore" : "prepare";
         var server = BindingPrefix(config);
         var query = db.Set<T>().Where(e => EF.Property<string>(e, "ArrInstance") == instance);
         if (ids != null) query = query.Where(e => ids.Contains(EF.Property<int>(e, "ArrId")));
@@ -232,12 +250,12 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             using var failureObservation = FailureObservation.Begin();
             var entry = db.Entry(row);
             var id = entry.Property<int>("ArrId").CurrentValue;
-            using var logScope = logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instance, ["MediaId"] = id, ["Operation"] = ids == null ? "ProfileRestore" : "ProfilePrepare" });
+            using var logScope = logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instance, ["MediaId"] = id, ["Operation"] = rebindOnly ? "ProfileReconcile" : ids == null ? "ProfileRestore" : "ProfilePrepare" });
             var original = entry.Property<int?>("OriginalProfileId");
             var temporary = entry.Property<int?>("CurrentProfileId");
             var binding = entry.Property<string?>("ProfileRecoveryBinding");
             var switchedAt = entry.Property<DateTime?>("LastProfileSwitchTime");
-            var issue = Issue(instance, ids == null ? "restore" : "prepare", id.ToString());
+            var issue = Issue(instance, subject, id.ToString());
             var confirmedEpisodes = new List<EpisodeFilesModel>();
             var catalogRebased = false;
             try
@@ -245,9 +263,10 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                 var legacyPrepare = ids != null && original.CurrentValue.HasValue && string.IsNullOrEmpty(binding.CurrentValue);
                 var endpointChanged = original.CurrentValue.HasValue && !legacyPrepare
                     && binding.CurrentValue?.StartsWith(server, StringComparison.Ordinal) != true;
-                // Only a new eligible preparation can adopt a verified, currently active configured temporary profile.
-                // A restore must never apply a receipt from a different endpoint.
-                if (endpointChanged && (ids == null || row is not (MoviesFilesModel or SeriesFilesModel)))
+                // A verified, currently active configured temporary profile can rebind without a remote write.
+                // A direct restore must never apply a receipt from a different endpoint.
+                if (rebindOnly && !endpointChanged) continue;
+                if (endpointChanged && ids == null && !rebindOnly)
                     throw new InvalidOperationException("Saved profile intent has no verified Arr endpoint or belongs to a different endpoint; manual reconciliation required.");
                 var (profile, media) = await read(id);
                 var observed = profile ?? throw new IOException("Current Arr profile is unknown.");
@@ -256,9 +275,12 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                 if (endpointChanged)
                 {
                     ValidateCatalogMedia(row, media);
-                    var parts = binding.CurrentValue?.Split(':');
-                    if (parts is not { Length: 3 } || parts[0] != config.Type.ToLowerInvariant()
-                        || parts[1].Length != 64 || !parts[1].All(Uri.IsHexDigit) || parts[2] != media
+                    if (row is SeriesFilesModel series && series.TvdbId is not > 0)
+                        throw new IOException("The catalog did not verify the current series identity.");
+                    var legacyRebind = rebindOnly && row is (MoviesFilesModel or SeriesFilesModel) && string.IsNullOrEmpty(binding.CurrentValue);
+                    var parts = binding.CurrentValue?.Split(':', 3);
+                    if (!legacyRebind && (parts is not { Length: 3 } || parts[0] != config.Type.ToLowerInvariant()
+                        || parts[1].Length != 64 || !parts[1].All(Uri.IsHexDigit) || parts[2] != media)
                         || observed != temporary.CurrentValue || observed == original.CurrentValue)
                         throw new InvalidOperationException("Saved profile intent cannot be verified against current Arr media and profile.");
                     available ??= await profiles(ct);
@@ -280,8 +302,13 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         SubjectType = "profile",
                         SubjectId = id.ToString(),
                         Outcome = "completed",
-                        Summary = "Reconciled temporary profile intent after verified endpoint change"
+                        Summary = "Reconciled temporary profile intent using verified media and configuration"
                     });
+                    if (rebindOnly)
+                    {
+                        if (issues != null) await issues.ResolveAsync(issue, ct);
+                        continue;
+                    }
                 }
                 if (original.CurrentValue.HasValue && !legacyPrepare && binding.CurrentValue != verifiedBinding)
                     throw new InvalidOperationException("Saved profile intent belongs to different Arr media; manual reconciliation required.");
@@ -449,7 +476,7 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             }
         }
         if (ok && issues != null && (recoveryIds == null || rows.Count == recoveryIds.Count))
-            await issues.ResolveAsync(Issue(instance, ids == null ? "restore" : "prepare",
+            await issues.ResolveAsync(Issue(instance, subject,
                 ids != null ? string.Join(",", ids.Order()) : recoveryIds != null ? string.Join(",", recoveryIds.Order()) : ""), ct);
         if (missingNames.Count > 0) await RefreshProfileNamesAsync<T>(instance, missingNames, available, profiles, ct);
         return ok;

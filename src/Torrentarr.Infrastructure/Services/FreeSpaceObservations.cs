@@ -7,8 +7,15 @@ public sealed class FreeSpaceObservations
 {
     public sealed record Allocation(long CommittedBytes, long RemainingBytes, DateTimeOffset CompletedAt, string? BlockedReason,
         bool EnforcementFailed = false);
-    private readonly ConcurrentDictionary<string, Allocation> _allocations = new(StringComparer.OrdinalIgnoreCase);
+    private sealed record Observation(long Revision, Allocation Allocation);
+    private readonly ConcurrentDictionary<string, Observation> _allocations = new(StringComparer.OrdinalIgnoreCase);
     private static string Key(string client, string path) => $"{client}\n{path}";
-    public Allocation? Get(string client, string path) => _allocations.GetValueOrDefault(Key(client, path));
-    public void Set(string client, string path, Allocation allocation) => _allocations[Key(client, path)] = allocation;
+    public Allocation? Get(string client, string path, long revision) =>
+        _allocations.GetValueOrDefault(Key(client, path)) is { } observation && observation.Revision == revision
+            ? observation.Allocation : null;
+    public void Set(string client, string path, long revision, Allocation allocation)
+    {
+        var next = new Observation(revision, allocation);
+        _allocations.AddOrUpdate(Key(client, path), next, (_, old) => old.Revision > revision ? old : next);
+    }
 }

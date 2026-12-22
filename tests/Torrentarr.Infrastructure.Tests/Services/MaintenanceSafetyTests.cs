@@ -3334,6 +3334,92 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.Exists(entry.Destination).Should().BeTrue();
     }
 
+    [SkippableTheory]
+    [InlineData("explicit")]
+    [InlineData("mapping-order")]
+    [InlineData("nested")]
+    [InlineData("legacy")]
+    [InlineData("nested-legacy")]
+    public async Task CommittedRecycleFromPreviousRootRemainsReservedAfterReopen(string change)
+    {
+        Skip.IfNot(RecycleFileIdentity.IsSupported, "Requires native recycle file identity.");
+        var maintenance = ClientConfig.Maintenance;
+        var cfg = maintenance.RecycleBin;
+        cfg.SplitByCategory = false;
+        maintenance.Orphans.Enabled = true;
+        maintenance.Orphans.MinimumAgeMinutes = 0;
+        var replacementRoot = Path.Combine(_root, "new-recycle");
+        var nested = change.StartsWith("nested", StringComparison.Ordinal);
+        if (change == "mapping-order")
+        {
+            cfg.Path = "";
+            Directory.CreateDirectory(replacementRoot);
+            maintenance.PathMappings.Add(new() { ClientPath = "/secondary", LocalPath = replacementRoot });
+        }
+        else cfg.Path = nested ? Path.Combine(replacementRoot, "old-recycle") : Path.Combine(_root, "old-recycle");
+
+        var ledger = new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>());
+        var oldSource = Path.Combine(_root, "old-source.mkv");
+        File.WriteAllText(oldSource, "preserve");
+        (await _deletion.QuarantineFileAsync("one", oldSource)).Success.Should().BeTrue();
+        var old = ledger.Read().Single();
+        ledger.Write(old with { RecycledAt = DateTimeOffset.UtcNow.AddYears(-1), StorageRoot = change.EndsWith("legacy", StringComparison.Ordinal) ? null : old.StorageRoot });
+
+        if (change == "mapping-order") maintenance.PathMappings.Reverse();
+        else cfg.Path = replacementRoot;
+        if (nested)
+        {
+            // Disabling client splitting also makes the old root visible as a discoverable legacy folder.
+            cfg.SplitByClient = false;
+        }
+        var freshSource = Path.Combine(_root, "new-source.mkv");
+        File.WriteAllText(freshSource, "retire");
+        (await _deletion.QuarantineFileAsync("one", freshSource)).Success.Should().BeTrue();
+        var fresh = ledger.Read().Single(e => e.Source == freshSource);
+        ledger.Write(fresh with { RecycledAt = DateTimeOffset.UtcNow.AddYears(-1) });
+
+        if (change == "nested")
+        {
+            // An independently journaled current-root directory cannot purge the prior-root child either.
+            var parent = Path.Combine(replacementRoot, "old-recycle");
+            ledger.Write(new(RecycleLedger.Key("one", parent), "one", oldSource, parent,
+                DateTimeOffset.UtcNow.AddYears(-1), "committed")
+            { StorageRoot = replacementRoot });
+        }
+
+        using var snapshot = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        snapshot.Database.OpenConnection();
+        ((SqliteConnection)_db.Database.GetDbConnection()).BackupDatabase((SqliteConnection)snapshot.Database.GetDbConnection());
+        using var services = new ServiceCollection().AddSingleton(snapshot).AddScoped<ISeedingService>(_ =>
+            new SeedingService(NullLogger<SeedingService>.Instance, snapshot, _config, _registry.Object)).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        var paths = new PathMappingService();
+        var deletion = new SafeDeletionService(_registry.Object, _inventory, paths, _config, NullLogger<SafeDeletionService>.Instance, scopes);
+        using var restarted = new MaintenanceCoordinator(_config, _registry.Object, _inventory, paths, Mock.Of<IHardlinkInspector>(),
+            deletion, NullLogger<MaintenanceCoordinator>.Instance, scopes);
+
+        cfg.Enabled = false;
+        File.WriteAllText(oldSource, "new unrelated bytes");
+        var orphan = await restarted.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.OrphanScan] });
+        orphan.Actions.Should().ContainSingle(a => a.Kind == MaintenanceActionKind.DeleteOrphanFile)
+            .Which.Path.Should().Be(oldSource);
+        (await deletion.DeleteOrphanFileAsync("one", old.Destination, await _inventory.BuildAsync())).Success.Should().BeFalse();
+        (await restarted.ApplyOnceAsync(orphan.PlanId)).Applied.Should().Be(1);
+        File.ReadAllText(old.Destination).Should().Be("preserve");
+
+        cfg.Enabled = true;
+        var retention = await restarted.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.RecycleRetention] });
+        retention.Diagnostics.Should().Contain(d => d.Code == "recycle-recovery-required");
+        retention.Actions.Should().ContainSingle().Which.Path.Should().Be(fresh.Destination);
+        await FluentActions.Awaiting(() => deletion.PurgeRecycleEntryAsync("one", old.Key, []))
+            .Should().ThrowAsync<IOException>();
+        (await restarted.ApplyOnceAsync(retention.PlanId)).Applied.Should().Be(1);
+        File.Exists(fresh.Destination).Should().BeFalse();
+        File.ReadAllText(old.Destination).Should().Be("preserve");
+        new RecycleLedger(scopes).Read().Should().ContainSingle(e => e.Key == old.Key && e.State == "committed");
+    }
+
     [Fact]
     public async Task RetentionUsesCommittedEntryTime_AndRejectsChangedFiles()
     {

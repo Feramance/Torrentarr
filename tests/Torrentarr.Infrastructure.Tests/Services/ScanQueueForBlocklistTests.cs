@@ -5,7 +5,10 @@ using Torrentarr.Core.Services;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
-using System.Reflection;
+using System.Net;
+using System.Net.Sockets;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
@@ -27,40 +30,133 @@ public class ScanQueueForBlocklistTests
             List<StatusMessage>? msgs, string? outputPath = null)
         => (id, downloadId, status, trackedStatus, state, outputPath, msgs);
 
-    private static ArrSyncService CreateService(bool allowed = true, bool ambiguous = false)
-    {
-        var options = new DbContextOptionsBuilder<TorrentarrDbContext>()
-            .UseInMemoryDatabase(Guid.NewGuid().ToString())
-            .Options;
-        var config = new TorrentarrConfig();
-        config.TorrentClients["one"] = new() { Host = "fixture", ManagedCategories = ["movies"] };
-        if (ambiguous) config.TorrentClients["two"] = new() { Host = "fixture", ManagedCategories = ["movies"] };
-        config.ArrInstances["Radarr"] = new() { Category = "movies" };
-        var registry = new Mock<ITorrentClientRegistry>();
-        var client = new Mock<ITorrentClient>();
-        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => new[] { "hashX", "h8", "h10", "h20" }.Select(h => new TorrentInfo { Hash = h, Category = "movies" }).ToList());
-        registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns(client.Object);
-        var deletion = new Mock<ISafeDeletionService>();
-        deletion.Setup(d => d.RemoveTorrentAsync(It.IsAny<string>(), It.IsAny<string>(), true, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new SafeDeletionResult(allowed, true, 0, allowed ? null : "HnR protected"));
-        return new ArrSyncService(NullLogger<ArrSyncService>.Instance, config,
-            new TorrentarrDbContext(options), new DatabaseRestartCoordinator(), registry.Object, deletion.Object);
-    }
-
-    private static async Task InvokeScanAsync(
-        ArrSyncService service,
+    private static async Task<IReadOnlyList<int>> RunQueueAsync(ArrInstanceConfig cfg,
         IEnumerable<(int Id, string? DownloadId, string? Status, string? TrackedDownloadStatus,
             string? TrackedDownloadState, string? OutputPath, List<StatusMessage>? StatusMessages)> items,
-        ArrInstanceConfig cfg,
-        Func<int, CancellationToken, Task<bool>> deleteFromQueue)
+        bool allowed = true, bool ambiguous = false)
     {
+        var rows = items.Select(item => new
+        {
+            id = item.Id,
+            downloadId = item.DownloadId,
+            status = item.Status,
+            trackedDownloadStatus = item.TrackedDownloadStatus,
+            trackedDownloadState = item.TrackedDownloadState,
+            outputPath = item.OutputPath ?? "/downloads/" + item.DownloadId,
+            statusMessages = item.StatusMessages?.Select(message => new { title = message.Title, messages = message.Messages }).ToArray(),
+            movieId = item.Id,
+            seriesId = item.Id,
+            episodeId = item.Id,
+            albumId = item.Id,
+            bookId = item.Id
+        }).ToArray();
+        using var listener = new HttpListener();
+        var socket = new TcpListener(IPAddress.Loopback, 0);
+        socket.Start();
+        var port = ((IPEndPoint)socket.LocalEndpoint).Port;
+        socket.Stop();
+        cfg.URI = $"http://127.0.0.1:{port}";
+        cfg.APIKey = "fixture";
+        if (string.IsNullOrEmpty(cfg.Type)) cfg.Type = "radarr";
         cfg.Category = "movies";
-        var method = typeof(ArrSyncService).GetMethod(
-            "ScanQueueForBlocklistAsync",
-            BindingFlags.NonPublic | BindingFlags.Instance);
-        await (Task)method!.Invoke(service,
-            new object?[] { items, cfg, deleteFromQueue, CancellationToken.None })!;
+        listener.Prefixes.Add(cfg.URI + "/");
+        listener.Start();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var blocklisted = new List<int>();
+        var requests = ServeAsync();
+
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Host = "fixture", ManagedCategories = ["movies"] };
+        config.TorrentClients["one"].Maintenance.RecycleBin.Enabled = false;
+        if (ambiguous) config.TorrentClients["two"] = new() { Host = "sibling", ManagedCategories = ["movies"] };
+        config.ArrInstances["Fixture"] = cfg;
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options;
+        await using var db = new TorrentarrDbContext(options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var torrents = rows.Where(row => row.downloadId != null).DistinctBy(row => row.downloadId)
+            .ToDictionary(row => row.downloadId!, row => new TorrentInfo
+            {
+                Hash = row.downloadId!,
+                ClientInstanceId = "one",
+                Category = "movies",
+                AddedOn = 42,
+                State = "stalledUP",
+                ContentPath = row.outputPath,
+                SavePath = "/downloads"
+            }, StringComparer.OrdinalIgnoreCase);
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string hash, CancellationToken _) => torrents.GetValueOrDefault(hash));
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => torrents.Values.ToList());
+        var clientDeletes = new List<int>();
+        client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()))
+            .ReturnsAsync((List<string> hashes, bool _, CancellationToken _) =>
+            {
+                allowed.Should().BeTrue("HnR authorization must precede the test transport boundary");
+                var hash = hashes.Should().ContainSingle().Which;
+                var journal = db.MaintenanceState.AsNoTracking().AsEnumerable()
+                    .Single(row => row.Key == MaintenancePersistence.Key("one", hash, "stalled-queue"));
+                journal.Data.Should().Contain("\"Stage\":\"removing\"").And.Contain("\"ConfiguredQueueRejection\":true");
+                clientDeletes.Add(rows.Single(row => row.downloadId == hash).id);
+                return torrents.Remove(hash);
+            });
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns(client.Object);
+        var protection = new Mock<ISeedingService>();
+        protection.Setup(service => service.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.SeedingLimit,
+            It.IsAny<CancellationToken>())).ReturnsAsync(allowed ? new RemovalDecision([])
+                : new RemovalDecision([new("hnr.seed-time", "Seed time still required.", "Keep seeding.")]));
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(protection.Object).BuildServiceProvider();
+        var deletion = new SafeDeletionService(registry.Object, Mock.Of<ITorrentInventoryService>(), Mock.Of<IPathMappingService>(),
+            config, NullLogger<SafeDeletionService>.Instance, services.GetRequiredService<IServiceScopeFactory>());
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db,
+            new DatabaseRestartCoordinator(), registry.Object, deletion, imports: imports);
+        try
+        {
+            await sync.SyncQueueAsync("Fixture", deadline.Token);
+            if (!allowed && !ambiguous)
+                protection.Verify(service => service.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.SeedingLimit,
+                    It.IsAny<CancellationToken>()), Times.AtLeastOnce);
+            clientDeletes.Should().Equal(blocklisted, "only acknowledged, journaled torrent removals can blocklist the Arr row");
+            return blocklisted;
+        }
+        finally
+        {
+            listener.Close();
+            await requests;
+        }
+
+        async Task ServeAsync()
+        {
+            while (listener.IsListening)
+            {
+                HttpListenerContext request;
+                try { request = await listener.GetContextAsync(); }
+                catch (Exception ex) when (ex is HttpListenerException or ObjectDisposedException) { return; }
+                var path = request.Request.Url!.AbsolutePath;
+                var body = "[]";
+                if (path.EndsWith("/api", StringComparison.Ordinal)) body = """{"current":"v3"}""";
+                else if (path.EndsWith("/system/status", StringComparison.Ordinal)) body = """{"version":"4.0.0","appName":"Sonarr"}""";
+                else if (path.EndsWith("/queue", StringComparison.Ordinal))
+                {
+                    var records = rows.Where(row => !blocklisted.Contains(row.id)).ToArray();
+                    body = JsonSerializer.Serialize(new { page = 1, pageSize = 1000, totalRecords = records.Length, records });
+                }
+                else if (request.Request.HttpMethod == "DELETE")
+                {
+                    request.Request.QueryString["removeFromClient"].Should().Be("false");
+                    request.Request.QueryString["blocklist"].Should().Be("true");
+                    blocklisted.Add(int.Parse(path.Split('/')[^1]));
+                    body = "{}";
+                }
+                request.Response.ContentType = "application/json";
+                request.Response.Close(System.Text.Encoding.UTF8.GetBytes(body), true);
+            }
+        }
     }
 
     [Theory]
@@ -72,8 +168,6 @@ public class ScanQueueForBlocklistTests
     [InlineData("lidarr", "movie", ". New: [] (-1) do not improve on Existing: [HD] (20)", false)]
     public async Task Scan_RecognizesOnlyKnownUpgradeRejections(string type, string media, string suffix, bool shouldDelete)
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig
         {
             Type = type,
@@ -82,7 +176,7 @@ public class ScanQueueForBlocklistTests
         var items = new[] { Item(42, "hashX", "completed", "warning", "importPending",
             [new StatusMessage { Messages = [$"Not a Custom Format upgrade for existing {media} file(s){suffix}"] }]) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         if (shouldDelete) deleted.Should().Equal(42);
         else deleted.Should().BeEmpty();
@@ -95,13 +189,11 @@ public class ScanQueueForBlocklistTests
     [InlineData("Not a Custom Format Upgrade in an unrelated context", false)]
     public async Task Scan_MigratedUpgradeRuleStillMatchesLegacyQueueMessage(string message, bool shouldDelete)
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { Type = "radarr", ArrErrorCodesToBlocklist = ["Not a Custom Format upgrade for existing movie file(s)."] };
         var items = new[] { Item(42, "hashX", "completed", "warning", "importPending",
             [new StatusMessage { Messages = [message] }]) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         if (shouldDelete) deleted.Should().Equal(42);
         else deleted.Should().BeEmpty();
@@ -110,13 +202,11 @@ public class ScanQueueForBlocklistTests
     [Fact]
     public async Task Scan_EmptyBlocklist_NeverCallsDelete()
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = [] };
         var items = new[] { Item(1, "abc", "completed", "warning", "importPending",
             [new StatusMessage { Messages = ["Corrupt video file"] }]) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().BeEmpty("empty blocklist means scan is skipped entirely");
     }
@@ -124,13 +214,11 @@ public class ScanQueueForBlocklistTests
     [Fact]
     public async Task Scan_StatusNotCompleted_ItemSkipped()
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = ["Corrupt video file"] };
         var items = new[] { Item(2, "h2", "downloading", "warning", "importPending",
             [new StatusMessage { Messages = ["Corrupt video file"] }]) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().BeEmpty("status must be completed");
     }
@@ -138,13 +226,11 @@ public class ScanQueueForBlocklistTests
     [Fact]
     public async Task Scan_TrackedStatusNotWarning_ItemSkipped()
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = ["Corrupt video file"] };
         var items = new[] { Item(2, "h2", "completed", "ok", "importPending",
             [new StatusMessage { Messages = ["Corrupt video file"] }]) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().BeEmpty("trackedDownloadStatus must be warning");
     }
@@ -152,13 +238,11 @@ public class ScanQueueForBlocklistTests
     [Fact]
     public async Task Scan_StateNotImportPending_ItemSkipped()
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = ["Corrupt video file"] };
         var items = new[] { Item(3, "h3", "completed", "warning", "downloading",
             [new StatusMessage { Messages = ["Corrupt video file"] }]) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().BeEmpty("state 'downloading' is not 'importPending'");
     }
@@ -166,13 +250,11 @@ public class ScanQueueForBlocklistTests
     [Fact]
     public async Task Scan_ExactMessageMatch_DeleteCalled()
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = ["Corrupt video file"] };
         var items = new[] { Item(42, "hashX", "completed", "warning", "importPending",
             [new StatusMessage { Messages = ["Corrupt video file"] }]) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().ContainSingle().Which.Should().Be(42);
     }
@@ -180,13 +262,11 @@ public class ScanQueueForBlocklistTests
     [Fact]
     public async Task Scan_SubstringMessage_DoesNotMatch()
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = ["Corrupt video file"] };
         var items = new[] { Item(42, "hashX", "completed", "warning", "importPending",
             [new StatusMessage { Messages = ["Corrupt video file or severe data loss"] }]) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().BeEmpty("qBitrr matches error messages exactly, not as substrings");
     }
@@ -194,13 +274,11 @@ public class ScanQueueForBlocklistTests
     [Fact]
     public async Task Scan_MessageDoesNotContainCode_NoDelete()
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = ["Corrupt"] };
         var items = new[] { Item(5, "h5", "completed", "warning", "importPending",
             [new StatusMessage { Messages = ["No suitable files were found"] }]) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().BeEmpty("message doesn't contain any blocklist code");
     }
@@ -208,12 +286,10 @@ public class ScanQueueForBlocklistTests
     [Fact]
     public async Task Scan_NullStatusMessages_NoDelete()
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = ["Corrupt"] };
         var items = new[] { Item(6, "h6", "completed", "warning", "importPending", null) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().BeEmpty("null StatusMessages produces no messages to match");
     }
@@ -221,13 +297,11 @@ public class ScanQueueForBlocklistTests
     [Fact]
     public async Task Scan_NullInnerMessages_NoDelete()
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = ["Corrupt"] };
         var items = new[] { Item(7, "h7", "completed", "warning", "importPending",
             [new StatusMessage { Messages = null }]) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().BeEmpty("null inner Messages list produces no messages to match");
     }
@@ -235,13 +309,11 @@ public class ScanQueueForBlocklistTests
     [Fact]
     public async Task Scan_StatusFields_AreCaseInsensitive_CodesAreExact()
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = ["Corrupt video file"] };
         var items = new[] { Item(8, "h8", "COMPLETED", "WARNING", "IMPORTPENDING",
             [new StatusMessage { Messages = ["Corrupt video file"] }]) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().ContainSingle().Which.Should().Be(8);
     }
@@ -249,13 +321,11 @@ public class ScanQueueForBlocklistTests
     [Fact]
     public async Task Scan_CodeMatch_IsCaseSensitive()
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = ["Corrupt video file"] };
         var items = new[] { Item(8, "h8", "completed", "warning", "importPending",
             [new StatusMessage { Messages = ["corrupt video file"] }]) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().BeEmpty("error-code membership is case-sensitive");
     }
@@ -263,8 +333,6 @@ public class ScanQueueForBlocklistTests
     [Fact]
     public async Task Scan_MultipleItems_OnlyMatchingOnesDeleted()
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = ["Corrupt"] };
 
         var items = new[]
@@ -279,7 +347,7 @@ public class ScanQueueForBlocklistTests
                 [new StatusMessage { Messages = ["No match here"] }]),
         };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().ContainSingle().Which.Should().Be(10);
     }
@@ -287,13 +355,11 @@ public class ScanQueueForBlocklistTests
     [Fact]
     public async Task Scan_MultipleMatchingCodes_FirstMatchTriggersDelete()
     {
-        var svc = CreateService();
-        var deleted = new List<int>();
         var cfg = new ArrInstanceConfig { ArrErrorCodesToBlocklist = ["CodeA", "CodeB"] };
         var items = new[] { Item(20, "h20", "completed", "warning", "importPending",
             [new StatusMessage { Messages = ["CodeB"] }]) };
 
-        await InvokeScanAsync(svc, items, cfg, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+        var deleted = await RunQueueAsync(cfg, items);
 
         deleted.Should().ContainSingle().Which.Should().Be(20);
     }
@@ -303,14 +369,13 @@ public class ScanQueueForBlocklistTests
     [InlineData(true, true)]
     public async Task ProtectedOrAmbiguousCleanupPreservesQueueAndFiles(bool allowed, bool ambiguous)
     {
-        var service = CreateService(allowed, ambiguous);
         var path = Path.GetTempFileName();
         try
         {
-            var deleted = new List<int>();
-            await InvokeScanAsync(service, [Item(1, "hashX", "completed", "warning", "importPending",
-                [new StatusMessage { Title = Path.GetFileName(path), Messages = ["Corrupt"] }], Path.GetDirectoryName(path))],
-                new() { ArrErrorCodesToBlocklist = ["Corrupt"] }, (id, _) => { deleted.Add(id); return Task.FromResult(true); });
+            var deleted = await RunQueueAsync(new() { ArrErrorCodesToBlocklist = ["Corrupt"] },
+                [Item(1, "hashX", "completed", "warning", "importPending",
+                    [new StatusMessage { Title = Path.GetFileName(path), Messages = ["Corrupt"] }], Path.GetDirectoryName(path))],
+                allowed, ambiguous);
             deleted.Should().BeEmpty();
             File.Exists(path).Should().BeTrue();
         }

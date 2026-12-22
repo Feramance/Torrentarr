@@ -66,6 +66,7 @@ export function clientGroups(fields: FieldDefinition[]): ConfigFieldGroup[] {
         "ManagedCategories",
         "MatchSubcategories",
         "TorrentScanIntervalSeconds",
+        "AutoResume",
         "TrackerRecoveryEnabled",
       ],
     ],

@@ -12,6 +12,67 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class OperationalIssueMonitorTests
 {
+    [Fact]
+    public async Task ConfigPublicationWakesOperationalReconciliationWithoutWaitingForPoll()
+    {
+        var config = new TorrentarrConfig();
+        using var stopping = new CancellationTokenSource();
+        var wait = OperationalIssueMonitor.WaitForConfigurationOrIntervalAsync(config.GetConfigurationChangedToken(), stopping.Token);
+        wait.IsCompleted.Should().BeFalse();
+        config.Apply(new TorrentarrConfig(), config.Revision + 1);
+        await wait.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [Theory]
+    [InlineData("unchanged", false)]
+    [InlineData("endpoint", true)]
+    [InlineData("removed-arr", true)]
+    [InlineData("disabled-arr", true)]
+    [InlineData("removed-client", true)]
+    public async Task StartupReportsPendingImportsWithObsoleteConfigurationWithoutAnActiveTorrent(string change, bool expected)
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var arr = new ArrInstanceConfig { Managed = true, Type = "sonarr", URI = "http://original.invalid" };
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Fixture"] = arr;
+        config.TorrentClients["client"] = new() { Host = "http://client.invalid" };
+        var torrent = new Torrentarr.Core.Models.TorrentInfo { Hash = "AABB", ClientInstanceId = "client" };
+        var key = ImportPlanReceipt.Key(torrent);
+        var receipt = new ImportPlanReceipt
+        {
+            Hash = torrent.Hash,
+            Client = torrent.ClientInstanceId,
+            ClientEndpointBinding = new string('A', 64),
+            Instance = "Fixture",
+            Server = ArrActivityTracking.ServerKey(arr),
+            Type = "sonarr",
+            AddedOn = 42,
+            ContentPath = "/fixture/pack",
+            SavePath = "/fixture",
+            State = "pending",
+            Files = [new() { State = "pending", SubmittedAt = 50, MediaIds = [1], Source = "fingerprint" }]
+        };
+        MaintenancePersistence.Write(db, key, receipt);
+        var before = (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data;
+        if (change == "endpoint") arr.URI = "http://replacement.invalid";
+        if (change == "removed-arr") config.ArrInstances.Remove("Fixture");
+        if (change == "disabled-arr") arr.Managed = false;
+        if (change == "removed-client") config.TorrentClients.Remove("client");
+
+        var reporter = new Mock<IOperationalIssueReporter>();
+        await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(),
+            reporter.Object, config, NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectPendingImportScopesAsync(db, clients: null, default);
+        reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "import.pending-scope"
+            && i.ClientInstance == "client" && i.SubjectId == "AABB"
+            && !i.Evidence!.Detail!.Contains(".invalid")), It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
+        (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data.Should().Be(before);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -796,12 +857,12 @@ public sealed class OperationalIssueMonitorTests
         using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(),
             reporter.Object, new(), NullLogger<OperationalIssueMonitor>.Instance);
 
-        observations.Set("client", "/downloads", new(0, 0, DateTimeOffset.UtcNow, "Client rejected pause.", EnforcementFailed: true));
+        observations.Set("client", "/downloads", 0, new(0, 0, DateTimeOffset.UtcNow, "Client rejected pause.", EnforcementFailed: true));
         await monitor.InspectAsync(default);
         reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "storage.reserve"
             && i.Impact.Contains("Client rejected pause.")), It.IsAny<CancellationToken>()), Times.Once);
 
-        observations.Set("client", "/downloads", new(0, 0, DateTimeOffset.UtcNow, "Insufficient space above the reserve."));
+        observations.Set("client", "/downloads", 0, new(0, 0, DateTimeOffset.UtcNow, "Insufficient space above the reserve."));
         await monitor.InspectAsync(default);
         reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "storage.reserve"),
             It.IsAny<CancellationToken>()), Times.Once);

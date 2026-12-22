@@ -358,7 +358,7 @@ public static class InstanceRenamePersistence
                     {
                         if (data.ContainsKey("ClientInstanceId")) data["ClientInstanceId"] = move.Destination;
                         foreach (var directory in journal.Directories)
-                            foreach (var field in new[] { "Source", "Destination" })
+                            foreach (var field in new[] { "Source", "Destination", "StorageRoot" })
                             {
                                 var path = data[field]?.Value<string>();
                                 if (path != null && StorageConfigMigration.Contains(directory.Source, path))

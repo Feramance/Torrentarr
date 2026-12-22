@@ -397,13 +397,50 @@ public partial class SonarrClient : IArrActivityClient
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct, returnInternalServerError);
         if (returnInternalServerError) ArrClientResponse.EnsureSuccess(response, "GET Sonarr episode files");
+        return ReadEpisodeFileRows(response);
+    }
 
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
+    internal async Task<List<EpisodeFile>> GetEpisodeFilesByIdsAsync(int[] ids, CancellationToken ct)
+    {
+        var request = await CreateRequestAsync("episodefile", Method.Get, ct);
+        AddApiKeyHeader(request);
+        foreach (var id in ids)
+            request.AddQueryParameter("episodeFileIds", id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        // Isolation already retries a failing batch by splitting it. Never replay a physical GET here.
+        var response = await WorkerHistory.ExecuteAsync(request, () => _client.ExecuteAsync(request, ct), ct: ct);
+        ct.ThrowIfCancellationRequested();
+        ArrClientResponse.EnsureSuccess(response, "GET Sonarr episode files by ID");
+        return ReadEpisodeFileRows(response);
+    }
+
+    private static List<EpisodeFile> ReadEpisodeFileRows(RestResponse response)
+    {
+        if (!response.IsSuccessful || string.IsNullOrWhiteSpace(response.Content)) return [];
+        var rows = JArray.Parse(response.Content);
+        // Reject duplicate IDs even if only one of the conflicting copies is well-formed.
+        var identified = rows.OfType<JObject>()
+            .Select(row => (Row: row, Id: row["id"]?.Type == JTokenType.Integer && int.TryParse(row["id"]!.ToString(), out var id) ? id : 0))
+            .Where(item => item.Id > 0).GroupBy(item => item.Id);
+        var files = new List<EpisodeFile>();
+        foreach (var group in identified)
         {
-            return JsonConvert.DeserializeObject<List<EpisodeFile>>(response.Content) ?? new List<EpisodeFile>();
+            if (group.Count() != 1) continue;
+            var row = group.Single().Row;
+            if (row["seriesId"]?.Type != JTokenType.Integer
+                || row["quality"] is not JObject wrapper || wrapper["quality"] is not JObject quality
+                || quality["id"]?.Type != JTokenType.Integer
+                || row["qualityCutoffNotMet"]?.Type != JTokenType.Boolean
+                || row["customFormatScore"]?.Type != JTokenType.Integer
+                || row["customFormats"] is not JArray formats
+                || formats.Any(format => format is not JObject item || item["name"]?.Type != JTokenType.String))
+                continue;
+            try
+            {
+                if (row.ToObject<EpisodeFile>() is { } file) files.Add(file);
+            }
+            catch (JsonException) { /* One malformed file never invalidates its healthy siblings. */ }
         }
-
-        return new List<EpisodeFile>();
+        return files;
     }
 
     public async Task<List<SonarrEpisode>> GetEpisodesWithFilesAsync(int seriesId, CancellationToken ct = default)

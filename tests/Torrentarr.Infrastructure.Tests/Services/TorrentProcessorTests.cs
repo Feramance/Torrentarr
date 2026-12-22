@@ -784,6 +784,62 @@ public sealed class TorrentProcessorTests : IDisposable
         (await _db.TorrentLibrary.SingleAsync()).Hash.Should().Be("healthy");
     }
 
+    [Theory]
+    [InlineData(true, "", false, false, "none", 1)]
+    [InlineData(false, "", false, false, "none", 0)]
+    [InlineData(true, TorrentInfo.ManualIgnoreTag, false, false, "none", 0)]
+    [InlineData(true, TorrentTags.FreeSpacePaused, false, false, "none", 0)]
+    [InlineData(true, "", true, false, "none", 0)]
+    [InlineData(true, "", false, true, "none", 0)]
+    [InlineData(true, "", false, false, "cooldown", 0)]
+    [InlineData(true, "", false, false, "native", 0)]
+    [InlineData(true, "", false, false, "clear", 1)]
+    public async Task ManualDownloadResumeObeysCurrentPolicyAndProtection(bool enabled, string tags,
+        bool allocated, bool changedEndpoint, string protection, int calls)
+    {
+        const string name = "qBit-good";
+        const string category = "autobrr";
+        var config = new TorrentarrConfig(); config.Settings.Tagless = true;
+        config.TorrentClients[name] = new() { AutoResume = enabled, Host = "fixture", ManagedCategories = [category] };
+        if (allocated) config.TorrentClients[name].FreeSpace.Add(new() { Enabled = true });
+        TorrentInfo Row(string endpoint) => new()
+        {
+            Hash = "manual",
+            Name = "manual",
+            ClientInstanceId = name,
+            Category = category,
+            State = "pausedDL",
+            AddedOn = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds(),
+            Progress = 0.5,
+            AmountLeft = 100,
+            Tags = tags,
+            EndpointBinding = endpoint
+        };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => [Row(changedEndpoint ? "new" : "verified")]);
+        client.Setup(c => c.GetTorrentsAsync(category, It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => [Row("verified")]);
+        client.Setup(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient(name)).Returns(client.Object);
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { [name] = client.Object });
+        var seeding = new Mock<ISeedingService>();
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TorrentTracker { Url = "https://tracker.invalid/announce", Tier = 0,
+                MinAnnounce = protection == "cooldown" ? DateTimeOffset.UtcNow.AddMinutes(10).ToUnixTimeSeconds() : null }]);
+        seeding.Setup(s => s.GetProtectionDecisions(It.IsAny<TorrentInfo>(), It.IsAny<IReadOnlyList<TorrentTracker>>(), false))
+            .Returns([new ProtectionDecision { NativeStopLimitRisk = protection == "native" }]);
+        seeding.Setup(s => s.RemoveCompletedTorrentsAsync(category, It.IsAny<CancellationToken>())).ReturnsAsync(new RemovalResult());
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: protection == "none" ? null : seeding.Object);
+
+        await processor.ProcessTorrentsAsync(category);
+
+        client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Exactly(calls));
+    }
+
     [Fact]
     public async Task TrackerDeadlineIsReportedOncePerClientAcrossProcessingAndSeeding()
     {

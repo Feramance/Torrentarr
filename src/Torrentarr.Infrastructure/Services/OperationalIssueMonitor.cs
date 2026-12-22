@@ -22,7 +22,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     private const string VerifiedResolution = "Verified by background maintenance inspection";
     private readonly System.Collections.Concurrent.ConcurrentDictionary<long, OperationalRepairProgress> _previewProgress = new();
 
-    internal OperationalRepairProgress? RepairProgress(OperationalIssue issue)
+    internal OperationalRepairProgress? RepairProgress(OperationalIssue issue, ProcessStatus? worker = null, DateTimeOffset? observedAt = null)
     {
         if (issue.ResolvedAt is { } resolved)
             return issue.Resolution is VerifiedResolution or ArrImportService.VerifiedQueueRoute or ArrImportService.VerifiedQueueAbsence
@@ -31,8 +31,32 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             && progress.LastAttemptAt > new DateTimeOffset(issue.LastObserved, TimeSpan.Zero))
             return progress;
 
+        var now = observedAt ?? DateTimeOffset.UtcNow;
+        if (worker is { IsAlive: true, RestartRequested: false, LastHeartbeat: { } heartbeat }
+            && worker.ConfigRevision == config.LatestRevision
+            && string.Equals(worker.Name, issue.ArrInstance, StringComparison.OrdinalIgnoreCase))
+        {
+            var loop = issue.Code switch
+            {
+                "worker.search" => worker.Search,
+                "worker.torrent" => worker.Torrent,
+                _ => null
+            };
+            if (now.UtcDateTime >= heartbeat && now.UtcDateTime - heartbeat < TimeSpan.FromSeconds(15)
+                && loop is { Phase: "Running", WakeAt: null }
+                && loop.StartedAt.UtcDateTime > issue.LastObserved && loop.StartedAt.UtcDateTime <= heartbeat
+                && now - loop.StartedAt <= WorkerLoopProgress.CycleTimeout
+                && (loop.LastSuccess == null || loop.LastSuccess < loop.StartedAt))
+                return new("checking", loop.StartedAt);
+        }
+
+        var evidence = issue.Evidence;
+        if (issue.Code == "import.preflight" && evidence?.AutomaticRecheckEligibleAt is { } eligibleAt
+            && eligibleAt > now && eligibleAt.UtcDateTime > issue.LastObserved)
+            return new("waiting", new DateTimeOffset(issue.LastObserved, TimeSpan.Zero), eligibleAt);
+
         // A dependency diagnosis is not evidence that a repair has been scheduled.
-        var failure = issue.Evidence?.Failure;
+        var failure = evidence?.Failure;
         return failure is { Confidence: "observed" } &&
             (issue.ArrInstance.Length > 0 && failure.Cause is "rate-limit" or "service" or "dns" or "connection" or "timeout"
              || issue.Code is "automation.tracker-registration" or "automation.tracker-peer-limit"
@@ -41,6 +65,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     }
 
     private List<OperationalIssueReport> _configurationIssues = [];
+    private string _pendingImportCursor = "";
 
     protected override Task ExecuteAsync(CancellationToken ct)
         => Task.WhenAll(MonitorAsync(ct), RecheckPreviewsAsync(ct));
@@ -49,6 +74,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
     {
         while (!ct.IsCancellationRequested)
         {
+            var changed = config.GetConfigurationChangedToken();
             try
             {
                 await InspectAsync(ct);
@@ -62,18 +88,26 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex) { logger.LogWarning("Operational observations unavailable ({ErrorType}); existing issues retained", ex.GetType().Name); }
-            try { await Task.Delay(TimeSpan.FromSeconds(15), ct); } catch (OperationCanceledException) { break; }
+            await WaitForConfigurationOrIntervalAsync(changed, ct);
         }
+    }
+
+    internal static async Task WaitForConfigurationOrIntervalAsync(CancellationToken changed, CancellationToken stopping)
+    {
+        using var wake = CancellationTokenSource.CreateLinkedTokenSource(changed, stopping);
+        try { await Task.Delay(TimeSpan.FromSeconds(15), wake.Token); }
+        catch (OperationCanceledException) when (wake.IsCancellationRequested) { }
     }
 
     private async Task RecheckPreviewsAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
+            var changed = config.GetConfigurationChangedToken();
             try { await RecheckPreviewIssuesAsync(DateTime.UtcNow, ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }
             catch (Exception ex) { logger.LogWarning("Maintenance issue recheck unavailable ({ErrorType}); existing issues retained", ex.GetType().Name); }
-            try { await Task.Delay(TimeSpan.FromSeconds(15), ct); } catch (OperationCanceledException) { break; }
+            await WaitForConfigurationOrIntervalAsync(changed, ct);
         }
     }
 
@@ -383,6 +417,8 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     DiagnosticText.Safe(runtime.Error ?? "Runtime reconciliation has recovered."),
                     "Review client connectivity and worker status. The saved configuration remains authoritative.", Target: "processes"), runtime.Error != null, ct);
         }
+        if (services.GetService<TorrentarrDbContext>() is { } importDb)
+            await InspectPendingImportScopesAsync(importDb, services.GetService<ITorrentClientRegistry>(), ct);
         var disks = services.GetService<IFreeSpaceService>() is { } storage
             ? await storage.GetFreeSpaceStatsAsync(ct)
             : [];
@@ -421,7 +457,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         var storageObservations = services.GetService<FreeSpaceObservations>();
         foreach (var disk in disks)
         {
-            var allocation = storageObservations?.Get(disk.ClientInstanceId, disk.Path);
+            var allocation = storageObservations?.Get(disk.ClientInstanceId, disk.Path, config.Revision);
             var failure = disk.Error ?? (allocation is { EnforcementFailed: true } ? allocation.BlockedReason : null);
             await Observe(new("storage.reserve", "system", "Download storage needs attention",
                 $"Client={disk.ClientInstanceId}; path={disk.Path}; free={disk.FreeBytes} bytes; reserve={disk.ThresholdBytes} bytes; failure={DiagnosticText.Safe(failure)}.",
@@ -658,6 +694,41 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 else
                     _maintenanceRuns[latest.Scope] = (completedAt, new HashSet<string> { latest.Run.RunId });
             }
+        }
+    }
+
+    internal async Task InspectPendingImportScopesAsync(TorrentarrDbContext db, ITorrentClientRegistry? clients, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlite() || !config.IsOperationCurrent()) return;
+        // Pending receipts can outlive both their worker and their torrent. Inspect local
+        // evidence only; an absent client session is not proof of an endpoint change.
+        var rows = await db.MaintenanceState.FromSqlInterpolated($"""
+            SELECT Key, Data FROM torrentarr_maintenance_state
+            WHERE Key > {_pendingImportCursor} AND substr(Key, -12) = '|import-plan'
+              AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.State') END = 'pending'
+            ORDER BY Key LIMIT 50
+            """).AsNoTracking().ToListAsync(ct);
+        _pendingImportCursor = rows.Count == 50 ? rows[^1].Key : "";
+        foreach (var row in rows)
+        {
+            if (!config.IsOperationCurrent()) return;
+            ImportPlanReceipt receipt;
+            try { receipt = ImportPlanReceipt.Parse(row.Data); }
+            catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException)
+            { continue; }
+            var arrMismatch = !config.ArrInstances.TryGetValue(receipt.Instance, out var arr) || !arr.Managed
+                || arr.SearchOnly || receipt.Type != arr.Type.ToLowerInvariant()
+                || receipt.Server != ArrActivityTracking.ServerKey(arr);
+            var clientUnavailable = config.GetTorrentClient(receipt.Client) is not { Disabled: false };
+            var endpointChanged = clients?.GetClient(receipt.Client) is RegisteredTorrentClient { EndpointBinding: { } endpoint }
+                && receipt.ClientEndpointBinding != endpoint;
+            if (!arrMismatch && !clientUnavailable && !endpointChanged) continue;
+            // Do not publish from a receipt settled concurrently by its worker.
+            if (!await db.MaintenanceState.AsNoTracking().AnyAsync(saved => saved.Key == row.Key && saved.Data == row.Data, ct))
+                continue;
+            if (!config.IsOperationCurrent()) return;
+            await issues.ReportAsync(ArrImportService.PendingImportScopeIssue(receipt.Instance, receipt.Client, receipt.Hash)
+                .WithEvidence("The saved import is pending, but its original Arr or verified download-client binding is no longer active."), ct);
         }
     }
 

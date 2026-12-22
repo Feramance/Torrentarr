@@ -111,6 +111,9 @@ public static class StorageConfigMigration
         var clients = Clients(root).ToList();
         foreach (var (id, table) in clients)
         {
+            // Preserve explicit legacy user intent separately from storage monitor enablement.
+            if (!table.ContainsKey("AutoResume") && legacy.TryGetValue("AutoPauseResume", out var autoResume))
+                table["AutoResume"] = Convert.ToBoolean(autoResume);
             var client = ReadStorage(table);
             var completed = Value(legacy, "CompletedDownloadFolder")?.ToString();
             if (clients.Count == 1 && !Usable(client.DownloadPath) && Usable(completed))
@@ -148,6 +151,7 @@ public static class StorageConfigMigration
         var clients = Clients(root).ToList();
         foreach (var (id, table) in clients)
         {
+            if (keys.Contains("AutoPauseResume")) table["AutoResume"] = Convert.ToBoolean(legacy["AutoPauseResume"]);
             var client = ReadStorage(table);
             if (clients.Count == 1 && keys.Contains("CompletedDownloadFolder"))
             {

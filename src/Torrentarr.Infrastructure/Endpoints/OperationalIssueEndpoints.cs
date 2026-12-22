@@ -97,7 +97,14 @@ public static class OperationalIssueEndpoints
         var config = services.GetRequiredService<TorrentarrConfig>();
         var monitor = services.GetService<OperationalIssueMonitor>();
         if (monitor != null)
-            foreach (var item in items) item.RepairProgress = monitor.RepairProgress(item);
+        {
+            var workers = items.Any(i => i.ResolvedAt == null && i.Code is "worker.search" or "worker.torrent")
+                && services.GetService<IProcessOrchestrator>() is { } supervisor
+                ? await supervisor.GetProcessStatusAsync() : null;
+            var observedAt = (services.GetService<TimeProvider>() ?? TimeProvider.System).GetUtcNow();
+            foreach (var item in items)
+                item.RepairProgress = monitor.RepairProgress(item, workers?.GetValueOrDefault(item.ArrInstance), observedAt);
+        }
         foreach (var item in items.Where(i => i.ArrInstance.Length > 0))
             item.RelatedLogStream = "worker-" + ServiceLogSink.SafeName(item.ArrInstance);
         var torrents = items.Where(i => i.SubjectType == "torrent").ToArray();

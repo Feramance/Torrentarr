@@ -276,6 +276,7 @@ public class ConfigurationLoader
         if (config.QBitInstances.TryGetValue("qBit", out var qbit))
         {
             ApplyEnvBool("TORRENTARR_QBIT_DISABLED", "QBITRR_QBIT_DISABLED", v => qbit.Disabled = v);
+            ApplyEnvBool("TORRENTARR_QBIT_AUTO_RESUME", null, v => qbit.AutoResume = v);
             ApplyEnvString("TORRENTARR_QBIT_HOST", "QBITRR_QBIT_HOST", v => qbit.Host = v);
             ApplyEnvInt("TORRENTARR_QBIT_PORT", "QBITRR_QBIT_PORT", v => qbit.Port = v);
             ApplyEnvString("TORRENTARR_QBIT_USERNAME", "QBITRR_QBIT_USERNAME", v => qbit.UserName = v);
@@ -289,6 +290,7 @@ public class ConfigurationLoader
             var prefix = "TORRENTARR_CLIENT_" + string.Concat(id.Select(c => char.IsLetterOrDigit(c) ? char.ToUpperInvariant(c) : '_')) + "_";
             ApplyEnvString(prefix + "TYPE", null, v => client.Type = v);
             ApplyEnvBool(prefix + "DISABLED", null, v => client.Disabled = v);
+            ApplyEnvBool(prefix + "AUTO_RESUME", null, v => client.AutoResume = v);
             ApplyEnvString(prefix + "HOST", null, v => client.Host = v);
             ApplyEnvInt(prefix + "PORT", null, v => client.Port = v);
             ApplyEnvString(prefix + "USERNAME", null, v => client.UserName = v);
@@ -1373,6 +1375,8 @@ public class ConfigurationLoader
     private QBitConfig ParseQBit(TomlTable table)
     {
         var qbit = new QBitConfig();
+        if (table.TryGetValue("AutoResume", out var autoResume))
+            qbit.AutoResume = Convert.ToBoolean(autoResume);
         if (table.TryGetValue("TrackerRecoveryEnabled", out var recoveryEnabled))
             qbit.TrackerRecoveryEnabled = Convert.ToBoolean(recoveryEnabled);
         if (table.TryGetValue("TorrentScanIntervalSeconds", out var scanInterval))
@@ -2305,6 +2309,7 @@ public class ConfigurationLoader
             if (!string.IsNullOrEmpty(qbit.APIKey)) sb.AppendLine($"APIKey = \"{EscapeTomlString(qbit.APIKey)}\"");
             sb.AppendLine($"SkipTLSVerify = {qbit.SkipTLSVerify.ToString().ToLower()}");
             sb.AppendLine($"TrackerRecoveryEnabled = {qbit.TrackerRecoveryEnabled.ToString().ToLowerInvariant()}");
+            sb.AppendLine($"AutoResume = {qbit.AutoResume.ToString().ToLowerInvariant()}");
             sb.AppendLine($"TorrentScanIntervalSeconds = {qbit.TorrentScanIntervalSeconds}");
             if (!string.IsNullOrEmpty(qbit.DownloadPath))
                 sb.AppendLine($"DownloadPath = \"{EscapeTomlString(qbit.DownloadPath)}\"");

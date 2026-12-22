@@ -411,6 +411,8 @@ public class ArrWorkerManager : BackgroundService
         {
             while (!ct.IsCancellationRequested)
             {
+                if (_yearCursor.ObserveScope(instanceName, arrCfg))
+                    _loopCompleted[instanceName] = false;
                 using var history = WorkerHistory.Begin(_scopeFactory, _logger, instanceName, "search", arrCfg);
 
                 try
@@ -696,6 +698,9 @@ public class ArrWorkerManager : BackgroundService
         {
             using var processing = ConfigMutationGuard.EnterProcessing();
             _logger.LogInformation("Starting torrent monitoring for {Instance}", instanceName);
+            using (var queueScope = _scopeFactory.CreateScope())
+                if (queueScope.ServiceProvider.GetService<ArrSyncService>() is { } sync)
+                    await sync.SyncQueueForTorrentCycleAsync(instanceName, clientIds, ct);
             using var scope = _scopeFactory.CreateScope();
             var processor = scope.ServiceProvider.GetRequiredService<ITorrentProcessor>();
             await processor.ProcessTorrentsAsync(arrCfg.Category, clientIds, ct);

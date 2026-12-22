@@ -205,6 +205,7 @@ Host = "localhost"
 Port = 8080
 DownloadPath = "/downloads"
 TorrentScanIntervalSeconds = 30
+AutoResume = true
 FreeSpace = [
   { Path = "/data/downloads", Enabled = true, Limit = "50G" },
   { Path = "/data/archive", Enabled = false, Limit = "100G" }
@@ -228,6 +229,8 @@ LocalPath = '/downloads'
 Use this example instead of the mapping above when both paths match. For Docker, `LocalPath` is the path **inside Torrentarr's container**, not the host path. Verify the mounted directory and permissions before saving; a mapping does not create a mount. Config reload applies saved mappings on the next worker cycle, which can then perform previously blocked recycling after fresh protection and ownership checks.
 
 New clients have no monitors. New monitor rows start disabled with a `10G` limit. Limits accept nonnegative bytes or K/M/G/T suffixes (powers of 1024); use `Enabled = false` to disable a row. Duplicate paths are rejected, while temporarily unavailable paths may still be saved.
+
+`AutoResume` defaults to `true` for each torrent client and takes effect immediately on configuration changes and startup. Eligible manual pauses can resume; disabling it preserves paused torrents. Ignored torrents and storage, identity and tracker protection holds always take precedence. Free-space monitoring is configured separately. An explicit legacy `Settings.AutoPauseResume` value is carried into this setting during migration.
 
 `TorrentScanIntervalSeconds` accepts only 5, 15, 30, 60, 90, or 120 seconds; new clients default to 30. Arr and qBit-only torrent processing, tracker sorting, failed/recheck handling, and routine protection inspections follow this per-client interval. Free space checks use the shortest interval among clients sharing each filesystem. Independent filesystems keep separate deadlines. Scans run immediately at startup; configuration changes and client reconnections can wake processing early. Each loop runs sequentially and skips missed ticks; slow operations and error backoff can delay scans. Fresh safety checks and manual actions may run between scans.
 

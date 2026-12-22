@@ -14,7 +14,7 @@ internal static class FreeSpacePauseGuard
     internal static PauseOwnership Read(TorrentarrDbContext db, TorrentInfo torrent)
     {
         var claim = MaintenancePersistence.Read<PauseOwnership>(db, Key(torrent));
-        return claim.AddedOn == torrent.AddedOn ? claim : new();
+        return claim.Matches(torrent) ? claim : new();
     }
 
     internal static bool IsOwnedOrMarked(TorrentarrDbContext db, TorrentInfo torrent, PauseOwnership? claim = null) =>
@@ -32,7 +32,10 @@ internal static class FreeSpacePauseGuard
                 || row.TorrentAddedOn == torrent.AddedOn));
         if (!marked || torrent.AddedOn <= 0) return marked;
         var claim = MaintenancePersistence.Read<PauseOwnership>(db, Key(torrent));
-        return claim.AddedOn <= 0 || claim.AddedOn == torrent.AddedOn;
+        // A legacy marker is a safety hold, never authority to resume from an unverified endpoint.
+        // A marker bound to a different endpoint does not attach to this replacement.
+        return claim.EndpointBinding == null && (claim.AddedOn <= 0 || claim.AddedOn == torrent.AddedOn)
+            || claim.Matches(torrent);
     }
 
     // The full stall window starts when the client confirms the download is active again.

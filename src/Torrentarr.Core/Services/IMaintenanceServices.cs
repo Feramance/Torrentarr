@@ -44,6 +44,9 @@ public interface ISafeDeletionService
     Task<SafeDeletionResult> RemoveRejectedAllowlistTorrentAsync(TorrentInfo expected, Func<CancellationToken, Task<bool?>> verify,
         CancellationToken ct = default)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Allowlist-aware removal is unsupported by this deletion service."));
+    Task<SafeDeletionResult> RemoveConfiguredQueueRejectionAsync(TorrentInfo expected, Func<CancellationToken, Task<bool>> verify,
+        CancellationToken ct = default)
+        => Task.FromResult(new SafeDeletionResult(false, true, 0, "Journaled Arr queue rejection removal is unsupported."));
     Task<SafeDeletionResult> RemoveSlowTorrentAsync(TorrentInfo expected, int maxEta, CancellationToken ct = default, bool respectAlternateSpeedLimits = false)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Slow-download removal is unsupported by this deletion service."));
     Task<SafeDeletionResult> RemoveUnimportedTorrentAsync(TorrentInfo expected, TorrentRemovalIntent intent, CancellationToken ct = default)

@@ -922,6 +922,7 @@ export interface FailureDiagnosis {
 
 export interface IssueEvidence {
   failure?: FailureDiagnosis | null;
+  automaticRecheckEligibleAt?: string | null;
   detail?: string | null;
   removal?: {
     name: string;

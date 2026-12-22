@@ -62,6 +62,8 @@ public class TorrentarrConfig
     [Newtonsoft.Json.JsonIgnore, System.Text.Json.Serialization.JsonIgnore, TomlIgnore]
     public WebUIConfig LatestWebUI => Volatile.Read(ref _state).WebUI;
 
+    public bool GetLatestFileLogging() => Volatile.Read(ref _state).Settings.Logging;
+
     public string GetLatestConsoleLevel() => Volatile.Read(ref _state).Settings.ConsoleLevel;
 
     public TorrentClientInstanceConfig? GetLatestTorrentClient(string name)
@@ -223,6 +225,7 @@ public class TorrentClientInstanceConfig
     /// <summary>When true, do not verify TLS certificates for this qBittorrent WebUI (self-signed certs).</summary>
     public bool SkipTLSVerify { get; set; }
     public bool TrackerRecoveryEnabled { get; set; } = true;
+    public bool AutoResume { get; set; } = true;
     [Newtonsoft.Json.JsonConverter(typeof(TorrentScanIntervalJsonConverter))]
     public int TorrentScanIntervalSeconds { get; set; } = 30;
     public List<FreeSpaceMonitorConfig> FreeSpace { get; set; } = new();

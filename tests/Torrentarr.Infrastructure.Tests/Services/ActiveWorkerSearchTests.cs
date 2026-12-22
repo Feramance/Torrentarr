@@ -650,6 +650,39 @@ public class ActiveWorkerSearchTests
     }
 
     [Fact]
+    public async Task DueTorrentPassReadsConfiguredArrQueueBeforeNormalProcessing()
+    {
+        var socket = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        socket.Start();
+        var port = ((System.Net.IPEndPoint)socket.LocalEndpoint).Port;
+        socket.Stop();
+        using var listener = new System.Net.HttpListener();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        var arr = new ArrInstanceConfig
+        {
+            Type = "radarr",
+            Category = "movies",
+            URI = listener.Prefixes.Single(),
+            ArrErrorCodesToBlocklist = ["fixture rejection"],
+            RssSyncTimer = 0,
+            RefreshDownloadsTimer = 0
+        };
+        using var harness = new Harness(arr, sqlite: true, skipSync: false);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var pass = harness.Worker.ProcessTorrentsAsync(deadline.Token, new HashSet<string> { "fixture" });
+        var request = await listener.GetContextAsync().WaitAsync(deadline.Token);
+        request.Request.Url!.AbsolutePath.Should().Be("/api/v3/queue");
+        var processor = Mock.Get(harness.Provider.GetRequiredService<ITorrentProcessor>());
+        processor.Verify(p => p.ProcessTorrentsAsync("movies", It.IsAny<IReadOnlySet<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        request.Response.ContentType = "application/json";
+        request.Response.Close(System.Text.Encoding.UTF8.GetBytes("""{"page":1,"pageSize":1000,"totalRecords":0,"records":[]}"""), true);
+        await pass.WaitAsync(deadline.Token);
+        processor.Verify(p => p.ProcessTorrentsAsync("movies", It.Is<IReadOnlySet<string>>(ids => ids.SetEquals(new[] { "fixture" })),
+            It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
     public async Task TorrentPass_FiltersClientReadsAndPreservesOtherClientsMetrics()
     {
         var instance = new ArrInstanceConfig { Type = "radarr", Category = "movies", RssSyncTimer = 0, RefreshDownloadsTimer = 0 };

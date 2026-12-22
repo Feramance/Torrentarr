@@ -226,12 +226,17 @@ public static class WebUIAuthentication
         return !authorization.PolicyRevoked.IsCancellationRequested && !authorization.SessionRevoked.IsCancellationRequested;
     }
 
+    private static bool AllowsOpenAccess(HttpContext context, WebUIConfig web) =>
+        context.Features.Get<LiveWebConfiguration>()?.AllowsOpenAccess(web,
+            context.Connection.LocalIpAddress, context.Connection.LocalPort) ?? web.AuthDisabled;
+
     public static void UseWebUIAccessControl(this IApplicationBuilder app) => app.Use(async (context, next) =>
     {
         var web = context.RequestServices.GetRequiredService<TorrentarrConfig>().WebUI;
         var request = context.Request;
         var path = request.Path.Value ?? "";
         var api = path.StartsWith("/api", StringComparison.OrdinalIgnoreCase);
+        var openAccess = AllowsOpenAccess(context, web);
         var bearer = WebUIAuthHelpers.GetBearerToken(request);
         var token = request.Headers.ContainsKey("Authorization") ? bearer : WebUIAuthHelpers.TryGetQueryToken(request, web);
 
@@ -247,7 +252,7 @@ public static class WebUIAuthentication
         {
             var authenticated = context.User.Identity?.IsAuthenticated == true;
             var logout = request.Path.Equals("/web/logout", StringComparison.OrdinalIgnoreCase);
-            if (authenticated && (!web.AuthDisabled || logout)
+            if (authenticated && (!openAccess || logout)
                 && !HttpMethods.IsGet(request.Method) && !HttpMethods.IsHead(request.Method)
                 && !HttpMethods.IsOptions(request.Method)
                 && !request.Path.Equals("/web/auth/set-password", StringComparison.OrdinalIgnoreCase)
@@ -259,7 +264,7 @@ public static class WebUIAuthentication
             }
 
             var admitted = authenticated || WebUIAuthHelpers.IsPublicPath(path, request.Method);
-            if (!admitted && web.AuthDisabled)
+            if (!admitted && openAccess)
             {
                 var policyRevoked = context.RequestServices.GetRequiredService<OidcPolicy>().GetOpenAccessToken();
                 if (!policyRevoked.IsCancellationRequested)
@@ -294,16 +299,17 @@ public static class WebUIAuthentication
             var cookieAuthenticated = authenticated && context.User.Identity?.AuthenticationType != "Bearer";
             var csrfToken = cookieAuthenticated ? antiforgery.GetAndStoreTokens(context).RequestToken : null;
             var web = config.WebUI;
+            var authenticationRequired = !AllowsOpenAccess(context, web);
             context.Response.Headers.CacheControl = "no-store";
             return Results.Ok(new
             {
                 authenticated,
                 cookieAuthenticated,
                 csrfToken,
-                auth_required = !web.AuthDisabled,
+                auth_required = authenticationRequired,
                 local_auth_enabled = web.LocalAuthEnabled,
                 oidc_enabled = web.OIDCEnabled,
-                setup_required = !web.AuthDisabled && web.LocalAuthEnabled && string.IsNullOrEmpty(web.PasswordHash),
+                setup_required = authenticationRequired && web.LocalAuthEnabled && string.IsNullOrEmpty(web.PasswordHash),
                 url_base = UrlBaseHelper.NormalizeUrlBase(web.UrlBase)
             });
         });

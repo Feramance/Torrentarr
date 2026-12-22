@@ -1892,6 +1892,23 @@ export const CONFIG_SCHEMA = {
       {
         "section": "qBit",
         "path": [
+          "AutoResume"
+        ],
+        "key": "AutoResume",
+        "label": "Automatic resume",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Automatic resume. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Resume eligible paused torrents automatically, including manual pauses unless ignored. Storage, tracker protection, and other safety holds still apply."
+      },
+      {
+        "section": "qBit",
+        "path": [
           "TrackerRecoveryEnabled"
         ],
         "key": "TrackerRecoveryEnabled",
@@ -5983,6 +6000,23 @@ export const CONFIG_SCHEMA = {
         "applyLive": true,
         "requiresRestart": false,
         "description": "Default download root as seen by this torrent client. Existing category paths are preserved."
+      },
+      {
+        "section": "TorrentClient",
+        "path": [
+          "AutoResume"
+        ],
+        "key": "AutoResume",
+        "label": "Automatic resume",
+        "kind": "checkbox",
+        "default": true,
+        "comments": "Automatic resume. Off disables this behavior; operation enablement and authorization still apply.",
+        "required": false,
+        "secure": false,
+        "uiExpose": true,
+        "applyLive": true,
+        "requiresRestart": false,
+        "description": "Resume eligible paused torrents automatically, including manual pauses unless ignored. Storage, tracker protection, and other safety holds still apply."
       },
       {
         "section": "TorrentClient",

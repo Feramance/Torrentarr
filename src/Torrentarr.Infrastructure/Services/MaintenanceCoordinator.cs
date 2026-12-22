@@ -419,15 +419,32 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (entry.State != "committed")
             {
                 result.State = "partial"; result.Uninspectable++;
-                result.Reason = "Incomplete recycling or ambiguous ownership requires manual recovery; files are preserved.";
-                MaintenanceDiagnostic.Add(diagnostics, "recycle-recovery-required", id, result.Reason,
-                    "Preserve both paths and verify the torrent client's state before manual recovery.",
+                var movedStorage = entry.State == "storage-changed";
+                var reason = movedStorage ? "Recycled content is outside its original configured retention scope; files are preserved."
+                    : "Incomplete recycling or ambiguous ownership requires manual recovery; files are preserved.";
+                result.Reason = reason;
+                MaintenanceDiagnostic.Add(diagnostics, "recycle-recovery-required", id, reason,
+                    movedStorage ? "Verify the original recycle mount and restore its configuration or recover the recorded payload manually."
+                        : "Preserve both paths and verify the torrent client's state before manual recovery.",
                     new(entry.TorrentHash, null, entry.Source, entry.Destination), operations: [MaintenanceOperation.RecycleRetention]);
                 continue;
             }
             if ((DateTimeOffset.UtcNow - entry.RecycledAt).TotalDays < cfg.Maintenance.RecycleBin.RetentionDays || remaining == 0) continue;
-            var files = _deletion.InspectRecycleFiles(entry).Take(remaining)
-                .Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToList();
+            List<RecycleFileSnapshot> files;
+            try
+            {
+                files = _deletion.InspectRecycleFiles(entry).Take(remaining)
+                    .Select(file => file with { ReviewedIdentity = RecycleFileIdentity.Read(file.Path) }).ToList();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                result.State = "partial"; result.Uninspectable++;
+                result.Reason = "A recorded recycle entry could not be verified; its files are preserved.";
+                MaintenanceDiagnostic.Add(diagnostics, "recycle-recovery-required", id, DiagnosticText.Error(ex),
+                    "Verify the recycle mount and check the recorded paths before attempting recovery.",
+                    new(entry.TorrentHash, null, entry.Source, entry.Destination), operations: [MaintenanceOperation.RecycleRetention]);
+                continue;
+            }
             remaining -= files.Count;
             if (files.Count == 0) continue;
             actions.Add(new()

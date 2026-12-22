@@ -289,7 +289,10 @@ public sealed class TorrentAutomationStatus
 public sealed record ProtectionIssueSummary(string ClientInstanceId, string Code, string Subject, string Title, int AffectedTorrents);
 
 public sealed record RecycleEntry(string Key, string ClientInstanceId, string Source, string Destination,
-    DateTimeOffset RecycledAt, string State, string? TorrentHash = null);
+    DateTimeOffset RecycledAt, string State, string? TorrentHash = null)
+{
+    public string? StorageRoot { get; init; }
+}
 
 public sealed class CleanupClientStatus
 {

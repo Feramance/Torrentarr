@@ -98,6 +98,8 @@ ViewDensity = "Comfortable"
 CorsAllowedOrigins = []
 
 [qBit]
+# Automatically resume eligible paused torrents; ignored torrents and safety holds are preserved.
+AutoResume = true
 # Default path as seen by this torrent client (category creation uses this root).
 DownloadPath = "/downloads/completed"
 # Paths as seen by Torrentarr. One manager shares budgets across clients on the same filesystem.

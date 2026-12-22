@@ -388,7 +388,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                                     else
                                     {
                                         var owner = MaintenancePersistence.Read<PauseOwnership>(db, MaintenancePersistence.Key(id, torrent.Hash, "routine-pause"));
-                                        if (!owner.Owned || owner.AddedOn != torrent.AddedOn)
+                                        if (!owner.Owned || !owner.Matches(torrent))
                                             decision.Reason += " Pause is not owned by Torrentarr; automatic resume is withheld.";
                                     }
                                 }

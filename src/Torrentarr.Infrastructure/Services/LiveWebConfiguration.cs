@@ -88,9 +88,35 @@ public sealed class LiveWebConfiguration
         catch (OperationCanceledException) when (!stoppingToken.IsCancellationRequested) { return false; }
     }
 
+    private static bool AllowsOpenAccess(WebUIConfig web, ListenerState listener) =>
+        IPAddress.IsLoopback(listener.Address) || web.AllowInsecureExposure == true
+        // Preserve the legacy warn-only setting on an unchanged, explicitly configured listener.
+        || web.AllowInsecureExposure == null && listener.Host == web.Host && listener.Port == web.Port;
+
+    internal string? ValidateAuthenticationChange(TorrentarrConfig candidate)
+    {
+        var web = candidate.WebUI;
+        var pending = _candidate;
+        return web.AuthDisabled && (!AllowsOpenAccess(web, _active) || pending != null && !AllowsOpenAccess(web, pending))
+            ? "Keep WebUI authentication enabled until the saved listener is active, or explicitly allow unauthenticated access on the current listener."
+            : null;
+    }
+
+    internal bool AllowsOpenAccess(WebUIConfig web, IPAddress? requestAddress, int requestPort)
+    {
+        var active = _active;
+        var pending = _candidate;
+        // A proven candidate may become active before Kestrel retires the old endpoint.
+        var serving = pending != null && pending.Accepts(requestAddress, requestPort) ? pending : active;
+        return web.AuthDisabled && AllowsOpenAccess(web, serving)
+            && (web.AllowInsecureExposure == true || requestAddress == null || requestPort == 0
+                || serving.Accepts(requestAddress, requestPort));
+    }
+
     public void Attach(WebApplication app, TorrentarrConfig config)
     {
         var reloader = app.Services.GetRequiredService<IConfigReloader>();
+        if (reloader is ConfigReloader publisher) publisher.ValidateCandidate += ValidateAuthenticationChange;
         reloader.ConfigReloaded += (_, args) =>
         {
             if (args.Success) _ = ApplyListenerAsync();
@@ -119,7 +145,9 @@ public sealed class LiveWebConfiguration
                             {
                                 // Leave the known listener in place until the other socket serves this process.
                                 _endpoints.SetEndpoints(active, candidate);
-                                if (await WaitForBindAsync(candidate, UrlBaseHelper.NormalizeUrlBase(web.UrlBase), app.Lifetime.ApplicationStopping))
+                                var bound = await WaitForBindAsync(candidate, UrlBaseHelper.NormalizeUrlBase(web.UrlBase), app.Lifetime.ApplicationStopping);
+                                var current = config.LatestWebUI;
+                                if (bound && current.Host == candidate.Host && current.Port == candidate.Port)
                                     _active = candidate;
                                 else
                                     _bindError = "The saved WebUI listener could not bind. Torrentarr kept its previous address for this session. Correct the saved address before restarting.";
@@ -240,6 +268,7 @@ public sealed class LiveWebConfiguration
         }));
         app.Use(async (context, next) =>
         {
+            context.Features.Set(this);
             var path = context.Request.Path;
             var pathBase = context.Request.PathBase;
             var prefix = UrlBaseHelper.NormalizeUrlBase(config.WebUI.UrlBase);

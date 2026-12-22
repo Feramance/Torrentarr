@@ -173,6 +173,8 @@ public static class ConfigSchemaBuilder
         Field("APIKey", "password", "qBittorrent API key", "", secure: true),
         Field("DownloadPath", "text", "Download path", "") with
         { description = "Default download root as seen by this torrent client. Existing category paths are preserved.", applyLive = true, requiresRestart = false },
+        Field("AutoResume", "checkbox", "Automatic resume", true) with
+        { description = "Resume eligible paused torrents automatically, including manual pauses unless ignored. Storage, tracker protection, and other safety holds still apply.", applyLive = true, requiresRestart = false },
         Field("TrackerRecoveryEnabled", "checkbox", "Automatic tracker recovery", true) with
         { description = "Retry recoverable tracker announces and resume Torrentarr-owned protected pauses when storage permits. Cleanup uses the separate unregistered-cleanup policy." },
         Field("TorrentScanIntervalSeconds", "select", "Torrent scan interval (seconds)", 30,
