@@ -248,6 +248,115 @@ it("refreshes a pending outcome after the row leaves the newest page", async () 
   expect(await within(row).findByText("failed")).toBeInTheDocument();
 });
 
+it("removes pruned records within an authoritative live page and preserves loaded older rows", async () => {
+  const tick = ticker();
+  const latest = {
+    ...entry,
+    id: 8,
+    summary: "Current action",
+    outcome: "completed",
+  };
+  const expired = { ...entry, id: 7, summary: "Pruned submission" };
+  const older = {
+    ...entry,
+    id: 2,
+    summary: "Old retained action",
+    outcome: "completed",
+  };
+  getHistory
+    .mockResolvedValueOnce({
+      ...response,
+      entries: [latest, expired],
+      nextCursor: 7,
+    })
+    .mockResolvedValueOnce({ ...response, entries: [older], nextCursor: 2 })
+    .mockResolvedValueOnce({
+      ...response,
+      entries: [
+        latest,
+        { ...entry, id: 5, summary: "Retained action", outcome: "completed" },
+      ],
+      nextCursor: 5,
+    });
+  render(<HistoryView active />);
+  expect(await screen.findByText("Pruned submission")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Load older" }));
+  expect(await screen.findByText("Old retained action")).toBeInTheDocument();
+  await act(async () => tick());
+  expect(screen.queryByText("Pruned submission")).not.toBeInTheDocument();
+  expect(screen.getByText("Old retained action")).toBeInTheDocument();
+  expect(screen.getByText("Retained action")).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Load older" }),
+  ).toBeInTheDocument();
+});
+
+it("clears pruned history and its pagination when a manual refresh exhausts the server", async () => {
+  const older = {
+    ...entry,
+    id: 2,
+    summary: "Old terminal action",
+    outcome: "completed",
+  };
+  getHistory
+    .mockResolvedValueOnce({ ...response, entries: [entry], nextCursor: 3 })
+    .mockResolvedValueOnce({ ...response, entries: [older], nextCursor: 2 })
+    .mockResolvedValueOnce({ ...response, entries: [], nextCursor: null });
+  render(<HistoryView active />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Load older" }),
+  );
+  expect(await screen.findByText("Old terminal action")).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(
+    await screen.findByText("No worker history has been recorded yet."),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Load older" }),
+  ).not.toBeInTheDocument();
+});
+
+it("periodically rechecks terminal rows on older loaded pages", async () => {
+  const tick = ticker();
+  const now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  const latest = {
+    ...entry,
+    id: 8,
+    summary: "Current action",
+    outcome: "completed",
+  };
+  const older = {
+    ...entry,
+    id: 2,
+    summary: "Pruned old terminal",
+    outcome: "completed",
+  };
+  getHistory
+    .mockResolvedValueOnce({ ...response, entries: [latest], nextCursor: 8 })
+    .mockResolvedValueOnce({ ...response, entries: [older], nextCursor: 2 })
+    .mockResolvedValueOnce({ ...response, entries: [latest], nextCursor: 8 })
+    .mockResolvedValueOnce({
+      ...response,
+      entries: [
+        { ...entry, id: 1, summary: "Still retained", outcome: "completed" },
+      ],
+      nextCursor: null,
+    });
+  render(<HistoryView active />);
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Load older" }),
+  );
+  expect(await screen.findByText("Pruned old terminal")).toBeInTheDocument();
+  clock.mockReturnValue(now + 61_000);
+  await act(async () => tick());
+  expect(screen.queryByText("Pruned old terminal")).not.toBeInTheDocument();
+  expect(screen.getByText("Still retained")).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Load older" }),
+  ).not.toBeInTheDocument();
+});
+
 it("pauses live requests when hidden, inactive, or disabled and catches up on visibility", async () => {
   const tick = ticker();
   const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
