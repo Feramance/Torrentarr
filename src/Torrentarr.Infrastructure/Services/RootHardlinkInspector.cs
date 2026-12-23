@@ -143,7 +143,7 @@ internal static class RootHardlinkInspector
     private static SafeFileHandle OpenPath(string path, bool directory, bool identityOnly = false)
     {
         if (!Path.IsPathFullyQualified(path)) throw new IOException("Inspection requires absolute local paths.");
-        var current = new SafeFileHandle((IntPtr)NativeOpenAt(-100, "/", 0x10000 | 0x80000 | (identityOnly ? OpenIdentityOnly : 0)), true);
+        var current = new SafeFileHandle((IntPtr)NativeOpenAt(-100, "/", LinuxOpenFlags.Current.DirectoryOnly | 0x80000 | (identityOnly ? OpenIdentityOnly : 0)), true);
         try
         {
             var parts = Path.GetFullPath(path).Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -163,7 +163,7 @@ internal static class RootHardlinkInspector
     private static SafeFileHandle OpenAt(SafeFileHandle parent, string name, bool directory, bool identityOnly = false)
     {
         var handle = new SafeFileHandle((IntPtr)NativeOpenAt(parent.DangerousGetHandle().ToInt32(), name,
-            0x20000 | 0x80000 | (directory ? 0x10000 : 0) | (identityOnly || !directory ? OpenIdentityOnly : 0)), true);
+            LinuxOpenFlags.Current.NoFollow | 0x80000 | (directory ? LinuxOpenFlags.Current.DirectoryOnly : 0) | (identityOnly || !directory ? OpenIdentityOnly : 0)), true);
         if (!handle.IsInvalid) return handle;
         handle.Dispose();
         throw new IOException("A file or directory is missing, inaccessible, or a symbolic link.");

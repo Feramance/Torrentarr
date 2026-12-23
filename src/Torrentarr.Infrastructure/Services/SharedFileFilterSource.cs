@@ -56,8 +56,8 @@ internal static class SharedFileFilterSource
     private static SafeFileHandle OpenUnixFile(string directory, string relativePath)
     {
         var mac = OperatingSystem.IsMacOS();
-        var noFollow = mac ? 0x100 : 0x20000;
-        var directoryOnly = mac ? 0x100000 : 0x10000;
+        var noFollow = mac ? 0x100 : LinuxOpenFlags.Current.NoFollow;
+        var directoryOnly = mac ? 0x100000 : LinuxOpenFlags.Current.DirectoryOnly;
         var closeOnExec = mac ? 0x1000000 : 0x80000;
         var nonBlocking = mac ? 0x4 : 0x800;
         var handle = new SafeFileHandle((IntPtr)OpenAt(mac ? -2 : -100, directory, directoryOnly | closeOnExec), ownsHandle: true);
