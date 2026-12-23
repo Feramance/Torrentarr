@@ -27,18 +27,31 @@ public sealed class TorrentStatisticsSnapshots
     public sealed record Observation(DateTimeOffset? ObservedAt, string? Error, int ScanIntervalSeconds);
     public Snapshot Unavailable(string id, TorrentarrConfig config)
     {
-        var settings = config.GetTorrentClient(id)!;
-        var previous = CurrentSnapshot(id, settings);
-        return new(previous?.Torrents ?? [], previous?.ObservedAt, "Client is disconnected.", settings.TorrentScanIntervalSeconds);
+        var settings = config.GetTorrentClient(id);
+        var previous = settings != null && IsEnabled(config, id) ? CurrentSnapshot(id, settings) : null;
+        return new(previous?.Torrents ?? [], previous?.ObservedAt, "Client is disconnected.", settings?.TorrentScanIntervalSeconds ?? 30);
     }
     public Dictionary<string, Observation> Describe(TorrentarrConfig config, ITorrentClientRegistry registry)
-        => config.GetAllTorrentClients().Where(pair => !pair.Value.Disabled && !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME")
+    {
+        Reconcile(config);
+        return config.GetAllTorrentClients().Where(pair => !pair.Value.Disabled && !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME")
             .ToDictionary(pair => pair.Key, pair =>
             {
                 var snapshot = CurrentSnapshot(pair.Key, pair.Value);
                 return new Observation(snapshot?.ObservedAt, registry.GetClient(pair.Key) == null ? "Client is disconnected." : snapshot?.Error,
                     pair.Value.TorrentScanIntervalSeconds);
             });
+    }
+
+    // Use the latest published client set, even when called by an older request snapshot.
+    internal void Reconcile(TorrentarrConfig config)
+    {
+        foreach (var entry in _entries)
+            if (!IsEnabled(config, entry.Key)) _entries.TryRemove(entry);
+    }
+
+    private static bool IsEnabled(TorrentarrConfig config, string id)
+        => config.GetLatestTorrentClient(id) is { Disabled: false };
 
     private Snapshot? CurrentSnapshot(string id, TorrentClientInstanceConfig settings)
     {
@@ -48,11 +61,13 @@ public sealed class TorrentStatisticsSnapshots
 
     public async Task<Snapshot> GetAsync(string id, TorrentarrConfig config, ITorrentClient client, CancellationToken ct)
     {
+        if (!IsEnabled(config, id)) return Unavailable(id, config);
         var entry = _entries.GetOrAdd(id, _ => new());
         await entry.Gate.WaitAsync(ct);
         try
         {
-            var settings = config.GetTorrentClient(id)!;
+            var settings = config.GetTorrentClient(id);
+            if (settings == null || !IsEnabled(config, id)) return Unavailable(id, config);
             var endpoint = Endpoint.From(settings);
             var interval = settings.TorrentScanIntervalSeconds;
             if (entry.Value?.Endpoint == endpoint && entry.NextAttempt > DateTimeOffset.UtcNow && entry.Revision == config.Revision
@@ -64,6 +79,7 @@ public sealed class TorrentStatisticsSnapshots
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(TimeSpan.FromSeconds(10));
                 var torrents = await client.GetTorrentsAsync(cancellationToken: timeout.Token);
+                if (!IsEnabled(config, id)) return Unavailable(id, config);
                 foreach (var torrent in torrents) torrent.QBitInstanceName = id;
                 entry.Value = new(endpoint, new(torrents, DateTimeOffset.UtcNow, null, interval));
             }
@@ -76,6 +92,10 @@ public sealed class TorrentStatisticsSnapshots
             entry.NextAttempt = DateTimeOffset.UtcNow.AddSeconds(interval);
             return entry.Value.Snapshot;
         }
-        finally { entry.Gate.Release(); }
+        finally
+        {
+            entry.Gate.Release();
+            if (!IsEnabled(config, id)) _entries.TryRemove(new KeyValuePair<string, Entry>(id, entry));
+        }
     }
 }

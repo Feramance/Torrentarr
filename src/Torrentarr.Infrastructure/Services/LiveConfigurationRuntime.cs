@@ -56,6 +56,7 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                             levelSwitch.MinimumLevel = ParseLevel(config.Settings.ConsoleLevel);
                             Interlocked.Exchange(ref loggingApplied, revision);
                         }
+                        services.GetService<TorrentStatisticsSnapshots>()?.Reconcile(config);
                         var desired = config.GetAllTorrentClients();
                         var expected = desired.Values.Count(client => !client.Disabled && client.Host != "CHANGE_ME");
                         // Independent worker/category lifecycle work must not wait for client network probes.

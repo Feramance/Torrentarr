@@ -77,6 +77,53 @@ public class TorrentStatisticsSnapshotsTests
     }
 
     [Fact]
+    public async Task CurrentConfigurationReleasesRemovedAndDisabledClientSnapshots()
+    {
+        var config = new TorrentarrConfig();
+        foreach (var name in new[] { "removed", "disabled", "current" })
+            config.TorrentClients[name] = new() { Host = name };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TorrentInfo { Hash = "fixture" }]);
+        var snapshots = new TorrentStatisticsSnapshots();
+        foreach (var name in config.TorrentClients.Keys)
+            await snapshots.GetAsync(name, config, client.Object, default);
+        var observed = snapshots.Unavailable("current", config).ObservedAt;
+        var next = new TorrentarrConfig();
+        next.TorrentClients["current"] = new() { Host = "current" };
+        next.TorrentClients["disabled"] = new() { Host = "disabled", Disabled = true };
+        config.Apply(next, 1);
+        snapshots.Describe(config, new Mock<ITorrentClientRegistry>().Object);
+        var entries = (System.Collections.IDictionary)typeof(TorrentStatisticsSnapshots)
+            .GetField("_entries", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(snapshots)!;
+        entries.Keys.Cast<string>().Should().Equal("current");
+        snapshots.Unavailable("current", config).ObservedAt.Should().Be(observed);
+        var removed = await snapshots.GetAsync("removed", config, client.Object, default);
+        removed.Torrents.Should().BeEmpty();
+        removed.ObservedAt.Should().BeNull();
+        entries.Keys.Cast<string>().Should().Equal("current");
+    }
+
+    [Fact]
+    public async Task RemovingClientDuringSnapshotReadDoesNotRepopulateCache()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Host = "fixture" };
+        var client = new Mock<ITorrentClient>();
+        var completion = new TaskCompletionSource<List<TorrentInfo>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).Returns(completion.Task);
+        var snapshots = new TorrentStatisticsSnapshots();
+        var read = snapshots.GetAsync("one", config, client.Object, default);
+        config.Apply(new TorrentarrConfig(), 1);
+        snapshots.Describe(config, new Mock<ITorrentClientRegistry>().Object);
+        completion.SetResult([new TorrentInfo { Hash = "fixture" }]);
+        (await read).ObservedAt.Should().BeNull();
+        var entries = (System.Collections.IDictionary)typeof(TorrentStatisticsSnapshots)
+            .GetField("_entries", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(snapshots)!;
+        entries.Count.Should().Be(0);
+    }
+
+    [Fact]
     public async Task CombinedOverviewKeepsStaleClientDataSeparateFromFreshEmptyAndRecovery()
     {
         var config = new TorrentarrConfig();
