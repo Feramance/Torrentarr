@@ -84,6 +84,39 @@ public sealed class SearchItemRestTests
     }
 
     [Fact]
+    public async Task LegacyPotentiallyTruncatedCoverageCannotProveAnUnsuccessfulSearch()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var now = DateTimeOffset.UtcNow;
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = "http://fixture", Search = new() { UnsuccessfulSearchRestMinutes = 60 } };
+        var server = ArrActivityTracking.ServerKey(arr);
+        var submitted = now.AddHours(-2).ToUnixTimeSeconds();
+        db.ArrActivityOperations.Add(new()
+        {
+            Instance = "worker",
+            Type = arr.Type,
+            Server = server,
+            Kind = "search",
+            CommandId = 1,
+            SubmittedAt = submitted,
+            ConfirmedAt = now.AddMinutes(-40).ToUnixTimeSeconds(),
+            Outcome = "completed"
+        });
+        await db.SaveChangesAsync();
+        var decision = new SearchDecisionHistory.Decision(new(1, "Episode", 1, null, null, null, "Missing", "SeriesSearch"),
+            "submitted", 1, submitted, server, "cycle", Enumerable.Range(1, 1000).ToArray(), arr.Type);
+        var row = new SearchDecision { Instance = "worker", Key = "submitted:legacy" };
+        await SearchItemRest.ReconcileAsync(db, "worker", arr, [(row, decision)], [], now, default);
+        Assert.Null(row.NoGrabAt);
+        Assert.Empty(await db.MaintenanceState.ToListAsync());
+        Assert.False(SearchDecisionHistory.HasCompleteCoverage(decision));
+        Assert.True(SearchDecisionHistory.HasCompleteCoverage(decision with { CompleteCoverage = true }));
+    }
+
+    [Fact]
     public async Task UnavailableStorageDefersOnlyWhenRestIsEnabled()
     {
         var arr = new ArrInstanceConfig { Search = new() { UnsuccessfulSearchRestMinutes = 60 } };

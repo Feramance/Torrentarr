@@ -123,6 +123,40 @@ public sealed class SearchDecisionHistoryTests
     }
 
     [Fact]
+    public async Task LargeSeriesSearchPersistsAllCoveredEpisodesAndMatchesFinalGrab()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = "http://fixture" };
+        var now = TimeProvider.System.GetUtcNow();
+        var covered = Enumerable.Range(1, 1001).Select(id => new SearchCandidate
+        {
+            ArrId = id,
+            Type = "Episode",
+            Reason = "Missing",
+            SeriesId = 1
+        }).ToArray();
+        var plan = new SonarrSearchPlan(covered[0], "SeriesSearch", covered.ToList(), covered.Length, covered.Length);
+        var history = new SearchDecisionHistory(db, NullLogger.Instance, "worker", arr, TimeProvider.System);
+        await history.RecordAsync(plan, "submitted", "cycle", default, 42, now.AddMinutes(-5).ToUnixTimeSeconds());
+        var row = await db.SearchDecisions.AsNoTracking().SingleAsync();
+        var decision = JsonSerializer.Deserialize<SearchDecisionHistory.Decision>(row.Data)!;
+        Assert.Equal(1001, decision.CoveredIds.Length);
+        Assert.True(SearchDecisionHistory.HasCompleteCoverage(decision));
+        var grabAt = now.AddMinutes(-1);
+        var grabs = new JArray(new JObject
+        {
+            ["eventType"] = "grabbed",
+            ["episodeId"] = 1001,
+            ["date"] = grabAt.ToString("O"),
+            ["downloadId"] = "fixture"
+        });
+        Assert.Equal(grabAt.ToUnixTimeSeconds(), ArrActivityCollector.FindSearchGrab(decision, grabs, now));
+    }
+
+    [Fact]
     public async Task RecordingPrunesOldAndExcessDecisionsExceptUnreconciledSubmissions()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");

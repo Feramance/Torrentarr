@@ -13,8 +13,9 @@ internal sealed class SearchDecisionHistory(TorrentarrDbContext db, ILogger logg
     internal const int MaxHistory = 200;
     internal const long RetentionSeconds = 7 * 24 * 60 * 60;
     private readonly string _server = ArrActivityTracking.ServerKey(config);
+    private const int LegacyCoverageLimit = 1000;
     internal sealed record Item(int Id, string Type, int? SeriesId, int? Season, int? ArtistId, int? AuthorId, string Reason, string Scope);
-    internal sealed record Decision(Item Item, string Outcome, int? CommandId, long? SubmittedAt, string Server, string CycleId, int[] CoveredIds, string? ArrType = null);
+    internal sealed record Decision(Item Item, string Outcome, int? CommandId, long? SubmittedAt, string Server, string CycleId, int[] CoveredIds, string? ArrType = null, bool? CompleteCoverage = null);
 
     internal static bool MatchesSource(Decision? decision, string server, string arrType)
     {
@@ -30,6 +31,11 @@ internal sealed class SearchDecisionHistory(TorrentarrDbContext db, ILogger logg
         });
         return string.Equals(source, arrType, StringComparison.OrdinalIgnoreCase);
     }
+
+    // Legacy records with exactly the former cap may have omitted episodes.
+    // They can prove a positive grab but cannot prove absence across the full command scope.
+    internal static bool HasCompleteCoverage(Decision decision) =>
+        decision.CoveredIds is { Length: > 0 } ids && (decision.CompleteCoverage ?? ids.Length < LegacyCoverageLimit);
 
     internal static string SettingsKey(ArrInstanceConfig arr) => Convert.ToHexString(
         System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { arr.Search, arr.Category, arr.Type })));
@@ -50,8 +56,8 @@ internal sealed class SearchDecisionHistory(TorrentarrDbContext db, ILogger logg
             ? $"submitted:{source}:{cycle}"
             : $"decision:{source}:{item.Type}:{item.Id}:{item.SeriesId}:{item.Season}:{item.Scope}:{item.Reason}:{outcome}";
         var covered = outcome == "submitted"
-            ? plan.Covered.Select(c => c.ArrId).Where(id => id > 0).Distinct().Take(1000).ToArray() : [];
-        return WriteAsync(key, new Decision(item, outcome, commandId, submittedAt, _server, cycle, covered, config.Type), ct);
+            ? plan.Covered.Select(c => c.ArrId).Where(id => id > 0).Distinct().ToArray() : [];
+        return WriteAsync(key, new Decision(item, outcome, commandId, submittedAt, _server, cycle, covered, config.Type, outcome == "submitted"), ct);
     }
 
     private async Task WriteAsync<T>(string key, T data, CancellationToken ct)
