@@ -45,9 +45,10 @@ internal sealed class SearchDecisionHistory(TorrentarrDbContext db, ILogger logg
     internal Task RecordAsync(SonarrSearchPlan plan, string outcome, string cycle, CancellationToken ct, int? commandId = null, long? submittedAt = null)
     {
         var item = Describe(plan);
+        var source = $"{_server}:{config.Type.ToLowerInvariant()}";
         var key = outcome == "submitted"
-            ? "submitted:" + cycle
-            : $"decision:{item.Type}:{item.Id}:{item.SeriesId}:{item.Season}:{item.Scope}:{item.Reason}:{outcome}";
+            ? $"submitted:{source}:{cycle}"
+            : $"decision:{source}:{item.Type}:{item.Id}:{item.SeriesId}:{item.Season}:{item.Scope}:{item.Reason}:{outcome}";
         var covered = outcome == "submitted"
             ? plan.Covered.Select(c => c.ArrId).Where(id => id > 0).Distinct().Take(1000).ToArray() : [];
         return WriteAsync(key, new Decision(item, outcome, commandId, submittedAt, _server, cycle, covered, config.Type), ct);

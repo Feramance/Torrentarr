@@ -65,6 +65,64 @@ public sealed class SearchDecisionHistoryTests
     }
 
     [Fact]
+    public async Task RepointedSearchDecisionCoalescingKeepsSourceOccurrenceCountsIndependent()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var first = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture-a" };
+        var second = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture-b" };
+        var candidate = new SearchCandidate { ArrId = 42, Type = "Movie", Reason = "Missing" };
+        var plan = new SonarrSearchPlan(candidate, "", [candidate], 1, 1);
+        var original = new SearchDecisionHistory(db, NullLogger.Instance, "worker", first, TimeProvider.System);
+        var replacement = new SearchDecisionHistory(db, NullLogger.Instance, "worker", second, TimeProvider.System);
+        for (var i = 0; i < 3; i++)
+            await original.RecordAsync(plan, "command limit", "cycle", default);
+        await replacement.RecordAsync(plan, "command limit", "cycle", default);
+        var entries = await db.SearchDecisions.AsNoTracking().ToListAsync();
+        Assert.Equal(2, entries.Count);
+        foreach (var (config, count) in new[] { (first, 3), (second, 1) })
+        {
+            var response = JsonSerializer.SerializeToElement(await SearchDecisionEndpoints.ReadAsync("worker", config, db, TimeProvider.System, default));
+            var row = Assert.Single(response.GetProperty("history").EnumerateArray());
+            Assert.Equal(count, row.GetProperty("Occurrences").GetInt32());
+        }
+    }
+
+    [Fact]
+    public async Task SourceScopedHistoryPreservesLegacyRowsAndSameCycleSubmissions()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var first = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture-a" };
+        var second = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture-b" };
+        var candidate = new SearchCandidate { ArrId = 42, Type = "Movie", Reason = "Missing" };
+        var plan = new SonarrSearchPlan(candidate, "", [candidate], 1, 1);
+        var now = TimeProvider.System.GetUtcNow().ToUnixTimeSeconds();
+        var legacy = new SearchDecisionHistory.Decision(new(42, "Movie", null, null, null, null, "Missing", "Movie"),
+            "command limit", null, null, ArrActivityTracking.ServerKey(first), "legacy", []);
+        const string legacyKey = "decision:Movie:42:::Movie:Missing:command limit";
+        db.SearchDecisions.Add(new() { Instance = "worker", Key = legacyKey, ObservedAt = now, Occurrences = 5, Data = JsonSerializer.Serialize(legacy) });
+        await db.SaveChangesAsync();
+
+        var original = new SearchDecisionHistory(db, NullLogger.Instance, "worker", first, TimeProvider.System);
+        var replacement = new SearchDecisionHistory(db, NullLogger.Instance, "worker", second, TimeProvider.System);
+        await replacement.RecordAsync(plan, "command limit", "cycle", default);
+        await original.RecordAsync(plan, "submitted", "shared-cycle", default, 1, now);
+        await replacement.RecordAsync(plan, "submitted", "shared-cycle", default, 1, now);
+        var rows = await db.SearchDecisions.AsNoTracking().ToListAsync();
+        Assert.Equal(4, rows.Count);
+        Assert.Equal(5, rows.Single(r => r.Key == legacyKey).Occurrences);
+        Assert.Equal(2, rows.Count(r => r.Key.StartsWith("submitted:")));
+        var response = JsonSerializer.SerializeToElement(await SearchDecisionEndpoints.ReadAsync("worker", second, db, TimeProvider.System, default));
+        Assert.Equal(2, response.GetProperty("history").GetArrayLength());
+        Assert.All(response.GetProperty("history").EnumerateArray(), row => Assert.Equal(1, row.GetProperty("Occurrences").GetInt32()));
+    }
+
+    [Fact]
     public async Task RecordingPrunesOldAndExcessDecisionsExceptUnreconciledSubmissions()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
