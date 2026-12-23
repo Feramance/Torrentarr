@@ -6,6 +6,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Services;
 
 namespace Torrentarr.Infrastructure.Endpoints;
@@ -36,15 +37,21 @@ public static class SearchDecisionEndpoints
         var server = ArrActivityTracking.ServerKey(arr);
         var oldest = now.ToUnixTimeSeconds() - SearchDecisionHistory.RetentionSeconds;
         var query = db.SearchDecisions.AsNoTracking().Where(row => row.Instance == instance && row.ObservedAt >= oldest);
-        var rows = await query.Where(row => row.Key != "preview:search")
+        // Unreconciled submissions can survive the retention cap, including from earlier sources.
+        // Stream retained rows until the current source has filled its own display limit.
+        var decisions = new List<(SearchDecision Row, SearchDecisionHistory.Decision Entry)>();
+        await foreach (var row in query.Where(row => row.Key != "preview:search")
             .OrderByDescending(row => row.ObservedAt).ThenByDescending(row => row.Key)
-            .Take(SearchDecisionHistory.MaxHistory).ToListAsync(ct);
-        var decisions = rows.Select(row => new
+            .AsAsyncEnumerable().WithCancellation(ct))
         {
-            Row = row,
-            Entry = JsonSerializer.Deserialize<SearchDecisionHistory.Decision>(row.Data)
-        }).Where(row => SearchDecisionHistory.MatchesSource(row.Entry, server, arr.Type)).ToList();
-        var ids = decisions.Select(d => d.Entry?.CommandId).OfType<int>().Distinct().ToArray();
+            SearchDecisionHistory.Decision? entry;
+            try { entry = JsonSerializer.Deserialize<SearchDecisionHistory.Decision>(row.Data); }
+            catch (JsonException) { continue; } // Unreadable history is not source evidence.
+            if (entry == null || !SearchDecisionHistory.MatchesSource(entry, server, arr.Type)) continue;
+            decisions.Add((row, entry));
+            if (decisions.Count == SearchDecisionHistory.MaxHistory) break;
+        }
+        var ids = decisions.Select(d => d.Entry.CommandId).OfType<int>().Distinct().ToArray();
         var operations = await db.ArrActivityOperations.AsNoTracking()
             .Where(o => o.Instance == instance && o.Server == server && o.Type == arr.Type && ids.Contains(o.CommandId))
             .ToDictionaryAsync(o => o.CommandId, ct);
@@ -90,7 +97,7 @@ public static class SearchDecisionEndpoints
             } : null,
             history = decisions.Select(d =>
             {
-                var entry = d.Entry!;
+                var entry = d.Entry;
                 var operation = entry.CommandId is int id ? operations.GetValueOrDefault(id) : null;
                 return new
                 {

@@ -65,6 +65,72 @@ public sealed class SearchDecisionHistoryTests
     }
 
     [Fact]
+    public async Task SearchHistoryAppliesDisplayLimitAfterMatchingSource()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var current = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture-a" };
+        var other = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture-b" };
+        var now = TimeProvider.System.GetUtcNow().ToUnixTimeSeconds();
+        var server = ArrActivityTracking.ServerKey(current);
+        var otherServer = ArrActivityTracking.ServerKey(other);
+        for (var i = 0; i < SearchDecisionHistory.MaxHistory; i++)
+        {
+            var type = i % 2 == 0 ? "Movie" : "Episode";
+            var decision = new SearchDecisionHistory.Decision(new(i + 1, type, null, null, null, null, "Missing", type),
+                "submitted", i + 1, now, type == "Movie" ? otherServer : server, $"other-{i}", [i + 1]);
+            db.SearchDecisions.Add(new()
+            {
+                Instance = "worker",
+                Key = $"submitted:other-{i}",
+                ObservedAt = now,
+                Data = JsonSerializer.Serialize(decision)
+            });
+        }
+        var pending = new SearchDecisionHistory.Decision(new(42, "Movie", null, null, null, null, "Missing", "Movie"),
+            "submitted", 42, now - 60, server, "pending", [42]);
+        db.SearchDecisions.Add(new()
+        {
+            Instance = "worker",
+            Key = "submitted:pending",
+            ObservedAt = now - 60,
+            Data = JsonSerializer.Serialize(pending)
+        });
+        await db.SaveChangesAsync();
+
+        var result = JsonSerializer.SerializeToElement(await SearchDecisionEndpoints.ReadAsync("worker", current, db, TimeProvider.System, default));
+        var entry = Assert.Single(result.GetProperty("history").EnumerateArray());
+        Assert.Equal("pending", entry.GetProperty("CycleId").GetString());
+
+        db.SearchDecisions.Add(new()
+        {
+            Instance = "worker",
+            Key = "unreadable",
+            ObservedAt = now + 1,
+            Data = "incomplete"
+        });
+        for (var i = 0; i < SearchDecisionHistory.MaxHistory + 1; i++)
+        {
+            var decision = pending with { CycleId = $"current-{i}" };
+            db.SearchDecisions.Add(new()
+            {
+                Instance = "worker",
+                Key = $"submitted:current-{i}",
+                ObservedAt = now + i + 2,
+                Data = JsonSerializer.Serialize(decision)
+            });
+        }
+        await db.SaveChangesAsync();
+        result = JsonSerializer.SerializeToElement(await SearchDecisionEndpoints.ReadAsync("worker", current, db, TimeProvider.System, default));
+        var entries = result.GetProperty("history").EnumerateArray().ToArray();
+        Assert.Equal(SearchDecisionHistory.MaxHistory, entries.Length);
+        Assert.Equal($"current-{SearchDecisionHistory.MaxHistory}", entries[0].GetProperty("CycleId").GetString());
+        Assert.Equal("current-1", entries[^1].GetProperty("CycleId").GetString());
+    }
+
+    [Fact]
     public async Task RepointedSearchDecisionCoalescingKeepsSourceOccurrenceCountsIndependent()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");
