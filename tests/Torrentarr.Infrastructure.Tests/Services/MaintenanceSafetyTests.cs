@@ -3117,7 +3117,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var torrent = AddTorrent(); torrent.EndpointBinding = "endpoint-a"; torrent.State = "error";
         var config = ClientConfig.Maintenance.ErrorRecovery;
         _client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
-        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={Path.Combine(_root, "recovery.db")}").Options;
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite($"Data Source={Path.Combine(_root, "recovery.db")};Pooling=False").Options;
         using (var original = new TorrentarrDbContext(options))
         {
             original.Database.EnsureCreated();
