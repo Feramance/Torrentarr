@@ -154,7 +154,7 @@ public class CatalogRollupService
 
         foreach (var kvp in config.ArrInstances)
         {
-            var keys = ArrCatalogIdentity.QueryKeys(kvp);
+            var keys = ArrCatalogIdentity.QueryKeys(config, kvp.Key);
             switch (kvp.Value.Type?.ToLowerInvariant())
             {
                 case "radarr":

@@ -13,12 +13,17 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public class ArrThumbnailServiceTests : IDisposable
 {
+    private readonly string _root = Path.Combine(Path.GetTempPath(), $"thumb-test-{Guid.NewGuid():N}");
     private readonly string _configPath;
+    private readonly string? _prevDataEnv;
     private readonly string _prevConfigEnv;
 
     public ArrThumbnailServiceTests()
     {
-        _configPath = Path.Combine(Path.GetTempPath(), $"thumb-test-{Guid.NewGuid():N}.toml");
+        Directory.CreateDirectory(_root);
+        _configPath = Path.Combine(_root, "config.toml");
+        _prevDataEnv = Environment.GetEnvironmentVariable("TORRENTARR_OVERRIDES_DATA_PATH");
+        Environment.SetEnvironmentVariable("TORRENTARR_OVERRIDES_DATA_PATH", _root);
         File.WriteAllText(_configPath, """
             [Settings]
             ConfigVersion = "6.12.3"
@@ -41,8 +46,8 @@ public class ArrThumbnailServiceTests : IDisposable
     {
         Environment.SetEnvironmentVariable("TORRENTARR_CONFIG", string.IsNullOrEmpty(_prevConfigEnv) ? null : _prevConfigEnv);
         ConfigurationLoader.TestConfigPathOverride = null;
-        if (File.Exists(_configPath))
-            File.Delete(_configPath);
+        Environment.SetEnvironmentVariable("TORRENTARR_OVERRIDES_DATA_PATH", _prevDataEnv);
+        Directory.Delete(_root, true);
     }
 
     private static TorrentarrDbContext CreateDb()
@@ -67,7 +72,6 @@ public class ArrThumbnailServiceTests : IDisposable
     [Fact]
     public async Task GetThumbnailAsync_FetchesAndCachesOnMiss()
     {
-        ClearThumbnailCache("radarr", "radarr", 8101);
         await using var db = CreateDb();
         db.Movies.Add(new MoviesFilesModel
         {
@@ -102,6 +106,34 @@ public class ArrThumbnailServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task CachedArtworkMustMatchCurrentCatalogAndEndpoint()
+    {
+        const int id = 8911;
+        await using var db = CreateDb();
+        var movie = new MoviesFilesModel { EntryId = id, ArrInstance = "radarr", ArrId = 42, TmdbId = 10 };
+        db.Movies.Add(movie);
+        await db.SaveChangesAsync();
+        var config = LoadConfig();
+        var oldBytes = FakeJpegBytes();
+        byte[] replacement = [0xFF, 0xD8, 0xFF, 0x01, 0xD9];
+        var calls = 0;
+        var service = new ArrThumbnailService(db, config, CreateFactory(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(++calls == 1 ? oldBytes : replacement)
+        }));
+        (await service.GetThumbnailAsync("radarr", "radarr", id))!.Value.Bytes.Should().Equal(oldBytes);
+        config.ArrInstances.Values.Single().URI = "http://replacement.local:7878";
+        (await service.GetThumbnailAsync("radarr", "radarr", id))!.Value.Bytes.Should().Equal(replacement);
+        movie.TmdbId = 11;
+        await db.SaveChangesAsync();
+        (await service.GetThumbnailAsync("radarr", "radarr", id))!.Value.Bytes.Should().Equal(replacement);
+        db.Movies.Remove(movie);
+        await db.SaveChangesAsync();
+        (await service.GetThumbnailAsync("radarr", "radarr", id)).Should().BeNull();
+        calls.Should().Be(3);
+    }
+
+    [Fact]
     public async Task GetThumbnailAsync_ReturnsNullForUnknownCategory()
     {
         await using var db = CreateDb();
@@ -115,7 +147,6 @@ public class ArrThumbnailServiceTests : IDisposable
     [Fact]
     public async Task GetThumbnailAsync_RejectsOversizeResponse()
     {
-        ClearThumbnailCache("radarr", "radarr", 8102);
         await using var db = CreateDb();
         db.Movies.Add(new MoviesFilesModel
         {
@@ -152,7 +183,7 @@ public class ArrThumbnailServiceTests : IDisposable
 
         var cacheDir = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "cache", "thumbnails");
         Directory.CreateDirectory(cacheDir);
-        var cacheKey = "radarr:radarr:3";
+        var cacheKey = ArrThumbnailService.CacheKey("radarr", "http://radarr.local:7878", 7, 0, "Cached");
         var cachePath = Path.Combine(cacheDir, Sha256Hex(cacheKey)[..40] + ".bin");
         var bytes = FakeJpegBytes();
         await File.WriteAllBytesAsync(cachePath, bytes);
@@ -172,12 +203,11 @@ public class ArrThumbnailServiceTests : IDisposable
     public async Task GetThumbnailAsync_SkipsHtmlAndRepairsInvalidCache(bool poisonedCache)
     {
         const int id = 8131;
-        ClearThumbnailCache("radarr", "radarr", id);
         await using var db = CreateDb();
         db.Movies.Add(new MoviesFilesModel { EntryId = id, ArrId = 42, ArrInstance = "radarr" });
         await db.SaveChangesAsync();
         var cachePath = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "cache", "thumbnails",
-            Sha256Hex($"radarr:radarr:{id}")[..40] + ".bin");
+            Sha256Hex(ArrThumbnailService.CacheKey("radarr", "http://radarr.local:7878", 42, 0, ""))[..40] + ".bin");
         if (poisonedCache)
         {
             Directory.CreateDirectory(Path.GetDirectoryName(cachePath)!);
@@ -212,7 +242,6 @@ public class ArrThumbnailServiceTests : IDisposable
     public async Task GetThumbnailAsync_DoesNotCacheHtmlWhenNoImageRouteSucceeds()
     {
         const int id = 8132;
-        ClearThumbnailCache("radarr", "radarr", id);
         await using var db = CreateDb();
         db.Movies.Add(new MoviesFilesModel { EntryId = id, ArrId = 42, ArrInstance = "radarr" });
         await db.SaveChangesAsync();
@@ -220,7 +249,7 @@ public class ArrThumbnailServiceTests : IDisposable
             new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("<html>Login</html>") }));
         (await svc.GetThumbnailAsync("radarr", "radarr", id)).Should().BeNull();
         var cachePath = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "cache", "thumbnails",
-            Sha256Hex($"radarr:radarr:{id}")[..40] + ".bin");
+            Sha256Hex(ArrThumbnailService.CacheKey("radarr", "http://radarr.local:7878", 42, 0, ""))[..40] + ".bin");
         File.Exists(cachePath).Should().BeFalse();
     }
 
@@ -232,7 +261,6 @@ public class ArrThumbnailServiceTests : IDisposable
     public async Task GetThumbnailAsync_UsesImageSignatureForContentType(string hex, string mime)
     {
         const int id = 8133;
-        ClearThumbnailCache("radarr", "radarr", id);
         await using var db = CreateDb();
         db.Movies.Add(new MoviesFilesModel { EntryId = id, ArrId = 42, ArrInstance = "radarr" });
         await db.SaveChangesAsync();
@@ -248,7 +276,6 @@ public class ArrThumbnailServiceTests : IDisposable
     public async Task GetThumbnailAsync_SonarrHtmlFallsBackToDiscoveredVersion(string apiVersion, string version)
     {
         const int id = 8134;
-        ClearThumbnailCache("sonarr", "radarr", id);
         await using var db = CreateDb();
         db.Series.Add(new SeriesFilesModel { EntryId = id, ArrId = 42, ArrInstance = "radarr" });
         await db.SaveChangesAsync();
@@ -282,7 +309,6 @@ public class ArrThumbnailServiceTests : IDisposable
     public async Task MissingThumbnailReturnsNoImage_AndSuccessfulFetchUsesInstanceTlsClient(bool skip, string expected)
     {
         var id = skip ? 8501 : 8502;
-        ClearThumbnailCache("radarr", "radarr", id);
         await using var db = CreateDb();
         db.Movies.Add(new() { EntryId = id, ArrId = 42, ArrInstance = "radarr", Title = "Poster" }); await db.SaveChangesAsync();
         var config = LoadConfig(); config.ArrInstances.Values.Single().SkipTLSVerify = skip;
@@ -300,15 +326,6 @@ public class ArrThumbnailServiceTests : IDisposable
 
     private static string Sha256Hex(string input)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input))).ToLowerInvariant();
-
-    private static void ClearThumbnailCache(string arrType, string category, int entryId)
-    {
-        var cacheDir = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "cache", "thumbnails");
-        var cacheKey = $"{arrType}:{category}:{entryId}";
-        var cachePath = Path.Combine(cacheDir, Sha256Hex(cacheKey)[..40] + ".bin");
-        if (File.Exists(cachePath))
-            File.Delete(cachePath);
-    }
 
     private sealed class StubHandler(Func<HttpRequestMessage, HttpResponseMessage> handler) : HttpMessageHandler
     {

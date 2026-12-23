@@ -66,7 +66,7 @@ cd Torrentarr
 # or: build.bat  # Windows
 # Or manually: cd webui && npm run build && cd .. && dotnet restore && dotnet build
 
-# Run (creates ~/config/config.toml on first run)
+# Run (creates .config/config.toml in the working directory on first run)
 dotnet run --project src/Torrentarr.Host/Torrentarr.Host.csproj
 ```
 
@@ -120,13 +120,13 @@ Access the WebUI at `http://<host>:6969/ui` after startup.
 Manage torrents across multiple qBittorrent instances:
 
 ```toml
-[qBit]  # Default instance (required)
+[qBit]  # Example client instance (all clients are peers)
 Host = "localhost"
 Port = 8080
 UserName = "admin"
 Password = "password"
 
-[qBit-seedbox]  # Additional instance (optional)
+[qBit-seedbox]  # Another client instance
 Host = "192.168.1.100"
 Port = 8080
 UserName = "admin"

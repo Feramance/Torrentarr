@@ -133,6 +133,14 @@ public static class InstanceRenamePersistence
                 if (client != null)
                 {
                     var renamedClient = updated.GetTorrentClient(destination)!;
+                    var sameEndpoint = client.Host == renamedClient.Host && client.Port == renamedClient.Port && client.Type == renamedClient.Type;
+                    if (sameEndpoint && await TableExistsAsync(connection, transaction, "torrentarr_transfer_samples", ct))
+                    {
+                        if ((await RowsAsync(connection, transaction, "torrentarr_transfer_samples", "ClientInstance", destination, ct)).Count != 0)
+                            throw new ArgumentException("Transfer history already exists for the renamed client.");
+                        state.Add(new("torrentarr_transfer_samples", "ClientInstance", rename.Name, destination,
+                            await RowsAsync(connection, transaction, "torrentarr_transfer_samples", "ClientInstance", rename.Name, ct)));
+                    }
                     if (await TableExistsAsync(connection, transaction, "torrentarr_timers", ct))
                     {
                         var sourceKey = rename.Name.ToUpperInvariant();
@@ -140,7 +148,7 @@ public static class InstanceRenamePersistence
                         if ((await RowsAsync(connection, transaction, "torrentarr_timers", "Client", destinationKey, ct)).Count != 0)
                             throw new ArgumentException("Timer state already exists for the renamed client.");
                         // Timers are evidence from the original endpoint, not merely the section name.
-                        if (client.Host == renamedClient.Host && client.Port == renamedClient.Port && client.Type == renamedClient.Type)
+                        if (sameEndpoint)
                             state.Add(new("torrentarr_timers", "Client", sourceKey, destinationKey,
                                 await RowsAsync(connection, transaction, "torrentarr_timers", "Client", sourceKey, ct)));
                     }
@@ -387,7 +395,7 @@ public static class InstanceRenamePersistence
             if (!(ArrStateColumns.Contains((move.Table, move.Column))
                 || move.Column == "qbitinstance" && move.Table == "torrentlibrary"
                 || move.Column == "Client" && move.Table == "torrentarr_timers"
-                || move.Column == "ClientInstance" && move.Table == "torrentarr_operational_issues"))
+                || move.Column == "ClientInstance" && move.Table is "torrentarr_operational_issues" or "torrentarr_transfer_samples"))
                 throw new InvalidOperationException("Invalid rename recovery table.");
             foreach (var row in move.Rows)
             {

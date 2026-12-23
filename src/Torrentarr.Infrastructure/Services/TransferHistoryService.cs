@@ -39,6 +39,7 @@ public sealed class TransferHistoryCollector(
 
     internal async Task CollectAsync(CancellationToken ct)
     {
+        using var configuration = config.BeginOperation();
         var now = Clock.GetUtcNow();
         var minute = now.ToUnixTimeSeconds() / 60;
         var due = new List<(string Name, ITorrentClient Client)>();
@@ -78,6 +79,9 @@ public sealed class TransferHistoryCollector(
                 catch (Exception ex) { logger.LogDebug(ex, "Transfer history unavailable for {Client}", entry.Name); }
             });
 
+        // Do not publish observations collected under a name that was renamed in flight.
+        if (!config.IsOperationCurrent()) return;
+        using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         foreach (var sample in samples)
@@ -109,7 +113,7 @@ public static class TransferHistoryApi
                 return Results.BadRequest(new { error = "Unknown catalog kind" });
             var keys = config.ArrInstances.Where(a => a.Value.Type == kind &&
                 (string.IsNullOrEmpty(instance) || instance == "aggregate" || a.Key.Equals(instance, StringComparison.OrdinalIgnoreCase)))
-                .SelectMany(a => ArrCatalogIdentity.QueryKeys(a)).Distinct().ToList();
+                .SelectMany(a => ArrCatalogIdentity.QueryKeys(config, a.Key)).Distinct().ToList();
             if (!string.IsNullOrEmpty(instance) && instance != "aggregate" && keys.Count == 0)
                 return Results.BadRequest(new { error = "Unknown catalog instance" });
             CatalogRollupService.Counts counts;

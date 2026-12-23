@@ -442,14 +442,9 @@ public static class ArrCatalogEndpoints
                 .FirstOrDefaultAsync();
             if (artist is null)
             {
-                var lidarr = cfg.ArrInstances.Where(kvp =>
-                    string.Equals(kvp.Value.Type, "lidarr", StringComparison.OrdinalIgnoreCase)
-                    && (string.Equals(kvp.Key, category, StringComparison.OrdinalIgnoreCase)
-                        || CategoryPathHelper.CategoryEquals(kvp.Value.Category, category)))
-                    .ToDictionary();
-                if (lidarr.Count == 0)
+                var lidarr = ArrCatalogIdentity.ResolveInstance(cfg.ArrInstances, category);
+                if (lidarr.Key == null || !string.Equals(lidarr.Value.Type, "lidarr", StringComparison.OrdinalIgnoreCase))
                     return Results.NotFound(new { error = "Artist not found" });
-                keys = ArrCatalogIdentity.QueryKeys(lidarr, category);
             }
 
             var albums = await db.Albums
@@ -771,14 +766,11 @@ public static class ArrCatalogEndpoints
             HttpContext httpContext,
             IHttpClientFactory httpClientFactory) =>
         {
-            var instance = cfg.ArrInstances
-                .FirstOrDefault(kvp =>
-                    string.Equals(kvp.Key, category, StringComparison.OrdinalIgnoreCase)
-                    || CategoryPathHelper.CategoryEquals(kvp.Value.Category, category));
+            var instance = ArrCatalogIdentity.ResolveInstance(cfg.ArrInstances, category);
             if (string.IsNullOrEmpty(instance.Key) || string.IsNullOrWhiteSpace(instance.Value.URI))
                 return Results.NotFound(new { error = "Unknown section" });
 
-            var keys = ArrCatalogIdentity.QueryKeys(instance);
+            var keys = ArrCatalogIdentity.QueryKeys(cfg, instance.Key);
             var baseUri = instance.Value.URI.TrimEnd('/');
             var arrId = await ResolveOpenArrIdAsync(kind, keys, entryId, db);
             if (arrId is null)

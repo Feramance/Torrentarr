@@ -41,36 +41,28 @@ public class ArrThumbnailService
         int entryId,
         CancellationToken ct = default)
     {
-        var instance = _config.ArrInstances
-            .FirstOrDefault(kvp =>
-                string.Equals(kvp.Key, category, StringComparison.OrdinalIgnoreCase)
-                || CategoryPathHelper.CategoryEquals(kvp.Value.Category, category));
+        var instance = ArrCatalogIdentity.ResolveInstance(_config.ArrInstances, category);
         if (string.IsNullOrEmpty(instance.Key) || string.IsNullOrWhiteSpace(instance.Value.URI))
             return null;
 
-        var keys = ArrCatalogIdentity.QueryKeys(instance);
-        var cacheKey = $"{arrType}:{category}:{entryId}";
+        var keys = ArrCatalogIdentity.QueryKeys(_config, instance.Key);
+        var media = await ResolveMediaAsync(arrType, keys, entryId, ct);
+        if (media is null) return null;
+        var arrId = media.ArrId;
+        var cacheKey = CacheKey(arrType, instance.Value.URI, media.ArrId, media.CatalogId, media.Title);
         var cachePath = Path.Combine(_cacheDir, Sha256Hex(cacheKey)[..40] + ".bin");
-        var etagPath = cachePath + ".etag";
-        if (File.Exists(cachePath))
+        if (new FileInfo(cachePath) is { Exists: true, Length: <= MaxBytes })
         {
             var bytes = await File.ReadAllBytesAsync(cachePath, ct);
             var mime = GuessMime(bytes);
             if (bytes.Length <= MaxBytes && mime != "application/octet-stream")
-            {
-                var etag = await ReadOrCreateETagAsync(etagPath, bytes, ct);
-                return (bytes, mime, etag);
-            }
+                return (bytes, mime, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
             // Older versions could cache a successful HTML login page as a poster.
         }
 
-        var arrId = await ResolveArrIdAsync(arrType, keys, entryId, ct);
-        if (arrId is null)
-            return null;
-
         var baseUri = instance.Value.URI.TrimEnd('/');
         var isSonarr = arrType.Equals("sonarr", StringComparison.OrdinalIgnoreCase);
-        var candidates = BuildCandidateUrls(baseUri, arrType, arrId.Value).ToList();
+        var candidates = BuildCandidateUrls(baseUri, arrType, arrId).ToList();
         string? failureEvidence = null;
         for (var i = 0; i < candidates.Count; i++)
         {
@@ -86,7 +78,7 @@ public class ArrThumbnailService
                         using var discoveryClient = _httpClientFactory.CreateClient(instance.Value.SkipTLSVerify ? "ArrOpenSkipTls" : "ArrOpen");
                         var info = await SonarrApiDiscovery.ResolveAsync(instance.Value.URI, instance.Value.APIKey,
                             instance.Value.SkipTLSVerify, ct, discoveryClient);
-                        candidates.Add($"{baseUri}/api/{info.ApiVersion}/MediaCover/{arrId.Value}/poster.jpg");
+                        candidates.Add($"{baseUri}/api/{info.ApiVersion}/MediaCover/{arrId}/poster.jpg");
                     }
                     catch (Exception ex) when (!ct.IsCancellationRequested &&
                         ex is HttpRequestException or ArrApiException or Newtonsoft.Json.JsonException or OperationCanceledException or TimeoutException)
@@ -100,7 +92,6 @@ public class ArrThumbnailService
 
             await File.WriteAllBytesAsync(cachePath, fetched.Value.Bytes, ct);
             var etag = Convert.ToHexString(SHA256.HashData(fetched.Value.Bytes)).ToLowerInvariant();
-            await File.WriteAllTextAsync(etagPath, etag, ct);
             return (fetched.Value.Bytes, fetched.Value.ContentType, etag);
         }
 
@@ -108,42 +99,30 @@ public class ArrThumbnailService
         return null;
     }
 
-    private static async Task<string> ReadOrCreateETagAsync(
-        string etagPath,
-        byte[] bytes,
-        CancellationToken ct)
-    {
-        if (File.Exists(etagPath))
-        {
-            var cached = (await File.ReadAllTextAsync(etagPath, ct)).Trim();
-            if (!string.IsNullOrEmpty(cached))
-                return cached;
-        }
+    internal static string CacheKey(string arrType, string endpoint, int arrId, int catalogId, string? title)
+        => $"v2:{arrType.ToLowerInvariant()}:{RadarrSearchReceipt.CanonicalEndpoint(endpoint)}:{arrId}:{catalogId}:{(catalogId > 0 ? "" : title)}";
 
-        var etag = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-        await File.WriteAllTextAsync(etagPath, etag, ct);
-        return etag;
-    }
+    private sealed record MediaIdentity(int ArrId, int CatalogId, string? Title);
 
-    private async Task<int?> ResolveArrIdAsync(string arrType, List<string> keys, int entryId, CancellationToken ct)
+    private async Task<MediaIdentity?> ResolveMediaAsync(string arrType, List<string> keys, int entryId, CancellationToken ct)
     {
         return arrType.ToLowerInvariant() switch
         {
             "radarr" => await _db.Movies
                 .Where(m => keys.Contains(m.ArrInstance) && m.EntryId == entryId)
-                .Select(m => (int?)m.ArrId)
+                .Select(m => new MediaIdentity(m.ArrId, m.TmdbId, m.Title))
                 .FirstOrDefaultAsync(ct),
             "sonarr" => await _db.Series
                 .Where(s => keys.Contains(s.ArrInstance) && s.EntryId == entryId)
-                .Select(s => (int?)s.ArrId)
+                .Select(s => new MediaIdentity(s.ArrId, s.TvdbId, s.Title))
                 .FirstOrDefaultAsync(ct),
             "lidarr_artist" or "lidarr" => await _db.Artists
                 .Where(a => keys.Contains(a.ArrInstance) && a.ArrId == entryId)
-                .Select(a => (int?)a.ArrId)
+                .Select(a => new MediaIdentity(a.ArrId, 0, a.Title))
                 .FirstOrDefaultAsync(ct),
             "readarr_author" or "readarr" => await _db.Authors
                 .Where(a => keys.Contains(a.ArrInstance) && a.EntryId == entryId)
-                .Select(a => (int?)a.ArrId)
+                .Select(a => new MediaIdentity(a.ArrId, 0, a.Title))
                 .FirstOrDefaultAsync(ct),
             _ => null
         };
@@ -193,11 +172,16 @@ public class ArrThumbnailService
         if (!url.Contains("apikey=", StringComparison.OrdinalIgnoreCase))
             request.Headers.Add("X-Api-Key", apiKey);
 
-        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
         if (!response.IsSuccessStatusCode)
         { failure($"GET poster response: HTTP {(int)response.StatusCode}; endpoint={DiagnosticText.Safe(url)}"); return null; }
 
-        var bytes = await response.Content.ReadAsByteArrayAsync(ct);
+        if (response.Content.Headers.ContentLength > MaxBytes)
+        { failure($"Poster exceeds {MaxBytes} bytes."); return null; }
+        await response.Content.LoadIntoBufferAsync(MaxBytes, deadline.Token);
+        var bytes = await response.Content.ReadAsByteArrayAsync(deadline.Token);
         if (bytes.Length == 0 || bytes.Length > MaxBytes)
         { failure($"Poster size={bytes.Length} bytes; accepted range=1..{MaxBytes} bytes."); return null; }
 

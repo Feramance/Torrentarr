@@ -103,6 +103,34 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task ClientRenameMovesTransferHistoryOnlyForSameEndpoint(bool changeEndpoint, bool interruptPublication)
+    {
+        if (changeEndpoint) _after.QBitInstances["qBit-after"].Host = "replacement";
+        _db.TransferSamples.AddRange(
+            new TransferSample { ClientInstance = "qBit-before", Minute = 60, DownloadRate = 10, UploadRate = 20 },
+            new TransferSample { ClientInstance = "other", Minute = 60, DownloadRate = 30, UploadRate = 40 });
+        await _db.SaveChangesAsync();
+        if (interruptPublication)
+        {
+            Func<Task> save = () => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db,
+                publish: () => throw new IOException("publication interrupted"));
+            await save.Should().ThrowAsync<IOException>();
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+        }
+        else await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+        var rows = await _db.TransferSamples.AsNoTracking().ToListAsync();
+        var moved = rows.Single(row => row.ClientInstance != "other");
+        moved.ClientInstance.Should().Be(changeEndpoint ? "qBit-before" : "qBit-after");
+        moved.Minute.Should().Be(60);
+        moved.DownloadRate.Should().Be(10);
+        moved.UploadRate.Should().Be(20);
+        rows.Single(row => row.ClientInstance == "other").DownloadRate.Should().Be(30);
+    }
+
     [Fact]
     public async Task RenamePreservesRecoveryProtectionAndRecycleEvidence()
     {

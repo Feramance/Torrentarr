@@ -58,6 +58,25 @@ public class TorrentStatisticsSnapshotsTests
         unavailable.Error.Should().NotBeNull();
     }
     [Fact]
+    public async Task DisconnectedSnapshotRemainsBoundToObservedEndpoint()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Host = "original" };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TorrentInfo { Hash = "old" }]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        var snapshots = new TorrentStatisticsSnapshots();
+        var initial = await snapshots.GetAsync("one", config, client.Object, default);
+        snapshots.Unavailable("one", config).ObservedAt.Should().Be(initial.ObservedAt);
+        snapshots.Describe(config, registry.Object)["one"].ObservedAt.Should().Be(initial.ObservedAt);
+        config.TorrentClients["one"].Host = "replacement";
+        snapshots.Unavailable("one", config).Torrents.Should().BeEmpty();
+        snapshots.Unavailable("one", config).ObservedAt.Should().BeNull();
+        snapshots.Describe(config, registry.Object)["one"].ObservedAt.Should().BeNull();
+    }
+
+    [Fact]
     public async Task CombinedOverviewKeepsStaleClientDataSeparateFromFreshEmptyAndRecovery()
     {
         var config = new TorrentarrConfig();

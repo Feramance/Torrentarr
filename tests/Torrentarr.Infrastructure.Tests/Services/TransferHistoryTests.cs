@@ -110,6 +110,43 @@ public sealed class TransferHistoryTests
     }
 
     [Fact]
+    public async Task Collector_DoesNotPublishObservationAfterClientRename()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        var services = new ServiceCollection();
+        services.AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection));
+        using var provider = services.BuildServiceProvider();
+        using (var scope = provider.CreateScope())
+            scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>().Database.EnsureCreated();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["before"] = new() { Host = "fixture" };
+        var renamed = new TorrentarrConfig();
+        renamed.TorrentClients["after"] = new() { Host = "fixture" };
+        var old = new Mock<ITorrentClient>();
+        old.Setup(c => c.GetTransferInfoAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            config.Apply(renamed, 1);
+            return new TorrentTransferRecord { DownloadSpeed = 123, UploadSpeed = 45 };
+        });
+        var current = new Mock<ITorrentClient>();
+        current.Setup(c => c.GetTransferInfoAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new TorrentTransferRecord { DownloadSpeed = 456, UploadSpeed = 78 });
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("before")).Returns(old.Object);
+        registry.Setup(r => r.GetClient("after")).Returns(current.Object);
+        var collector = new TransferHistoryCollector(provider.GetRequiredService<IServiceScopeFactory>(), config, registry.Object,
+            NullLogger<TransferHistoryCollector>.Instance);
+        await collector.CollectAsync(default);
+        await collector.CollectAsync(default);
+        using var check = provider.CreateScope();
+        var saved = await check.ServiceProvider.GetRequiredService<TorrentarrDbContext>().TransferSamples.ToListAsync();
+        saved.Should().ContainSingle();
+        saved[0].ClientInstance.Should().Be("after");
+        saved[0].DownloadRate.Should().Be(456);
+    }
+
+    [Fact]
     public async Task Collector_UsesIndependentClientIntervalsAndAppliesChangesLive()
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
