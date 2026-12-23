@@ -9,7 +9,7 @@ namespace Torrentarr.Infrastructure.Endpoints;
 
 public static class WorkerHistoryEndpoints
 {
-    public static readonly string[] Types = ["search", "torrent-removal", "import", "add", "update", "delete", "temp-profile",
+    public static readonly string[] Types = ["media-validation", "search", "torrent-removal", "import", "add", "update", "delete", "temp-profile",
         "queue-removal", "torrent-add", "torrent-update", "pause", "resume", "tags", "trackers", "category", "recheck", "command"];
 
     public static void MapWorkerHistory(this WebApplication app, string prefix) =>

@@ -721,7 +721,7 @@ The **qBittorrent** tab in the WebUI displays all managed categories with live s
 - **Configured seeding limits** (max ratio, max time, removal mode)
 - **Managed By** indicator showing whether each category is managed by qBit or an Arr instance
 
-Categories refresh automatically — every 1 second when "Live Arr" is enabled, or every 30 seconds otherwise.
+Categories refresh automatically at the selected torrent client’s configured `TorrentScanIntervalSeconds` (30 seconds by default). The aggregate view uses the shortest observed client interval while each client retains its own snapshot cadence. This is independent of the "Live Arr" setting.
 
 !!! warning "Category Conflicts"
     `ManagedCategories` cannot overlap with categories used by Arr instances. The WebUI configuration editor validates this automatically.

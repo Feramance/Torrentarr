@@ -175,10 +175,8 @@ function summarizeGroupEpisodes(
 /**
  * Sonarr-specific instance pipeline.
  *
- * Mirrors the legacy fetch loop: paginated by series (not episode), uses
- * `arraysEqual` for page diffs (the rows are deeply nested seasons → episodes that
- * `useDataSync` cannot hash without exploding payloads).  Filters live client-side
- * over cached pages.
+ * Paginates by series (not episode) and uses `arraysEqual` for deeply nested
+ * season and episode page diffs. Filters live client-side over cached pages.
  */
 function useSonarrInstancePipeline(
   params: ArrCatalogInstancePipelineParams<SonarrFilters>,

@@ -197,7 +197,15 @@ public class TorrentStatisticsSnapshotsTests
         var client = new Mock<ITorrentClient>();
         var torrents = Enumerable.Range(0, 601)
             .Reverse()
-            .Select(i => new TorrentInfo { Hash = $"{i:D4}", Name = "Movie", Category = "movies/4k", Tags = i == 0 ? "fixture-tag" : "" })
+            .Select(i => new TorrentInfo
+            {
+                Hash = $"{i:D4}",
+                Name = "Movie",
+                Category = "movies/4k",
+                Tags = i == 0 ? "fixture-tag" : "",
+                Ratio = i == 0 ? 2 : 1,
+                SeedingTime = i == 0 ? 120 : 60
+            })
             .ToList();
         client.SetupSequence(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(torrents).ThrowsAsync(new IOException("Offline"));
@@ -210,7 +218,16 @@ public class TorrentStatisticsSnapshotsTests
         var category = summary.GetProperty("categories").EnumerateArray().Should().ContainSingle().Which;
         category.GetProperty("category").GetString().Should().Be("movies/4k");
         category.GetProperty("torrentCount").GetInt32().Should().Be(1);
+        category.GetProperty("avgRatio").GetDouble().Should().Be(2);
+        category.GetProperty("avgSeedingTime").GetDouble().Should().Be(120);
         category.GetProperty("torrents").GetArrayLength().Should().Be(0);
+        var fullSummary = JsonSerializer.SerializeToElement(await QbitOverviewBuilder.BuildAsync(config, registry.Object,
+            "one", snapshots: snapshots, summaryOnly: true));
+        var fullCategory = fullSummary.GetProperty("categories").EnumerateArray()
+            .Should().ContainSingle(c => c.GetProperty("category").GetString() == "movies/4k").Which;
+        fullCategory.GetProperty("torrentCount").GetInt32().Should().Be(601);
+        fullCategory.GetProperty("avgRatio").GetDouble().Should().BeApproximately(602d / 601, 0.00001);
+        fullCategory.GetProperty("avgSeedingTime").GetDouble().Should().BeApproximately(36120d / 601, 0.00001);
         summary.GetProperty("summaries")[0].GetProperty("torrentCount").GetInt32().Should().Be(601);
         summary.GetProperty("matchingSummaries")[0].GetProperty("torrentCount").GetInt32().Should().Be(1);
 

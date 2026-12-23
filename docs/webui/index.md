@@ -304,8 +304,8 @@ View and monitor all qBittorrent categories — both qBit-managed and Arr-manage
   - Removal mode (Never, On Ratio, On Time, Ratio OR Time, Ratio AND Time)
 
 - **Live Updates**
-  - Auto-refresh every 1 second when "Live Arr" is enabled
-  - Auto-refresh every 30 seconds otherwise
+  - Auto-refresh at the selected client’s configured scan interval (30 seconds by default); aggregate view uses the shortest observed interval
+  - Independent of the "Live Arr" setting
   - Manual refresh button
 
 **Use Cases:**
@@ -913,7 +913,7 @@ All responses are JSON:
     - Open browser Developer Tools (++f12++)
     - Go to Network tab
     - Filter by "Fetch/XHR"
-    - Should see periodic requests to `/api/processes` every 1 second
+    - On the active Processes tab, look for requests to `/web/processes` every 2 seconds and after statistics updates
 
 2. **Verify browser settings:**
 
