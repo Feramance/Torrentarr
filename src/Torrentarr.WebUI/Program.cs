@@ -1102,8 +1102,9 @@ app.MapGet("/web/radarr/{category}/movies", async (string category, TorrentarrCo
     var baseQuery = db.Movies.Where(m => keys.Contains(m.ArrInstance));
     var allMovies = baseQuery;
     // §6.3: text search filter
-    if (!string.IsNullOrWhiteSpace(q))
-        allMovies = allMovies.Where(m => m.Title != null && m.Title.Contains(q));
+    var search = CatalogTitleSearch.Prepare(db, q);
+    if (search is not null)
+        allMovies = allMovies.Where(m => CatalogTitleSearch.Matches(m.Title, search));
     if (year_min.HasValue)
         allMovies = allMovies.Where(m => m.Year >= year_min.Value);
     if (year_max.HasValue)

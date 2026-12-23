@@ -349,6 +349,10 @@ public class StandaloneRadarrEndpointTests
             JsonElement.DeepEquals(result.GetProperty("counts"), full.GetProperty("counts")).Should().BeTrue();
         }
 
+        var titleSearch = await client.GetFromJsonAsync<JsonElement>($"{endpoint}?q=FIXTURE%20MOVIE%200");
+        titleSearch.GetProperty("total").GetInt32().Should().Be(1);
+        titleSearch.GetProperty("movies").EnumerateArray().Should().ContainSingle()
+            .Which.GetProperty("title").GetString().Should().Be("Fixture movie 0");
         var unmonitored = await client.GetFromJsonAsync<JsonElement>($"{endpoint}?monitored=false");
         unmonitored.GetProperty("total").GetInt32().Should().Be(1);
         unmonitored.GetProperty("movies").EnumerateArray().Should().ContainSingle()

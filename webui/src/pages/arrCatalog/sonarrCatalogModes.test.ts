@@ -3,6 +3,7 @@ import type { SonarrSeriesEntry } from "../../api/types";
 import {
   filterSeriesEntriesForMissing,
   filterSeriesEntryByReason,
+  seriesEntryMatchesSearch,
 } from "./sonarrCatalogModes";
 
 const baseEntry: SonarrSeriesEntry = {
@@ -106,5 +107,17 @@ describe("filterSeriesEntryByReason", () => {
 
   it("returns null when no episodes match reason", () => {
     expect(filterSeriesEntryByReason(baseEntry, "Upgrade")).toBeNull();
+  });
+});
+
+describe("seriesEntryMatchesSearch", () => {
+  it("matches episode titles after missing and reason filters", () => {
+    expect(seriesEntryMatchesSearch(baseEntry, "TWO")).toBe(true);
+    const missing = filterSeriesEntriesForMissing([baseEntry], true)[0]!;
+    expect(seriesEntryMatchesSearch(missing, "two")).toBe(false);
+    expect(seriesEntryMatchesSearch(missing, "PILOT")).toBe(true);
+    expect(seriesEntryMatchesSearch(missing, "demo")).toBe(true);
+    const reason = filterSeriesEntryByReason(missing, "Missing")!;
+    expect(seriesEntryMatchesSearch(reason, "pilot")).toBe(true);
   });
 });

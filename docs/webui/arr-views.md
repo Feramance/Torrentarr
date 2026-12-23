@@ -348,7 +348,7 @@ Torrentarr's Arr views offer:
 |-----------|------|-------------|
 | `page` | `int` | Page number (0-indexed) |
 | `page_size` | `int` | Albums per page (default: 50) |
-| `q` | `string` | Search query (artist/album) |
+| `q` | `string` | Case-insensitive literal search query (artist/album) |
 | `monitored` | `bool` | Filter by monitored status |
 | `has_file` | `bool` | Filter by file availability |
 | `quality_met` | `bool` | Filter by quality cutoff |

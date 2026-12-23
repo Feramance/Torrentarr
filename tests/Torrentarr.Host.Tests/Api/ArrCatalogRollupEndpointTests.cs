@@ -200,6 +200,48 @@ public class ArrCatalogRollupEndpointTests : IClassFixture<ArrCatalogWebApplicat
         }
     }
 
+    [Theory]
+    [InlineData("web")]
+    [InlineData("api")]
+    public async Task CatalogSearchMatchesEpisodeTitlesCaseInsensitivelyWithinSelectedFilters(string prefix)
+    {
+        _factory.SetConfigEnv();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await CatalogTestDataSeeder.SeedSonarrEpisodesAsync(db);
+        var episodes = db.Episodes.OrderBy(e => e.EntryId).ToList();
+        episodes[0].Title = "Blue Moon";
+        episodes[1].Title = "Éclair 100%_";
+        await db.SaveChangesAsync();
+        var client = _factory.CreateClientWithApiToken();
+        async Task<int> Total(string query) => JsonDocument.Parse(await client.GetStringAsync($"/{prefix}/sonarr/sonarr/series?{query}")).RootElement.GetProperty("total").GetInt32();
+        (await Total("q=blue%20moon")).Should().Be(1);
+        (await Total("q=blue%20moon&missing=1")).Should().Be(0);
+        (await Total("q=show&missing=1")).Should().Be(1);
+        (await Total($"q={Uri.EscapeDataString("éCLAIR 100%_")}&missing=1&reason=Missing")).Should().Be(1);
+        (await Total($"q={Uri.EscapeDataString("100%X")}")).Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("web")]
+    [InlineData("api")]
+    public async Task CatalogTitleSearchFoldsCaseAcrossArrFamilies(string prefix)
+    {
+        _factory.SetConfigEnv();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await CatalogTestDataSeeder.SeedRadarrMoviesAsync(db);
+        await CatalogTestDataSeeder.SeedLidarrArtistsAsync(db, clearFirst: false);
+        await CatalogTestDataSeeder.SeedReadarrAuthorsAsync(db, clearFirst: false);
+        var client = _factory.CreateClientWithApiToken();
+        async Task<int> Total(string path) => JsonDocument.Parse(await client.GetStringAsync($"/{prefix}/{path}")).RootElement.GetProperty("total").GetInt32();
+        (await Total("radarr/radarr/movies?q=available")).Should().Be(1);
+        (await Total("lidarr/lidarr/artists?q=artist%20one")).Should().Be(1);
+        (await Total("lidarr/lidarr/albums?q=album%20a")).Should().Be(1);
+        (await Total("lidarr/lidarr/tracks?q=track%201")).Should().Be(1);
+        (await Total("readarr/readarr-books/authors?q=frank%20herbert")).Should().Be(1);
+    }
+
     [Fact]
     public async Task GetLidarrAlbums_ReturnsRollupCounts()
     {

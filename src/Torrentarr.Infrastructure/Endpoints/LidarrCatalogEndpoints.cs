@@ -30,13 +30,14 @@ public static class LidarrCatalogEndpoints
             var currentPageSize = page_size ?? pageSize ?? 50;
             var skip = Pagination.Offset(currentPage, currentPageSize, oneBased: legacyPaging);
             var query = db.Albums.Where(a => keys.Contains(a.ArrInstance));
-            if (!string.IsNullOrWhiteSpace(q))
-                query = query.Where(a => a.Title.Contains(q) || (a.ArtistTitle != null && a.ArtistTitle.Contains(q)));
+            var search = CatalogTitleSearch.Prepare(db, q);
+            if (search is not null)
+                query = query.Where(a => CatalogTitleSearch.Matches(a.Title, search) || CatalogTitleSearch.Matches(a.ArtistTitle, search));
             query = ArrCatalogEndpoints.FilterLidarrAlbums(query, monitored, has_file, quality_met, is_request);
             if (flat_mode == true)
             {
                 var tracks = db.Tracks.Where(t => keys.Contains(t.ArrInstance));
-                if (!string.IsNullOrWhiteSpace(q) || monitored.HasValue || has_file.HasValue || quality_met.HasValue || is_request.HasValue)
+                if (search is not null || monitored.HasValue || has_file.HasValue || quality_met.HasValue || is_request.HasValue)
                     tracks = tracks.Where(t => query.Select(a => a.EntryId).Contains(t.AlbumId));
                 return await TrackPageAsync(category, keys, db, rollups, tracks, currentPage, currentPageSize, skip);
             }
@@ -121,7 +122,8 @@ public static class LidarrCatalogEndpoints
             var currentPage = page ?? 0;
             var currentPageSize = page_size ?? 50;
             var query = db.Tracks.Where(t => keys.Contains(t.ArrInstance));
-            if (!string.IsNullOrWhiteSpace(q)) query = query.Where(t => t.Title != null && t.Title.Contains(q));
+            var search = CatalogTitleSearch.Prepare(db, q);
+            if (search is not null) query = query.Where(t => CatalogTitleSearch.Matches(t.Title, search));
             return await TrackPageAsync(category, keys, db, rollups, query, currentPage, currentPageSize, Pagination.Offset(currentPage, currentPageSize));
         });
     }
