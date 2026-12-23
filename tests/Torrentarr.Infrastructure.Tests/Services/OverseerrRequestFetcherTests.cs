@@ -88,6 +88,27 @@ public sealed class OverseerrRequestFetcherTests : IDisposable
         result.TmdbIds.Should().Equal(42);
     }
 
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"releaseDate\":\"2099\"}")]
+    public async Task FetchAsync_RechecksUnknownReleaseDateWhenDetailsBecomeAvailable(string initial)
+    {
+        var detail = initial;
+        var handler = new StubHandler
+        {
+            OnSend = req => req.RequestUri!.AbsolutePath.EndsWith("/api/v1/request", StringComparison.Ordinal)
+                ? Json("""{"results":[{"type":"movie","is4k":false,"media":{"tmdbId":42}}]}""")
+                : Json(detail)
+        };
+        using var http = new HttpClient(handler);
+        var fetcher = new OverseerrRequestFetcher(NullLogger.Instance, http);
+        var cfg = new OverseerrConfig { OverseerrURI = "http://overseerr.test", OverseerrAPIKey = "k" };
+        (await fetcher.FetchAsync(cfg, "movie", default)).TmdbIds.Should().Equal(42);
+        detail = """{"releaseDate":"2099-01-01"}""";
+        (await fetcher.FetchAsync(cfg, "movie", default)).TmdbIds.Should().BeEmpty();
+        handler.Paths.Count(path => path == "/api/v1/movie/42").Should().Be(2);
+    }
+
     [Fact]
     public async Task FetchAsync_DoesNotReuseMovieReleaseCacheForTvSameTmdbId()
     {

@@ -91,8 +91,7 @@ public static class ManualSqliteMigrations
         AddColumnIfMissing(db, "albumfilesmodel", "MinimumAvailability", "TEXT");
         AddColumnIfMissing(db, "albumfilesmodel", "customformatnames", "TEXT");
 
-        CreateTableIfMissing(db, "torrentarr_arr_samples", "CREATE TABLE IF NOT EXISTS torrentarr_arr_samples (Instance TEXT NOT NULL, Minute INTEGER NOT NULL, Type TEXT NOT NULL, QueueDepth INTEGER, CompletionObserved INTEGER NOT NULL, PRIMARY KEY (Instance, Minute));");
-        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_samples_Minute ON torrentarr_arr_samples (Minute)");
+        MigrateArrActivitySamples(db);
         MigrateArrActivityOperations(db);
         CreateTableIfMissing(db, "torrentarr_search_decisions", """
             CREATE TABLE IF NOT EXISTS torrentarr_search_decisions (
@@ -363,28 +362,53 @@ public static class ManualSqliteMigrations
         transaction.Commit();
     }
 
+    private static void MigrateArrActivitySamples(TorrentarrDbContext db)
+    {
+        using var transaction = db.Database.BeginTransaction();
+        const string createTable = """
+            CREATE TABLE IF NOT EXISTS torrentarr_arr_samples (
+                Instance TEXT NOT NULL, Server TEXT NOT NULL DEFAULT '', Type TEXT NOT NULL, Minute INTEGER NOT NULL,
+                QueueDepth INTEGER, CompletionObserved INTEGER NOT NULL, PRIMARY KEY (Instance, Server, Type, Minute)
+            );
+            """;
+        db.Database.ExecuteSqlRaw(createTable);
+        var hasServerKey = db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_arr_samples') WHERE name = 'Server' AND pk > 0").Single() > 0;
+        if (!hasServerKey)
+        {
+            db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_arr_samples RENAME TO torrentarr_arr_samples_legacy");
+            db.Database.ExecuteSqlRaw(createTable);
+            db.Database.ExecuteSqlRaw("""
+                INSERT INTO torrentarr_arr_samples (rowid, Instance, Server, Type, Minute, QueueDepth, CompletionObserved)
+                    SELECT rowid, Instance, '', Type, Minute, QueueDepth, CompletionObserved FROM torrentarr_arr_samples_legacy;
+                DROP TABLE torrentarr_arr_samples_legacy;
+                """);
+        }
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_samples_Minute ON torrentarr_arr_samples (Minute)");
+        transaction.Commit();
+    }
+
     private static void MigrateArrActivityOperations(TorrentarrDbContext db)
     {
         using var transaction = db.Database.BeginTransaction();
         const string createTable = """
-            CREATE TABLE IF NOT EXISTS torrentarr_arr_operations (Instance TEXT NOT NULL, CommandId INTEGER NOT NULL, Type TEXT NOT NULL, Kind TEXT NOT NULL, Server TEXT NOT NULL, ClientInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, SubmittedAt INTEGER NOT NULL, ConfirmedAt INTEGER, Outcome TEXT NOT NULL DEFAULT 'pending', EvidenceId TEXT, PRIMARY KEY (Instance, Server, CommandId));
+            CREATE TABLE IF NOT EXISTS torrentarr_arr_operations (Instance TEXT NOT NULL, CommandId INTEGER NOT NULL, Type TEXT NOT NULL, Kind TEXT NOT NULL, Server TEXT NOT NULL, ClientInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, SubmittedAt INTEGER NOT NULL, ConfirmedAt INTEGER, Outcome TEXT NOT NULL DEFAULT 'pending', EvidenceId TEXT, PRIMARY KEY (Instance, Server, Type, CommandId));
             """;
         db.Database.ExecuteSqlRaw(createTable);
-        var hasServerKey = db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_arr_operations') WHERE name = 'Server' AND pk > 0").Single() > 0;
-        if (!hasServerKey)
+        var hasTypeKey = db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_arr_operations') WHERE name = 'Type' AND pk > 0").Single() > 0;
+        if (!hasTypeKey)
         {
             db.Database.ExecuteSqlRaw("""
                 ALTER TABLE torrentarr_arr_operations RENAME TO torrentarr_arr_operations_legacy;
                 """);
             db.Database.ExecuteSqlRaw(createTable);
             db.Database.ExecuteSqlRaw("""
-                INSERT INTO torrentarr_arr_operations (Instance, CommandId, Type, Kind, Server, ClientInstance, DownloadId, SubmittedAt, ConfirmedAt, Outcome, EvidenceId)
-                    SELECT Instance, CommandId, Type, Kind, Server, ClientInstance, DownloadId, SubmittedAt, ConfirmedAt, Outcome, EvidenceId
+                INSERT INTO torrentarr_arr_operations (rowid, Instance, CommandId, Type, Kind, Server, ClientInstance, DownloadId, SubmittedAt, ConfirmedAt, Outcome, EvidenceId)
+                    SELECT rowid, Instance, CommandId, Type, Kind, Server, ClientInstance, DownloadId, SubmittedAt, ConfirmedAt, Outcome, EvidenceId
                     FROM torrentarr_arr_operations_legacy;
                 DROP TABLE torrentarr_arr_operations_legacy;
                 """);
         }
-        db.Database.ExecuteSqlRaw("CREATE UNIQUE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Instance_Server_EvidenceId ON torrentarr_arr_operations (Instance, Server, EvidenceId)");
+        db.Database.ExecuteSqlRaw("CREATE UNIQUE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Instance_Server_Type_EvidenceId ON torrentarr_arr_operations (Instance, Server, Type, EvidenceId)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_SubmittedAt ON torrentarr_arr_operations (SubmittedAt)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_ConfirmedAt ON torrentarr_arr_operations (ConfirmedAt)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Instance_DownloadId ON torrentarr_arr_operations (Instance, DownloadId)");

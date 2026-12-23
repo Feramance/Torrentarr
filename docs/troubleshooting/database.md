@@ -1,5 +1,7 @@
 # Database Troubleshooting
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](debug-logging.md).
+
 This guide covers SQLite database structure, common issues, recovery procedures, and optimization techniques for Torrentarr's persistent storage.
 
 ## Overview
@@ -1043,7 +1045,7 @@ If database issues persist after following this guide:
 1. **Collect Information**:
    - Torrentarr version: `docker exec torrentarr torrentarr --version`
    - Database size: `ls -lh ~/config/*.db*`
-   - Recent errors: `tail -n 100 ~/config/logs/Main.log`
+   - Recent errors: `tail -n 100 "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log`
 
 2. **Try Emergency Recovery**: Stop the Host, all Workers and any standalone WebUI using the data directory. Follow [offline recovery](#2-database-corruption) and [restore from backup](#restore-from-backup); preserve the original database, sidecars and recovery journals until verified.
 

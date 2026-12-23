@@ -208,7 +208,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         _after.ArrInstances["Radarr-after"] = target;
         var renames = new JObject { ["Radarr-before"] = "Radarr-after" };
         var server = ArrActivityTracking.ServerKey(old);
-        _db.ArrActivitySamples.Add(new() { Instance = "Radarr-before", Type = "radarr", Minute = minute - 1, QueueDepth = 3 });
+        _db.ArrActivitySamples.Add(new() { Instance = "Radarr-before", Server = server, Type = "radarr", Minute = minute - 1, QueueDepth = 3 });
         _db.WorkerHistory.Add(new() { Instance = "Radarr-before", Timestamp = now.AddMinutes(-5), Outcome = "submitted", Type = "search", Server = server, CommandId = 42 });
         _db.ArrActivityOperations.Add(new() { Instance = "Radarr-before", Type = "radarr", Kind = "search", Server = server, CommandId = 42, SubmittedAt = now.AddMinutes(-5).ToUnixTimeSeconds() });
         await _db.SaveChangesAsync();
@@ -219,6 +219,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         await collector.CollectAsync(now, new Dictionary<string, ProcessStatus>(), (_, _, _) => Task.FromResult(JArray.Parse("""[{"id":42,"status":"completed","result":"successful"}]""")));
         var previous = await _db.ArrActivitySamples.AsNoTracking().SingleAsync(s => s.Minute == minute - 1);
         previous.Instance.Should().Be(replacement ? "Radarr-before" : "Radarr-after");
+        previous.Server.Should().Be(server);
         var history = await _db.WorkerHistory.AsNoTracking().SingleAsync();
         history.Instance.Should().Be("Radarr-before");
         history.Outcome.Should().Be(replacement ? "submitted" : "completed");

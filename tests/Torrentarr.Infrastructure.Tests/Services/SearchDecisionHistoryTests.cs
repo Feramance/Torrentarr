@@ -165,11 +165,23 @@ public sealed class SearchDecisionHistoryTests
         {
             Instance = "Radarr",
             Server = ArrActivityTracking.ServerKey(arr),
+            Type = arr.Type,
             CommandId = 17,
             Outcome = "completed",
             Kind = "search",
             SubmittedAt = submitted,
             ConfirmedAt = submitted + 1
+        });
+        db.ArrActivityOperations.Add(new()
+        {
+            Instance = "Radarr",
+            Server = ArrActivityTracking.ServerKey(arr),
+            Type = "sonarr",
+            CommandId = 17,
+            Outcome = "completed",
+            Kind = "search",
+            SubmittedAt = submitted,
+            ConfirmedAt = submitted + 2
         });
         await db.SaveChangesAsync();
         snapshot = await ReadAsync();

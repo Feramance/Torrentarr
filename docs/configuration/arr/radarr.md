@@ -580,7 +580,7 @@ RemoveTorrent = 4  # Remove only when both ratio AND time met
 2. ✅ Check `Managed = true` in config
 3. ✅ Ensure Radarr's qBittorrent download client is tagging torrents
 4. ✅ Enable debug logging: `ConsoleLevel = "DEBUG"` in `[Settings]`
-5. ✅ Check category-specific log: `~/logs/Radarr-Movies.log`
+5. ✅ Check category-specific log: `logs/worker-Radarr-Movies-YYYYMMDD.log`
 
 ---
 

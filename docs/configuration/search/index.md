@@ -178,6 +178,8 @@ Configure what qualifies as an upgrade:
 ```toml
 [Radarr-Movies]
 # Only upgrade if:
+
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../../troubleshooting/debug-logging.md).
 MinimumQualityGain = "1080p"  # At least 1080p
 CustomFormatScore = 100        # CF score improvement
 ```
@@ -303,7 +305,7 @@ Monitor search activity in logs:
 
 ```bash
 # Check search activity
-grep "search" ~/config/logs/Radarr-Main.log
+grep "search" "$LOG_DIR"/worker-Radarr-Main-$(date +%Y%m%d)*.log
 ```
 
 ### Search History

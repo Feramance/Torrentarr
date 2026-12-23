@@ -349,7 +349,7 @@ public partial class ArrImportService
         TorrentInfo torrent, CancellationToken token)
     {
         var knownCommands = await _dbContext.ArrActivityOperations.AsNoTracking()
-            .Where(operation => operation.Instance == instance && operation.Server == receipt.Server
+            .Where(operation => operation.Instance == instance && operation.Server == receipt.Server && operation.Type == "radarr"
                 && operation.ClientInstance == torrent.ClientInstanceId && operation.DownloadId == torrent.Hash.ToUpperInvariant()
                 && operation.Kind == "import" && operation.SubmittedAt >= receipt.SubmittedAt)
             .Select(operation => operation.CommandId).ToListAsync(token);

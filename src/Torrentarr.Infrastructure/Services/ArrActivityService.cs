@@ -69,12 +69,13 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             try
             {
                 // Repeated callers in one minute must not poll Arr again or rewrite coverage.
-                if (await db.ArrActivitySamples.AnyAsync(s => s.Instance == name && s.Minute == minute, ct)) continue;
+                var serverKey = ArrActivityTracking.ServerKey(settings);
+                if (await db.ArrActivitySamples.AnyAsync(s => s.Instance == name && s.Server == serverKey && s.Type == settings.Type && s.Minute == minute, ct)) continue;
                 var pending = await db.ArrActivityOperations.Where(o => o.Instance == name && o.Outcome == "pending").ToListAsync(ct);
                 var eligible = new List<ArrActivityOperation>();
                 foreach (var operation in pending)
                 {
-                    if (operation.Server != ArrActivityTracking.ServerKey(settings) || operation.SubmittedAt < now.ToUnixTimeSeconds() - 604800)
+                    if (operation.Server != serverKey || operation.Type != settings.Type || operation.SubmittedAt < now.ToUnixTimeSeconds() - 604800)
                         operation.Outcome = "expired";
                     else eligible.Add(operation);
                 }
@@ -120,9 +121,11 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             catch (Exception ex) { observed = false; logger.LogDebug(ex, "Arr completion evidence unavailable for {Instance}", name); }
             if (!config.IsOperationCurrent()) return;
             using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+            if (!config.IsOperationCurrent()) return;
             db.ArrActivitySamples.Add(new ArrActivitySample
             {
                 Instance = name,
+                Server = ArrActivityTracking.ServerKey(settings),
                 Type = settings.Type,
                 Minute = minute,
                 QueueDepth = fresh && status!.QueueCount is >= 0 ? status.QueueCount : null,
@@ -181,7 +184,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         {
             var recentCompletion = now.ToUnixTimeSeconds() - SearchItemRest.ConfirmationSeconds - 15 * 60;
             var completed = await db.ArrActivityOperations.AsNoTracking().Where(operation => operation.Instance == instance
-                && operation.Server == server && operation.Kind == "search" && operation.Outcome == "completed"
+                && operation.Server == server && operation.Type == arr.Type && operation.Kind == "search" && operation.Outcome == "completed"
                 && operation.ConfirmedAt >= recentCompletion)
                 .Select(operation => new { operation.CommandId, operation.SubmittedAt }).ToListAsync(ct);
             var confirmed = completed.Select(operation => (operation.CommandId, operation.SubmittedAt)).ToHashSet();
@@ -323,7 +326,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         var importHashes = pending.Where(o => o.Kind == "import").Select(o => o.DownloadId).Distinct().ToList();
         var previousImports = importInstances.Count == 0 ? new List<ArrActivityOperation>() : await db.ArrActivityOperations
             .Where(o => o.Kind == "import" && importInstances.Contains(o.Instance) && importServers.Contains(o.Server) && importHashes.Contains(o.DownloadId)).ToListAsync(ct);
-        var claimed = previousImports.Where(o => o.EvidenceId != null).Select(o => (o.Instance, o.Server, o.EvidenceId)).ToHashSet();
+        var claimed = previousImports.Where(o => o.EvidenceId != null).Select(o => (o.Instance, o.Server, o.Type, o.EvidenceId)).ToHashSet();
         var confirmedImports = previousImports.Where(o => o.Outcome == "completed").ToList();
         foreach (var operation in pending.OrderBy(o => o.SubmittedAt).ThenBy(o => o.CommandId))
         {
@@ -338,13 +341,13 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             if (operation.Kind == "search" && result is not ("successful" or "1")) continue;
             if (operation.Kind == "import")
             {
-                if (confirmedImports.Any(o => o.Instance == operation.Instance && o.Server == operation.Server && o.DownloadId == operation.DownloadId
+                if (confirmedImports.Any(o => o.Instance == operation.Instance && o.Server == operation.Server && o.Type == operation.Type && o.DownloadId == operation.DownloadId
                     && o.ConfirmedAt >= operation.SubmittedAt)) { operation.Outcome = "duplicate"; continue; }
                 var evidence = history.FirstOrDefault(h => PositiveImport(h, operation)
-                    && !claimed.Contains((operation.Instance, operation.Server, "history:" + h["id"]!.Value<string>())));
+                    && !claimed.Contains((operation.Instance, operation.Server, operation.Type, "history:" + h["id"]!.Value<string>())));
                 if (evidence == null) continue;
                 operation.EvidenceId = "history:" + evidence["id"]!.Value<string>();
-                claimed.Add((operation.Instance, operation.Server, operation.EvidenceId));
+                claimed.Add((operation.Instance, operation.Server, operation.Type, operation.EvidenceId));
             }
             operation.Outcome = "completed";
             operation.ConfirmedAt = now.ToUnixTimeSeconds();
@@ -377,6 +380,7 @@ public static class ArrActivityApi
     public static void MapArrActivity(this IEndpointRouteBuilder app) => app.MapGet("/web/statistics/arr-activity",
         async (string? range, string? worker, TorrentarrConfig config, TorrentarrDbContext db, CancellationToken ct) =>
         {
+            using var configuration = config.BeginOperation();
             range ??= "24h";
             if (range is not ("1h" or "24h" or "7d")) return Results.BadRequest(new { error = "range must be 1h, 24h, or 7d" });
             if (!string.IsNullOrEmpty(worker) && !config.ArrInstances.ContainsKey(worker))
@@ -399,33 +403,51 @@ public static class ArrActivityApi
         var start = end - duration;
         var samples = await db.ArrActivitySamples.AsNoTracking().Where(s => s.Minute >= start && s.Minute < end
             && (worker == null || worker == "" || s.Instance == worker))
-            .GroupBy(s => new { s.Instance, s.Type, Bucket = s.Minute / bucket * bucket })
+            .GroupBy(s => new { s.Instance, s.Server, s.Type, Bucket = s.Minute / bucket * bucket })
             .Select(g => new
             {
                 g.Key.Instance,
+                g.Key.Server,
                 g.Key.Type,
                 g.Key.Bucket,
+                LastObserved = g.Max(s => s.Minute) * 60,
                 QueueDepth = g.Average(s => (double?)s.QueueDepth),
                 QueueSamples = g.Count(s => s.QueueDepth != null),
                 CompletionSamples = g.Count(s => s.CompletionObserved)
             }).ToListAsync(ct);
         var events = await db.ArrActivityOperations.AsNoTracking().Where(o => o.Outcome == "completed" && o.ConfirmedAt >= start * 60 && o.ConfirmedAt < end * 60
             && (worker == null || worker == "" || o.Instance == worker))
-            .GroupBy(o => new { o.Instance, o.Type, Bucket = o.ConfirmedAt!.Value / 60 / bucket * bucket })
+            .GroupBy(o => new { o.Instance, o.Server, o.Type, Bucket = o.ConfirmedAt!.Value / 60 / bucket * bucket })
             .Select(g => new
             {
                 g.Key.Instance,
+                g.Key.Server,
                 g.Key.Type,
                 g.Key.Bucket,
+                LastObserved = g.Max(o => o.ConfirmedAt!.Value),
                 Searches = g.Count(o => o.Kind == "search"),
                 Imports = g.Count(o => o.Kind == "import")
             }).ToListAsync(ct);
+        // Current configured workers must never inherit earlier endpoints' samples or commands.
+        var identities = config.ArrInstances.ToDictionary(a => a.Key, a => (Server: ArrActivityTracking.ServerKey(a.Value), Type: a.Value.Type));
+        // Retired worker names retain their last observed source, rather than combining multiple sources.
+        var historical = samples.Select(s => (s.Instance, s.Server, s.Type, s.LastObserved))
+            .Concat(events.Select(e => (e.Instance, e.Server, e.Type, e.LastObserved)))
+            .Where(s => !identities.ContainsKey(s.Instance)).GroupBy(s => s.Instance);
+        foreach (var group in historical)
+        {
+            var latest = group.OrderByDescending(s => s.LastObserved).ThenByDescending(s => s.Server.Length > 0)
+                .ThenBy(s => s.Server, StringComparer.Ordinal).ThenBy(s => s.Type, StringComparer.Ordinal).First();
+            identities[group.Key] = (latest.Server, latest.Type);
+        }
+        bool Matches(string name, string server, string type) => identities[name] == (server, type);
+        var currentSamples = samples.Where(s => Matches(s.Instance, s.Server, s.Type)).ToList();
+        var currentEvents = events.Where(s => Matches(s.Instance, s.Server, s.Type)).ToList();
         var names = config.ArrInstances.Where(a => a.Value.Managed && (string.IsNullOrEmpty(worker) || a.Key == worker))
-            .Select(a => a.Key).Union(samples.Select(s => s.Instance)).Union(events.Select(s => s.Instance)).Order().ToList();
-        var sampleLookup = samples.ToLookup(s => (s.Instance, s.Bucket));
-        var eventLookup = events.ToLookup(s => (s.Instance, s.Bucket));
-        var series = names.Select(name => new ArrActivitySeries(name,
-            samples.OrderBy(s => s.Bucket).LastOrDefault(s => s.Instance == name)?.Type ?? events.FirstOrDefault(e => e.Instance == name)?.Type ?? config.ArrInstances[name].Type,
+            .Select(a => a.Key).Union(currentSamples.Select(s => s.Instance)).Union(currentEvents.Select(s => s.Instance)).Order().ToList();
+        var sampleLookup = currentSamples.ToLookup(s => (s.Instance, s.Bucket));
+        var eventLookup = currentEvents.ToLookup(s => (s.Instance, s.Bucket));
+        var series = names.Select(name => new ArrActivitySeries(name, identities[name].Type,
             Enumerable.Range(0, duration / bucket).Select(i =>
             {
                 var minute = start + i * bucket;

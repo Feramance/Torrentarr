@@ -59,11 +59,11 @@ public class TorrentarrDbContext : DbContext
         modelBuilder.Entity<TorrentTimer>().HasKey(t => new { t.Client, t.Hash, t.AddedOn, t.Kind });
         modelBuilder.Entity<RetirementUploadObservation>().HasKey(o => new { o.Client, o.Hash });
         modelBuilder.Entity<IssueAlertEvent>().HasIndex(e => new { e.IssueId, e.OpenedAt, e.State }).IsUnique();
-        modelBuilder.Entity<ArrActivitySample>().HasKey(s => new { s.Instance, s.Minute });
+        modelBuilder.Entity<ArrActivitySample>().HasKey(s => new { s.Instance, s.Server, s.Type, s.Minute });
         modelBuilder.Entity<SearchDecision>().HasKey(s => new { s.Instance, s.Key });
         modelBuilder.Entity<ArrActivitySample>().HasIndex(s => s.Minute);
-        modelBuilder.Entity<ArrActivityOperation>().HasKey(s => new { s.Instance, s.Server, s.CommandId });
-        modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.Server, s.EvidenceId }).IsUnique();
+        modelBuilder.Entity<ArrActivityOperation>().HasKey(s => new { s.Instance, s.Server, s.Type, s.CommandId });
+        modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.Server, s.Type, s.EvidenceId }).IsUnique();
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => s.SubmittedAt);
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => s.ConfirmedAt);
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.DownloadId });

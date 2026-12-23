@@ -121,6 +121,8 @@ SearchLimit = 5  # Max concurrent searches
 
 # Enable either provider or both:
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 # Option 1: Seerr
 [Radarr-Movies.EntrySearch.Overseerr]
 SearchOverseerrRequests = true
@@ -435,7 +437,7 @@ docker logs -f torrentarr 2>&1 | grep -Ei "seerr|ombi"
 
 **Native:**
 ```bash
-tail -f ~/logs/Radarr-Movies.log | grep -Ei "seerr|ombi"
+tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -Ei "seerr|ombi"
 ```
 
 **WebUI:**

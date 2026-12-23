@@ -1,5 +1,7 @@
 # Process Management
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 Torrentarr Host supervises a **separate `Torrentarr.Workers` process for each
 managed Arr instance**. Each Worker runs its own search and torrent loops.
 The WebUI and Host-owned jobs remain separate from those processes.
@@ -180,7 +182,7 @@ Navigate to the **Processes** tab in the WebUI:
 
 ### Via Logs
 
-**Main Log (`Main.log`):**
+**Main Log (`torrentarr-YYYYMMDD.log`):**
 ```
 INFO - Starting Radarr-Movies process (PID: 12345)
 WARNING - Radarr-Movies process (PID: 12345) terminated unexpectedly
@@ -188,7 +190,7 @@ INFO - Restarting Radarr-Movies process (attempt 1/5)
 INFO - Radarr-Movies process restarted successfully (PID: 12346)
 ```
 
-**Category-Specific Logs (`Radarr-Movies.log`):**
+**Category-Specific Logs (`worker-Radarr-Movies-YYYYMMDD.log`):**
 ```
 INFO - Radarr-Movies manager starting
 ERROR - Connection to Radarr failed: [Errno 111] Connection refused
@@ -282,7 +284,7 @@ If a process doesn't terminate within 30 seconds, it's forcefully killed (SIGKIL
 4. ✅ Missing dependencies (ffprobe, etc.)
 
 **Solutions:**
-1. Check category-specific log (`~/logs/Radarr-Movies.log`)
+1. Check category-specific log (`logs/worker-Radarr-Movies-YYYYMMDD.log`)
 2. Verify Arr connectivity:
    ```bash
    curl -H "X-Api-Key: your-api-key" http://localhost:7878/api/v3/system/status
@@ -303,7 +305,7 @@ If a process doesn't terminate within 30 seconds, it's forcefully killed (SIGKIL
 **Solutions:**
 1. ✅ Check logs for root cause:
    ```bash
-   tail -f ~/logs/Radarr-Movies.log
+   tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 2. ✅ Fix underlying issue (connectivity, configuration, etc.)
 3. ✅ Manually restart Torrentarr after fixing:
@@ -354,7 +356,7 @@ If a process doesn't terminate within 30 seconds, it's forcefully killed (SIGKIL
 ```
 2. ✅ Check for database locks:
    ```bash
-   tail -f ~/logs/Main.log | grep -i "lock"
+   tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log | grep -i "lock"
    ```
 3. ✅ Restart process via WebUI or CLI
 
@@ -506,7 +508,7 @@ ProcessRestartDelay = 15
 
 ## Logging
 
-Process management events are logged to `Main.log`:
+Process management events are logged to `torrentarr-YYYYMMDD.log`:
 
 ```
 INFO - Starting Radarr-Movies process (category: radarr-movies, role: manager)

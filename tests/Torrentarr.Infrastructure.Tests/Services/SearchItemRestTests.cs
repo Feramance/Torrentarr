@@ -44,6 +44,7 @@ public sealed class SearchItemRestTests
         {
             Instance = "Radarr",
             Server = server,
+            Type = arr.Type,
             CommandId = 7,
             SubmittedAt = submitted,
             ConfirmedAt = completed,
@@ -51,6 +52,17 @@ public sealed class SearchItemRestTests
             Outcome = outcome.StartsWith("completed") ? "completed" : outcome
         };
         db.ArrActivityOperations.Add(operation);
+        db.ArrActivityOperations.Add(new()
+        {
+            Instance = operation.Instance,
+            Server = server,
+            Type = "sonarr",
+            CommandId = operation.CommandId,
+            Kind = "search",
+            Outcome = "completed",
+            SubmittedAt = submitted,
+            ConfirmedAt = completed
+        });
         await db.SaveChangesAsync();
         var decision = new SearchDecisionHistory.Decision(new(1, "Movie", null, null, null, null, outcome == "completed-retry" ? "Retry" : "Missing", "Movie"),
             "submitted", 7, submitted, server, "cycle", [1]);

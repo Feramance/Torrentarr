@@ -54,7 +54,7 @@ changes belong in the configuration editor. See [Debug logging](../troubleshooti
 
 Use **INFO** for normal operation and enable TRACE temporarily for investigations. Repeated per-item skips and database details require DEBUG/TRACE; cycle summaries and actionable failures remain available at INFO.
 
-Files append on restart and rotate daily or when they reach **128 MiB**. Each stream retains at most **eight files**, with a **seven-day age limit**; whichever limit is reached first applies. The selector labels retained files by stream, date and rotation number. A new
+Files append on restart and rotate daily or when they reach **128 MiB**. Each stream retains at most **eight files**, with a **seven-day age limit**; whichever limit is reached first applies. While file logging is enabled, the Host or standalone WebUI also checks for expired idle streams hourly on log activity. The selector labels retained files by stream, date and rotation number. A new
 size rotation is followed when viewing the latest file of that stream in Live
 mode. Selecting an older file keeps it pinned. Plain legacy log files and
 numbered archives remain readable under their original names. Individual events

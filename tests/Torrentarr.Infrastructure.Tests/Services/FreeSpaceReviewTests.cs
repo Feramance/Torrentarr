@@ -264,6 +264,18 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     [Fact]
+    public void FreeSpaceObservationsRespectPlatformPathCaseAndClientCase()
+    {
+        var observations = new FreeSpaceObservations();
+        var upper = new FreeSpaceObservations.Allocation(20, 40, DateTimeOffset.UtcNow, "Blocked", true);
+        var lower = new FreeSpaceObservations.Allocation(5, 95, DateTimeOffset.UtcNow, null);
+        observations.Set("one", "/mnt/Media", 2, upper);
+        observations.Set("ONE", "/mnt/media", 2, lower);
+        observations.Get("ONE", "/mnt/Media", 2).Should().Be(OperatingSystem.IsWindows() ? lower : upper);
+        observations.Get("one", "/mnt/media", 2).Should().Be(lower);
+    }
+
+    [Fact]
     public async Task FreeSpaceStatsDoNotReuseOldAllocationsAfterConfigurationChange()
     {
         Client("one", false);

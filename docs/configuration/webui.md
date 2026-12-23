@@ -1,5 +1,7 @@
 # WebUI Configuration
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 Host and standalone WebUI cannot share a data directory at the same time: both publish
 configuration and initialize the SQLite schema. Use the Host's built-in UI or give the
 standalone instance a separate data directory.
@@ -608,7 +610,7 @@ WebUI settings (Host, Port, Token) are read from `config.toml` only. Torrentarr 
    docker logs torrentarr | grep -i webui
 
    # Native
-   tail -f ~/logs/WebUI.log
+   tail -f "$LOG_DIR"/webui-$(date +%Y%m%d)*.log
    ```
 
 4. **Verify configuration:**
@@ -636,7 +638,7 @@ WebUI settings (Host, Port, Token) are read from `config.toml` only. Torrentarr 
 4. **Clear browser cache and cookies**
 5. **Check WebUI logs:**
    ```bash
-   tail -f ~/logs/WebUI.log | grep -i "401\|auth"
+   tail -f "$LOG_DIR"/webui-$(date +%Y%m%d)*.log | grep -i "401\|auth"
    ```
 
 For more authentication troubleshooting, see [WebUI Authentication](webui-authentication.md).

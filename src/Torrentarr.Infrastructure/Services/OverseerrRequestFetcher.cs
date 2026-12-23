@@ -160,15 +160,17 @@ public sealed class OverseerrRequestFetcher
             var dateString = mediaType == "movie"
                 ? json["releaseDate"]?.ToObject<string>()
                 : json["firstAirDate"]?.ToObject<string>();
-            if (string.IsNullOrWhiteSpace(dateString) || dateString.Length < 10)
-                dateString = now.ToString("yyyy-MM-dd");
-            var date = DateTime.Parse(dateString[..10], System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal);
+            // Missing or incomplete dates permit this fetch but are not evidence of release.
+            var date = now;
+            var hasReleaseDate = dateString is { Length: >= 10 } && DateTime.TryParseExact(dateString[..10], "yyyy-MM-dd",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out date);
+            if (!hasReleaseDate) date = now;
             var externalIds = json["externalIds"] as JObject;
             var tvdbId = externalIds?["tvdbId"]?.ToObject<int?>()
                 ?? json["tvdbId"]?.ToObject<int?>();
             var details = (date, tvdbId);
-            if (date <= now)
+            if (hasReleaseDate && date <= now)
                 ReleaseDateCache[cacheKey] = details;
             return details;
         }

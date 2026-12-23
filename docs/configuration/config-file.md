@@ -179,16 +179,16 @@ Logging = true
 
 Enable or disable logging to files. When enabled, logs are written to:
 
-- Native: `~/logs/` or `%USERPROFILE%\logs\`
+- Native: the resolved configuration data directory's `logs/` subdirectory
 - Docker: `/config/logs/`
 
 **Log files created:**
 
-- `Main.log` - Torrentarr main process
-- `WebUI.log` - Web interface
-- `Radarr-<name>.log` - Per Radarr instance
-- `Sonarr-<name>.log` - Per Sonarr instance
-- `Lidarr-<name>.log` - Per Lidarr instance
+- `all-YYYYMMDD.log` - Combined events
+- `torrentarr-YYYYMMDD.log` - Host and embedded WebUI
+- `webui-YYYYMMDD.log` - Standalone WebUI
+- `worker-<safe-name>-YYYYMMDD.log` - Per-worker stream
+- `freespace-YYYYMMDD.log` - Free-space decisions
 
 **Recommendation:** Keep enabled for troubleshooting.
 
@@ -522,7 +522,7 @@ When `true`:
 - Torrentarr checks for updates on schedule (see `AutoUpdateCron`)
 - Downloads and installs latest version
 - Restarts automatically
-- Logs update in `Main.log`
+- Logs update in `torrentarr-YYYYMMDD.log`
 
 **Supported installation methods:**
 

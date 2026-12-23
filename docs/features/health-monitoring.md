@@ -1,5 +1,7 @@
 # Health Monitoring
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 Torrentarr continuously monitors the health of your torrents, detecting and handling issues automatically to ensure smooth media downloads.
 
 ---
@@ -714,7 +716,7 @@ graph LR
 
 4. **Check logs for detection:**
    ```bash
-   tail -f ~/logs/Radarr-Movies.log | grep -i stall
+   tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i stall
    ```
 
 ---
@@ -747,7 +749,7 @@ graph LR
 
 4. **Review validation logs:**
    ```bash
-   grep -i ffprobe ~/logs/Main.log
+   grep -i ffprobe "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log
    ```
 
 ---
