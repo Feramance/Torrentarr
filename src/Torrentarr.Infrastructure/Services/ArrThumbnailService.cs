@@ -32,7 +32,6 @@ public class ArrThumbnailService
         _config = config;
         _httpClientFactory = httpClientFactory;
         _cacheDir = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "cache", "thumbnails");
-        Directory.CreateDirectory(_cacheDir);
     }
 
     public async Task<(byte[] Bytes, string ContentType, string ETag)?> GetThumbnailAsync(
@@ -51,13 +50,19 @@ public class ArrThumbnailService
         var arrId = media.ArrId;
         var cacheKey = CacheKey(arrType, instance.Value.URI, media.ArrId, media.CatalogId, media.Title);
         var cachePath = Path.Combine(_cacheDir, Sha256Hex(cacheKey)[..40] + ".bin");
-        if (new FileInfo(cachePath) is { Exists: true, Length: <= MaxBytes })
+        try
         {
-            var bytes = await File.ReadAllBytesAsync(cachePath, ct);
-            var mime = GuessMime(bytes);
-            if (bytes.Length <= MaxBytes && mime != "application/octet-stream")
-                return (bytes, mime, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
-            // Older versions could cache a successful HTML login page as a poster.
+            if (new FileInfo(cachePath) is { Exists: true, Length: <= MaxBytes })
+            {
+                var bytes = await File.ReadAllBytesAsync(cachePath, ct);
+                var mime = GuessMime(bytes);
+                if (bytes.Length <= MaxBytes && mime != "application/octet-stream")
+                    return (bytes, mime, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger?.LogDebug("Artwork cache read unavailable ({ErrorType})", ex.GetType().Name);
         }
 
         var baseUri = instance.Value.URI.TrimEnd('/');
@@ -90,13 +95,34 @@ public class ArrThumbnailService
                 continue;
             }
 
-            await File.WriteAllBytesAsync(cachePath, fetched.Value.Bytes, ct);
+            await CacheImageAsync(cachePath, fetched.Value.Bytes, ct);
             var etag = Convert.ToHexString(SHA256.HashData(fetched.Value.Bytes)).ToLowerInvariant();
             return (fetched.Value.Bytes, fetched.Value.ContentType, etag);
         }
 
         _logger?.LogDebug("Artwork unavailable for {Instance}, entry {EntryId}: {Evidence}", instance.Key, entryId, failureEvidence);
         return null;
+    }
+
+    private async Task CacheImageAsync(string path, byte[] bytes, CancellationToken ct)
+    {
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            Directory.CreateDirectory(_cacheDir);
+            await File.WriteAllBytesAsync(temporary, bytes, ct);
+            File.Move(temporary, path, overwrite: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            _logger?.LogDebug("Artwork cache write unavailable ({ErrorType})", ex.GetType().Name);
+        }
+        finally
+        {
+            try { File.Delete(temporary); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            { _logger?.LogDebug("Artwork cache cleanup unavailable ({ErrorType})", ex.GetType().Name); }
+        }
     }
 
     internal static string CacheKey(string arrType, string endpoint, int arrId, int catalogId, string? title)

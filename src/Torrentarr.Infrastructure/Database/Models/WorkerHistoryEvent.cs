@@ -11,6 +11,9 @@ public sealed class WorkerHistoryEvent
     public long Id { get; set; }
     public DateTimeOffset Timestamp { get; set; }
     public string Instance { get; set; } = "";
+    // Keep the original instance and log stream; a same-endpoint rename moves only reconciliation.
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public string? ReconciliationInstance { get; set; }
     public string Loop { get; set; } = "";
     public string Type { get; set; } = "";
     public string Source { get; set; } = "worker";

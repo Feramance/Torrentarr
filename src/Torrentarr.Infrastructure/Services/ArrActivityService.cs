@@ -53,6 +53,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     internal async Task CollectAsync(DateTimeOffset now, IReadOnlyDictionary<string, ProcessStatus> statuses,
         Func<ArrInstanceConfig, string, CancellationToken, Task<JArray>> read, CancellationToken ct = default)
     {
+        using var configuration = config.BeginOperation();
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         await TorrentCommandProcessOwner.RecoverExitedAsync(db, ct);
@@ -77,7 +78,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                         operation.Outcome = "expired";
                     else eligible.Add(operation);
                 }
-                var historyPending = await db.WorkerHistory.Where(e => e.Instance == name && e.Outcome == "submitted" && e.CommandId != null).ToListAsync(ct);
+                var historyPending = await db.WorkerHistory.Where(e => (e.ReconciliationInstance ?? e.Instance) == name && e.Outcome == "submitted" && e.CommandId != null).ToListAsync(ct);
                 if (eligible.Count > 0 || historyPending.Count > 0)
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -117,6 +118,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) { observed = false; logger.LogDebug(ex, "Arr completion evidence unavailable for {Instance}", name); }
+            if (!config.IsOperationCurrent()) return;
+            using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
             db.ArrActivitySamples.Add(new ArrActivitySample
             {
                 Instance = name,
@@ -127,6 +130,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             });
             await db.SaveChangesAsync(ct);
         }
+        if (!config.IsOperationCurrent()) return;
+        using var retentionAdmission = ConfigMutationGuard.EnterActionAdmission(ct);
         var retentionDue = minute - _lastPrune >= 60;
         if (retentionDue || _historyPruneBacklog)
         {
@@ -136,7 +141,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 var updated = await SqliteWriteRetry.RunAsync(db, "expire worker history submissions",
                     token => db.WorkerHistory.Where(e => e.Outcome == "submitted" && e.Timestamp < staleHistory)
                         .OrderBy(e => e.Timestamp).ThenBy(e => e.Id).Take(HistoryBatchLimit)
-                        .ExecuteUpdateAsync(update => update.SetProperty(e => e.Outcome, "unknown"), token), ct, logger, issues);
+                        .ExecuteUpdateAsync(update => update.SetProperty(e => e.Outcome, "unknown").SetProperty(e => e.CompletedAt, now), token), ct, logger, issues);
                 var deleted = await SqliteWriteRetry.RunAsync(db, "prune worker history",
                     token => PruneHistoryAsync(db, config.Settings.HistoryRetentionDays, now, token), ct, logger, issues);
                 _historyPruneBacklog = updated == HistoryBatchLimit || deleted == HistoryBatchLimit;
@@ -163,7 +168,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         }
     }
 
-    private static async Task ObserveSearchGrabsAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig arr,
+    private async Task ObserveSearchGrabsAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig arr,
         DateTimeOffset now, Func<ArrInstanceConfig, string, CancellationToken, Task<JArray>> read, CancellationToken ct)
     {
         var since = arr.Search.UnsuccessfulSearchRestMinutes > 0 ? now.AddDays(-7) : now.AddMinutes(-30);
@@ -188,6 +193,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(10));
         var history = await read(arr, $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType=1", timeout.Token);
+        if (!config.IsOperationCurrent()) return;
+        using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
         foreach (var (row, entry) in decisions)
             row.GrabbedAt = FindSearchGrab(entry!, history, now);
         await SearchItemRest.ReconcileAsync(db, instance, arr, decisions, history, now, ct);
@@ -243,7 +250,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     internal static Task<int> PruneHistoryAsync(TorrentarrDbContext db, int days, DateTimeOffset now, CancellationToken ct = default)
     {
         var cutoff = days >= (now - DateTimeOffset.MinValue).TotalDays ? DateTimeOffset.MinValue : now.AddDays(-Math.Max(1, days));
-        return db.WorkerHistory.Where(e => e.Timestamp < cutoff).OrderBy(e => e.Timestamp).ThenBy(e => e.Id)
+        return db.WorkerHistory.Where(e => e.Outcome != "submitted" && (e.CompletedAt ?? e.Timestamp) < cutoff)
+            .OrderBy(e => e.CompletedAt ?? e.Timestamp).ThenBy(e => e.Id)
             .Take(HistoryBatchLimit).ExecuteDeleteAsync(ct);
     }
 
@@ -252,7 +260,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     {
         foreach (var entry in events)
         {
-            if (entry.Server != server || entry.Timestamp < now.AddDays(-7)) { entry.Outcome = "unknown"; continue; }
+            if (entry.Server != server || entry.Timestamp < now.AddDays(-7)) { entry.Outcome = "unknown"; entry.CompletedAt = now; continue; }
             var command = commands.FirstOrDefault(c => c["id"]?.Value<int>() == entry.CommandId);
             var state = command?["status"]?.Value<string>()?.ToLowerInvariant();
             var result = command?["result"]?.Value<string>()?.ToLowerInvariant();

@@ -106,6 +106,24 @@ public class ArrThumbnailServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ValidArtworkIsServedWhenDisposableCacheDirectoryIsUnavailable()
+    {
+        var cacheParent = Path.Combine(_root, "cache");
+        Directory.CreateDirectory(cacheParent);
+        await File.WriteAllTextAsync(Path.Combine(cacheParent, "thumbnails"), "not a directory");
+        await using var db = CreateDb();
+        db.Movies.Add(new() { EntryId = 99, ArrId = 42, ArrInstance = "radarr", Title = "Fixture" });
+        await db.SaveChangesAsync();
+        var service = new ArrThumbnailService(db, LoadConfig(), CreateFactory(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(FakeJpegBytes())
+        }));
+        var image = await service.GetThumbnailAsync("radarr", "radarr", 99);
+        image.Should().NotBeNull();
+        image!.Value.Bytes.Should().Equal(FakeJpegBytes());
+    }
+
+    [Fact]
     public async Task CachedArtworkMustMatchCurrentCatalogAndEndpoint()
     {
         const int id = 8911;

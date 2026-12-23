@@ -301,6 +301,41 @@ public sealed class ArrActivityTests : IDisposable
     }
 
     [Fact]
+    public async Task CollectorDoesNotPublishOldNameAfterConfigurationChangesDuringRead()
+    {
+        await using var db = Db();
+        db.Add(Operation(42));
+        await db.SaveChangesAsync();
+        var renamed = new TorrentarrConfig();
+        renamed.ArrInstances["Sonarr-after"] = _settings;
+        var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config, NullLogger<ArrActivityCollector>.Instance);
+        await collector.CollectAsync(Now, new Dictionary<string, ProcessStatus>(), (_, _, _) =>
+        {
+            _config.Apply(renamed, 1);
+            return Task.FromResult(JArray.Parse("""[{"id":42,"status":"completed","result":"successful"}]"""));
+        });
+        db.ChangeTracker.Clear();
+        (await db.ArrActivitySamples.AnyAsync()).Should().BeFalse();
+        (await db.ArrActivityOperations.SingleAsync()).Outcome.Should().Be("pending");
+    }
+
+    [Fact]
+    public async Task ExpiredPendingHistoryHasRetentionFromUnknownOutcome()
+    {
+        await using var db = Db();
+        _config.ArrInstances.Clear();
+        _config.Settings.HistoryRetentionDays = 1;
+        db.WorkerHistory.Add(new WorkerHistoryEvent { Timestamp = Now.AddDays(-8), Outcome = "submitted", Instance = "old" });
+        await db.SaveChangesAsync();
+        var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config, NullLogger<ArrActivityCollector>.Instance);
+        await collector.CollectAsync(Now, new Dictionary<string, ProcessStatus>(), (_, _, _) => throw new InvalidOperationException("no workers configured"));
+        db.ChangeTracker.Clear();
+        var entry = await db.WorkerHistory.SingleAsync();
+        entry.Outcome.Should().Be("unknown");
+        entry.CompletedAt.Should().Be(Now);
+    }
+
+    [Fact]
     public async Task Collector_FailedEvidenceLeavesGapAndDoesNotBlockOtherWorkers()
     {
         await using var db = Db(); db.Add(Operation(1)); await db.SaveChangesAsync();

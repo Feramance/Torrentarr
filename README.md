@@ -91,7 +91,7 @@ Access the WebUI at `http://<host>:6969/ui` after startup.
 
 ## Essential Configuration
 
-1. **Configure qBittorrent** in `~/config/config.toml`:
+1. **Configure qBittorrent** in the resolved configuration file (`.config/config.toml` by default for native first run; `/config/config.toml` in Docker):
    ```toml
    [qBit]
    Host = "localhost"

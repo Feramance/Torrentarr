@@ -322,4 +322,34 @@ public sealed class WorkerHistoryTests : IDisposable
         (await ArrActivityCollector.PruneHistoryAsync(db, 30, now)).Should().Be(1);
         (await db.WorkerHistory.CountAsync()).Should().Be(2);
     }
+    [Fact]
+    public async Task PruneHistoryRetainsPendingAndRecentlyCompletedCommands()
+    {
+        using var db = Db();
+        var now = DateTimeOffset.UtcNow;
+        db.WorkerHistory.AddRange(
+            new WorkerHistoryEvent { Timestamp = now.AddDays(-2), Outcome = "submitted", Summary = "pending" },
+            new WorkerHistoryEvent { Timestamp = now.AddDays(-2), CompletedAt = now.AddHours(-2), Outcome = "completed", Summary = "recent completion" },
+            new WorkerHistoryEvent { Timestamp = now.AddDays(-2), CompletedAt = now.AddDays(-1).AddMinutes(-1), Outcome = "completed", Summary = "expired" });
+        await db.SaveChangesAsync();
+        (await ArrActivityCollector.PruneHistoryAsync(db, 1, now)).Should().Be(1);
+        (await db.WorkerHistory.AsNoTracking().OrderBy(e => e.Id).Select(e => e.Summary).ToListAsync()).Should().Equal("pending", "recent completion");
+    }
+
+    [Fact]
+    public async Task HistoryReconciliationColumnMigratesExistingDatabaseWithoutChangingOldEntries()
+    {
+        using var db = Db();
+        db.WorkerHistory.Add(new WorkerHistoryEvent { Instance = "Radarr-old", Summary = "preserved", Timestamp = DateTimeOffset.UtcNow });
+        await db.SaveChangesAsync();
+        db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_worker_history DROP COLUMN ReconciliationInstance");
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        db.ChangeTracker.Clear();
+        var row = await db.WorkerHistory.SingleAsync();
+        row.Instance.Should().Be("Radarr-old");
+        row.Summary.Should().Be("preserved");
+        row.ReconciliationInstance.Should().BeNull();
+    }
+
 }
