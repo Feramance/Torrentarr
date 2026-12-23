@@ -68,7 +68,7 @@ public class TorrentarrDbContext : DbContext
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => s.ConfirmedAt);
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.DownloadId });
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.Outcome });
-        modelBuilder.Entity<TransferSample>().HasKey(s => new { s.ClientInstance, s.Minute });
+        modelBuilder.Entity<TransferSample>().HasKey(s => new { s.ClientInstance, s.EndpointBinding, s.Minute });
         modelBuilder.Entity<TransferSample>().HasIndex(s => s.Minute);
         modelBuilder.Entity<OperationalIssue>().Property(i => i.ArrInstance).UseCollation("NOCASE");
         modelBuilder.Entity<OperationalIssue>().Property(i => i.ClientInstance).UseCollation("NOCASE");

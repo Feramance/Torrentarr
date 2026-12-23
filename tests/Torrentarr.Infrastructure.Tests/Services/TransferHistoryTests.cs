@@ -17,6 +17,8 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public sealed class TransferHistoryTests
 {
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-11-04T12:00:00Z");
+    private static readonly string FixtureBinding = TransferHistoryApi.EndpointBinding(new() { Host = "fixture" });
+    private static Dictionary<string, string> FixtureBindings(params string[] names) => names.ToDictionary(n => n, _ => FixtureBinding);
 
     [Fact]
     public async Task Query_BucketsRatesAndPreservesPartialAndMissingCoverageAcrossReopen()
@@ -29,13 +31,13 @@ public sealed class TransferHistoryTests
         {
             db.Database.EnsureCreated();
             db.TransferSamples.AddRange(
-                new TransferSample { ClientInstance = "one", Minute = minute - 5, DownloadRate = 100, UploadRate = 10 },
-                new TransferSample { ClientInstance = "one", Minute = minute - 4, DownloadRate = 300, UploadRate = 30 },
-                new TransferSample { ClientInstance = "one", Minute = minute, DownloadRate = 900 });
+                new TransferSample { ClientInstance = "one", EndpointBinding = FixtureBinding, Minute = minute - 5, DownloadRate = 100, UploadRate = 10 },
+                new TransferSample { ClientInstance = "one", EndpointBinding = FixtureBinding, Minute = minute - 4, DownloadRate = 300, UploadRate = 30 },
+                new TransferSample { ClientInstance = "one", EndpointBinding = FixtureBinding, Minute = minute, DownloadRate = 900 });
             await db.SaveChangesAsync();
         }
         await using var reopened = new TorrentarrDbContext(options);
-        var result = await TransferHistoryApi.QueryAsync(reopened, ["one", "offline"], "24h", Now);
+        var result = await TransferHistoryApi.QueryAsync(reopened, FixtureBindings("one", "offline"), "24h", Now);
         result.Series[0].Points.Should().HaveCount(288);
         var last = result.Series[0].Points.Last();
         last.DownloadRate.Should().Be(200);
@@ -54,7 +56,7 @@ public sealed class TransferHistoryTests
     {
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var result = await TransferHistoryApi.QueryAsync(db, ["one"], range, Now);
+        var result = await TransferHistoryApi.QueryAsync(db, FixtureBindings("one"), range, Now);
         result.BucketMinutes.Should().Be(bucket);
         result.Series.Single().Points.Should().HaveCount(count);
         result.Series.Single().Points.Last().Timestamp.Should().BeBefore(Now);
@@ -74,8 +76,8 @@ public sealed class TransferHistoryTests
             db.Database.EnsureCreated();
             var oldestMinute = Now.AddDays(-7).ToUnixTimeSeconds() / 60;
             db.TransferSamples.AddRange(
-                new() { ClientInstance = "one", Minute = oldestMinute - 1 },
-                new() { ClientInstance = "one", Minute = oldestMinute, DownloadRate = 10 });
+                new() { ClientInstance = "one", EndpointBinding = FixtureBinding, Minute = oldestMinute - 1 },
+                new() { ClientInstance = "one", EndpointBinding = FixtureBinding, Minute = oldestMinute, DownloadRate = 10 });
             await db.SaveChangesAsync();
         }
         var config = new TorrentarrConfig();
@@ -104,9 +106,56 @@ public sealed class TransferHistoryTests
         var checkDb = check.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var saved = await checkDb.TransferSamples.OrderBy(s => s.Minute).ToListAsync();
         saved.Select(s => s.DownloadRate).Should().Equal(10, 123);
-        var history = await TransferHistoryApi.QueryAsync(checkDb, ["one"], "7d", now);
+        var history = await TransferHistoryApi.QueryAsync(checkDb, FixtureBindings("one"), "7d", now);
         history.Series.Single().Points[0].DownloadRate.Should().Be(10);
         registry.Verify(r => r.GetClient("disabled"), Times.Never);
+    }
+
+    [Fact]
+    public async Task Collector_SameNameReplacementStartsNewEndpointHistoryImmediately()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var provider = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection))
+            .BuildServiceProvider();
+        using var scope = provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        db.Database.EnsureCreated();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Host = "fixture-a", TorrentScanIntervalSeconds = 30 };
+        var replacement = new TorrentarrConfig();
+        replacement.TorrentClients["one"] = new() { Host = "fixture-b", TorrentScanIntervalSeconds = 30 };
+        var first = new Mock<ITorrentClient>();
+        first.Setup(c => c.GetTransferInfoAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new TorrentTransferRecord { DownloadSpeed = 123 });
+        var second = new Mock<ITorrentClient>();
+        second.Setup(c => c.GetTransferInfoAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new TorrentTransferRecord { DownloadSpeed = 456 });
+        var registry = new Mock<ITorrentClientRegistry>();
+        ITorrentClient current = first.Object;
+        registry.Setup(r => r.GetClient("one")).Returns(() => current);
+        var clock = new Mock<TimeProvider>();
+        clock.Setup(c => c.GetUtcNow()).Returns(Now);
+        var collector = new TransferHistoryCollector(provider.GetRequiredService<IServiceScopeFactory>(), config, registry.Object,
+            NullLogger<TransferHistoryCollector>.Instance)
+        { Clock = clock.Object };
+        await collector.CollectAsync(default);
+        config.Apply(replacement, 1);
+        current = second.Object;
+        await collector.CollectAsync(default);
+        second.Verify(c => c.GetTransferInfoAsync(It.IsAny<CancellationToken>()), Times.Once);
+        var firstBinding = TransferHistoryApi.EndpointBinding(new() { Host = "fixture-a" });
+        var secondBinding = TransferHistoryApi.EndpointBinding(replacement.TorrentClients["one"]);
+        db.TransferSamples.AddRange(
+            new TransferSample { ClientInstance = "one", EndpointBinding = firstBinding, Minute = Now.ToUnixTimeSeconds() / 60 - 1, DownloadRate = 789 },
+            new TransferSample { ClientInstance = "one", Minute = Now.ToUnixTimeSeconds() / 60 - 2, DownloadRate = 999 });
+        await db.SaveChangesAsync();
+        await using var reopened = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        var history = await TransferHistoryApi.QueryAsync(reopened, new Dictionary<string, string> { ["one"] = secondBinding }, "1h", Now.AddMinutes(1));
+        history.Series.Single().Points.Last().DownloadRate.Should().Be(456);
+        history.Series.Single().Points.Where(p => p.Samples > 0).Should().ContainSingle();
+        var originalHistory = await TransferHistoryApi.QueryAsync(reopened, new Dictionary<string, string> { ["one"] = firstBinding }, "1h", Now.AddMinutes(1));
+        originalHistory.Series.Single().Points.Where(p => p.Samples > 0).Select(p => p.DownloadRate).Should().Equal(789, 123);
     }
 
     [Fact]
@@ -268,12 +317,42 @@ public sealed class TransferHistoryTests
             await collector.CollectAsync(default);
         }
 
-        var history = await TransferHistoryApi.QueryAsync(db, ["one"], "24h", Now.AddMinutes(10));
+        var history = await TransferHistoryApi.QueryAsync(db, FixtureBindings("one"), "24h", Now.AddMinutes(10));
         var points = history.Series.Single().Points;
         points[^2].Samples.Should().Be(5);
         points[^2].DownloadRate.Should().Be(42);
         points[^1].Samples.Should().Be(0);
         points[^1].DownloadRate.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task MigrationPreservesUnboundHistoryWithoutAttributingItToCurrentEndpoint()
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        db.Database.EnsureCreated();
+        var minute = Now.ToUnixTimeSeconds() / 60 - 1;
+        db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_transfer_samples");
+        db.Database.ExecuteSqlRaw("""
+            CREATE TABLE torrentarr_transfer_samples (
+                ClientInstance TEXT NOT NULL, Minute INTEGER NOT NULL, DownloadRate INTEGER NOT NULL, UploadRate INTEGER NOT NULL,
+                PRIMARY KEY (ClientInstance, Minute)
+            );
+            """);
+        db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_transfer_samples (rowid, ClientInstance, Minute, DownloadRate, UploadRate) VALUES (123, 'one', {minute}, 999, 0)");
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        var legacy = await db.TransferSamples.AsNoTracking().SingleAsync();
+        legacy.EndpointBinding.Should().BeEmpty();
+        legacy.DownloadRate.Should().Be(999);
+        db.Database.SqlQueryRaw<long>("SELECT rowid AS Value FROM torrentarr_transfer_samples").Single().Should().Be(123);
+        db.TransferSamples.Add(new() { ClientInstance = "one", EndpointBinding = FixtureBinding, Minute = minute, DownloadRate = 42 });
+        await db.SaveChangesAsync();
+        (await db.TransferSamples.CountAsync()).Should().Be(2);
+        var result = await TransferHistoryApi.QueryAsync(db, FixtureBindings("one"), "1h", Now);
+        result.Series.Single().Points.Last().DownloadRate.Should().Be(42);
+        result.Series.Single().Points.Last().Samples.Should().Be(1);
     }
 
     [Fact]

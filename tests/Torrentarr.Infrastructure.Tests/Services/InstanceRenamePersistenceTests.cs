@@ -114,7 +114,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
     {
         if (changeEndpoint) _after.QBitInstances["qBit-after"].Host = "replacement";
         _db.TransferSamples.AddRange(
-            new TransferSample { ClientInstance = "qBit-before", Minute = 60, DownloadRate = 10, UploadRate = 20 },
+            new TransferSample { ClientInstance = "qBit-before", EndpointBinding = TransferHistoryApi.EndpointBinding(_before.GetTorrentClient("qBit-before")!), Minute = 60, DownloadRate = 10, UploadRate = 20 },
             new TransferSample { ClientInstance = "other", Minute = 60, DownloadRate = 30, UploadRate = 40 });
         await _db.SaveChangesAsync();
         if (interruptPublication)
@@ -129,6 +129,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         var moved = rows.Single(row => row.ClientInstance != "other");
         moved.ClientInstance.Should().Be(changeEndpoint ? "qBit-before" : "qBit-after");
         moved.Minute.Should().Be(60);
+        moved.EndpointBinding.Should().Be(TransferHistoryApi.EndpointBinding(_before.GetTorrentClient("qBit-before")!));
         moved.DownloadRate.Should().Be(10);
         moved.UploadRate.Should().Be(20);
         rows.Single(row => row.ClientInstance == "other").DownloadRate.Should().Be(30);

@@ -22,7 +22,6 @@ public class MediaValidationService : IMediaValidationService
     private readonly IOperationalIssueReporter? _issues;
     private readonly string _ffprobePath;
     private readonly string _ffprobeVersionPath;
-    private readonly HashSet<string> _probedFiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _mediaExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm",
@@ -73,13 +72,6 @@ public class MediaValidationService : IMediaValidationService
             return result;
         }
 
-        if (_probedFiles.Contains(filePath))
-        {
-            result.IsValid = true;
-            _logger.LogTrace("File already probed: {File}", filePath);
-            return result;
-        }
-
         if (filePath.EndsWith(".!qB", StringComparison.OrdinalIgnoreCase))
         {
             result.IsValid = false;
@@ -127,7 +119,6 @@ public class MediaValidationService : IMediaValidationService
 
             if (_issues != null) await _issues.ResolveAsync(ProbeIssue, cancellationToken);
             if (_issues != null) await _issues.ResolveAsync(FileIssue(filePath), cancellationToken);
-            _probedFiles.Add(filePath);
             _logger.LogTrace("Validated media file: {File} (Format: {Format}, Duration: {Duration})",
                 filePath, result.Format, result.Duration);
         }

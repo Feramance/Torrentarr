@@ -178,6 +178,40 @@ public class ArrThumbnailServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task CacheActivityRetiresOnlyOldUnusedOwnedArtworkAndAbandonedWrites()
+    {
+        await using var db = CreateDb();
+        db.Movies.Add(new() { EntryId = 18, ArrId = 42, ArrInstance = "radarr", Title = "Fixture" });
+        await db.SaveChangesAsync();
+        var cache = Path.Combine(_root, "cache", "thumbnails");
+        Directory.CreateDirectory(cache);
+        var old = DateTime.UtcNow.AddDays(-40);
+        string Fixture(string file, DateTime write, DateTime access)
+        {
+            var path = Path.Combine(cache, file);
+            File.WriteAllBytes(path, FakeJpegBytes());
+            File.SetLastWriteTimeUtc(path, write);
+            File.SetLastAccessTimeUtc(path, access);
+            return path;
+        }
+        var abandoned = Fixture(new string('a', 40) + ".bin", old, old);
+        var recentlyViewed = Fixture(new string('b', 40) + ".bin", old, DateTime.UtcNow);
+        var unfinished = Fixture(new string('c', 40) + ".bin." + new string('d', 32) + ".tmp", old, old);
+        var activeWrite = Fixture(new string('e', 40) + ".bin." + new string('f', 32) + ".tmp", DateTime.UtcNow, DateTime.UtcNow);
+        var foreign = Fixture("unrelated.bin", old, old);
+        var current = Fixture(Sha256Hex(ArrThumbnailService.CacheKey("radarr", "http://radarr.local:7878", 42, 0, "Fixture"))[..40] + ".bin", old, old);
+        var service = new ArrThumbnailService(db, LoadConfig(), CreateFactory(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)));
+        (await service.GetThumbnailAsync("radarr", "radarr", 18))!.Value.Bytes.Should().Equal(FakeJpegBytes());
+        File.Exists(abandoned).Should().BeFalse();
+        File.Exists(unfinished).Should().BeFalse();
+        File.Exists(recentlyViewed).Should().BeTrue();
+        File.Exists(activeWrite).Should().BeTrue();
+        File.Exists(foreign).Should().BeTrue();
+        File.Exists(current).Should().BeTrue();
+        File.GetLastAccessTimeUtc(current).Should().BeAfter(DateTime.UtcNow.AddDays(-1));
+    }
+
+    [Fact]
     public async Task GetThumbnailAsync_ReturnsNullForUnknownCategory()
     {
         await using var db = CreateDb();

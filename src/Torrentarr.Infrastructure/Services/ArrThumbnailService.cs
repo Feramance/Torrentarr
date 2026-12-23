@@ -17,6 +17,10 @@ public class ArrThumbnailService
 {
     private const int MaxBytes = 5 * 1024 * 1024;
     private static readonly TimeSpan CacheLifetime = TimeSpan.FromDays(1);
+    private static readonly TimeSpan UnusedArtworkLifetime = TimeSpan.FromDays(30);
+    private static readonly object CachePruneGate = new();
+    private static string? _lastPruneDirectory;
+    private static DateTime _nextPruneAt;
     private readonly TorrentarrDbContext _db;
     private readonly TorrentarrConfig _config;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -51,6 +55,7 @@ public class ArrThumbnailService
         var arrId = media.ArrId;
         var cacheKey = CacheKey(arrType, instance.Value.URI, media.ArrId, media.CatalogId, media.Title);
         var cachePath = Path.Combine(_cacheDir, Sha256Hex(cacheKey)[..40] + ".bin");
+        PruneCacheIfDue(cachePath);
         (byte[] Bytes, string ContentType, string ETag)? cached = null;
         try
         {
@@ -61,7 +66,17 @@ public class ArrThumbnailService
                 if (bytes.Length <= MaxBytes && mime != "application/octet-stream")
                 {
                     cached = (bytes, mime, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
-                    var age = DateTime.UtcNow - info.LastWriteTimeUtc;
+                    var now = DateTime.UtcNow;
+                    var age = now - info.LastWriteTimeUtc;
+                    // Keep the last successful image available during an ordinary outage,
+                    // without changing its refresh age.
+                    try
+                    {
+                        if (now - info.LastAccessTimeUtc >= CacheLifetime)
+                            File.SetLastAccessTimeUtc(cachePath, now);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    { _logger?.LogDebug("Artwork access time unavailable ({ErrorType})", ex.GetType().Name); }
                     if (age >= TimeSpan.Zero && age < CacheLifetime) return cached;
                 }
             }
@@ -108,6 +123,43 @@ public class ArrThumbnailService
 
         _logger?.LogDebug("Artwork unavailable for {Instance}, entry {EntryId}: {Evidence}", instance.Key, entryId, failureEvidence);
         return cached;
+    }
+
+    private void PruneCacheIfDue(string currentPath)
+    {
+        var now = DateTime.UtcNow;
+        lock (CachePruneGate)
+        {
+            if (_lastPruneDirectory == _cacheDir && now < _nextPruneAt) return;
+            _lastPruneDirectory = _cacheDir;
+            _nextPruneAt = now + CacheLifetime;
+        }
+        try
+        {
+            if (!Directory.Exists(_cacheDir)) return;
+            foreach (var path in Directory.EnumerateFiles(_cacheDir))
+            {
+                if (path == currentPath) continue;
+                var name = Path.GetFileName(path);
+                var parts = name.Split('.');
+                if (parts.Length < 2 || parts[0].Length != 40 || !parts[0].All(Uri.IsHexDigit) || parts[1] != "bin")
+                    continue;
+                var isTemporary = parts.Length == 4 && parts[2].Length == 32 && parts[2].All(Uri.IsHexDigit) && parts[3] == "tmp";
+                if (parts.Length != 2 && !isTemporary) continue;
+                try
+                {
+                    var info = new FileInfo(path);
+                    if (!info.Exists || info.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue;
+                    var lifetime = isTemporary ? CacheLifetime : UnusedArtworkLifetime;
+                    if (now - info.LastWriteTimeUtc >= lifetime && now - info.LastAccessTimeUtc >= lifetime)
+                        info.Delete();
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                { _logger?.LogDebug("Artwork cache entry cleanup unavailable ({ErrorType})", ex.GetType().Name); }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { _logger?.LogDebug("Artwork cache cleanup unavailable ({ErrorType})", ex.GetType().Name); }
     }
 
     private async Task CacheImageAsync(string path, byte[] bytes, CancellationToken ct)

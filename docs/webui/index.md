@@ -171,6 +171,8 @@ Tail and search logs in real-time directly from your browser.
 
 Browse and manage your media libraries directly from Torrentarr.
 
+Poster artwork is refreshed after 24 hours, with cached images available during ordinary upstream outages. On cache activity, unused artwork older than 30 days and abandoned temporary writes older than one day are pruned; recently viewed images are retained.
+
 #### Radarr View
 
 **Features:**
