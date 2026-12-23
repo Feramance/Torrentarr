@@ -11,24 +11,34 @@ on:
     - README.md
     - .github/workflows/dockerhub-description.yml
   workflow_dispatch:
+  schedule:
+  - cron: 30 6 * * 1
+
+concurrency:
+  group: dockerhub-description
+  cancel-in-progress: true
 
 jobs:
   publish-descriptions:
     name: Update Docker Hub metadata
-    runs-on: ubuntu-latest
+    environment: release-publish
+    if: github.ref == 'refs/heads/master' && (github.repository == 'Feramance/Torrentarr' || vars.DOCKERHUB_IMAGE != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
     - name: Check out repository
-      uses: actions/checkout@v7
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
         fetch-depth: 0
+        persist-credentials: false
 
     - name: Update Docker Hub description
-      uses: peter-evans/dockerhub-description@v5
+      uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5
       with:
         username: ${{ secrets.DOCKERHUB_USERNAME }}
         password: ${{ secrets.DOCKERHUB_TOKEN }}
-        repository: feramance/torrentarr
+        repository: ${{ vars.DOCKERHUB_IMAGE || 'feramance/torrentarr' }}
         short-description: ${{ github.event.repository.description }}
         enable-url-completion: true

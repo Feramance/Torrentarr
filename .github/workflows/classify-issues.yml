@@ -2,7 +2,7 @@ name: Classify Issues
 
 on:
   issues:
-    types: [opened, reopened, edited, labeled, unlabeled]
+    types: [opened, reopened, closed, edited, labeled, unlabeled]
   issue_comment:
     types: [created, edited, deleted]
   workflow_dispatch:
@@ -18,19 +18,21 @@ permissions:
 
 concurrency:
   group: classify-${{ github.repository }}-issue-${{ github.event.issue.number || inputs.issue_number }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   classify:
     if: >-
-      github.event_name != 'issue_comment' ||
-      (!github.event.issue.pull_request && github.event.comment.user.type != 'Bot')
-    runs-on: ubuntu-latest
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/master') &&
+      (github.event_name != 'issue_comment' ||
+       (!github.event.issue.pull_request && github.event.comment.user.type != 'Bot'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
     - name: Check out trusted default branch
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
-        ref: master
+        ref: ${{ github.sha }}
         persist-credentials: false
     - name: Set up Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0

@@ -6,21 +6,21 @@ namespace Torrentarr.Host.Tests;
 public class PreCommitAutofixWorkflowTests
 {
     [Fact]
-    public void Workflow_RunsForBranchesOnly()
+    public void Workflow_IsCalledByRequiredCi()
     {
-        var workflow = GetWorkflowText();
-
-        workflow.Should().Contain("  push:\n    branches:\n    - '**'");
-        workflow.Should().Contain("if: github.event.deleted == false && startsWith(github.ref, 'refs/heads/')");
-        workflow.Should().NotContain("tags-ignore");
+        GetWorkflowText().Should().Contain("workflow_call:");
+        var build = GetRepositoryFileText(Path.Combine(".github", "workflows", "build.yml"));
+        build.Should().Contain("uses: ./.github/workflows/pre-commit.yml");
+        build.Should().Contain("name: CI gate");
     }
 
     [Fact]
-    public void Workflow_DoesNotRunForDeletedBranchPushes()
+    public void Workflow_FormatsAndUploadsPatchOnFailure()
     {
         var workflow = GetWorkflowText();
-
-        workflow.Should().Contain("github.event.deleted == false");
+        workflow.Should().Contain("pre-commit run --all-files");
+        workflow.Should().Contain("if: failure()");
+        workflow.Should().Contain("git diff --binary --full-index --no-ext-diff > pre-commit.patch");
     }
 
     [Fact]
@@ -47,7 +47,7 @@ public class PreCommitAutofixWorkflowTests
     }
 
     private static string GetWorkflowText()
-        => GetRepositoryFileText(Path.Combine(".github", "workflows", "pre-commit-autofix.yml"));
+        => GetRepositoryFileText(Path.Combine(".github", "workflows", "pre-commit.yml"));
 
     private static string GetRepositoryFileText(string relativePath)
     {

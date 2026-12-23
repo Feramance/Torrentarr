@@ -9,6 +9,10 @@ updates:
   directory: /
   schedule:
     interval: weekly
+  groups:
+    dotnet-servicing:
+      patterns: [Microsoft.*, System.Text.Json]
+      update-types: [minor, patch]
   # App targets .NET 10; keep the platform packages on its servicing line.
   ignore:
   - dependency-name: Microsoft.AspNetCore.*
@@ -30,6 +34,10 @@ updates:
   directory: /webui
   schedule:
     interval: weekly
+  groups:
+    frontend:
+      patterns: ['*']
+      update-types: [minor, patch]
 
 - package-ecosystem: docker
   directory: /
@@ -38,3 +46,12 @@ updates:
   ignore:
   - dependency-name: dotnet/*
     versions: ['>= 11.0']
+
+- package-ecosystem: pip
+  directory: /
+  schedule:
+    interval: weekly
+  groups:
+    documentation:
+      patterns: ['*']
+      update-types: [minor, patch]

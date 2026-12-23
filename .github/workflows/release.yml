@@ -2,93 +2,97 @@ name: Create a Release
 
 on:
   push:
-    branches:
-    - master
+    branches: [master]
   workflow_dispatch:
     inputs:
       release_type:
         description: SemVer segment to bump
         type: choice
         default: patch
-        options:
-        - patch
-        - minor
-        - major
-        - build
+        options: [patch, minor, major, build]
+      source_sha:
+        description: Verified source commit (defaults to dispatch revision)
+        type: string
+        required: false
 
 defaults:
   run:
     shell: bash
 
 permissions:
-  actions: write
-  pull-requests: write
-  contents: write
-  packages: write
+  contents: read
 
-env:
-  PROJECT_NAME: Torrentarr
+concurrency:
+  group: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message || '', '[patch]') || startsWith(github.event.head_commit.message || '', '[minor]') || startsWith(github.event.head_commit.message || '', '[major]') || startsWith(github.event.head_commit.message || '', '[build]')) && 'release' || format('release-ineligible-{0}', github.run_id) }}
+  cancel-in-progress: false
+  queue: max
 
 jobs:
   prepare_release:
     name: Prepare release metadata
-    runs-on: ubuntu-latest
+    environment: release-automation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
     if: >-
-      github.event_name == 'workflow_dispatch' ||
+      github.ref == 'refs/heads/master' &&
+      (github.event_name == 'workflow_dispatch' ||
       startsWith(github.event.head_commit.message || '', '[patch]') ||
       startsWith(github.event.head_commit.message || '', '[minor]') ||
       startsWith(github.event.head_commit.message || '', '[major]') ||
-      startsWith(github.event.head_commit.message || '', '[build]')
+      startsWith(github.event.head_commit.message || '', '[build]'))
     outputs:
       release_type: ${{ steps.release_type.outputs.value }}
       new_version: ${{ steps.version.outputs.value }}
       release_hash: ${{ steps.release_hash.outputs.value }}
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v7
+    - name: Checkout requested revision
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
         fetch-depth: 0
-        ref: master
-        token: ${{ github.token }}
+        ref: ${{ github.sha }}
+        token: ${{ secrets.PAT }}
     - name: Determine release type
       id: release_type
       env:
         EVENT_NAME: ${{ github.event_name }}
         COMMIT_MESSAGE: ${{ github.event.head_commit.message || '' }}
-        INPUT_RELEASE_TYPE: ${{ github.event.inputs.release_type || '' }}
+        INPUT_RELEASE_TYPE: ${{ inputs.release_type || '' }}
+        REQUESTED_SHA: ${{ inputs.source_sha || github.sha }}
       run: |
-        if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+        test "$REQUESTED_SHA" = "$GITHUB_SHA"
+        if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
           type="${INPUT_RELEASE_TYPE:-patch}"
-          echo "value=${type}" >> "${GITHUB_OUTPUT}"
-          exit 0
+        else
+          case "$COMMIT_MESSAGE" in
+            '[patch]'*) type=patch ;;
+            '[minor]'*) type=minor ;;
+            '[major]'*) type=major ;;
+            '[build]'*) type=build ;;
+            *) exit 1 ;;
+          esac
         fi
-
-        case "${COMMIT_MESSAGE}" in
-          "[patch]"*)
-            type="patch"
-            ;;
-          "[minor]"*)
-            type="minor"
-            ;;
-          "[major]"*)
-            type="major"
-            ;;
-          "[build]"*)
-            type="build"
-            ;;
-          *)
-            echo "Commit message must begin with [patch], [minor], [major], or [build]." >&2
+        case "$type" in patch|minor|major|build) ;; *) exit 1 ;; esac
+        echo "value=$type" >> "$GITHUB_OUTPUT"
+    - name: Require CI for the source revision
+      env:
+        GH_TOKEN: ${{ secrets.PAT }}
+      run: |
+        test -n "$GH_TOKEN"
+        pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "automation/release-$GITHUB_RUN_ID-version" --base master --state all --json state --jq '.[0].state // empty')
+        if [[ "$pr" != MERGED ]]; then
+          bash scripts/wait-ci-gate.sh "$GITHUB_SHA"
+          current=$(sed -n 's/^current_version = //p' .bumpversion.cfg)
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases")
+          latest=$(jq -sc '[.[][] | select(.draft == false and .published_at != null)] | max_by(.published_at) | .tag_name // ""' <<< "$releases")
+          if [[ -n "$latest" && "$latest" != "v$current" ]]; then
+            echo "An earlier version bump is unpublished; resume its release run before starting a new one." >&2
             exit 1
-            ;;
-        esac
-
-        echo "value=${type}" >> "${GITHUB_OUTPUT}"
-    - name: Set up Python
-      uses: actions/setup-python@v7.1.0
+          fi
+        fi
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.12'
-    - name: Install bump2version
-      run: python -m pip install --upgrade pip bump2version
+    - run: python -m pip install bump2version==1.0.1
     - name: Bump project version
       env:
         RELEASE_TYPE: ${{ steps.release_type.outputs.value }}
@@ -96,17 +100,12 @@ jobs:
     - name: Update all version fields
       run: |
         VERSION=$(grep -oP '<Version>\K[^<]+' Directory.Build.props)
-        BASE="${VERSION%%-*}"
-        BUILD="${VERSION#*-}"
-        if [ "${BUILD}" = "${VERSION}" ]; then BUILD=0; fi
-        FILE_VERSION="${BASE}.${BUILD}"
+        FILE_VERSION="${VERSION//-/.}"
         sed -i "s|<FileVersion>[^<]*</FileVersion>|<FileVersion>${FILE_VERSION}</FileVersion>|" Directory.Build.props
         sed -i "s|<AssemblyVersion>[^<]*</AssemblyVersion>|<AssemblyVersion>${FILE_VERSION}</AssemblyVersion>|" Directory.Build.props
-        echo "Updated Version=${VERSION} FileVersion/AssemblyVersion=${FILE_VERSION}"
-    - name: Set up .NET
-      uses: actions/setup-dotnet@v6.1.0
+    - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
       with:
-        global-json-file: global.json
+        global-json-file: .github/dotnet-sdk.json
     - name: Synchronize config schema artifacts
       run: |
         dotnet run --project tools/Torrentarr.ConfigSchemaGenerator/Torrentarr.ConfigSchemaGenerator.csproj
@@ -114,510 +113,236 @@ jobs:
     - name: Capture new version
       id: version
       run: |
-        VERSION=$(grep -oP '<Version>\K[^<]+' Directory.Build.props)
-        echo "value=${VERSION}" >> "${GITHUB_OUTPUT}"
-        echo "New version: ${VERSION}"
+        version=$(sed -n 's/^current_version = //p' .bumpversion.cfg)
+        echo "value=$version" >> "$GITHUB_OUTPUT"
     - name: Merge version bump through classification gate
       id: release_hash
       env:
-        GH_TOKEN: ${{ github.token }}
+        GH_TOKEN: ${{ secrets.PAT }}
         VERSION: ${{ steps.version.outputs.value }}
-      run: |
-        set -euo pipefail
-
-        BRANCH="automation/release-v${VERSION}-version-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-        TITLE="chore: bump version to v${VERSION}"
-
-        git config user.name "${GITHUB_ACTOR}"
-        git config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
-        git checkout -B "${BRANCH}"
-        git add .bumpversion.cfg Directory.Build.props Dockerfile docs/index.md src/Torrentarr.Core/Configuration/ConfigurationLoader.cs config.example.toml docs/configuration/config-file.md docs/configuration/maintenance-controls.md webui/src/config/configFields.generated.ts
-        git commit -m "[skip ci] Bump version to v${VERSION}"
-        git push origin "${BRANCH}"
-
-        PR_NUMBER=$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "${BRANCH}" --base master --state open --json number --jq '.[0].number // empty')
-        if [ -z "${PR_NUMBER}" ]; then
-          PR_URL=$(gh pr create \
-            --repo "${GITHUB_REPOSITORY}" \
-            --base master \
-            --head "${BRANCH}" \
-            --title "${TITLE}" \
-            --body "Automated release version bump for v${VERSION}. This PR is created so protected-branch classification can run before the release commit reaches master.")
-          PR_NUMBER="${PR_URL##*/}"
-        fi
-
-        gh workflow run classify-prs.yml \
-          --repo "${GITHUB_REPOSITORY}" \
-          -f "pr_number=${PR_NUMBER}"
-
-        merged=false
-        for attempt in $(seq 1 120); do
-          if gh pr merge "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --squash --delete-branch; then
-            merged=true
-            break
-          fi
-          echo "PR #${PR_NUMBER} is still waiting for required checks; retrying..."
-          sleep 5
-        done
-
-        if [ "${merged}" != "true" ]; then
-          echo "Timed out waiting for release version PR #${PR_NUMBER} to pass required checks." >&2
-          exit 1
-        fi
-
-        HASH=$(gh pr view "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --json mergeCommit --jq '.mergeCommit.oid')
-        if [[ ! "${HASH}" =~ ^[0-9a-f]{40}$ ]]; then
-          echo "Could not resolve the merged release commit." >&2
-          exit 1
-        fi
-        echo "value=${HASH}" >> "${GITHUB_OUTPUT}"
-        echo "Release hash: ${HASH}"
+      run: bash scripts/merge-release-pr.sh version "$VERSION" "$GITHUB_SHA"
 
   create_release:
-    name: Create GitHub release draft
-    runs-on: ubuntu-latest
-    needs:
-    - prepare_release
-    if: needs.prepare_release.result == 'success'
+    name: Create or recover GitHub release draft
+    needs: prepare_release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-    - uses: actions/checkout@v7
-      with:
-        fetch-depth: 0
-        ref: ${{ needs.prepare_release.outputs.release_hash }}
-        token: ${{ github.token }}
-    - name: Check if release exists
-      id: check_release
+    - name: Ensure draft targets the prepared commit
       env:
         GH_TOKEN: ${{ github.token }}
+        TAG: v${{ needs.prepare_release.outputs.new_version }}
+        REVISION: ${{ needs.prepare_release.outputs.release_hash }}
       run: |
-        TAG="v${{ needs.prepare_release.outputs.new_version }}"
-        if gh release view "${TAG}" --repo ${{ github.repository }} >/dev/null 2>&1; then
-          echo "exists=true" >> "${GITHUB_OUTPUT}"
-          echo "Release ${TAG} already exists, will not create duplicate"
+        releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases")
+        existing=$(jq -sc --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | first // empty' <<< "$releases")
+        if [[ -n "$existing" ]]; then
+          jq -e --arg revision "$REVISION" '.target_commitish == $revision' <<< "$existing"
         else
-          echo "exists=false" >> "${GITHUB_OUTPUT}"
-          echo "Release ${TAG} does not exist, will create"
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$REVISION" --title "$TAG" --notes '' --draft
         fi
-    - name: Create draft release
-      if: steps.check_release.outputs.exists != 'true'
-      uses: softprops/action-gh-release@v3
-      with:
-        token: ${{ github.token }}
-        target_commitish: ${{ needs.prepare_release.outputs.release_hash }}
-        tag_name: v${{ needs.prepare_release.outputs.new_version }}
-        name: v${{ needs.prepare_release.outputs.new_version }}
-        draft: true
-        prerelease: false
-        make_latest: false
 
   build_binaries:
-    name: Build and attach binaries
-    runs-on: ubuntu-latest
-    needs:
-    - prepare_release
-    - create_release
-    if: needs.prepare_release.result == 'success'
-    steps:
-    - uses: actions/checkout@v7
-      with:
-        fetch-depth: 0
-        ref: ${{ needs.prepare_release.outputs.release_hash }}
-    - name: Set .NET version from repo
-      id: dotnet_version
-      run: |
-        DOTNET_VERSION=$(bash scripts/ensure-global-json.sh "${{ github.workspace }}")
-        echo "DOTNET_SDK_VERSION=$DOTNET_VERSION" >> $GITHUB_ENV
-    - name: Setup Node.js
-      uses: actions/setup-node@v7
-      with:
-        node-version: 22.22.2
-        cache: npm
-        cache-dependency-path: webui/package-lock.json
-    - name: Install webui dependencies
-      working-directory: webui
-      run: npm ci
-    - name: Build webui (production)
-      working-directory: webui
-      run: npm run build
-    - name: Setup .NET
-      uses: actions/setup-dotnet@v6.1.0
-      with:
-        dotnet-version: ${{ env.DOTNET_SDK_VERSION }}.x
-    - name: Publish binaries (all RIDs)
-      run: |
-        mkdir -p release
-        for rid in linux-x64 linux-arm64 win-x64 osx-x64 osx-arm64; do
-          dotnet publish src/Torrentarr.Host/Torrentarr.Host.csproj \
-            -c Release \
-            -r "$rid" \
-            --self-contained true \
-            -p:PublishSingleFile=true \
-            -p:TorrentarrReleaseBuild=true \
-            -p:IncludeNativeLibrariesForSelfExtract=true \
-            -p:DebugType=embedded \
-            -p:DebugSymbols=false \
-            -p:CopyOutputSymbolsToPublishDirectory=false \
-            -p:IsTransformWebConfigDisabled=true \
-            -p:StaticWebAssetsEnabled=false \
-            -o "./dist/$rid/host"
-          dotnet publish src/Torrentarr.Workers/Torrentarr.Workers.csproj \
-            -c Release \
-            -r "$rid" \
-            --self-contained true \
-            -p:PublishSingleFile=true \
-            -p:TorrentarrReleaseBuild=true \
-            -p:IncludeNativeLibrariesForSelfExtract=true \
-            -p:DebugType=embedded \
-            -p:DebugSymbols=false \
-            -p:CopyOutputSymbolsToPublishDirectory=false \
-            -p:IsTransformWebConfigDisabled=true \
-            -p:StaticWebAssetsEnabled=false \
-            -o "./dist/$rid/worker"
-        done
-        for rid in linux-x64 linux-arm64 win-x64 osx-x64 osx-arm64; do
-          for component in host worker; do
-            file_count=$(find "dist/$rid/$component" -mindepth 1 -maxdepth 1 -type f | wc -l)
-            if [ "$file_count" -ne 1 ]; then
-              echo "Expected exactly one $component file for $rid, found $file_count" >&2
-              find "dist/$rid/$component" -mindepth 1 -maxdepth 1 -print >&2
-              exit 1
-            fi
-          done
-          if [ ! -f "dist/$rid/host/Torrentarr.Host" ] && [ ! -f "dist/$rid/host/Torrentarr.Host.exe" ]; then
-            echo "Host binary missing for $rid" >&2
-            exit 1
-          fi
-        done
-        for rid in linux-x64 linux-arm64 win-x64 osx-x64 osx-arm64; do
-          case "$rid" in
-            linux-x64) host_name=linux-x64; worker_name=linux-x64 ;;
-            linux-arm64) host_name=linux-arm64; worker_name=linux-arm64 ;;
-            win-x64) host_name=windows-x64.exe; worker_name=windows-x64.exe ;;
-            osx-x64) host_name=macos-x64; worker_name=osx-x64 ;;
-            osx-arm64) host_name=macos-arm64; worker_name=osx-arm64 ;;
-          esac
-          host_source="dist/$rid/host/Torrentarr.Host"
-          worker_source="dist/$rid/worker/Torrentarr.Workers"
-          [ "$rid" = win-x64 ] && host_source+=".exe" && worker_source+=".exe"
-          cp "$host_source" "release/torrentarr-$host_name"
-          cp "$worker_source" "release/torrentarr-workers-$worker_name"
-        done
-    - name: Smoke-test Linux standalone binary
-      run: bash scripts/smoke-standalone.sh release/torrentarr-linux-x64 6969 release/torrentarr-workers-linux-x64
-    - name: Upload binaries to release
-      uses: softprops/action-gh-release@v3
-      with:
-        token: ${{ github.token }}
-        target_commitish: ${{ needs.prepare_release.outputs.release_hash }}
-        tag_name: v${{ needs.prepare_release.outputs.new_version }}
-        files: |
-          release/torrentarr-linux-x64
-          release/torrentarr-linux-arm64
-          release/torrentarr-windows-x64.exe
-          release/torrentarr-macos-x64
-          release/torrentarr-macos-arm64
-          release/torrentarr-workers-linux-x64
-          release/torrentarr-workers-linux-arm64
-          release/torrentarr-workers-windows-x64.exe
-          release/torrentarr-workers-osx-x64
-          release/torrentarr-workers-osx-arm64
+    needs: [prepare_release, create_release]
+    uses: ./.github/workflows/native-build.yml
+    with:
+      revision: ${{ needs.prepare_release.outputs.release_hash }}
+      release_build: true
 
-  build_and_push_docker:
-    name: Build and push Docker images
-    runs-on: ubuntu-latest
-    needs:
-    - prepare_release
-    - create_release
-    if: needs.prepare_release.result == 'success'
-    env:
-      VERSION: ${{ needs.prepare_release.outputs.new_version }}
-      RELEASE_TYPE: ${{ needs.prepare_release.outputs.release_type }}
+  build_docker:
+    needs: [prepare_release, create_release]
+    uses: ./.github/workflows/docker-test.yml
+    with:
+      revision: ${{ needs.prepare_release.outputs.release_hash }}
+      version: ${{ needs.prepare_release.outputs.new_version }}
+      upload_images: true
+
+  docker_candidate:
+    needs: [prepare_release, build_docker]
+    uses: ./.github/workflows/docker-candidate.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      revision: ${{ needs.prepare_release.outputs.release_hash }}
+      dockerhub: true
+      stable_candidate: true
+      version: ${{ needs.prepare_release.outputs.new_version }}
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  attach_binaries:
+    name: Verify and attach tested binaries
+    needs: [prepare_release, build_binaries]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-    - id: repo
-      uses: ASzc/change-string-case-action@v8
+    - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
       with:
-        string: ${{ github.repository }}
-    - uses: actions/checkout@v7
+        pattern: release-*
+        merge-multiple: true
+        path: release
+    - name: Create release checksums
+      env:
+        REVISION: ${{ needs.prepare_release.outputs.release_hash }}
+        VERSION: ${{ needs.prepare_release.outputs.new_version }}
+      run: |
+        cd release
+        test "$(find . -maxdepth 1 -type f | wc -l)" -eq 10
+        for host in linux-x64 linux-arm64 windows-x64.exe macos-x64 macos-arm64; do test -s "torrentarr-$host"; done
+        for worker in linux-x64 linux-arm64 windows-x64.exe osx-x64 osx-arm64; do test -s "torrentarr-workers-$worker"; done
+        sha256sum torrentarr-* > SHA256SUMS
+        checksums_digest=$(sha256sum SHA256SUMS | cut -d ' ' -f1)
+        jq -n --arg version "$VERSION" --arg revision "$REVISION" --arg checksums "$checksums_digest" '{version:$version,source_revision:$revision,checksums_sha256:$checksums}' > RELEASE.json
+    - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
       with:
-        fetch-depth: 0
+        subject-path: release/*
+    - name: Upload to draft and verify downloaded assets
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: v${{ needs.prepare_release.outputs.new_version }}
+        REVISION: ${{ needs.prepare_release.outputs.release_hash }}
+      run: |
+        metadata=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish)
+        jq -e --arg revision "$REVISION" '.targetCommitish == $revision' <<< "$metadata"
+        if [[ "$(jq -r .isDraft <<< "$metadata")" == true ]]; then
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" release/* --clobber
+        fi
+        mkdir -p verified
+        gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern 'torrentarr-*' --pattern SHA256SUMS --pattern RELEASE.json --dir verified
+        cd verified
+        test "$(find . -maxdepth 1 -type f | wc -l)" -eq 12
+        test "$(wc -l < SHA256SUMS)" -eq 10
+        checksums_digest=$(sha256sum SHA256SUMS | cut -d ' ' -f1)
+        jq -e --arg revision "$REVISION" --arg version "${TAG#v}" --arg checksums "$checksums_digest" '.source_revision == $revision and .version == $version and .checksums_sha256 == $checksums' RELEASE.json
+        sha256sum --strict -c SHA256SUMS
+
+  changelog:
+    name: Generate and merge complete release notes
+    environment: release-automation
+    needs: [prepare_release, attach_binaries, docker_candidate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    outputs:
+      changelog_hash: ${{ steps.merge.outputs.value }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
         ref: ${{ needs.prepare_release.outputs.release_hash }}
-    - uses: docker/setup-qemu-action@v4
-    - uses: docker/setup-buildx-action@v4
-    - name: Login to Docker Hub
-      uses: docker/login-action@v4
+        fetch-depth: 0
+        token: ${{ secrets.PAT }}
+    - name: Generate changelog entry
+      env:
+        VERSION: ${{ needs.prepare_release.outputs.new_version }}
+      run: python3 scripts/generate-release-changelog.py
+    - name: Merge changelog through classification gate
+      id: merge
+      env:
+        GH_TOKEN: ${{ secrets.PAT }}
+        VERSION: ${{ needs.prepare_release.outputs.new_version }}
+        REVISION: ${{ needs.prepare_release.outputs.release_hash }}
+      run: bash scripts/merge-release-pr.sh changelog "$VERSION" "$REVISION"
+
+  publish_release:
+    name: Promote versioned images and publish GitHub release
+    environment: release-publish
+    needs: [prepare_release, attach_binaries, docker_candidate, changelog]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
-        username: ${{ secrets.DOCKERHUB_USERNAME }}
-        password: ${{ secrets.DOCKERHUB_TOKEN }}
-    - name: Login to GitHub Container Registry
-      uses: docker/login-action@v4
+        ref: ${{ needs.changelog.outputs.changelog_hash }}
+        persist-credentials: false
+    - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+    - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
       with:
         registry: ghcr.io
         username: ${{ github.actor }}
         password: ${{ github.token }}
-    - name: Extract Docker metadata
-      id: meta
-      uses: docker/metadata-action@v6
+    - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
       with:
-        images: |
-          feramance/torrentarr
-          ghcr.io/${{ steps.repo.outputs.lowercase }}
-        tags: |
-          type=raw,value=latest
-          type=raw,value=stable,enable=${{ env.RELEASE_TYPE != 'build' }}
-          type=raw,value=v${{ env.VERSION }}
-          type=raw,value=${{ env.VERSION }}
-        labels: |
-          org.opencontainers.image.version=${{ env.VERSION }}
-    - name: Build and push Docker images
-      uses: docker/build-push-action@v7
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
+    - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
       with:
-        context: .
-        platforms: linux/amd64,linux/arm64
-        push: true
-        build-args: |
-          VERSION=${{ env.VERSION }}
-        tags: ${{ steps.meta.outputs.tags }}
-        labels: ${{ steps.meta.outputs.labels }}
-        cache-from: type=gha
-        cache-to: type=gha,mode=max
-
-  changelog:
-    name: Generate changelog and release notes
-    runs-on: ubuntu-latest
-    needs:
-    - prepare_release
-    - build_and_push_docker
-    if: needs.prepare_release.result == 'success'
-    steps:
-    - uses: actions/checkout@v7
+        subject-name: ${{ needs.docker_candidate.outputs.ghcr_image }}
+        subject-digest: ${{ needs.docker_candidate.outputs.ghcr_digest }}
+        push-to-registry: true
+    - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
       with:
-        fetch-depth: 0
-        ref: ${{ needs.prepare_release.outputs.release_hash }}
-        token: ${{ github.token }}
-    - name: Set up Python
-      uses: actions/setup-python@v7.1.0
-      with:
-        python-version: '3.12'
-    - name: Generate changelog entry
+        subject-name: docker.io/${{ needs.docker_candidate.outputs.dockerhub_image }}
+        subject-digest: ${{ needs.docker_candidate.outputs.dockerhub_digest }}
+    - name: Publish verified version tags
+      env:
+        VERSION: ${{ needs.prepare_release.outputs.new_version }}
+        GHCR_IMAGE: ${{ needs.docker_candidate.outputs.ghcr_image }}
+        GHCR_DIGEST: ${{ needs.docker_candidate.outputs.ghcr_digest }}
+        DOCKERHUB_IMAGE: ${{ needs.docker_candidate.outputs.dockerhub_image }}
+        DOCKERHUB_DIGEST: ${{ needs.docker_candidate.outputs.dockerhub_digest }}
+      run: |
+        bash scripts/promote-docker-image.sh "$GHCR_IMAGE" "$GHCR_DIGEST" immutable "v$VERSION" "$VERSION"
+        bash scripts/promote-docker-image.sh "$DOCKERHUB_IMAGE" "$DOCKERHUB_DIGEST" immutable "v$VERSION" "$VERSION"
+    - name: Extract release notes from committed changelog
       env:
         VERSION: ${{ needs.prepare_release.outputs.new_version }}
       run: |
-        python3 <<'PYEOF'
+        python3 - <<'PY'
         import os
-        import subprocess
-        import sys
-        from datetime import datetime
         import re
-
-        version = os.environ['VERSION']
-        tag = f"v{version}"
-
-        def categorize_commit(message):
-            msg_lower = message.lower()
-            if any(x in message for x in ['[minor]', '[major]', 'feat:', 'feature:']):
-                return 'Features'
-            if 'Add ' in message or 'Implement ' in message:
-                return 'Features'
-            if any(x in message for x in ['[build]', 'dependabot']):
-                return 'Maintenance'
-            if any(x in message for x in ['[patch]', 'fix:', 'Fix ', 'Fixed ', 'Hotfix']):
-                return 'Bug Fixes'
-            if any(x in msg_lower for x in ['docs:', 'doc:', 'document ']):
-                return 'Documentation'
-            if 'refactor:' in msg_lower or 'Refactor' in message:
-                return 'Refactoring'
-            if any(x in msg_lower for x in ['perf:', 'performance:', 'optimize:']):
-                return 'Performance'
-            if any(x in message for x in ['chore:', 'build:', 'ci:', 'Bump ', 'Update ', 'Merge ']):
-                return 'Maintenance'
-            if message.startswith('Fix '):
-                return 'Bug Fixes'
-            return 'Maintenance'
-
-        prev_tag = ""
-        try:
-            result = subprocess.run(['git', 'describe', '--tags', '--abbrev=0', 'HEAD^'],
-                                    capture_output=True, text=True)
-            if result.returncode == 0:
-                prev_tag = result.stdout.strip()
-        except:
-            pass
-
-        if not prev_tag:
-            result = subprocess.run(['git', 'tag', '--sort=-version:refname'],
-                                    capture_output=True, text=True)
-            if result.returncode == 0:
-                tags = [t.strip() for t in result.stdout.strip().split('\n') if t.strip()]
-                if tag in tags:
-                    idx = tags.index(tag)
-                    if idx + 1 < len(tags):
-                        prev_tag = tags[idx + 1]
-                elif len(tags) > 0:
-                    prev_tag = tags[0]
-
-        if prev_tag:
-            result = subprocess.run(['git', 'log', f'{prev_tag}..HEAD', '--format=%H %s', '--no-merges'],
-                                    capture_output=True, text=True)
-        else:
-            result = subprocess.run(['git', 'log', '-50', '--format=%H %s', '--no-merges'],
-                                    capture_output=True, text=True)
-
-        result.check_returncode()
-        commits = [line for line in result.stdout.strip().split('\n')
-                   if line and '[skip ci]' not in line and '[ci skip]' not in line]
-
-        with open('CHANGELOG.md', 'r') as f:
-            content = f.read()
-
-        date_str = datetime.now().strftime('%Y-%m-%d')
-        header = f"## v{version} ({date_str})\n"
-
-        if header not in content:
-            grouped = {}
-            for commit in commits[:50]:
-                if not commit.strip():
-                    continue
-                try:
-                    hash_val, msg = commit.split(' ', 1)
-                    category = categorize_commit(msg)
-                    if category not in grouped:
-                        grouped[category] = []
-                    grouped[category].append(f"- {msg} ([{hash_val[:7]}](https://github.com/${{ github.repository }}/commit/{hash_val}))")
-                except ValueError:
-                    continue
-
-            entry = header
-            group_order = ['Features', 'Bug Fixes', 'Documentation', 'Refactoring', 'Performance', 'Maintenance']
-            for group in group_order:
-                if group in grouped:
-                    entry += f"\n### {group}\n"
-                    for commit_line in grouped[group]:
-                        entry += f"{commit_line}\n"
-
-            entry += "\n---\n\n"
-
-            changelog_start = content.find("# Changelog\n\n")
-            if changelog_start >= 0:
-                insert_pos = changelog_start + len("# Changelog\n\n")
-                new_content = content[:insert_pos] + entry + content[insert_pos:]
-                with open('CHANGELOG.md', 'w') as f:
-                    f.write(new_content)
-                print(f"Generated changelog for v{version}")
-        PYEOF
-    - name: Merge changelog through classification gate
+        from pathlib import Path
+        version = re.escape(os.environ["VERSION"])
+        content = Path("CHANGELOG.md").read_text(encoding="utf-8")
+        match = re.search(rf"^## v{version} \(\d{{4}}-\d{{2}}-\d{{2}}\)\n(.*?)(?=\n---\n\n|\Z)", content, re.M | re.S)
+        if not match:
+            raise SystemExit("Required changelog entry is missing")
+        Path("release-notes.md").write_text(match.group(1).strip() + "\n", encoding="utf-8")
+        PY
+    - name: Publish release after all required gates
       env:
         GH_TOKEN: ${{ github.token }}
-        VERSION: ${{ needs.prepare_release.outputs.new_version }}
+        TAG: v${{ needs.prepare_release.outputs.new_version }}
+        REVISION: ${{ needs.prepare_release.outputs.release_hash }}
       run: |
-        set -euo pipefail
-
-        if git diff --quiet -- CHANGELOG.md; then
-          echo "No changelog changes to commit."
+        metadata=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish)
+        jq -e --arg revision "$REVISION" '.targetCommitish == $revision' <<< "$metadata"
+        refs=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+        if [[ -n "$refs" ]]; then
+          test "$(awk 'END {print $1}' <<< "$refs")" = "$REVISION"
+        fi
+        if [[ "$(jq -r .isDraft <<< "$metadata")" == true ]]; then
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md --draft=false --latest
+        fi
+        refs=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+        test "$(awk 'END {print $1}' <<< "$refs")" = "$REVISION"
+    - name: Promote release channels
+      env:
+        RELEASE_TYPE: ${{ needs.prepare_release.outputs.release_type }}
+        GH_TOKEN: ${{ github.token }}
+        TAG: v${{ needs.prepare_release.outputs.new_version }}
+        GHCR_IMAGE: ${{ needs.docker_candidate.outputs.ghcr_image }}
+        GHCR_DIGEST: ${{ needs.docker_candidate.outputs.ghcr_digest }}
+        DOCKERHUB_IMAGE: ${{ needs.docker_candidate.outputs.dockerhub_image }}
+        DOCKERHUB_DIGEST: ${{ needs.docker_candidate.outputs.dockerhub_digest }}
+      run: |
+        latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+        if [[ "$latest" != "$TAG" ]]; then
+          echo "Release $TAG has been superseded; leaving current channel tags in place."
           exit 0
         fi
-
-        BRANCH="automation/release-v${VERSION}-changelog-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-        TITLE="chore: update changelog for v${VERSION}"
-
-        git config user.name "${GITHUB_ACTOR}"
-        git config user.email "${GITHUB_ACTOR}@users.noreply.github.com"
-        git checkout -B "${BRANCH}"
-        git add CHANGELOG.md
-        git commit -m "[skip ci] Update changelog for v${VERSION}"
-        git fetch origin master
-        git rebase origin/master
-        git push origin "${BRANCH}"
-
-        PR_NUMBER=$(gh pr list --repo "${GITHUB_REPOSITORY}" --head "${BRANCH}" --base master --state open --json number --jq '.[0].number // empty')
-        if [ -z "${PR_NUMBER}" ]; then
-          PR_URL=$(gh pr create \
-            --repo "${GITHUB_REPOSITORY}" \
-            --base master \
-            --head "${BRANCH}" \
-            --title "${TITLE}" \
-            --body "Automated changelog update for v${VERSION}. This PR is created so protected-branch classification can run before the changelog commit reaches master.")
-          PR_NUMBER="${PR_URL##*/}"
-        fi
-
-        gh workflow run classify-prs.yml \
-          --repo "${GITHUB_REPOSITORY}" \
-          -f "pr_number=${PR_NUMBER}"
-
-        merged=false
-        for attempt in $(seq 1 120); do
-          if gh pr merge "${PR_NUMBER}" --repo "${GITHUB_REPOSITORY}" --squash --delete-branch; then
-            merged=true
-            break
-          fi
-          echo "PR #${PR_NUMBER} is still waiting for required checks; retrying..."
-          sleep 5
-        done
-
-        if [ "${merged}" != "true" ]; then
-          echo "Timed out waiting for changelog PR #${PR_NUMBER} to pass required checks." >&2
-          exit 1
-        fi
-
-  publish_release:
-    name: Publish GitHub release
-    runs-on: ubuntu-latest
-    needs:
-    - prepare_release
-    - changelog
-    - build_binaries
-    if: needs.prepare_release.result == 'success'
-    steps:
-    - uses: actions/checkout@v7
-      with:
-        fetch-depth: 0
-        ref: ${{ needs.prepare_release.outputs.release_hash }}
-        token: ${{ github.token }}
-    - name: Read committed changelog
-      run: |
-        git fetch origin master
-        git show origin/master:CHANGELOG.md > CHANGELOG.md
-    - name: Extract release notes from changelog
-      id: extract_notes
-      env:
-        GH_TOKEN: ${{ github.token }}
-        VERSION: ${{ needs.prepare_release.outputs.new_version }}
-      run: |
-        TAG="v${VERSION}"
-        python3 <<'PYEOF'
-        import os
-        import re
-        import sys
-
-        version = os.environ['VERSION']
-        tag = f"v{version}"
-
-        with open('CHANGELOG.md', 'r') as f:
-            content = f.read()
-
-        pattern = rf'## (v{re.escape(version)}) \((\d{{4}}-\d{{2}}-\d{{2}})\)\n(.*?)(?=\n---\n\n|\Z)'
-        match = re.search(pattern, content, re.DOTALL)
-
-        if match:
-            body = match.group(3).strip()
-            with open('/tmp/release_notes.md', 'w') as f:
-                f.write(body)
-            print(f"Extracted changelog for {tag}")
-        else:
-            with open('/tmp/release_notes.md', 'w') as f:
-                f.write(f"Release {tag}")
-            print(f"No changelog entry found for {tag}")
-        PYEOF
-
-        if [ -f /tmp/release_notes.md ]; then
-          gh release edit "${TAG}" --notes-file /tmp/release_notes.md --repo ${{ github.repository }}
-        fi
-    - name: Publish release
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        TAG="v${{ needs.prepare_release.outputs.new_version }}"
-        gh release edit "${TAG}" --draft=false --latest --repo ${{ github.repository }}
-
-concurrency:
-  group: release
-  cancel-in-progress: false
+        tags=(latest)
+        [[ "$RELEASE_TYPE" == build ]] || tags+=(stable)
+        bash scripts/promote-docker-image.sh "$GHCR_IMAGE" "$GHCR_DIGEST" mutable "${tags[@]}"
+        bash scripts/promote-docker-image.sh "$DOCKERHUB_IMAGE" "$DOCKERHUB_DIGEST" mutable "${tags[@]}"

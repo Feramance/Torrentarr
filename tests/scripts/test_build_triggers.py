@@ -1,41 +1,65 @@
-import fnmatch
 from pathlib import Path
-import re
 import unittest
+import json
+
+import yaml
 
 
-WORKFLOW = Path(__file__).parents[2] / '.github/workflows/build.yml'
+WORKFLOWS = Path(__file__).parents[2] / ".github/workflows"
+
+
+def workflow(name):
+    return yaml.safe_load((WORKFLOWS / name).read_text())
 
 
 class BuildTriggerTests(unittest.TestCase):
-    def test_stacked_prs_run_build_matrix_without_enabling_branch_push_releases(self):
-        workflow = WORKFLOW.read_text()
-        def branches(event):
-            match = re.search(rf'  {event}:\n    branches: \[([^\]]+)\]', workflow)
-            self.assertIsNotNone(match)
-            return [pattern.strip() for pattern in match.group(1).split(',')]
-        pr_branches = branches('pull_request')
-        for target in ['master', 'main', 'develop', 'releases/6.x', 'release/7.1.1-rc', 'codex/operational-issues-safety-fixes']:
-            with self.subTest(target=target):
-                self.assertTrue(any(fnmatch.fnmatchcase(target, pattern) for pattern in pr_branches))
-        self.assertFalse(any(fnmatch.fnmatchcase('codex/qbittorrent-log-fixes', pattern) for pattern in branches('push')))
-        self.assertFalse(any(fnmatch.fnmatchcase('release/7.1.1-rc', pattern) for pattern in branches('push')))
+    def test_all_prs_and_ready_for_review_receive_full_ci(self):
+        build = workflow("build.yml")
+        triggers = build[True]
+        self.assertNotIn("branches", triggers["pull_request"])
+        self.assertIn("ready_for_review", triggers["pull_request"]["types"])
+        self.assertNotIn("paths", triggers["pull_request"])
+        jobs = build["jobs"]
+        self.assertEqual(set(jobs["validation"]["needs"]), {"native", "lint", "documentation", "codeql", "publication", "docker"})
+        self.assertIn("always()", jobs["gate"]["if"])
+        self.assertIn('all(.[]; .result == "success")', jobs["validation"]["steps"][0]["run"])
+        for job in ("native", "lint", "documentation", "codeql"):
+            self.assertEqual(jobs[job]["with"]["revision"], "${{ github.sha }}")
+            self.assertEqual(jobs[job]["if"], "github.event_name != 'push' || !github.event.deleted")
 
-    def test_nightly_waits_for_permission_smoke_on_both_architectures(self):
-        workflow = WORKFLOW.read_text()
-        match = re.search(r'^  docker-nightly:\n(?:^    .*\n)*?^    needs: \[([^\]]+)\]', workflow, re.M)
-        self.assertIsNotNone(match)
-        required = {'build', 'docker-permissions', 'docker-permissions-arm64'}
-        self.assertLessEqual(required, {job.strip() for job in match.group(1).split(',')})
+    def test_native_validation_covers_all_release_targets(self):
+        native = workflow("native-build.yml")["jobs"]
+        matrix = native["native"]["strategy"]["matrix"]["include"]
+        self.assertEqual({row["rid"] for row in matrix}, {"linux-x64", "linux-arm64", "win-x64", "osx-x64", "osx-arm64"})
+        self.assertEqual(native["native"]["needs"], "frontend")
+        self.assertIn("TORRENTARR_PACKAGED_HOST", str(native["native"]["steps"]))
 
-    def test_nightly_and_its_gates_use_the_same_event_revision(self):
-        workflow = WORKFLOW.read_text()
-        jobs = {match.group(1): match.group(2) for match in
-                re.finditer(r'^  ([\w-]+):\n((?:.*\n)*?)(?=^  [\w-]+:\n|\Z)', workflow, re.M)}
-        for job in ['build', 'docker-permissions', 'docker-permissions-arm64', 'docker-nightly']:
-            with self.subTest(job=job):
-                ref = re.search(r'^        ref: (.+)$', jobs[job], re.M).group(1)
-                self.assertRegex(ref, r'github\.sha \}\}$')
-                self.assertNotIn('refs/heads/', ref)
-        self.assertIn("github.event_name == 'workflow_dispatch' && github.ref_name == github.event.repository.default_branch",
-                      jobs['docker-nightly'])
+    def test_docker_publication_follows_successful_gate_and_digest_validation(self):
+        jobs = workflow("build.yml")["jobs"]
+        for job in ("preview-candidate", "nightly-candidate"):
+            self.assertIn("validation" if job == "preview-candidate" else "gate", jobs[job]["needs"])
+            self.assertEqual(jobs[job]["with"]["revision"], "${{ github.sha }}")
+        self.assertEqual(jobs["docker-pr"]["needs"], "preview-candidate")
+        self.assertEqual(jobs["docker-nightly"]["needs"], "nightly-candidate")
+        for job in ("docker-test.yml", "docker-candidate.yml"):
+            self.assertIn("amd64", (WORKFLOWS / job).read_text())
+            self.assertIn("arm64", (WORKFLOWS / job).read_text())
+
+    def test_ci_and_docker_use_the_same_pinned_sdk(self):
+        root = WORKFLOWS.parents[1]
+        version = json.loads((root / ".github/dotnet-sdk.json").read_text())["sdk"]["version"]
+        self.assertIn(f"dotnet/sdk:{version}", (root / "Dockerfile").read_text())
+        for path in WORKFLOWS.glob("*.yml"):
+            content = path.read_text()
+            if "uses: actions/setup-dotnet@" in content:
+                self.assertIn("global-json-file: .github/dotnet-sdk.json", content)
+
+    def test_codeql_fails_on_analysis_errors_and_covers_workflows(self):
+        analyze = workflow("codeql.yml")["jobs"]["analyze"]
+        self.assertEqual({row["language"] for row in analyze["strategy"]["matrix"]["include"]},
+                         {"actions", "python", "csharp", "javascript-typescript"})
+        self.assertFalse(any(step.get("continue-on-error") for step in analyze["steps"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

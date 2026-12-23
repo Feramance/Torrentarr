@@ -1,0 +1,52 @@
+name: Documentation checks
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+      upload_pages:
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  documentation:
+    name: Build documentation and check links
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: ${{ inputs.revision }}
+        fetch-depth: 0
+        persist-credentials: false
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      with:
+        python-version: '3.12'
+        cache: pip
+        cache-dependency-path: requirements.docs.txt
+    - name: Install documentation dependencies
+      run: pip install -r requirements.docs.txt
+    - name: Build documentation
+      run: mkdocs build --strict --verbose
+    - name: Check internal documentation links
+      run: linkchecker site/
+    - name: Check external documentation links
+      if: '!inputs.upload_pages'
+      id: external
+      timeout-minutes: 5
+      continue-on-error: true
+      run: linkchecker site/ --check-extern --timeout=10 --ignore-url="^https://api.github.com" --ignore-url="^https://patreon.com" --ignore-url="^https://www.paypal.me"
+    - name: Summarize external link result
+      if: always() && !inputs.upload_pages
+      run: |
+        echo '## External link check (advisory)' >> "$GITHUB_STEP_SUMMARY"
+        echo 'Result: ${{ steps.external.outcome }}' >> "$GITHUB_STEP_SUMMARY"
+    - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
+      if: inputs.upload_pages
+      with:
+        path: site/

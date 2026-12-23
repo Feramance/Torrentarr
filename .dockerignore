@@ -29,6 +29,8 @@ src/Torrentarr.Host/wwwroot/
 # Frontend dev server cache and test artifacts
 webui/dist/
 webui/coverage/
+site/
+release/
 
 # IDE
 .vs/

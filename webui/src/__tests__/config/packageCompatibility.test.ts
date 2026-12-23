@@ -178,25 +178,19 @@ describe("development dependency compatibility", () => {
         continue;
       }
 
-      const configuredNodeVersions = [
-        ...workflow.matchAll(
-          /\bnode-version:\s*(?:\[\s*)?["']?(\d+(?:\.\d+){0,2})/g,
-        ),
-      ].map((match) => match[1]);
-
+      expect(workflow).toMatch(/node-version-file:\s*\.node-version/);
+      expect(workflow).not.toMatch(/\bnode-version:\s*\d/);
+      const configuredNodeVersion = readRepositoryFile(".node-version").trim();
       expect(
-        configuredNodeVersions,
-        `${workflowName} must declare a concrete Node version`,
-      ).not.toHaveLength(0);
-      for (const configuredNodeVersion of configuredNodeVersions) {
-        expect(
-          isNodeVersionSupported(
-            configuredNodeVersion,
-            packageManifest.engines.node,
-          ),
-          `${workflowName} configures Node ${configuredNodeVersion}, which must satisfy ${packageManifest.engines.node}`,
-        ).toBe(true);
-      }
+        isNodeVersionSupported(
+          configuredNodeVersion,
+          packageManifest.engines.node,
+        ),
+        `${workflowName} must use a supported Node version`,
+      ).toBe(true);
+      expect(readRepositoryFile("Dockerfile")).toContain(
+        `FROM node:${configuredNodeVersion}-alpine`,
+      );
     }
   });
 });
