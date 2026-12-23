@@ -1,5 +1,7 @@
 ﻿# Search Configuration
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../../troubleshooting/debug-logging.md).
+
 Configure automated search and request integration for Torrentarr.
 
 ## Overview
@@ -179,7 +181,6 @@ Configure what qualifies as an upgrade:
 [Radarr-Movies]
 # Only upgrade if:
 
-> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../../troubleshooting/debug-logging.md).
 MinimumQualityGain = "1080p"  # At least 1080p
 CustomFormatScore = 100        # CF score improvement
 ```

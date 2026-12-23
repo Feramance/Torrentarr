@@ -1,5 +1,7 @@
 ﻿# Automated Search
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 Torrentarr can automatically search your Arr instances for missing media and quality upgrades, eliminating manual intervention for building and maintaining your library.
 
 ---
@@ -67,7 +69,6 @@ Enable automated search in the `[<Arr>-<Name>.EntrySearch]` section:
 [Radarr-Movies.EntrySearch]
 # Enable searching for missing movies
 
-> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
 SearchMissing = true
 
 # Restart loop after completion

@@ -24,6 +24,9 @@ public sealed class WorkerHistoryEvent
     public string Details { get; set; } = "{}";
     public string ClientInstance { get; set; } = "";
     public string Server { get; set; } = "";
+    // Older history has no verified Arr-family identity; keep it readable without reconciling it.
+    [System.Text.Json.Serialization.JsonIgnore, Newtonsoft.Json.JsonIgnore]
+    public string? ArrType { get; set; }
     public int? CommandId { get; set; }
     public long? SubmittedAt { get; set; }
     public DateTimeOffset? CompletedAt { get; set; }

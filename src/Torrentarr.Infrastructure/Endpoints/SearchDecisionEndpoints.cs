@@ -43,7 +43,7 @@ public static class SearchDecisionEndpoints
         {
             Row = row,
             Entry = JsonSerializer.Deserialize<SearchDecisionHistory.Decision>(row.Data)
-        }).Where(row => row.Entry?.Server == server).ToList();
+        }).Where(row => SearchDecisionHistory.MatchesSource(row.Entry, server, arr.Type)).ToList();
         var ids = decisions.Select(d => d.Entry?.CommandId).OfType<int>().Distinct().ToArray();
         var operations = await db.ArrActivityOperations.AsNoTracking()
             .Where(o => o.Instance == instance && o.Server == server && o.Type == arr.Type && ids.Contains(o.CommandId))

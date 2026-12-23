@@ -1,5 +1,7 @@
 ﻿# Quality Profiles
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 Quality profiles in Radarr, Sonarr, and Lidarr control which media qualities are acceptable and when to upgrade. Torrentarr's temporary quality profile feature allows dynamic profile switching for hard-to-find content.
 
 ---
@@ -221,7 +223,6 @@ Temporary profiles are configured in `[<Arr>-<Name>.Search]`:
 [Lidarr-Music.Search]
 # Enable temporary profile switching
 
-> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
 UseTempForMissing = true
 
 # Don't keep temp profile after download

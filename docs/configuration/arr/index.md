@@ -1,5 +1,7 @@
 ﻿# Arr Instance Configuration
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../../troubleshooting/debug-logging.md).
+
 Torrentarr integrates with Radarr, Sonarr, Lidarr, and Readarr to automate torrent management for your media library.
 
 ## Supported Arr Applications
@@ -79,7 +81,6 @@ APIKey = "your-api-key-here"
 
 # Optional settings
 
-> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../../troubleshooting/debug-logging.md).
 Category = "radarr"                    # qBittorrent category
 AutoStart = true                       # Start monitoring on launch
 HealthCheck = true                     # Enable health monitoring

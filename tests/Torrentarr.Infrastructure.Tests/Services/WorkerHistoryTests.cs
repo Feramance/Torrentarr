@@ -108,18 +108,18 @@ public sealed class WorkerHistoryTests : IDisposable
         {
             using (WorkerHistory.Active("Searching movie"))
             {
-                WorkerHistory.Describe("Radarr-one", "search", new("Running", DateTimeOffset.UtcNow)).CurrentAction.Should().Be("Searching movie");
+                WorkerHistory.Describe("Radarr-one", "search", new("Running", DateTimeOffset.UtcNow), _arr).CurrentAction.Should().Be("Searching movie");
                 using (Begin("Radarr-two", "torrent"))
                     await WorkerHistory.RecordAsync(new() { Type = "torrent-removal", Summary = "Removed torrent", Outcome = "completed", ClientInstance = "seedbox" });
                 await WorkerHistory.RecordAsync(new() { Type = "search", Summary = "Searched movie", Outcome = "submitted" });
             }
-            WorkerHistory.Describe("Radarr-one", "search", new("Sleeping", DateTimeOffset.UtcNow)).CurrentAction.Should().BeNull();
+            WorkerHistory.Describe("Radarr-one", "search", new("Sleeping", DateTimeOffset.UtcNow), _arr).CurrentAction.Should().BeNull();
         }
         using var db = Db();
         var rows = await db.WorkerHistory.OrderBy(e => e.Id).ToListAsync();
         rows.Select(e => e.Instance).Should().Equal("Radarr-two", "Radarr-one");
         rows.Select(e => e.Loop).Should().Equal("torrent", "search");
-        var restored = WorkerHistory.RestoreLast(null, false, "Radarr-one", "search", await WorkerHistory.LastActionsAsync(db, ["Radarr-one", "Radarr-two"]));
+        var restored = WorkerHistory.RestoreLast(null, false, "Radarr-one", "search", await WorkerHistory.LastActionsAsync(db, new Dictionary<string, ArrInstanceConfig> { ["Radarr-one"] = _arr, ["Radarr-two"] = _arr }));
         restored!.LastAction.Should().Be("Searched movie");
         restored.CurrentAction.Should().BeNull();
     }
@@ -244,34 +244,98 @@ public sealed class WorkerHistoryTests : IDisposable
     }
 
     [Fact]
+    public async Task WorkerHistoryFromReplacedArrTypeCannotCompleteAgainstCurrentCommand()
+    {
+        var old = new ArrInstanceConfig { URI = _arr.URI, Type = "sonarr" };
+        var now = DateTimeOffset.UtcNow;
+        using (WorkerHistory.Begin(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, "worker", "search", old))
+            await WorkerHistory.RecordAsync(new() { Type = "search", CommandId = 42, Summary = "Former source", Outcome = "submitted" });
+        using (WorkerHistory.Begin(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger.Instance, "worker", "search", _arr))
+            await WorkerHistory.RecordAsync(new() { Type = "search", CommandId = 42, Summary = "Current source", Outcome = "submitted" });
+        await using var db = Db();
+        var server = ArrActivityTracking.ServerKey(_arr);
+        db.WorkerHistory.Add(new() { Instance = "worker", Type = "search", CommandId = 42, Summary = "Unknown legacy source", Outcome = "submitted", Server = server, Timestamp = now });
+        await db.SaveChangesAsync();
+        var records = await db.WorkerHistory.OrderBy(r => r.Id).ToListAsync();
+        var commands = JArray.Parse("""[{"id":42,"status":"completed","result":"successful"}]""");
+        ArrActivityCollector.ReconcileHistory(records, [], commands, server, _arr.Type, now);
+        records[0].Outcome.Should().Be("unknown");
+        records[1].Outcome.Should().Be("completed");
+        records[2].Outcome.Should().Be("unknown");
+    }
+
+    [Fact]
+    public async Task ProcessCardDoesNotRestoreActionFromReplacedEndpoint()
+    {
+        using (Begin("worker", "search"))
+            await WorkerHistory.RecordAsync(new() { Type = "search", Summary = "Former endpoint", Outcome = "completed" });
+        await using var db = Db();
+        var replacement = new ArrInstanceConfig { Type = _arr.Type, URI = "http://replacement" };
+        var actions = await WorkerHistory.LastActionsAsync(db, new Dictionary<string, ArrInstanceConfig> { ["worker"] = replacement });
+        actions.Should().BeEmpty("the configured endpoint has been replaced");
+        WorkerHistory.Describe("worker", "search", new("Running", DateTimeOffset.UtcNow), replacement).LastAction.Should().BeNull();
+        WorkerHistory.Describe("worker", "search", new("Running", DateTimeOffset.UtcNow), _arr).LastAction.Should().Be("Former endpoint");
+    }
+
+    [Fact]
     public void ReconciliationRequiresCompletionEvidenceAndKeepsImportSubmissionPending()
     {
         var now = DateTimeOffset.UtcNow;
         var server = ArrActivityTracking.ServerKey(_arr);
-        var search = new WorkerHistoryEvent { CommandId = 1, Type = "search", Outcome = "submitted", Server = server, Timestamp = now };
-        var import = new WorkerHistoryEvent { CommandId = 2, Type = "import", Outcome = "submitted", Server = server, Timestamp = now, SubmittedAt = now.ToUnixTimeSeconds() };
+        var search = new WorkerHistoryEvent { CommandId = 1, Type = "search", Outcome = "submitted", Server = server, ArrType = _arr.Type, Timestamp = now };
+        var import = new WorkerHistoryEvent { CommandId = 2, Type = "import", Outcome = "submitted", Server = server, ArrType = _arr.Type, Timestamp = now, SubmittedAt = now.ToUnixTimeSeconds() };
         var commands = JArray.Parse("[{\"id\":1,\"status\":\"completed\",\"result\":\"successful\"},{\"id\":2,\"status\":\"completed\",\"result\":\"successful\"}]");
-        ArrActivityCollector.ReconcileHistory([search, import], [], commands, server, now);
+        ArrActivityCollector.ReconcileHistory([search, import], [], commands, server, _arr.Type, now);
         search.Outcome.Should().Be("completed");
         import.Outcome.Should().Be("submitted");
-        ArrActivityCollector.ReconcileHistory([import], [new() { CommandId = 2, Server = server, SubmittedAt = now.ToUnixTimeSeconds(), Outcome = "completed" }], commands, server, now);
+        ArrActivityCollector.ReconcileHistory([import], [new() { CommandId = 2, Server = server, Type = _arr.Type, SubmittedAt = now.ToUnixTimeSeconds(), Outcome = "completed" }], commands, server, _arr.Type, now);
         import.Outcome.Should().Be("completed");
+    }
+
+    [Fact]
+    public void ReusedCommandIdWithDifferentSubmissionCannotCompleteOlderHistory()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var server = ArrActivityTracking.ServerKey(_arr);
+        var entry = new WorkerHistoryEvent
+        {
+            CommandId = 42,
+            Type = "search",
+            Outcome = "submitted",
+            Server = server,
+            ArrType = _arr.Type,
+            Timestamp = now.AddHours(-2),
+            SubmittedAt = now.AddHours(-2).ToUnixTimeSeconds()
+        };
+        var operation = new ArrActivityOperation
+        {
+            CommandId = 42,
+            Server = server,
+            Type = _arr.Type,
+            SubmittedAt = now.ToUnixTimeSeconds(),
+            Outcome = "completed"
+        };
+        var command = new JObject { ["id"] = 42, ["status"] = "completed", ["result"] = "successful", ["queued"] = now.ToString("O") };
+        ArrActivityCollector.ReconcileHistory([entry], [operation], new JArray(command), server, _arr.Type, now);
+        entry.Outcome.Should().Be("submitted");
+        ArrActivityCollector.ReconcileHistory([entry], [], new JArray(command), server, _arr.Type, now);
+        entry.Outcome.Should().Be("submitted");
     }
 
     [Fact]
     public void ImportHistoryRetainsFailureReasonsAndDoesNotTurnPartialImportsIntoSuccess()
     {
         var now = DateTimeOffset.UtcNow;
-        var entry = new WorkerHistoryEvent { Type = "import", Outcome = "submitted", Server = "server", Timestamp = now, CommandId = 42 };
+        var entry = new WorkerHistoryEvent { Type = "import", Outcome = "submitted", Server = "server", ArrType = _arr.Type, Timestamp = now, CommandId = 42 };
         var command = new JObject { ["id"] = 42, ["name"] = "ManualImport", ["status"] = "failed", ["message"] = "Permission denied" };
         var file = new ImportPlanFile { CommandId = 42, State = "pending" };
         var plan = new ImportPlanReceipt { State = "pending", Files = [file] };
-        ArrActivityCollector.ReconcileHistory([entry], [], new JArray(command), "server", now, [plan]);
+        ArrActivityCollector.ReconcileHistory([entry], [], new JArray(command), "server", _arr.Type, now, [plan]);
         entry.Outcome.Should().Be("submitted");
         JObject.Parse(entry.Details)["failureReason"]!.Value<string>().Should().Be("Permission denied");
         file.State = "confirmed";
         plan.State = "partial";
-        ArrActivityCollector.ReconcileHistory([entry], [], new JArray(command), "server", now, [plan]);
+        ArrActivityCollector.ReconcileHistory([entry], [], new JArray(command), "server", _arr.Type, now, [plan]);
         entry.Outcome.Should().Be("partial");
         entry.CompletedAt.Should().Be(now);
     }
@@ -340,9 +404,10 @@ public sealed class WorkerHistoryTests : IDisposable
     public async Task HistoryReconciliationColumnMigratesExistingDatabaseWithoutChangingOldEntries()
     {
         using var db = Db();
-        db.WorkerHistory.Add(new WorkerHistoryEvent { Instance = "Radarr-old", Summary = "preserved", Timestamp = DateTimeOffset.UtcNow });
+        db.WorkerHistory.Add(new WorkerHistoryEvent { Instance = "Radarr-old", Loop = "search", Server = ArrActivityTracking.ServerKey(_arr), Summary = "preserved", Timestamp = DateTimeOffset.UtcNow });
         await db.SaveChangesAsync();
         db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_worker_history DROP COLUMN ReconciliationInstance");
+        db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_worker_history DROP COLUMN ArrType");
         ManualSqliteMigrations.Apply(db);
         ManualSqliteMigrations.Apply(db);
         db.ChangeTracker.Clear();
@@ -350,6 +415,8 @@ public sealed class WorkerHistoryTests : IDisposable
         row.Instance.Should().Be("Radarr-old");
         row.Summary.Should().Be("preserved");
         row.ReconciliationInstance.Should().BeNull();
+        row.ArrType.Should().BeNull();
+        (await WorkerHistory.LastActionsAsync(db, new Dictionary<string, ArrInstanceConfig> { ["Radarr-old"] = _arr })).Should().BeEmpty();
     }
 
 }

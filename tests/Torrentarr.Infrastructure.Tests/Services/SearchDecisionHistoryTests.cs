@@ -36,6 +36,35 @@ public sealed class SearchDecisionHistoryTests
     }
 
     [Fact]
+    public async Task SearchHistoryDoesNotRelabelOldArrTypeAtTheSameEndpoint()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var now = TimeProvider.System.GetUtcNow();
+        var current = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture" };
+        var server = ArrActivityTracking.ServerKey(current);
+        foreach (var type in new[] { "Episode", "Movie" })
+        {
+            var decision = new SearchDecisionHistory.Decision(new(1, type, null, null, null, null, "Missing", type),
+                "submitted", 1, now.ToUnixTimeSeconds(), server, type, [1]);
+            db.SearchDecisions.Add(new()
+            {
+                Instance = "worker",
+                Key = "submitted:" + type,
+                ObservedAt = now.ToUnixTimeSeconds(),
+                Data = JsonSerializer.Serialize(decision)
+            });
+        }
+        await db.SaveChangesAsync();
+        var result = JsonSerializer.SerializeToElement(await SearchDecisionEndpoints.ReadAsync("worker", current, db, TimeProvider.System, default));
+        var entries = result.GetProperty("history").EnumerateArray().ToArray();
+        Assert.Single(entries);
+        Assert.Equal("Movie", entries[0].GetProperty("Item").GetProperty("Type").GetString());
+    }
+
+    [Fact]
     public async Task RecordingPrunesOldAndExcessDecisionsExceptUnreconciledSubmissions()
     {
         await using var connection = new SqliteConnection("Data Source=:memory:");

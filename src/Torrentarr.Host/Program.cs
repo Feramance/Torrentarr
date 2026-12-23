@@ -674,7 +674,7 @@ try
     // Web Processes — host tasks and real worker heartbeats; clients use /web/status.
     app.MapGet("/web/processes", async (ProcessStateManager stateMgr, TorrentarrConfig cfg, WorkerProcessSupervisor workers, TorrentarrDbContext db) =>
     {
-        var lastActions = await WorkerHistory.LastActionsAsync(db, cfg.ArrInstances.Keys);
+        var lastActions = await WorkerHistory.LastActionsAsync(db, cfg.ArrInstances);
         var processes = stateMgr.GetAll().Select(s => new
         {
             category = s.Category,
@@ -704,7 +704,7 @@ try
         }).ToList<object>();
 
         foreach (var status in (await workers.GetProcessStatusAsync()).Values)
-            processes.Add(new { category = cfg.ArrInstances.GetValueOrDefault(status.Name)?.Category ?? status.Name, name = status.Name, kind = status.Kind, pid = status.ProcessId, alive = status.IsAlive, rebuilding = false, searchesTriggered = status.SearchesTriggered, itemsSearched = status.ItemsSearched, downloadingCount = status.DownloadingCount, seedingCount = status.SeedingCount, observedAt = status.ObservedAt, observationError = status.ObservationError, pausedLastPass = status.PausedLastPass, resumedLastPass = status.ResumedLastPass, handledLastPass = status.HandledLastPass, searchSummary = status.SearchSummary, searchTimestamp = status.SearchTimestamp, queueCount = status.QueueCount, categoryCount = status.CategoryCount, metricType = status.MetricType, status = status.Status ?? (status.IsAlive ? "Running" : "Stopped"), restartKey = status.Name, restartable = true, torrent = WorkerHistory.RestoreLast(status.Torrent, status.IsAlive, status.Name, "torrent", lastActions), search = WorkerHistory.RestoreLast(status.Search, status.IsAlive, status.Name, "search", lastActions) });
+            processes.Add(new { category = cfg.ArrInstances.GetValueOrDefault(status.Name)?.Category ?? status.Name, name = status.Name, kind = status.Kind, pid = status.ProcessId, alive = status.IsAlive, rebuilding = false, searchesTriggered = status.SearchesTriggered, itemsSearched = status.ItemsSearched, downloadingCount = status.DownloadingCount, seedingCount = status.SeedingCount, observedAt = status.ObservedAt, observationError = status.ObservationError, pausedLastPass = status.PausedLastPass, resumedLastPass = status.ResumedLastPass, handledLastPass = status.HandledLastPass, searchSummary = status.SearchSummary, searchTimestamp = status.SearchTimestamp, queueCount = status.QueueCount, categoryCount = status.CategoryCount, metricType = status.MetricType, status = status.Status ?? (status.IsAlive ? "Running" : "Stopped"), restartKey = status.Name, restartable = true, torrent = WorkerHistory.RestoreLast(status.Torrent, status.IsAlive, status.Name, "torrent", lastActions, status.ConfigRevision >= cfg.Revision), search = WorkerHistory.RestoreLast(status.Search, status.IsAlive, status.Name, "search", lastActions, status.ConfigRevision >= cfg.Revision) });
 
         return Results.Ok(new { processes });
     });
@@ -1114,7 +1114,7 @@ try
 
     app.MapGet("/api/processes", async (ProcessStateManager stateMgr, TorrentarrConfig cfg, WorkerProcessSupervisor workers, TorrentarrDbContext db) =>
     {
-        var lastActions = await WorkerHistory.LastActionsAsync(db, cfg.ArrInstances.Keys);
+        var lastActions = await WorkerHistory.LastActionsAsync(db, cfg.ArrInstances);
         var processes = stateMgr.GetAll().Select(s => new
         {
             category = s.Category,
@@ -1143,7 +1143,7 @@ try
             status = s.Status
         }).ToList<object>();
         foreach (var status in (await workers.GetProcessStatusAsync()).Values)
-            processes.Add(new { category = cfg.ArrInstances.GetValueOrDefault(status.Name)?.Category ?? status.Name, name = status.Name, kind = status.Kind, pid = status.ProcessId, alive = status.IsAlive, rebuilding = false, searchesTriggered = status.SearchesTriggered, itemsSearched = status.ItemsSearched, downloadingCount = status.DownloadingCount, seedingCount = status.SeedingCount, observedAt = status.ObservedAt, observationError = status.ObservationError, pausedLastPass = status.PausedLastPass, resumedLastPass = status.ResumedLastPass, handledLastPass = status.HandledLastPass, searchSummary = status.SearchSummary, searchTimestamp = status.SearchTimestamp, queueCount = status.QueueCount, categoryCount = status.CategoryCount, metricType = status.MetricType, status = status.Status ?? (status.IsAlive ? "Running" : "Stopped"), restartKey = status.Name, restartable = true, torrent = WorkerHistory.RestoreLast(status.Torrent, status.IsAlive, status.Name, "torrent", lastActions), search = WorkerHistory.RestoreLast(status.Search, status.IsAlive, status.Name, "search", lastActions) });
+            processes.Add(new { category = cfg.ArrInstances.GetValueOrDefault(status.Name)?.Category ?? status.Name, name = status.Name, kind = status.Kind, pid = status.ProcessId, alive = status.IsAlive, rebuilding = false, searchesTriggered = status.SearchesTriggered, itemsSearched = status.ItemsSearched, downloadingCount = status.DownloadingCount, seedingCount = status.SeedingCount, observedAt = status.ObservedAt, observationError = status.ObservationError, pausedLastPass = status.PausedLastPass, resumedLastPass = status.ResumedLastPass, handledLastPass = status.HandledLastPass, searchSummary = status.SearchSummary, searchTimestamp = status.SearchTimestamp, queueCount = status.QueueCount, categoryCount = status.CategoryCount, metricType = status.MetricType, status = status.Status ?? (status.IsAlive ? "Running" : "Stopped"), restartKey = status.Name, restartable = true, torrent = WorkerHistory.RestoreLast(status.Torrent, status.IsAlive, status.Name, "torrent", lastActions, status.ConfigRevision >= cfg.Revision), search = WorkerHistory.RestoreLast(status.Search, status.IsAlive, status.Name, "search", lastActions, status.ConfigRevision >= cfg.Revision) });
         return Results.Ok(new { processes });
     });
 

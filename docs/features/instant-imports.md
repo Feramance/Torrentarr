@@ -1,5 +1,7 @@
 ﻿# Instant Imports
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 Torrentarr's instant import feature triggers media imports in your Arr instances immediately upon download completion, eliminating the wait for periodic scans.
 
 ---
@@ -155,7 +157,6 @@ Instant imports are **automatic** when Torrentarr manages an Arr instance. No sp
 [Radarr-Movies]
 # Enable Torrentarr management
 
-> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
 Managed = true
 
 # Connection details

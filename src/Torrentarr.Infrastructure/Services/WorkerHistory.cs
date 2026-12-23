@@ -17,7 +17,11 @@ namespace Torrentarr.Infrastructure.Services;
 /// <summary>Worker identity follows async calls, including calls through shared clients.</summary>
 public static class WorkerHistory
 {
-    private sealed record Context(IServiceScopeFactory Scopes, ILogger Logger, string Instance, string Loop, ArrInstanceConfig Config);
+    private sealed record SourceIdentity(string Server, string ArrType)
+    {
+        public static SourceIdentity From(ArrInstanceConfig config) => new(ArrActivityTracking.ServerKey(config), config.Type);
+    }
+    private sealed record Context(IServiceScopeFactory Scopes, ILogger Logger, string Instance, string Loop, ArrInstanceConfig Config, SourceIdentity Identity);
     private static readonly AsyncLocal<Context?> Current = new();
     private sealed record Subject(string Type, string Id, string Title, string Reason, string RunId);
     private static readonly AsyncLocal<Subject?> CurrentSubject = new();
@@ -49,19 +53,23 @@ public static class WorkerHistory
         return new Release(() => Catalog.Value = previous);
     }
     private sealed record Activity(string Summary, DateTimeOffset At);
-    private sealed record Progress(Activity? Current, Activity? Last);
+    private sealed record Progress(SourceIdentity Identity, Activity? Current, Activity? Last);
     private static readonly ConcurrentDictionary<(string, string), Progress> ProgressByLoop = new();
     public static IDisposable Begin(IServiceScopeFactory scopes, ILogger logger, string instance, string loop, ArrInstanceConfig config)
     {
         var previous = Current.Value;
-        Current.Value = new(scopes, logger, instance, loop, config);
+        var identity = SourceIdentity.From(config);
+        Current.Value = new(scopes, logger, instance, loop, config, identity);
+        ProgressByLoop.AddOrUpdate((instance, loop), new Progress(identity, null, null),
+            (_, previousProgress) => previousProgress.Identity == identity ? previousProgress : new Progress(identity, null, null));
         return new Release(() => Current.Value = previous);
     }
     private sealed class Release(Action release) : IDisposable { public void Dispose() => release(); }
 
-    public static WorkerLoopProgress Describe(string instance, string loop, WorkerLoopProgress progress)
+    public static WorkerLoopProgress Describe(string instance, string loop, WorkerLoopProgress progress, ArrInstanceConfig? settings)
     {
         var action = ProgressByLoop.GetValueOrDefault((instance, loop));
+        if (settings == null || action?.Identity != SourceIdentity.From(settings)) action = null;
         return progress with
         {
             CurrentAction = action?.Current?.Summary,
@@ -72,22 +80,28 @@ public static class WorkerHistory
     }
 
     public static async Task<Dictionary<(string, string), WorkerHistoryEvent>> LastActionsAsync(TorrentarrDbContext db,
-        IEnumerable<string> instances, CancellationToken ct = default)
+        IReadOnlyDictionary<string, ArrInstanceConfig> instances, CancellationToken ct = default)
     {
         var result = new Dictionary<(string, string), WorkerHistoryEvent>();
-        foreach (var instance in instances)
+        foreach (var (instance, settings) in instances)
+        {
+            var identity = SourceIdentity.From(settings);
             foreach (var loop in new[] { "search", "torrent" })
             {
-                var entry = await db.WorkerHistory.AsNoTracking().Where(e => e.Instance == instance && e.Loop == loop)
+                var entry = await db.WorkerHistory.AsNoTracking().Where(e => (e.ReconciliationInstance ?? e.Instance) == instance
+                        && e.Loop == loop && e.Server == identity.Server && e.ArrType == identity.ArrType)
                     .OrderByDescending(e => e.Id).FirstOrDefaultAsync(ct);
                 if (entry != null) result[(instance, loop)] = entry;
             }
+        }
         return result;
     }
 
     public static WorkerLoopProgress? RestoreLast(WorkerLoopProgress? progress, bool alive, string instance, string loop,
-        IReadOnlyDictionary<(string, string), WorkerHistoryEvent> last)
+        IReadOnlyDictionary<(string, string), WorkerHistoryEvent> last, bool progressSourceCurrent = true)
     {
+        if (!progressSourceCurrent && progress != null)
+            progress = progress with { CurrentAction = null, CurrentActionAt = null, LastAction = null, LastActionAt = null };
         var entry = last.GetValueOrDefault((instance, loop));
         if (progress == null && entry == null) return null;
         progress ??= new(alive ? "Running" : "Stopped", DateTimeOffset.UtcNow);
@@ -109,10 +123,12 @@ public static class WorkerHistory
         if (Current.Value is not { } context) return new Release(() => { });
         var key = (context.Instance, context.Loop);
         var activity = new Activity(DiagnosticText.Safe(summary), DateTimeOffset.UtcNow);
-        var previous = ProgressByLoop.GetValueOrDefault(key)?.Current;
-        ProgressByLoop.AddOrUpdate(key, new Progress(activity, null), (_, value) => value with { Current = activity });
-        return new Release(() => ProgressByLoop.AddOrUpdate(key, new Progress(previous, activity),
-            (_, value) => value with { Current = previous, Last = value.Last ?? activity }));
+        var existing = ProgressByLoop.GetValueOrDefault(key);
+        var previous = existing?.Identity == context.Identity ? existing.Current : null;
+        ProgressByLoop.AddOrUpdate(key, new Progress(context.Identity, activity, null),
+            (_, value) => value.Identity == context.Identity ? value with { Current = activity } : value);
+        return new Release(() => ProgressByLoop.AddOrUpdate(key, new Progress(context.Identity, previous, activity),
+            (_, value) => value.Identity == context.Identity ? value with { Current = previous, Last = value.Last ?? activity } : value));
     }
 
     internal static Task RecordAsync(WorkerHistoryEvent entry) => RecordBatchAsync([entry]);
@@ -125,7 +141,8 @@ public static class WorkerHistory
         {
             entry.Instance = context.Instance;
             entry.Loop = context.Loop;
-            entry.Server = ArrActivityTracking.ServerKey(context.Config);
+            entry.Server = context.Identity.Server;
+            entry.ArrType = context.Identity.ArrType;
             entry.Timestamp = now;
             entry.Summary = SafeText(entry.Summary);
             entry.SubjectId = SafeText(entry.SubjectId);
@@ -149,8 +166,8 @@ public static class WorkerHistory
                 }, CancellationToken.None, context.Logger, issues, context.Instance);
             }
             var activity = new Activity(entries[^1].Summary, now);
-            ProgressByLoop.AddOrUpdate((context.Instance, context.Loop), new Progress(null, activity),
-                (_, value) => value with { Last = activity });
+            ProgressByLoop.AddOrUpdate((context.Instance, context.Loop), new Progress(context.Identity, null, activity),
+                (_, value) => value.Identity == context.Identity ? value with { Last = activity } : value);
         }
         catch (SqliteWriteBusyException) { }
         catch (Exception ex)

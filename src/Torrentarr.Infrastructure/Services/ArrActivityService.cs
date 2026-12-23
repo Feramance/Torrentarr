@@ -107,7 +107,10 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                         catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException)
                         { logger.LogDebug("Import history receipt is unavailable for {Instance}", name); }
                     }
-                    ReconcileHistory(historyPending, eligible, commands, ArrActivityTracking.ServerKey(settings), now, importPlans);
+                    var historyIds = historyPending.Where(e => e.CommandId.HasValue).Select(e => e.CommandId!.Value).Distinct().ToList();
+                    var historyOperations = await db.ArrActivityOperations.Where(o => o.Instance == name && o.Server == server
+                        && o.Type == settings.Type && historyIds.Contains(o.CommandId)).ToListAsync(ct);
+                    ReconcileHistory(historyPending, historyOperations, commands, server, settings.Type, now, importPlans);
                 }
                 try { await ObserveSearchGrabsAsync(db, name, settings, now, read, ct); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -179,7 +182,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         var decisions = (await db.SearchDecisions.Where(d => d.Instance == instance
             && d.ObservedAt > since.ToUnixTimeSeconds() && d.Key.StartsWith("submitted:") && d.GrabbedAt == null && d.NoGrabAt == null).ToListAsync(ct))
             .Select(row => (Row: row, Entry: System.Text.Json.JsonSerializer.Deserialize<SearchDecisionHistory.Decision>(row.Data)))
-            .Where(pair => pair.Entry?.Server == server && pair.Entry.SubmittedAt.HasValue).ToList();
+            .Where(pair => SearchDecisionHistory.MatchesSource(pair.Entry, server, arr.Type) && pair.Entry!.SubmittedAt.HasValue).ToList();
         if (arr.Search.UnsuccessfulSearchRestMinutes > 0)
         {
             var recentCompletion = now.ToUnixTimeSeconds() - SearchItemRest.ConfirmationSeconds - 15 * 60;
@@ -259,12 +262,29 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     }
 
     internal static void ReconcileHistory(List<WorkerHistoryEvent> events, List<ArrActivityOperation> operations,
-        JArray commands, string server, DateTimeOffset now, IReadOnlyList<ImportPlanReceipt>? importPlans = null)
+        JArray commands, string server, string arrType, DateTimeOffset now, IReadOnlyList<ImportPlanReceipt>? importPlans = null)
     {
         foreach (var entry in events)
         {
-            if (entry.Server != server || entry.Timestamp < now.AddDays(-7)) { entry.Outcome = "unknown"; entry.CompletedAt = now; continue; }
+            if (entry.Server != server || !string.Equals(entry.ArrType, arrType, StringComparison.OrdinalIgnoreCase) || entry.Timestamp < now.AddDays(-7)) { entry.Outcome = "unknown"; entry.CompletedAt = now; continue; }
             var command = commands.FirstOrDefault(c => c["id"]?.Value<int>() == entry.CommandId);
+            var operation = operations.FirstOrDefault(o => o.CommandId == entry.CommandId && o.Server == entry.Server
+                && o.Type == arrType && entry.SubmittedAt != null && Math.Abs(o.SubmittedAt - entry.SubmittedAt.Value) <= 5);
+            // Prefer a persisted matching terminal search observation to a reused remote command id.
+            if (entry.Type == "search" && operation?.Outcome is "completed" or "failed")
+            {
+                entry.Outcome = operation.Outcome;
+                entry.CompletedAt = now;
+                continue;
+            }
+            if (entry.SubmittedAt is long submitted && operation == null)
+            {
+                var knownOtherSubmission = operations.Any(o => o.CommandId == entry.CommandId && o.Server == entry.Server && o.Type == arrType);
+                if (knownOtherSubmission) continue;
+                if (DateTimeOffset.TryParse(command?["queued"]?.ToString(), System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.AssumeUniversal, out var queued)
+                    && Math.Abs(queued.ToUnixTimeSeconds() - submitted) > 60) continue;
+            }
             var state = command?["status"]?.Value<string>()?.ToLowerInvariant();
             var result = command?["result"]?.Value<string>()?.ToLowerInvariant();
             var plan = importPlans?.FirstOrDefault(plan => plan.Files.Any(file => file.CommandId == entry.CommandId));
@@ -287,8 +307,6 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 entry.Outcome = "failed";
             else if (entry.Type == "import")
             {
-                var operation = operations.FirstOrDefault(o => o.CommandId == entry.CommandId && o.Server == entry.Server
-                    && entry.SubmittedAt != null && Math.Abs(o.SubmittedAt - entry.SubmittedAt.Value) <= 5);
                 if (operation?.Outcome == "completed") entry.Outcome = "completed";
                 else if (operation?.Outcome == "failed") entry.Outcome = "failed";
             }

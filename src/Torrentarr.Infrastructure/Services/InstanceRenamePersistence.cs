@@ -115,7 +115,7 @@ public static class InstanceRenamePersistence
                         }
                         if (await TableExistsAsync(connection, transaction, "torrentarr_worker_history", ct))
                             state.Add(new("torrentarr_worker_history", "ReconciliationInstance", rename.Name, destination,
-                                await HistoryReconciliationRowsAsync(connection, transaction, rename.Name, ArrActivityTracking.ServerKey(originalArr), ct)));
+                                await HistoryReconciliationRowsAsync(connection, transaction, rename.Name, ArrActivityTracking.ServerKey(originalArr), originalArr.Type, ct)));
                     }
                 }
                 if (client == null && await TableExistsAsync(connection, transaction, "torrentarr_maintenance_state", ct))
@@ -288,15 +288,15 @@ public static class InstanceRenamePersistence
     }
 
     private static async Task<List<long>> HistoryReconciliationRowsAsync(DbConnection connection, DbTransaction transaction,
-        string instance, string server, CancellationToken ct)
+        string instance, string server, string arrType, CancellationToken ct)
     {
         await using var command = connection.CreateCommand(); command.Transaction = transaction;
         command.CommandText = """
             SELECT rowid FROM torrentarr_worker_history
             WHERE COALESCE(ReconciliationInstance, Instance) = $instance COLLATE NOCASE
-              AND Server = $server AND Outcome = 'submitted' AND CommandId IS NOT NULL
+              AND Server = $server AND ArrType = $arrType AND Outcome = 'submitted' AND CommandId IS NOT NULL
             """;
-        Add(command, "$instance", instance); Add(command, "$server", server);
+        Add(command, "$instance", instance); Add(command, "$server", server); Add(command, "$arrType", arrType);
         var rows = new List<long>();
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct)) rows.Add(reader.GetInt64(0));

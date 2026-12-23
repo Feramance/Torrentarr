@@ -932,7 +932,7 @@ static TorrentarrConfig FlatToConfig(Newtonsoft.Json.Linq.JObject flat, Torrenta
 app.MapGet("/web/processes", async (TorrentarrConfig config, TorrentarrDbContext db) =>
 {
     var processes = new List<object>();
-    var lastActions = await WorkerHistory.LastActionsAsync(db, config.ArrInstances.Keys);
+    var lastActions = await WorkerHistory.LastActionsAsync(db, config.ArrInstances);
 
     foreach (var arr in config.ArrInstances)
     {

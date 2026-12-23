@@ -67,7 +67,7 @@ internal sealed class SearchItemRest(IReadOnlyDictionary<string, long>? expiries
                 || completed + ConfirmationSeconds > now.ToUnixTimeSeconds()
                 // Late collection cannot establish absence during a missed confirmation window.
                 || now.ToUnixTimeSeconds() - completed - ConfirmationSeconds > 15 * 60
-                || decision.Server != server || decision.CoveredIds is not { Length: > 0 }
+                || !SearchDecisionHistory.MatchesSource(decision, server, arr.Type) || decision.CoveredIds is not { Length: > 0 }
                 || ArrActivityCollector.FindSearchGrab(decision, history, now) != null
                 || decision.Item.Reason.Equals("Retry", StringComparison.OrdinalIgnoreCase)) continue;
             var expiry = completed + ConfirmationSeconds + arr.Search.UnsuccessfulSearchRestMinutes * 60L;

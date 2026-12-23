@@ -209,7 +209,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         var renames = new JObject { ["Radarr-before"] = "Radarr-after" };
         var server = ArrActivityTracking.ServerKey(old);
         _db.ArrActivitySamples.Add(new() { Instance = "Radarr-before", Server = server, Type = "radarr", Minute = minute - 1, QueueDepth = 3 });
-        _db.WorkerHistory.Add(new() { Instance = "Radarr-before", Timestamp = now.AddMinutes(-5), Outcome = "submitted", Type = "search", Server = server, CommandId = 42 });
+        _db.WorkerHistory.Add(new() { Instance = "Radarr-before", Timestamp = now.AddMinutes(-5), Outcome = "submitted", Type = "search", Server = server, ArrType = old.Type, CommandId = 42 });
         _db.ArrActivityOperations.Add(new() { Instance = "Radarr-before", Type = "radarr", Kind = "search", Server = server, CommandId = 42, SubmittedAt = now.AddMinutes(-5).ToUnixTimeSeconds() });
         await _db.SaveChangesAsync();
         await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);

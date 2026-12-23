@@ -14,7 +14,22 @@ internal sealed class SearchDecisionHistory(TorrentarrDbContext db, ILogger logg
     internal const long RetentionSeconds = 7 * 24 * 60 * 60;
     private readonly string _server = ArrActivityTracking.ServerKey(config);
     internal sealed record Item(int Id, string Type, int? SeriesId, int? Season, int? ArtistId, int? AuthorId, string Reason, string Scope);
-    internal sealed record Decision(Item Item, string Outcome, int? CommandId, long? SubmittedAt, string Server, string CycleId, int[] CoveredIds);
+    internal sealed record Decision(Item Item, string Outcome, int? CommandId, long? SubmittedAt, string Server, string CycleId, int[] CoveredIds, string? ArrType = null);
+
+    internal static bool MatchesSource(Decision? decision, string server, string arrType)
+    {
+        if (decision == null || decision.Server != server) return false;
+        // Only infer legacy records from a media kind that identifies one Arr family.
+        var source = decision.ArrType ?? (decision.Item?.Type?.ToLowerInvariant() switch
+        {
+            "movie" => "radarr",
+            "series" or "season" or "episode" => "sonarr",
+            "artist" or "album" or "track" => "lidarr",
+            "author" or "book" => "readarr",
+            _ => null
+        });
+        return string.Equals(source, arrType, StringComparison.OrdinalIgnoreCase);
+    }
 
     internal static string SettingsKey(ArrInstanceConfig arr) => Convert.ToHexString(
         System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { arr.Search, arr.Category, arr.Type })));
@@ -35,7 +50,7 @@ internal sealed class SearchDecisionHistory(TorrentarrDbContext db, ILogger logg
             : $"decision:{item.Type}:{item.Id}:{item.SeriesId}:{item.Season}:{item.Scope}:{item.Reason}:{outcome}";
         var covered = outcome == "submitted"
             ? plan.Covered.Select(c => c.ArrId).Where(id => id > 0).Distinct().Take(1000).ToArray() : [];
-        return WriteAsync(key, new Decision(item, outcome, commandId, submittedAt, _server, cycle, covered), ct);
+        return WriteAsync(key, new Decision(item, outcome, commandId, submittedAt, _server, cycle, covered, config.Type), ct);
     }
 
     private async Task WriteAsync<T>(string key, T data, CancellationToken ct)
