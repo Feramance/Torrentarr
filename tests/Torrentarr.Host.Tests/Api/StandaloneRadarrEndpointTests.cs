@@ -368,6 +368,8 @@ public class StandaloneRadarrEndpointTests
             await Seed(host.Services);
             hosted = await Read(client, endpoint);
             (await Read(client, "/api/lidarr/music/albums")).Should().Equal(hosted);
+            await ReadFlat(client, "/web/lidarr/music");
+            await ReadFlat(client, "/api/lidarr/music");
         }
 
         await using var standalone = new StandaloneFactory(authDisabled: false);
@@ -375,6 +377,8 @@ public class StandaloneRadarrEndpointTests
         standaloneClient.DefaultRequestHeaders.Authorization = new("Bearer", "standalone-test");
         await Seed(standalone.Services);
         (await Read(standaloneClient, endpoint)).Should().Equal(hosted);
+        await ReadFlat(standaloneClient, "/web/lidarr/music");
+        await ReadFlat(standaloneClient, "/api/lidarr/music");
         var legacySecondPage = await standaloneClient.GetFromJsonAsync<JsonElement>($"{endpoint}?page=2&pageSize=1");
         legacySecondPage.GetProperty("page").GetInt32().Should().Be(2);
         legacySecondPage.GetProperty("page_size").GetInt32().Should().Be(1);
@@ -407,6 +411,16 @@ public class StandaloneRadarrEndpointTests
                 QualityMet = row.QualityMet,
                 IsRequest = row.Request
             }));
+            db.Tracks.AddRange(rows.Select((row, i) => new TrackFilesModel
+            {
+                EntryId = 100 + i,
+                AlbumId = i + 1,
+                ArrInstance = "Lidarr",
+                Title = $"Track {i}",
+                TrackNumber = "1",
+                Monitored = row.Monitored,
+                HasFile = row.HasFile
+            }));
             await db.SaveChangesAsync();
         }
 
@@ -419,6 +433,7 @@ public class StandaloneRadarrEndpointTests
             foreach (var page in new[] { 0, 1, 2, 3 })
             {
                 var response = await client.GetFromJsonAsync<JsonElement>($"{path}?{filter}&page={page}&page_size=1");
+                response.GetProperty("total").GetInt32().Should().Be(3);
                 response.GetProperty("page").GetInt32().Should().Be(page);
                 response.GetProperty("page_size").GetInt32().Should().Be(1);
                 var rows = response.GetProperty("albums").EnumerateArray().ToArray();
@@ -433,6 +448,17 @@ public class StandaloneRadarrEndpointTests
             albums.Should().Equal((1, "A expected"), (2, "B expected"), (7, "B expected"));
             return albums.ToArray();
         }
+
+        static async Task ReadFlat(HttpClient client, string path)
+        {
+            var flat = await client.GetFromJsonAsync<JsonElement>($"{path}/albums?flat_mode=true&monitored=true&has_file=true&quality_met=true&is_request=true&page_size=1&page=2");
+            flat.GetProperty("total").GetInt32().Should().Be(3);
+            flat.GetProperty("tracks").EnumerateArray().Should().ContainSingle().Which.GetProperty("id").GetInt32().Should().Be(106);
+            var direct = await client.GetFromJsonAsync<JsonElement>($"{path}/tracks?q=Track%206");
+            direct.GetProperty("total").GetInt32().Should().Be(1);
+            direct.GetProperty("tracks").EnumerateArray().Should().ContainSingle().Which.GetProperty("id").GetInt32().Should().Be(106);
+        }
+
     }
 
     [Fact]

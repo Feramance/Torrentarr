@@ -124,6 +124,32 @@ public class ArrThumbnailServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task AgedArtworkRefreshesAndRetainsLastGoodImageOnOrdinaryOutage()
+    {
+        await using var db = CreateDb();
+        db.Movies.Add(new() { EntryId = 18, ArrId = 42, ArrInstance = "radarr", Title = "Fixture" });
+        await db.SaveChangesAsync();
+        var calls = 0;
+        byte[] replacement = [0xFF, 0xD8, 0xFF, 0x01, 0xD9];
+        var service = new ArrThumbnailService(db, LoadConfig(), CreateFactory(_ => ++calls switch
+        {
+            1 => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(FakeJpegBytes()) },
+            2 => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(replacement) },
+            _ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+        }));
+        var first = await service.GetThumbnailAsync("radarr", "radarr", 18);
+        var cachePath = Directory.GetFiles(Path.Combine(_root, "cache", "thumbnails"), "*.bin").Single();
+        File.SetLastWriteTimeUtc(cachePath, DateTime.UtcNow.AddDays(-2));
+        var second = await service.GetThumbnailAsync("radarr", "radarr", 18);
+        second!.Value.Bytes.Should().Equal(replacement);
+        second.Value.ETag.Should().NotBe(first!.Value.ETag);
+        File.SetLastWriteTimeUtc(cachePath, DateTime.UtcNow.AddDays(-2));
+        var fallback = await service.GetThumbnailAsync("radarr", "radarr", 18);
+        fallback!.Value.Bytes.Should().Equal(replacement);
+        fallback.Value.ETag.Should().Be(second.Value.ETag);
+    }
+
+    [Fact]
     public async Task CachedArtworkMustMatchCurrentCatalogAndEndpoint()
     {
         const int id = 8911;

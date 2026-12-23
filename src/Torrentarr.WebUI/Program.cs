@@ -1164,74 +1164,6 @@ app.MapGet("/web/radarr/{category}/movies", async (string category, TorrentarrCo
     });
 });
 
-// Lidarr albums for specific category
-app.MapGet("/web/lidarr/{category}/albums", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, int? page, int? pageSize, int? page_size, string? q, bool? monitored, bool? has_file, bool? quality_met, bool? is_request) =>
-{
-    var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
-    // Keep the legacy one-based contract unless the caller uses the documented page_size.
-    var legacyPaging = !page_size.HasValue;
-    var currentPage = page ?? (legacyPaging ? 1 : 0);
-    var currentPageSize = page_size ?? pageSize ?? 50;
-    var skip = Pagination.Offset(currentPage, currentPageSize, oneBased: legacyPaging);
-
-    var allAlbums = db.Albums.Where(a => keys.Contains(a.ArrInstance));
-    // §6.3: text search filter (matches artist or album title)
-    if (!string.IsNullOrWhiteSpace(q))
-        allAlbums = allAlbums.Where(a =>
-            (a.Title != null && a.Title.Contains(q)) ||
-            (a.ArtistTitle != null && a.ArtistTitle.Contains(q)));
-    var query = ArrCatalogEndpoints.FilterLidarrAlbums(allAlbums, monitored, has_file, quality_met, is_request);
-    var totalAlbums = await query.CountAsync();
-    var monitoredCount = await allAlbums.CountAsync(a => a.Monitored);
-    var availableCount = await allAlbums.CountAsync(a => a.HasFile);
-    // §6.4: additional aggregate counts
-    var missingAlbumCount = await allAlbums.CountAsync(a => !a.HasFile && a.Monitored);
-    var qualityMetAlbumCount = await allAlbums.CountAsync(a => a.QualityMet);
-    var requestsAlbumCount = await allAlbums.CountAsync(a => a.IsRequest);
-
-    var ordered = legacyPaging
-        ? query.OrderByDescending(a => a.EntryId)
-        : query.OrderBy(a => a.Title).ThenBy(a => a.EntryId);
-    var albums = await ordered
-        .Skip(skip)
-        .Take(currentPageSize)
-        .Select(a => new
-        {
-            album = new
-            {
-                id = a.EntryId,
-                a.Title,
-                a.Monitored,
-                a.HasFile,
-                a.QualityMet,
-                a.CustomFormatMet,
-                a.CustomFormatScore,
-                a.MinCustomFormatScore,
-                a.IsRequest,
-                a.Upgrade,
-                a.Reason,
-                a.Searched,
-                a.QualityProfileId,
-                a.QualityProfileName,
-                a.ArrId,
-                a.ArrInstance
-            },
-            totals = new { available = a.HasFile ? 1 : 0, monitored = a.Monitored ? 1 : 0 },
-            tracks = new List<object>()
-        })
-        .ToListAsync();
-
-    return Results.Ok(new
-    {
-        category,
-        total = totalAlbums,
-        page = currentPage,
-        page_size = currentPageSize,
-        counts = new { available = availableCount, monitored = monitoredCount, missing = missingAlbumCount, quality_met = qualityMetAlbumCount, requests = requestsAlbumCount },
-        albums
-    });
-});
-
 // Arr instances info — returns { arr: ArrInfo[] } matching frontend ArrListResponse
 app.MapGet("/web/arr", (TorrentarrConfig config) =>
 {
@@ -1488,6 +1420,7 @@ app.MapWorkerHistory("/web");
 app.MapSharedFileFilters("/web");
 app.MapFailedTorrentDestinations("/web");
 app.MapArrCatalogEndpoints();
+app.MapLidarrCatalogEndpoints(legacyWebAlbumPaging: true);
 
 // Meta info — matches frontend MetaResponse interface (includes auth flags)
 app.MapGet("/web/meta", (TorrentarrConfig cfg) =>

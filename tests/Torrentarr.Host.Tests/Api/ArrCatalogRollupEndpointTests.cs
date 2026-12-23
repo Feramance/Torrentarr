@@ -218,6 +218,37 @@ public class ArrCatalogRollupEndpointTests : IClassFixture<ArrCatalogWebApplicat
         json.GetProperty("counts_tracks").GetProperty("available").GetInt32().Should().Be(1);
     }
 
+    [Theory]
+    [InlineData("web")]
+    [InlineData("api")]
+    public async Task LidarrFlatAndGroupedFiltersHaveTheirOwnTotalsAndGlobalMonitoredCounts(string prefix)
+    {
+        _factory.SetConfigEnv();
+        using var scope = _factory.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await CatalogTestDataSeeder.SeedLidarrArtistsAsync(db);
+        db.Tracks.AddRange(new TrackFilesModel { EntryId = 102, AlbumId = 10, ArrInstance = "lidarr", Title = "Unmonitored present", Monitored = false, HasFile = true },
+            new TrackFilesModel { EntryId = 103, AlbumId = 10, ArrInstance = "lidarr", Title = "Unmonitored missing", Monitored = false, HasFile = false });
+        await db.SaveChangesAsync();
+        var client = _factory.CreateClientWithApiToken();
+        async Task<JsonElement> Get(string path) => JsonDocument.Parse(await client.GetStringAsync($"/{prefix}/lidarr/lidarr/{path}")).RootElement;
+        var filtered = await Get("albums?has_file=true&flat_mode=true&page_size=1&page=2");
+        filtered.GetProperty("total").GetInt32().Should().Be(3);
+        filtered.GetProperty("tracks").EnumerateArray().Should().ContainSingle().Which.GetProperty("albumId").GetInt32().Should().Be(10);
+        var grouped = await Get("albums?q=Album%20A&page_size=1");
+        grouped.GetProperty("total").GetInt32().Should().Be(1);
+        var flat = await Get("albums?flat_mode=true&q=Album%20B");
+        flat.GetProperty("total").GetInt32().Should().Be(1);
+        flat.GetProperty("tracks").EnumerateArray().Should().ContainSingle().Which.GetProperty("id").GetInt32().Should().Be(101);
+        var tracks = await Get("tracks?q=Track%201");
+        tracks.GetProperty("total").GetInt32().Should().Be(1);
+        var counts = tracks.GetProperty("counts");
+        counts.GetProperty("available").GetInt32().Should().Be(1);
+        counts.GetProperty("monitored").GetInt32().Should().Be(2);
+        counts.GetProperty("missing").GetInt32().Should().Be(1);
+        (await Get("albums?flat_mode=true")).GetProperty("total").GetInt32().Should().Be(4);
+    }
+
     [Fact]
     public async Task ApiArr_MirrorsWebCounts()
     {

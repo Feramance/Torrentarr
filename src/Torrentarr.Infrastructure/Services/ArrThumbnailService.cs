@@ -16,6 +16,7 @@ namespace Torrentarr.Infrastructure.Services;
 public class ArrThumbnailService
 {
     private const int MaxBytes = 5 * 1024 * 1024;
+    private static readonly TimeSpan CacheLifetime = TimeSpan.FromDays(1);
     private readonly TorrentarrDbContext _db;
     private readonly TorrentarrConfig _config;
     private readonly IHttpClientFactory _httpClientFactory;
@@ -50,14 +51,19 @@ public class ArrThumbnailService
         var arrId = media.ArrId;
         var cacheKey = CacheKey(arrType, instance.Value.URI, media.ArrId, media.CatalogId, media.Title);
         var cachePath = Path.Combine(_cacheDir, Sha256Hex(cacheKey)[..40] + ".bin");
+        (byte[] Bytes, string ContentType, string ETag)? cached = null;
         try
         {
-            if (new FileInfo(cachePath) is { Exists: true, Length: <= MaxBytes })
+            if (new FileInfo(cachePath) is { Exists: true, Length: <= MaxBytes } info)
             {
                 var bytes = await File.ReadAllBytesAsync(cachePath, ct);
                 var mime = GuessMime(bytes);
                 if (bytes.Length <= MaxBytes && mime != "application/octet-stream")
-                    return (bytes, mime, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
+                {
+                    cached = (bytes, mime, Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant());
+                    var age = DateTime.UtcNow - info.LastWriteTimeUtc;
+                    if (age >= TimeSpan.Zero && age < CacheLifetime) return cached;
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -89,7 +95,7 @@ public class ArrThumbnailService
                         ex is HttpRequestException or ArrApiException or Newtonsoft.Json.JsonException or OperationCanceledException or TimeoutException)
                     {
                         _logger?.LogDebug("Artwork discovery for {Instance} failed: {Evidence}", instance.Key, DiagnosticText.Error(ex));
-                        return null;
+                        return cached;
                     }
                 }
                 continue;
@@ -101,7 +107,7 @@ public class ArrThumbnailService
         }
 
         _logger?.LogDebug("Artwork unavailable for {Instance}, entry {EntryId}: {Evidence}", instance.Key, entryId, failureEvidence);
-        return null;
+        return cached;
     }
 
     private async Task CacheImageAsync(string path, byte[] bytes, CancellationToken ct)

@@ -353,7 +353,9 @@ Torrentarr's Arr views offer:
 | `has_file` | `bool` | Filter by file availability |
 | `quality_met` | `bool` | Filter by quality cutoff |
 | `is_request` | `bool` | Filter by request status |
-| `flat_mode` | `bool` | Flat track view (default: false) |
+| `flat_mode` | `bool` | Flat track view (default: false); album filters also scope the returned tracks |
+
+The `total` is the filtered row count for the selected mode. Catalog-wide counts remain unfiltered; available and missing counts refer to monitored items.
 
 **Response**:
 ```json
