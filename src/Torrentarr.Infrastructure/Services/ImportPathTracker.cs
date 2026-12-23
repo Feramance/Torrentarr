@@ -11,9 +11,12 @@ public class ImportPathTracker : IImportPathTracker
     private static string Instance(string id) => id.ToUpperInvariant();
     private static string PathKey(string path) => OperatingSystem.IsWindows() ? path.ToUpperInvariant() : path;
 
-    public bool IsPathAlreadyScanned(string instanceId, string normalizedPath)
+    public bool IsPathAlreadyScanned(string instanceId, string normalizedPath) =>
+        GetScannedHash(instanceId, normalizedPath) != null;
+
+    public string? GetScannedHash(string instanceId, string normalizedPath)
     {
-        lock (_gate) return !string.IsNullOrEmpty(normalizedPath) && _scanned.ContainsKey((Instance(instanceId), PathKey(normalizedPath)));
+        lock (_gate) return string.IsNullOrEmpty(normalizedPath) ? null : _scanned.GetValueOrDefault((Instance(instanceId), PathKey(normalizedPath)));
     }
 
     public void InvalidateTorrent(string instanceId, string hash)

@@ -585,7 +585,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 return;
             }
             localContentPath = Path.GetFullPath(localContentPath);
-            if (_pathTracker?.IsPathAlreadyScanned(torrent.QBitInstanceName, localContentPath) == true)
+            if (await HasActiveImportPathClaimAsync(client, torrent, localContentPath, cancellationToken))
             {
                 _logger.LogInformation("Skipping import — path already sent to scan: {Path}", localContentPath);
                 return;
@@ -629,6 +629,39 @@ public partial class TorrentProcessor : ITorrentProcessor
     /// zero valid (probeable) media, blocklist the queue item and delete local files.
     /// Missing ffprobe and ebook/comic suffixes count as valid. Not FailedCategory.
     /// </summary>
+    private async Task<bool> HasActiveImportPathClaimAsync(ITorrentClient client, TorrentInfo torrent, string localPath, CancellationToken ct)
+    {
+        if (_pathTracker == null || !_pathTracker.IsPathAlreadyScanned(torrent.ClientInstanceId, localPath)) return false;
+        var scannedHash = _pathTracker.GetScannedHash(torrent.ClientInstanceId, localPath);
+        if (string.IsNullOrWhiteSpace(scannedHash) || scannedHash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)) return true;
+        try
+        {
+            // A path may be replaced before filesystem pruning ever observes its absence.
+            // Keep duplicate protection when the previous torrent still references that path,
+            // or when the client's current inventory cannot be verified.
+            var previous = await client.GetTorrentAsync(scannedHash, ct);
+            if (!_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)) return true;
+            if (previous == null)
+            {
+                _pathTracker.InvalidateTorrent(torrent.ClientInstanceId, scannedHash);
+                return _pathTracker.IsPathAlreadyScanned(torrent.ClientInstanceId, localPath);
+            }
+            if (!previous.Hash.Equals(scannedHash, StringComparison.OrdinalIgnoreCase)) return true;
+            previous.ClientInstanceId = torrent.ClientInstanceId;
+            var previousPath = LocalImportContentPath(previous);
+            if (string.IsNullOrWhiteSpace(previousPath) || string.Equals(Path.GetFullPath(previousPath), localPath,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) return true;
+            // Do not release a newer claim that appeared during the read.
+            return !string.Equals(_pathTracker.GetScannedHash(torrent.ClientInstanceId, localPath), scannedHash, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Previous import path claim could not be verified for {Hash}; keeping duplicate protection", torrent.Hash);
+            return true;
+        }
+    }
+
     internal async Task RunPostImportAutoDeleteCleanupAsync(
         TorrentInfo torrent,
         ArrInstanceConfig arrCfg,

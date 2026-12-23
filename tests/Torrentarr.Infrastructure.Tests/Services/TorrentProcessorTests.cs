@@ -1382,8 +1382,11 @@ public sealed class TorrentProcessorTests : IDisposable
         }
     }
 
-    [Fact]
-    public async Task MappedImportTracksAndValidatesLocalFilesAndAllowsReusedPathAfterPruning()
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task MappedImportTracksAndValidatesLocalFilesAndAllowsReusedPathAfterReplacement(bool pruneBeforeReplacement, bool previousMoved)
     {
         const string instance = "qBit";
         const string category = "radarr-hd";
@@ -1434,14 +1437,44 @@ public sealed class TorrentProcessorTests : IDisposable
         tracker.IsPathAlreadyScanned(instance, remote).Should().BeFalse();
         media.Verify(s => s.ValidateFileAsync(local, It.IsAny<CancellationToken>()), Times.Once);
 
-        File.Delete(local);
-        ClientDownloadPaths.PruneCache(config, tracker);
-        tracker.IsHashAlreadyScanned(instance, hashes[0]).Should().BeFalse();
+        // The same mapped path still belongs to another current torrent; avoid a duplicate scan.
+        await processor.ImportTorrentAsync(hashes[1], instance);
+        imports.Verify(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == hashes[1]), category,
+            It.IsAny<CancellationToken>()), Times.Never);
+
+        if (!pruneBeforeReplacement && !previousMoved)
+        {
+            RegisterTestClient(manager, instance, new StubQBittorrentClient(torrents[1]) { UnavailableHash = hashes[0] });
+            await processor.ImportTorrentAsync(hashes[1], instance);
+            imports.Verify(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == hashes[1]), category,
+                It.IsAny<CancellationToken>()), Times.Never);
+            tracker.IsHashAlreadyScanned(instance, hashes[0]).Should().BeTrue();
+        }
+        if (previousMoved)
+        {
+            File.Move(local, Path.Combine(directory.Path, "previous.mkv"));
+            torrents[0].ContentPath = remoteRoot + "/previous.mkv";
+            RegisterTestClient(manager, instance, new StubQBittorrentClient(torrents));
+        }
+        else RegisterTestClient(manager, instance, new StubQBittorrentClient(torrents[1]));
+        if (pruneBeforeReplacement)
+        {
+            File.Delete(local);
+            ClientDownloadPaths.PruneCache(config, tracker);
+            tracker.IsHashAlreadyScanned(instance, hashes[0]).Should().BeFalse();
+        }
+        else
+        {
+            // A has left the client, but disk replacement happens before any prune can observe a missing path.
+            tracker.IsHashAlreadyScanned(instance, hashes[0]).Should().BeTrue();
+        }
         await File.WriteAllTextAsync(local, "replacement fixture");
         await processor.ImportTorrentAsync(hashes[1], instance);
         imports.Verify(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == hashes[1] && t.ContentPath == remote), category,
             It.IsAny<CancellationToken>()), Times.Once);
         media.Verify(s => s.ValidateFileAsync(local, It.IsAny<CancellationToken>()), Times.Exactly(2));
+        tracker.IsHashAlreadyScanned(instance, hashes[0]).Should().Be(previousMoved);
+        tracker.GetScannedHash(instance, local).Should().Be(hashes[1]);
         deletion.VerifyNoOtherCalls();
     }
 
@@ -2514,6 +2547,7 @@ public sealed class TorrentProcessorTests : IDisposable
     private sealed class StubQBittorrentClient : QBittorrentClient
     {
         private readonly List<TorrentInfo> _torrents;
+        public string? UnavailableHash { get; set; }
 
         public StubQBittorrentClient(params TorrentInfo[] torrents)
             : base("127.0.0.1", 1, "u", "p")
@@ -2528,6 +2562,8 @@ public sealed class TorrentProcessorTests : IDisposable
             => Task.FromResult(_torrents);
 
         public override Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
-            => Task.FromResult(_torrents.SingleOrDefault(torrent => torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)));
+            => string.Equals(UnavailableHash, hash, StringComparison.OrdinalIgnoreCase)
+                ? Task.FromException<TorrentInfo?>(new IOException("fixture read unavailable"))
+                : Task.FromResult(_torrents.SingleOrDefault(torrent => torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)));
     }
 }

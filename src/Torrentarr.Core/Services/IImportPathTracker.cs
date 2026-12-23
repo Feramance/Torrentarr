@@ -6,6 +6,7 @@ namespace Torrentarr.Core.Services;
 public interface IImportPathTracker
 {
     bool IsPathAlreadyScanned(string instanceId, string normalizedPath);
+    string? GetScannedHash(string instanceId, string normalizedPath);
     bool IsHashAlreadyScanned(string instanceId, string hash);
     DateTimeOffset? GetScanStartedAt(string instanceId, string hash);
     void Clear();
