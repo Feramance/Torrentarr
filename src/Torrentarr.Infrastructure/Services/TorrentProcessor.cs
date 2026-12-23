@@ -624,11 +624,6 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
     }
 
-    /// <summary>
-    /// qBitrr folder_cleanup: after Downloaded*Scan, if AutoDelete and the content folder has
-    /// zero valid (probeable) media, blocklist the queue item and delete local files.
-    /// Missing ffprobe and ebook/comic suffixes count as valid. Not FailedCategory.
-    /// </summary>
     private async Task<bool> HasActiveImportPathClaimAsync(ITorrentClient client, TorrentInfo torrent, string localPath, CancellationToken ct)
     {
         if (_pathTracker == null || !_pathTracker.IsPathAlreadyScanned(torrent.ClientInstanceId, localPath)) return false;
@@ -662,6 +657,11 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
     }
 
+    /// <summary>
+    /// qBitrr folder_cleanup: after Downloaded*Scan, if AutoDelete and the content folder has
+    /// zero valid (probeable) media, blocklist the queue item and delete local files.
+    /// Missing ffprobe and ebook/comic suffixes count as valid. Not FailedCategory.
+    /// </summary>
     internal async Task RunPostImportAutoDeleteCleanupAsync(
         TorrentInfo torrent,
         ArrInstanceConfig arrCfg,
