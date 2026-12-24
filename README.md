@@ -185,7 +185,6 @@ npm run build   # Production bundle
 ## Issues & Support
 
 - **Report Bugs:** [GitHub Issues](https://github.com/Feramance/Torrentarr/issues)
-- **Discussions:** [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions)
 
 ## Contributing
 

@@ -28,7 +28,7 @@ public static class ConfigurationDependencies
             foreach (var instance in instances.Properties())
             {
                 var search = instance.Value["EntrySearch"] as JObject;
-                pacing[instance.Name] = Hash(new JArray(search?["SearchLimit"], search?["SearchRequestsEvery"]).ToString(Formatting.None));
+                pacing[instance.Name] = Hash(new JArray(search?["SearchLimit"] ?? JValue.CreateNull(), search?["SearchRequestsEvery"] ?? JValue.CreateNull()).ToString(Formatting.None));
                 search?.Remove("SearchLimit");
                 search?.Remove("SearchRequestsEvery");
             }

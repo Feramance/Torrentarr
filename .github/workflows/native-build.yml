@@ -47,7 +47,7 @@ jobs:
         overwrite: true
 
   native:
-    name: Native build (${{ matrix.rid }})
+    name: Native build (${{ matrix.rid }}${{ matrix.shard && format(', {0}', matrix.shard) || '' }})
     needs: frontend
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -61,8 +61,14 @@ jobs:
           rid: linux-arm64
         - runner: windows-2025
           rid: win-x64
+        # The two complementary filters partition all non-live Intel macOS tests.
         - runner: macos-15-intel
           rid: osx-x64
+          filter: Category!=Live&FullyQualifiedName!~ImportPreflightTests&FullyQualifiedName!~ReauditRegressionTests&FullyQualifiedName!~SonarrApiDiscoveryTests
+        - runner: macos-15-intel
+          rid: osx-x64
+          shard: slow-tests
+          filter: Category!=Live&(FullyQualifiedName~ImportPreflightTests|FullyQualifiedName~ReauditRegressionTests|FullyQualifiedName~SonarrApiDiscoveryTests)
         - runner: macos-15
           rid: osx-arm64
     env:
@@ -110,19 +116,21 @@ jobs:
         fi
     - name: Run .NET tests (non-live)
       env:
+        TEST_PROJECT: ${{ matrix.shard && 'tests/Torrentarr.Infrastructure.Tests/' || '.' }}
+        TEST_FILTER: ${{ matrix.filter || 'Category!=Live' }}
         TORRENTARR_PACKAGED_HOST: ${{ runner.temp }}/torrentarr-standalone/Torrentarr.Host${{ runner.os == 'Windows' && '.exe' || '' }}
-      run: dotnet test -c Release --no-build --logger trx --results-directory "$RUNNER_TEMP/test-results" --filter "Category!=Live"
+      run: dotnet test "$TEST_PROJECT" -c Release --no-build --logger trx --results-directory "$RUNNER_TEMP/test-results" --filter "$TEST_FILTER"
     - name: Upload test results
       if: always()
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
-        name: test-results-${{ matrix.rid }}
+        name: test-results-${{ matrix.rid }}${{ matrix.shard && format('-{0}', matrix.shard) || '' }}
         path: ${{ runner.temp }}/test-results/
         if-no-files-found: ignore
         retention-days: 7
         overwrite: true
     - name: Name release assets
-      if: inputs.release_build
+      if: inputs.release_build && !matrix.shard
       run: |
         package="$RUNNER_TEMP/torrentarr-standalone"
         mkdir -p release
@@ -136,7 +144,7 @@ jobs:
         cp "$package/Torrentarr.Host$suffix" "release/torrentarr-$host"
         cp "$package/Torrentarr.Workers$suffix" "release/torrentarr-workers-$worker"
     - name: Upload tested release assets
-      if: inputs.release_build
+      if: inputs.release_build && !matrix.shard
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: release-${{ matrix.rid }}

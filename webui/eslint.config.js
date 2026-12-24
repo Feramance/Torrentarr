@@ -33,4 +33,12 @@ export default defineConfig([
       ],
     },
   },
+  {
+    // Catalog modules intentionally export data definitions with private renderers.
+    // Their consumers reload the definition as a module during development.
+    files: [
+      "src/pages/arrCatalog/{radarr,sonarr,lidarr,readarr}Definition.tsx",
+    ],
+    rules: { "react-refresh/only-export-components": "off" },
+  },
 ]);

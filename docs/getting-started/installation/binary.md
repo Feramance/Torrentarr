@@ -273,7 +273,7 @@ Use Task Scheduler:
 6. Program: `C:\Program Files\Torrentarr\torrentarr.exe`
 7. Finish
 
-Or use [NSSM](https://nssm.cc/):
+Or use [NSSM](https://nssm.cc/download):
 
 ```powershell
 nssm install Torrentarr "C:\Program Files\Torrentarr\torrentarr.exe"

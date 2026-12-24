@@ -50,10 +50,8 @@ import QbitIcon from "./icons/qbittorrent.svg";
 import ConfigIcon from "./icons/gear.svg";
 import logoUrl from "./icons/logov2-clean.svg";
 import { ShellDialog } from "./components/ShellDialog";
-import {
-  TagMigrationPrompt,
-  useTagMigration,
-} from "./components/TagMigrationPrompt";
+import { TagMigrationPrompt } from "./components/TagMigrationPrompt";
+import { useTagMigration } from "./hooks/useTagMigration";
 import {
   NAVIGATE_TAB_EVENT,
   type NavigateTabDetail,

@@ -6,6 +6,8 @@ on:
     paths:
     - docs/**
     - mkdocs.yml
+    - mkdocs-overrides/**
+    - scripts/check-doc-links.sh
     - .github/workflows/docs.yml
     - .github/workflows/docs-check.yml
     - requirements.docs.txt

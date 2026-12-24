@@ -603,7 +603,7 @@ Detailed guides for each feature:
 - [Configuration Guide](../configuration/index.md) - Learn how to configure features
 - [Troubleshooting](../troubleshooting/index.md) - Common issues and solutions
 - [FAQ](../faq.md) - Frequently asked questions
-- [GitHub Issues](https://github.com/Drapersniper/Torrentarr/issues) - Report bugs or request features
+- [GitHub Issues](https://github.com/Feramance/Torrentarr/issues) - Report bugs or request features
 
 ---
 

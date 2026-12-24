@@ -101,7 +101,7 @@ import {
   shouldRefreshMetaAfterSave,
 } from "./config/configSaveResult";
 
-import type { useTagMigration } from "../components/TagMigrationPrompt";
+import type { useTagMigration } from "../hooks/useTagMigration";
 
 interface ConfigViewProps {
   section?: ConfigSection;

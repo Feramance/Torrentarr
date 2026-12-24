@@ -32,20 +32,25 @@ jobs:
     - name: Install documentation dependencies
       run: pip install -r requirements.docs.txt
     - name: Build documentation
+      env:
+        TORRENTARR_DOCS_SITE_URL: ${{ inputs.upload_pages && format('https://{0}.github.io/{1}/', github.repository_owner, github.event.repository.name) || 'http://127.0.0.1:8765/Torrentarr/' }}
       run: mkdocs build --strict --verbose
     - name: Check internal documentation links
-      run: linkchecker site/
+      env:
+        DOCS_SITE_PATH: ${{ inputs.upload_pages && github.event.repository.name || 'Torrentarr' }}
+      run: bash scripts/check-doc-links.sh internal
     - name: Check external documentation links
       if: '!inputs.upload_pages'
-      id: external
-      timeout-minutes: 5
-      continue-on-error: true
-      run: linkchecker site/ --check-extern --timeout=10 --ignore-url="^https://api.github.com" --ignore-url="^https://patreon.com" --ignore-url="^https://www.paypal.me"
-    - name: Summarize external link result
-      if: always() && !inputs.upload_pages
+      timeout-minutes: 6
       run: |
         echo '## External link check (advisory)' >> "$GITHUB_STEP_SUMMARY"
-        echo 'Result: ${{ steps.external.outcome }}' >> "$GITHUB_STEP_SUMMARY"
+        if timeout 240s bash scripts/check-doc-links.sh external; then
+          echo 'All external links checked successfully.' >> "$GITHUB_STEP_SUMMARY"
+        else
+          result=$?
+          echo "External link check reported problems (exit $result). See the step log." >> "$GITHUB_STEP_SUMMARY"
+          echo "::warning::External link check reported problems (exit $result). See the step log."
+        fi
     - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5
       if: inputs.upload_pages
       with:

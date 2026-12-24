@@ -1,6 +1,6 @@
 # Full Parity Matrix (qBitrr -> Torrentarr)
 
-This matrix preserves the baseline parity audit against upstream qBitrr master commit **329e604e4e8512b1e32ba86e61920e1ae1e07a65** (schema **5.14.6**). At that baseline, `SettingsConfig.ConfigVersion` defaulted to **6.15.2**; `ConfigurationLoader.ExpectedConfigVersion` was **6.15.2**, with **6.14.6** retained as the stalled-delay migration cutoff.
+This matrix preserves the baseline parity audit against upstream qBitrr master commit **`329e604e4e8512b1e32ba86e61920e1ae1e07a65`** (schema **5.14.6**). At that baseline, `SettingsConfig.ConfigVersion` defaulted to **6.15.2**; `ConfigurationLoader.ExpectedConfigVersion` was **6.15.2**, with **6.14.6** retained as the stalled-delay migration cutoff.
 
 ## Parity claim policy
 

@@ -317,8 +317,7 @@ See the [Development Guide](development/index.md) for:
 
 ### Where can I request features?
 
-- [GitHub Issues](https://github.com/Feramance/Torrentarr/issues) for bugs
-- [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions) for feature ideas
+- [GitHub Issues](https://github.com/Feramance/Torrentarr/issues) for bugs and feature ideas
 
 ### How do I backup my Torrentarr configuration?
 
@@ -776,7 +775,6 @@ Category = "radarr-movies"
 
 ## Need More Help?
 
-- 💬 **Community Support**: [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions)
 - 🐛 **Bug Reports**: [GitHub Issues](https://github.com/Feramance/Torrentarr/issues)
 - 📚 **Documentation**: You're reading it!
 - 🚀 **Quick Start**: [5-minute setup guide](getting-started/quickstart.md)

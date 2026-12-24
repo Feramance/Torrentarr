@@ -629,7 +629,6 @@ If you encounter issues during migration:
    ```
 
 4. **Ask for help:**
-   - [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions)
    - [GitHub Issues](https://github.com/Feramance/Torrentarr/issues)
    - Include:
      - Old version number

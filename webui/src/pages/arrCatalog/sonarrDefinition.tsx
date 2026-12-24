@@ -349,7 +349,7 @@ function useSonarrInstancePipeline(
         if (gen === fetchGenRef.current) setLoading(false);
       }
     },
-    [roundPageSize],
+    [roundPageSize, emptyTracker, keyRef, pagesRef, polling, wipePages],
   );
 
   const fetchInstanceRef = useRef(fetchInstance);

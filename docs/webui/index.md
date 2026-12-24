@@ -1215,7 +1215,6 @@ The WebUI supports full keyboard navigation:
 
 ### Community Support
 
-- **GitHub Discussions** - [Ask questions, share tips](https://github.com/Feramance/Torrentarr/discussions)
 - **GitHub Issues** - [Report bugs, request features](https://github.com/Feramance/Torrentarr/issues)
 - **Discord** - Real-time community chat
 
@@ -1232,7 +1231,7 @@ When reporting WebUI issues, include:
 
 ### Feature Requests
 
-Have an idea for the WebUI? [Open a discussion](https://github.com/Feramance/Torrentarr/discussions/categories/ideas) with:
+Have an idea for the WebUI? [Open a feature request](https://github.com/Feramance/Torrentarr/issues/new/choose) with:
 
 - **Use Case** - Why is this feature needed?
 - **Proposed Solution** - How should it work?

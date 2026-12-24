@@ -1048,6 +1048,6 @@ If database issues persist after following this guide:
 2. **Try Emergency Recovery**: Stop the Host, all Workers and any standalone WebUI using the data directory. Follow [offline recovery](#2-database-corruption) and [restore from backup](#restore-from-backup); preserve the original database, sidecars and recovery journals until verified.
 
 3. **Get Support**:
-   - [GitHub Issues](https://github.com/Drapersniper/Torrentarr/issues) - Report database bugs
+   - [GitHub Issues](https://github.com/Feramance/Torrentarr/issues) - Report database bugs
    - [FAQ](../faq.md) - Check for known database issues
    - Provide: Torrentarr version, error messages, database size, storage type (local/NFS/SMB)

@@ -174,12 +174,10 @@ docker exec torrentarr ls -la /downloads
 
 3. **Search existing issues:**
    - [GitHub Issues](https://github.com/Feramance/Torrentarr/issues)
-   - [Discussions](https://github.com/Feramance/Torrentarr/discussions)
 
 ### Where to Get Help
 
-- **GitHub Issues** - For bugs and feature requests
-- **GitHub Discussions** - For questions and community support
+- **GitHub Issues** - For bugs, feature requests and support questions
 - **Discord** - Real-time help from the community
 
 ### Creating a Good Issue Report
@@ -853,6 +851,6 @@ If you've tried the troubleshooting steps and still have issues:
 1. Review [Common Issues](common-issues.md) for detailed solutions
 2. Check [Docker-specific issues](docker.md) if using Docker
 3. Search [GitHub Issues](https://github.com/Feramance/Torrentarr/issues)
-4. Ask in [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions)
+4. Open a new issue if no existing report addresses the problem
 
 We're here to help! 🚀

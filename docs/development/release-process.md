@@ -52,7 +52,8 @@ workflow and classifier tests, config schema generation, pinned OpenAPI parity,
 documentation build and internal links, and CodeQL analysis of C#,
 JavaScript/TypeScript, Python and workflows are required. External documentation
 link checking is advisory. Documentation-only pull requests run the same
-required validation matrix.
+required validation matrix. Intel macOS uses complementary test filters on
+parallel native runners, covering the entire non-live suite.
 
 PR and nightly images are promoted only after applicable validation. Candidate
 images are assembled from the individual tested native images and are pulled

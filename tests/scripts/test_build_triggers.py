@@ -33,6 +33,16 @@ class BuildTriggerTests(unittest.TestCase):
         self.assertEqual({row["rid"] for row in matrix}, {"linux-x64", "linux-arm64", "win-x64", "osx-x64", "osx-arm64"})
         self.assertEqual(native["native"]["needs"], "frontend")
         self.assertIn("TORRENTARR_PACKAGED_HOST", str(native["native"]["steps"]))
+        intel = [row for row in matrix if row["rid"] == "osx-x64"]
+        self.assertEqual(len(intel), 2)
+        regular, slow = intel
+        excluded = regular["filter"].split("&FullyQualifiedName!~")[1:]
+        included = slow["filter"].removeprefix("Category!=Live&(").removesuffix(")").split("|")
+        self.assertEqual(set(included), {f"FullyQualifiedName~{name}" for name in excluded})
+        self.assertEqual(regular["filter"].split("&", 1)[0], "Category!=Live")
+        self.assertEqual(slow["shard"], "slow-tests")
+        upload = next(step for step in native["native"]["steps"] if step.get("name") == "Upload tested release assets")
+        self.assertEqual(upload["if"], "inputs.release_build && !matrix.shard")
 
     def test_docker_publication_follows_successful_gate_and_digest_validation(self):
         jobs = workflow("build.yml")["jobs"]
