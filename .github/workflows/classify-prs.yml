@@ -22,21 +22,14 @@ concurrency:
 
 jobs:
   classify:
-    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/master'
+    if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-    - name: Resolve trusted master revision
-      id: trusted
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/master" --jq .object.sha)
-        echo "sha=$sha" >> "$GITHUB_OUTPUT"
-    - name: Check out trusted base branch
+    # For pull_request_target, GitHub supplies the trusted default-branch revision.
+    - name: Check out trusted master revision
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
-        ref: ${{ steps.trusted.outputs.sha }}
         persist-credentials: false
     - name: Set up Python
       uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0

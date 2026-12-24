@@ -56,8 +56,10 @@ class BuildTriggerTests(unittest.TestCase):
 
     def test_codeql_fails_on_analysis_errors_and_covers_workflows(self):
         analyze = workflow("codeql.yml")["jobs"]["analyze"]
-        self.assertEqual({row["language"] for row in analyze["strategy"]["matrix"]["include"]},
+        self.assertEqual(set(analyze["strategy"]["matrix"]["language"]),
                          {"actions", "python", "csharp", "javascript-typescript"})
+        self.assertEqual(analyze["env"]["CODEQL_ACTION_ANALYSIS_KEY"],
+                         ".github/workflows/codeql.yml:analyze")
         self.assertFalse(any(step.get("continue-on-error") for step in analyze["steps"]))
 
 

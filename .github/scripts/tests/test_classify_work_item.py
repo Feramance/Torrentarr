@@ -469,10 +469,9 @@ class WorkflowSecurityTests(unittest.TestCase):
             Path(__file__).parents[2] / "workflows" / "classify-prs.yml"
         ).read_text()
         self.assertIn("pull_request_target:", workflow)
-        self.assertIn("steps.trusted.outputs.sha", workflow)
-        self.assertIn("git/ref/heads/master", workflow)
-        self.assertNotIn("github.event.pull_request.head.sha", workflow)
-        self.assertNotIn("github.event.pull_request.head.ref", workflow)
+        self.assertIn("if: github.ref == 'refs/heads/master'", workflow)
+        self.assertNotIn("ref:", workflow)
+        self.assertNotIn("repository:", workflow)
         self.assertIn("persist-credentials: false", workflow)
 
     def test_material_issue_comments_trigger_reclassification(self) -> None:

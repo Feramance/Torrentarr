@@ -35,6 +35,9 @@ rehearsal at the production image.
 
 Require both `CI gate` and `automation/classification` through branch protection
 and keep the branch up to date. The merge policy requires the same checks.
+In **Settings → Actions → Policies**, allow `pull_request_target` and
+`workflow_dispatch` for `.github/workflows/classify-prs.yml`. The classifier
+uses the trusted master revision supplied by GitHub.
 Enable administrator enforcement, conversation resolution, read-only default
 workflow permissions, full-SHA action references and secret push protection
 after verifying the new workflows in an isolated rehearsal.
@@ -47,7 +50,8 @@ Frontend lint/tests/build, Docker permissions on both native architectures,
 workflow and classifier tests, config schema generation, pinned OpenAPI parity,
 documentation build and internal links, and CodeQL analysis of C#,
 JavaScript/TypeScript, Python and workflows are required. External documentation
-link checking is advisory.
+link checking is advisory. Documentation-only pull requests run the same
+required validation matrix.
 
 PR and nightly images are promoted only after applicable validation. Candidate
 images are assembled from the individual tested native images and are pulled
