@@ -35,11 +35,15 @@ category, location, or re-addition invalidates an earlier removal decision.
 Torrentarr stores idle upload, metadata and stalled-download timer start and expiry
 as UTC timestamps in its database, scoped to the client, torrent hash, addition
 time and timer type. Restarting or replacing the container does not restart an
-unchanged timer; changing the grace duration recalculates its deadline. Fresh
-progress, a resumed download or a replacement torrent invalidates old evidence.
+unchanged timer; changing the grace duration recalculates its deadline. Client-reported seeding time and valid download activity timestamps are preferred.
+An unavailable connection, failed response or omitted torrent in a category-filtered result cannot prove disappearance.
+A complete authoritative client inventory or verified lookup can invalidate an absent or replaced torrent; fresh
+progress, observed interruption, or a resumed download resets the applicable clock.
 An expired timer is only a reason to reevaluate the current torrent: the final
 client, storage, import and HnR checks still apply. Time offline is not proof of
-tracker seeding credit.
+tracker seeding credit. A deliberate database-only backup restore is different from
+a normal restart: a backup cannot atomically include concurrent on-disk interruption
+receipts, so restored observational clocks are conservatively re-established.
 
 ## Finished uploads that are paused
 

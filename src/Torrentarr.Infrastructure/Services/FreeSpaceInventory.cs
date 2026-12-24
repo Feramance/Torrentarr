@@ -45,8 +45,6 @@ public sealed class FreeSpaceInventory
             if (!string.IsNullOrWhiteSpace(cfg.Host) && cfg.Host != "CHANGE_ME" && !cfg.Disabled && !clients.ContainsKey(id))
             {
                 result.FailedClients.Add(id);
-                if (db != null)
-                    await AutomationInventoryObservation.RecordFailureAsync(db, id, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct, logger);
             }
         foreach (var (id, client) in clients)
         {
@@ -65,8 +63,6 @@ public sealed class FreeSpaceInventory
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 var unexplainedCancellation = ex is OperationCanceledException && !timeout.IsCancellationRequested;
-                if (db != null)
-                    await AutomationInventoryObservation.RecordFailureAsync(db, id, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct, logger);
                 if (unexplainedCancellation) throw;
                 result.FailedClients.Add(id);
                 logger.LogWarning(ex, "[{Instance}] FreeSpace: unable to enumerate torrents", id);

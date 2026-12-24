@@ -83,25 +83,25 @@ internal static class RetirementGuard
     }
 
     internal static async Task ForgetAsync(TorrentarrDbContext db, TorrentarrConfig config, string clientId,
-        string? category, IReadOnlyList<TorrentInfo>? inventory, CancellationToken ct)
+        string? category, IReadOnlyList<TorrentInfo> inventory, CancellationToken ct)
     {
         if (!db.Database.IsSqlite()) return;
         var policy = config.GetTorrentClient(clientId)?.CategorySeeding;
         if (policy == null || policy.MinimumUploadInactivitySeconds <= 0 && !policy.Categories.Any(c => c.MinimumUploadInactivitySeconds > 0))
             return;
         var id = clientId.ToUpperInvariant();
-        var query = db.RetirementUploads.Where(o => o.Client == id);
-        if (inventory != null)
+        if (inventory.Any(t => string.IsNullOrWhiteSpace(t.Hash))) return;
+        var present = inventory.ToLookup(t => t.Hash.ToUpperInvariant());
+        foreach (var row in await db.RetirementUploads.AsNoTracking().Where(o => o.Client == id).ToListAsync(ct))
         {
-            if (category != null)
-            {
-                var normalized = CategoryPathHelper.NormalizeCategory(category);
-                query = query.Where(o => o.Category == normalized);
-            }
-            var hashes = inventory.Where(t => t.Progress >= 1 && t.AmountLeft == 0)
-                .Select(t => t.Hash.ToUpperInvariant()).ToArray();
-            query = query.Where(o => !hashes.Contains(o.Hash));
+            // A filtered omission is not proof of absence. A returned positive activity/state change is evidence.
+            var changed = present[row.Hash].Any(t => t.AddedOn > 0 && (t.AddedOn != row.AddedOn
+                || t.HasObservedCategory && CategoryPathHelper.NormalizeCategory(t.Category) != row.Category
+                || t.UploadSpeed > 0 || t.AmountLeft > 0 || t.Progress is > 0 and < 1
+                || t.ObservedUploaded is >= 0 && row.Uploaded >= 0 && t.Uploaded != row.Uploaded));
+            if (!changed && (category != null || present.Contains(row.Hash))) continue;
+            await db.RetirementUploads.Where(o => o.Client == id && o.Hash == row.Hash && o.AddedOn == row.AddedOn
+                && o.Seen == row.Seen).ExecuteDeleteAsync(ct);
         }
-        await query.ExecuteDeleteAsync(ct);
     }
 }

@@ -126,7 +126,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             try
             {
-                var trackers = await TrackerObservation.ReadAsync(_dbContext, client, current, _clock, ct, _logger, _issues, readPrivacy: true);
+                var trackers = await TrackerObservation.ReadAsync(client, current, ct, readPrivacy: true);
                 if (trackers == null || TrackerRecovery.ResumeCooldownActive(_dbContext, current.ClientInstanceId, trackers, _clock.GetUtcNow())
                     || _seedingService.GetProtectionDecisions(current, trackers)?.Any(d => d.NativeStopLimitRisk) == true)
                     return;
@@ -175,7 +175,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         if (current == null || !SeedingService.SameRemovalCandidate(torrent, current)) return false;
         current.ClientInstanceId = torrent.ClientInstanceId;
         if (HasTag(current, IgnoredTag) || HasTag(current, FreeSpacePausedTag) || !(current.IsStopped || current.State.Contains("paused", StringComparison.OrdinalIgnoreCase))) return false;
-        var trackers = await TrackerObservation.ReadAsync(_dbContext, client, current, _clock, ct, _logger, _issues, readPrivacy: true);
+        var trackers = await TrackerObservation.ReadAsync(client, current, ct, readPrivacy: true);
         var decisions = _seedingService.GetProtectionDecisions(current, trackers);
         if (decisions?.Any(d => d.State != "eligible") != true) return false;
         if (decisions.Any(d => d.NativeStopLimitRisk))
@@ -221,34 +221,20 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
     }
 
-    private async Task RecordClientInterruptionAsync(string clientId, List<Exception> failures, CancellationToken ct)
+    private void RecordClientInterruption(string clientId)
     {
         _downloadStalls?.InvalidateClient(clientId);
-        var observedAt = _clock.GetUtcNow().ToUnixTimeSeconds();
-        PendingAdditionalStallReset.RecordClientInterruption(_dbContext, clientId, observedAt, _logger);
-        await FlushStallInterruptionAsync(clientId, failures, ct);
         _stalledUploads?.ForgetDisconnected(clientId);
-        try { await RetirementGuard.ForgetAsync(_dbContext, _config, clientId, null, null, ct); }
-        catch (Exception ex) when (ex is not OperationCanceledException) { failures.Add(ex); }
     }
 
     private async Task ResetObservedStallAsync(TorrentInfo torrent, long observedAt, bool includeBase, CancellationToken ct)
     {
-        try
+        await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () =>
         {
-            await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () =>
-            {
-                if (includeBase) DownloadStallTracker.Reset(_dbContext, torrent, observedAt);
-                else DownloadStallTracker.ResetAdditional(_dbContext, torrent, observedAt);
-                return true;
-            }, ct, _logger, _issues);
-        }
-        catch (SqliteWriteBusyException)
-        {
-            PendingAdditionalStallReset.Record(_dbContext, torrent.ClientInstanceId,
-                observedAt > 0 ? observedAt : _clock.GetUtcNow().ToUnixTimeSeconds(), _logger);
-            throw;
-        }
+            if (includeBase) DownloadStallTracker.Reset(_dbContext, torrent, observedAt);
+            else DownloadStallTracker.ResetAdditional(_dbContext, torrent, observedAt);
+            return true;
+        }, ct, _logger, _issues);
     }
 
     private async Task<List<TorrentInfo>> ReadClientTorrentsAsync(string id, ITorrentClient client, string? category, List<Exception> failures, HashSet<string> observedClients, CancellationToken ct)
@@ -273,7 +259,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            await RecordClientInterruptionAsync(id, failures, ct);
+            RecordClientInterruption(id);
             _logger.LogWarning(ex, "Unable to read torrent client {Instance}", id);
             failures.Add(ex);
             return [];
@@ -304,7 +290,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             && !allClients.ContainsKey(p.Key)).Select(p => p.Key).ToList();
         var failures = new List<Exception>();
         foreach (var id in missingClients)
-            await RecordClientInterruptionAsync(id, failures, cancellationToken);
+            RecordClientInterruption(id);
         if (allClients.Count == 0)
             throw new TorrentProcessingUnavailableException("No connected torrent client is available for the requested scan.");
         try
@@ -874,34 +860,35 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             // A long category scan must not starve late candidates or authorize them from stale counters.
             var readStarted = _clock.GetUtcNow().ToUnixTimeSeconds();
-            TorrentInfo? latest;
-            try { latest = await stalledClient.GetTorrentAsync(torrent.Hash, ct); }
-            catch (Exception) when (!ct.IsCancellationRequested)
-            {
-                await ResetObservedStallAsync(torrent, _clock.GetUtcNow().ToUnixTimeSeconds(), includeBase: false, ct);
-                throw;
-            }
+            var latest = await stalledClient.GetTorrentAsync(torrent.Hash, ct);
             var readCompleted = _clock.GetUtcNow().ToUnixTimeSeconds();
             if (readCompleted >= readStarted && readCompleted - readStarted <= maxObservationGap
-                && latest != null && SeedingService.SameRemovalCandidate(torrent, latest)
+                && latest != null && latest.HasObservedCategory && SeedingService.SameRemovalCandidate(torrent, latest)
+                && (!torrent.ObservedDownloaded.HasValue || latest.ObservedDownloaded.HasValue)
                 && latest.Downloaded == torrent.Downloaded && latest.AmountLeft == torrent.AmountLeft
                 && latest.ReportedDownloadSpeed == torrent.ReportedDownloadSpeed
                 && latest.ReportedAvailability == torrent.ReportedAvailability
-                && latest.Tags == torrent.Tags && latest.SuperSeeding == torrent.SuperSeeding)
+                && (!torrent.HasObservedTags || latest.HasObservedTags) && latest.Tags == torrent.Tags
+                && (!torrent.HasObservedSuperSeeding || latest.HasObservedSuperSeeding) && latest.SuperSeeding == torrent.SuperSeeding)
             {
                 timeNow = readCompleted;
                 observedAt = torrent.ObservedAtUnixSeconds = timeNow;
                 fresh = true;
             }
-            else if (latest == null || !SeedingService.SameRemovalCandidate(torrent, latest)
-                || latest.Downloaded != torrent.Downloaded || latest.AmountLeft != torrent.AmountLeft
-                || latest.ReportedDownloadSpeed != torrent.ReportedDownloadSpeed || latest.ReportedAvailability != torrent.ReportedAvailability
-                || latest.Tags != torrent.Tags || latest.SuperSeeding != torrent.SuperSeeding)
-                await ResetObservedStallAsync(torrent, readCompleted, includeBase: false, ct);
+            else if (latest == null || latest.AddedOn > 0 && (latest.AddedOn != torrent.AddedOn
+                || latest.HasObservedCategory && latest.Category != torrent.Category
+                || DefinitelyInterruptsAdditionalStall(latest)
+                || latest.ObservedDownloaded.HasValue && torrent.ObservedDownloaded.HasValue && latest.Downloaded != torrent.Downloaded
+                || latest.AmountLeft > 0 && latest.AmountLeft != torrent.AmountLeft
+                || latest.ReportedDownloadSpeed.HasValue && torrent.ReportedDownloadSpeed.HasValue && latest.ReportedDownloadSpeed != torrent.ReportedDownloadSpeed
+                || latest.ReportedAvailability.HasValue && torrent.ReportedAvailability.HasValue && latest.ReportedAvailability != torrent.ReportedAvailability
+                || latest.HasObservedTags && torrent.HasObservedTags && latest.Tags != torrent.Tags
+                || latest.HasObservedSuperSeeding && torrent.HasObservedSuperSeeding && latest.SuperSeeding != torrent.SuperSeeding))
+                await ResetObservedStallAsync(torrent, readCompleted, includeBase: latest == null || latest.AddedOn != torrent.AddedOn, ct);
         }
-        if (fresh && !stallState)
+        if (fresh && !stallState && state != TorrentState.Unknown)
             await ResetObservedStallAsync(torrent, observedAt, includeBase: true, ct);
-        else if (fresh && !continuousStall)
+        else if (fresh && !continuousStall && DefinitelyInterruptsAdditionalStall(torrent))
             await ResetObservedStallAsync(torrent, observedAt, includeBase: false, ct);
         var continuousStallHold = continuousStall && (_dbContext.Database.IsSqlite()
             ? await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => DownloadStallTracker.ObserveDeadline(_dbContext, clientConfig, torrent, timeNow, pause.ResumedAt,
@@ -963,7 +950,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             _registrationTriggerCleared = torrent.Progress == 1 || torrent.ReportedDownloadSpeed > 1024;
             if (IsInactiveIncompleteDownload(torrent))
             {
-                var trackers = await TrackerObservation.ReadAsync(_dbContext, protectionClient, torrent, _clock, ct, _logger, _issues);
+                var trackers = await TrackerObservation.ReadAsync(protectionClient, torrent, ct);
                 unregisteredDownload = TrackerRecovery.AllRegistrationsLost(trackers);
                 _registrationTriggerCleared = trackers?.Any(t => t.Tier >= 0 && t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg)) == true;
             }
@@ -1877,6 +1864,9 @@ public partial class TorrentProcessor : ITorrentProcessor
             or TorrentState.MetadataDownloading or TorrentState.ForcedMetaDL or TorrentState.ForcedDownloading
             or TorrentState.PausedDownloading or TorrentState.QueuedDownloading);
 
+    internal static bool HasKnownNonMetadataState(TorrentInfo torrent) => !DownloadStallTracker.IsMetadata(torrent)
+        && ParseTorrentState(torrent.State) != TorrentState.Unknown;
+
     // Inventory alone cannot decide availability-based eligibility, but it can prove explicit interruptions.
     internal static bool DefinitelyInterruptsAdditionalStall(TorrentInfo torrent)
     {
@@ -1912,8 +1902,17 @@ public partial class TorrentProcessor : ITorrentProcessor
         int ignoreYoungerThan, long timeNow, CancellationToken ct,
         ArrInstanceConfig? arrCfg, bool metadataStall = false, bool requireObservation = false)
     {
-        var ageEligible = torrent.AddedOn < timeNow - ignoreYoungerThan
-            && (metadataStall || torrent.LastActivity < timeNow - ignoreYoungerThan);
+        var idleEligible = metadataStall || torrent.LastActivity > 0 && torrent.LastActivity <= timeNow
+            && Math.Max(torrent.AddedOn, torrent.LastActivity) < timeNow - ignoreYoungerThan;
+        if (!idleEligible && !metadataStall && (torrent.LastActivity <= 0 || torrent.LastActivity > timeNow)
+            && _dbContext.Database.IsSqlite())
+        {
+            var pause = FreeSpacePauseGuard.Read(_dbContext, torrent);
+            idleEligible = await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => DownloadStallTracker.ObserveDeadline(_dbContext,
+                _config.GetTorrentClient(torrent.ClientInstanceId), torrent, timeNow, pause.ResumedAt, ignoreYoungerThan, additional: false), ct, _logger, _issues)
+                is { } deadline && timeNow >= deadline;
+        }
+        var ageEligible = torrent.AddedOn > 0 && torrent.AddedOn < timeNow - ignoreYoungerThan && idleEligible;
         if (ageEligible)
         {
             var hnrAllows = _seedingService != null && await _seedingService.HnrAllowsDeleteAsync(torrent, reason, ct);
@@ -2385,7 +2384,7 @@ public partial class TorrentProcessor : ITorrentProcessor
 
     private static TorrentState ParseTorrentState(string stateString)
     {
-        return stateString.ToLowerInvariant() switch
+        return (stateString?.ToLowerInvariant() ?? "") switch
         {
             var s when s.Contains("forcedmetadl") => TorrentState.ForcedMetaDL,
             var s when s == "metadl" || s.Contains("metadl") && !s.Contains("forced") => TorrentState.MetadataDownloading,

@@ -4799,13 +4799,14 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData("disconnected", true)]
-    [InlineData("failed", true)]
-    [InlineData("missing-inventory", true)]
+    [InlineData("disconnected", false)]
+    [InlineData("failed", false)]
+    [InlineData("missing-inventory", false)]
+    [InlineData("empty", true)]
     [InlineData("disabled", false)]
     [InlineData("deferred", false)]
     [InlineData("shutdown", false)]
-    public async Task ProtectionInspection_InventoryInterruptionFencesOnlyDueClient(string reason, bool reset)
+    public async Task ProtectionInspection_UnverifiedInventoryPreservesDueClientTimers(string reason, bool reset)
     {
         var torrent = AddTorrent();
         var sibling = AddTorrent("sibling", "sibling.mkv");
@@ -4831,6 +4832,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
             AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection")["one"] = DateTimeOffset.UtcNow.AddMinutes(1);
         }
         else if (reason == "shutdown") cancellation.Cancel();
+        else if (reason == "empty")
+            _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
         else if (reason == "missing-inventory")
             _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
                 .ReturnsAsync((List<TorrentInfo>)null!);
@@ -4843,7 +4846,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         rows.Where(r => r.Client == "OTHER").Should().OnlyContain(r => r.StartedAtUtc == seen);
         rows.Where(r => r.Client == "ONE" && r.Kind != PersistedTorrentTimers.Download).Should().HaveCount(4)
             .And.OnlyContain(r => r.StartedAtUtc == (reset ? 0 : seen));
-        rows.Single(r => r.Client == "ONE" && r.Kind == PersistedTorrentTimers.Download).StartedAtUtc.Should().Be(seen);
+        rows.Single(r => r.Client == "ONE" && r.Kind == PersistedTorrentTimers.Download).StartedAtUtc.Should().Be(reset ? 0 : seen);
         if (reset)
         {
             PersistedTorrentTimers.Observe(_db, torrent, PersistedTorrentTimers.Upload, "fixture", seen, seen, 60).Should().BeNull();
@@ -4854,12 +4857,12 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData("tracker", false, true)]
-    [InlineData("missing-trackers", false, true)]
-    [InlineData("properties", true, true)]
-    [InlineData("budget", false, true)]
+    [InlineData("tracker", false, false)]
+    [InlineData("missing-trackers", false, false)]
+    [InlineData("properties", true, false)]
+    [InlineData("budget", false, false)]
     [InlineData("shutdown", true, false)]
-    public async Task ProtectionInspection_TrackerInterruptionFencesOnlyAttemptedTorrent(string failure, bool legacy, bool reset)
+    public async Task ProtectionInspection_TrackerFailurePreservesAttemptedTorrentTimer(string failure, bool legacy, bool reset)
     {
         var torrent = AddTorrent("affected");
         var sibling = AddTorrent("sibling", "sibling.mkv");

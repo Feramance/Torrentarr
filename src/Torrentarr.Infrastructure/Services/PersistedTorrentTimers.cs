@@ -21,6 +21,7 @@ internal static class PersistedTorrentTimers
     internal const string Download = "download";
     internal const string MetadataObservation = "metadata-observation";
     internal const string DownloadObservation = "download-observation";
+    internal const string DownloadBaseObservation = "download-base-observation";
     internal const string Upload = "upload";
     internal const string LegacyUpload = "legacy-upload";
 
@@ -36,9 +37,9 @@ internal static class PersistedTorrentTimers
         long observedAt, long start, long duration, long resetBefore = 0)
     {
         if (torrent.AddedOn <= 0 || torrent.AddedOn > observedAt || start <= 0 || start > observedAt
-            || duration < 0 || string.IsNullOrEmpty(torrent.Hash) || string.IsNullOrEmpty(torrent.ClientInstanceId))
+            || duration < 0 || !torrent.HasObservedCategory || string.IsNullOrEmpty(torrent.Hash) || string.IsNullOrEmpty(torrent.ClientInstanceId))
             return null;
-        if ((kind is MetadataObservation or DownloadObservation) && PendingAdditionalStallReset.IsPending(db, torrent.ClientInstanceId)
+        if ((kind is Download or MetadataObservation or DownloadObservation or DownloadBaseObservation) && PendingAdditionalStallReset.IsPending(db, torrent.ClientInstanceId)
             || (kind is Upload or LegacyUpload) && PendingAdditionalStallReset.IsPending(db, torrent.ClientInstanceId, upload: true))
             return null;
         var client = torrent.ClientInstanceId.ToUpperInvariant();
@@ -95,13 +96,24 @@ internal static class PersistedTorrentTimers
                 .SetProperty(t => t.ObservedAtUtc, observedAt).SetProperty(t => t.StartedAtUtc, 0)
                 .SetProperty(t => t.ExpiresAtUtc, 0).SetProperty(t => t.Evidence, "")) : 0);
         }
-        catch (Exception ex) when (observedAt > 0 && (kinds.Length == 0 || kinds.Contains(Upload) || kinds.Contains(LegacyUpload))
+        catch (Exception ex) when (observedAt > 0 && torrent.AddedOn > 0
             && SqliteWriteRetry.FindSqlite(ex) is { SqliteErrorCode: 5 or 6 })
         {
-            // A direct upload observation was interrupted even if the bounded retry cannot persist it.
-            PendingAdditionalStallReset.Record(db, torrent.ClientInstanceId, observedAt, NullLogger.Instance, upload: true);
+            foreach (var kind in kinds)
+                PendingAdditionalStallReset.RecordTimer(db, torrent.ClientInstanceId, torrent.Hash, torrent.AddedOn, kind, observedAt, NullLogger.Instance);
             throw;
         }
+    }
+
+    internal static Task ForgetObservedTimerAsync(TorrentarrDbContext db, string clientId, string hash, long addedOn,
+        string kind, long observedAt, CancellationToken ct, ILogger logger, IOperationalIssueReporter? issues)
+    {
+        var client = clientId.ToUpperInvariant();
+        var query = db.TorrentTimers.Where(t => t.Client == client && t.Hash == hash && t.AddedOn == addedOn && t.Kind == kind
+            && (t.ObservedAtUtc < observedAt || t.ObservedAtUtc == observedAt && t.StartedAtUtc > 0));
+        return SqliteWriteRetry.RunAsync(db, Operation, async token => await query.ExecuteUpdateAsync(update => update
+            .SetProperty(t => t.ObservedAtUtc, observedAt).SetProperty(t => t.StartedAtUtc, 0)
+            .SetProperty(t => t.ExpiresAtUtc, 0).SetProperty(t => t.Evidence, ""), token), ct, logger, issues, client: clientId);
     }
 
     internal static Task ForgetObservationsForClientAsync(TorrentarrDbContext db, string clientId, long observedAt,
@@ -112,7 +124,7 @@ internal static class PersistedTorrentTimers
         var firstKind = upload ? Upload : MetadataObservation;
         var secondKind = upload ? LegacyUpload : DownloadObservation;
         var query = db.TorrentTimers.Where(t => t.Client == client
-            && (t.Kind == firstKind || t.Kind == secondKind)
+            && (t.Kind == firstKind || t.Kind == secondKind || !upload && t.Kind == DownloadBaseObservation)
             && (t.ObservedAtUtc < observedAt || t.ObservedAtUtc == observedAt && t.StartedAtUtc > 0));
         return SqliteWriteRetry.RunAsync(db, Operation, async token =>
             await query.AnyAsync(token) ? await query.ExecuteUpdateAsync(update => update
@@ -126,74 +138,83 @@ internal static class PersistedTorrentTimers
         ILogger? logger = null, IOperationalIssueReporter? issues = null)
     {
         if (!db.Database.IsSqlite()) return;
+        if (inventory.Any(item => string.IsNullOrWhiteSpace(item.Hash)))
+            throw new IOException("Torrent inventory contains an unidentifiable entry; timer reconciliation is withheld.");
         logger ??= NullLogger.Instance;
-        bool flushed;
-        try { flushed = await PendingAdditionalStallReset.FlushAsync(db, clientId, ct, logger, issues); }
-        catch (SqliteWriteBusyException) { flushed = false; }
-        catch (Exception) when (!ct.IsCancellationRequested)
-        {
-            PendingAdditionalStallReset.RecordClientInterruption(db, clientId, observedAt, logger);
-            throw;
-        }
-        if (!flushed)
-        {
-            // The latest inventory could have interrupted either observation scope while its predecessor remains pending.
-            PendingAdditionalStallReset.RecordClientInterruption(db, clientId, observedAt, logger);
-            return;
-        }
         var client = clientId.ToUpperInvariant();
-        var query = db.TorrentTimers.Where(t => t.Client == client && t.ObservedAtUtc <= observedAt);
-        if (category != null)
-        {
-            var normalized = CategoryPathHelper.NormalizeCategory(category);
-            query = query.Where(t => t.Category == normalized);
-        }
+        var query = db.TorrentTimers.Where(t => t.Client == client && t.ObservedAtUtc <= observedAt
+            && (t.Kind == Download || t.Kind == MetadataObservation || t.Kind == DownloadObservation
+                || t.Kind == DownloadBaseObservation || t.Kind == Upload || t.Kind == LegacyUpload));
         var active = inventory.GroupBy(t => (t.Hash.ToUpperInvariant(), t.AddedOn))
             .ToDictionary(g => g.Key, g => g.First());
+        var returnedHashes = inventory.Select(t => t.Hash.ToUpperInvariant()).Distinct().ToArray();
+        if (category != null) query = query.Where(t => returnedHashes.Contains(t.Hash));
+        var inventoryByHash = inventory.ToLookup(t => t.Hash.ToUpperInvariant());
+        bool IsAbsent(TorrentTimer row) => !inventoryByHash[row.Hash].Any() ? category == null
+            : inventoryByHash[row.Hash].All(item => item.AddedOn > 0 && item.AddedOn != row.AddedOn);
+        TorrentTimer[]? expired = null;
+        void RecordObservedInterruptions()
+        {
+            foreach (var row in (expired ?? []).Where(t => t.StartedAtUtc > 0
+                || active.ContainsKey((t.Hash, t.AddedOn)) && t.ObservedAtUtc < observedAt))
+                PendingAdditionalStallReset.RecordTimer(db, clientId, row.Hash, row.AddedOn, row.Kind, observedAt, logger);
+        }
         try
         {
+            // Determine concrete interrupted rows even if a previous receipt cannot be flushed yet.
+            var storageHolds = new Dictionary<(string Hash, long AddedOn), bool>();
+            bool ScopeInterrupted(TorrentTimer row, TorrentInfo item)
+            {
+                if (item.HasObservedCategory && row.Category != CategoryPathHelper.NormalizeCategory(item.Category)) return true;
+                var key = (row.Hash, row.AddedOn);
+                if (!storageHolds.TryGetValue(key, out var held))
+                    storageHolds[key] = held = FreeSpacePauseGuard.IsOwnedOrMarked(db, clientId, item);
+                return held;
+            }
+            expired = (await query.AsNoTracking().ToListAsync(ct))
+                .Where(t => !active.TryGetValue((t.Hash, t.AddedOn), out var item) ? IsAbsent(t) : t.Kind switch
+                {
+                    Upload => StalledUploadTracker.DefinitelyInterruptsUpload(item, item.State) || ScopeInterrupted(t, item),
+                    LegacyUpload => StalledUploadTracker.DefinitelyInterruptsUpload(item, item.State, legacy: true) || ScopeInterrupted(t, item),
+                    MetadataObservation => TorrentProcessor.HasKnownNonMetadataState(item)
+                        || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item) || ScopeInterrupted(t, item),
+                    DownloadBaseObservation => DownloadStallTracker.IsMetadata(item)
+                        || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item) || item.ReportedDownloadSpeed > 0 || ScopeInterrupted(t, item),
+                    DownloadObservation => DownloadStallTracker.IsMetadata(item)
+                        || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item) || ScopeInterrupted(t, item),
+                    _ => false
+                }).ToArray();
+            if (!await PendingAdditionalStallReset.FlushAsync(db, clientId, ct, logger, issues))
+            {
+                RecordObservedInterruptions();
+                return;
+            }
             await SqliteWriteRetry.RunAsync(db, Operation, async token =>
             {
-                var storageHolds = new Dictionary<(string Hash, long AddedOn), bool>();
-                bool ScopeInterrupted(TorrentTimer row, TorrentInfo item)
-                {
-                    if (row.Category != CategoryPathHelper.NormalizeCategory(item.Category)) return true;
-                    var key = (row.Hash, row.AddedOn);
-                    if (!storageHolds.TryGetValue(key, out var held))
-                        storageHolds[key] = held = FreeSpacePauseGuard.IsOwnedOrMarked(db, clientId, item);
-                    return held;
-                }
-                var expired = (await query.AsNoTracking().ToListAsync(token))
-                    .Where(t => !active.TryGetValue((t.Hash, t.AddedOn), out var item) || t.Kind switch
-                    {
-                        Upload => !StalledUploadTracker.CanObserveDisconnected(item, item.State) || ScopeInterrupted(t, item),
-                        LegacyUpload => !SeedingService.CanObserveLegacyUpload(item, item.State) || ScopeInterrupted(t, item),
-                        MetadataObservation => !DownloadStallTracker.IsMetadata(item)
-                            || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item) || ScopeInterrupted(t, item),
-                        DownloadObservation => DownloadStallTracker.IsMetadata(item)
-                            || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item) || ScopeInterrupted(t, item),
-                        _ => false
-                    }).ToArray();
                 foreach (var t in expired)
                 {
                     var current = query.Where(r => r.Hash == t.Hash && r.AddedOn == t.AddedOn && r.Kind == t.Kind);
                     var present = active.ContainsKey((t.Hash, t.AddedOn));
-                    // A concurrently stored but older observation must still be invalidated.
                     await current.Where(r => r.StartedAtUtc > 0 || present && r.ObservedAtUtc < observedAt)
                         .ExecuteUpdateAsync(update => update.SetProperty(r => r.ObservedAtUtc, observedAt)
                             .SetProperty(r => r.StartedAtUtc, 0).SetProperty(r => r.ExpiresAtUtc, 0)
                             .SetProperty(r => r.Evidence, ""), token);
-                    // Prune only absent identities whose pre-invalidation observations are outside every supported freshness window.
-                    if (!present && t.StartedAtUtc == 0 && observedAt - t.ObservedAtUtc > 2L * TorrentScanInterval.AllowedSeconds.Max())
+                    // Only full inventory absence can prune old invalidated identities.
+                    if (!present && category == null && t.StartedAtUtc == 0 && observedAt - t.ObservedAtUtc > 2L * TorrentScanInterval.AllowedSeconds.Max())
                         await current.Where(r => r.StartedAtUtc == 0 && r.ObservedAtUtc == t.ObservedAtUtc).ExecuteDeleteAsync(token);
                 }
                 return expired.Length;
             }, ct, logger, issues, client: clientId, completedWrite: count => count > 0);
         }
-        catch (SqliteWriteBusyException)
+        catch (SqliteWriteBusyException) when (expired != null)
         {
-            // A successful inventory can still reveal an interruption whose SQLite fence could not be saved.
-            PendingAdditionalStallReset.RecordClientInterruption(db, clientId, observedAt, logger);
+            // Only rows confirmed interrupted by the authoritative response need a durable fence.
+            RecordObservedInterruptions();
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            RecordObservedInterruptions();
+            throw;
         }
     }
 

@@ -1211,7 +1211,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         var rows = _db.TorrentTimers.AsNoTracking().ToList();
         rows.Single(r => r.Client == "TWO").StartedAtUtc.Should().Be(seen);
         rows.Where(r => r.Client == "ONE" && r.Kind != PersistedTorrentTimers.Download).Should().HaveCount(2)
-            .And.OnlyContain(r => r.StartedAtUtc == (outcome == "shutdown" ? seen : 0));
+            .And.OnlyContain(r => r.StartedAtUtc == (outcome == "empty" ? 0 : seen));
         rows.Single(r => r.Client == "ONE" && r.Kind == PersistedTorrentTimers.Download).StartedAtUtc
             .Should().Be(outcome == "empty" ? 0 : seen);
     }

@@ -489,12 +489,12 @@ Each defaults to `0` or `false`.
 | Setting | Behavior |
 | --- | --- |
 | `MetadataStallMinutes` | Adds an elapsed observation threshold while qBittorrent reports a metadata download state. Ordinary `StalledDelay`, minimum age, and removal protections still apply. |
-| `ResetStallOnDownloadProgress` | With a positive `StalledDelay`, requires a continuous payload stall. Torrentarr resets the window when downloaded bytes increase together with a decrease in remaining bytes. Rechecks and missing observations reset continuity. |
+| `ResetStallOnDownloadProgress` | With a positive `StalledDelay`, requires a continuous payload stall. Torrentarr resets the window when downloaded bytes increase together with a decrease in remaining bytes. Observed rechecks, pauses or payload progress reset continuity; failed reads do not discard saved evidence. |
 | `RespectAlternateSpeedLimits` | Holds slow ETA cleanup when qBittorrent reports its alternate limits are active or the current limit mode is unavailable. Other torrent workflows continue under their own rules. |
 
 Persisted stall timestamps survive worker restarts and deployments. An observed
-loss of eligibility, relevant progress, or an unsuccessful client read resets the
-additional observation window. The ordinary stall threshold remains independent.
+loss of eligibility or relevant progress resets the additional observation window.
+Unsuccessful client reads and category-filtered omissions hold actions without resetting timestamps. The ordinary stall threshold remains independent.
 Torrentarr requires a fresh observation within twice the client's configured scan
 interval before relying on a persisted deadline. Debug logs show elapsed time,
 threshold and resets. [qBittorrent WebAPI transfer methods](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-%28qBittorrent-5.0%29#get-alternative-speed-limits-state)

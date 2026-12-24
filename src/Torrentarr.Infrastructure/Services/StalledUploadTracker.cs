@@ -87,6 +87,20 @@ public sealed class StalledUploadTracker
             && torrent.ObservedConnectedSeeds == 0 && torrent.ObservedConnectedLeechers == 0
             && torrent.UploadSpeed == 0 && torrent.ObservedUploaded is >= 0;
 
+    // Missing counters or an unknown state withhold an observation; they do not prove an interruption.
+    internal static bool DefinitelyInterruptsUpload(TorrentInfo torrent, string state, bool legacy = false)
+    {
+        state ??= "";
+        var eligibleState = SeedingService.IsStalledUploadState(state)
+            || !legacy && (state.Equals("uploading", StringComparison.OrdinalIgnoreCase) || state.Equals("seeding", StringComparison.OrdinalIgnoreCase));
+        var knownState = SeedingService.IsUploadingState(state) || SeedingService.IsDownloadingState(state)
+            || SeedingService.IsStoppedState(state) || state.StartsWith("checking", StringComparison.OrdinalIgnoreCase)
+            || state.Equals("error", StringComparison.OrdinalIgnoreCase) || state.Equals("missingFiles", StringComparison.OrdinalIgnoreCase);
+        return knownState && !eligibleState || torrent.SuperSeeding || torrent.IsAutomationExcluded()
+            || torrent.AmountLeft > 0 || torrent.Progress is > 0 and < 1
+            || torrent.UploadSpeed > 0 || torrent.ObservedConnectedSeeds > 0 || torrent.ObservedConnectedLeechers > 0;
+    }
+
     internal TimeSpan? ObserveDisconnected(TorrentInfo torrent, IReadOnlyList<TorrentTracker>? trackers, TimeSpan maximumGap,
         string? stateOverride = null)
     {

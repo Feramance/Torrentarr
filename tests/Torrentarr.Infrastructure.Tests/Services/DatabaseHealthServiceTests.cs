@@ -74,6 +74,7 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             };
             Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.MetadataObservation, "additional", first, first, 60));
             Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.DownloadObservation, "additional", first, first, 60));
+            Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.DownloadBaseObservation, "additional", first, first, 60));
             Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Upload, "additional", first, first, 60));
             Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.LegacyUpload, "additional", first, first, 60));
             Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Download, "ordinary", first, first - 10, 60));
@@ -88,7 +89,7 @@ public sealed class DatabaseHealthServiceTests : IDisposable
             Assert.Empty(Directory.GetFiles(path, "*.tmp*", SearchOption.TopDirectoryOnly));
             using var restored = Open(destination);
             var markers = restored.TorrentTimers.AsNoTracking().Where(t => t.Kind != PersistedTorrentTimers.Download).ToList();
-            Assert.Equal(4, markers.Count);
+            Assert.Equal(5, markers.Count);
             Assert.All(markers, marker =>
             {
                 Assert.Equal((0L, 0L), (marker.StartedAtUtc, marker.ExpiresAtUtc));

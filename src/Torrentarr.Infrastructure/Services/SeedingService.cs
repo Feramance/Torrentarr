@@ -332,7 +332,7 @@ public class SeedingService : ISeedingService
     private async Task<List<TorrentTracker>> ReadTrackerEvidenceAsync(ITorrentClient client, TorrentInfo torrent,
         CancellationToken ct, bool readPrivacy = false)
     {
-        try { return await TrackerObservation.ReadAsync(_dbContext, client, torrent, _clock, ct, _logger, _issues, readPrivacy); }
+        try { return await TrackerObservation.ReadAsync(client, torrent, ct, readPrivacy); }
         catch
         {
             _stalledUploads.Evict(torrent.ClientInstanceId, torrent.Hash);
@@ -351,11 +351,7 @@ public class SeedingService : ISeedingService
         if (!trackers.Any()) return null;
 
         var client = GetClient(torrent);
-        if (client == null)
-        {
-            await ResetInterruptedUploadAsync(torrent, cancellationToken);
-            return null;
-        }
+        if (client == null) return null;
 
         try
         {
@@ -651,7 +647,6 @@ public class SeedingService : ISeedingService
         if (client == null || torrent.AddedOn <= 0 || torrent.AddedOn > DateTimeOffset.UtcNow.ToUnixTimeSeconds()
             || DateTimeOffset.UtcNow.ToUnixTimeSeconds() - torrent.AddedOn < _config.Settings.IgnoreTorrentsYoungerThan)
         {
-            if (client == null) await ResetInterruptedUploadAsync(torrent, cancellationToken);
             _logger.LogDebug("HnR check blocked {Reason} of {Hash} on {Client}: client unavailable or torrent age is unverified/too young", reason, torrent.Hash, torrent.ClientInstanceId);
             return false;
         }
@@ -692,7 +687,6 @@ public class SeedingService : ISeedingService
             var client = GetClient(torrent);
             if (client == null)
             {
-                await ResetInterruptedUploadAsync(torrent, ct);
                 Block("client.disconnected", $"Client '{torrent.ClientInstanceId}' has no connected session", "Reconnect this client in configuration.");
             }
             else
@@ -816,7 +810,7 @@ public class SeedingService : ISeedingService
                 var timerNow = _clock.GetUtcNow().ToUnixTimeSeconds();
                 var additional = DownloadStallTracker.AdditionalGraceSeconds(torrent, arr, delay);
                 var expiry = await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => DownloadStallTracker.ObserveDeadline(_dbContext, cfg, torrent, timerNow,
-                    pause.ResumedAt, delay * 60L, additional: false), ct, _logger, _issues);
+                    pause.ResumedAt, Math.Max(age, delay * 60L), additional: false), ct, _logger, _issues);
                 var additionalExpiry = additional > 0
                     ? await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => DownloadStallTracker.ObserveDeadline(_dbContext, cfg, torrent, timerNow, pause.ResumedAt, additional, additional: true), ct, _logger, _issues)
                     : expiry;
@@ -828,9 +822,9 @@ public class SeedingService : ISeedingService
             }
             var reference = metadata ? torrent.AddedOn : torrent.LastActivity;
             if (stalledIntent) reference = Math.Max(reference, pause.ResumedAt);
-            // Keep the existing minimum inactivity safeguard independently of the configured timer.
-            var minimumIdle = persisted ? age : Math.Max(age, delay * 60L);
-            if (delay < 0 || reference <= 0 || reference > now || now - reference < minimumIdle)
+            // The persisted base deadline includes the minimum inactivity safeguard; other intents still require native evidence.
+            var minimumIdle = Math.Max(age, delay * 60L);
+            if (delay < 0 || !persisted && (reference <= 0 || reference > now || now - reference < minimumIdle))
                 Block("stalled.grace", $"StalledDelay={delay}min; reference={(metadata ? "AddedOn" : "LastActivity")}={reference}; idle={now - reference}s; required={minimumIdle}s", "Wait for the configured stalled grace; a negative delay disables stalled removal.");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -919,22 +913,12 @@ public class SeedingService : ISeedingService
         }
 
         var client = GetClient(torrent);
-        if (client == null)
-        {
-            await ResetInterruptedUploadAsync(torrent, ct);
-            return false;
-        }
+        if (client == null) return false;
         // A failed configured lookup is not equivalent to having no configured tracker rule.
         var trackers = await ReadTrackerEvidenceAsync(client, torrent, ct);
         var trackerPolicy = GetEffectiveSeedingConfig(torrent, SelectTrackerConfig(rules, trackers));
         return await PersistedTorrentTimers.RetryAsync(_dbContext, torrent,
             () => RemovalLimitsMet(torrent, trackerPolicy, requiresTrackerEvidence ? trackers : null), ct, _logger, _issues);
-    }
-
-    private Task ResetInterruptedUploadAsync(TorrentInfo torrent, CancellationToken ct)
-    {
-        _stalledUploads.Evict(torrent.ClientInstanceId, torrent.Hash);
-        return TrackerObservation.ResetInterruptedUploadAsync(_dbContext, torrent, _stalledUploads.UtcNow.ToUnixTimeSeconds(), ct, _logger, _issues);
     }
 
     internal static bool HasVerifiedNoPeerTransfers(TorrentInfo torrent) =>
@@ -963,17 +947,27 @@ public class SeedingService : ISeedingService
         }
         var ratioMet = policy.MaxUploadRatio > 0 && torrent.Ratio >= policy.MaxUploadRatio;
         var state = stateOverride ?? torrent.State;
-        var disconnected = DisconnectedUploadElapsed(torrent, trackers, policy.MaxSeedingTime, stateOverride);
-        var legacyEligible = _dbContext.Database.IsSqlite()
-            ? CanObserveLegacyUpload(torrent, state)
-            : (torrent.ObservedConnectedSeeds == null || torrent.ObservedConnectedLeechers == null) && IsStalledUploadState(state);
-        if (!legacyEligible)
-            PersistedTorrentTimers.Forget(_dbContext, torrent, torrent.ObservedAtUnixSeconds, PersistedTorrentTimers.LegacyUpload);
-        var legacyStall = legacyEligible && (_dbContext.Database.IsSqlite()
-            ? ObserveUploadDeadline(torrent, policy.MaxSeedingTime, legacy: true, stateOverride) is { } deadline
-                && deadline <= _stalledUploads.UtcNow.ToUnixTimeSeconds()
-            : _stalledUploads.IdleMeets(torrent.ClientInstanceId, torrent.Hash, policy.MaxSeedingTime));
-        var timeMet = policy.MaxSeedingTime > 0 && (disconnected ?? (torrent.SeedingTime >= policy.MaxSeedingTime || legacyStall));
+        var timeApplies = policy.RemoveTorrent is 2 or 3 or 4 && policy.MaxSeedingTime > 0;
+        var timeMet = timeApplies && torrent.SeedingTime >= policy.MaxSeedingTime;
+        if (timeApplies && !timeMet)
+        {
+            var disconnected = DisconnectedUploadElapsed(torrent, trackers, policy.MaxSeedingTime, stateOverride);
+            var legacyEligible = _dbContext.Database.IsSqlite()
+                ? CanObserveLegacyUpload(torrent, state)
+                : (torrent.ObservedConnectedSeeds == null || torrent.ObservedConnectedLeechers == null) && IsStalledUploadState(state);
+            if (!legacyEligible && StalledUploadTracker.DefinitelyInterruptsUpload(torrent, state, legacy: true))
+                PersistedTorrentTimers.Forget(_dbContext, torrent, torrent.ObservedAtUnixSeconds, PersistedTorrentTimers.LegacyUpload);
+            var legacyStall = legacyEligible && (_dbContext.Database.IsSqlite()
+                ? ObserveUploadDeadline(torrent, policy.MaxSeedingTime, legacy: true, stateOverride) is { } deadline
+                    && deadline <= _stalledUploads.UtcNow.ToUnixTimeSeconds()
+                : _stalledUploads.IdleMeets(torrent.ClientInstanceId, torrent.Hash, policy.MaxSeedingTime));
+            timeMet = disconnected == true || legacyStall;
+        }
+        else
+        {
+            // Native seeding time is sufficient; don't make it depend on writing a synthetic clock.
+            FenceObservedUploadInterruptions(torrent, state, trackers);
+        }
         var met = policy.RemoveTorrent switch
         {
             1 => ratioMet,
@@ -985,6 +979,25 @@ public class SeedingService : ISeedingService
         _logger.LogDebug("Seeding limit decision for {Hash}: mode={Mode}; ratio={Ratio:F4}/{RequiredRatio}; ratioMet={RatioMet}; seed={SeedTime}s/{RequiredTime}s; timeMet={TimeMet}; state={State}; removalLimitsMet={Met}",
             torrent.Hash, policy.RemoveTorrent, torrent.Ratio, policy.MaxUploadRatio, ratioMet, torrent.SeedingTime, policy.MaxSeedingTime, timeMet, state, met);
         return met;
+    }
+
+    private void FenceObservedUploadInterruptions(TorrentInfo torrent, string state, IReadOnlyList<TorrentTracker>? trackers)
+    {
+        var upload = trackers != null && MaintenanceRecovery.HealthyTracker(trackers)
+            || StalledUploadTracker.DefinitelyInterruptsUpload(torrent, state);
+        var legacy = StalledUploadTracker.DefinitelyInterruptsUpload(torrent, state, legacy: true);
+        if (!upload && !legacy) return;
+        if (!_dbContext.Database.IsSqlite()) { _stalledUploads.Evict(torrent.ClientInstanceId, torrent.Hash); return; }
+        try
+        {
+            PersistedTorrentTimers.Forget(_dbContext, torrent, torrent.ObservedAtUnixSeconds,
+                upload && legacy ? [PersistedTorrentTimers.Upload, PersistedTorrentTimers.LegacyUpload]
+                    : upload ? [PersistedTorrentTimers.Upload] : [PersistedTorrentTimers.LegacyUpload]);
+        }
+        catch (Exception ex) when (SqliteWriteRetry.FindSqlite(ex) is { SqliteErrorCode: 5 or 6 })
+        {
+            // The exact receipt fences future idle observations; the independent native seeding counter remains valid.
+        }
     }
 
     private bool? DisconnectedUploadElapsed(TorrentInfo torrent, IReadOnlyList<TorrentTracker>? trackers, int duration,
@@ -1010,12 +1023,13 @@ public class SeedingService : ISeedingService
     private long? ReadDisconnectedDeadline(TorrentInfo torrent, IReadOnlyList<TorrentTracker>? trackers, int duration,
         string? stateOverride)
     {
-        if (trackers == null || MaintenanceRecovery.HealthyTracker(trackers)
-            || !StalledUploadTracker.CanObserveDisconnected(torrent, stateOverride ?? torrent.State))
+        var state = stateOverride ?? torrent.State;
+        if (trackers != null && MaintenanceRecovery.HealthyTracker(trackers) || StalledUploadTracker.DefinitelyInterruptsUpload(torrent, state))
         {
             PersistedTorrentTimers.Forget(_dbContext, torrent, torrent.ObservedAtUnixSeconds, PersistedTorrentTimers.Upload);
             return null;
         }
+        if (trackers == null || !StalledUploadTracker.CanObserveDisconnected(torrent, state)) return null;
         return ObserveUploadDeadline(torrent, duration, legacy: false, stateOverride);
     }
 
@@ -1057,7 +1071,11 @@ public class SeedingService : ISeedingService
             return null;
         }
         var policy = GetEffectiveSeedingConfig(torrent, SelectTrackerConfig(GetTrackerList(torrent), trackers));
-        if (policy.RemoveTorrent is not (2 or 3 or 4) || policy.MaxSeedingTime <= 0) return null;
+        if (policy.RemoveTorrent is not (2 or 3 or 4) || policy.MaxSeedingTime <= 0 || torrent.SeedingTime >= policy.MaxSeedingTime)
+        {
+            FenceObservedUploadInterruptions(torrent, torrent.State, trackers);
+            return null;
+        }
         if (_dbContext.Database.IsSqlite())
             return ReadDisconnectedDeadline(torrent, trackers, policy.MaxSeedingTime, stateOverride: null) is { } deadline
                 ? DateTimeOffset.FromUnixTimeSeconds(deadline) : null;
@@ -1186,7 +1204,6 @@ public class SeedingService : ISeedingService
             {
                 _logger.LogWarning(ex, "Unable to read torrent client {Instance}", instanceName);
                 result.Errors.Add($"{instanceName}: torrent enumeration failed.");
-                await RetirementGuard.ForgetAsync(_dbContext, _config, instanceName, null, null, cancellationToken);
                 continue;
             }
             var observedAt = _clock.GetUtcNow().ToUnixTimeSeconds();
@@ -1467,7 +1484,6 @@ public class SeedingService : ISeedingService
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
-                await ResetInterruptedUploadAsync(torrent, cancellationToken);
                 _logger.LogWarning(ex, "Error getting privacy evidence for torrent {Hash}", torrent.Hash);
             }
         }

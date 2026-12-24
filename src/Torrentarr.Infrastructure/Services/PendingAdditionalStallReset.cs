@@ -17,6 +17,10 @@ internal static class PendingAdditionalStallReset
 {
     private static readonly ConcurrentDictionary<(string Database, string Client), long> Pending = new();
     private static readonly ConcurrentDictionary<(string Database, string Client), long> PendingUpload = new();
+    private static readonly ConcurrentDictionary<(string Database, string Client, string Hash, long AddedOn, string Kind), long> PendingTimers = new();
+    private const string TimerSuffix = ".timer.pending";
+    private static bool IsUpload(string kind) => kind is PersistedTorrentTimers.Upload or PersistedTorrentTimers.LegacyUpload;
+
 
     private static ((string Database, string Client) Key, string? Directory) Scope(TorrentarrDbContext db, string clientId, bool upload)
     {
@@ -64,10 +68,27 @@ internal static class PendingAdditionalStallReset
         }
     }
 
-    internal static void RecordClientInterruption(TorrentarrDbContext db, string clientId, long observedAt, ILogger logger)
+    internal static void RecordTimer(TorrentarrDbContext db, string clientId, string hash, long addedOn, string kind,
+        long observedAt, ILogger logger)
     {
-        Record(db, clientId, observedAt, logger);
-        Record(db, clientId, observedAt, logger, upload: true);
+        if (!db.Database.IsSqlite() || addedOn <= 0 || observedAt <= 0 || string.IsNullOrEmpty(hash)) return;
+        var scope = Scope(db, clientId, IsUpload(kind));
+        var key = (scope.Key.Database, scope.Key.Client, hash.ToUpperInvariant(), addedOn, kind);
+        PendingTimers.AddOrUpdate(key, observedAt, (_, previous) => Math.Max(previous, observedAt));
+        if (scope.Directory == null) return;
+        try
+        {
+            Directory.CreateDirectory(scope.Directory);
+            // A complete identity in the immutable filename needs no second publish step after a crash.
+            var name = string.Join('.', observedAt.ToString(CultureInfo.InvariantCulture), addedOn.ToString(CultureInfo.InvariantCulture),
+                kind, Convert.ToHexString(Encoding.UTF8.GetBytes(key.Item3)), Guid.NewGuid().ToString("N")) + TimerSuffix;
+            using var receipt = new FileStream(Path.Combine(scope.Directory, name), FileMode.CreateNew, FileAccess.Write, FileShare.Read);
+            receipt.Flush(flushToDisk: true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            logger.LogWarning(ex, "Unable to write the stall interruption receipt for {Client}; additional evidence remains held", clientId);
+        }
     }
 
     internal static bool IsPending(TorrentarrDbContext db, string clientId, bool upload = false)
@@ -75,7 +96,9 @@ internal static class PendingAdditionalStallReset
         if (!db.Database.IsSqlite()) return false;
         var scope = Scope(db, clientId, upload);
         var pending = upload ? PendingUpload : Pending;
-        return pending.ContainsKey(scope.Key) || Receipts(scope.Directory).Length > 0;
+        return pending.ContainsKey(scope.Key) || PendingTimers.Keys.Any(key =>
+            key.Database == scope.Key.Database && key.Client == scope.Key.Client && IsUpload(key.Kind) == upload)
+            || Receipts(scope.Directory).Length > 0;
     }
 
     internal static async Task<bool> FlushAsync(TorrentarrDbContext db, string clientId, CancellationToken ct,
@@ -94,17 +117,45 @@ internal static class PendingAdditionalStallReset
         var pending = upload ? PendingUpload : Pending;
         var files = Receipts(scope.Directory);
         var local = pending.TryGetValue(scope.Key, out var observedAt);
-        if (!local && files.Length == 0) return true;
+        var exact = PendingTimers.Where(pair => pair.Key.Database == scope.Key.Database && pair.Key.Client == scope.Key.Client
+            && IsUpload(pair.Key.Kind) == upload).ToDictionary();
+        if (!local && files.Length == 0 && exact.Count == 0) return true;
         foreach (var file in files)
         {
             var name = Path.GetFileName(file);
+            if (name.EndsWith(TimerSuffix, StringComparison.Ordinal))
+            {
+                var parts = name[..^TimerSuffix.Length].Split('.');
+                if (parts.Length != 5 || !long.TryParse(parts[0], NumberStyles.None, CultureInfo.InvariantCulture, out var seen)
+                    || !long.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out var addedOn)
+                    || seen <= 0 || addedOn <= 0 || IsUpload(parts[2]) != upload
+                    || parts[2] is not (PersistedTorrentTimers.Upload or PersistedTorrentTimers.LegacyUpload
+                        or PersistedTorrentTimers.Download or PersistedTorrentTimers.MetadataObservation or PersistedTorrentTimers.DownloadObservation
+                        or PersistedTorrentTimers.DownloadBaseObservation))
+                    throw new InvalidDataException("A pending timer receipt has an invalid identity.");
+                string hash;
+                try { hash = Encoding.UTF8.GetString(Convert.FromHexString(parts[3])); }
+                catch (FormatException ex) { throw new InvalidDataException("A pending timer receipt has an invalid hash.", ex); }
+                if (string.IsNullOrEmpty(hash)) throw new InvalidDataException("A pending timer receipt has an invalid hash.");
+                var key = (scope.Key.Database, scope.Key.Client, hash, addedOn, parts[2]);
+                exact[key] = Math.Max(exact.GetValueOrDefault(key), seen);
+                continue;
+            }
+            // Legacy receipts predate exact targeting; preserve their already recorded fence.
             var separator = name.IndexOf('-');
             if (separator <= 0 || !long.TryParse(name.AsSpan(0, separator), NumberStyles.None, CultureInfo.InvariantCulture, out var timestamp)
                 || timestamp <= 0)
                 throw new InvalidDataException("A pending stall interruption receipt has an invalid timestamp.");
             observedAt = Math.Max(observedAt, timestamp);
         }
-        await PersistedTorrentTimers.ForgetObservationsForClientAsync(db, clientId, observedAt, upload, ct, logger, issues);
+        if (observedAt > 0)
+            await PersistedTorrentTimers.ForgetObservationsForClientAsync(db, clientId, observedAt, upload, ct, logger, issues);
+        foreach (var (key, timestamp) in exact)
+        {
+            await PersistedTorrentTimers.ForgetObservedTimerAsync(db, clientId, key.Hash, key.AddedOn, key.Kind, timestamp, ct, logger, issues);
+            if (PendingTimers.TryGetValue(key, out var savedTimer) && savedTimer <= timestamp)
+                PendingTimers.TryRemove(new KeyValuePair<(string Database, string Client, string Hash, long AddedOn, string Kind), long>(key, savedTimer));
+        }
         if (local && pending.TryGetValue(scope.Key, out var saved) && saved <= observedAt)
             pending.TryRemove(new KeyValuePair<(string Database, string Client), long>(scope.Key, saved));
         foreach (var file in files) File.Delete(file);

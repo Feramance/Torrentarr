@@ -932,7 +932,7 @@ public class SeedingServiceTests
         config.QBitInstances["qBit"].CategorySeeding.RemoveTorrent = mode;
         config.QBitInstances["qBit"].CategorySeeding.MaxUploadRatio = 1;
         var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
-        var torrent = StalledTorrent(seedingTime: 3600);
+        var torrent = StalledTorrent(seedingTime: 0);
         torrent.State = "uploading";
         torrent.Ratio = ratio;
         torrent.NumSeeds = torrent.NumLeechs = 0;

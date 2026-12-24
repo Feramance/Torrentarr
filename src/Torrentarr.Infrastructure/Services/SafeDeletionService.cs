@@ -297,8 +297,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     using var scope = _scopes?.CreateScope();
                     var seeding = scope?.ServiceProvider.GetService<ISeedingService>();
                     var db = scope?.ServiceProvider.GetService<TorrentarrDbContext>();
-                    var trackers = await TrackerObservation.ReadAsync(db, client, current, TimeProvider.System, ct, _logger,
-                        scope?.ServiceProvider.GetService<IOperationalIssueReporter>(), readPrivacy: true);
+                    var trackers = await TrackerObservation.ReadAsync(client, current, ct, readPrivacy: true);
                     if (!MaintenanceRecovery.RegistrationStillRejected(trackers, cfg.Maintenance.Unregistered, registrationTrackerKey))
                         return new(false, true, 0, "Fresh tracker evidence no longer confirms the registration rejection.", Deferred: true);
                     if (db == null || seeding?.HnrAllowsDelete(current, trackers) != true || !_config.IsOperationCurrent()
@@ -464,8 +463,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             {
                 using var scope = _scopes!.CreateScope();
                 var seeding = scope.ServiceProvider.GetRequiredService<ISeedingService>();
-                var trackers = await TrackerObservation.ReadAsync(scope.ServiceProvider.GetService<TorrentarrDbContext>(), client,
-                    expected, TimeProvider.System, ct, _logger, scope.ServiceProvider.GetService<IOperationalIssueReporter>());
+                var trackers = await TrackerObservation.ReadAsync(client, expected, ct);
                 if (seeding.GetProtectionDecisions(expected, trackers).Any(d => d.ObservedSeedSeconds > 0))
                     return await RetireProtectedRecordBeforeMovingAsync(localFiles[0], inventory, CollectOwnershipAsync);
             }

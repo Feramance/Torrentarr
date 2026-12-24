@@ -43,7 +43,11 @@ public class TorrentInfo
     public string State { get; set; } = "";
 
     [JsonProperty("category")]
-    public string Category { get; set; } = "";
+    public string Category { get => _category ?? ""; set => _category = value; }
+    private string? _category;
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public bool HasObservedCategory => _category != null;
 
     [JsonProperty("ratio")]
     public double Ratio { get; set; }
@@ -70,10 +74,17 @@ public class TorrentInfo
     public long? ObservedUploaded { get; private set; }
 
     [JsonProperty("downloaded")]
-    public long Downloaded { get; set; }
+    public long Downloaded { get => ObservedDownloaded ?? 0; set => ObservedDownloaded = value; }
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public long? ObservedDownloaded { get; private set; }
 
     [JsonProperty("tags")]
-    public string Tags { get; set; } = "";
+    public string Tags { get => _tags ?? ""; set => _tags = value; }
+    private string? _tags;
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public bool HasObservedTags => _tags != null;
 
     [JsonProperty("priority")]
     public int Priority { get; set; }
@@ -115,7 +126,11 @@ public class TorrentInfo
     public bool? AutoManaged { get; set; }
 
     [JsonProperty("super_seeding")]
-    public bool SuperSeeding { get; set; }
+    public bool SuperSeeding { get => _superSeeding ?? false; set => _superSeeding = value; }
+    private bool? _superSeeding;
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public bool HasObservedSuperSeeding => _superSeeding.HasValue;
 
     [JsonProperty("private")]
     public bool? IsPrivate { get; set; }

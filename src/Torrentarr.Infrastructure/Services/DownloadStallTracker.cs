@@ -17,9 +17,9 @@ public sealed class DownloadStallTracker
             : arr?.Torrent.ResetStallOnDownloadProgress == true ? Math.Max(0, delay) * 60L : 0;
 
     internal static bool IsMetadata(TorrentInfo torrent)
-        => torrent.State.Equals("metaDL", StringComparison.OrdinalIgnoreCase)
-            || torrent.State.Equals("forcedMetaDL", StringComparison.OrdinalIgnoreCase)
-            || torrent.State.Equals("metadata", StringComparison.OrdinalIgnoreCase);
+        => string.Equals(torrent.State, "metaDL", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(torrent.State, "forcedMetaDL", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(torrent.State, "metadata", StringComparison.OrdinalIgnoreCase);
 
     internal static long? ObserveDeadline(TorrentarrDbContext db, TorrentClientInstanceConfig? client,
         TorrentInfo torrent, long now, long resumedAt, long duration, bool additional)
@@ -29,17 +29,46 @@ public sealed class DownloadStallTracker
             || torrent.ObservedAtUnixSeconds <= resumedAt) return null;
         var observedAt = torrent.ObservedAtUnixSeconds;
         var metadata = IsMetadata(torrent);
-        var reference = Math.Max(metadata ? torrent.AddedOn : torrent.LastActivity, resumedAt);
-        var kind = !additional ? PersistedTorrentTimers.Download : metadata
-            ? PersistedTorrentTimers.MetadataObservation : PersistedTorrentTimers.DownloadObservation;
+        if (additional && !metadata && (torrent.ObservedDownloaded is not >= 0 || torrent.AmountLeft <= 0 || torrent.Progress is not (>= 0 and < 1)))
+            return null;
+        var nativeReference = metadata ? torrent.AddedOn : torrent.LastActivity;
+        var native = nativeReference > 0 && nativeReference <= observedAt;
+        if (!additional && !native && !CanObserveBaseFallback(torrent)) return null;
+        var reference = native ? Math.Max(Math.Max(nativeReference, torrent.AddedOn), resumedAt) : 0;
+        var kind = additional ? metadata ? PersistedTorrentTimers.MetadataObservation : PersistedTorrentTimers.DownloadObservation
+            : native ? PersistedTorrentTimers.Download : PersistedTorrentTimers.DownloadBaseObservation;
+        if (!additional && native && !metadata)
+        {
+            var previous = db.TorrentTimers.AsNoTracking().SingleOrDefault(t => t.Client == torrent.ClientInstanceId.ToUpperInvariant()
+                && t.Hash == torrent.Hash.ToUpperInvariant() && t.AddedOn == torrent.AddedOn && t.Kind == PersistedTorrentTimers.DownloadBaseObservation);
+            if (previous is { StartedAtUtc: > 0 })
+            {
+                var fallbackEvidence = PersistedTorrentTimers.Evidence(client, torrent, false, torrent.Downloaded, torrent.AmountLeft, 0L, resumedAt);
+                if (reference > previous.StartedAtUtc || CanObserveBaseFallback(torrent)
+                    && (previous.Evidence != fallbackEvidence || previous.Category != CategoryPathHelper.NormalizeCategory(torrent.Category)))
+                    PersistedTorrentTimers.Forget(db, torrent, observedAt, PersistedTorrentTimers.DownloadBaseObservation);
+                else if (CanObserveBaseFallback(torrent))
+                    PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.DownloadBaseObservation, fallbackEvidence,
+                        observedAt, observedAt, duration, resumedAt);
+            }
+        }
         return PersistedTorrentTimers.Observe(db, torrent, kind,
             PersistedTorrentTimers.Evidence(client, torrent, metadata, torrent.Downloaded, torrent.AmountLeft,
-                reference, resumedAt), observedAt, additional ? observedAt : reference, duration, resumedAt)?.ExpiresAtUtc;
+                reference, resumedAt), observedAt, additional || !native ? observedAt : reference, duration, resumedAt)?.ExpiresAtUtc;
     }
+
+    // When the native last-activity timestamp is not available, only verified stalled payload observations can start a base clock.
+    internal static bool CanObserveBaseFallback(TorrentInfo torrent)
+        => !IsMetadata(torrent) && !torrent.IsAutomationExcluded() && !torrent.SuperSeeding
+            && !TorrentTags.Has(torrent.Tags, TorrentTags.FreeSpacePaused) && torrent.Progress is >= 0 and < 1
+            && torrent.HasObservedCategory && !string.IsNullOrEmpty(torrent.SavePath) && !string.IsNullOrEmpty(torrent.ContentPath)
+            && torrent.ObservedDownloaded is >= 0 && torrent.AmountLeft > 0 && torrent.ReportedDownloadSpeed == 0
+            && (string.Equals(torrent.State, "stalledDL", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(torrent.State, "downloading", StringComparison.OrdinalIgnoreCase) && torrent.ReportedAvailability is >= 0 and < 1);
 
     internal static void Reset(TorrentarrDbContext db, TorrentInfo torrent, long observedAt)
         => PersistedTorrentTimers.Forget(db, torrent, observedAt, PersistedTorrentTimers.Download,
-            PersistedTorrentTimers.MetadataObservation, PersistedTorrentTimers.DownloadObservation);
+            PersistedTorrentTimers.DownloadBaseObservation, PersistedTorrentTimers.MetadataObservation, PersistedTorrentTimers.DownloadObservation);
 
     internal static void ResetAdditional(TorrentarrDbContext db, TorrentInfo torrent, long observedAt)
         => PersistedTorrentTimers.Forget(db, torrent, observedAt,

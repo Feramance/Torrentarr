@@ -208,11 +208,12 @@ public class DatabaseHealthService : IDatabaseHealthService
                     check.CommandText = """
                         UPDATE torrentarr_timers SET StartedAtUtc=0, ExpiresAtUtc=0, Evidence='',
                             ObservedAtUtc=MAX(ObservedAtUtc, $backupTime)
-                        WHERE Kind IN ($metadata, $download, $upload, $legacyUpload)
+                        WHERE Kind IN ($metadata, $download, $baseObservation, $upload, $legacyUpload)
                         """;
                     check.Parameters.AddWithValue("$backupTime", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
                     check.Parameters.AddWithValue("$metadata", PersistedTorrentTimers.MetadataObservation);
                     check.Parameters.AddWithValue("$download", PersistedTorrentTimers.DownloadObservation);
+                    check.Parameters.AddWithValue("$baseObservation", PersistedTorrentTimers.DownloadBaseObservation);
                     check.Parameters.AddWithValue("$upload", PersistedTorrentTimers.Upload);
                     check.Parameters.AddWithValue("$legacyUpload", PersistedTorrentTimers.LegacyUpload);
                     await check.ExecuteNonQueryAsync(ct);

@@ -14,17 +14,16 @@ public partial class TorrentProcessor
 
     private async Task<TorrentInfo?> ReadPausedUploadAsync(ITorrentClient client, TorrentInfo observed, CancellationToken ct)
     {
-        TorrentInfo? current;
-        try { current = await client.GetTorrentAsync(observed.Hash, ct); }
-        catch (Exception) when (!ct.IsCancellationRequested)
-        {
-            await TrackerObservation.ResetInterruptedUploadAsync(_dbContext, observed, _clock.GetUtcNow().ToUnixTimeSeconds(), ct, _logger, _issues);
-            throw;
-        }
-        if (current == null || current.AddedOn <= 0 || !SeedingService.SameRemovalCandidate(observed, current)
+        var current = await client.GetTorrentAsync(observed.Hash, ct);
+        if (current == null || current.AddedOn <= 0 || !current.HasObservedCategory
+            || observed.HasObservedTags && !current.HasObservedTags || observed.HasObservedSuperSeeding && !current.HasObservedSuperSeeding
+            || !SeedingService.SameRemovalCandidate(observed, current)
             || !IsFinishedPausedUpload(current) || current.IsAutomationExcluded())
         {
-            await TrackerObservation.ResetInterruptedUploadAsync(_dbContext, observed, _clock.GetUtcNow().ToUnixTimeSeconds(), ct, _logger, _issues);
+            if (current == null || current.AddedOn > 0 && (current.AddedOn != observed.AddedOn
+                || current.HasObservedCategory && current.Category != observed.Category
+                || StalledUploadTracker.DefinitelyInterruptsUpload(current, current.State)))
+                await TrackerObservation.ResetInterruptedUploadAsync(_dbContext, observed, _clock.GetUtcNow().ToUnixTimeSeconds(), ct, _logger, _issues);
             return null;
         }
 
@@ -49,7 +48,7 @@ public partial class TorrentProcessor
 
         try
         {
-            var trackers = await TrackerObservation.ReadAsync(_dbContext, client, current, _clock, ct, _logger, _issues, readPrivacy: true);
+            var trackers = await TrackerObservation.ReadAsync(client, current, ct, readPrivacy: true);
             var limitsMet = await PersistedTorrentTimers.RetryAsync(_dbContext, current, () => _seedingService.FinishedUploadLimitsMet(current, trackers), ct, _logger, _issues);
             if (!limitsMet.HasValue || TrackerRecovery.ResumeCooldownActive(_dbContext, current.ClientInstanceId, trackers, _clock.GetUtcNow()))
                 return;

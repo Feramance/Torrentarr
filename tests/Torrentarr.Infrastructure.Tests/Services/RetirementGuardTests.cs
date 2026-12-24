@@ -67,6 +67,8 @@ public sealed class RetirementGuardTests
         Assert.False(await Allowed(1244, restarted));
         Assert.True(await Allowed(1304, restarted));
         await RetirementGuard.ForgetAsync(restarted, config, "qBit", "movies", [], default);
+        Assert.True(await Allowed(1305, restarted)); // A category-filtered omission is not proof of absence.
+        await RetirementGuard.ForgetAsync(restarted, config, "qBit", null, [], default);
         Assert.False(await Allowed(1305, restarted));
         Assert.True(await Allowed(1365, restarted));
         item.AddedOn = 1300;
@@ -90,6 +92,30 @@ public sealed class RetirementGuardTests
         Assert.True(await Allowed(1549, restarted));
         item.UploadSpeed = 1;
         Assert.False(await Allowed(1550, restarted));
+    }
+
+    [Fact]
+    public async Task FilteredInventoryPreservesUnknownButFencesPositiveActivity()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        await using var db = new TorrentarrDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var config = Config(0, 60);
+        var item = new TorrentInfo { Hash = "hash", Category = "movies", AddedOn = 1, Progress = 1, Uploaded = 200 };
+        item.ObservedAtUnixSeconds = 1000;
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1000, default));
+        item.ObservedAtUnixSeconds = 1060;
+        Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1060, default));
+        var unknown = new TorrentInfo { Hash = item.Hash, AddedOn = item.AddedOn };
+        await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [unknown], default);
+        Assert.Equal(1000, db.RetirementUploads.AsNoTracking().Single().Since);
+        unknown.UploadSpeed = 1;
+        await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [unknown], default);
+        Assert.Empty(db.RetirementUploads);
+        item.ObservedAtUnixSeconds = 1061;
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1061, default));
     }
 
     [Fact]

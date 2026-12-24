@@ -25,22 +25,12 @@ public static class TrackerObservation
         }
     }
 
-    internal static async Task<List<TorrentTracker>> ReadAsync(TorrentarrDbContext? db, ITorrentClient client,
-        TorrentInfo torrent, TimeProvider clock, CancellationToken ct, ILogger logger,
-        IOperationalIssueReporter? issues = null, bool readPrivacy = false)
+    internal static async Task<List<TorrentTracker>> ReadAsync(ITorrentClient client,
+        TorrentInfo torrent, CancellationToken ct, bool readPrivacy = false)
     {
-        try
-        {
-            if (readPrivacy && !torrent.IsPrivate.HasValue)
-                torrent.IsPrivate = (await client.GetTorrentPropertiesAsync(torrent.Hash, ct))?.IsPrivate;
-            return await client.GetTorrentTrackersAsync(torrent.Hash, ct)
-                ?? throw new IOException("Tracker observation returned no evidence.");
-        }
-        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-        {
-            if (db != null)
-                await ResetInterruptedUploadAsync(db, torrent, clock.GetUtcNow().ToUnixTimeSeconds(), ct, logger, issues);
-            throw;
-        }
+        if (readPrivacy && !torrent.IsPrivate.HasValue)
+            torrent.IsPrivate = (await client.GetTorrentPropertiesAsync(torrent.Hash, ct))?.IsPrivate;
+        return await client.GetTorrentTrackersAsync(torrent.Hash, ct)
+            ?? throw new IOException("Tracker observation returned no evidence.");
     }
 }

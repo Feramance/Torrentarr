@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Torrentarr.Core.Interfaces;
@@ -162,16 +163,18 @@ public sealed class PersistedTorrentTimerTests
         var metadata = Item(); metadata.State = "metaDL"; metadata.Hash = "metadata";
         var upload = Item(); upload.Hash = "upload";
         var sibling = Item(); sibling.ClientInstanceId = "second";
+        var unaffected = Item(); unaffected.Hash = "same-client";
         Assert.NotNull(PersistedTorrentTimers.Observe(db, metadata, PersistedTorrentTimers.MetadataObservation, "idle", now, now, 60));
         Assert.NotNull(PersistedTorrentTimers.Observe(db, upload, PersistedTorrentTimers.Upload, "idle", now, now, 60));
         Assert.NotNull(PersistedTorrentTimers.Observe(db, metadata, PersistedTorrentTimers.Download, "base", now, now, 60));
         Assert.NotNull(PersistedTorrentTimers.Observe(db, sibling, PersistedTorrentTimers.Upload, "idle", now, now, 60));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, unaffected, PersistedTorrentTimers.Upload, "idle", now, now, 60));
 
         using var held = writer.Database.BeginTransaction();
         writer.Database.ExecuteSqlRaw("UPDATE torrentarr_timers SET ObservedAtUtc=ObservedAtUtc");
         metadata.State = "downloading";
         upload.NumLeechs = 1;
-        await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, missing ? [] : [metadata, upload], 120, default);
+        await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, missing ? [unaffected] : [metadata, upload, unaffected], 120, default);
         held.Commit();
 
         metadata.State = "metaDL"; upload.NumLeechs = 0;
@@ -181,11 +184,13 @@ public sealed class PersistedTorrentTimerTests
         Assert.Equal(100, db.TorrentTimers.AsNoTracking().Single(t => t.Client == "SECOND").StartedAtUtc);
 
         // A successful later inventory must reconcile the previous interruption first.
-        await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, [metadata, upload], 140, default);
+        await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, [metadata, upload, unaffected], 140, default);
         var download = PersistedTorrentTimers.Observe(db, metadata, PersistedTorrentTimers.MetadataObservation, "idle", 141, 100, 60)!;
         var seeding = PersistedTorrentTimers.Observe(db, upload, PersistedTorrentTimers.Upload, "idle", 141, 100, 60)!;
         Assert.Equal((141L, 201L), (download.StartedAtUtc, download.ExpiresAtUtc));
         Assert.Equal((141L, 201L), (seeding.StartedAtUtc, seeding.ExpiresAtUtc));
+        Assert.Equal(missing ? 0 : 100, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Download).StartedAtUtc);
+        Assert.Equal(100, db.TorrentTimers.AsNoTracking().Single(t => t.Hash == "SAME-CLIENT").StartedAtUtc);
     }
 
     [Theory]
@@ -267,6 +272,9 @@ public sealed class PersistedTorrentTimerTests
         using var fixture = new Fixture();
         var torrent = Item();
         torrent.State = "stalledDL";
+        torrent.Progress = .5;
+        torrent.Downloaded = 0;
+        torrent.AmountLeft = 100;
         torrent.ObservedAtUnixSeconds = 100;
         torrent.LastActivity = 80;
         var client = new TorrentClientInstanceConfig { TorrentScanIntervalSeconds = 5 };
@@ -292,7 +300,7 @@ public sealed class PersistedTorrentTimerTests
     [InlineData("missing")]
     [InlineData("tracker-failure")]
     [InlineData("ineligible")]
-    public async Task KnownUploadObservationInterruptionDoesNotRetainOldContinuity(string interruption)
+    public async Task OnlyProvenUploadObservationInterruptionEndsContinuity(string interruption)
     {
         using var fixture = new Fixture();
         using var db = fixture.Open();
@@ -327,7 +335,7 @@ public sealed class PersistedTorrentTimerTests
 
         var markers = db.TorrentTimers.AsNoTracking().Where(t => t.Kind != PersistedTorrentTimers.Download).ToList();
         Assert.Equal(2, markers.Count);
-        Assert.All(markers, row => Assert.Equal((0L, 0L), (row.StartedAtUtc, row.ExpiresAtUtc)));
+        Assert.All(markers, row => Assert.Equal(interruption == "ineligible" ? (0L, 0L) : (first, first + 60), (row.StartedAtUtc, row.ExpiresAtUtc)));
         Assert.Equal(first + 60, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Download).ExpiresAtUtc);
     }
 
@@ -336,7 +344,7 @@ public sealed class PersistedTorrentTimerTests
     [InlineData("hnr")]
     [InlineData("configured-lookup")]
     [InlineData("config-read")]
-    public async Task ObservedTrackerFailureFencesUploadEvidenceAcrossConnectedChecks(string operation)
+    public async Task TrackerFailuresPreserveUploadEvidenceAndBlockConnectedChecks(string operation)
     {
         using var fixture = new Fixture();
         using var db = fixture.Open();
@@ -385,7 +393,7 @@ public sealed class PersistedTorrentTimerTests
 
         var markers = db.TorrentTimers.AsNoTracking().Where(t => t.Kind != PersistedTorrentTimers.Download).ToList();
         Assert.Equal(2, markers.Count);
-        Assert.All(markers, row => Assert.Equal((0L, 0L), (row.StartedAtUtc, row.ExpiresAtUtc)));
+        Assert.All(markers, row => Assert.Equal((first, first + 60), (row.StartedAtUtc, row.ExpiresAtUtc)));
         Assert.Equal(first + 60, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Download).ExpiresAtUtc);
     }
 
@@ -393,7 +401,7 @@ public sealed class PersistedTorrentTimerTests
     [InlineData("shutdown")]
     [InlineData("timeout")]
     [InlineData("null")]
-    public async Task TrackerReadInterruptionDistinguishesShutdownFromMissingEvidence(string reason)
+    public async Task TrackerReadWithoutEvidenceNeverErasesTimer(string reason)
     {
         using var fixture = new Fixture();
         using var db = fixture.Open();
@@ -410,11 +418,202 @@ public sealed class PersistedTorrentTimerTests
         else
             client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(new OperationCanceledException());
         if (reason == "shutdown") cancellation.Cancel();
-        var read = () => TrackerObservation.ReadAsync(db, client.Object, torrent, clock, cancellation.Token, NullLogger<SeedingService>.Instance);
+        var read = () => TrackerObservation.ReadAsync(client.Object, torrent, cancellation.Token);
         if (reason == "null") await Assert.ThrowsAsync<IOException>(read);
         else await Assert.ThrowsAsync<OperationCanceledException>(read);
         var saved = Assert.Single(db.TorrentTimers.AsNoTracking());
-        Assert.Equal(reason == "shutdown" ? first : 0L, saved.StartedAtUtc);
+        Assert.Equal(first, saved.StartedAtUtc);
+    }
+
+    [Theory]
+    [InlineData("startup")]
+    [InlineData("client-failure")]
+    [InlineData("tracker-failure")]
+    public async Task RestartAndReconnectRetainUnchangedUploadTimer(string interruption)
+    {
+        using var fixture = new Fixture();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new()
+        {
+            Host = "fixture",
+            TorrentScanIntervalSeconds = 5,
+            CategorySeeding = new() { RemoveTorrent = 2, MaxSeedingTime = 60 }
+        };
+        var registry = new Mock<ITorrentClientRegistry>();
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        var tracker = new TorrentTracker { Url = "https://tracker.example/announce", Status = 4, Msg = "timed out" };
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([tracker]);
+        var clock = new TestClock { Now = DateTimeOffset.UtcNow.AddMinutes(-3) };
+        var first = clock.Now.ToUnixTimeSeconds();
+        var torrent = Item();
+        torrent.AddedOn = first - 3600;
+        torrent.IsPrivate = false;
+        torrent.ObservedAtUnixSeconds = first;
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
+        registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        SeedingService Service(TorrentarrDbContext db) => new(NullLogger<SeedingService>.Instance, db, config,
+            registry.Object, new StalledUploadTracker(clock), clock);
+        using (var db = fixture.Open()) Assert.False(await Service(db).SeedingLimitsMetAsync(torrent));
+
+        clock.Now = clock.Now.AddSeconds(90);
+        using var services = new ServiceCollection().AddScoped(_ => fixture.Open())
+            .AddScoped<ISeedingService>(sp => Service(sp.GetRequiredService<TorrentarrDbContext>())).BuildServiceProvider();
+        using var automation = new TorrentAutomationService(config, registry.Object,
+            services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance)
+        { Clock = clock };
+        if (interruption == "startup") registry.Setup(r => r.GetClient("one")).Returns((ITorrentClient?)null);
+        else if (interruption == "client-failure")
+            client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("fixture"));
+        else
+            client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("fixture"));
+        await automation.InspectProtectionAsync(default);
+        using (var db = fixture.Open())
+        {
+            var saved = db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Upload);
+            Assert.Equal((first, first + 60), (saved.StartedAtUtc, saved.ExpiresAtUtc));
+        }
+        registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([tracker]);
+        clock.Now = clock.Now.AddMinutes(2);
+        await automation.InspectProtectionAsync(default);
+        using var reopened = fixture.Open();
+        var fresh = reopened.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.Upload);
+        Assert.Equal((first, first + 60), (fresh.StartedAtUtc, fresh.ExpiresAtUtc));
+        Assert.True(await Service(reopened).SeedingLimitsMetAsync(torrent));
+    }
+
+    [Fact]
+    public async Task CategoryOmissionAndMissingFieldsCannotInvalidateAnExistingTimer()
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var torrent = Item();
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Upload, "fixture", 100, 100, 60));
+        Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.MetadataObservation, "fixture", 100, 100, 60));
+        await PersistedTorrentTimers.ForgetMissingAsync(db, torrent.ClientInstanceId, "tv", [], 120, default);
+        var unknown = new TorrentInfo { Hash = torrent.Hash, AddedOn = torrent.AddedOn, ClientInstanceId = torrent.ClientInstanceId };
+        await PersistedTorrentTimers.ForgetMissingAsync(db, torrent.ClientInstanceId, null, [unknown], 130, default);
+        Assert.All(db.TorrentTimers.AsNoTracking(), t => Assert.Equal(100, t.StartedAtUtc));
+        Assert.Null(PersistedTorrentTimers.Observe(db, unknown, PersistedTorrentTimers.Upload, "fixture", 135, 135, 60));
+        await PersistedTorrentTimers.ForgetMissingAsync(db, torrent.ClientInstanceId, null, [], 140, default);
+        Assert.All(db.TorrentTimers.AsNoTracking(), t => Assert.Equal(0, t.StartedAtUtc));
+    }
+
+    [Fact]
+    public async Task NativeSeedingTimeTakesPriorityWithoutWaivingHnr()
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL");
+        using var writer = fixture.Open();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Host = "fixture", CategorySeeding = new() { RemoveTorrent = 2, MaxSeedingTime = 60 } };
+        var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 4, Msg = "Timed out" } };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        var clock = new TestClock { Now = DateTimeOffset.UtcNow };
+        var torrent = Item();
+        torrent.AddedOn = clock.Now.AddHours(-2).ToUnixTimeSeconds();
+        torrent.ObservedAtUnixSeconds = clock.Now.ToUnixTimeSeconds();
+        torrent.SeedingTime = 600;
+        torrent.IsPrivate = false;
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object, new StalledUploadTracker(clock), clock);
+        using (var held = writer.Database.BeginTransaction())
+        {
+            writer.Database.ExecuteSqlRaw("UPDATE torrentarr_timers SET ObservedAtUtc=ObservedAtUtc");
+            Assert.True(await service.SeedingLimitsMetAsync(torrent));
+            Assert.Null(service.IdleSeedingLimitAt(torrent, trackers, clock.Now));
+            held.Commit();
+        }
+        Assert.Empty(db.TorrentTimers);
+        Assert.True((await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit)).Allowed);
+        torrent.IsPrivate = true;
+        config.TorrentClients["one"].Trackers = [new()
+        {
+            Uri = "https://tracker.example", Protection = new() { Enabled = true, CompletionMode = "time", FulfillmentHours = 168 }
+        }];
+        Assert.Contains((await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit)).Blockers,
+            b => b.Code.StartsWith("hnr.", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void PartialPayloadObservationCannotAccrueAdditionalStallTime()
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var torrent = Item();
+        torrent.State = "stalledDL";
+        torrent.Progress = .5;
+        torrent.AmountLeft = 50;
+        torrent.Downloaded = 50;
+        torrent.LastActivity = 80;
+        torrent.ObservedAtUnixSeconds = 100;
+        Assert.Equal(160, DownloadStallTracker.ObserveDeadline(db, null, torrent, 100, 0, 60, additional: true));
+        var partial = new TorrentInfo
+        {
+            Hash = torrent.Hash,
+            AddedOn = torrent.AddedOn,
+            ClientInstanceId = torrent.ClientInstanceId,
+            Category = torrent.Category,
+            State = torrent.State,
+            Progress = .5,
+            AmountLeft = 50,
+            LastActivity = 80,
+            ObservedAtUnixSeconds = 200
+        };
+        Assert.Null(DownloadStallTracker.ObserveDeadline(db, null, partial, 200, 0, 60, additional: true));
+        Assert.Equal(100, db.TorrentTimers.AsNoTracking().Single().StartedAtUtc);
+        torrent.ObservedAtUnixSeconds = 201;
+        Assert.Equal(160, DownloadStallTracker.ObserveDeadline(db, null, torrent, 201, 0, 60, additional: true));
+    }
+
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(1000L)]
+    public async Task MissingNativeActivityUsesPersistentVerifiedIdleFallback(long activity)
+    {
+        using var fixture = new Fixture();
+        var torrent = Item();
+        torrent.State = "stalledDL";
+        torrent.Progress = .5;
+        torrent.Downloaded = 50;
+        torrent.AmountLeft = 50;
+        torrent.DownloadSpeed = 0;
+        torrent.SavePath = "/downloads";
+        torrent.ContentPath = "/downloads/example";
+        torrent.LastActivity = activity;
+        torrent.ObservedAtUnixSeconds = 100;
+        var client = new TorrentClientInstanceConfig { TorrentScanIntervalSeconds = 5 };
+        using (var db = fixture.Open())
+            Assert.Equal(160, DownloadStallTracker.ObserveDeadline(db, client, torrent, 100, 0, 60, additional: false));
+        using var reopened = fixture.Open();
+        torrent.ObservedAtUnixSeconds = 200;
+        Assert.Equal(160, DownloadStallTracker.ObserveDeadline(reopened, client, torrent, 200, 0, 60, additional: false));
+        torrent.Downloaded = 60;
+        torrent.AmountLeft = 40;
+        torrent.ObservedAtUnixSeconds = 201;
+        Assert.Equal(261, DownloadStallTracker.ObserveDeadline(reopened, client, torrent, 201, 0, 60, additional: false));
+        torrent.LastActivity = 190;
+        torrent.ObservedAtUnixSeconds = 210;
+        Assert.Equal(250, DownloadStallTracker.ObserveDeadline(reopened, client, torrent, 210, 0, 60, additional: false));
+        Assert.Equal(201, reopened.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.DownloadBaseObservation).StartedAtUtc);
+        torrent.LastActivity = 0;
+        torrent.ObservedAtUnixSeconds = 215;
+        Assert.Equal(261, DownloadStallTracker.ObserveDeadline(reopened, client, torrent, 215, 0, 60, additional: false));
+        torrent.LastActivity = 220;
+        torrent.ObservedAtUnixSeconds = 225;
+        Assert.Equal(280, DownloadStallTracker.ObserveDeadline(reopened, client, torrent, 225, 0, 60, additional: false));
+        Assert.Equal(0, reopened.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.DownloadBaseObservation).StartedAtUtc);
+        torrent.LastActivity = 0;
+        torrent.ObservedAtUnixSeconds = 230;
+        Assert.Equal(290, DownloadStallTracker.ObserveDeadline(reopened, client, torrent, 230, 0, 60, additional: false));
+        var unknown = new TorrentInfo { ClientInstanceId = "one", Hash = "unknown", AddedOn = 1, Category = "tv", Progress = .5, AmountLeft = 50, State = "stalledDL", DownloadSpeed = 0, SavePath = "/downloads", ContentPath = "/downloads/unknown", ObservedAtUnixSeconds = 210 };
+        Assert.Null(DownloadStallTracker.ObserveDeadline(reopened, client, unknown, 210, 0, 60, additional: false));
     }
 
     [Fact]
@@ -517,14 +716,17 @@ public sealed class PersistedTorrentTimerTests
         else
             Assert.False(await service.SeedingLimitsMetAsync(interrupted));
         var marker = db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.LegacyUpload);
-        Assert.Equal((0L, 0L, start + 30), (marker.StartedAtUtc, marker.ExpiresAtUtc, marker.ObservedAtUtc));
+        var interruptedByActivity = seeds > 0 || leechers > 0 || speed > 0;
+        Assert.Equal(interruptedByActivity ? (0L, 0L, start + 30) : (start, start + 60, start),
+            (marker.StartedAtUtc, marker.ExpiresAtUtc, marker.ObservedAtUtc));
 
         clock.Now = DateTimeOffset.FromUnixTimeSeconds(start + 65);
-        Assert.False(await service.SeedingLimitsMetAsync(Observation(65)));
-        Assert.Equal(start + 65, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.LegacyUpload).StartedAtUtc);
+        Assert.Equal(!interruptedByActivity, await service.SeedingLimitsMetAsync(Observation(65)));
+        var expectedStart = interruptedByActivity ? start + 65 : start;
+        Assert.Equal(expectedStart, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.LegacyUpload).StartedAtUtc);
         // An older observation must not erase the fresh interval.
         await PersistedTorrentTimers.ForgetMissingAsync(db, "one", null, [interrupted], start + 30, default);
-        Assert.Equal(start + 65, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.LegacyUpload).StartedAtUtc);
+        Assert.Equal(expectedStart, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.LegacyUpload).StartedAtUtc);
         clock.Now = DateTimeOffset.FromUnixTimeSeconds(start + 125);
         Assert.True(await service.SeedingLimitsMetAsync(Observation(125)));
     }
@@ -535,7 +737,7 @@ public sealed class PersistedTorrentTimerTests
     [InlineData("tags-missing")]
     [InlineData("removal-missing")]
     [InlineData("privacy-failed")]
-    public async Task SecondaryAutomationReadsInvalidateInterruptedObservations(string operation)
+    public async Task SecondaryAutomationReadsPreserveTimersWithoutAuthoritativeAbsence(string operation)
     {
         using var fixture = new Fixture();
         using var db = fixture.Open();
@@ -574,10 +776,7 @@ public sealed class PersistedTorrentTimerTests
         else
             await service.ApplySeedingLimitsAsync(torrent);
         var rows = db.TorrentTimers.AsNoTracking().ToList();
-        Assert.All(rows.Where(row => operation != "privacy-failed" || row.Kind != PersistedTorrentTimers.DownloadObservation),
-            row => Assert.Equal((0L, 0L), (row.StartedAtUtc, row.ExpiresAtUtc)));
-        if (operation == "privacy-failed")
-            Assert.Equal(first + 60, rows.Single(row => row.Kind == PersistedTorrentTimers.DownloadObservation).ExpiresAtUtc);
+        Assert.All(rows, row => Assert.Equal((first, first + 60), (row.StartedAtUtc, row.ExpiresAtUtc)));
     }
 
     [Theory]
@@ -616,9 +815,7 @@ public sealed class PersistedTorrentTimerTests
         var rows = db.TorrentTimers.AsNoTracking().ToList();
         Assert.All(rows, row =>
         {
-            var reset = row.Client == "ONE" && (operation == "success" && row.Hash == "EXAMPLE"
-                || operation == "timeout" && row.Kind != PersistedTorrentTimers.Download);
-            Assert.Equal(reset ? 0 : first + 60, row.ExpiresAtUtc);
+            Assert.Equal(first + 60, row.ExpiresAtUtc);
         });
     }
 

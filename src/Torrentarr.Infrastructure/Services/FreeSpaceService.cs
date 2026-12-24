@@ -614,8 +614,7 @@ public class FreeSpaceService(
                                         requireTrackerRecovery: routineOwned && !marked) != null) return null;
                                 if (seeding != null)
                                 {
-                                    var trackers = await TrackerObservation.ReadAsync(db, item.Client, current, TimeProvider.System,
-                                        cancellationToken, logger);
+                                    var trackers = await TrackerObservation.ReadAsync(item.Client, current, cancellationToken);
                                     if (TrackerRecovery.ResumeCooldownActive(db, item.InstanceName, trackers, DateTimeOffset.UtcNow))
                                     {
                                         logger.LogInformation("FreeSpace: [{Client}] Resume withheld for {Hash}: tracker announce cooldown is active", item.InstanceName, torrent.Hash);

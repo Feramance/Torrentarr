@@ -2158,26 +2158,8 @@ class ProcessOrchestratorService : BackgroundService
                 {
                     var rules = TrackerRules.ForTorrent(_config, torrent).Where(rule => rule.SortTorrents).ToList();
                     if (rules.Count == 0) continue;
-                    List<TorrentTracker>? announces;
-                    try { announces = await ReadTrackersForSortAsync(client, torrent.Hash, cancellationToken); }
-                    catch (Exception) when (!cancellationToken.IsCancellationRequested)
-                    {
-                        using var interruptionScope = _scopeFactory.CreateScope();
-                        await TrackerObservation.ResetInterruptedUploadAsync(
-                            interruptionScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(), torrent,
-                            DateTimeOffset.UtcNow.ToUnixTimeSeconds(), cancellationToken, _logger,
-                            interruptionScope.ServiceProvider.GetService<IOperationalIssueReporter>());
-                        throw;
-                    }
-                    if (announces == null)
-                    {
-                        using var interruptionScope = _scopeFactory.CreateScope();
-                        await TrackerObservation.ResetInterruptedUploadAsync(
-                            interruptionScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(), torrent,
-                            DateTimeOffset.UtcNow.ToUnixTimeSeconds(), cancellationToken, _logger,
-                            interruptionScope.ServiceProvider.GetService<IOperationalIssueReporter>());
-                        continue;
-                    }
+                    var announces = await ReadTrackersForSortAsync(client, torrent.Hash, cancellationToken);
+                    if (announces == null) continue;
                     var tags = torrent.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                         .ToHashSet(StringComparer.OrdinalIgnoreCase);
                     var priorities = rules.Where(rule => SeedingService.MatchesTracker(rule, announces) ||
