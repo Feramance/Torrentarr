@@ -371,6 +371,8 @@ public sealed class PersistedTorrentTimerTests
             Category = "tv",
             State = "stalledUP",
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             Uploaded = 0,
             IsPrivate = false,
             AddedOn = first - 3600,
@@ -625,6 +627,10 @@ public sealed class PersistedTorrentTimerTests
     [InlineData("save-path")]
     [InlineData("content-path")]
     [InlineData("uploaded")]
+    [InlineData("upload-speed")]
+    [InlineData("remaining")]
+    [InlineData("legacy-upload-speed")]
+    [InlineData("legacy-remaining")]
     public async Task PartialUploadEvidencePreservesEstablishedClock(string omission)
     {
         using var fixture = new Fixture();
@@ -648,7 +654,8 @@ public sealed class PersistedTorrentTimerTests
         torrent.ContentPath = "/example/file";
         torrent.IsPrivate = false;
         torrent.ObservedAtUnixSeconds = first;
-        if (omission == "uploaded")
+        var legacy = omission == "uploaded" || omission.StartsWith("legacy-", StringComparison.Ordinal);
+        if (legacy)
         {
             // Legacy stalled upload clocks permit a last-activity-only observation.
             torrent = new TorrentInfo
@@ -664,6 +671,8 @@ public sealed class PersistedTorrentTimerTests
                 SavePath = torrent.SavePath,
                 ContentPath = torrent.ContentPath,
                 Progress = 1,
+                AmountLeft = 0,
+                UploadSpeed = 0,
                 IsPrivate = false,
                 ObservedAtUnixSeconds = first
             };
@@ -686,9 +695,17 @@ public sealed class PersistedTorrentTimerTests
             IsPrivate = false,
             ObservedAtUnixSeconds = clock.Now.ToUnixTimeSeconds()
         };
+        if (!omission.EndsWith("remaining", StringComparison.Ordinal)) partial.AmountLeft = 0;
+        if (!omission.EndsWith("upload-speed", StringComparison.Ordinal)) partial.UploadSpeed = 0;
         if (omission != "uploaded") partial.Uploaded = torrent.Uploaded;
-        if (omission != "uploaded") { partial.NumSeeds = 0; partial.NumLeechs = 0; }
+        if (!legacy) { partial.NumSeeds = 0; partial.NumLeechs = 0; }
         Assert.False(await service.SeedingLimitsMetAsync(partial));
+        if (omission.EndsWith("upload-speed", StringComparison.Ordinal) || omission.EndsWith("remaining", StringComparison.Ordinal))
+        {
+            Assert.Null(service.IdleSeedingLimitAt(partial, trackers, clock.Now));
+            Assert.Contains((await service.EvaluateRemovalAsync(partial, TorrentRemovalIntent.SeedingLimit)).Blockers,
+                blocker => blocker.Code == "seeding.limit");
+        }
         Assert.Equal(first, db.TorrentTimers.AsNoTracking().Single().StartedAtUtc);
         clock.Now = clock.Now.AddSeconds(1);
         torrent.ObservedAtUnixSeconds = clock.Now.ToUnixTimeSeconds();
@@ -881,6 +898,7 @@ public sealed class PersistedTorrentTimerTests
                 Category = "tv",
                 State = "stalledUP",
                 Progress = 1,
+                AmountLeft = 0,
                 Uploaded = 0,
                 IsPrivate = false,
                 ObservedAtUnixSeconds = start + offset,
@@ -1062,6 +1080,7 @@ public sealed class PersistedTorrentTimerTests
             Category = "tv",
             State = "stalledUP",
             Progress = 1,
+            UploadSpeed = 0,
             AmountLeft = 0,
             Uploaded = 0
         };
@@ -1202,6 +1221,7 @@ public sealed class PersistedTorrentTimerTests
             Category = "tv",
             State = "stalledUP",
             Progress = 1,
+            UploadSpeed = 0,
             AmountLeft = 0,
             Uploaded = 0,
             IsPrivate = false,
@@ -1343,6 +1363,8 @@ public sealed class PersistedTorrentTimerTests
         Category = "tv",
         State = "stalledUP",
         Progress = 1,
+        AmountLeft = 0,
+        UploadSpeed = 0,
         Uploaded = 0,
         NumSeeds = 0,
         NumLeechs = 0

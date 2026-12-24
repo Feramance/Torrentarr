@@ -107,11 +107,12 @@ public class TorrentInfo
     [JsonProperty("content_path")]
     public string ContentPath { get; set; } = "";
 
-    [JsonProperty("amount_left")]
+    [JsonProperty("amount_left", NullValueHandling = NullValueHandling.Ignore)]
     public long AmountLeft { get => ObservedAmountLeft ?? 0; set => ObservedAmountLeft = value; }
 
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public long? ObservedAmountLeft { get; private set; }
+    public bool ShouldSerializeAmountLeft() => ObservedAmountLeft.HasValue;
 
     [JsonProperty("availability", NullValueHandling = NullValueHandling.Ignore)]
     public double Availability { get => ReportedAvailability ?? 0; set => ReportedAvailability = value; }
@@ -149,8 +150,11 @@ public class TorrentInfo
 
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public long? ReportedDownloadSpeed { get; private set; }
-    [JsonProperty("upspeed")]
-    public long UploadSpeed { get; set; }
+    [JsonProperty("upspeed", NullValueHandling = NullValueHandling.Ignore)]
+    public long UploadSpeed { get => ReportedUploadSpeed ?? 0; set => ReportedUploadSpeed = value; }
+    public bool ShouldSerializeUploadSpeed() => ReportedUploadSpeed.HasValue;
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public long? ReportedUploadSpeed { get; private set; }
     [JsonProperty("num_seeds")]
     public int NumSeeds { get => ObservedConnectedSeeds ?? 0; set => ObservedConnectedSeeds = value; }
     public bool ShouldSerializeNumSeeds() => ObservedConnectedSeeds.HasValue;

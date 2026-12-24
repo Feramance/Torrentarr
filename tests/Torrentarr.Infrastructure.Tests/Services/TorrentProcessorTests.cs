@@ -29,7 +29,7 @@ public sealed class TorrentProcessorTests : IDisposable
     [Fact]
     public async Task BusyTimerDefersOnlyAffectedTorrentAndNextObservationResolvesProcessing()
     {
-        var torrent = new TorrentInfo { Hash = "busy-timer", ClientInstanceId = "client", Category = "movies", State = "uploading", AddedOn = 1, IsPrivate = false, Progress = 1 };
+        var torrent = new TorrentInfo { Hash = "busy-timer", ClientInstanceId = "client", Category = "movies", State = "uploading", AddedOn = 1, IsPrivate = false, Progress = 1, AmountLeft = 0, UploadSpeed = 0 };
         var config = new TorrentarrConfig();
         config.Settings.Tagless = true;
         config.TorrentClients["client"] = new();
@@ -72,6 +72,8 @@ public sealed class TorrentProcessorTests : IDisposable
             AddedOn = 1,
             IsPrivate = true,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             RatioLimit = -1,
             SeedingTimeLimit = -1
         };
@@ -193,6 +195,8 @@ public sealed class TorrentProcessorTests : IDisposable
             Category = "movies",
             State = state,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             Ratio = 2,
             AddedOn = 1,
             CompletionOn = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds(),
@@ -513,6 +517,8 @@ public sealed class TorrentProcessorTests : IDisposable
             State = "uploading",
             AddedOn = 1,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             CompletionOn = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 120,
             ContentPath = "/downloads/Movie",
             SavePath = "/downloads"
@@ -718,7 +724,7 @@ public sealed class TorrentProcessorTests : IDisposable
     [Fact]
     public async Task RoutinePause_RequiresHnrService()
     {
-        var torrent = new TorrentInfo { ClientInstanceId = "qBit", Hash = "hash", AddedOn = 1, Progress = 1, State = "uploading", IsPrivate = true };
+        var torrent = new TorrentInfo { ClientInstanceId = "qBit", Hash = "hash", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, State = "uploading", IsPrivate = true };
         var client = new Mock<Torrentarr.Core.Interfaces.ITorrentClient>();
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
@@ -988,6 +994,8 @@ public sealed class TorrentProcessorTests : IDisposable
                 ClientInstanceId = name,
                 State = "uploading",
                 Progress = 1,
+                AmountLeft = 0,
+                UploadSpeed = 0,
                 IsPrivate = true,
                 AddedOn = 1
             }).ToList();
@@ -1202,6 +1210,8 @@ public sealed class TorrentProcessorTests : IDisposable
             Category = category,
             QBitInstanceName = "qBit",
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             State = "uploading",
             AddedOn = DateTimeOffset.UtcNow.AddMinutes(-3).ToUnixTimeSeconds(),
             CompletionOn = DateTimeOffset.UtcNow.AddMinutes(-2).ToUnixTimeSeconds()
@@ -1661,6 +1671,7 @@ public sealed class TorrentProcessorTests : IDisposable
             Category = category,
             State = "stoppedUP",
             Progress = 1.0,
+            UploadSpeed = 0,
             CompletionOn = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds(),
             AddedOn = DateTimeOffset.UtcNow.AddHours(-1).ToUnixTimeSeconds(),
             AmountLeft = 0,
@@ -1747,6 +1758,7 @@ public sealed class TorrentProcessorTests : IDisposable
             Category = category,
             State = "uploading",
             Progress = 1.0,
+            UploadSpeed = 0,
             CompletionOn = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds(),
             AddedOn = DateTimeOffset.UtcNow.AddHours(-1).ToUnixTimeSeconds(),
             AmountLeft = 0,
@@ -1797,6 +1809,8 @@ public sealed class TorrentProcessorTests : IDisposable
             Category = "movies",
             State = "uploading",
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             ClientInstanceId = "qBit",
             ContentPath = path,
             IsPrivate = false,
@@ -1871,6 +1885,8 @@ public sealed class TorrentProcessorTests : IDisposable
             State = "uploading",
             AddedOn = DateTimeOffset.UtcNow.AddHours(-1).ToUnixTimeSeconds(),
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             IsPrivate = false,
             RatioLimit = -1,
             SeedingTimeLimit = -1
@@ -1961,6 +1977,8 @@ public sealed class TorrentProcessorTests : IDisposable
             Category = category,
             State = "uploading",
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             IsPrivate = false,
             SavePath = directory.Path,
             ContentPath = directory.Path,
@@ -2059,6 +2077,7 @@ public sealed class TorrentProcessorTests : IDisposable
             Category = category,
             State = "uploading",
             Progress = 1,
+            UploadSpeed = 0,
             AmountLeft = 0,
             AddedOn = DateTimeOffset.UtcNow.AddHours(-1).ToUnixTimeSeconds(),
             CompletionOn = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds(),
@@ -2099,6 +2118,7 @@ public sealed class TorrentProcessorTests : IDisposable
                 Category = "movies",
                 State = "uploading",
                 Progress = 1,
+                UploadSpeed = 0,
                 AmountLeft = 0,
                 AddedOn = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds(),
                 CompletionOn = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds(),
@@ -2520,6 +2540,9 @@ public sealed class TorrentProcessorTests : IDisposable
     [InlineData("absent", true)]
     [InlineData("readded", true)]
     [InlineData("paused", true)]
+    [InlineData("unknown-upload-speed", true)]
+    [InlineData("unknown-remaining", true)]
+    [InlineData("positive-upload-speed", true)]
     public async Task PausedUploadRecheckOnlyResetsTimerForVerifiedChange(string observation, bool reset)
     {
         var now = DateTimeOffset.UtcNow;
@@ -2537,6 +2560,8 @@ public sealed class TorrentProcessorTests : IDisposable
             Category = "tv",
             State = "pausedUP",
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             AddedOn = first - 3600,
             Tags = "example",
             SuperSeeding = false,
@@ -2546,6 +2571,22 @@ public sealed class TorrentProcessorTests : IDisposable
         TorrentInfo? current = observation == "absent" ? null : new() { Hash = torrent.Hash, AddedOn = torrent.AddedOn };
         if (observation == "readded") current!.AddedOn++;
         if (observation == "paused") current!.State = "pausedUP";
+        if (observation is "unknown-upload-speed" or "unknown-remaining" or "positive-upload-speed")
+        {
+            current!.State = torrent.State;
+            current.Category = torrent.Category;
+            current.Progress = torrent.Progress;
+            current.Tags = torrent.Tags;
+            current.SuperSeeding = torrent.SuperSeeding;
+            current.ContentPath = torrent.ContentPath;
+            if (observation != "unknown-remaining") current.AmountLeft = 0;
+            if (observation != "unknown-upload-speed") current.UploadSpeed = observation == "positive-upload-speed" ? 1 : 0;
+            var service = new SeedingService(NullLogger<SeedingService>.Instance, _db, config, registry.Object);
+            config.TorrentClients["qBit"].CategorySeeding.RemoveTorrent = 1;
+            config.TorrentClients["qBit"].CategorySeeding.MaxUploadRatio = 1;
+            current.Ratio = 2;
+            Assert.Null(service.FinishedUploadLimitsMet(current, []));
+        }
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(current);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(), clock: clock.Object);

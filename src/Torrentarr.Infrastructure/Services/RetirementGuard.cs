@@ -64,8 +64,11 @@ internal static class RetirementGuard
         { client.Host, client.Port, client.Type, torrent.CompletionOn, torrent.ContentPath, torrent.Size })));
         var category = CategoryPathHelper.NormalizeCategory(torrent.Category);
         var seen = torrent.ObservedAtUnixSeconds;
-        var uploaded = torrent.ObservedUploaded ?? -1;
-        var currentlyUploading = torrent.UploadSpeed > 0;
+        // This optional guard requires continuous *fresh* evidence, unlike persisted idle timers.
+        // An explicitly incomplete sample restarts retirement proof and cannot authorize removal.
+        var observed = torrent.Progress == 1 && torrent.ObservedAmountLeft == 0 && torrent.ReportedUploadSpeed is >= 0;
+        var uploaded = observed ? torrent.ObservedUploaded ?? -1 : -1;
+        var currentlyUploading = !observed || torrent.UploadSpeed > 0;
         var addedOn = torrent.AddedOn;
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO torrentarr_retirement_upload (Client, Hash, Identity, Category, AddedOn, Uploaded, Seen, Since)
@@ -75,7 +78,7 @@ internal static class RetirementGuard
                     AND AddedOn = excluded.AddedOn AND Uploaded >= 0 AND Uploaded = excluded.Uploaded
                     AND excluded.Seen - Seen <= {maxGap} AND NOT {currentlyUploading} THEN Since ELSE excluded.Seen END,
                 Identity = excluded.Identity, Category = excluded.Category, AddedOn = excluded.AddedOn, Uploaded = excluded.Uploaded, Seen = excluded.Seen
-            WHERE excluded.Seen >= Seen
+            WHERE excluded.Seen > Seen OR (excluded.Seen = Seen AND (Uploaded >= 0 OR excluded.Uploaded < 0))
             """, ct);
         var row = await db.RetirementUploads.AsNoTracking().SingleOrDefaultAsync(o => o.Client == id && o.Hash == hash, ct);
         return row != null && row.Seen == seen && row.Identity == identity && row.Category == category

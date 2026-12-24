@@ -747,6 +747,9 @@ public class SeedingService : ISeedingService
             }
             if (torrent.Progress >= 1)
             {
+                if (TorrentProcessor.IsFinishedPausedUpload(torrent) && !StalledUploadTracker.HasVerifiedIdlePayload(torrent))
+                    Block("torrent.invalid-evidence", "The paused upload is not confirmed complete and inactive.",
+                        "Wait for a consistent client sample reporting zero remaining bytes and upload speed.");
                 if (intent == TorrentRemovalIntent.StalledDownload)
                     Block("stalled.completed", $"Progress={torrent.Progress:P2}", "Use completed-torrent seeding policy.");
                 var registrationLossRetirement = RegistrationLossPrecludesSeeding(torrent, trackers);
@@ -776,7 +779,8 @@ public class SeedingService : ISeedingService
                 {
                     var current = (await ReadInventoryAsync(torrent.ClientInstanceId, client, null, ct, authoritative: false))
                         .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
-                    if (current == null || current.AmountLeft != 0 || !SameRemovalCandidate(torrent, current, torrent.ObservedRetirementState)
+                    if (current == null || current.ObservedAmountLeft != 0 || !SameRemovalCandidate(torrent, current, torrent.ObservedRetirementState)
+                        || TorrentProcessor.IsFinishedPausedUpload(current) && !StalledUploadTracker.HasVerifiedIdlePayload(current)
                         || !double.IsFinite(current.Ratio) || current.Ratio < torrent.Ratio || current.SeedingTime < torrent.SeedingTime)
                         Block("retirement.changed", "The completed torrent changed before final retirement authorization.", "Wait for a fresh evaluation.");
                     else
@@ -861,7 +865,7 @@ public class SeedingService : ISeedingService
     {
         if (!double.IsFinite(torrent.Ratio) || torrent.Ratio < 0 || !double.IsFinite(torrent.Progress)
             || torrent.Progress is < 0 or > 1 || torrent.SeedingTime < 0 || !IsUploadingState(torrent.State)) return false;
-        _stalledUploads.Touch(torrent.ClientInstanceId, torrent.Hash, IsStalledUploadState(torrent.State));
+        _stalledUploads.Touch(torrent);
         return await ObservedRemovalLimitsMetAsync(torrent, cancellationToken);
     }
 
@@ -874,12 +878,12 @@ public class SeedingService : ISeedingService
             _logger.LogDebug("Seeding removal withheld for {Hash}: state={State} or unresolved error recovery", torrent.Hash, torrent.State);
             return false;
         }
-        _stalledUploads.Touch(torrent.QBitInstanceName, torrent.Hash, IsStalledUploadState(torrent.State));
+        _stalledUploads.Touch(torrent);
 
         var limitsMet = await ObservedRemovalLimitsMetAsync(torrent, cancellationToken);
         if (RetirementGuard.Intent(_config, torrent) == TorrentRemovalIntent.OrdinaryRetirement)
         {
-            if (torrent.Progress < 1 || torrent.AmountLeft != 0) return false;
+            if (torrent.Progress < 1 || torrent.ObservedAmountLeft != 0) return false;
             var guards = await RetirementGuard.EvaluateAsync(_dbContext, _config, torrent,
                 _clock.GetUtcNow().ToUnixTimeSeconds(), cancellationToken);
             foreach (var guard in guards)
@@ -897,6 +901,7 @@ public class SeedingService : ISeedingService
         var rules = GetTrackerList(torrent);
         var policy = GetEffectiveSeedingConfig(torrent, SelectTrackerConfig(rules, trackers));
         if (policy.RemoveTorrent == -1) return false;
+        if (!StalledUploadTracker.HasVerifiedIdlePayload(torrent)) return null;
         if (!double.IsFinite(torrent.Ratio) || torrent.Ratio < 0 || torrent.SeedingTime < 0) return null;
         if (rules.Count > 0 && torrent.IsPrivate != false && !trackers.Any(t => t.Tier >= 0)) return null;
         return RemovalLimitsMet(torrent, policy, trackers);
@@ -922,8 +927,7 @@ public class SeedingService : ISeedingService
     }
 
     internal static bool HasVerifiedNoPeerTransfers(TorrentInfo torrent) =>
-        MaintenanceRecovery.CanRetireRejectedEntry(torrent) && !torrent.IsAutomationExcluded()
-        && torrent.ObservedConnectedSeeds == 0 && torrent.ObservedConnectedLeechers == 0;
+        MaintenanceRecovery.CanRetireRejectedEntry(torrent) && !torrent.IsAutomationExcluded();
 
     private static bool RegistrationLossPrecludesSeeding(TorrentInfo torrent, IReadOnlyList<TorrentTracker>? trackers) =>
         HasVerifiedNoPeerTransfers(torrent) && TrackerRecovery.AllRegistrationsLost(trackers);
@@ -952,9 +956,7 @@ public class SeedingService : ISeedingService
         if (timeApplies && !timeMet)
         {
             var disconnected = DisconnectedUploadElapsed(torrent, trackers, policy.MaxSeedingTime, stateOverride);
-            var legacyEligible = _dbContext.Database.IsSqlite()
-                ? CanObserveLegacyUpload(torrent, state)
-                : (torrent.ObservedConnectedSeeds == null || torrent.ObservedConnectedLeechers == null) && IsStalledUploadState(state);
+            var legacyEligible = CanObserveLegacyUpload(torrent, state);
             if (!legacyEligible && StalledUploadTracker.DefinitelyInterruptsUpload(torrent, state, legacy: true))
                 PersistedTorrentTimers.Forget(_dbContext, torrent, torrent.ObservedAtUnixSeconds, PersistedTorrentTimers.LegacyUpload);
             var legacyStall = legacyEligible && (_dbContext.Database.IsSqlite()
@@ -1034,8 +1036,8 @@ public class SeedingService : ISeedingService
     }
 
     internal static bool CanObserveLegacyUpload(TorrentInfo torrent, string state)
-        => IsStalledUploadState(state) && torrent.Progress == 1 && torrent.AmountLeft == 0 && torrent.AddedOn > 0
-            && !torrent.SuperSeeding && !torrent.IsAutomationExcluded() && torrent.UploadSpeed == 0
+        => IsStalledUploadState(state) && StalledUploadTracker.HasVerifiedIdlePayload(torrent) && torrent.AddedOn > 0
+            && !torrent.SuperSeeding && !torrent.IsAutomationExcluded()
             && (torrent.ObservedConnectedSeeds == null || torrent.ObservedConnectedLeechers == null)
             && torrent.ObservedConnectedSeeds is null or 0 && torrent.ObservedConnectedLeechers is null or 0
             && (torrent.ObservedUploaded is >= 0 || torrent.LastActivity > 0);
@@ -1050,8 +1052,8 @@ public class SeedingService : ISeedingService
             _stalledUploads.Evict(torrent.ClientInstanceId, torrent.Hash);
             return null;
         }
-        if (duration <= 0 || torrent.Progress != 1 || torrent.AmountLeft != 0 || torrent.SuperSeeding
-            || torrent.IsAutomationExcluded() || torrent.UploadSpeed != 0
+        if (duration <= 0 || !StalledUploadTracker.HasVerifiedIdlePayload(torrent) || torrent.SuperSeeding
+            || torrent.IsAutomationExcluded()
             || legacy && torrent.ObservedUploaded is not >= 0 && torrent.LastActivity <= 0) return null;
         var client = _config.GetTorrentClient(torrent.ClientInstanceId);
         var now = _stalledUploads.UtcNow.ToUnixTimeSeconds();
@@ -1875,7 +1877,7 @@ public class SeedingService : ISeedingService
             return (TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(torrent.State),
                 "The download is incomplete. Tracker cleanup leaves it to the configured download and stall rules.", false);
         if (!MaintenanceRecovery.CanRetireRejectedEntry(torrent))
-            return (false, "Peer activity is present. Tracker cleanup leaves this torrent to the configured seeding rules.", false);
+            return (false, "Peers are active or fresh zero-transfer evidence is unavailable. Tracker cleanup leaves this torrent to the configured seeding rules.", false);
         if (client == null || !matchesCleanup || !IsInAutomaticCleanupScope(torrent, client))
             return (true, "Tracker rejected this torrent and no authorized automatic cleanup rule applies.", false);
 

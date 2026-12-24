@@ -79,13 +79,24 @@ public sealed class StalledUploadTracker
             _disconnected.TryRemove(key, out _);
     }
 
+    internal static bool HasVerifiedIdlePayload(TorrentInfo torrent) => torrent.Progress == 1
+        && torrent.ObservedAmountLeft == 0 && torrent.ReportedUploadSpeed == 0;
+
+    internal void Touch(TorrentInfo torrent)
+    {
+        if (SeedingService.IsStalledUploadState(torrent.State) && HasVerifiedIdlePayload(torrent))
+            Touch(torrent.ClientInstanceId, torrent.Hash, true);
+        else if (DefinitelyInterruptsUpload(torrent, torrent.State, legacy: true))
+            Touch(torrent.ClientInstanceId, torrent.Hash, false);
+    }
+
     internal static bool CanObserveDisconnected(TorrentInfo torrent, string state)
-        => torrent.Progress == 1 && torrent.AmountLeft == 0 && torrent.AddedOn > 0
+        => HasVerifiedIdlePayload(torrent) && torrent.AddedOn > 0
             && (SeedingService.IsStalledUploadState(state) || state.Equals("uploading", StringComparison.OrdinalIgnoreCase)
                 || state.Equals("seeding", StringComparison.OrdinalIgnoreCase))
             && !torrent.SuperSeeding && !torrent.IsAutomationExcluded()
             && torrent.ObservedConnectedSeeds == 0 && torrent.ObservedConnectedLeechers == 0
-            && torrent.UploadSpeed == 0 && torrent.ObservedUploaded is >= 0;
+            && torrent.ObservedUploaded is >= 0;
 
     // Missing counters or an unknown state withhold an observation; they do not prove an interruption.
     internal static bool DefinitelyInterruptsUpload(TorrentInfo torrent, string state, bool legacy = false)
@@ -108,7 +119,9 @@ public sealed class StalledUploadTracker
         if (key == null) return null;
         if (!CanObserveDisconnected(torrent, stateOverride ?? torrent.State) || trackers == null || MaintenanceRecovery.HealthyTracker(trackers))
         {
-            _disconnected.TryRemove(key, out _);
+            if (DefinitelyInterruptsUpload(torrent, stateOverride ?? torrent.State)
+                || trackers != null && MaintenanceRecovery.HealthyTracker(trackers))
+                _disconnected.TryRemove(key, out _);
             return null;
         }
         var now = _time.GetUtcNow();

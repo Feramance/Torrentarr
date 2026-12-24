@@ -104,8 +104,8 @@ public static class MaintenanceRecovery
         && torrent.DownloadSpeed == 0 && !torrent.SuperSeeding
         && !torrent.IsAutomationExcluded();
 
-    internal static bool CanRetireRejectedEntry(TorrentInfo torrent) => torrent.Progress == 1 && torrent.AmountLeft == 0
-        && torrent.UploadSpeed == 0 && torrent.NumLeechs == 0 && torrent.NumSeeds == 0 && !torrent.SuperSeeding
+    internal static bool CanRetireRejectedEntry(TorrentInfo torrent) => StalledUploadTracker.HasVerifiedIdlePayload(torrent)
+        && torrent.ObservedConnectedLeechers == 0 && torrent.ObservedConnectedSeeds == 0 && !torrent.SuperSeeding
         && !torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase);
     public static bool HealthyTracker(IEnumerable<TorrentTracker> trackers) => trackers.Any(t => t.Tier >= 0 && t.Status == 2 && string.IsNullOrWhiteSpace(t.Msg));
     private static string Key(TorrentInfo torrent, string kind)

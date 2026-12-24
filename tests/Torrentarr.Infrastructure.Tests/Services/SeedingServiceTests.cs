@@ -161,7 +161,7 @@ public class SeedingServiceTests
         };
         var service = CreateService(config);
         var announce = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 2 } };
-        var torrent = new TorrentInfo { ClientInstanceId = "one", Category = "movies", Progress = 1, IsPrivate = false };
+        var torrent = new TorrentInfo { ClientInstanceId = "one", Category = "movies", Progress = 1, AmountLeft = 0, UploadSpeed = 0, IsPrivate = false };
         (await service.GetTrackerConfigAsync(torrent))!.Name.Should().Be("override");
         service.GetProtectionDecisions(torrent, announce).Should().Contain(d => d.State == "protected");
 
@@ -213,7 +213,7 @@ public class SeedingServiceTests
              }]
         };
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var torrent = new TorrentInfo { ClientInstanceId = "client", Hash = "hash", AddedOn = 1, Progress = 1, IsPrivate = true };
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Hash = "hash", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, IsPrivate = true };
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
@@ -274,6 +274,8 @@ public class SeedingServiceTests
             State = "uploading",
             AddedOn = 1,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             Ratio = 0.5,
             SeedingTime = 100,
             IsPrivate = true
@@ -294,6 +296,8 @@ public class SeedingServiceTests
             State = "uploading",
             AddedOn = 1,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             IsPrivate = false,
             RatioLimit = -1,
             SeedingTimeLimit = -1
@@ -400,6 +404,8 @@ public class SeedingServiceTests
             AddedOn = DateTimeOffset.UtcNow.AddDays(-1).ToUnixTimeSeconds(),
             IsPrivate = true,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             SeedingTime = 90000,
             RatioLimit = -1,
             SeedingTimeLimit = -1
@@ -656,6 +662,8 @@ public class SeedingServiceTests
             IsPrivate = false,
             Name = "Test Torrent",
             Progress = progress,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             Ratio = ratio,
             SeedingTime = seedingTimeSec,
             State = "uploading",
@@ -1081,6 +1089,8 @@ public class SeedingServiceTests
             Category = "movies",
             IsPrivate = true,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             AddedOn = 1,
             Ratio = 0,
             SeedingTime = 0
@@ -1172,6 +1182,7 @@ public class SeedingServiceTests
     {
         var torrent = MakeTorrent(1.0, 0, seedingTime);
         torrent.State = "stalledUP";
+        torrent.Uploaded = 0;
         torrent.QBitInstanceName = "qBit";
         torrent.Hash = "stalled-hash";
         return torrent;
@@ -1239,6 +1250,8 @@ public class SeedingServiceTests
             Hash = "hash",
             IsPrivate = true,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             Ratio = 0,
             SeedingTime = 0
         };
@@ -1260,6 +1273,8 @@ public class SeedingServiceTests
             Hash = "hash",
             IsPrivate = true,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             Ratio = 0,
             SeedingTime = 0
         };
@@ -1276,7 +1291,7 @@ public class SeedingServiceTests
     public void PrivateTorrentWithOnlySyntheticTrackers_HasNoTrackerReported()
     {
         var svc = CreateService();
-        var torrent = new TorrentInfo { IsPrivate = true, Progress = 1 };
+        var torrent = new TorrentInfo { IsPrivate = true, Progress = 1, AmountLeft = 0, UploadSpeed = 0 };
         List<TorrentTracker> trackers = [new() { Url = "** [DHT] **", Tier = -1 }];
         svc.GetProtectionDecisions(torrent, trackers).Should().ContainSingle()
             .Which.UnknownReason.Should().Be("no-tracker-reported");
@@ -1292,7 +1307,7 @@ public class SeedingServiceTests
             Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "ratio", AllowClientRatioClearance = true, MinimumRatio = 1 }, Uri = "tracker.example", }]
         };
         var svc = CreateService(config);
-        var torrent = new TorrentInfo { ClientInstanceId = "client", IsPrivate = true, Progress = 1, Ratio = 2 };
+        var torrent = new TorrentInfo { ClientInstanceId = "client", IsPrivate = true, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Ratio = 2 };
         List<TorrentTracker> trackers =
         [
             new() { Url = "https://announce.tracker.example/path", Status = 1 },

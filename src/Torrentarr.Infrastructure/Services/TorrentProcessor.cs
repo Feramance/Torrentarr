@@ -248,7 +248,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             foreach (var torrent in torrents)
             {
                 torrent.ObservedAtUnixSeconds = observedAt;
-                if (!StalledUploadTracker.CanObserveDisconnected(torrent, torrent.State))
+                if (StalledUploadTracker.DefinitelyInterruptsUpload(torrent, torrent.State))
                     _stalledUploads?.ForgetDisconnected(id, torrent.Hash);
             }
             await RetirementGuard.ForgetAsync(_dbContext, _config, id, category, torrents, observedAt, ct);
@@ -1434,7 +1434,7 @@ public partial class TorrentProcessor : ITorrentProcessor
             return (true, defaultMaxEta, false);
         }
 
-        _stalledUploads?.Touch(torrent.QBitInstanceName, torrent.Hash, SeedingService.IsStalledUploadState(torrent.State));
+        _stalledUploads?.Touch(torrent);
 
         // Super seeding or forced upload → always leave alone (qBitrr: lines 5809-5810)
         if (torrent.SuperSeeding || state == TorrentState.ForcedUploading)

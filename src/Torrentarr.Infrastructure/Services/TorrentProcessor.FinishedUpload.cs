@@ -18,7 +18,8 @@ public partial class TorrentProcessor
         if (current == null || current.AddedOn <= 0 || !current.HasObservedCategory
             || observed.HasObservedTags && !current.HasObservedTags || observed.HasObservedSuperSeeding && !current.HasObservedSuperSeeding
             || !SeedingService.SameRemovalCandidate(observed, current)
-            || !IsFinishedPausedUpload(current) || current.IsAutomationExcluded())
+            || !IsFinishedPausedUpload(current) || !StalledUploadTracker.HasVerifiedIdlePayload(current)
+            || current.IsAutomationExcluded())
         {
             if (current == null || current.AddedOn > 0 && (current.AddedOn != observed.AddedOn
                 || current.HasObservedCategory && current.Category != observed.Category

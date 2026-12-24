@@ -80,4 +80,19 @@ public class TorrentInfoTests
     public void IsSeeding_UsesOverviewDisplayStates(string state, bool expected)
         => new TorrentInfo { State = state }.IsSeeding.Should().Be(expected);
 
+    [Theory]
+    [InlineData("{}", null, null)]
+    [InlineData("{\"upspeed\":null,\"amount_left\":null}", null, null)]
+    [InlineData("{\"upspeed\":0,\"amount_left\":0}", 0L, 0L)]
+    [InlineData("{\"upspeed\":12,\"amount_left\":34}", 12L, 34L)]
+    public void UploadAndRemainingMetricsPreserveObservedPresence(string json, long? upload, long? remaining)
+    {
+        var torrent = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentInfo>(json)!;
+        Assert.Equal(upload, torrent.ReportedUploadSpeed);
+        Assert.Equal(remaining, torrent.ObservedAmountLeft);
+        var roundTrip = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentInfo>(Newtonsoft.Json.JsonConvert.SerializeObject(torrent))!;
+        Assert.Equal(upload, roundTrip.ReportedUploadSpeed);
+        Assert.Equal(remaining, roundTrip.ObservedAmountLeft);
+    }
+
 }

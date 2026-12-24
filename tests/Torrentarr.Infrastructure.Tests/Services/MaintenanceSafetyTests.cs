@@ -1261,12 +1261,16 @@ public sealed class MaintenanceSafetyTests : IDisposable
             ContentPath = "/downloads/" + filename,
             Size = 4,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             IsPrivate = false,
             AddedOn = 1,
             SeedingTime = 3600,
             LastActivity = 1,
             Ratio = 2,
             CompletePeers = 5,
+            NumSeeds = 0,
+            NumLeechs = 0,
             State = "pausedUP",
             ClientInstanceId = "one"
         };
