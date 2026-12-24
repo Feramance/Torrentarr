@@ -38,6 +38,9 @@ const server = setupServer(
   http.post("/web/arr/test-connection", () =>
     HttpResponse.json({ success: true, message: "Connected" }),
   ),
+  http.post("/web/arr/rejection-rules", () =>
+    HttpResponse.json({ version: null, options: [] }),
+  ),
   http.get("/web/torrent-clients", () =>
     HttpResponse.json(
       ["qBit", "seedbox"].map((id) => ({ id, connected: true })),

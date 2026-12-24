@@ -345,6 +345,8 @@ app.MapConfigurationRenameEndpoints("/web");
 app.MapOperationalIssueEndpoints("/api");
 app.MapTorrentTagMigrationEndpoints("/api");
 app.MapConfigurationRenameEndpoints("/api");
+app.MapArrRejectionRuleEndpoints("/web");
+app.MapArrRejectionRuleEndpoints("/api");
 app.MapIssueAlertTest("/web");
 
 // Health check endpoint

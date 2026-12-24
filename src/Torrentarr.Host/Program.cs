@@ -566,6 +566,8 @@ try
     app.MapOperationalIssueEndpoints("/api");
     app.MapTorrentTagMigrationEndpoints("/api");
     app.MapConfigurationRenameEndpoints("/api");
+    app.MapArrRejectionRuleEndpoints("/web");
+    app.MapArrRejectionRuleEndpoints("/api");
     app.MapIssueAlertTest("/web");
     app.MapIssueAlertTest("/api");
     app.MapStatisticsEndpoints();

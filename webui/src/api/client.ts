@@ -899,6 +899,23 @@ export interface TestConnectionResponse {
   qualityProfiles?: Array<{ id: number; name: string }>;
 }
 
+export interface ArrRejectionRulesResponse {
+  version: string | null;
+  options: { id: string; label: string }[];
+  message?: string | null;
+}
+
+export function getArrRejectionRules(
+  request: TestConnectionRequest,
+  signal?: AbortSignal,
+): Promise<ArrRejectionRulesResponse> {
+  return fetchJson("/web/arr/rejection-rules", {
+    method: "POST",
+    body: JSON.stringify(request),
+    signal,
+  });
+}
+
 export async function testArrConnection(
   request: TestConnectionRequest,
 ): Promise<TestConnectionResponse> {

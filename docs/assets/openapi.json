@@ -1790,6 +1790,110 @@
         ]
       }
     },
+    "/api/arr/rejection-rules": {
+      "post": {
+        "description": "Probes the configured or draft Arr connection's actual application and version. Returns only verified wording for the detected release. Unavailable or unverified integrations return no options and never alter saved selections.",
+        "operationId": "api_arr_rejection_rules",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "apiKey": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "arrType": {
+                    "enum": [
+                      "sonarr",
+                      "radarr",
+                      "lidarr",
+                      "readarr"
+                    ],
+                    "type": "string"
+                  },
+                  "instanceKey": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "skipTlsVerify": {
+                    "nullable": true,
+                    "type": "boolean"
+                  },
+                  "uri": {
+                    "nullable": true,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "arrType"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "message": {
+                      "nullable": true,
+                      "type": "string"
+                    },
+                    "options": {
+                      "items": {
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "label"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "version": {
+                      "nullable": true,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "options",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Authentication required"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read version-verified Arr rejection rules",
+        "tags": [
+          "Torrentarr automation"
+        ]
+      }
+    },
     "/api/arr/test-connection": {
       "post": {
         "operationId": "api_arr_test_connection",
@@ -4900,6 +5004,113 @@
         "summary": "Reload Arr configuration (/web)",
         "tags": [
           "WebUI"
+        ]
+      }
+    },
+    "/web/arr/rejection-rules": {
+      "post": {
+        "description": "Probes the configured or draft Arr connection's actual application and version. Returns only verified wording for the detected release. Unavailable or unverified integrations return no options and never alter saved selections.",
+        "operationId": "web_arr_rejection_rules",
+        "parameters": [],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "apiKey": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "arrType": {
+                    "enum": [
+                      "sonarr",
+                      "radarr",
+                      "lidarr",
+                      "readarr"
+                    ],
+                    "type": "string"
+                  },
+                  "instanceKey": {
+                    "nullable": true,
+                    "type": "string"
+                  },
+                  "skipTlsVerify": {
+                    "nullable": true,
+                    "type": "boolean"
+                  },
+                  "uri": {
+                    "nullable": true,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "arrType"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "message": {
+                      "nullable": true,
+                      "type": "string"
+                    },
+                    "options": {
+                      "items": {
+                        "properties": {
+                          "id": {
+                            "type": "string"
+                          },
+                          "label": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "id",
+                          "label"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "version": {
+                      "nullable": true,
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "version",
+                    "options",
+                    "message"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OK"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Invalid or missing antiforgery token for a browser session"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read version-verified Arr rejection rules",
+        "tags": [
+          "Torrentarr automation"
         ]
       }
     },

@@ -67,6 +67,8 @@ export function ArrBlocklistSelect({
   label,
   invalid,
   choices,
+  version,
+  status,
   value,
   onChange,
 }: {
@@ -74,6 +76,8 @@ export function ArrBlocklistSelect({
   label: string;
   invalid: boolean;
   choices: { id: string; label: string }[];
+  version?: string | null;
+  status?: string | null;
   value: string[];
   onChange: (selection: string[]) => void;
 }): JSX.Element {
@@ -82,45 +86,74 @@ export function ArrBlocklistSelect({
     () => getSelectStyles(isDarkTheme(theme)),
     [theme],
   );
-  const [unselectedLegacy, setUnselectedLegacy] = useState<string[]>([]);
-
-  const options = choices.map(({ id, label }) => ({ value: id, label }));
+  // The backend verifies the exact Arr release. Never expose the cross-version catalogue or old literal wording.
+  const options = version
+    ? choices.map(({ id, label }) => ({ value: id, label }))
+    : [];
   const known = new Set(options.map(({ value }) => value));
-  const legacy = [...new Set([...value, ...unselectedLegacy])].filter(
-    (entry) => !known.has(entry),
-  );
-  for (const entry of legacy) {
-    const literal = entry.startsWith("arr-exact:")
-      ? entry.slice("arr-exact:".length)
-      : entry;
-    options.push({
-      value: entry,
-      label: entry.startsWith("arr-rule:")
-        ? `Unavailable rule: ${entry}`
-        : `Legacy exact: ${literal}`,
-    });
-  }
+  const unavailable = value.filter((entry) => !known.has(entry));
   const selected = options.filter((option) => value.includes(option.value));
   return (
-    <Select<RejectionOption, true>
-      isMulti
-      isSearchable
-      inputId={id}
-      aria-label={label}
-      aria-invalid={invalid || undefined}
-      options={options}
-      value={selected}
-      components={{ Option: BlocklistCheckboxOption }}
-      closeMenuOnSelect={false}
-      blurInputOnSelect={false}
-      hideSelectedOptions={false}
-      onChange={(selection) => {
-        setUnselectedLegacy(legacy);
-        onChange(selection.map(({ value }) => value));
-      }}
-      placeholder="Choose rejection messages"
-      styles={selectStyles}
-    />
+    <>
+      <Select<RejectionOption, true>
+        isMulti
+        isSearchable
+        isDisabled={!options.length}
+        inputId={id}
+        aria-label={label}
+        aria-invalid={invalid || undefined}
+        options={options}
+        value={selected}
+        components={{ Option: BlocklistCheckboxOption }}
+        closeMenuOnSelect={false}
+        blurInputOnSelect={false}
+        hideSelectedOptions={false}
+        onChange={(selection) => {
+          const chosen = selection.map(({ value }) => value);
+          onChange([
+            ...value.filter(
+              (entry) => !known.has(entry) || chosen.includes(entry),
+            ),
+            ...chosen.filter((entry) => !value.includes(entry)),
+          ]);
+        }}
+        placeholder={
+          options.length
+            ? "Choose rejection messages"
+            : "No verified rejection choices"
+        }
+        styles={selectStyles}
+      />
+      <div className="field-description" role="status">
+        {options.length
+          ? `Verified rejection wording for Arr ${version}`
+          : status ||
+            (version === undefined
+              ? "Verifying Arr version…"
+              : version
+                ? `No verified rejection wording for Arr ${version}.`
+                : "Arr version unavailable.")}
+      </div>
+      {unavailable.length > 0 && (
+        <div className="field-description">
+          {unavailable.length} saved{" "}
+          {unavailable.length === 1 ? "selection is" : "selections are"} not
+          verified for this version and remain configured. They are not shown as
+          choices.
+          {options.length > 0 && (
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() =>
+                onChange(value.filter((entry) => known.has(entry)))
+              }
+            >
+              Clear unavailable selections
+            </button>
+          )}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -956,6 +989,8 @@ export function FieldGroup({
               label={field.label}
               invalid={Boolean(errorMessage)}
               choices={field.ruleOptions}
+              version={field.ruleVersion}
+              status={field.ruleStatus}
               value={tags}
               onChange={(newTags) => onChange(path, field, newTags)}
             />

@@ -24,11 +24,11 @@ public static class ArrBlocklistRules
     private sealed record Rule(ArrBlocklistOption Option, string? Exact, Regex? Pattern = null, string? OlderExact = null);
     private static Rule Exact(string id, string message, string[] kinds, string? olderMessage = null)
         => new(new("arr-rule:" + id, message, kinds), message, OlderExact: olderMessage);
-    private static Rule Template(string id, string message, string[] kinds, string? olderMessage = null)
+    private static Rule Template(string id, string message, string[] kinds, string? olderMessage = null, params string[] alternateWordings)
     {
         // Match a whole known upstream template, not text merely containing a keyword.
-        var parts = Regex.Split(message, @"\{[^{}]+\}");
-        var pattern = "\\A" + string.Join("[^\\r\\n]*", parts.Select(Regex.Escape)) + "\\z";
+        static string Pattern(string template) => string.Join("[^\\r\\n]*", Regex.Split(template, @"\{[^{}]+\}").Select(Regex.Escape));
+        var pattern = "\\A(?:" + string.Join("|", alternateWordings.Prepend(message).Select(Pattern)) + ")\\z";
         return new(new("arr-rule:" + id, message, kinds), olderMessage, new Regex(pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking));
     }
 
@@ -63,8 +63,8 @@ public static class ArrBlocklistRules
         Exact("unexpected-file-error", "Unexpected error processing file", All),
         Exact("unpacking", "File is still being unpacked", All),
         Exact("free-space", "Not enough free space", All),
-        Template("episode-quality", "Not an upgrade for existing episode file(s). Existing quality: {quality}. New Quality {quality}.", Sonarr, "Not an upgrade for existing episode file(s)"),
-        Template("movie-quality", "Not an upgrade for existing movie file. Existing quality: {quality}. New Quality {quality}.", Radarr, "Not an upgrade for existing movie file(s)"),
+        Template("episode-quality", "Not an upgrade for existing episode file(s). Existing quality: {quality}. New Quality {quality}.", Sonarr, "Not an upgrade for existing episode file(s)", "Not an upgrade for existing episode file(s). New Quality is {quality}"),
+        Template("movie-quality", "Not an upgrade for existing movie file. Existing quality: {quality}. New Quality {quality}.", Radarr, "Not an upgrade for existing movie file(s)", "Not an upgrade for existing movie file. New Quality is {quality}", "Not a quality upgrade for existing movie file(s)"),
         Exact("episode-revision", "Not a quality revision upgrade for existing episode file(s)", Sonarr),
         Exact("episode-language-legacy", "Not a language upgrade for existing episode file(s)", Sonarr),
         Exact("movie-revision", "Not a quality revision upgrade for existing movie file(s)", Radarr),
@@ -176,6 +176,16 @@ public static class ArrBlocklistRules
     ];
 
     public static IReadOnlyList<ArrBlocklistOption> Options { get; } = Rules.Select(rule => rule.Option).ToArray();
+    /// <summary>Choices proved by the source of the exact installed Arr release. Never fall back to the cross-version union.</summary>
+    public static IReadOnlyList<ArrBlocklistOption> OptionsForVersion(string? arrType, string? version)
+    {
+        var profile = ArrBlocklistVersionData.Find(arrType, version);
+        if (profile == null) return [];
+        return Options.Where(option => option.arrKinds.Contains(arrType, StringComparer.OrdinalIgnoreCase)
+                && profile.ContainsKey(option.id))
+            .Select(option => option with { label = profile[option.id] }).ToArray();
+    }
+
     private static bool Applies(Rule rule, string? arrType) => rule.Option.arrKinds.Contains(arrType, StringComparer.OrdinalIgnoreCase);
 
     private static string? MediaType(string? arrType) => arrType?.ToLowerInvariant() switch
@@ -254,7 +264,7 @@ public static class ArrBlocklistRules
         if (IsUpgradeRule("episode", entry) || IsUpgradeRule("movie", entry)) return CustomFormatId;
         return entry switch
         {
-            "Not an upgrade for existing episode file(s)" or "Not an upgrade for existing movie file(s)"
+            "Not an upgrade for existing episode file(s)" or "Not an upgrade for existing movie file(s)" or "Not a quality upgrade for existing movie file(s)"
                 or "arr-rule:episode-quality-legacy" or "arr-rule:movie-quality-legacy"
                 or "arr-rule:episode-quality" or "arr-rule:movie-quality" => $"arr-rule:{media}-quality",
             "Not a quality revision upgrade for existing episode file(s)" or "Not a quality revision upgrade for existing movie file(s)"

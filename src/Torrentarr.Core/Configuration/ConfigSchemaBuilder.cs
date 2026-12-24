@@ -66,8 +66,8 @@ public static class ConfigSchemaBuilder
                     comments = "Blocklist the stalled release in Arr during grace, keeping the torrent in the client. Replacement searches require ReSearch."
                 } : field.key == "ArrErrorCodesToBlocklist" ? RuntimeField(field) with
                 {
-                    comments = "Choose specific Arr queue rejection messages that trigger blocklisting and safe cleanup. Empty or omitted disables it. All existing safety checks still apply. Legacy custom messages remain exact matches.",
-                    ruleOptions = ArrBlocklistRules.Options
+                    comments = "Choose specific Arr queue rejection messages that trigger blocklisting and safe cleanup. Empty or omitted disables it. All existing safety checks still apply. The connected Arr version determines which message wording is offered; unavailable selections stay stored as exact matches or stable IDs.",
+                    ruleOptions = []
                 } : field),
                 RuntimeField(Field("EntrySearch.RecentGrabCooldownMinutes", "number", "Recent grab cooldown (minutes)", 0, minimum: 0)) with
                 { section = "Arr", description = "Defer proactive searches for items grabbed recently according to Arr history. Zero disables the cooldown." },

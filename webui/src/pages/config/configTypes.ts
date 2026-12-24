@@ -27,6 +27,8 @@ export interface FieldDefinition {
   type: FieldType;
   options?: string[];
   ruleOptions?: { id: string; label: string }[];
+  ruleVersion?: string | null;
+  ruleStatus?: string | null;
   itemFields?: FieldDefinition[];
   default?: unknown;
   placeholder?: string;

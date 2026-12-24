@@ -50,6 +50,25 @@ public class StandaloneRadarrEndpointTests
     }
 
     [Theory]
+    [InlineData("/api/arr/rejection-rules")]
+    [InlineData("/web/arr/rejection-rules")]
+    public async Task StandaloneArrRejectionRuleEndpointsUseSharedAuthenticatedContract(string path)
+    {
+        await using var factory = new StandaloneFactory(authDisabled: false);
+        using var client = factory.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
+        using var unauthorized = await client.PostAsJsonAsync(path, new { arrType = "radarr" });
+        unauthorized.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        client.DefaultRequestHeaders.Authorization = new("Bearer", "standalone-test");
+        using var response = await client.PostAsJsonAsync(path, new { arrType = "radarr" });
+        response.EnsureSuccessStatusCode();
+        var json = await response.Content.ReadFromJsonAsync<JsonElement>();
+        json.GetProperty("version").ValueKind.Should().Be(JsonValueKind.Null);
+        json.GetProperty("options").GetArrayLength().Should().Be(0);
+        json.GetProperty("message").GetString().Should().NotBeNullOrEmpty();
+    }
+
+    [Theory]
     [InlineData("TorrentClient.storage-migration-fixture")]
     [InlineData("qBit-storage-migration-fixture")]
     public async Task StandaloneKeepFreeSpaceProtectionOff_RequiresValidExplicitSave(string section)

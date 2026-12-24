@@ -13,6 +13,9 @@ ROUTES = (
     ("get", "/config/failed-torrent-destinations", "List existing failed torrent destination categories",
      "Returns one result per enabled qBittorrent client with its existing categories, Arr ownership and unavailable reasons.",
      (("category", "query", False),), {}),
+    ("post", "/arr/rejection-rules", "Read version-verified Arr rejection rules",
+     "Probes the configured or draft Arr connection's actual application and version. Returns only verified wording for the detected release. Unavailable or unverified integrations return no options and never alter saved selections.",
+     (), {}),
     ("post", "/issues/alerts/test", "Send a test issue webhook",
      "Sends one test event to the saved destination. The test creates no issue transition.",
      (), {"400": "No destination configured", "502": "Delivery was rejected"}),
@@ -37,3 +40,23 @@ def apply(spec):
                     **{status: {"description": failure} for status, failure in failures.items()},
                 },
             }}
+        operation = spec["paths"][prefix + "/arr/rejection-rules"]["post"]
+        operation["operationId"] = prefix.strip("/") + "_arr_rejection_rules"
+        operation["security"] = [{"bearerAuth": []}]
+        if prefix == "/web":
+            operation["responses"]["403"] = {"description": "Invalid or missing antiforgery token for a browser session"}
+        operation["requestBody"] = {"required": True, "content": {"application/json": {"schema": {
+            "type": "object", "required": ["arrType"], "properties": {
+                "arrType": {"type": "string", "enum": ["sonarr", "radarr", "lidarr", "readarr"]},
+                **{name: {"type": "string", "nullable": True} for name in ("uri", "apiKey", "instanceKey")},
+                "skipTlsVerify": {"type": "boolean", "nullable": True},
+            },
+        }}}}
+        operation["responses"]["200"]["content"] = {"application/json": {"schema": {
+            "type": "object", "required": ["version", "options", "message"], "properties": {
+                "version": {"type": "string", "nullable": True},
+                "options": {"type": "array", "items": {"type": "object", "required": ["id", "label"],
+                    "properties": {name: {"type": "string"} for name in ("id", "label")}}},
+                "message": {"type": "string", "nullable": True},
+            },
+        }}}

@@ -8,6 +8,10 @@ public class ArrBlocklistRulesTests
 {
     [Theory]
     [InlineData("sonarr", "arr-rule:sample", "Sample", true)]
+    [InlineData("sonarr", "arr-rule:episode-quality", "Not an upgrade for existing episode file(s). New Quality is HDTV", true)]
+    [InlineData("radarr", "arr-rule:movie-quality", "Not an upgrade for existing movie file. New Quality is HDTV", true)]
+    [InlineData("radarr", "arr-rule:movie-quality", "Not a quality upgrade for existing movie file(s)", true)]
+    [InlineData("sonarr", "arr-rule:episode-quality", "Not an upgrade for existing movie file. New Quality is HDTV", false)]
     [InlineData("sonarr", "arr-rule:sample", "Unable to determine if file is a sample", false)]
     [InlineData("sonarr", "arr-rule:sample-indeterminate", "Sample", false)]
     [InlineData("radarr", "arr-rule:invalid-movie", "Invalid movie", true)]
@@ -110,11 +114,47 @@ public class ArrBlocklistRulesTests
     public void SchemaUsesUniqueAppSpecificCatalogueIds()
     {
         var field = ConfigSchemaBuilder.Sections["Arr"].Single(field => field.key == "ArrErrorCodesToBlocklist");
-        field.ruleOptions.Should().BeEquivalentTo(ArrBlocklistRules.Options);
-        var choices = field.ruleOptions!;
+        field.ruleOptions.Should().NotBeNull().And.BeEmpty("static schema only marks the versioned selector, never exposes stale wording");
+        var choices = ArrBlocklistRules.Options;
         choices.Select(choice => choice.id).Should().OnlyHaveUniqueItems();
         choices.Select(choice => choice.id).Should().NotContain(new[] { "arr-rule:episode-quality-legacy", "arr-rule:movie-quality-legacy", "arr-rule:episode-full-season-legacy" });
         choices.Should().AllSatisfy(choice => choice.arrKinds.Should().NotBeEmpty());
         choices.Single(choice => choice.id == "arr-rule:sample").arrKinds.Should().BeEquivalentTo(new[] { "radarr", "sonarr" });
     }
+
+    [Theory]
+    [InlineData("sonarr", "3.0.10.1567", "arr-rule:episode-quality", "Not an upgrade for existing episode file(s)")]
+    [InlineData("sonarr", "3.0.10.1567", "arr-rule:custom-format-upgrade", "Not a preferred word upgrade for existing episode file(s)")]
+    [InlineData("sonarr", "4.0.20.3014", "arr-rule:episode-quality", "Not an upgrade for existing episode file(s). Existing quality: {quality}. New Quality {quality}.")]
+    [InlineData("sonarr", "5.0.0.3190", "arr-rule:episode-full-season", "Single episode file contains all episodes in seasons. Review file name or manually import")]
+    [InlineData("radarr", "3.2.2.5080", "arr-rule:movie-quality", "Not an upgrade for existing movie file(s)")]
+    [InlineData("radarr", "4.0.5.5981", "arr-rule:movie-quality", "Not an upgrade for existing movie file(s)")]
+    [InlineData("sonarr", "3.0.10.1566", "arr-rule:episode-quality", "Not an upgrade for existing episode file(s). New Quality is {quality}")]
+    [InlineData("radarr", "4.2.0.6438", "arr-rule:movie-quality", "Not a quality upgrade for existing movie file(s)")]
+    [InlineData("radarr", "5.0.0.7952", "arr-rule:movie-quality", "Not an upgrade for existing movie file. New Quality is {quality}")]
+    [InlineData("radarr", "6.0.0.10217", "arr-rule:movie-quality", "Not an upgrade for existing movie file. Existing quality: {quality}. New Quality {quality}.")]
+    [InlineData("radarr", "7.1.2.11103", "arr-rule:movie-quality", "Not an upgrade for existing movie file. Existing quality: {quality}. New Quality {quality}.")]
+    [InlineData("lidarr", "3.1.6.5079", "arr-rule:track-quality", "Not an upgrade for existing track file(s). New Quality is {quality}")]
+    [InlineData("readarr", "0.4.9.2730", "arr-rule:book-upgrade", "Not an upgrade for existing book file(s)")]
+    public void UsesExactReleasedVersionWording(string arr, string version, string id, string expected)
+    {
+        var options = ArrBlocklistRules.OptionsForVersion(arr, version);
+        options.Should().ContainSingle(option => option.id == id).Which.label.Should().Be(expected);
+        options.Should().OnlyContain(option => option.arrKinds.Contains(arr));
+        options.Select(option => option.id).Should().OnlyHaveUniqueItems();
+    }
+
+    [Fact]
+    public void DoesNotShowHistoricalOrUnverifiedWording()
+    {
+        ArrBlocklistRules.OptionsForVersion("sonarr", "3.0.10.1567").Should().Contain(option => option.id == "arr-rule:episode-language-legacy");
+        ArrBlocklistRules.OptionsForVersion("sonarr", "5.0.0.3190").Should().NotContain(option => option.id == "arr-rule:episode-language-legacy");
+        ArrBlocklistRules.OptionsForVersion("radarr", "3.2.2.5080").Should().NotContain(option => option.id == "arr-rule:custom-format-upgrade");
+        ArrBlocklistRules.OptionsForVersion("lidarr", "3.1.6.5079").Should().NotContain(option => option.id == "arr-rule:track-preferred-word-legacy");
+        ArrBlocklistRules.OptionsForVersion("sonarr", "7.1.2.11103").Should().BeEmpty("another Arr's tag is not valid");
+        ArrBlocklistRules.OptionsForVersion("sonarr", "5.0").Should().BeEmpty("no exact source identity");
+        ArrBlocklistRules.OptionsForVersion("sonarr", null).Should().BeEmpty();
+        ArrBlocklistRules.OptionsForVersion("sonarr", "5.0.0.99999").Should().BeEmpty("a future build is not source-verified");
+    }
+
 }
