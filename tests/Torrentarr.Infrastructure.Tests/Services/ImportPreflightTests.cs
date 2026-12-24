@@ -41,6 +41,9 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     private int _postStatus = 201;
     private int _previewReads;
     private Action? _afterPost;
+    private Action? _afterPreview;
+    private Action? _afterHistoryRead;
+    private Action? _afterCommandRead;
     private bool _changePreviewOnRefresh;
     private string? _failedGetRoute;
     private string? _failedAdditionalGetRoute;
@@ -148,6 +151,264 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         _reads.Count.Should().BeGreaterThan(reads);
         Receipt().PolicyFingerprint.Should().NotBe(firstFingerprint);
         _posts.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("rejected", true)]
+    [InlineData("rejected-replacement", true)]
+    [InlineData("stale-submission", true)]
+    [InlineData("selected-id", true)]
+    [InlineData("multi-message", true)]
+    [InlineData("unselected", false)]
+    [InlineData("active-command", false)]
+    [InlineData("import-history", false)]
+    [InlineData("malformed-history", false)]
+    [InlineData("hashless-history", false)]
+    [InlineData("shared-history-root", false)]
+    [InlineData("mapped-history-root", false)]
+    [InlineData("changed-arr-mapping-history", false)]
+    [InlineData("history-after-command", false)]
+    [InlineData("partial", false)]
+    [InlineData("pending", false)]
+    [InlineData("payload-changed", false)]
+    [InlineData("payload-changed-during-history", false)]
+    [InlineData("unknown-payload", false)]
+    [InlineData("unknown-reason", false)]
+    [InlineData("selected-message-unknown-reason", false)]
+    [InlineData("recorded-import", false)]
+    [InlineData("recent-submission", false)]
+    [InlineData("endpoint-changed", false)]
+    [InlineData("confirmed-library", false)]
+    [InlineData("mixed-queue", false)]
+    [InlineData("config-publication", false)]
+    public async Task ConfiguredQueueRejectionReconcilesOnlyTerminalImportClaims(string scenario, bool released)
+    {
+        _torrent.EndpointBinding = new string('A', 64);
+        var candidate = AddEpisode("episode.mkv", [1], 1000, scenario == "multi-message" ? 900 : 1100);
+        const string customRejection = "A custom; exact rejection";
+        if (scenario == "multi-message")
+        {
+            _config.ArrInstances["Arr"].Torrent.RescueBlockedImports = false;
+            candidate["rejections"] = JArray.FromObject(new[] { new { reason = customRejection }, new { reason = "Another rejection" } });
+        }
+        await Service().TriggerImportAsync(_torrent, "media");
+        var plan = Receipt();
+        plan.State.Should().Be("blocked");
+        var arr = _config.ArrInstances["Arr"];
+        arr.Torrent.RescueBlockedImports = false;
+        arr.ArrErrorCodesToBlocklist = scenario switch
+        {
+            "unselected" => ["unrelated error"],
+            "selected-id" => ["arr-rule:custom-format-upgrade"],
+            "multi-message" => [customRejection],
+            _ => ["Not a Custom Format upgrade for existing episode file(s)."]
+        };
+        var rejection = scenario == "multi-message" ? customRejection
+            : "Not a Custom Format upgrade for existing episode file(s). New: [Format] (10) do not improve on Existing: [Format] (10)";
+        JObject RejectionRow(int id, string message)
+        {
+            var row = QueueRow(id, "/downloads/Pack", state: "importBlocked");
+            row["status"] = "completed";
+            row["trackedDownloadStatus"] = "warning";
+            row["statusMessages"] = JArray.FromObject(new[] { new { title = "Import", messages = new[] { message } } });
+            return row;
+        }
+        _queueRows = scenario == "mixed-queue" ? [RejectionRow(5, rejection), RejectionRow(6, "Other failure")] : [RejectionRow(5, rejection)];
+        var submitted = scenario == "stale-submission" ? plan.CheckedAt - 1800 : scenario == "recent-submission" ? plan.CheckedAt + 1 : (long?)null;
+        _db.TorrentLibrary.Add(new()
+        {
+            Hash = _torrent.Hash,
+            QbitInstance = _torrent.ClientInstanceId,
+            ArrInstance = "Arr",
+            Category = _torrent.Category,
+            TorrentAddedOn = _torrent.AddedOn,
+            ImportSubmittedAt = submitted,
+            Imported = scenario == "confirmed-library"
+        });
+        await _db.SaveChangesAsync();
+        if (scenario == "active-command")
+            _commands = [new JObject { ["id"] = 42, ["status"] = "started", ["body"] = new JObject { ["name"] = "ManualImport", ["downloadId"] = _torrent.Hash } }];
+        if (scenario == "import-history") _history = [ImportEvent(1, "episode.mkv")];
+        if (scenario == "malformed-history") _history = [new JObject()];
+        if (scenario == "hashless-history")
+        {
+            var history = ImportEvent(1, "episode.mkv");
+            history.Remove("downloadId");
+            _history = [history];
+        }
+        if (scenario is "shared-history-root" or "mapped-history-root")
+        {
+            var history = ImportEvent(1, "episode.mkv");
+            history["downloadId"] = "different-download";
+            history["data"]!["droppedPath"] = scenario == "shared-history-root" ? _torrent.ContentPath : Path.Combine(_root, "Pack");
+            _history = [history];
+        }
+        if (scenario == "changed-arr-mapping-history")
+        {
+            AddDownloadClientRoute("Torrent client", "fixture");
+            _queueRows![0]!["downloadClient"] = "Torrent client";
+            _queueRows[0]!["outputPath"] = "/new/Pack";
+            _resources["remotepathmapping"] = new JArray(new JObject { ["host"] = "fixture", ["remotePath"] = "/downloads", ["localPath"] = "/new" });
+            var history = ImportEvent(1, "episode.mkv");
+            history["downloadId"] = "different-download";
+            history["data"]!["droppedPath"] = "/new/Pack/episode.mkv";
+            _history = [history];
+        }
+        if (scenario == "history-after-command")
+        {
+            var commandReads = 0;
+            _afterCommandRead = () => { if (++commandReads == 2) _history = [ImportEvent(1, "episode.mkv")]; };
+        }
+        if (scenario == "payload-changed") File.WriteAllText(Path.Combine(_root, "Pack", "episode.mkv"), "different");
+        if (scenario == "payload-changed-during-history") _afterHistoryRead = () => File.WriteAllText(Path.Combine(_root, "Pack", "episode.mkv"), "different");
+        if (scenario == "endpoint-changed") _torrent.EndpointBinding = new string('B', 64);
+        if (scenario == "unknown-payload") plan.AwaitingInitialPayloadProof = true;
+        if (scenario == "unknown-reason") plan.Files[0].Reason = "Required custom-format scores are unavailable.";
+        if (scenario == "selected-message-unknown-reason")
+        {
+            plan.Files[0].Reason = "Required custom-format scores are unavailable.";
+            plan.Files[0].RejectionMessages = [rejection];
+        }
+        if (scenario == "recorded-import")
+        {
+            _db.ArrActivityOperations.Add(new()
+            {
+                Instance = "Arr",
+                CommandId = 99,
+                Type = "sonarr",
+                Kind = "import",
+                ClientInstance = _torrent.ClientInstanceId,
+                DownloadId = _torrent.Hash,
+                SubmittedAt = plan.CheckedAt,
+                Outcome = "pending"
+            });
+            await _db.SaveChangesAsync();
+        }
+        if (scenario is "pending" or "partial")
+        {
+            plan.Files[0].State = scenario == "pending" ? "pending" : "confirmed";
+            plan.Files[0].SubmittedAt = plan.CheckedAt;
+            plan.State = scenario == "pending" ? "pending" : "confirmed";
+            if (scenario == "partial")
+            {
+                plan.Files.Add(new() { State = "blocked", Path = "/downloads/Pack/rejected.mkv" });
+                plan.State = "partial";
+            }
+        }
+        MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), plan);
+
+        using var restarted = OpenDb();
+        if (scenario == "changed-arr-mapping-history") _reads.Clear();
+        if (scenario == "config-publication")
+        {
+            var path = Path.Combine(_root, "config.toml");
+            var published = Path.Combine(_root, "active-config.json");
+            _config.BindPublicationPath(path);
+            File.WriteAllText(published, "{\"Revision\":" + _config.Revision + "}");
+            _afterHistoryRead = () => File.WriteAllText(published, "{\"Revision\":" + (_config.Revision + 1) + "}");
+            using var operation = _config.BeginOperation();
+            Func<Task> reconcile = () => Service(restarted).DeferConfiguredQueueRejectionAsync(arr, 5, _torrent, "media", CancellationToken.None);
+            await reconcile.Should().ThrowAsync<ConfigurationBusyException>();
+        }
+        else
+            (await Service(restarted).DeferConfiguredQueueRejectionAsync(arr, 5, _torrent, "media", CancellationToken.None)).Should().Be(released);
+        Receipt().QueueRejectionReconciled.Should().Be(released);
+        if (scenario == "changed-arr-mapping-history") _reads.Should().Contain("history/since");
+        if (released)
+        {
+            ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.RejectedByAllowlist).Should().BeTrue();
+            ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.SeedingLimit).Should().BeTrue();
+            ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.RejectedByAllowlist, configuredQueueRejection: true).Should().BeFalse();
+            (await Service(restarted).DeferConfiguredQueueRejectionAsync(arr, 5, _torrent, "media", CancellationToken.None)).Should().BeTrue();
+            if (scenario == "rejected")
+            {
+                arr.ReSearch = false;
+                _config.TorrentClients["fixture"].Maintenance.RecycleBin.Enabled = true;
+                var deletion = new Mock<ISafeDeletionService>();
+                deletion.Setup(service => service.RemoveConfiguredQueueRejectionAsync(_torrent, It.IsAny<Func<CancellationToken, Task<bool>>>(),
+                    It.IsAny<CancellationToken>())).Returns(async (TorrentInfo _, Func<CancellationToken, Task<bool>> verify, CancellationToken token) =>
+                    {
+                        _history = [ImportEvent(1, "episode.mkv")];
+                        (await verify(token)).Should().BeFalse();
+                        _history = [];
+                        _afterHistoryRead = () =>
+                        {
+                            using var observer = OpenDb();
+                            observer.ArrActivityOperations.Add(new()
+                            {
+                                Instance = "Arr",
+                                CommandId = 999,
+                                Type = "sonarr",
+                                Kind = "import",
+                                ClientInstance = _torrent.ClientInstanceId,
+                                DownloadId = _torrent.Hash,
+                                SubmittedAt = _torrent.AddedOn + 1,
+                                Outcome = "pending"
+                            });
+                            observer.SaveChanges();
+                            _afterHistoryRead = null;
+                        };
+                        (await verify(token)).Should().BeFalse();
+                        return new SafeDeletionResult(false, true, 0, "Import evidence changed", Deferred: true);
+                    });
+                await Service(restarted).HandleConfiguredQueueRejectionAsync(arr, 5, _torrent, deletion.Object, CancellationToken.None);
+                deletion.Verify(service => service.RemoveConfiguredQueueRejectionAsync(_torrent, It.IsAny<Func<CancellationToken, Task<bool>>>(),
+                    It.IsAny<CancellationToken>()), Times.Once());
+                await restarted.ArrActivityOperations.Where(row => row.CommandId == 999).ExecuteDeleteAsync();
+                restarted.ChangeTracker.Clear();
+            }
+            (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, CancellationToken.None,
+                configuredQueueRejection: true)).Should().BeTrue();
+            _torrent.Category = "failed";
+            (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, CancellationToken.None,
+                configuredQueueRejection: true, originalCategory: "media")).Should().BeTrue();
+            File.WriteAllText(Path.Combine(_root, "Pack", "episode.mkv"), "changed after reconciliation");
+            (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, CancellationToken.None,
+                configuredQueueRejection: true, originalCategory: "media")).Should().BeFalse();
+            _torrent.Category = "media";
+            (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, CancellationToken.None,
+                configuredQueueRejection: true)).Should().BeFalse();
+        }
+        _db.TorrentLibrary.AsNoTracking().Single().ImportSubmittedAt.Should().Be(released ? null : submitted);
+        _posts.Should().BeEmpty();
+        if (released)
+            (await Service(restarted).DeferConfiguredQueueRejectionAsync(arr, 5, _torrent, "media", CancellationToken.None)).Should().BeFalse();
+        if (scenario == "rejected-replacement")
+        {
+            var size = new FileInfo(Path.Combine(_root, "Pack", "episode.mkv")).Length;
+            _files[0].Size = size;
+            candidate["size"] = size;
+            candidate["path"] = "/downloads/Pack/episode.mkv";
+            Advance();
+            await Service(restarted).TriggerImportAsync(_torrent, "media");
+            var replacement = Receipt();
+            replacement.QueueRejectionReconciled.Should().BeFalse();
+            replacement.Files.Single().HistoryNotBefore.Should().BeGreaterThan(0);
+            replacement.Files.Single().HistoryFenceFromRejectedPayload.Should().BeTrue();
+            replacement.IsUndispatchedBlockedPlan().Should().BeTrue();
+            replacement.Files.Single().Reason.Should().Be("Incoming custom-format score is lower than an existing item.");
+            (await Service(restarted).DeferConfiguredQueueRejectionAsync(arr, 5, _torrent, "media", CancellationToken.None)).Should().BeTrue();
+            Receipt().QueueRejectionReconciled.Should().BeTrue();
+        }
+    }
+
+    [Fact]
+    public async Task StalePreflightCannotRecreateAConcurrentReconciledImportPlan()
+    {
+        AddEpisode("episode.mkv", [1], 1000, 1100);
+        await Service().TriggerImportAsync(_torrent, "media");
+        Receipt().State.Should().Be("blocked");
+        _resources["episodefile/101"]!["customFormatScore"] = 900;
+        Advance();
+        _afterPreview = () =>
+        {
+            using var observer = OpenDb();
+            observer.MaintenanceState.Where(row => row.Key == ImportPlanReceipt.Key(_torrent)).ExecuteDelete();
+            _afterPreview = null;
+        };
+        (await Service().TriggerImportAsync(_torrent, "media")).Deferred.Should().BeTrue();
+        _posts.Should().BeEmpty();
+        _db.MaintenanceState.AsNoTracking().Any(row => row.Key == ImportPlanReceipt.Key(_torrent)).Should().BeFalse();
     }
 
     [Theory]
@@ -1896,10 +2157,19 @@ public sealed class ImportPreflightTests : IAsyncDisposable
                     {
                         if (++_previewReads > 1 && _changePreviewOnRefresh) _preview[0]!["episodes"] = new JArray(new JObject { ["id"] = 2 });
                         response = _preview.DeepClone();
+                        _afterPreview?.Invoke();
                     }
                 }
-                else if (route == "history/since") response = _history.DeepClone();
-                else if (route == "command" && context.Request.HttpMethod == "GET") response = _commands.DeepClone();
+                else if (route == "history/since")
+                {
+                    response = _history.DeepClone();
+                    _afterHistoryRead?.Invoke();
+                }
+                else if (route == "command" && context.Request.HttpMethod == "GET")
+                {
+                    response = _commands.DeepClone();
+                    _afterCommandRead?.Invoke();
+                }
                 else if (route == "command")
                 {
                     using var reader = new StreamReader(context.Request.InputStream);

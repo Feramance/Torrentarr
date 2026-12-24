@@ -27,6 +27,7 @@ internal sealed class ImportPlanFile
     public string Fingerprint { get; set; } = "";
     public string State { get; set; } = "blocked";
     public string Reason { get; set; } = "";
+    public string[]? RejectionMessages { get; set; }
     public int[] MediaIds { get; set; } = [];
     public int ParentId { get; set; }
     public int AlbumId { get; set; }
@@ -34,6 +35,7 @@ internal sealed class ImportPlanFile
     public int?[] ExistingScores { get; set; } = [];
     public long SubmittedAt { get; set; }
     public long HistoryNotBefore { get; set; }
+    public bool HistoryFenceFromRejectedPayload { get; set; }
     public int? CommandId { get; set; }
     public string? DispatchMode { get; set; }
     public string? MoveSourceScope { get; set; }
@@ -55,6 +57,7 @@ internal sealed class ImportPlanReceipt
     public long CheckedAt { get; set; }
     public string? PolicyFingerprint { get; set; }
     public bool AwaitingInitialPayloadProof { get; set; }
+    public bool QueueRejectionReconciled { get; set; }
     public string State { get; set; } = "blocked";
     public List<ImportPlanFile> Files { get; set; } = [];
     internal static string Key(TorrentInfo torrent) => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "import-plan");
@@ -73,6 +76,7 @@ internal sealed class ImportPlanReceipt
                 || file.State is not ("blocked" or "ready" or "pending" or "failed" or "confirmed")
                 || file.MediaIds == null || file.ExistingScores == null || file.Source == null || file.Path == null
                 || file.Fingerprint == null || file.OwnedPath == null || file.Reason == null
+                || file.RejectionMessages?.Any(string.IsNullOrWhiteSpace) == true
                 || file.MappedHistorySource is { } mapped && (file.State != "confirmed"
                     || mapped.ClientEndpoint is not { Length: 64 } || !mapped.ClientEndpoint.All(Uri.IsHexDigit)
                     || string.IsNullOrWhiteSpace(mapped.DroppedPath))
@@ -83,12 +87,23 @@ internal sealed class ImportPlanReceipt
         var expected = value.Files.Any(file => file.State == "pending") ? "pending"
             : value.Files.Count > 0 && value.Files.All(file => file.State == "confirmed") ? "confirmed"
             : value.Files.Any(file => file.State == "confirmed") ? "partial" : "blocked";
-        if (expected != value.State) throw new InvalidDataException("Import plan outcome is inconsistent with its files.");
+        if (expected != value.State || value.QueueRejectionReconciled && !value.IsUndispatchedBlockedPlan())
+            throw new InvalidDataException("Import plan outcome is inconsistent with its files.");
         return value;
     }
 
+    internal bool IsUndispatchedBlockedPlan() => State == "blocked" && !AwaitingInitialPayloadProof && Files.Count > 0
+        && Files.All(file => file.State == "blocked" && file.SubmittedAt == 0 && file.CommandId == null
+            && (file.HistoryNotBefore == 0 || file.HistoryFenceFromRejectedPayload) && !file.MoveSourceConfirmed && file.MappedHistorySource == null);
+
+    internal bool IsReconciledQueueRejection(TorrentInfo torrent) => QueueRejectionReconciled && IsUndispatchedBlockedPlan()
+        && AddedOn == torrent.AddedOn && ClientEndpointBinding is { Length: 64 } && ClientEndpointBinding == torrent.EndpointBinding
+        && Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase) && Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+        && ArrImportService.ClientPathKey(ContentPath) == ArrImportService.ClientPathKey(torrent.ContentPath)
+        && ArrImportService.ClientPathKey(SavePath) == ArrImportService.ClientPathKey(torrent.SavePath);
+
     internal static bool BlocksRemoval(TorrentarrDbContext db, TorrentInfo torrent, TorrentRemovalIntent intent,
-        bool allowUnconfirmedImport = false)
+        bool allowUnconfirmedImport = false, bool configuredQueueRejection = false)
     {
         var key = Key(torrent);
         var json = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
@@ -98,6 +113,7 @@ internal sealed class ImportPlanReceipt
             var receipt = Parse(json);
             if (receipt.Files.Any(file => file.State == "pending")) return true;
             if (receipt.AddedOn != torrent.AddedOn) return false;
+            if (configuredQueueRejection && receipt.IsReconciledQueueRejection(torrent)) return false;
             return (!allowUnconfirmedImport && receipt.State != "confirmed") || intent is TorrentRemovalIntent.StalledDownload
                 or TorrentRemovalIntent.RejectedByAllowlist or TorrentRemovalIntent.RejectedByCustomFormat or TorrentRemovalIntent.UnregisteredDownload;
         }
@@ -233,8 +249,15 @@ public partial class ArrImportService
                 var earlier = same && item.Decision.OwnedPath.Length > 0
                     ? receipt!.Files.FirstOrDefault(file => file.OwnedPath == item.Decision.OwnedPath) : null;
                 if (earlier != null)
+                {
                     item.Decision.HistoryNotBefore = earlier.State == "confirmed" || earlier.PayloadStamp != item.Decision.PayloadStamp
                         ? Math.Max(earlier.HistoryNotBefore, reviewedAt + 1) : earlier.HistoryNotBefore;
+                    // Retain the history fence for future imports, but a rejected, never-dispatched payload
+                    // replacement can itself be reconciled if fresh history still proves no import.
+                    item.Decision.HistoryFenceFromRejectedPayload = earlier.State == "blocked" && earlier.SubmittedAt == 0
+                        && earlier.CommandId == null && !earlier.MoveSourceConfirmed && earlier.MappedHistorySource == null
+                        && (receipt!.QueueRejectionReconciled || earlier.HistoryFenceFromRejectedPayload);
+                }
                 else if (same && receipt!.State == "confirmed" && item.Decision.OwnedPath.Length > 0)
                     item.Decision.HistoryNotBefore = reviewedAt + 1;
                 if (next.AwaitingInitialPayloadProof && item.Decision.PayloadStamp.Length > 0
@@ -286,7 +309,12 @@ public partial class ArrImportService
                 if (!await RescueTorrentUnchangedAsync(torrent, ct)) return Held("Torrent identity changed or is ambiguous across clients.");
                 // Record one submission second for the whole command, after the evidence refresh.
                 var submittedAt = _rescueClock.GetUtcNow().ToUnixTimeSeconds();
-                foreach (var item in ready) { item.Decision.State = "pending"; item.Decision.SubmittedAt = submittedAt; }
+                foreach (var item in ready)
+                {
+                    item.Decision.State = "pending";
+                    item.Decision.SubmittedAt = submittedAt;
+                    item.Decision.HistoryFenceFromRejectedPayload = false;
+                }
             }
             var importMode = ready.Length > 0 ? await ResolveProtectedImportModeAsync(torrent, arr, ct) : "Copy";
             if (importMode.ToLowerInvariant() is "move" or "auto")
@@ -408,7 +436,10 @@ public partial class ArrImportService
     {
         if (!_config.IsOperationCurrent() || !_dbContext.Database.IsSqlite()) return false;
         var data = JsonConvert.SerializeObject(receipt);
-        return await _dbContext.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key,Data) VALUES ({key},{data}) ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data WHERE Data={previous ?? ""}", ct) == 1;
+        // A reconciled/deleted plan must not be re-created by an observer holding its old receipt.
+        return (previous == null
+            ? await _dbContext.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key,Data) VALUES ({key},{data}) ON CONFLICT(Key) DO NOTHING", ct)
+            : await _dbContext.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={key} AND Data={previous}", ct)) == 1;
     }
 
     private static void SetPlanState(ImportPlanReceipt receipt)
@@ -417,6 +448,7 @@ public partial class ArrImportService
             : receipt.Files.Count > 0 && receipt.Files.All(file => file.State == "confirmed") ? "confirmed"
             : receipt.Files.Any(file => file.State == "confirmed") ? "partial" : "blocked";
         if (receipt.State == "confirmed") receipt.AwaitingInitialPayloadProof = false;
+        if (!receipt.IsUndispatchedBlockedPlan()) receipt.QueueRejectionReconciled = false;
     }
 
     private static Task RecordImportPlanAsync(TorrentInfo torrent, ImportPlanReceipt receipt, string outcome) => WorkerHistory.RecordAsync(new()
@@ -593,6 +625,10 @@ public partial class ArrImportService
                     reason = "Arr preview lacks consistent download, size or quality evidence.";
                 else
                 {
+                    // Retain original message boundaries. Joining them for display loses exact matching information.
+                    if (candidate["rejections"] is JArray sourceRejections && sourceRejections.All(item => item is JObject
+                            && !string.IsNullOrWhiteSpace(item["reason"]?.Value<string>())))
+                        decision.RejectionMessages = sourceRejections.Select(item => item["reason"]!.Value<string>()!).ToArray();
                     payload = await PrepareImportTargetAsync(type, candidate, decision, arr.Search.ForceMinimumCustomFormat, Read, ct);
                     if (payload == null) reason = decision.Reason;
                     else if (candidate["rejections"] is not JArray rejections) reason = "Arr rejection evidence is unavailable.";
@@ -842,9 +878,9 @@ public partial class ArrImportService
 
     private static async Task<ImportPayloadProof> ReadImportPayloadProofAsync(TorrentarrDbContext db, ITorrentClient client,
         TorrentarrConfig config, SharedFileFilterService? sharedFilters, TorrentInfo expected, ImportPlanReceipt receipt,
-        CancellationToken ct, IReadOnlySet<ImportPlanFile>? provenMoves = null, List<string>? newSelection = null)
+        CancellationToken ct, IReadOnlySet<ImportPlanFile>? provenMoves = null, List<string>? newSelection = null, string? originalCategory = null)
     {
-        var category = CategoryOwnershipHelper.ResolveOwningCategory(config, expected.Category, expected.ClientInstanceId);
+        var category = CategoryOwnershipHelper.ResolveOwningCategory(config, originalCategory ?? expected.Category, expected.ClientInstanceId);
         if (!string.Equals(receipt.ClientEndpointBinding, expected.EndpointBinding, StringComparison.Ordinal)
             || category == null || CategoryOwnershipHelper.FindArrSectionForCategory(config, category) != receipt.Instance
             || !config.ArrInstances.TryGetValue(receipt.Instance, out var arr) || receipt.Type != arr.Type.ToLowerInvariant()
@@ -1033,7 +1069,7 @@ public partial class ArrImportService
 
     internal static async Task<bool> ConfirmedImportStillAllowsRemovalAsync(TorrentarrDbContext db, ITorrentClient client,
         TorrentarrConfig config, TorrentInfo torrent, CancellationToken ct, SharedFileFilterService? sharedFilters = null,
-        ITorrentClientRegistry? registry = null)
+        ITorrentClientRegistry? registry = null, bool configuredQueueRejection = false, string? originalCategory = null)
     {
         using var configuration = config.BeginOperation();
         try
@@ -1044,6 +1080,11 @@ public partial class ArrImportService
             if (json == null) return true;
             var receipt = ImportPlanReceipt.Parse(json);
             if (receipt.Files.Any(file => file.State == "pending")) return false;
+            if (configuredQueueRejection && receipt.AddedOn == torrent.AddedOn)
+                return receipt.IsReconciledQueueRejection(torrent)
+                    && await ReadImportPayloadProofAsync(db, client, config, sharedFilters, torrent, receipt, ct, originalCategory: originalCategory) == ImportPayloadProof.Matches
+                    && config.IsOperationCurrent() && json == await saved.SingleOrDefaultAsync(ct);
+            if (receipt.QueueRejectionReconciled && receipt.AddedOn == torrent.AddedOn) return false;
             if (receipt.AddedOn != torrent.AddedOn || receipt.State != "confirmed") return true;
             return receipt.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(receipt.ClientEndpointBinding, torrent.EndpointBinding, StringComparison.Ordinal)

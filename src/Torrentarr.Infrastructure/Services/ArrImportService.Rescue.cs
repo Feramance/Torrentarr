@@ -38,9 +38,9 @@ internal sealed class ImportRescueReceipt
     }
 
     internal static bool BlocksRemoval(TorrentarrDbContext db, TorrentInfo torrent, TorrentRemovalIntent intent,
-        bool allowUnconfirmedImport = false)
+        bool allowUnconfirmedImport = false, bool configuredQueueRejection = false)
     {
-        if (ImportPlanReceipt.BlocksRemoval(db, torrent, intent, allowUnconfirmedImport)) return true;
+        if (ImportPlanReceipt.BlocksRemoval(db, torrent, intent, allowUnconfirmedImport, configuredQueueRejection)) return true;
         var key = Key(torrent);
         var data = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).FirstOrDefault();
         if (data == null) return false;
@@ -404,7 +404,7 @@ public partial class ArrImportService
         return output == ClientPathKey(torrent.ContentPath) || local != null && output == ClientPathKey(local);
     }
 
-    private static string ClientPathKey(string? path)
+    internal static string ClientPathKey(string? path)
     {
         var normalized = (path ?? "").Replace('\\', '/').TrimEnd('/');
         return normalized.Length > 1 && normalized[1] == ':' || normalized.StartsWith("//", StringComparison.Ordinal)

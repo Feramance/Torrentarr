@@ -572,6 +572,57 @@ public sealed class ReauditRegressionTests
         arr.DeleteAttempts.Should().Be(expectedRemoval ? 1 : 0);
     }
 
+    [Fact]
+    public async Task OrdinaryConfiguredQueueRejectionDoesNotInheritAnUnrelatedHistoryHold()
+    {
+        using var arr = new ArrStub
+        {
+            QueueDownloadClient = "qBit",
+            QueueClientHost = "owner.example",
+            QueueOutputPath = "",
+            QueueState = "importBlocked"
+        };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances["Arr"] = Config("radarr", arr.Url);
+        cfg.ArrInstances["Arr"].ArrErrorCodesToBlocklist = ["fixture rejection"];
+        cfg.TorrentClients["owner"] = new() { Host = "http://owner.example" };
+        cfg.TorrentClients["owner"].Maintenance.RecycleBin.Enabled = true;
+        var torrent = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "owner",
+            Category = "media",
+            AddedOn = 42,
+            State = "stalledUP",
+            ContentPath = "/downloads/current",
+            SavePath = "/downloads",
+            EndpointBinding = new string('A', 64)
+        };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
+        var deletion = new Mock<ISafeDeletionService>();
+        deletion.Setup(service => service.RemoveConfiguredQueueRejectionAsync(torrent, It.IsAny<Func<CancellationToken, Task<bool>>>(),
+            It.IsAny<CancellationToken>())).Returns(async (TorrentInfo _, Func<CancellationToken, Task<bool>> verify, CancellationToken token) =>
+            {
+                arr.ImportHistory = "[{\"id\":42,\"data\":{\"droppedPath\":\"/unrelated\"},\"eventType\":\"downloadFolderImported\"}]";
+                (await verify(token)).Should().BeTrue();
+                return new SafeDeletionResult(false, true, 0, "Import history changed", Deferred: true);
+            });
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator(),
+            registry.Object, deletion.Object, imports: imports);
+        await sync.SyncQueueAsync("Arr");
+        deletion.Verify(service => service.RemoveConfiguredQueueRejectionAsync(torrent, It.IsAny<Func<CancellationToken, Task<bool>>>(),
+            It.IsAny<CancellationToken>()), Times.Once());
+        arr.DeleteAttempts.Should().Be(0);
+    }
+
     [Theory]
     [InlineData(false, "unchanged")]
     [InlineData(true, "unchanged")]
@@ -1408,6 +1459,7 @@ public sealed class ReauditRegressionTests
         public string? QueueDownloadClient;
         public string? QueueClientHost;
         public string? RemotePathMappings;
+        public string ImportHistory = "[]";
         public string LastDelete = "";
         public ArrStub()
         {
@@ -1432,6 +1484,7 @@ public sealed class ReauditRegressionTests
                             }
                         } });
                     else if (path.EndsWith("/remotepathmapping") && RemotePathMappings != null) body = RemotePathMappings;
+                    else if (path.EndsWith("/history/since")) body = ImportHistory;
                     else if (RejectCatalog && path.EndsWith("/movie")) context.Response.StatusCode = 502;
                     else if (path.EndsWith("/system/status")) body = """{"version":"4.0.0","appName":"Sonarr"}""";
                     else if (RejectQueue && path.EndsWith("/queue")) context.Response.StatusCode = 503;

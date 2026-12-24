@@ -551,28 +551,173 @@ public partial class ArrImportService
             || string.Equals(state, "importBlocked", StringComparison.OrdinalIgnoreCase));
 
     internal static bool MatchesQueueRejection(ArrInstanceConfig arr, IReadOnlyList<StatusMessage>? messages) =>
-        messages?.Any(message => message.Messages?.Any(line => arr.ArrErrorCodesToBlocklist.Contains(line)
-            || ArrBlocklistRules.EnablesUpgradeRule(arr.Type, arr.ArrErrorCodesToBlocklist)
-                && ArrBlocklistRules.MatchesUpgradeRejection(arr.Type, line)) == true) == true;
+        messages?.Any(message => message.Messages?.Any(line => ArrBlocklistRules.Matches(arr.Type, arr.ArrErrorCodesToBlocklist, line)) == true
+            || message.Messages is not { Count: > 0 } && ArrBlocklistRules.MatchesTitle(arr.Type, arr.ArrErrorCodesToBlocklist, message.Title)) == true;
 
     private static bool IsConfiguredQueueRejection(ArrInstanceConfig arr, ParkingQueueRow row) =>
         IsFailedImportWarning(row.Status, row.TrackedStatus, row.State) && MatchesQueueRejection(arr, row.Messages);
 
     private bool HasUnsettledQueueRejectionImport(TorrentInfo torrent) =>
-        ImportRescueReceipt.BlocksRemoval(_dbContext, torrent, TorrentRemovalIntent.RejectedByAllowlist)
+        ImportRescueReceipt.BlocksRemoval(_dbContext, torrent, TorrentRemovalIntent.RejectedByAllowlist, configuredQueueRejection: true)
         || _dbContext.TorrentLibrary.AsNoTracking().Any(row => row.QbitInstance.ToUpper() == torrent.ClientInstanceId.ToUpper()
             && row.Hash.ToUpper() == torrent.Hash.ToUpper() && (row.TorrentAddedOn == null || row.TorrentAddedOn == torrent.AddedOn)
             && (row.Imported || row.ImportSubmittedAt != null));
 
+    // A fully rejected plan is not an import claim once its exact payload, queue and history are verified.
+    // Reconcile that receipt atomically, retaining provenance for the final queue mutation check.
+    private async Task<bool> ReconcileRejectedImportClaimAsync(ArrInstanceConfig arr, int queueId,
+        TorrentInfo torrent, string category, CancellationToken ct)
+    {
+        if (!_dbContext.Database.IsSqlite() || !_config.IsOperationCurrent()
+            || torrent.AddedOn is <= 0 or > 253402300799 || torrent.EndpointBinding is not { Length: 64 }
+            || CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) is not { } section)
+            return false;
+        var key = ImportPlanReceipt.Key(torrent);
+        var saved = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
+            .Select(row => row.Data).SingleOrDefaultAsync(ct);
+        if (saved == null) return false;
+        var plan = ImportPlanReceipt.Parse(saved);
+        if (!HasImportReceiptScope(plan, torrent, section, arr) || plan.ClientEndpointBinding != torrent.EndpointBinding
+            || !plan.IsUndispatchedBlockedPlan() || plan.QueueRejectionReconciled
+            || plan.Files.Any(file => !IsTerminalFileRejection(arr, file)))
+            return false;
+
+        var rows = _dbContext.TorrentLibrary.AsNoTracking().Where(row => row.QbitInstance.ToUpper() == torrent.ClientInstanceId.ToUpper()
+            && row.Hash.ToUpper() == torrent.Hash.ToUpper() && (row.TorrentAddedOn == null || row.TorrentAddedOn == torrent.AddedOn));
+        var library = await rows.SingleOrDefaultAsync(ct);
+        if (library != null && (library.Imported || library.AutoDeletePendingAddedOn != null
+            || library.TorrentAddedOn != torrent.AddedOn || library.ArrInstance != section
+            || !CategoryPathHelper.CategoryEquals(library.Category, torrent.Category)
+            || library.ImportSubmittedAt is { } submitted && (submitted < torrent.AddedOn || submitted >= plan.CheckedAt)))
+            return false;
+
+        var currentRows = await ReadCurrentQueueRejectionRowsAsync(arr, queueId, torrent, values => MatchesQueueRejection(arr, values), ct);
+        if (currentRows == null || !await IsImportInactiveAsync(arr, torrent.Hash, ct) || !_config.IsOperationCurrent()) return false;
+        if (!await HasNoQueueRejectionImportHistoryAsync(arr, torrent,
+                currentRows.Select(row => row.OutputPath).Concat(plan.Files.SelectMany(file => new[] { file.Path, file.OwnedPath })), ct)
+            || await ReadImportPayloadProofAsync(torrent, plan, ct) != ImportPayloadProof.Matches) return false;
+
+        using (ConfigMutationGuard.EnterActionAdmission(ct))
+        {
+            if (!_config.IsOperationCurrent()) return false;
+            await using var transaction = await _dbContext.Database.BeginTransactionAsync(ct);
+            // A recorded dispatch or positive outcome elsewhere must not be erased by the current rejection.
+            if (await HasRecordedImportOperationAsync(torrent, ct)) return false;
+            plan.QueueRejectionReconciled = true;
+            var reconciled = JsonConvert.SerializeObject(plan);
+            if (await _dbContext.MaintenanceState.Where(row => row.Key == key && row.Data == saved)
+                .ExecuteUpdateAsync(set => set.SetProperty(row => row.Data, reconciled), ct) != 1)
+                return false;
+            if (ImportRescueReceipt.BlocksRemoval(_dbContext, torrent, TorrentRemovalIntent.RejectedByAllowlist, configuredQueueRejection: true)) return false;
+            if (library != null && library.ImportSubmittedAt != null)
+            {
+                if (await rows.Where(row => row.Id == library.Id && row.TorrentAddedOn == torrent.AddedOn
+                        && row.ArrInstance == section && row.Category == library.Category && !row.Imported
+                        && row.AutoDeletePendingAddedOn == null && row.ImportSubmittedAt == library.ImportSubmittedAt)
+                    .ExecuteUpdateAsync(set => set.SetProperty(row => row.ImportSubmittedAt, (long?)null), ct) != 1) return false;
+            }
+            if (!_config.IsOperationCurrent() || HasUnsettledQueueRejectionImport(torrent)) return false;
+            await transaction.CommitAsync(ct);
+        }
+        await WorkerHistory.RecordAsync(new()
+        {
+            Type = "import",
+            SubjectType = "torrent",
+            SubjectId = torrent.Hash,
+            ClientInstance = torrent.ClientInstanceId,
+            Summary = "Reconciled rejected import claim · " + torrent.Name,
+            Outcome = "completed",
+            Details = "All planned files were rejected, the selected Arr rejection is current, and no import is active or confirmed."
+        });
+        return true;
+    }
+
+    private async Task<bool> ReconciledQueueRejectionHistoryStillClearAsync(ArrInstanceConfig arr, TorrentInfo torrent,
+        IEnumerable<string?> outputPaths, CancellationToken ct)
+    {
+        var saved = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == ImportPlanReceipt.Key(torrent))
+            .Select(row => row.Data).SingleOrDefaultAsync(ct);
+        if (saved == null) return true;
+        var plan = ImportPlanReceipt.Parse(saved);
+        if (plan.AddedOn != torrent.AddedOn) return true;
+        return plan.IsReconciledQueueRejection(torrent)
+            && _config.ArrInstances.TryGetValue(plan.Instance, out var owner)
+            && !owner.Torrent.RescueBlockedImports && owner.ArrErrorCodesToBlocklist.Count > 0
+            && HasImportReceiptScope(plan, torrent, plan.Instance, owner)
+            && plan.Files.All(file => IsTerminalFileRejection(owner, file))
+            && !await HasRecordedImportOperationAsync(torrent, ct)
+            && await HasNoQueueRejectionImportHistoryAsync(arr, torrent,
+                outputPaths.Concat(plan.Files.SelectMany(file => new[] { file.Path, file.OwnedPath })), ct)
+            && !await HasRecordedImportOperationAsync(torrent, ct)
+            && _config.IsOperationCurrent() && await ImportReceiptIsCurrentAsync(ImportPlanReceipt.Key(torrent), saved, ct);
+    }
+
+    private Task<bool> HasRecordedImportOperationAsync(TorrentInfo torrent, CancellationToken ct) =>
+        _dbContext.ArrActivityOperations.AsNoTracking().AnyAsync(operation => operation.Kind == "import"
+            && operation.DownloadId.ToUpper() == torrent.Hash.ToUpper() && operation.SubmittedAt >= torrent.AddedOn
+            && (operation.ClientInstance == "" || operation.ClientInstance.ToUpper() == torrent.ClientInstanceId.ToUpper())
+            && operation.Outcome != "failed", ct);
+
+    private async Task<bool> ReconciledQueueRejectionStillApplicableAsync(ArrInstanceConfig arr, TorrentInfo torrent, string category, CancellationToken ct)
+    {
+        var saved = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == ImportPlanReceipt.Key(torrent))
+            .Select(row => row.Data).SingleOrDefaultAsync(ct);
+        if (saved == null) return true;
+        var plan = ImportPlanReceipt.Parse(saved);
+        if (!plan.QueueRejectionReconciled || plan.AddedOn != torrent.AddedOn) return true;
+        // A changed file or selection must return to regular import preflight rather than keep using the old release.
+        return plan.IsReconciledQueueRejection(torrent)
+            && CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) is { } section
+            && HasImportReceiptScope(plan, torrent, section, arr)
+            && plan.Files.All(file => IsTerminalFileRejection(arr, file))
+            && await ReadImportPayloadProofAsync(torrent, plan, ct) == ImportPayloadProof.Matches;
+    }
+
+    private async Task<bool> HasNoQueueRejectionImportHistoryAsync(ArrInstanceConfig arr, TorrentInfo torrent,
+        IEnumerable<string?> additionalPaths, CancellationToken ct)
+    {
+        if (torrent.AddedOn is <= 0 or > 253402300799 || _config.GetTorrentClient(torrent.ClientInstanceId) is not { } settings) return false;
+        using var client = ArrImportClient.Create(arr);
+        var since = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).ToString("O");
+        var eventType = arr.Type.ToLowerInvariant() is "lidarr" or "readarr" ? 8 : 3;
+        if (await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={eventType}", ct) is not JArray history
+            || history.Any(item => item is not JObject || string.IsNullOrWhiteSpace(item["downloadId"]?.Value<string>()))) return false;
+        // A hashless history row cannot exclude the current download across Arr path mappings.
+        // Even partial import history for this hash or an overlapping source path retains the claim.
+        var mapper = new PathMappingService();
+        var paths = additionalPaths.Append(torrent.ContentPath).OfType<string>().Distinct(StringComparer.Ordinal)
+            .SelectMany(path => new[] { QueuePayloadPath(path), QueuePayloadPath(mapper.Resolve(path, settings.Maintenance.PathMappings).LocalPath) })
+            .OfType<string>().ToHashSet(StringComparer.Ordinal);
+        return paths.Count > 0 && !history.Any(item => HashMatches(item["downloadId"]?.Value<string>(), torrent.Hash)
+            || QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()) is { } dropped
+                && paths.Any(path => path == dropped || path.StartsWith(dropped + "/", StringComparison.Ordinal)
+                    || dropped.StartsWith(path + "/", StringComparison.Ordinal)));
+    }
+
+    private static bool IsTerminalFileRejection(ArrInstanceConfig arr, ImportPlanFile file)
+    {
+        if (file.Reason is "Incoming custom-format score is lower than an existing item."
+            or "Incoming custom-format score is below the quality profile minimum.") return true;
+        const string prefix = "Arr rejected this file: ";
+        if (!file.Reason.StartsWith(prefix, StringComparison.Ordinal)) return false;
+        if (file.RejectionMessages != null)
+            return file.RejectionMessages.Any(message => ArrBlocklistRules.Matches(arr.Type, arr.ArrErrorCodesToBlocklist, message));
+        return ArrBlocklistRules.Matches(arr.Type, arr.ArrErrorCodesToBlocklist, file.Reason[prefix.Length..]);
+    }
+
     internal async Task<bool> DeferConfiguredQueueRejectionAsync(ArrInstanceConfig arr, int queueId, TorrentInfo torrent,
         string category, CancellationToken ct)
     {
-        if (arr.Torrent.RescueBlockedImports || arr.ArrErrorCodesToBlocklist.Count == 0
-            || HasUnsettledQueueRejectionImport(torrent)) return false;
+        if (arr.Torrent.RescueBlockedImports || arr.ArrErrorCodesToBlocklist.Count == 0) return false;
         var started = DateTime.UtcNow;
         if (!await IsErrorBlocklistStillCurrentAsync(arr, queueId, torrent, values => MatchesQueueRejection(arr, values), ct)
-            || !await IsImportInactiveAsync(arr, torrent.Hash, ct) || !_config.IsOperationCurrent()
-            || HasUnsettledQueueRejectionImport(torrent)) return false;
+            || !await IsImportInactiveAsync(arr, torrent.Hash, ct) || !_config.IsOperationCurrent()) return false;
+        if (HasUnsettledQueueRejectionImport(torrent))
+        {
+            if (!await ReconcileRejectedImportClaimAsync(arr, queueId, torrent, category, ct)) return false;
+        }
+        else if (!await ReconciledQueueRejectionStillApplicableAsync(arr, torrent, category, ct)) return false;
+        if (HasUnsettledQueueRejectionImport(torrent)) return false;
 
         // Legacy preflight issues have no client scope. Do not silently retire
         // a potential sibling's warning merely because this route is verified.
@@ -593,10 +738,16 @@ public partial class ArrImportService
     {
         var started = DateTime.UtcNow;
         if (!await DeferConfiguredQueueRejectionAsync(arr, queueId, torrent, arr.Category, ct)) return;
-        async Task<bool> StillRejected(CancellationToken token) =>
-            !HasUnsettledQueueRejectionImport(torrent)
-            && await IsErrorBlocklistStillCurrentAsync(arr, queueId, torrent, values => MatchesQueueRejection(arr, values), token)
-            && await IsImportInactiveAsync(arr, torrent.Hash, token);
+        async Task<bool> StillRejected(CancellationToken token)
+        {
+            if (HasUnsettledQueueRejectionImport(torrent)) return false;
+            var rows = await ReadCurrentQueueRejectionRowsAsync(arr, queueId, torrent, values => MatchesQueueRejection(arr, values), token);
+            return rows != null && await IsImportInactiveAsync(arr, torrent.Hash, token)
+                && _qbitManager.GetClient(torrent.ClientInstanceId) is { } torrentClient
+                && await ConfirmedImportStillAllowsRemovalAsync(_dbContext, torrentClient, _config, torrent, token, _sharedFilters,
+                    _qbitManager, configuredQueueRejection: true)
+                && await ReconciledQueueRejectionHistoryStillClearAsync(arr, torrent, rows.Select(row => row.OutputPath), token);
+        }
         var reportingArrs = await QueueArrCandidatesAsync(torrent.Hash, ct);
         if (reportingArrs.Any(name => !_config.ArrInstances.TryGetValue(name, out var item)
             || !item.Managed || item.SearchOnly || string.IsNullOrWhiteSpace(item.URI) || item.URI == "CHANGE_ME"))
@@ -628,7 +779,7 @@ public partial class ArrImportService
         }
         await PrepareQueueBlocklistAsync(torrent, arr.Category, requireStall: false, ct, configuredQueueRejection: true);
         var instance = CategoryOwnershipHelper.FindArrSectionForCategory(_config, arr.Category);
-        async Task<bool> PreparedAndStillRejected(CancellationToken token)
+        async Task<bool> PreparedAndStillRejected(CancellationToken token, bool final = false)
         {
             if (HasUnsettledQueueRejectionImport(torrent)) return false;
             var actions = (await StalledQueueReceipts(_dbContext, torrent).Select(row => row.Data).ToListAsync(token))
@@ -649,13 +800,14 @@ public partial class ArrImportService
                     || !action.Rows.ToHashSet().SetEquals(rows.Select(row => row.Id))
                     || rows.Any(row => !IsConfiguredQueueRejection(affected, row)
                         || !action.QueueEvidence.TryGetValue(row.Id, out var saved) || !MatchesQueueRowEvidence(row, saved))
-                    || !await IsImportInactiveAsync(affected, torrent.Hash, token)) return false;
+                    || !await IsImportInactiveAsync(affected, torrent.Hash, token)
+                    || final && !await ReconciledQueueRejectionHistoryStillClearAsync(affected, torrent, rows.Select(row => row.OutputPath), token)) return false;
             }
             return _config.IsOperationCurrent() && !HasUnsettledQueueRejectionImport(torrent)
                 && (recycle || await IsUniqueExternalImportOwnerAsync(torrent, token));
         }
         if (!await PreparedAndStillRejected(ct)) return;
-        var result = await deletion.RemoveConfiguredQueueRejectionAsync(torrent, PreparedAndStillRejected, ct);
+        var result = await deletion.RemoveConfiguredQueueRejectionAsync(torrent, token => PreparedAndStillRejected(token, final: true), ct);
         if (result.Success) await ProcessStalledBlocklistAsync(torrent, arr.Category, removed: true, ct);
         else
         {
@@ -678,13 +830,17 @@ public partial class ArrImportService
     }
 
     internal async Task<bool> IsErrorBlocklistStillCurrentAsync(ArrInstanceConfig arr, int queueId, TorrentInfo expected,
+        Func<IReadOnlyList<StatusMessage>?, bool> matches, CancellationToken ct) =>
+        await ReadCurrentQueueRejectionRowsAsync(arr, queueId, expected, matches, ct) != null;
+
+    private async Task<ParkingQueueRow[]?> ReadCurrentQueueRejectionRowsAsync(ArrInstanceConfig arr, int queueId, TorrentInfo expected,
         Func<IReadOnlyList<StatusMessage>?, bool> matches, CancellationToken ct)
     {
         using var queue = OpenParkingQueue(arr, allowSeriesFallback: true);
         var (owned, current, otherRows) = await ReadOwnedQueueAsync(queue, expected, removed: false, ct);
         return !otherRows && current != null && SeedingService.SameRemovalCandidate(expected, current)
             && owned.Any(row => row.Id == queueId)
-            && owned.All(row => IsFailedImportWarning(row.Status, row.TrackedStatus, row.State) && matches(row.Messages));
+            && owned.All(row => IsFailedImportWarning(row.Status, row.TrackedStatus, row.State) && matches(row.Messages)) ? owned : null;
     }
 
     internal async Task<TorrentInfo?> ResolveErrorBlocklistTorrentAsync(ArrInstanceConfig arr, int queueId, string hash,
