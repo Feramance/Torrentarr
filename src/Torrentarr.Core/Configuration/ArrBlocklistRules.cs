@@ -232,7 +232,7 @@ public static class ArrBlocklistRules
             var rule = Rules.FirstOrDefault(r => r.Option.id == selectedRule);
             if (rule == null)
             {
-                if (choice == message) return true;
+                if (!IsRetiredRuleId(choice) && choice == message) return true;
             }
             else if (Applies(rule, arrType) && (selectedRule == CustomFormatId ? MatchesUpgradeRejection(arrType, message)
                 : rule.Exact == message || rule.OlderExact == message || rule.Pattern?.IsMatch(message) == true)) return true;
@@ -263,6 +263,9 @@ public static class ArrBlocklistRules
         };
     }
 
+    private static bool IsRetiredRuleId(string? entry) => entry is
+        "arr-rule:episode-quality-legacy" or "arr-rule:movie-quality-legacy" or "arr-rule:episode-full-season-legacy";
+
     private static string? EquivalentSelection(string? arrType, string? entry)
     {
         if (MediaType(arrType) is not { } media) return null;
@@ -276,7 +279,7 @@ public static class ArrBlocklistRules
         if (EquivalentSelection(arrType, entry) is { } equivalent) return equivalent;
         // Preserve arbitrary exact values; only the explicitly verified equivalents above may broaden a known historical wording.
         return Rules.FirstOrDefault(rule => Applies(rule, arrType) && (rule.Exact == entry || rule.OlderExact == entry))?.Option.id
-            ?? (entry.StartsWith(RulePrefix, StringComparison.Ordinal) && !Rules.Any(rule => rule.Option.id == entry)
+            ?? (entry.StartsWith(RulePrefix, StringComparison.Ordinal) && !IsRetiredRuleId(entry) && !Rules.Any(rule => rule.Option.id == entry)
                 ? ExactPrefix + entry : entry);
     }
 
@@ -286,7 +289,7 @@ public static class ArrBlocklistRules
         foreach (var entry in entries)
         {
             var value = Normalize(arrType, entry);
-            if (Rules.Any(rule => rule.Option.id == value) && migrated.Contains(value)) continue;
+            if ((IsRetiredRuleId(value) || Rules.Any(rule => rule.Option.id == value)) && migrated.Contains(value)) continue;
             migrated.Add(value);
         }
         return migrated;

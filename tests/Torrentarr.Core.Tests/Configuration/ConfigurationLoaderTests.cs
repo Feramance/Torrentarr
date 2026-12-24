@@ -107,7 +107,7 @@ public class ConfigurationLoaderTests : IDisposable
             [Radarr]
             Category = "movies"
             ArrBlocklistSelectionsVersion = 1
-            ArrErrorCodesToBlocklist = ["Not an upgrade for existing episode file(s)", "Not a preferred word upgrade for existing episode file(s)", "Sample", "Custom rejection"]
+            ArrErrorCodesToBlocklist = ["Not an upgrade for existing episode file(s)", "Not a preferred word upgrade for existing episode file(s)", "Sample", "Custom rejection", "arr-rule:episode-full-season-legacy"]
 
             [Lidarr-Music]
             Category = "music"
@@ -126,7 +126,7 @@ public class ConfigurationLoaderTests : IDisposable
             var loader = new ConfigurationLoader(_tempFilePath);
             var config = loader.Load();
             config.ArrInstances["Sonarr-TV"].ArrErrorCodesToBlocklist.Should().Equal("arr-rule:episode-quality", "arr-exact:Not an upgrade for existing episode file(s)");
-            config.ArrInstances["Radarr"].ArrErrorCodesToBlocklist.Should().Equal("arr-rule:movie-quality", "arr-rule:custom-format-upgrade", "arr-rule:sample", "Custom rejection");
+            config.ArrInstances["Radarr"].ArrErrorCodesToBlocklist.Should().Equal("arr-rule:movie-quality", "arr-rule:custom-format-upgrade", "arr-rule:sample", "Custom rejection", "arr-rule:episode-full-season-legacy");
             config.ArrInstances["Lidarr-Music"].ArrErrorCodesToBlocklist.Should().Equal("Not a preferred word upgrade for existing album file(s)", "Unable to determine if file is a sample");
             config.ArrInstances["Sonarr-Disabled"].ArrErrorCodesToBlocklist.Should().BeEmpty();
             var migrated = File.ReadAllText(_tempFilePath);

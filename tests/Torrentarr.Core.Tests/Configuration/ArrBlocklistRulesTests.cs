@@ -29,6 +29,9 @@ public class ArrBlocklistRulesTests
     [InlineData("radarr", "arr-rule:movie-quality", "Not an upgrade for existing movie file. Existing quality: WEB 1080p. New Quality HDTV. Extra", false)]
     [InlineData("lidarr", "Not a preferred word upgrade for existing album file(s)", "Not an upgrade for existing track file(s)", false)]
     [InlineData("radarr", "arr-exact:Not an upgrade for existing episode file(s)", "Not an upgrade for existing movie file(s)", false)]
+    [InlineData("radarr", "arr-rule:episode-full-season-legacy", "arr-rule:episode-full-season-legacy", false)]
+    [InlineData("lidarr", "arr-rule:movie-quality-legacy", "arr-rule:movie-quality-legacy", false)]
+    [InlineData("lidarr", "arr-exact:arr-rule:movie-quality-legacy", "arr-rule:movie-quality-legacy", true)]
     [InlineData("sonarr", "arr-rule:episode-quality", "Prefix Not an upgrade for existing episode file(s). Existing quality: WEB 1080p. New Quality HDTV.", false)]
     [InlineData("sonarr", "arr-rule:episode-quality", "Not an upgrade for existing episode file(s). Existing quality: WEB 1080p. New Quality HDTV. Extra", false)]
     [InlineData("sonarr", "arr-rule:custom-format-upgrade", "Not a Custom Format upgrade for existing episode file(s). New: [HD] (10) do not improve on Existing: [HDR] (20)", true)]
@@ -80,6 +83,8 @@ public class ArrBlocklistRulesTests
     [InlineData("sonarr", "Not a quality revision upgrade for existing movie file(s)", "arr-rule:episode-revision")]
     [InlineData("lidarr", "Not a preferred word upgrade for existing album file(s)", "Not a preferred word upgrade for existing album file(s)")]
     [InlineData("readarr", "Not an upgrade for existing movie file(s)", "Not an upgrade for existing movie file(s)")]
+    [InlineData("readarr", "arr-rule:movie-quality-legacy", "arr-rule:movie-quality-legacy")]
+    [InlineData("radarr", "arr-rule:episode-full-season-legacy", "arr-rule:episode-full-season-legacy")]
     [InlineData("radarr", "arr-exact:Not an upgrade for existing episode file(s)", "arr-exact:Not an upgrade for existing episode file(s)")]
     public void NormalizeMigratesOnlyVerifiedEquivalentRules(string kind, string entry, string expected)
     {
