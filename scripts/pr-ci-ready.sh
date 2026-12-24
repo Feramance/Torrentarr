@@ -3,6 +3,8 @@ set -euo pipefail
 
 number=${1:?pull request number required}
 expected=${2:?expected head SHA required}
+# Fine-grained PATs do not expose Checks access.
+export GH_TOKEN="${CHECKS_TOKEN:-${GH_TOKEN:?GitHub token required}}"
 meta=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json headRefOid,baseRefName,state,isDraft,statusCheckRollup)
 jq -e --arg sha "$expected" '
     .headRefOid == $sha and .baseRefName == "master" and .state == "OPEN" and .isDraft == false

@@ -25,6 +25,12 @@ defaults:
 jobs:
   weekly_build:
     name: Merge Dependabot PRs and optionally release build
+    permissions:
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
     environment: release-automation
     runs-on: ubuntu-24.04
     if: github.ref == 'refs/heads/master'
@@ -41,6 +47,7 @@ jobs:
       id: merge_dependabot
       env:
         GH_TOKEN: ${{ secrets.PAT }}
+        CHECKS_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
 

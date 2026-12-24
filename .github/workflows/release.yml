@@ -30,6 +30,12 @@ concurrency:
 jobs:
   prepare_release:
     name: Prepare release metadata
+    permissions:
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
     environment: release-automation
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -119,6 +125,7 @@ jobs:
       id: release_hash
       env:
         GH_TOKEN: ${{ secrets.PAT }}
+        CHECKS_TOKEN: ${{ github.token }}
         VERSION: ${{ steps.version.outputs.value }}
       run: bash scripts/merge-release-pr.sh version "$VERSION" "$GITHUB_SHA"
 
@@ -226,6 +233,12 @@ jobs:
 
   changelog:
     name: Generate and merge complete release notes
+    permissions:
+      checks: read
+      contents: read
+      issues: read
+      pull-requests: read
+      statuses: read
     environment: release-automation
     needs: [prepare_release, attach_binaries, docker_candidate]
     runs-on: ubuntu-24.04
@@ -246,6 +259,7 @@ jobs:
       id: merge
       env:
         GH_TOKEN: ${{ secrets.PAT }}
+        CHECKS_TOKEN: ${{ github.token }}
         VERSION: ${{ needs.prepare_release.outputs.new_version }}
         REVISION: ${{ needs.prepare_release.outputs.release_hash }}
       run: bash scripts/merge-release-pr.sh changelog "$VERSION" "$REVISION"

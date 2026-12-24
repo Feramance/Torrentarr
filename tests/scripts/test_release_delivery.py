@@ -146,10 +146,10 @@ class PullRequestGateTests(unittest.TestCase):
             root = Path(directory)
             gh = root / "gh"
             sha = "a" * 40
-            gh.write_text('#!/bin/sh\nprintf "%s\n" "$PR_METADATA"\n')
+            gh.write_text('#!/bin/sh\ntest "$GH_TOKEN" = "read-only" || exit 1\nprintf "%s\n" "$PR_METADATA"\n')
             gh.chmod(0o755)
             python = root / "python3"
-            python.write_text('#!/bin/sh\nexit "$VERIFY_STATUS"\n')
+            python.write_text('#!/bin/sh\ntest "$GITHUB_TOKEN" = "read-only" || exit 1\nexit "$VERIFY_STATUS"\n')
             python.chmod(0o755)
             metadata = {
                 "headRefOid": sha, "baseRefName": "master", "state": "OPEN", "isDraft": False,
@@ -159,7 +159,7 @@ class PullRequestGateTests(unittest.TestCase):
                 ],
             }
             env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}",
-                       GITHUB_REPOSITORY="test/repo", GH_TOKEN="mock",
+                       GITHUB_REPOSITORY="test/repo", GH_TOKEN="write-token", CHECKS_TOKEN="read-only",
                        VERIFY_STATUS="0" if fresh else "1", PR_METADATA=json.dumps(metadata))
             return subprocess.run(["bash", str(ROOT / "scripts/pr-ci-ready.sh"), "42", sha],
                                   env=env, capture_output=True, text=True).returncode
@@ -190,7 +190,7 @@ class WorkflowSyntaxTests(unittest.TestCase):
         import re
 
         for file in sorted((ROOT / ".github/workflows").glob("*.yml")):
-            for ref in re.findall(r"uses:\s+([^\s#]+)", file.read_text()):
+            for ref in re.findall(r"(?m)^\s*(?:-\s*)?uses:\s+([^\s#]+)", file.read_text()):
                 if ref.startswith("./"):
                     continue
                 self.assertRegex(ref, r"@[a-f0-9]{40}$", file.name)
