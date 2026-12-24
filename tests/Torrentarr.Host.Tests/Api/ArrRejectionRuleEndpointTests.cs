@@ -43,15 +43,15 @@ public sealed class ArrRejectionRuleEndpointTests(TorrentarrWebApplicationFactor
     }
 
     [Theory]
-    [InlineData("movie", true)]
-    [InlineData("series", false)]
-    public async Task LegacyRadarrVerifiesFamilyFromRouteTableWhenStatusLacksAppName(string resource, bool valid)
+    [InlineData(200, true)]
+    [InlineData(404, false)]
+    public async Task LegacyRadarrVerifiesFamilyFromExactLocalLookupWhenStatusLacksAppName(int status, bool valid)
     {
         using var arr = new StubArr();
         using var client = factory.CreateClientWithApiToken();
         var call = client.PostAsJsonAsync("/api/arr/rejection-rules", new { arrType = "radarr", uri = arr.Uri, apiKey = Secret });
         await arr.ReplyAsync("/api/v3/system/status", """{"version":"3.2.2.5080"}""");
-        await arr.ReplyAsync("/api/v3/system/routes", JsonSerializer.Serialize(new[] { new[] { new { item2 = new { path = $"/api/v3/{resource}" } } } }));
+        await arr.ReplyAsync("/api/v3/movie?tmdbId=2147483647", valid ? "[]" : "{}", status);
         var result = await ReadAsync(call);
         if (valid)
         {
@@ -165,7 +165,7 @@ public sealed class ArrRejectionRuleEndpointTests(TorrentarrWebApplicationFactor
         {
             var request = await _listener.GetContextAsync().WaitAsync(TimeSpan.FromSeconds(12));
             Assert.Equal("GET", request.Request.HttpMethod);
-            Assert.Equal(path, request.Request.Url?.AbsolutePath);
+            Assert.Equal(path, request.Request.Url?.PathAndQuery);
             Assert.Equal(Secret, request.Request.Headers["X-Api-Key"]);
             request.Response.StatusCode = status;
             if (location != null) request.Response.RedirectLocation = location;

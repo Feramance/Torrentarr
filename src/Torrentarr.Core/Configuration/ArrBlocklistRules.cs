@@ -21,9 +21,9 @@ public static class ArrBlocklistRules
     private static readonly string[] AudioBook = ["lidarr", "readarr"];
     private static readonly string[] VideoMusic = ["radarr", "sonarr", "lidarr"];
 
-    private sealed record Rule(ArrBlocklistOption Option, string? Exact, Regex? Pattern = null, string? OlderExact = null);
-    private static Rule Exact(string id, string message, string[] kinds, string? olderMessage = null)
-        => new(new("arr-rule:" + id, message, kinds), message, OlderExact: olderMessage);
+    private sealed record Rule(ArrBlocklistOption Option, string? Exact, Regex? Pattern = null, string[]? OlderExact = null);
+    private static Rule Exact(string id, string message, string[] kinds, params string[] olderMessages)
+        => new(new("arr-rule:" + id, message, kinds), message, OlderExact: olderMessages);
     private static Rule Template(string id, string message, string[] kinds, string? olderMessage = null, params string[] alternateWordings)
     {
         // Match a whole known upstream template, not text merely containing a keyword.
@@ -48,7 +48,7 @@ public static class ArrBlocklistRules
         Template("unknown-artist-file", "Unknown Artist for file: {file}", Lidarr),
         Template("unknown-author-file", "Unknown Author for file: {file}", Readarr),
         Template("ambiguous-series", "Matches multiple series: {series}", Sonarr),
-        Template("ambiguous-series-import", "Unable to import automatically. Matches multiple series: {series}", Sonarr),
+        Template("ambiguous-series-import", "Unable to import automatically. Matches multiple series: {series}", Sonarr, null, "Unable to import automatically, found multiple series: {series}"),
         Exact("invalid-video-filename", "Invalid video file, filename starts with '._'", Video),
         Exact("invalid-music-filename", "Invalid music file, filename starts with '._'", AudioBook),
         Exact("file-locked", "Locked file, try again later", All),
@@ -56,8 +56,8 @@ public static class ArrBlocklistRules
         Exact("movie-folder-import", "Import path is mapped to a movie folder", Radarr),
         Exact("artist-folder-import", "Import path is mapped to an artist folder", Lidarr),
         Exact("archive-file", "Found archive file, might need to be extracted", VideoMusic),
-        Exact("dangerous-file", "Caution: Found potentially dangerous file", Radarr),
-        Exact("executable-file", "Caution: Found executable file", ["radarr", "lidarr"]),
+        Template("dangerous-file", "Caution: Found potentially dangerous file with extension: {extension}", Radarr, "Caution: Found potentially dangerous file"),
+        Template("executable-file", "Caution: Found executable file with extension: '{extension}'", ["radarr", "lidarr"], "Caution: Found executable file"),
         Exact("no-audio", "No audio tracks detected", Video),
         Exact("unable-to-parse-file", "Unable to parse file", All),
         Exact("unexpected-file-error", "Unexpected error processing file", All),
@@ -77,6 +77,7 @@ public static class ArrBlocklistRules
         Exact("episode-absolute-number", "Episode does not have an absolute episode number and recently aired", Sonarr),
         Template("episode-season-mismatch", "File is in a season {season} folder, but its absolute episode number maps to a different season. Manually import", Sonarr),
         Exact("episode-multi-season", "Unable to determine season of file in multi-season pack. Review file name or manually import", Sonarr),
+        Exact("multi-season-download", "Multi-season download, unable to import automatically", Sonarr),
         Exact("episode-full-season", "Single episode file contains all episodes in seasons. Review file name or manually import", Sonarr, "Single episode file contains all episodes in seasons"),
         Template("episode-unexpected-season-legacy", "Season number {season} was unexpected considering the folder name {folder}", Sonarr),
         Exact("episode-split", "Single episode split into multiple files", Sonarr),
@@ -90,10 +91,11 @@ public static class ArrBlocklistRules
         Template("episode-unexpected", "Episode {episode} was unexpected considering the {folder} folder name", Sonarr),
         Template("episodes-unexpected", "Episodes {episodes} were unexpected considering the {folder} folder name", Sonarr),
         Template("movie-missing-in-release", "Movie {movie} was not found in the grabbed release: {release}", Radarr),
-        Exact("movie-multipart", "File is suspected multi-part file, Radarr doesn't support this", Radarr),
-        Template("dangerous-extension", "Caution: Found potentially dangerous file with extension: {extensions}", Sonarr),
-        Template("executable-extension", "Caution: Found executable file with extension: {extensions}", Sonarr),
-        Template("rejected-extension", "Caution: Found file with user defined rejected extension: {extensions}", Sonarr),
+        Exact("movie-multipart", "File is suspected multi-part file, Radarr doesn't support this", Radarr, "File is suspected multi-part file, Radarr doesn't support"),
+        Template("dangerous-extension", "Caution: Found potentially dangerous file with extension: {extensions}", Sonarr, "Caution: Found potentially dangerous file"),
+        Template("executable-extension", "Caution: Found executable file with extension: {extensions}", Sonarr, "Caution: Found executable file", "Caution: Found executable file with extension: '{extension}'"),
+        Template("rejected-extension", "Caution: Found file with user defined rejected extension: {extensions}", Sonarr, null, "Caution: Found file with user defined rejected extension: '{extension}'", "Caution: Found executable file with user defined rejected extension: '{extension}'"),
+        Template("unsupported-video-extension", "Invalid video file, unsupported extension: '{extension}'", Video),
         Exact("album-upgrade", "Not an upgrade for existing album file(s)", Lidarr),
         Exact("track-upgrade", "Not an upgrade for existing track file(s)", Lidarr),
         Template("track-quality", "Not an upgrade for existing track file(s). New Quality is {quality}", Lidarr),
@@ -154,22 +156,29 @@ public static class ArrBlocklistRules
         Exact("unparseable-download", "Unable to parse download, automatic import is not possible.", VideoMusic),
         Exact("no-intermediate-path", "Download doesn't contain intermediate path, Skipping.", All),
         Template("invalid-local-path", "[{path}] is not a valid local path. You may need a Remote Path Mapping.", ["radarr", "lidarr", "readarr"]),
-        Template("invalid-local-sonarr-path", "[{path}] is not a valid local path. You may need a Remote Path Mapping. Check the download troubleshooting entry on the wiki for details.", Sonarr),
+        Template("invalid-local-sonarr-path", "[{path}] is not a valid local path. You may need a Remote Path Mapping. Check the download troubleshooting entry on the wiki for details.", Sonarr, null, "[{path}] is not a valid local path. You may need a Remote Path Mapping."),
         Exact("sonarr-ungrabbed", "Download wasn't grabbed by Sonarr and not in a category, Skipping.", Sonarr),
         Exact("radarr-ungrabbed", "Download wasn't grabbed by Radarr and not in a category, Skipping.", Radarr),
+        Exact("sonarr-failed-ungrabbed-legacy", "Download wasn't grabbed by sonarr, skipping", Sonarr),
+        Exact("radarr-failed-ungrabbed-legacy", "Download wasn't grabbed by Radarr, skipping", Radarr),
+        Exact("sonarr-failed-ungrabbed", "Download has failed wasn't grabbed by Sonarr, skipping automatic download handling", Sonarr),
+        Exact("radarr-failed-ungrabbed", "Download has failed wasn't grabbed by Radarr, skipping automatic download handling", Radarr),
+        Exact("sonarr-encrypted-ungrabbed", "Download is encrypted and wasn't grabbed by Sonarr, skipping automatic download handling", Sonarr),
+        Exact("radarr-encrypted-ungrabbed", "Download is encrypted and wasn't grabbed by Radarr, skipping automatic download handling", Radarr),
         Exact("lidarr-ungrabbed", "Download wasn't grabbed by Lidarr and not in a category, Skipping.", Lidarr),
         Exact("readarr-ungrabbed", "Download wasn't grabbed by Readarr and not in a category, Skipping.", Readarr),
-        Exact("series-title-mismatch", "Series title mismatch; automatic import is not possible. Check the download troubleshooting entry on the wiki for common causes.", Sonarr),
-        Exact("movie-title-mismatch", "Movie title mismatch, automatic import is not possible. Manual Import required.", Radarr),
+        Exact("series-title-mismatch", "Series title mismatch; automatic import is not possible. Check the download troubleshooting entry on the wiki for common causes.", Sonarr, "Series title mismatch; automatic import is not possible.", "Series title mismatch, automatic import is not possible."),
+        Exact("movie-title-mismatch", "Movie title mismatch, automatic import is not possible. Manual Import required.", Radarr, "Movie title mismatch, automatic import is not possible.", "Movie title mismatch, Manual Import required."),
         Exact("artist-name-mismatch", "Artist name mismatch, automatic import is not possible. Check the download troubleshooting entry on the wiki for common causes.", Lidarr),
-        Exact("series-id-match", "Found matching series via grab history, but release was matched to series by ID. Automatic import is not possible. See the FAQ for details.", Sonarr),
+        Exact("series-grab-title-mismatch-legacy", "Found matching series via grab history, but release title doesn't match series title. Automatic import is not possible.", Sonarr),
+        Exact("series-id-match", "Found matching series via grab history, but release was matched to series by ID. Automatic import is not possible. See the FAQ for details.", Sonarr, "Found matching series via grab history, but release was matched to series by ID. Automatic import is not possible."),
         Exact("movie-id-match", "Found matching movie via grab history, but release was matched to movie by ID. Manual Import required.", Radarr),
         Exact("unparseable-episode-title", "Unable to parse episodes from title", Sonarr),
         Exact("unparseable-movie-title", "Unable to parse movie from title", Radarr),
         Exact("unparseable-album-title", "Unable to parse albums from title", Lidarr),
         Template("multiple-movies", "Unable to import automatically, found multiple movies: {movies}", Radarr),
         Template("multiple-artists", "Unable to import automatically, found multiple artists: {artists}", Lidarr),
-        Exact("episodes-not-imported", "One or more episodes expected in this release were not imported or missing from the release", Sonarr),
+        Exact("episodes-not-imported", "One or more episodes expected in this release were not imported or missing from the release", Sonarr, "One or more episodes expected in this release were not imported or missing"),
         Exact("movies-not-imported", "One or more movies expected in this release were not imported or missing", Radarr),
         Exact("tracks-not-imported", "One or more tracks expected in this release were not imported or missing from the release", Lidarr),
         // Unknown exception text and arbitrary user-supplied strings stay exact-match entries; no catch-all template.
@@ -187,6 +196,9 @@ public static class ArrBlocklistRules
     }
 
     private static bool Applies(Rule rule, string? arrType) => rule.Option.arrKinds.Contains(arrType, StringComparer.OrdinalIgnoreCase);
+
+    private static bool MatchesExact(Rule rule, string? message) =>
+        message != null && (rule.Exact == message || rule.OlderExact?.Contains(message, StringComparer.Ordinal) == true);
 
     private static string? MediaType(string? arrType) => arrType?.ToLowerInvariant() switch
     {
@@ -245,7 +257,7 @@ public static class ArrBlocklistRules
                 if (!IsRetiredRuleId(choice) && choice == message) return true;
             }
             else if (Applies(rule, arrType) && (selectedRule == CustomFormatId ? MatchesUpgradeRejection(arrType, message)
-                : rule.Exact == message || rule.OlderExact == message || rule.Pattern?.IsMatch(message) == true)) return true;
+                : MatchesExact(rule, message) || rule.Pattern?.IsMatch(message) == true)) return true;
         }
         return false;
     }
@@ -255,7 +267,7 @@ public static class ArrBlocklistRules
     public static bool MatchesTitle(string? arrType, IEnumerable<string> selected, string? title) =>
         title != null && Rules.Any(rule => Applies(rule, arrType)
             && (rule.Option.id is "arr-rule:episodes-not-imported" or "arr-rule:movies-not-imported" or "arr-rule:tracks-not-imported")
-            && rule.Exact == title && selected.Any(choice => choice == rule.Option.id || choice == title || choice == ExactPrefix + title));
+            && MatchesExact(rule, title) && selected.Any(choice => choice == rule.Option.id || MatchesExact(rule, choice) || choice == ExactPrefix + title));
 
     // These are equivalent decisions across the verified Arr versions, not a fuzzy text replacement.
     // Queue messages can outlive an Arr upgrade, so accepting both verified forms is safer than relying on a version probe.
@@ -288,7 +300,7 @@ public static class ArrBlocklistRules
         if (string.IsNullOrEmpty(entry)) return entry;
         if (EquivalentSelection(arrType, entry) is { } equivalent) return equivalent;
         // Preserve arbitrary exact values; only the explicitly verified equivalents above may broaden a known historical wording.
-        return Rules.FirstOrDefault(rule => Applies(rule, arrType) && (rule.Exact == entry || rule.OlderExact == entry))?.Option.id
+        return Rules.FirstOrDefault(rule => Applies(rule, arrType) && MatchesExact(rule, entry))?.Option.id
             ?? (entry.StartsWith(RulePrefix, StringComparison.Ordinal) && !IsRetiredRuleId(entry) && !Rules.Any(rule => rule.Option.id == entry)
                 ? ExactPrefix + entry : entry);
     }

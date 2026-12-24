@@ -68,9 +68,18 @@ public static class ArrRejectionRuleEndpoints
                 if (!kind.Equals(status.AppName, StringComparison.OrdinalIgnoreCase))
                     return Unavailable("The connected application does not match the configured Arr type.");
             }
+            else if (kind == "radarr" && api == "v3")
+            {
+                // Radarr v3 status omits AppName, and its route table can fail to serialize.
+                // A positive tmdbId uses Radarr's exact local lookup (not AllMovies); require an empty result for a synthetic high ID.
+                using var lookup = await http.GetAsync($"{baseUrl}/api/v3/movie?tmdbId=2147483647", timeout.Token);
+                lookup.EnsureSuccessStatusCode();
+                using var body = await JsonDocument.ParseAsync(await lookup.Content.ReadAsStreamAsync(timeout.Token), cancellationToken: timeout.Token);
+                if (body.RootElement.ValueKind != JsonValueKind.Array || body.RootElement.GetArrayLength() != 0)
+                    return Unavailable("The connected application type could not be verified.");
+            }
             else
             {
-                // Older Radarr v3 status omits AppName. Its official route table verifies the application without listing media.
                 using var routes = await http.GetAsync($"{baseUrl}/api/{api}/system/routes", timeout.Token);
                 routes.EnsureSuccessStatusCode();
                 using var body = await JsonDocument.ParseAsync(await routes.Content.ReadAsStreamAsync(timeout.Token), cancellationToken: timeout.Token);

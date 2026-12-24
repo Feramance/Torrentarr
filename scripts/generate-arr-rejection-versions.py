@@ -5,7 +5,8 @@ Usage: generate-arr-rejection-versions.py /path/to/arr-repos
 The directory must contain Sonarr.git, Radarr.git, Lidarr.git and Readarr.git (bare
 clones with release tags, or ordinary clones renamed accordingly). A partial clone
 may fetch missing source blobs as needed. Only known runtime rule IDs with a literal
-or template directly present in a rejection/queue-warning call are displayed.
+or template proved in a rejection/queue-warning call (including one verified
+composed message) are displayed.
 """
 import collections
 import json
@@ -68,13 +69,16 @@ def generate(repo, app, import_path):
     profiles = {}
     trees = {}
     objects = set()
+    source_paths = ["src/NzbDrone.Core/MediaFiles", "src/NzbDrone.Core/Download"]
+    if app == "Sonarr":
+        source_paths.append("src/NzbDrone.Core/Parser/Model/AmbiguousSeriesExtensions.cs")
     for tag in git("tag").splitlines():
         if not re.fullmatch(r"v?\d+\.\d+\.\d+\.\d+", tag):
             continue
         version = tag.removeprefix("v")
         if app in ("Sonarr", "Radarr") and int(version.split(".")[0]) < 3:
             continue
-        paths = git("ls-tree", "-r", tag, "--", "src/NzbDrone.Core/MediaFiles", "src/NzbDrone.Core/Download").splitlines()
+        paths = git("ls-tree", "-r", tag, "--", *source_paths).splitlines()
         blobs = {line.split("\t", 1)[1]: line.split()[2] for line in paths if line.endswith(".cs")}
         # Fork histories contain other Arrs' tags; a family-specific import path verifies identity.
         if not any(f"/{import_path}/" in path for path in blobs):
@@ -98,12 +102,25 @@ def generate(repo, app, import_path):
             text = proc.stdout.read(int(head[2])).decode("utf-8-sig", errors="replace")
             proc.stdout.read(1)
             valid = set()
-            for literal in LITERAL.finditer(text):
+            # Known interpolated extension lists render a comma-separated value in one placeholder;
+            # flatten only these exact source expressions so their nested quotes do not split the literal.
+            literal_text = re.sub(r'\{string\.Join\(", ", (dangerousExtensions|executableExtensions|rejectedExtensions)\)\}', r'{\1}', text)
+            for literal in LITERAL.finditer(literal_text):
                 if not literal[0].startswith('"'):
                     continue
                 applicable = candidates_.get(shape(literal[0][1:-1]))
-                if applicable and CALL.search(text[max(0, literal.start() - 300):literal.start()]):
+                if applicable and CALL.search(literal_text[max(0, literal.start() - 300):literal.start()]):
                     valid.update(applicable)
+            for conditional in re.finditer(r'trackedDownload\.Warn\(trackedDownload\.DownloadItem\.IsEncrypted \? "([^"]+)" : "([^"]+)"\);', text):
+                for wording in conditional.groups():
+                    valid.update(candidates_.get(wording, ()))
+            if app == "Sonarr":
+                # This known warning is composed from an exact format and an exact helper return value.
+                # Keep the two pieces separate until both are proved in the same release tree.
+                if 'return $"Matches multiple series: {string.Join(", ", series.Select(s => s.Title))}";' in text:
+                    valid.add(("helper:ambiguous-series", "", 0))
+                if re.search(r'trackedDownload\.Warn\("Unable to import automatically\. \{0\}", [^;]+\.ToAmbiguousSeriesMessage\(\)\);', text):
+                    valid.add(("call:ambiguous-series", "", 0))
             matches[oid] = valid
         proc.stdin.close()
         if proc.wait():
@@ -111,7 +128,12 @@ def generate(repo, app, import_path):
 
     for version, (commit, blobs) in sorted(trees.items(), key=lambda entry: tuple(map(int, entry[0].split(".")))):
         valid = {}
-        for id_, label, priority in set().union(*(matches[oid] for oid in blobs)):
+        observed = set().union(*(matches[oid] for oid in blobs))
+        if ("helper:ambiguous-series", "", 0) in observed and ("call:ambiguous-series", "", 0) in observed:
+            observed.add(("arr-rule:ambiguous-series-import", "Unable to import automatically. Matches multiple series: {series}", 0))
+        for id_, label, priority in observed:
+            if not id_.startswith("arr-rule:"):
+                continue
             if id_ not in valid or (priority, label) < valid[id_]:
                 valid[id_] = (priority, label)
         entries = tuple(sorted((id_, choice[1]) for id_, choice in valid.items()))
