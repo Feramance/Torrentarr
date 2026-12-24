@@ -43,7 +43,7 @@ RefreshDownloadsTimer = 1
 # Error messages to automatically blacklist
 ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "arr-rule:movie-quality-legacy",
+  "arr-rule:movie-quality",
   "arr-rule:custom-format-upgrade",
   "arr-rule:sample-indeterminate"
 ]
@@ -182,7 +182,7 @@ Tells Radarr to update its download queue, ensuring it stays in sync with qBitto
 ```toml
 ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "arr-rule:movie-quality-legacy",
+  "arr-rule:movie-quality",
   "arr-rule:custom-format-upgrade",
   "arr-rule:sample-indeterminate"
 ]
@@ -197,7 +197,7 @@ When Radarr encounters these error messages during import, Torrentarr will:
 
 **Common error codes to add:**
 
-- `"arr-rule:movie-quality-legacy"` – Prevents re-downloading lower quality
+- `"arr-rule:movie-quality"` – Prevents re-downloading lower quality
 - `"arr-rule:sample-indeterminate"` – Blocks sample/fake files
 - `"arr-rule:custom-format-upgrade"` – Rejects imports that are not a custom-format upgrade
 - `"This file is a Proper and ReEncodes are not configured as preferred"` – Blocks re-encodes
@@ -481,7 +481,7 @@ RssSyncTimer = 1
 RefreshDownloadsTimer = 1
 ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "arr-rule:movie-quality-legacy",
+  "arr-rule:movie-quality",
   "arr-rule:sample-indeterminate"
 ]
 
@@ -548,7 +548,7 @@ ImportMode = "Copy"  # Copy mode to preserve seeding
 RssSyncTimer = 5
 RefreshDownloadsTimer = 5
 ArrBlocklistSelectionsVersion = 1
-ArrErrorCodesToBlocklist = ["arr-rule:movie-quality-legacy"]
+ArrErrorCodesToBlocklist = ["arr-rule:movie-quality"]
 
 [Radarr-4K.Search]
 SearchMissing = true

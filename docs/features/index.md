@@ -70,7 +70,7 @@ ReSearch = true
 # Error codes that trigger re-search
 ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "arr-rule:movie-quality-legacy",
+  "arr-rule:movie-quality",
   "arr-rule:sample-indeterminate"
 ]
 ```

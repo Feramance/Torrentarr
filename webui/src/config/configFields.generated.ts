@@ -9543,20 +9543,6 @@ export const CONFIG_SCHEMA = {
             ]
           },
           {
-            "id": "arr-rule:episode-quality-legacy",
-            "label": "Not an upgrade for existing episode file(s)",
-            "arrKinds": [
-              "sonarr"
-            ]
-          },
-          {
-            "id": "arr-rule:movie-quality-legacy",
-            "label": "Not an upgrade for existing movie file(s)",
-            "arrKinds": [
-              "radarr"
-            ]
-          },
-          {
             "id": "arr-rule:episode-quality",
             "label": "Not an upgrade for existing episode file(s). Existing quality: {quality}. New Quality {quality}.",
             "arrKinds": [
@@ -9657,13 +9643,6 @@ export const CONFIG_SCHEMA = {
           {
             "id": "arr-rule:episode-full-season",
             "label": "Single episode file contains all episodes in seasons. Review file name or manually import",
-            "arrKinds": [
-              "sonarr"
-            ]
-          },
-          {
-            "id": "arr-rule:episode-full-season-legacy",
-            "label": "Single episode file contains all episodes in seasons",
             "arrKinds": [
               "sonarr"
             ]

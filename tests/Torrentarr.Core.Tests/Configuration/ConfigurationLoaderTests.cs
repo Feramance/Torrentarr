@@ -93,6 +93,52 @@ public class ConfigurationLoaderTests : IDisposable
 
 
     [Fact]
+    public void Load_MigratesExistingVersionedSelectionsAndCopiedDefaults()
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+
+            [Sonarr-TV]
+            Category = "tv"
+            ArrBlocklistSelectionsVersion = 1
+            ArrErrorCodesToBlocklist = ["arr-rule:episode-quality-legacy", "arr-rule:episode-quality", "arr-exact:Not an upgrade for existing episode file(s)"]
+
+            [Radarr]
+            Category = "movies"
+            ArrBlocklistSelectionsVersion = 1
+            ArrErrorCodesToBlocklist = ["Not an upgrade for existing episode file(s)", "Not a preferred word upgrade for existing episode file(s)", "Sample", "Custom rejection"]
+
+            [Lidarr-Music]
+            Category = "music"
+            ArrBlocklistSelectionsVersion = 1
+            ArrErrorCodesToBlocklist = ["Not a preferred word upgrade for existing album file(s)", "Unable to determine if file is a sample"]
+
+            [Sonarr-Disabled]
+            Category = "nothing"
+            ArrBlocklistSelectionsVersion = 1
+            ArrErrorCodesToBlocklist = []
+            """);
+        var original = File.ReadAllText(_tempFilePath);
+        var backup = _tempFilePath + ".bak";
+        try
+        {
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var config = loader.Load();
+            config.ArrInstances["Sonarr-TV"].ArrErrorCodesToBlocklist.Should().Equal("arr-rule:episode-quality", "arr-exact:Not an upgrade for existing episode file(s)");
+            config.ArrInstances["Radarr"].ArrErrorCodesToBlocklist.Should().Equal("arr-rule:movie-quality", "arr-rule:custom-format-upgrade", "arr-rule:sample", "Custom rejection");
+            config.ArrInstances["Lidarr-Music"].ArrErrorCodesToBlocklist.Should().Equal("Not a preferred word upgrade for existing album file(s)", "Unable to determine if file is a sample");
+            config.ArrInstances["Sonarr-Disabled"].ArrErrorCodesToBlocklist.Should().BeEmpty();
+            var migrated = File.ReadAllText(_tempFilePath);
+            File.ReadAllText(backup).Should().Be(original);
+            loader.Load().ArrInstances["Radarr"].ArrErrorCodesToBlocklist.Should().Equal(config.ArrInstances["Radarr"].ArrErrorCodesToBlocklist);
+            File.ReadAllText(_tempFilePath).Should().Be(migrated);
+            File.ReadAllText(backup).Should().Be(original);
+        }
+        finally { File.Delete(backup); }
+    }
+
+    [Fact]
     public void Load_DistinguishesLegacyExactStringsFromNewSelections()
     {
         WriteToml($$"""

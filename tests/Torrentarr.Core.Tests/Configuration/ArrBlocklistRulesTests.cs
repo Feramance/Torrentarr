@@ -15,7 +15,20 @@ public class ArrBlocklistRulesTests
     [InlineData("lidarr", "arr-rule:track-quality", "Not an upgrade for existing track file(s). New Quality is FLAC", true)]
     [InlineData("readarr", "arr-rule:book-match", "Book match is not close enough: 10% vs 80% mismatch", true)]
     [InlineData("sonarr", "arr-rule:episode-quality", "Not an upgrade for existing episode file(s). Existing quality: WEB 1080p. New Quality HDTV.", true)]
-    [InlineData("sonarr", "arr-rule:episode-quality-legacy", "Not an upgrade for existing episode file(s). Existing quality: WEB 1080p. New Quality HDTV.", false)]
+    [InlineData("sonarr", "arr-rule:episode-quality-legacy", "Not an upgrade for existing episode file(s). Existing quality: WEB 1080p. New Quality HDTV.", true)]
+    [InlineData("sonarr", "arr-rule:episode-quality", "Not an upgrade for existing episode file(s)", true)]
+    [InlineData("radarr", "arr-rule:movie-quality", "Not an upgrade for existing movie file(s)", true)]
+    [InlineData("radarr", "arr-rule:movie-quality-legacy", "Not an upgrade for existing movie file. Existing quality: WEB 1080p. New Quality HDTV.", true)]
+    [InlineData("radarr", "Not an upgrade for existing episode file(s)", "Not an upgrade for existing movie file. Existing quality: WEB 1080p. New Quality HDTV.", true)]
+    [InlineData("radarr", "Not a preferred word upgrade for existing episode file(s)", "Not a Custom Format upgrade for existing movie file(s). New: [HD] (10) do not improve on Existing: [HDR] (20)", true)]
+    [InlineData("radarr", "arr-rule:movie-quality", "Not an upgrade for existing episode file(s)", false)]
+    [InlineData("sonarr", "arr-rule:episode-quality", "Not a quality revision upgrade for existing episode file(s)", false)]
+    [InlineData("sonarr", "arr-rule:episode-full-season", "Single episode file contains all episodes in seasons", true)]
+    [InlineData("sonarr", "arr-rule:episode-full-season-legacy", "Single episode file contains all episodes in seasons. Review file name or manually import", true)]
+    [InlineData("radarr", "arr-rule:episode-full-season", "Single episode file contains all episodes in seasons", false)]
+    [InlineData("radarr", "arr-rule:movie-quality", "Not an upgrade for existing movie file. Existing quality: WEB 1080p. New Quality HDTV. Extra", false)]
+    [InlineData("lidarr", "Not a preferred word upgrade for existing album file(s)", "Not an upgrade for existing track file(s)", false)]
+    [InlineData("radarr", "arr-exact:Not an upgrade for existing episode file(s)", "Not an upgrade for existing movie file(s)", false)]
     [InlineData("sonarr", "arr-rule:episode-quality", "Prefix Not an upgrade for existing episode file(s). Existing quality: WEB 1080p. New Quality HDTV.", false)]
     [InlineData("sonarr", "arr-rule:episode-quality", "Not an upgrade for existing episode file(s). Existing quality: WEB 1080p. New Quality HDTV. Extra", false)]
     [InlineData("sonarr", "arr-rule:custom-format-upgrade", "Not a Custom Format upgrade for existing episode file(s). New: [HD] (10) do not improve on Existing: [HDR] (20)", true)]
@@ -58,6 +71,26 @@ public class ArrBlocklistRulesTests
         cfg.ArrInstances["Sonarr-TV"].ArrErrorCodesToBlocklist.Should().Equal(choices);
     }
 
+    [Theory]
+    [InlineData("sonarr", "arr-rule:movie-quality-legacy", "arr-rule:episode-quality")]
+    [InlineData("sonarr", "arr-rule:episode-full-season-legacy", "arr-rule:episode-full-season")]
+    [InlineData("sonarr", "Single episode file contains all episodes in seasons", "arr-rule:episode-full-season")]
+    [InlineData("radarr", "Not an upgrade for existing episode file(s)", "arr-rule:movie-quality")]
+    [InlineData("radarr", "Not a preferred word upgrade for existing episode file(s)", "arr-rule:custom-format-upgrade")]
+    [InlineData("sonarr", "Not a quality revision upgrade for existing movie file(s)", "arr-rule:episode-revision")]
+    [InlineData("lidarr", "Not a preferred word upgrade for existing album file(s)", "Not a preferred word upgrade for existing album file(s)")]
+    [InlineData("readarr", "Not an upgrade for existing movie file(s)", "Not an upgrade for existing movie file(s)")]
+    [InlineData("radarr", "arr-exact:Not an upgrade for existing episode file(s)", "arr-exact:Not an upgrade for existing episode file(s)")]
+    public void NormalizeMigratesOnlyVerifiedEquivalentRules(string kind, string entry, string expected)
+    {
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances[kind] = new ArrInstanceConfig { Type = kind, ArrErrorCodesToBlocklist = [entry] };
+        ArrBlocklistRules.Normalize(cfg);
+        cfg.ArrInstances[kind].ArrErrorCodesToBlocklist.Should().Equal(expected);
+        ArrBlocklistRules.Normalize(cfg);
+        cfg.ArrInstances[kind].ArrErrorCodesToBlocklist.Should().Equal(expected);
+    }
+
     [Fact]
     public void TitleOnlyMatchesRequireVerifiedKnownWarning()
     {
@@ -75,6 +108,7 @@ public class ArrBlocklistRulesTests
         field.ruleOptions.Should().BeEquivalentTo(ArrBlocklistRules.Options);
         var choices = field.ruleOptions!;
         choices.Select(choice => choice.id).Should().OnlyHaveUniqueItems();
+        choices.Select(choice => choice.id).Should().NotContain(new[] { "arr-rule:episode-quality-legacy", "arr-rule:movie-quality-legacy", "arr-rule:episode-full-season-legacy" });
         choices.Should().AllSatisfy(choice => choice.arrKinds.Should().NotBeEmpty());
         choices.Single(choice => choice.id == "arr-rule:sample").arrKinds.Should().BeEquivalentTo(new[] { "radarr", "sonarr" });
     }

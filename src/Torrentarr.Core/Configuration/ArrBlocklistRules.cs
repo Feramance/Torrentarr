@@ -21,14 +21,15 @@ public static class ArrBlocklistRules
     private static readonly string[] AudioBook = ["lidarr", "readarr"];
     private static readonly string[] VideoMusic = ["radarr", "sonarr", "lidarr"];
 
-    private sealed record Rule(ArrBlocklistOption Option, string? Exact, Regex? Pattern = null);
-    private static Rule Exact(string id, string message, string[] kinds) => new(new("arr-rule:" + id, message, kinds), message);
-    private static Rule Template(string id, string message, string[] kinds)
+    private sealed record Rule(ArrBlocklistOption Option, string? Exact, Regex? Pattern = null, string? OlderExact = null);
+    private static Rule Exact(string id, string message, string[] kinds, string? olderMessage = null)
+        => new(new("arr-rule:" + id, message, kinds), message, OlderExact: olderMessage);
+    private static Rule Template(string id, string message, string[] kinds, string? olderMessage = null)
     {
         // Match a whole known upstream template, not text merely containing a keyword.
         var parts = Regex.Split(message, @"\{[^{}]+\}");
         var pattern = "\\A" + string.Join("[^\\r\\n]*", parts.Select(Regex.Escape)) + "\\z";
-        return new(new("arr-rule:" + id, message, kinds), null, new Regex(pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking));
+        return new(new("arr-rule:" + id, message, kinds), olderMessage, new Regex(pattern, RegexOptions.CultureInvariant | RegexOptions.NonBacktracking));
     }
 
     private static readonly Rule[] Rules =
@@ -62,10 +63,8 @@ public static class ArrBlocklistRules
         Exact("unexpected-file-error", "Unexpected error processing file", All),
         Exact("unpacking", "File is still being unpacked", All),
         Exact("free-space", "Not enough free space", All),
-        Exact("episode-quality-legacy", "Not an upgrade for existing episode file(s)", Sonarr),
-        Exact("movie-quality-legacy", "Not an upgrade for existing movie file(s)", Radarr),
-        Template("episode-quality", "Not an upgrade for existing episode file(s). Existing quality: {quality}. New Quality {quality}.", Sonarr),
-        Template("movie-quality", "Not an upgrade for existing movie file. Existing quality: {quality}. New Quality {quality}.", Radarr),
+        Template("episode-quality", "Not an upgrade for existing episode file(s). Existing quality: {quality}. New Quality {quality}.", Sonarr, "Not an upgrade for existing episode file(s)"),
+        Template("movie-quality", "Not an upgrade for existing movie file. Existing quality: {quality}. New Quality {quality}.", Radarr, "Not an upgrade for existing movie file(s)"),
         Exact("episode-revision", "Not a quality revision upgrade for existing episode file(s)", Sonarr),
         Exact("episode-language-legacy", "Not a language upgrade for existing episode file(s)", Sonarr),
         Exact("movie-revision", "Not a quality revision upgrade for existing movie file(s)", Radarr),
@@ -78,8 +77,7 @@ public static class ArrBlocklistRules
         Exact("episode-absolute-number", "Episode does not have an absolute episode number and recently aired", Sonarr),
         Template("episode-season-mismatch", "File is in a season {season} folder, but its absolute episode number maps to a different season. Manually import", Sonarr),
         Exact("episode-multi-season", "Unable to determine season of file in multi-season pack. Review file name or manually import", Sonarr),
-        Exact("episode-full-season", "Single episode file contains all episodes in seasons. Review file name or manually import", Sonarr),
-        Exact("episode-full-season-legacy", "Single episode file contains all episodes in seasons", Sonarr),
+        Exact("episode-full-season", "Single episode file contains all episodes in seasons. Review file name or manually import", Sonarr, "Single episode file contains all episodes in seasons"),
         Template("episode-unexpected-season-legacy", "Season number {season} was unexpected considering the folder name {folder}", Sonarr),
         Exact("episode-split", "Single episode split into multiple files", Sonarr),
         Exact("episode-title-missing", "Episode does not have a title and recently aired", Sonarr),
@@ -202,7 +200,7 @@ public static class ArrBlocklistRules
     }
 
     public static bool EnablesUpgradeRule(string? arrType, IEnumerable<string> entries) =>
-        MediaType(arrType) is { } media && entries.Any(entry => entry == CustomFormatId || IsUpgradeRule(media, entry));
+        MediaType(arrType) is { } media && entries.Any(entry => entry == CustomFormatId || EquivalentVideoSelection(media, entry) == CustomFormatId);
 
     public static bool MatchesUpgradeRejection(string? arrType, string? message)
     {
@@ -230,14 +228,14 @@ public static class ArrBlocklistRules
                 if (choice[ExactPrefix.Length..] == message) return true;
                 continue;
             }
-            var rule = Rules.FirstOrDefault(r => r.Option.id == choice);
+            var selectedRule = EquivalentSelection(arrType, choice) ?? choice;
+            var rule = Rules.FirstOrDefault(r => r.Option.id == selectedRule);
             if (rule == null)
             {
                 if (choice == message) return true;
-                if (MediaType(arrType) is { } media && IsUpgradeRule(media, choice) && MatchesUpgradeRejection(arrType, message)) return true;
             }
-            else if (Applies(rule, arrType) && (choice == CustomFormatId ? MatchesUpgradeRejection(arrType, message)
-                : rule.Exact == message || rule.Pattern?.IsMatch(message) == true)) return true;
+            else if (Applies(rule, arrType) && (selectedRule == CustomFormatId ? MatchesUpgradeRejection(arrType, message)
+                : rule.Exact == message || rule.OlderExact == message || rule.Pattern?.IsMatch(message) == true)) return true;
         }
         return false;
     }
@@ -249,12 +247,35 @@ public static class ArrBlocklistRules
             && (rule.Option.id is "arr-rule:episodes-not-imported" or "arr-rule:movies-not-imported" or "arr-rule:tracks-not-imported")
             && rule.Exact == title && selected.Any(choice => choice == rule.Option.id || choice == title || choice == ExactPrefix + title));
 
+    // These are equivalent decisions across the verified Arr versions, not a fuzzy text replacement.
+    // Queue messages can outlive an Arr upgrade, so accepting both verified forms is safer than relying on a version probe.
+    private static string? EquivalentVideoSelection(string media, string? entry)
+    {
+        if (IsUpgradeRule("episode", entry) || IsUpgradeRule("movie", entry)) return CustomFormatId;
+        return entry switch
+        {
+            "Not an upgrade for existing episode file(s)" or "Not an upgrade for existing movie file(s)"
+                or "arr-rule:episode-quality-legacy" or "arr-rule:movie-quality-legacy"
+                or "arr-rule:episode-quality" or "arr-rule:movie-quality" => $"arr-rule:{media}-quality",
+            "Not a quality revision upgrade for existing episode file(s)" or "Not a quality revision upgrade for existing movie file(s)"
+                or "arr-rule:episode-revision" or "arr-rule:movie-revision" => $"arr-rule:{media}-revision",
+            _ => null
+        };
+    }
+
+    private static string? EquivalentSelection(string? arrType, string? entry)
+    {
+        if (MediaType(arrType) is not { } media) return null;
+        if (media == "episode" && entry == "arr-rule:episode-full-season-legacy") return "arr-rule:episode-full-season";
+        return EquivalentVideoSelection(media, entry);
+    }
+
     private static string Normalize(string? arrType, string entry)
     {
         if (string.IsNullOrEmpty(entry)) return entry;
-        if (MediaType(arrType) is { } media && IsUpgradeRule(media, entry)) return CustomFormatId;
-        // Never widen a specific legacy value into a dynamic template. Only a literal with identical behavior can migrate.
-        return Rules.FirstOrDefault(rule => Applies(rule, arrType) && rule.Exact == entry)?.Option.id
+        if (EquivalentSelection(arrType, entry) is { } equivalent) return equivalent;
+        // Preserve arbitrary exact values; only the explicitly verified equivalents above may broaden a known historical wording.
+        return Rules.FirstOrDefault(rule => Applies(rule, arrType) && (rule.Exact == entry || rule.OlderExact == entry))?.Option.id
             ?? (entry.StartsWith(RulePrefix, StringComparison.Ordinal) && !Rules.Any(rule => rule.Option.id == entry)
                 ? ExactPrefix + entry : entry);
     }

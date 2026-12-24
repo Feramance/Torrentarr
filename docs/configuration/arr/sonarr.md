@@ -51,7 +51,7 @@ RefreshDownloadsTimer = 1
 # Error messages to automatically blacklist
 ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "arr-rule:episode-quality-legacy",
+  "arr-rule:episode-quality",
   "arr-rule:custom-format-upgrade",
   "arr-rule:sample-indeterminate"
 ]
@@ -190,7 +190,7 @@ Tells Sonarr to update its download queue, ensuring it stays in sync with qBitto
 ```toml
 ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "arr-rule:episode-quality-legacy",
+  "arr-rule:episode-quality",
   "arr-rule:custom-format-upgrade",
   "arr-rule:sample-indeterminate"
 ]
@@ -205,7 +205,7 @@ When Sonarr encounters these error messages during import, Torrentarr will:
 
 **Common error codes to add:**
 
-- `"arr-rule:episode-quality-legacy"` – Prevents re-downloading lower quality
+- `"arr-rule:episode-quality"` – Prevents re-downloading lower quality
 - `"arr-rule:sample-indeterminate"` – Blocks sample/fake files
 - `"arr-rule:custom-format-upgrade"` – Rejects imports that are not a custom-format upgrade
 - `"This file is a Proper and ReEncodes are not configured as preferred"` – Blocks re-encodes
@@ -575,7 +575,7 @@ RssSyncTimer = 1
 RefreshDownloadsTimer = 1
 ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "arr-rule:episode-quality-legacy",
+  "arr-rule:episode-quality",
   "arr-rule:sample-indeterminate"
 ]
 
@@ -645,7 +645,7 @@ ImportMode = "Copy"  # Copy to preserve seeding for anime trackers
 RssSyncTimer = 1
 RefreshDownloadsTimer = 1
 ArrBlocklistSelectionsVersion = 1
-ArrErrorCodesToBlocklist = ["arr-rule:episode-quality-legacy"]
+ArrErrorCodesToBlocklist = ["arr-rule:episode-quality"]
 
 [Sonarr-Anime.EntrySearch]
 SearchMissing = true
