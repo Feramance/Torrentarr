@@ -53,5 +53,8 @@ public class ProcessStateManager
     public ArrProcessState? GetState(string instanceName) =>
         _states.TryGetValue(instanceName, out var s) ? s : null;
 
+    internal void RemoveIfCurrent(ArrProcessState state) =>
+        _states.TryRemove(new KeyValuePair<string, ArrProcessState>(state.Name, state));
+
     public ICollection<ArrProcessState> GetAll() => _states.Values;
 }

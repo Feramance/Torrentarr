@@ -57,7 +57,7 @@ internal sealed class SearchItemRest(IReadOnlyDictionary<string, long>? expiries
         var ids = decisions.Where(pair => pair.Entry?.CommandId != null).Select(pair => pair.Entry!.CommandId!.Value).ToArray();
         var server = ArrActivityTracking.ServerKey(arr);
         var operations = await db.ArrActivityOperations.AsNoTracking().Where(operation => operation.Instance == instance
-            && operation.Server == server && operation.Kind == "search" && operation.Outcome == "completed"
+            && operation.Server == server && operation.Type == arr.Type && operation.Kind == "search" && operation.Outcome == "completed"
             && ids.Contains(operation.CommandId)).ToDictionaryAsync(operation => operation.CommandId, ct);
         foreach (var (row, decision) in decisions)
         {
@@ -67,7 +67,7 @@ internal sealed class SearchItemRest(IReadOnlyDictionary<string, long>? expiries
                 || completed + ConfirmationSeconds > now.ToUnixTimeSeconds()
                 // Late collection cannot establish absence during a missed confirmation window.
                 || now.ToUnixTimeSeconds() - completed - ConfirmationSeconds > 15 * 60
-                || decision.Server != server || decision.CoveredIds is not { Length: > 0 }
+                || !SearchDecisionHistory.MatchesSource(decision, server, arr.Type) || !SearchDecisionHistory.HasCompleteCoverage(decision)
                 || ArrActivityCollector.FindSearchGrab(decision, history, now) != null
                 || decision.Item.Reason.Equals("Retry", StringComparison.OrdinalIgnoreCase)) continue;
             var expiry = completed + ConfirmationSeconds + arr.Search.UnsuccessfulSearchRestMinutes * 60L;

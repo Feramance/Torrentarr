@@ -200,6 +200,15 @@ public class MediaValidationServiceTests : IDisposable
         valid.Format.Should().Be("wav");
         valid.Duration.Should().Be(TimeSpan.FromSeconds(1));
         valid.Codec.Should().Be("pcm_s16le");
+        var again = await service.ValidateFileAsync(audio);
+        again.IsMediaFile.Should().BeTrue();
+        again.Format.Should().Be(valid.Format);
+        again.Duration.Should().Be(valid.Duration);
+        again.Codec.Should().Be(valid.Codec);
+        await File.WriteAllTextAsync(audio, "replaced with invalid audio");
+        var replaced = await service.ValidateFileAsync(audio);
+        replaced.IsValid.Should().BeFalse();
+        replaced.Failure!.Cause.Should().Be("media-rejected");
         var rejected = await service.ValidateFileAsync(corrupt);
         rejected.IsValid.Should().BeFalse();
         rejected.Failure!.Cause.Should().Be("media-rejected");

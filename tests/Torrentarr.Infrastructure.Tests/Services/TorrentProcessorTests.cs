@@ -1382,6 +1382,102 @@ public sealed class TorrentProcessorTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task MappedImportTracksAndValidatesLocalFilesAndAllowsReusedPathAfterReplacement(bool pruneBeforeReplacement, bool previousMoved)
+    {
+        const string instance = "qBit";
+        const string category = "radarr-hd";
+        using var directory = new DisposableDownloadDirectory();
+        var local = Path.Combine(directory.Path, "fixture.mkv");
+        var remoteRoot = "/torrentarr-remote-fixture-" + Guid.NewGuid().ToString("N");
+        var remote = remoteRoot + "/fixture.mkv";
+        await File.WriteAllTextAsync(local, "fixture");
+        var hashes = new[] { "mapped-first", "mapped-second" };
+        var torrents = hashes.Select(hash => new TorrentInfo
+        {
+            Hash = hash,
+            Category = category,
+            ContentPath = remote,
+            QBitInstanceName = instance
+        }).ToArray();
+        _db.TorrentLibrary.AddRange(hashes.Select(hash => new Torrentarr.Infrastructure.Database.Models.TorrentLibrary
+        {
+            Hash = hash,
+            Category = category,
+            QbitInstance = instance,
+            Imported = false
+        }));
+        await _db.SaveChangesAsync();
+        var config = new TorrentarrConfig();
+        config.TorrentClients[instance] = new()
+        {
+            Host = "fixture",
+            DownloadPath = remoteRoot,
+            Maintenance = { PathMappings = [new() { ClientPath = remoteRoot, LocalPath = directory.Path }] }
+        };
+        config.ArrInstances["Radarr-HD"] = new() { Category = category, Type = "radarr", Torrent = { AutoDelete = true } };
+        var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance);
+        RegisterTestClient(manager, instance, new StubQBittorrentClient(torrents));
+        var imports = new Mock<IArrImportService>();
+        imports.Setup(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.ContentPath == remote), category, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ImportResult { Success = true });
+        var media = new Mock<IMediaValidationService>(MockBehavior.Strict);
+        media.Setup(s => s.ValidateFileAsync(local, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new MediaValidationResult { IsValid = true, IsMediaFile = true });
+        var deletion = new Mock<ISafeDeletionService>(MockBehavior.Strict);
+        var tracker = new ImportPathTracker();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, manager, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), imports.Object,
+            pathTracker: tracker, mediaValidation: media.Object, safeDeletion: deletion.Object);
+        await processor.ImportTorrentAsync(hashes[0], instance);
+        tracker.IsPathAlreadyScanned(instance, local).Should().BeTrue();
+        tracker.IsPathAlreadyScanned(instance, remote).Should().BeFalse();
+        media.Verify(s => s.ValidateFileAsync(local, It.IsAny<CancellationToken>()), Times.Once);
+
+        // The same mapped path still belongs to another current torrent; avoid a duplicate scan.
+        await processor.ImportTorrentAsync(hashes[1], instance);
+        imports.Verify(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == hashes[1]), category,
+            It.IsAny<CancellationToken>()), Times.Never);
+
+        if (!pruneBeforeReplacement && !previousMoved)
+        {
+            RegisterTestClient(manager, instance, new StubQBittorrentClient(torrents[1]) { UnavailableHash = hashes[0] });
+            await processor.ImportTorrentAsync(hashes[1], instance);
+            imports.Verify(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == hashes[1]), category,
+                It.IsAny<CancellationToken>()), Times.Never);
+            tracker.IsHashAlreadyScanned(instance, hashes[0]).Should().BeTrue();
+        }
+        if (previousMoved)
+        {
+            File.Move(local, Path.Combine(directory.Path, "previous.mkv"));
+            torrents[0].ContentPath = remoteRoot + "/previous.mkv";
+            RegisterTestClient(manager, instance, new StubQBittorrentClient(torrents));
+        }
+        else RegisterTestClient(manager, instance, new StubQBittorrentClient(torrents[1]));
+        if (pruneBeforeReplacement)
+        {
+            File.Delete(local);
+            ClientDownloadPaths.PruneCache(config, tracker);
+            tracker.IsHashAlreadyScanned(instance, hashes[0]).Should().BeFalse();
+        }
+        else
+        {
+            // A has left the client, but disk replacement happens before any prune can observe a missing path.
+            tracker.IsHashAlreadyScanned(instance, hashes[0]).Should().BeTrue();
+        }
+        await File.WriteAllTextAsync(local, "replacement fixture");
+        await processor.ImportTorrentAsync(hashes[1], instance);
+        imports.Verify(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == hashes[1] && t.ContentPath == remote), category,
+            It.IsAny<CancellationToken>()), Times.Once);
+        media.Verify(s => s.ValidateFileAsync(local, It.IsAny<CancellationToken>()), Times.Exactly(2));
+        tracker.IsHashAlreadyScanned(instance, hashes[0]).Should().Be(previousMoved);
+        tracker.GetScannedHash(instance, local).Should().Be(hashes[1]);
+        deletion.VerifyNoOtherCalls();
+    }
+
     [Fact]
     public async Task ImportTorrentAsync_DirectoryContentPath_TriggersArrImport()
     {
@@ -2451,6 +2547,7 @@ public sealed class TorrentProcessorTests : IDisposable
     private sealed class StubQBittorrentClient : QBittorrentClient
     {
         private readonly List<TorrentInfo> _torrents;
+        public string? UnavailableHash { get; set; }
 
         public StubQBittorrentClient(params TorrentInfo[] torrents)
             : base("127.0.0.1", 1, "u", "p")
@@ -2465,6 +2562,8 @@ public sealed class TorrentProcessorTests : IDisposable
             => Task.FromResult(_torrents);
 
         public override Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
-            => Task.FromResult(_torrents.SingleOrDefault(torrent => torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)));
+            => string.Equals(UnavailableHash, hash, StringComparison.OrdinalIgnoreCase)
+                ? Task.FromException<TorrentInfo?>(new IOException("fixture read unavailable"))
+                : Task.FromResult(_torrents.SingleOrDefault(torrent => torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)));
     }
 }

@@ -1,5 +1,7 @@
 # Migration Guide
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 This guide helps you migrate from older versions of Torrentarr or similar tools to the latest version.
 
 ---
@@ -575,7 +577,7 @@ ps aux | grep torrentarr  # Native
 docker ps | grep torrentarr  # Docker
 
 # View logs
-tail -f ~/logs/Main.log  # Native
+tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log  # Native
 docker logs -f torrentarr  # Docker
 
 # Test API

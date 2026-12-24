@@ -569,6 +569,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         libraryEntry = await EnsureTorrentInDatabaseAsync(torrent, owner, cancellationToken);
 
         var contentPath = torrent.ContentPath;
+        string? localContentPath = null;
         if (!string.IsNullOrEmpty(contentPath))
         {
             if (_pathTracker?.IsHashAlreadyScanned(torrent.QBitInstanceName, torrent.Hash) == true)
@@ -576,16 +577,17 @@ public partial class TorrentProcessor : ITorrentProcessor
                 _logger.LogInformation("Skipping import — hash already sent to scan: {Hash}", hash);
                 return;
             }
-            var localContentPath = LocalImportContentPath(torrent);
+            localContentPath = LocalImportContentPath(torrent);
             if (localContentPath == null || !File.Exists(localContentPath) && !Directory.Exists(localContentPath))
             {
                 _logger.LogWarning("Missing torrent file for import: {Path} ({Hash})", contentPath, hash);
                 _cache.AddToIgnoreCache(torrent.QBitInstanceName, hash, TimeSpan.FromSeconds(_config.Settings.IgnoreTorrentsYoungerThan));
                 return;
             }
-            if (_pathTracker?.IsPathAlreadyScanned(torrent.QBitInstanceName, contentPath) == true)
+            localContentPath = Path.GetFullPath(localContentPath);
+            if (await HasActiveImportPathClaimAsync(client, torrent, localContentPath, cancellationToken))
             {
-                _logger.LogInformation("Skipping import — path already sent to scan: {Path}", contentPath);
+                _logger.LogInformation("Skipping import — path already sent to scan: {Path}", localContentPath);
                 return;
             }
         }
@@ -602,13 +604,13 @@ public partial class TorrentProcessor : ITorrentProcessor
             _logger.LogInformation("Successfully triggered import for torrent {Hash}: {Message}",
                 hash, result.Message);
 
-            if (!string.IsNullOrEmpty(contentPath))
-                _pathTracker?.MarkScanned(torrent.QBitInstanceName, contentPath, hash, submittedAt);
+            if (localContentPath != null)
+                _pathTracker?.MarkScanned(torrent.QBitInstanceName, localContentPath, hash, submittedAt);
 
             var arrCfg = _config.ArrInstances.Values.FirstOrDefault(i =>
                 i.Category.Equals(libraryEntry.Category, StringComparison.OrdinalIgnoreCase));
-            if (arrCfg?.Torrent.AutoDelete == true && !string.IsNullOrEmpty(contentPath))
-                await RunPostImportAutoDeleteCleanupAsync(torrent, arrCfg, contentPath, cancellationToken);
+            if (arrCfg?.Torrent.AutoDelete == true && localContentPath != null)
+                await RunPostImportAutoDeleteCleanupAsync(torrent, arrCfg, localContentPath, cancellationToken);
         }
         else if (result.Deferred)
         {
@@ -619,6 +621,39 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             _logger.LogWarning("Failed to trigger import for torrent {Hash}: {Message}",
                 hash, result.Message);
+        }
+    }
+
+    private async Task<bool> HasActiveImportPathClaimAsync(ITorrentClient client, TorrentInfo torrent, string localPath, CancellationToken ct)
+    {
+        if (_pathTracker == null || !_pathTracker.IsPathAlreadyScanned(torrent.ClientInstanceId, localPath)) return false;
+        var scannedHash = _pathTracker.GetScannedHash(torrent.ClientInstanceId, localPath);
+        if (string.IsNullOrWhiteSpace(scannedHash) || scannedHash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)) return true;
+        try
+        {
+            // A path may be replaced before filesystem pruning ever observes its absence.
+            // Keep duplicate protection when the previous torrent still references that path,
+            // or when the client's current inventory cannot be verified.
+            var previous = await client.GetTorrentAsync(scannedHash, ct);
+            if (!_config.IsOperationCurrent() || !ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)) return true;
+            if (previous == null)
+            {
+                _pathTracker.InvalidateTorrent(torrent.ClientInstanceId, scannedHash);
+                return _pathTracker.IsPathAlreadyScanned(torrent.ClientInstanceId, localPath);
+            }
+            if (!previous.Hash.Equals(scannedHash, StringComparison.OrdinalIgnoreCase)) return true;
+            previous.ClientInstanceId = torrent.ClientInstanceId;
+            var previousPath = LocalImportContentPath(previous);
+            if (string.IsNullOrWhiteSpace(previousPath) || string.Equals(Path.GetFullPath(previousPath), localPath,
+                    OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) return true;
+            // Do not release a newer claim that appeared during the read.
+            return !string.Equals(_pathTracker.GetScannedHash(torrent.ClientInstanceId, localPath), scannedHash, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Previous import path claim could not be verified for {Hash}; keeping duplicate protection", torrent.Hash);
+            return true;
         }
     }
 

@@ -2,9 +2,12 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Interfaces;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Services;
@@ -103,6 +106,35 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task ClientRenameMovesTransferHistoryOnlyForSameEndpoint(bool changeEndpoint, bool interruptPublication)
+    {
+        if (changeEndpoint) _after.QBitInstances["qBit-after"].Host = "replacement";
+        _db.TransferSamples.AddRange(
+            new TransferSample { ClientInstance = "qBit-before", EndpointBinding = TransferHistoryApi.EndpointBinding(_before.GetTorrentClient("qBit-before")!), Minute = 60, DownloadRate = 10, UploadRate = 20 },
+            new TransferSample { ClientInstance = "other", Minute = 60, DownloadRate = 30, UploadRate = 40 });
+        await _db.SaveChangesAsync();
+        if (interruptPublication)
+        {
+            Func<Task> save = () => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db,
+                publish: () => throw new IOException("publication interrupted"));
+            await save.Should().ThrowAsync<IOException>();
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+        }
+        else await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+        var rows = await _db.TransferSamples.AsNoTracking().ToListAsync();
+        var moved = rows.Single(row => row.ClientInstance != "other");
+        moved.ClientInstance.Should().Be(changeEndpoint ? "qBit-before" : "qBit-after");
+        moved.Minute.Should().Be(60);
+        moved.EndpointBinding.Should().Be(TransferHistoryApi.EndpointBinding(_before.GetTorrentClient("qBit-before")!));
+        moved.DownloadRate.Should().Be(10);
+        moved.UploadRate.Should().Be(20);
+        rows.Single(row => row.ClientInstance == "other").DownloadRate.Should().Be(30);
+    }
+
     [Fact]
     public async Task RenamePreservesRecoveryProtectionAndRecycleEvidence()
     {
@@ -161,6 +193,37 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         var renamedRetries = await _db.SonarrSearchRetries.AsNoTracking().ToListAsync();
         renamedRetries.Should().OnlyContain(retry => retry.ArrInstance == "Radarr-after");
         renamedRetries.Select(retry => retry.ActionId).Should().BeEquivalentTo(new[] { "", "first", "second" });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ArrRenameRetainsActivityAndReconcilesPendingHistoryWithoutRelabelingOriginalLog(bool replacement)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var minute = now.ToUnixTimeSeconds() / 60;
+        var old = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture", Managed = true };
+        var target = new ArrInstanceConfig { Type = "radarr", URI = replacement ? "http://replacement" : old.URI, Managed = true };
+        _before.ArrInstances["Radarr-before"] = old;
+        _after.ArrInstances["Radarr-after"] = target;
+        var renames = new JObject { ["Radarr-before"] = "Radarr-after" };
+        var server = ArrActivityTracking.ServerKey(old);
+        _db.ArrActivitySamples.Add(new() { Instance = "Radarr-before", Server = server, Type = "radarr", Minute = minute - 1, QueueDepth = 3 });
+        _db.WorkerHistory.Add(new() { Instance = "Radarr-before", Timestamp = now.AddMinutes(-5), Outcome = "submitted", Type = "search", Server = server, ArrType = old.Type, CommandId = 42 });
+        _db.ArrActivityOperations.Add(new() { Instance = "Radarr-before", Type = "radarr", Kind = "search", Server = server, CommandId = 42, SubmittedAt = now.AddMinutes(-5).ToUnixTimeSeconds() });
+        await _db.SaveChangesAsync();
+        await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+        var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite($"Data Source={DbPath};Pooling=False"));
+        using var provider = services.BuildServiceProvider();
+        var collector = new ArrActivityCollector(provider.GetRequiredService<IServiceScopeFactory>(), provider, _after, NullLogger<ArrActivityCollector>.Instance);
+        await collector.CollectAsync(now, new Dictionary<string, ProcessStatus>(), (_, _, _) => Task.FromResult(JArray.Parse("""[{"id":42,"status":"completed","result":"successful"}]""")));
+        var previous = await _db.ArrActivitySamples.AsNoTracking().SingleAsync(s => s.Minute == minute - 1);
+        previous.Instance.Should().Be(replacement ? "Radarr-before" : "Radarr-after");
+        previous.Server.Should().Be(server);
+        var history = await _db.WorkerHistory.AsNoTracking().SingleAsync();
+        history.Instance.Should().Be("Radarr-before");
+        history.Outcome.Should().Be(replacement ? "submitted" : "completed");
+        history.LogStream.Should().Contain("Radarr-before");
     }
 
     [Fact]

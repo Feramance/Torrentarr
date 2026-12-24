@@ -77,37 +77,33 @@ public static class ArrCatalogEndpoints
             var skip = Pagination.Offset(currentPage, currentPageSize);
 
             var query = db.Series.Where(s => keys.Contains(s.ArrInstance));
-
+            var episodeQuery = db.Episodes.Where(e => keys.Contains(e.ArrInstance));
             var reasonFilter = string.IsNullOrWhiteSpace(reason) || reason.Equals("all", StringComparison.OrdinalIgnoreCase)
                 ? null
                 : reason.Trim();
-            if (missing == 1 || reasonFilter is not null)
+            if (missing == 1)
+                episodeQuery = episodeQuery.Where(e => e.EpisodeFileId == null || e.EpisodeFileId == 0);
+            if (reasonFilter is not null)
             {
-                var episodeQuery = db.Episodes.Where(e => keys.Contains(e.ArrInstance));
-                if (missing == 1)
-                    episodeQuery = episodeQuery.Where(e => e.EpisodeFileId == null || e.EpisodeFileId == 0);
-                if (reasonFilter is not null)
-                {
-                    if (reasonFilter.Equals("Not being searched", StringComparison.OrdinalIgnoreCase))
-                        episodeQuery = episodeQuery.Where(e => e.Reason == null || e.Reason == "Not being searched");
-                    else
-                        episodeQuery = episodeQuery.Where(e => e.Reason == reasonFilter);
-                }
-                var seriesIdsWithMatchingEpisodes = await episodeQuery
-                    .Select(e => e.SeriesId)
-                    .Distinct()
-                    .ToListAsync();
-                query = query.Where(s => seriesIdsWithMatchingEpisodes.Contains(s.EntryId));
+                if (reasonFilter.Equals("Not being searched", StringComparison.OrdinalIgnoreCase))
+                    episodeQuery = episodeQuery.Where(e => e.Reason == null || e.Reason == "Not being searched");
+                else
+                    episodeQuery = episodeQuery.Where(e => e.Reason == reasonFilter);
             }
+            if (missing == 1 || reasonFilter is not null)
+                query = query.Where(s => episodeQuery.Select(e => e.SeriesId).Contains(s.EntryId));
 
-            if (!string.IsNullOrEmpty(q))
-                query = query.Where(s => s.Title != null && s.Title.Contains(q));
+            var search = CatalogTitleSearch.Prepare(db, q);
+            if (search is not null)
+                query = query.Where(s => CatalogTitleSearch.Matches(s.Title, search)
+                    || episodeQuery.Where(e => CatalogTitleSearch.Matches(e.Title, search)).Select(e => e.SeriesId).Contains(s.EntryId));
 
             var total = await query.CountAsync();
             var (episodeRollups, _) = await rollups.GetSonarrRollupsAsync(keys);
 
             var seriesPage = await query
                 .OrderBy(s => s.Title)
+                .ThenBy(s => s.EntryId)
                 .Skip(skip)
                 .Take(currentPageSize)
                 .Select(s => new { s.EntryId, s.Title, s.Monitored, s.QualityProfileId, s.QualityProfileName, s.MinCustomFormatScore })
@@ -212,8 +208,9 @@ public static class ArrCatalogEndpoints
             var skip = Pagination.Offset(currentPage, currentPageSize);
 
             var query = db.Movies.Where(m => keys.Contains(m.ArrInstance));
-            if (!string.IsNullOrEmpty(q))
-                query = query.Where(m => m.Title.Contains(q));
+            var search = CatalogTitleSearch.Prepare(db, q);
+            if (search is not null)
+                query = query.Where(m => CatalogTitleSearch.Matches(m.Title, search));
             if (year_min.HasValue)
                 query = query.Where(m => m.Year >= year_min.Value);
             if (year_max.HasValue)
@@ -315,8 +312,9 @@ public static class ArrCatalogEndpoints
             var query = scopedArtists.Where(a => authoritativeIds.Contains(a.EntryId))
                 .Select(a => new { a.ArrId, a.Title, a.Monitored, a.QualityProfileName, a.Searched })
                 .Concat(sparseArtists);
-            if (!string.IsNullOrWhiteSpace(q))
-                query = query.Where(a => a.Title != null && a.Title.Contains(q));
+            var search = CatalogTitleSearch.Prepare(db, q);
+            if (search is not null)
+                query = query.Where(a => CatalogTitleSearch.Matches(a.Title, search));
             if (monitored.HasValue)
                 query = query.Where(a => a.Monitored == monitored.Value);
             if (missingOnly || reasonFilter is not null)
@@ -442,14 +440,9 @@ public static class ArrCatalogEndpoints
                 .FirstOrDefaultAsync();
             if (artist is null)
             {
-                var lidarr = cfg.ArrInstances.Where(kvp =>
-                    string.Equals(kvp.Value.Type, "lidarr", StringComparison.OrdinalIgnoreCase)
-                    && (string.Equals(kvp.Key, category, StringComparison.OrdinalIgnoreCase)
-                        || CategoryPathHelper.CategoryEquals(kvp.Value.Category, category)))
-                    .ToDictionary();
-                if (lidarr.Count == 0)
+                var lidarr = ArrCatalogIdentity.ResolveInstance(cfg.ArrInstances, category);
+                if (lidarr.Key == null || !string.Equals(lidarr.Value.Type, "lidarr", StringComparison.OrdinalIgnoreCase))
                     return Results.NotFound(new { error = "Artist not found" });
-                keys = ArrCatalogIdentity.QueryKeys(lidarr, category);
             }
 
             var albums = await db.Albums
@@ -566,8 +559,9 @@ public static class ArrCatalogEndpoints
 
             var query = db.Authors.Where(a => keys.Contains(a.ArrInstance));
             var authorTotal = await query.CountAsync();
-            if (!string.IsNullOrWhiteSpace(q))
-                query = query.Where(a => a.Title != null && a.Title.Contains(q));
+            var search = CatalogTitleSearch.Prepare(db, q);
+            if (search is not null)
+                query = query.Where(a => CatalogTitleSearch.Matches(a.Title, search));
             if (monitored.HasValue)
                 query = query.Where(a => a.Monitored == monitored.Value);
 
@@ -771,14 +765,11 @@ public static class ArrCatalogEndpoints
             HttpContext httpContext,
             IHttpClientFactory httpClientFactory) =>
         {
-            var instance = cfg.ArrInstances
-                .FirstOrDefault(kvp =>
-                    string.Equals(kvp.Key, category, StringComparison.OrdinalIgnoreCase)
-                    || CategoryPathHelper.CategoryEquals(kvp.Value.Category, category));
+            var instance = ArrCatalogIdentity.ResolveInstance(cfg.ArrInstances, category);
             if (string.IsNullOrEmpty(instance.Key) || string.IsNullOrWhiteSpace(instance.Value.URI))
                 return Results.NotFound(new { error = "Unknown section" });
 
-            var keys = ArrCatalogIdentity.QueryKeys(instance);
+            var keys = ArrCatalogIdentity.QueryKeys(cfg, instance.Key);
             var baseUri = instance.Value.URI.TrimEnd('/');
             var arrId = await ResolveOpenArrIdAsync(kind, keys, entryId, db);
             if (arrId is null)

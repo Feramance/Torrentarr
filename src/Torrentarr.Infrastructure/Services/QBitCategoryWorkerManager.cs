@@ -116,6 +116,7 @@ public class QBitCategoryWorkerManager : BackgroundService
 
     public async Task SyncWorkersWithConfigAsync()
     {
+        using var configuration = _config.BeginOperation();
         foreach (var (category, worker) in _workers.ToArray())
             if (worker.Task.IsCompleted && _workers.TryRemove(new KeyValuePair<string, (Task Task, CancellationTokenSource Cts)>(category, worker)))
                 worker.Cts.Dispose();
@@ -145,6 +146,10 @@ public class QBitCategoryWorkerManager : BackgroundService
             if (!desired.Contains(category))
                 await StopCategoryAsync(category);
         }
+        if (!_config.IsOperationCurrent()) return;
+        foreach (var state in _stateManager.GetAll())
+            if (state.Kind == "category" && !desired.Contains(state.Category) && !_workers.ContainsKey(state.Category))
+                _stateManager.RemoveIfCurrent(state);
     }
 
     private void StartCategoryWorker(string category, CancellationToken appStopping)

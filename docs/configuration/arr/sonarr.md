@@ -693,7 +693,7 @@ RemoveTorrent = 4  # Remove only when both ratio AND time met
 2. ✅ Check `Managed = true` in config
 3. ✅ Ensure Sonarr's qBittorrent download client is tagging torrents
 4. ✅ Enable debug logging: `ConsoleLevel = "DEBUG"` in `[Settings]`
-5. ✅ Check category-specific log: `~/logs/Sonarr-TV.log`
+5. ✅ Check category-specific log: `logs/worker-Sonarr-TV-YYYYMMDD.log`
 
 ---
 

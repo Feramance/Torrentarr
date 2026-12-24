@@ -48,6 +48,8 @@ public class TorrentarrDbContext : DbContext
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
+        modelBuilder.HasDbFunction(typeof(CatalogTitleSearch).GetMethod(nameof(CatalogTitleSearch.Matches))!)
+            .HasName(CatalogTitleSearch.FunctionName);
         modelBuilder.Entity<WorkerHistoryEvent>().Property(e => e.Timestamp).HasConversion<long>();
         modelBuilder.Entity<WorkerHistoryEvent>().Property(e => e.CompletedAt).HasConversion<long>();
         modelBuilder.Entity<WorkerHistoryEvent>().HasIndex(e => new { e.Instance, e.Id }).HasDatabaseName("IX_history_instance");
@@ -57,16 +59,16 @@ public class TorrentarrDbContext : DbContext
         modelBuilder.Entity<TorrentTimer>().HasKey(t => new { t.Client, t.Hash, t.AddedOn, t.Kind });
         modelBuilder.Entity<RetirementUploadObservation>().HasKey(o => new { o.Client, o.Hash });
         modelBuilder.Entity<IssueAlertEvent>().HasIndex(e => new { e.IssueId, e.OpenedAt, e.State }).IsUnique();
-        modelBuilder.Entity<ArrActivitySample>().HasKey(s => new { s.Instance, s.Minute });
+        modelBuilder.Entity<ArrActivitySample>().HasKey(s => new { s.Instance, s.Server, s.Type, s.Minute });
         modelBuilder.Entity<SearchDecision>().HasKey(s => new { s.Instance, s.Key });
         modelBuilder.Entity<ArrActivitySample>().HasIndex(s => s.Minute);
-        modelBuilder.Entity<ArrActivityOperation>().HasKey(s => new { s.Instance, s.Server, s.CommandId });
-        modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.Server, s.EvidenceId }).IsUnique();
+        modelBuilder.Entity<ArrActivityOperation>().HasKey(s => new { s.Instance, s.Server, s.Type, s.CommandId });
+        modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.Server, s.Type, s.EvidenceId }).IsUnique();
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => s.SubmittedAt);
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => s.ConfirmedAt);
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.DownloadId });
         modelBuilder.Entity<ArrActivityOperation>().HasIndex(s => new { s.Instance, s.Outcome });
-        modelBuilder.Entity<TransferSample>().HasKey(s => new { s.ClientInstance, s.Minute });
+        modelBuilder.Entity<TransferSample>().HasKey(s => new { s.ClientInstance, s.EndpointBinding, s.Minute });
         modelBuilder.Entity<TransferSample>().HasIndex(s => s.Minute);
         modelBuilder.Entity<OperationalIssue>().Property(i => i.ArrInstance).UseCollation("NOCASE");
         modelBuilder.Entity<OperationalIssue>().Property(i => i.ClientInstance).UseCollation("NOCASE");

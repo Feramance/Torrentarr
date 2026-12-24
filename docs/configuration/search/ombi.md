@@ -1,5 +1,7 @@
 # Ombi Integration
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../../troubleshooting/debug-logging.md).
+
 !!! tip "Requestrr Integration"
     Want Discord-based requests? Configure Requestrr to use Ombi as its backend,
     then Torrentarr will automatically process those requests.
@@ -171,7 +173,7 @@ Check logs for Ombi activity:
 docker logs -f torrentarr 2>&1 | grep -i ombi
 
 # Native
-tail -f ~/logs/Radarr-Movies.log | grep -i ombi
+tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i ombi
 ```
 
 Expected log entries:
@@ -314,7 +316,7 @@ ApprovedOnly = true
    ```
 5. ✅ Check Torrentarr logs for Ombi errors:
    ```bash
-   tail -f ~/logs/Radarr-Movies.log | grep -i ombi
+   tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i ombi
    ```
 6. ✅ Verify content is **approved** in Ombi (if `ApprovedOnly = true`)
 
@@ -387,7 +389,7 @@ ApprovedOnly = true
 4. ✅ Check Radarr/Sonarr has the content as "Monitored"
 5. ✅ Review Torrentarr search logs:
    ```bash
-   tail -f ~/logs/Radarr-Movies.log | grep -i "search\|ombi"
+   tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i "search\|ombi"
    ```
 
 ---

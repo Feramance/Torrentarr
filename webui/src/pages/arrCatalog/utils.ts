@@ -59,9 +59,9 @@ export function categoryForInstanceLabel(
   instances: ArrInfo[],
   label: string,
 ): string {
-  const inst = instances.find(
-    (i) => (i.name || i.category) === label || i.category === label,
-  );
+  const inst =
+    instances.find((i) => i.name === label) ||
+    instances.find((i) => i.category === label);
   return (
     inst?.name ||
     inst?.category ||

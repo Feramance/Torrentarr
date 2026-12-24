@@ -1,5 +1,7 @@
 # Common Issues & Solutions
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](debug-logging.md).
+
 This page covers the most frequently encountered issues with Torrentarr and their solutions.
 
 ---
@@ -277,7 +279,7 @@ The #1 reason Torrentarr doesn't process torrents is **mismatched categories**.
 
 4. **Check logs for stall detection:**
    ```bash
-   tail -f ~/logs/Radarr-Movies.log | grep -i stall
+   tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i stall
    ```
 
 ---
@@ -302,7 +304,7 @@ The #1 reason Torrentarr doesn't process torrents is **mismatched categories**.
 
 2. **Check search loop startup in logs:**
    ```bash
-   grep "Search loop starting\|Search loop initialized" ~/logs/Radarr-Movies.log
+   grep "Search loop starting\|Search loop initialized" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 
    You should see:
@@ -313,7 +315,7 @@ The #1 reason Torrentarr doesn't process torrents is **mismatched categories**.
 
 3. **If search loop crashes or exits unexpectedly:**
    ```bash
-   grep "Search loop crashed\|Search loop terminated" ~/logs/Radarr-Movies.log
+   grep "Search loop crashed\|Search loop terminated" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 
    If you see "Search loop crashed", check the full traceback above that line.
@@ -524,7 +526,7 @@ DownloadPath = "/downloads"
    - Torrentarr triggers instant imports automatically
    - Check logs for import triggers:
      ```bash
-     tail -f ~/logs/Main.log | grep -i import
+     tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log | grep -i import
      ```
 
 5. **Manual import test in Arr:**
@@ -807,7 +809,7 @@ Limit = '10G'
    docker logs torrentarr
 
    # Native
-   tail -f ~/logs/Main.log
+   tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log
    ```
 
 ---
@@ -826,7 +828,7 @@ Limit = '10G'
 
 2. **Check log directory:**
    - **Docker:** `/config/logs/`
-   - **Native:** `~/logs/`
+   - **Native:** the resolved configuration data directory’s `logs/` subdirectory
    - Verify directory exists and is writable
 
 3. **Check permissions:**
@@ -865,9 +867,9 @@ If your issue isn't covered here:
 ```
 
 2. **Collect relevant logs:**
-   - `Main.log` – Core Torrentarr operations
-   - `Radarr-Movies.log` – Arr-specific processing
-   - `WebUI.log` – WebUI-related issues
+   - `torrentarr-YYYYMMDD.log` – Core Torrentarr operations
+   - `worker-Radarr-Movies-YYYYMMDD.log` – Arr-specific processing
+   - `webui-YYYYMMDD.log` – WebUI-related issues
 
 3. **Check FAQ:** [Frequently Asked Questions](../faq.md)
 

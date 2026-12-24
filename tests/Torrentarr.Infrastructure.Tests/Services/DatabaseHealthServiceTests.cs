@@ -499,6 +499,35 @@ public sealed class DatabaseHealthServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task PeriodicMaintenanceResolvesPersistedBacklogAfterRestartAndVerifiedRecovery()
+    {
+        var db = new Mock<IDatabaseHealthService>();
+        var backlog = new DatabaseWalSample(0, 100, 25, PeriodicWalCheckpointService.WalWarningBytes + 1);
+        var recovered = new DatabaseWalSample(0, 100, 100, PeriodicWalCheckpointService.WalWarningBytes + 1);
+        db.SetupSequence(service => service.SampleWalAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(backlog).ReturnsAsync(backlog).ReturnsAsync(backlog)
+            .ReturnsAsync((DatabaseWalSample?)null).ReturnsAsync(recovered).ReturnsAsync(recovered);
+        db.Setup(service => service.CheckHealthAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new DatabaseHealthResult { IsHealthy = true });
+        await using var provider = new ServiceCollection().AddSingleton(db.Object).BuildServiceProvider();
+        var issues = new Mock<IOperationalIssueReporter>();
+        var scopes = provider.GetRequiredService<IServiceScopeFactory>();
+        var now = DateTimeOffset.UtcNow;
+        using (var original = new PeriodicWalCheckpointService(NullLogger<PeriodicWalCheckpointService>.Instance, scopes, issues.Object))
+        {
+            for (var i = 0; i < 3; i++)
+                await original.SampleAsync(now.AddMinutes(i * 5), default);
+        }
+        issues.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "database.wal-backlog"), It.IsAny<CancellationToken>()), Times.Once);
+        using var restarted = new PeriodicWalCheckpointService(NullLogger<PeriodicWalCheckpointService>.Instance, scopes, issues.Object);
+        await restarted.SampleAsync(now.AddMinutes(15), default);
+        issues.Verify(r => r.ResolveAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()), Times.Never);
+        await restarted.SampleAsync(now.AddMinutes(20), default);
+        await restarted.SampleAsync(now.AddMinutes(25), default);
+        issues.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == "database.wal-backlog"), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
     public void DatabaseRestartRequiresAContinuousErrorWindow()
     {
         var clock = new RestartClock();

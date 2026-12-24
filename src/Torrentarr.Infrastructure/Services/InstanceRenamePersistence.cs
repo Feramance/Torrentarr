@@ -98,6 +98,26 @@ public static class InstanceRenamePersistence
                     state.Add(new(table, column, rename.Name, destination,
                         await RowsAsync(connection, transaction, table, column, rename.Name, ct)));
                 }
+                if (client == null)
+                {
+                    var originalArr = current.ArrInstances[rename.Name];
+                    var renamedArr = updated.ArrInstances[destination];
+                    if (!string.IsNullOrWhiteSpace(originalArr.URI)
+                        && string.Equals(originalArr.Type, renamedArr.Type, StringComparison.OrdinalIgnoreCase)
+                        && ArrActivityTracking.ServerKey(originalArr) == ArrActivityTracking.ServerKey(renamedArr))
+                    {
+                        if (await TableExistsAsync(connection, transaction, "torrentarr_arr_samples", ct))
+                        {
+                            if ((await RowsAsync(connection, transaction, "torrentarr_arr_samples", "Instance", destination, ct)).Count != 0)
+                                throw new ArgumentException("Activity history already exists for the renamed integration.");
+                            state.Add(new("torrentarr_arr_samples", "Instance", rename.Name, destination,
+                                await RowsAsync(connection, transaction, "torrentarr_arr_samples", "Instance", rename.Name, ct)));
+                        }
+                        if (await TableExistsAsync(connection, transaction, "torrentarr_worker_history", ct))
+                            state.Add(new("torrentarr_worker_history", "ReconciliationInstance", rename.Name, destination,
+                                await HistoryReconciliationRowsAsync(connection, transaction, rename.Name, ArrActivityTracking.ServerKey(originalArr), originalArr.Type, ct)));
+                    }
+                }
                 if (client == null && await TableExistsAsync(connection, transaction, "torrentarr_maintenance_state", ct))
                 {
                     if ((await StateRowsAsync(connection, transaction, destination, ct, "search-rest:")).Count > 0)
@@ -133,6 +153,14 @@ public static class InstanceRenamePersistence
                 if (client != null)
                 {
                     var renamedClient = updated.GetTorrentClient(destination)!;
+                    var sameEndpoint = client.Host == renamedClient.Host && client.Port == renamedClient.Port && client.Type == renamedClient.Type;
+                    if (sameEndpoint && await TableExistsAsync(connection, transaction, "torrentarr_transfer_samples", ct))
+                    {
+                        if ((await RowsAsync(connection, transaction, "torrentarr_transfer_samples", "ClientInstance", destination, ct)).Count != 0)
+                            throw new ArgumentException("Transfer history already exists for the renamed client.");
+                        state.Add(new("torrentarr_transfer_samples", "ClientInstance", rename.Name, destination,
+                            await RowsAsync(connection, transaction, "torrentarr_transfer_samples", "ClientInstance", rename.Name, ct)));
+                    }
                     if (await TableExistsAsync(connection, transaction, "torrentarr_timers", ct))
                     {
                         var sourceKey = rename.Name.ToUpperInvariant();
@@ -140,7 +168,7 @@ public static class InstanceRenamePersistence
                         if ((await RowsAsync(connection, transaction, "torrentarr_timers", "Client", destinationKey, ct)).Count != 0)
                             throw new ArgumentException("Timer state already exists for the renamed client.");
                         // Timers are evidence from the original endpoint, not merely the section name.
-                        if (client.Host == renamedClient.Host && client.Port == renamedClient.Port && client.Type == renamedClient.Type)
+                        if (sameEndpoint)
                             state.Add(new("torrentarr_timers", "Client", sourceKey, destinationKey,
                                 await RowsAsync(connection, transaction, "torrentarr_timers", "Client", sourceKey, ct)));
                     }
@@ -257,6 +285,22 @@ public static class InstanceRenamePersistence
         command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=$name";
         Add(command, "$name", table);
         return Convert.ToInt64(await command.ExecuteScalarAsync(ct)) != 0;
+    }
+
+    private static async Task<List<long>> HistoryReconciliationRowsAsync(DbConnection connection, DbTransaction transaction,
+        string instance, string server, string arrType, CancellationToken ct)
+    {
+        await using var command = connection.CreateCommand(); command.Transaction = transaction;
+        command.CommandText = """
+            SELECT rowid FROM torrentarr_worker_history
+            WHERE COALESCE(ReconciliationInstance, Instance) = $instance COLLATE NOCASE
+              AND Server = $server AND ArrType = $arrType AND Outcome = 'submitted' AND CommandId IS NOT NULL
+            """;
+        Add(command, "$instance", instance); Add(command, "$server", server); Add(command, "$arrType", arrType);
+        var rows = new List<long>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) rows.Add(reader.GetInt64(0));
+        return rows;
     }
 
     private static async Task<List<long>> RowsAsync(DbConnection connection, DbTransaction transaction,
@@ -384,10 +428,27 @@ public static class InstanceRenamePersistence
                 }
                 continue;
             }
+            if (move.Table == "torrentarr_worker_history" && move.Column == "ReconciliationInstance")
+            {
+                foreach (var row in move.Rows)
+                {
+                    await using var command = connection.CreateCommand(); command.Transaction = transaction;
+                    command.CommandText = """
+                        UPDATE torrentarr_worker_history SET ReconciliationInstance = $destination
+                        WHERE rowid = $row AND (COALESCE(ReconciliationInstance, Instance) = $source COLLATE NOCASE
+                            OR ReconciliationInstance = $destination COLLATE NOCASE)
+                        """;
+                    Add(command, "$source", move.Source); Add(command, "$destination", move.Destination); Add(command, "$row", row);
+                    if (await command.ExecuteNonQueryAsync(ct) != 1)
+                        throw new InvalidOperationException("Stored history changed during rename recovery.");
+                }
+                continue;
+            }
             if (!(ArrStateColumns.Contains((move.Table, move.Column))
                 || move.Column == "qbitinstance" && move.Table == "torrentlibrary"
+                || move.Column == "Instance" && move.Table == "torrentarr_arr_samples"
                 || move.Column == "Client" && move.Table == "torrentarr_timers"
-                || move.Column == "ClientInstance" && move.Table == "torrentarr_operational_issues"))
+                || move.Column == "ClientInstance" && move.Table is "torrentarr_operational_issues" or "torrentarr_transfer_samples"))
                 throw new InvalidOperationException("Invalid rename recovery table.");
             foreach (var row in move.Rows)
             {

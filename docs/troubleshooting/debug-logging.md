@@ -75,7 +75,7 @@ colors. The message and context are the same.
 
 Files append across restarts and rotate at local midnight or at 128 MiB.
 Each stream retains up to eight files and at most seven days of history; a single
-event can cross the size limit before rotation. `Settings.Logging = false`
+event can cross the size limit before rotation. On log activity, the Host or standalone WebUI checks idle dated streams hourly so renamed or removed workers’ expired logs are also retired. `Settings.Logging = false`
 stops new file writes at startup and on configuration reload. Console/Docker
 output continues, and existing log files remain available in the Logs view.
 

@@ -54,6 +54,7 @@ import {
 import {
   filterSeriesEntriesForMissing,
   filterSeriesEntryByReason,
+  seriesEntryMatchesSearch,
 } from "./sonarrCatalogModes";
 import {
   categoryForInstanceLabel,
@@ -174,10 +175,8 @@ function summarizeGroupEpisodes(
 /**
  * Sonarr-specific instance pipeline.
  *
- * Mirrors the legacy fetch loop: paginated by series (not episode), uses
- * `arraysEqual` for page diffs (the rows are deeply nested seasons → episodes that
- * `useDataSync` cannot hash without exploding payloads).  Filters live client-side
- * over cached pages.
+ * Paginates by series (not episode) and uses `arraysEqual` for deeply nested
+ * season and episode page diffs. Filters live client-side over cached pages.
  */
 function useSonarrInstancePipeline(
   params: ArrCatalogInstancePipelineParams<SonarrFilters>,
@@ -471,12 +470,9 @@ function useSonarrInstancePipeline(
         const f = filterSeriesEntryByReason(entry, filters.reasonFilter);
         if (f) withReason.push(f);
       }
-      const q = (globalSearchRef.current || "").trim().toLowerCase();
-      if (!q) return withReason;
-      return withReason.filter((e) => {
-        const t = (e.series?.["title"] as string | undefined) || "";
-        return t.toLowerCase().includes(q);
-      });
+      return withReason.filter((e) =>
+        seriesEntryMatchesSearch(e, globalSearchRef.current || ""),
+      );
     });
     return pageSeries.map(
       (e) => seriesEntryToGroup(e, instanceLabel) as SonarrSeriesGroupRow,
@@ -665,16 +661,6 @@ export const SONARR_DEFINITION: ArrCatalogDefinition<
       if (!hasSearch && !hasReason && !hasMissing) return rows;
       const result: SonarrSeriesGroupRow[] = [];
       for (const group of rows) {
-        if (hasSearch) {
-          const matchesSeries = group.series.toLowerCase().includes(q);
-          const matchesInstance = group.instance.toLowerCase().includes(q);
-          if (!matchesSeries && !matchesInstance) {
-            const matchesEp = group.episodes.some((ep) =>
-              ep.title.toLowerCase().includes(q),
-            );
-            if (!matchesEp) continue;
-          }
-        }
         let episodes = group.episodes;
         if (hasMissing) {
           episodes = episodes.filter((ep) => !ep.hasFile);
@@ -691,6 +677,16 @@ export const SONARR_DEFINITION: ArrCatalogDefinition<
           }
         }
         if (episodes.length === 0 && (hasMissing || hasReason)) continue;
+        if (hasSearch) {
+          const matchesSeries = group.series.toLowerCase().includes(q);
+          const matchesInstance = group.instance.toLowerCase().includes(q);
+          if (!matchesSeries && !matchesInstance) {
+            const matchesEp = episodes.some((ep) =>
+              ep.title.toLowerCase().includes(q),
+            );
+            if (!matchesEp) continue;
+          }
+        }
         if (episodes !== group.episodes) {
           result.push({ ...group, episodes } as SonarrSeriesGroupRow);
         } else {

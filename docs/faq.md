@@ -1,5 +1,7 @@
 # Frequently Asked Questions
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](troubleshooting/debug-logging.md).
+
 ## General Questions
 
 ### What is Torrentarr?
@@ -329,7 +331,7 @@ Backup these files/folders:
 ~/config/torrentarr.db        # Database
 
 # Optional
-~/config/logs/            # Log files (if needed)
+$LOG_DIR                 # Resolved data directory/logs (if needed)
 ```
 
 **Docker backup:**
@@ -710,7 +712,7 @@ sudo systemctl start torrentarr         # Systemd
 # View logs
 docker logs -f torrentarr               # Docker
 journalctl -u torrentarr -f             # Systemd
-tail -f ~/config/logs/Main.log      # Native
+tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log      # Native
 
 # Access WebUI
 http://localhost:6969/ui
@@ -736,7 +738,7 @@ Category = "radarr-movies"
 
 - **Config**: `~/config/config.toml` or `/config/config.toml`
 - **Database**: `~/config/torrentarr.db` or `/config/torrentarr.db`
-- **Logs**: `~/config/logs/` or `/config/logs/`
+- **Logs**: the resolved configuration data directory’s `logs/` subdirectory (normally `/config/logs/` in Docker)
 - **WebUI**: `http://localhost:6969/ui`
 
 ---

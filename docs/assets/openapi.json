@@ -2310,7 +2310,7 @@
     },
     "/api/history": {
       "get": {
-        "description": "Returns entries, workers (including retained former workers), types and nextCursor. Filter by exact worker instance and action type. Newest first; pass nextCursor as cursor for older entries. Retention defaults to 30 days via Settings.HistoryRetentionDays. Entries distinguish worker actions from observed item changes and preserve submitted commands until completion evidence is available.",
+        "description": "Returns entries, workers (including retained former workers), types and nextCursor. Filter by exact worker instance and action type. Newest first; pass nextCursor as cursor for older entries. Retention defaults to 30 days via Settings.HistoryRetentionDays. Entries distinguish worker actions from observed item changes and preserve submitted commands until completion evidence is available or the seven-day evidence window expires.",
         "parameters": [
           {
             "in": "query",
@@ -2662,6 +2662,7 @@
     },
     "/api/lidarr/{category}/albums": {
       "get": {
+        "description": "Filters apply to albums and, in flat mode, tracks belonging to matching albums. Total counts the filtered rows; catalog-wide monitored availability counts remain unfiltered.",
         "operationId": "api_lidarr_albums",
         "parameters": [
           {
@@ -2691,6 +2692,48 @@
             "name": "page_size",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "pageSize",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "monitored",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "has_file",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "quality_met",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "is_request",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "flat_mode",
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -5431,7 +5474,7 @@
     },
     "/web/history": {
       "get": {
-        "description": "Returns entries, workers (including retained former workers), types and nextCursor. Filter by exact worker instance and action type. Newest first; pass nextCursor as cursor for older entries. Retention defaults to 30 days via Settings.HistoryRetentionDays. Entries distinguish worker actions from observed item changes and preserve submitted commands until completion evidence is available.",
+        "description": "Returns entries, workers (including retained former workers), types and nextCursor. Filter by exact worker instance and action type. Newest first; pass nextCursor as cursor for older entries. Retention defaults to 30 days via Settings.HistoryRetentionDays. Entries distinguish worker actions from observed item changes and preserve submitted commands until completion evidence is available or the seven-day evidence window expires.",
         "parameters": [
           {
             "in": "query",
@@ -5763,6 +5806,7 @@
     },
     "/web/lidarr/{category}/albums": {
       "get": {
+        "description": "Filters apply to albums and, in flat mode, tracks belonging to matching albums. Total counts the filtered rows; catalog-wide monitored availability counts remain unfiltered.",
         "operationId": "web_lidarr_albums",
         "parameters": [
           {
@@ -5792,6 +5836,48 @@
             "name": "page_size",
             "schema": {
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "pageSize",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "monitored",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "has_file",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "quality_met",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "is_request",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "flat_mode",
+            "schema": {
+              "type": "boolean"
             }
           }
         ],

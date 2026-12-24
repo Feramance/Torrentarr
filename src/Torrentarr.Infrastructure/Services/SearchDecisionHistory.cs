@@ -13,8 +13,29 @@ internal sealed class SearchDecisionHistory(TorrentarrDbContext db, ILogger logg
     internal const int MaxHistory = 200;
     internal const long RetentionSeconds = 7 * 24 * 60 * 60;
     private readonly string _server = ArrActivityTracking.ServerKey(config);
+    private const int LegacyCoverageLimit = 1000;
     internal sealed record Item(int Id, string Type, int? SeriesId, int? Season, int? ArtistId, int? AuthorId, string Reason, string Scope);
-    internal sealed record Decision(Item Item, string Outcome, int? CommandId, long? SubmittedAt, string Server, string CycleId, int[] CoveredIds);
+    internal sealed record Decision(Item Item, string Outcome, int? CommandId, long? SubmittedAt, string Server, string CycleId, int[] CoveredIds, string? ArrType = null, bool? CompleteCoverage = null);
+
+    internal static bool MatchesSource(Decision? decision, string server, string arrType)
+    {
+        if (decision == null || decision.Server != server) return false;
+        // Only infer legacy records from a media kind that identifies one Arr family.
+        var source = decision.ArrType ?? (decision.Item?.Type?.ToLowerInvariant() switch
+        {
+            "movie" => "radarr",
+            "series" or "season" or "episode" => "sonarr",
+            "artist" or "album" or "track" => "lidarr",
+            "author" or "book" => "readarr",
+            _ => null
+        });
+        return string.Equals(source, arrType, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // Legacy records with exactly the former cap may have omitted episodes.
+    // They can prove a positive grab but cannot prove absence across the full command scope.
+    internal static bool HasCompleteCoverage(Decision decision) =>
+        decision.CoveredIds is { Length: > 0 } ids && (decision.CompleteCoverage ?? ids.Length < LegacyCoverageLimit);
 
     internal static string SettingsKey(ArrInstanceConfig arr) => Convert.ToHexString(
         System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new { arr.Search, arr.Category, arr.Type })));
@@ -30,12 +51,13 @@ internal sealed class SearchDecisionHistory(TorrentarrDbContext db, ILogger logg
     internal Task RecordAsync(SonarrSearchPlan plan, string outcome, string cycle, CancellationToken ct, int? commandId = null, long? submittedAt = null)
     {
         var item = Describe(plan);
+        var source = $"{_server}:{config.Type.ToLowerInvariant()}";
         var key = outcome == "submitted"
-            ? "submitted:" + cycle
-            : $"decision:{item.Type}:{item.Id}:{item.SeriesId}:{item.Season}:{item.Scope}:{item.Reason}:{outcome}";
+            ? $"submitted:{source}:{cycle}"
+            : $"decision:{source}:{item.Type}:{item.Id}:{item.SeriesId}:{item.Season}:{item.Scope}:{item.Reason}:{outcome}";
         var covered = outcome == "submitted"
-            ? plan.Covered.Select(c => c.ArrId).Where(id => id > 0).Distinct().Take(1000).ToArray() : [];
-        return WriteAsync(key, new Decision(item, outcome, commandId, submittedAt, _server, cycle, covered), ct);
+            ? plan.Covered.Select(c => c.ArrId).Where(id => id > 0).Distinct().ToArray() : [];
+        return WriteAsync(key, new Decision(item, outcome, commandId, submittedAt, _server, cycle, covered, config.Type, outcome == "submitted"), ct);
     }
 
     private async Task WriteAsync<T>(string key, T data, CancellationToken ct)

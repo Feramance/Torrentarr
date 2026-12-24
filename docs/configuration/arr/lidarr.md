@@ -619,7 +619,7 @@ AddTags = ["RED", "private", "lossless"]
 2. ✅ Check `Managed = true` in config
 3. ✅ Ensure Lidarr's qBittorrent download client is tagging torrents
 4. ✅ Enable debug logging: `ConsoleLevel = "DEBUG"` in `[Settings]`
-5. ✅ Check category-specific log: `~/logs/Lidarr-Music.log`
+5. ✅ Check category-specific log: `logs/worker-Lidarr-Music-YYYYMMDD.log`
 
 ---
 

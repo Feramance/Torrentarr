@@ -65,6 +65,36 @@ public class QBitCategoryWorkerManagerTests
     }
 
     [Fact]
+    public async Task ConfigSyncRemovesRetiredCategoryStateButPreservesOtherStates()
+    {
+        var config = new TorrentarrConfig();
+        var state = new ProcessStateManager();
+        var retired = new ArrProcessState { Name = "qbit-old", Kind = "category", Category = "old", Alive = false, SeedingCount = 8 };
+        state.Initialize(retired.Name, retired);
+        state.Initialize("host", new ArrProcessState { Name = "host", Kind = "host", Alive = true });
+        using var services = new ServiceCollection().BuildServiceProvider();
+        var connectivity = new Mock<IConnectivityService>();
+        connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).Returns(async (CancellationToken ct) =>
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            return false;
+        });
+        using var manager = new QBitCategoryWorkerManager(NullLogger<QBitCategoryWorkerManager>.Instance,
+            config, services.GetRequiredService<IServiceScopeFactory>(), state, connectivity.Object);
+        try
+        {
+            await manager.SyncWorkersWithConfigAsync();
+            state.GetState("qbit-old").Should().BeNull();
+            state.GetState("host")!.Alive.Should().BeTrue();
+            config.QBitInstances["qBit"] = new() { ManagedCategories = ["old"] };
+            await manager.SyncWorkersWithConfigAsync();
+            state.GetState("qbit-old").Should().NotBeNull().And.NotBeSameAs(retired);
+            state.GetState("qbit-old")!.SeedingCount.Should().BeNull();
+        }
+        finally { await manager.SuspendAsync(); }
+    }
+
+    [Fact]
     public async Task FailedSuspension_RestartsStoppedWorkersAndWaitsForTimedOutWorkerToExit()
     {
         var config = new TorrentarrConfig();

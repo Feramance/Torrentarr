@@ -188,19 +188,7 @@ Use `torrentarr-macos-x64` for Intel or `torrentarr-macos-arm64` for Apple Silic
 
 2. **Configuration file created:**
 
-   Binary installations use these default paths:
-
-   === "Linux/macOS"
-       ```
-       ~/.config/torrentarr/config.toml
-       ~/.local/share/torrentarr/logs/
-       ```
-
-   === "Windows"
-       ```
-       %APPDATA%\torrentarr\config.toml
-       %APPDATA%\torrentarr\logs\
-       ```
+   On a fresh native installation without an override or existing configuration, Torrentarr creates `.config/config.toml` relative to the working directory on all supported platforms. The database and `logs/` directory default to the directory containing the resolved configuration. `TORRENTARR_CONFIG` selects an explicit configuration file, and `TORRENTARR_OVERRIDES_DATA_PATH` selects a separate data directory. Existing legacy locations are checked before a new file is created; see the [configuration guide](../../configuration/index.md).
 
 3. **Stop Torrentarr:**
    Press ++ctrl+c++

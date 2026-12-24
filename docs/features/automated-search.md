@@ -1,5 +1,7 @@
 ﻿# Automated Search
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 Torrentarr can automatically search your Arr instances for missing media and quality upgrades, eliminating manual intervention for building and maintaining your library.
 
 ---
@@ -66,6 +68,7 @@ Enable automated search in the `[<Arr>-<Name>.EntrySearch]` section:
 ```toml
 [Radarr-Movies.EntrySearch]
 # Enable searching for missing movies
+
 SearchMissing = true
 
 # Restart loop after completion
@@ -970,10 +973,10 @@ Monitor search activity in logs:
 
 ```bash
 # Main log
-tail -f ~/logs/Main.log | grep -i search
+tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log | grep -i search
 
 # Specific Arr instance
-tail -f ~/logs/Radarr-Movies.log | grep -i search
+tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i search
 ```
 
 **Example log output:**
@@ -1106,7 +1109,7 @@ SearchRequestsEvery = 600  # 10 minutes
 
 3. **Review logs:**
    ```bash
-   grep -i "search" ~/logs/Radarr-Movies.log
+   grep -i "search" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 
 4. **Verify Arr API connectivity:**
@@ -1369,7 +1372,7 @@ Episodes:
 
 4. **Review logs:**
    ```bash
-   grep -i "temp\|profile" ~/logs/Radarr-Movies.log
+   grep -i "temp\|profile" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 
 ---
@@ -1411,7 +1414,7 @@ ProfileSwitchRetryAttempts = 5  # Up from default 3
 curl -H "X-Api-Key: your-key" http://localhost:7878/api/v3/qualityprofile
 
 # Check Torrentarr logs
-tail -f ~/logs/Radarr-Movies.log | grep -i "failed\|error"
+tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i "failed\|error"
 ```
 
 ---

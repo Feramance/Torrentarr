@@ -517,6 +517,7 @@ public class ArrWorkerManagerTests
         public void InvalidateTorrent(string instanceId, string hash) { }
         public void Clear() { }
         public bool IsPathAlreadyScanned(string instanceId, string normalizedPath) => false;
+        public string? GetScannedHash(string instanceId, string normalizedPath) => null;
         public bool IsHashAlreadyScanned(string instanceId, string hash) => false;
         public DateTimeOffset? GetScanStartedAt(string instanceId, string hash) => null;
         public void MarkScanned(string instanceId, string normalizedPath, string hash, DateTimeOffset? submittedAt = null) { }

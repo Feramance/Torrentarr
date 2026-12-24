@@ -5,6 +5,7 @@ namespace Torrentarr.Infrastructure.Database.Models;
 public sealed class ArrActivitySample
 {
     public string Instance { get; set; } = "";
+    public string Server { get; set; } = "";
     public long Minute { get; set; }
     public string Type { get; set; } = "";
     public int? QueueDepth { get; set; }

@@ -22,7 +22,7 @@ public sealed class TransferHistoryCollector(
     IServiceScopeFactory scopes, TorrentarrConfig config, ITorrentClientRegistry registry,
     ILogger<TransferHistoryCollector> logger) : BackgroundService
 {
-    private readonly ConcurrentDictionary<string, DateTimeOffset> _lastAttempt = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, (string Binding, DateTimeOffset At)> _lastAttempt = new(StringComparer.OrdinalIgnoreCase);
     private long _lastPruneMinute = long.MinValue;
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
@@ -39,50 +39,64 @@ public sealed class TransferHistoryCollector(
 
     internal async Task CollectAsync(CancellationToken ct)
     {
+        using var configuration = config.BeginOperation();
         var now = Clock.GetUtcNow();
         var minute = now.ToUnixTimeSeconds() / 60;
-        var due = new List<(string Name, ITorrentClient Client)>();
-        foreach (var (name, settings) in config.GetAllTorrentClients().ToArray())
+        var clients = config.GetAllTorrentClients();
+        foreach (var name in _lastAttempt.Keys)
+            if (!clients.TryGetValue(name, out var settings) || settings.Disabled) _lastAttempt.TryRemove(name, out _);
+        var due = new List<(string Name, ITorrentClient Client, string Binding)>();
+        foreach (var (name, settings) in clients.ToArray())
         {
             if (settings.Disabled || registry.GetClient(name) is not { } client) continue;
-            if (_lastAttempt.TryGetValue(name, out var last)
+            var binding = TransferHistoryApi.EndpointBinding(settings);
+            if (_lastAttempt.TryGetValue(name, out var last) && last.Binding == binding
                 && (settings.TorrentScanIntervalSeconds >= 60
-                    ? last.ToUnixTimeSeconds() / 60 == minute
-                    : now - last < TimeSpan.FromSeconds(Math.Max(1, settings.TorrentScanIntervalSeconds)))) continue;
-            due.Add((name, client));
+                    ? last.At.ToUnixTimeSeconds() / 60 == minute
+                    : now - last.At < TimeSpan.FromSeconds(Math.Max(1, settings.TorrentScanIntervalSeconds)))) continue;
+            due.Add((name, client, binding));
         }
 
-        var samples = new ConcurrentQueue<TransferSample>();
+        var samples = new ConcurrentQueue<(TransferSample Sample, ITorrentClient Client)>();
         await Parallel.ForEachAsync(due, new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = ct },
             async (entry, cancellationToken) =>
             {
                 try
                 {
                     var started = Clock.GetUtcNow();
-                    _lastAttempt[entry.Name] = started;
+                    _lastAttempt[entry.Name] = (entry.Binding, started);
                     var requestMinute = started.ToUnixTimeSeconds() / 60;
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                     timeout.CancelAfter(TimeSpan.FromSeconds(10));
                     var transfer = await entry.Client.GetTransferInfoAsync(timeout.Token);
                     timeout.Token.ThrowIfCancellationRequested();
                     if (transfer == null || transfer.DownloadSpeed < 0 || transfer.UploadSpeed < 0) return;
-                    samples.Enqueue(new TransferSample
+                    samples.Enqueue((new TransferSample
                     {
                         ClientInstance = entry.Name,
+                        EndpointBinding = entry.Binding,
                         Minute = requestMinute,
                         DownloadRate = transfer.DownloadSpeed,
                         UploadRate = transfer.UploadSpeed
-                    });
+                    }, entry.Client));
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
                 catch (Exception ex) { logger.LogDebug(ex, "Transfer history unavailable for {Client}", entry.Name); }
             });
 
+        // Do not publish observations collected under a name that was renamed in flight.
+        if (!config.IsOperationCurrent()) return;
+        using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+        if (!config.IsOperationCurrent()) return;
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
-        foreach (var sample in samples)
+        foreach (var (sample, client) in samples)
         {
-            if (!await db.TransferSamples.AnyAsync(s => s.ClientInstance == sample.ClientInstance && s.Minute == sample.Minute, ct))
+            if (!ReferenceEquals(registry.GetClient(sample.ClientInstance), client)
+                || config.GetLatestTorrentClient(sample.ClientInstance) is not { Disabled: false } settings
+                || TransferHistoryApi.EndpointBinding(settings) != sample.EndpointBinding) continue;
+            if (!await db.TransferSamples.AnyAsync(s => s.ClientInstance == sample.ClientInstance
+                && s.EndpointBinding == sample.EndpointBinding && s.Minute == sample.Minute, ct))
                 db.TransferSamples.Add(sample);
         }
         await db.SaveChangesAsync(ct);
@@ -100,6 +114,9 @@ public static class TransferHistoryApi
     internal const int WeekBucketMinutes = 30;
     internal const int WeekMinutes = 7 * 24 * 60;
 
+    internal static string EndpointBinding(TorrentClientInstanceConfig settings) => TagAssignmentCommands.Scope(
+        System.Text.Json.JsonSerializer.Serialize(new { settings.Type, settings.Host, settings.Port }));
+
     public static void MapTransferHistory(this IEndpointRouteBuilder app)
     {
         app.MapGet("/web/statistics/catalog", async (string kind, string? instance,
@@ -109,7 +126,7 @@ public static class TransferHistoryApi
                 return Results.BadRequest(new { error = "Unknown catalog kind" });
             var keys = config.ArrInstances.Where(a => a.Value.Type == kind &&
                 (string.IsNullOrEmpty(instance) || instance == "aggregate" || a.Key.Equals(instance, StringComparison.OrdinalIgnoreCase)))
-                .SelectMany(a => ArrCatalogIdentity.QueryKeys(a)).Distinct().ToList();
+                .SelectMany(a => ArrCatalogIdentity.QueryKeys(config, a.Key)).Distinct().ToList();
             if (!string.IsNullOrEmpty(instance) && instance != "aggregate" && keys.Count == 0)
                 return Results.BadRequest(new { error = "Unknown catalog instance" });
             CatalogRollupService.Counts counts;
@@ -135,19 +152,21 @@ public static class TransferHistoryApi
             range ??= "24h";
             if (range is not ("1h" or "24h" or "7d"))
                 return Results.BadRequest(new { error = "range must be 1h, 24h, or 7d" });
-            var names = config.GetAllTorrentClients().Where(c => !c.Value.Disabled).Select(c => c.Key).ToList();
+            using var configuration = config.BeginOperation();
+            var clients = config.GetAllTorrentClients().Where(c => !c.Value.Disabled)
+                .ToDictionary(c => c.Key, c => EndpointBinding(c.Value));
             if (!string.IsNullOrEmpty(instance) && instance != "all")
             {
-                var match = names.Find(n => n.Equals(instance, StringComparison.OrdinalIgnoreCase));
+                var match = clients.Keys.FirstOrDefault(n => n.Equals(instance, StringComparison.OrdinalIgnoreCase));
                 if (match == null) return Results.BadRequest(new { error = "Unknown client instance" });
-                names = [match];
+                clients = new() { [match] = clients[match] };
             }
-            return Results.Ok(await QueryAsync(db, names, range, DateTimeOffset.UtcNow, ct));
+            return Results.Ok(await QueryAsync(db, clients, range, DateTimeOffset.UtcNow, ct));
         });
     }
 
     public static async Task<TransferHistoryResponse> QueryAsync(TorrentarrDbContext db,
-        List<string> names, string range, DateTimeOffset now, CancellationToken ct = default)
+        IReadOnlyDictionary<string, string> clients, string range, DateTimeOffset now, CancellationToken ct = default)
     {
         var (minutes, bucket) = range switch
         {
@@ -159,9 +178,12 @@ public static class TransferHistoryApi
         // Use completed wall-clock buckets so the expected coverage is unambiguous.
         var end = now.ToUnixTimeSeconds() / 60 / bucket * bucket;
         var start = end - minutes;
+        var names = clients.Keys.ToList();
+        var bindings = clients.Values.Where(b => b.Length != 0).Distinct().ToList();
         var rows = await db.TransferSamples.AsNoTracking().Where(s => names.Contains(s.ClientInstance)
-            && s.Minute >= start && s.Minute < end).ToListAsync(ct);
-        var lookup = rows.ToLookup(s => (s.ClientInstance, Bucket: s.Minute / bucket * bucket));
+            && bindings.Contains(s.EndpointBinding) && s.Minute >= start && s.Minute < end).ToListAsync(ct);
+        var lookup = rows.Where(s => clients[s.ClientInstance] == s.EndpointBinding)
+            .ToLookup(s => (s.ClientInstance, Bucket: s.Minute / bucket * bucket));
         var series = names.Select(name => new TransferSeries(name,
             Enumerable.Range(0, minutes / bucket).Select(i =>
             {

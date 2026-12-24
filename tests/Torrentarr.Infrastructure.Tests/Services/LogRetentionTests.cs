@@ -79,6 +79,40 @@ public sealed class LogRetentionTests
     }
 
     [Fact]
+    public void HostLoggingRetiresExpiredDatedWorkerFilesButNotRecentOrLegacyFiles()
+    {
+        var directory = Directory.CreateTempSubdirectory("log-retired-worker-");
+        try
+        {
+            var oldDate = DateTime.Today.AddDays(-10).ToString("yyyyMMdd");
+            var recent = DateTime.Today.AddDays(-1).ToString("yyyyMMdd");
+            string Fixture(string name, bool old)
+            {
+                var path = Path.Combine(directory.FullName, name);
+                File.WriteAllText(path, "fixture");
+                if (old) File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-10));
+                return path;
+            }
+            var retired = Fixture($"worker-Retired-{oldDate}.log", true);
+            var rotated = Fixture($"worker-Retired-{oldDate}_001.log", true);
+            var activeWrite = Fixture($"worker-Active-{oldDate}.log", false);
+            var recentWorker = Fixture($"worker-Current-{recent}.log", false);
+            var legacy = Fixture("Main.log", true);
+            var foreign = Fixture($"foreign-{oldDate}.log", true);
+            using (var sink = new ServiceLogSink(directory.FullName, "Host"))
+                sink.Emit(new LogEvent(DateTimeOffset.Now, LogEventLevel.Information, null,
+                    new MessageTemplateParser().Parse("fixture event"), []));
+            File.Exists(retired).Should().BeFalse();
+            File.Exists(rotated).Should().BeFalse();
+            File.Exists(activeWrite).Should().BeTrue();
+            File.Exists(recentWorker).Should().BeTrue();
+            File.Exists(legacy).Should().BeTrue();
+            File.Exists(foreign).Should().BeTrue();
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Fact]
     public void SizeRotation_BoundsHistoryAndKeepsAggregateAndServiceRecordsConsistent()
     {
         var directory = Directory.CreateTempSubdirectory("log-retention-");

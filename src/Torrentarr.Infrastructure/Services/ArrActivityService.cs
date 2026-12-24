@@ -53,6 +53,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     internal async Task CollectAsync(DateTimeOffset now, IReadOnlyDictionary<string, ProcessStatus> statuses,
         Func<ArrInstanceConfig, string, CancellationToken, Task<JArray>> read, CancellationToken ct = default)
     {
+        using var configuration = config.BeginOperation();
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         await TorrentCommandProcessOwner.RecoverExitedAsync(db, ct);
@@ -68,16 +69,17 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             try
             {
                 // Repeated callers in one minute must not poll Arr again or rewrite coverage.
-                if (await db.ArrActivitySamples.AnyAsync(s => s.Instance == name && s.Minute == minute, ct)) continue;
+                var serverKey = ArrActivityTracking.ServerKey(settings);
+                if (await db.ArrActivitySamples.AnyAsync(s => s.Instance == name && s.Server == serverKey && s.Type == settings.Type && s.Minute == minute, ct)) continue;
                 var pending = await db.ArrActivityOperations.Where(o => o.Instance == name && o.Outcome == "pending").ToListAsync(ct);
                 var eligible = new List<ArrActivityOperation>();
                 foreach (var operation in pending)
                 {
-                    if (operation.Server != ArrActivityTracking.ServerKey(settings) || operation.SubmittedAt < now.ToUnixTimeSeconds() - 604800)
+                    if (operation.Server != serverKey || operation.Type != settings.Type || operation.SubmittedAt < now.ToUnixTimeSeconds() - 604800)
                         operation.Outcome = "expired";
                     else eligible.Add(operation);
                 }
-                var historyPending = await db.WorkerHistory.Where(e => e.Instance == name && e.Outcome == "submitted" && e.CommandId != null).ToListAsync(ct);
+                var historyPending = await db.WorkerHistory.Where(e => (e.ReconciliationInstance ?? e.Instance) == name && e.Outcome == "submitted" && e.CommandId != null).ToListAsync(ct);
                 if (eligible.Count > 0 || historyPending.Count > 0)
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -105,7 +107,10 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                         catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException)
                         { logger.LogDebug("Import history receipt is unavailable for {Instance}", name); }
                     }
-                    ReconcileHistory(historyPending, eligible, commands, ArrActivityTracking.ServerKey(settings), now, importPlans);
+                    var historyIds = historyPending.Where(e => e.CommandId.HasValue).Select(e => e.CommandId!.Value).Distinct().ToList();
+                    var historyOperations = await db.ArrActivityOperations.Where(o => o.Instance == name && o.Server == server
+                        && o.Type == settings.Type && historyIds.Contains(o.CommandId)).ToListAsync(ct);
+                    ReconcileHistory(historyPending, historyOperations, commands, server, settings.Type, now, importPlans);
                 }
                 try { await ObserveSearchGrabsAsync(db, name, settings, now, read, ct); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -117,9 +122,13 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) { observed = false; logger.LogDebug(ex, "Arr completion evidence unavailable for {Instance}", name); }
+            if (!config.IsOperationCurrent()) return;
+            using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+            if (!config.IsOperationCurrent()) return;
             db.ArrActivitySamples.Add(new ArrActivitySample
             {
                 Instance = name,
+                Server = ArrActivityTracking.ServerKey(settings),
                 Type = settings.Type,
                 Minute = minute,
                 QueueDepth = fresh && status!.QueueCount is >= 0 ? status.QueueCount : null,
@@ -127,6 +136,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             });
             await db.SaveChangesAsync(ct);
         }
+        if (!config.IsOperationCurrent()) return;
+        using var retentionAdmission = ConfigMutationGuard.EnterActionAdmission(ct);
         var retentionDue = minute - _lastPrune >= 60;
         if (retentionDue || _historyPruneBacklog)
         {
@@ -136,7 +147,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 var updated = await SqliteWriteRetry.RunAsync(db, "expire worker history submissions",
                     token => db.WorkerHistory.Where(e => e.Outcome == "submitted" && e.Timestamp < staleHistory)
                         .OrderBy(e => e.Timestamp).ThenBy(e => e.Id).Take(HistoryBatchLimit)
-                        .ExecuteUpdateAsync(update => update.SetProperty(e => e.Outcome, "unknown"), token), ct, logger, issues);
+                        .ExecuteUpdateAsync(update => update.SetProperty(e => e.Outcome, "unknown").SetProperty(e => e.CompletedAt, now), token), ct, logger, issues);
                 var deleted = await SqliteWriteRetry.RunAsync(db, "prune worker history",
                     token => PruneHistoryAsync(db, config.Settings.HistoryRetentionDays, now, token), ct, logger, issues);
                 _historyPruneBacklog = updated == HistoryBatchLimit || deleted == HistoryBatchLimit;
@@ -163,7 +174,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         }
     }
 
-    private static async Task ObserveSearchGrabsAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig arr,
+    private async Task ObserveSearchGrabsAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig arr,
         DateTimeOffset now, Func<ArrInstanceConfig, string, CancellationToken, Task<JArray>> read, CancellationToken ct)
     {
         var since = arr.Search.UnsuccessfulSearchRestMinutes > 0 ? now.AddDays(-7) : now.AddMinutes(-30);
@@ -171,12 +182,12 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         var decisions = (await db.SearchDecisions.Where(d => d.Instance == instance
             && d.ObservedAt > since.ToUnixTimeSeconds() && d.Key.StartsWith("submitted:") && d.GrabbedAt == null && d.NoGrabAt == null).ToListAsync(ct))
             .Select(row => (Row: row, Entry: System.Text.Json.JsonSerializer.Deserialize<SearchDecisionHistory.Decision>(row.Data)))
-            .Where(pair => pair.Entry?.Server == server && pair.Entry.SubmittedAt.HasValue).ToList();
+            .Where(pair => SearchDecisionHistory.MatchesSource(pair.Entry, server, arr.Type) && pair.Entry!.SubmittedAt.HasValue).ToList();
         if (arr.Search.UnsuccessfulSearchRestMinutes > 0)
         {
             var recentCompletion = now.ToUnixTimeSeconds() - SearchItemRest.ConfirmationSeconds - 15 * 60;
             var completed = await db.ArrActivityOperations.AsNoTracking().Where(operation => operation.Instance == instance
-                && operation.Server == server && operation.Kind == "search" && operation.Outcome == "completed"
+                && operation.Server == server && operation.Type == arr.Type && operation.Kind == "search" && operation.Outcome == "completed"
                 && operation.ConfirmedAt >= recentCompletion)
                 .Select(operation => new { operation.CommandId, operation.SubmittedAt }).ToListAsync(ct);
             var confirmed = completed.Select(operation => (operation.CommandId, operation.SubmittedAt)).ToHashSet();
@@ -188,6 +199,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(10));
         var history = await read(arr, $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType=1", timeout.Token);
+        if (!config.IsOperationCurrent()) return;
+        using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
         foreach (var (row, entry) in decisions)
             row.GrabbedAt = FindSearchGrab(entry!, history, now);
         await SearchItemRest.ReconcileAsync(db, instance, arr, decisions, history, now, ct);
@@ -243,17 +256,35 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     internal static Task<int> PruneHistoryAsync(TorrentarrDbContext db, int days, DateTimeOffset now, CancellationToken ct = default)
     {
         var cutoff = days >= (now - DateTimeOffset.MinValue).TotalDays ? DateTimeOffset.MinValue : now.AddDays(-Math.Max(1, days));
-        return db.WorkerHistory.Where(e => e.Timestamp < cutoff).OrderBy(e => e.Timestamp).ThenBy(e => e.Id)
+        return db.WorkerHistory.Where(e => e.Outcome != "submitted" && (e.CompletedAt ?? e.Timestamp) < cutoff)
+            .OrderBy(e => e.CompletedAt ?? e.Timestamp).ThenBy(e => e.Id)
             .Take(HistoryBatchLimit).ExecuteDeleteAsync(ct);
     }
 
     internal static void ReconcileHistory(List<WorkerHistoryEvent> events, List<ArrActivityOperation> operations,
-        JArray commands, string server, DateTimeOffset now, IReadOnlyList<ImportPlanReceipt>? importPlans = null)
+        JArray commands, string server, string arrType, DateTimeOffset now, IReadOnlyList<ImportPlanReceipt>? importPlans = null)
     {
         foreach (var entry in events)
         {
-            if (entry.Server != server || entry.Timestamp < now.AddDays(-7)) { entry.Outcome = "unknown"; continue; }
+            if (entry.Server != server || !string.Equals(entry.ArrType, arrType, StringComparison.OrdinalIgnoreCase) || entry.Timestamp < now.AddDays(-7)) { entry.Outcome = "unknown"; entry.CompletedAt = now; continue; }
             var command = commands.FirstOrDefault(c => c["id"]?.Value<int>() == entry.CommandId);
+            var operation = operations.FirstOrDefault(o => o.CommandId == entry.CommandId && o.Server == entry.Server
+                && o.Type == arrType && entry.SubmittedAt != null && Math.Abs(o.SubmittedAt - entry.SubmittedAt.Value) <= 5);
+            // Prefer a persisted matching terminal search observation to a reused remote command id.
+            if (entry.Type == "search" && operation?.Outcome is "completed" or "failed")
+            {
+                entry.Outcome = operation.Outcome;
+                entry.CompletedAt = now;
+                continue;
+            }
+            if (entry.SubmittedAt is long submitted && operation == null)
+            {
+                var knownOtherSubmission = operations.Any(o => o.CommandId == entry.CommandId && o.Server == entry.Server && o.Type == arrType);
+                if (knownOtherSubmission) continue;
+                if (DateTimeOffset.TryParse(command?["queued"]?.ToString(), System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.AssumeUniversal, out var queued)
+                    && Math.Abs(queued.ToUnixTimeSeconds() - submitted) > 60) continue;
+            }
             var state = command?["status"]?.Value<string>()?.ToLowerInvariant();
             var result = command?["result"]?.Value<string>()?.ToLowerInvariant();
             var plan = importPlans?.FirstOrDefault(plan => plan.Files.Any(file => file.CommandId == entry.CommandId));
@@ -276,8 +307,6 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 entry.Outcome = "failed";
             else if (entry.Type == "import")
             {
-                var operation = operations.FirstOrDefault(o => o.CommandId == entry.CommandId && o.Server == entry.Server
-                    && entry.SubmittedAt != null && Math.Abs(o.SubmittedAt - entry.SubmittedAt.Value) <= 5);
                 if (operation?.Outcome == "completed") entry.Outcome = "completed";
                 else if (operation?.Outcome == "failed") entry.Outcome = "failed";
             }
@@ -315,7 +344,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         var importHashes = pending.Where(o => o.Kind == "import").Select(o => o.DownloadId).Distinct().ToList();
         var previousImports = importInstances.Count == 0 ? new List<ArrActivityOperation>() : await db.ArrActivityOperations
             .Where(o => o.Kind == "import" && importInstances.Contains(o.Instance) && importServers.Contains(o.Server) && importHashes.Contains(o.DownloadId)).ToListAsync(ct);
-        var claimed = previousImports.Where(o => o.EvidenceId != null).Select(o => (o.Instance, o.Server, o.EvidenceId)).ToHashSet();
+        var claimed = previousImports.Where(o => o.EvidenceId != null).Select(o => (o.Instance, o.Server, o.Type, o.EvidenceId)).ToHashSet();
         var confirmedImports = previousImports.Where(o => o.Outcome == "completed").ToList();
         foreach (var operation in pending.OrderBy(o => o.SubmittedAt).ThenBy(o => o.CommandId))
         {
@@ -330,13 +359,13 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             if (operation.Kind == "search" && result is not ("successful" or "1")) continue;
             if (operation.Kind == "import")
             {
-                if (confirmedImports.Any(o => o.Instance == operation.Instance && o.Server == operation.Server && o.DownloadId == operation.DownloadId
+                if (confirmedImports.Any(o => o.Instance == operation.Instance && o.Server == operation.Server && o.Type == operation.Type && o.DownloadId == operation.DownloadId
                     && o.ConfirmedAt >= operation.SubmittedAt)) { operation.Outcome = "duplicate"; continue; }
                 var evidence = history.FirstOrDefault(h => PositiveImport(h, operation)
-                    && !claimed.Contains((operation.Instance, operation.Server, "history:" + h["id"]!.Value<string>())));
+                    && !claimed.Contains((operation.Instance, operation.Server, operation.Type, "history:" + h["id"]!.Value<string>())));
                 if (evidence == null) continue;
                 operation.EvidenceId = "history:" + evidence["id"]!.Value<string>();
-                claimed.Add((operation.Instance, operation.Server, operation.EvidenceId));
+                claimed.Add((operation.Instance, operation.Server, operation.Type, operation.EvidenceId));
             }
             operation.Outcome = "completed";
             operation.ConfirmedAt = now.ToUnixTimeSeconds();
@@ -369,6 +398,7 @@ public static class ArrActivityApi
     public static void MapArrActivity(this IEndpointRouteBuilder app) => app.MapGet("/web/statistics/arr-activity",
         async (string? range, string? worker, TorrentarrConfig config, TorrentarrDbContext db, CancellationToken ct) =>
         {
+            using var configuration = config.BeginOperation();
             range ??= "24h";
             if (range is not ("1h" or "24h" or "7d")) return Results.BadRequest(new { error = "range must be 1h, 24h, or 7d" });
             if (!string.IsNullOrEmpty(worker) && !config.ArrInstances.ContainsKey(worker))
@@ -391,33 +421,51 @@ public static class ArrActivityApi
         var start = end - duration;
         var samples = await db.ArrActivitySamples.AsNoTracking().Where(s => s.Minute >= start && s.Minute < end
             && (worker == null || worker == "" || s.Instance == worker))
-            .GroupBy(s => new { s.Instance, s.Type, Bucket = s.Minute / bucket * bucket })
+            .GroupBy(s => new { s.Instance, s.Server, s.Type, Bucket = s.Minute / bucket * bucket })
             .Select(g => new
             {
                 g.Key.Instance,
+                g.Key.Server,
                 g.Key.Type,
                 g.Key.Bucket,
+                LastObserved = g.Max(s => s.Minute) * 60,
                 QueueDepth = g.Average(s => (double?)s.QueueDepth),
                 QueueSamples = g.Count(s => s.QueueDepth != null),
                 CompletionSamples = g.Count(s => s.CompletionObserved)
             }).ToListAsync(ct);
         var events = await db.ArrActivityOperations.AsNoTracking().Where(o => o.Outcome == "completed" && o.ConfirmedAt >= start * 60 && o.ConfirmedAt < end * 60
             && (worker == null || worker == "" || o.Instance == worker))
-            .GroupBy(o => new { o.Instance, o.Type, Bucket = o.ConfirmedAt!.Value / 60 / bucket * bucket })
+            .GroupBy(o => new { o.Instance, o.Server, o.Type, Bucket = o.ConfirmedAt!.Value / 60 / bucket * bucket })
             .Select(g => new
             {
                 g.Key.Instance,
+                g.Key.Server,
                 g.Key.Type,
                 g.Key.Bucket,
+                LastObserved = g.Max(o => o.ConfirmedAt!.Value),
                 Searches = g.Count(o => o.Kind == "search"),
                 Imports = g.Count(o => o.Kind == "import")
             }).ToListAsync(ct);
+        // Current configured workers must never inherit earlier endpoints' samples or commands.
+        var identities = config.ArrInstances.ToDictionary(a => a.Key, a => (Server: ArrActivityTracking.ServerKey(a.Value), Type: a.Value.Type));
+        // Retired worker names retain their last observed source, rather than combining multiple sources.
+        var historical = samples.Select(s => (s.Instance, s.Server, s.Type, s.LastObserved))
+            .Concat(events.Select(e => (e.Instance, e.Server, e.Type, e.LastObserved)))
+            .Where(s => !identities.ContainsKey(s.Instance)).GroupBy(s => s.Instance);
+        foreach (var group in historical)
+        {
+            var latest = group.OrderByDescending(s => s.LastObserved).ThenByDescending(s => s.Server.Length > 0)
+                .ThenBy(s => s.Server, StringComparer.Ordinal).ThenBy(s => s.Type, StringComparer.Ordinal).First();
+            identities[group.Key] = (latest.Server, latest.Type);
+        }
+        bool Matches(string name, string server, string type) => identities[name] == (server, type);
+        var currentSamples = samples.Where(s => Matches(s.Instance, s.Server, s.Type)).ToList();
+        var currentEvents = events.Where(s => Matches(s.Instance, s.Server, s.Type)).ToList();
         var names = config.ArrInstances.Where(a => a.Value.Managed && (string.IsNullOrEmpty(worker) || a.Key == worker))
-            .Select(a => a.Key).Union(samples.Select(s => s.Instance)).Union(events.Select(s => s.Instance)).Order().ToList();
-        var sampleLookup = samples.ToLookup(s => (s.Instance, s.Bucket));
-        var eventLookup = events.ToLookup(s => (s.Instance, s.Bucket));
-        var series = names.Select(name => new ArrActivitySeries(name,
-            samples.OrderBy(s => s.Bucket).LastOrDefault(s => s.Instance == name)?.Type ?? events.FirstOrDefault(e => e.Instance == name)?.Type ?? config.ArrInstances[name].Type,
+            .Select(a => a.Key).Union(currentSamples.Select(s => s.Instance)).Union(currentEvents.Select(s => s.Instance)).Order().ToList();
+        var sampleLookup = currentSamples.ToLookup(s => (s.Instance, s.Bucket));
+        var eventLookup = currentEvents.ToLookup(s => (s.Instance, s.Bucket));
+        var series = names.Select(name => new ArrActivitySeries(name, identities[name].Type,
             Enumerable.Range(0, duration / bucket).Select(i =>
             {
                 var minute = start + i * bucket;

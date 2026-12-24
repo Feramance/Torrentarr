@@ -141,6 +141,7 @@ try
             }
         }
         fileSink.AttachConfiguration(config);
+        runtimeMetrics.HistorySource = name => config.ArrInstances.GetValueOrDefault(name);
         levelSwitch.MinimumLevel = LiveConfigurationRuntime.ParseLevel(config.Settings.ConsoleLevel);
         Log.Information("Configuration loaded successfully");
     }
@@ -1196,6 +1197,7 @@ sealed class WorkerRuntimeMetrics
 {
     public Func<IReadOnlyList<PendingOperationalIssue>> PendingIssues { get; set; } = () => [];
     public string? InstanceName { get; set; }
+    public Func<string, ArrInstanceConfig?> HistorySource { get; set; } = _ => null;
     public long TorrentRevision;
     public long SearchRevision;
     public long LoadedConfigRevision;
@@ -1213,6 +1215,7 @@ sealed class WorkerRuntimeMetrics
     {
         var revision = Math.Min(Interlocked.Read(ref TorrentRevision), Interlocked.Read(ref SearchRevision));
         var queueDepth = Volatile.Read(ref _queueDepth);
+        var historySource = HistorySource(instance);
         return new()
         {
             PendingIssues = PendingIssues(),
@@ -1234,8 +1237,8 @@ sealed class WorkerRuntimeMetrics
             QueueCount = queueDepth?.Revision == revision ? queueDepth.Count : null,
             CategoryCount = CategoryCount,
             MetricType = MetricType,
-            Torrent = WorkerHistory.Describe(instance, "torrent", Torrent),
-            Search = WorkerHistory.Describe(instance, "search", Search)
+            Torrent = WorkerHistory.Describe(instance, "torrent", Torrent, historySource),
+            Search = WorkerHistory.Describe(instance, "search", Search, historySource)
         };
     }
 
