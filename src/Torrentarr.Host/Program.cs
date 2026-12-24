@@ -904,6 +904,7 @@ try
                 return Results.BadRequest(new { error = "Invalid config payload" });
 
             TrackerRules.NormalizeNested(updatedConfig);
+            ArrBlocklistRules.Normalize(updatedConfig);
             InstanceRenamePersistence.Validate(cfg, updatedConfig, renames);
             TrackerRules.RenameReferences(cfg, updatedConfig, renames);
             FailedTorrentRouting.RenameReferences(cfg, updatedConfig, renames);

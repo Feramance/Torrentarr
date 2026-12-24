@@ -301,6 +301,7 @@ export interface ConfigSchemaField {
   maximum?: number;
   arrKinds?: string[];
   itemFields?: ConfigSchemaField[];
+  ruleOptions?: { id: string; label: string; arrKinds: string[] }[];
 }
 
 export interface ConfigSchemaResponse {

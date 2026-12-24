@@ -41,10 +41,11 @@ RssSyncTimer = 1
 RefreshDownloadsTimer = 1
 
 # Error messages to automatically blacklist
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing movie file(s)",
-  "Not a Custom Format upgrade for existing movie file(s).",
-  "Unable to determine if file is a sample"
+  "arr-rule:movie-quality-legacy",
+  "arr-rule:custom-format-upgrade",
+  "arr-rule:sample-indeterminate"
 ]
 ```
 
@@ -179,10 +180,11 @@ Tells Radarr to update its download queue, ensuring it stays in sync with qBitto
 ### Arr Error Codes to Blacklist
 
 ```toml
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing movie file(s)",
-  "Not a Custom Format upgrade for existing movie file(s).",
-  "Unable to determine if file is a sample"
+  "arr-rule:movie-quality-legacy",
+  "arr-rule:custom-format-upgrade",
+  "arr-rule:sample-indeterminate"
 ]
 ```
 
@@ -195,12 +197,12 @@ When Radarr encounters these error messages during import, Torrentarr will:
 
 **Common error codes to add:**
 
-- `"Not an upgrade for existing movie file(s)"` – Prevents re-downloading lower quality
-- `"Unable to determine if file is a sample"` – Blocks sample/fake files
-- `"Not a Custom Format upgrade for existing movie file(s)."` – Rejects imports that are not a custom-format upgrade
+- `"arr-rule:movie-quality-legacy"` – Prevents re-downloading lower quality
+- `"arr-rule:sample-indeterminate"` – Blocks sample/fake files
+- `"arr-rule:custom-format-upgrade"` – Rejects imports that are not a custom-format upgrade
 - `"This file is a Proper and ReEncodes are not configured as preferred"` – Blocks re-encodes
 
-Existing preferred-word upgrade entries for this Arr type migrate to the current custom-format wording. The built-in upgrade entry matches standard score details appended by Arr; other custom entries remain literal. An omitted or empty list stays disabled.
+Select messages using the checkbox dropdown. See [Arr rejection rules](blocklist-rules.md) for rule IDs, supported wording, exact legacy matching and safety checks.
 
 **Disable error handling:**
 
@@ -477,9 +479,10 @@ ReSearch = true
 ImportMode = "Auto"
 RssSyncTimer = 1
 RefreshDownloadsTimer = 1
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing movie file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:movie-quality-legacy",
+  "arr-rule:sample-indeterminate"
 ]
 
 [Radarr-Movies.Search]
@@ -544,7 +547,8 @@ ReSearch = true
 ImportMode = "Copy"  # Copy mode to preserve seeding
 RssSyncTimer = 5
 RefreshDownloadsTimer = 5
-ArrErrorCodesToBlocklist = ["Not an upgrade for existing movie file(s)"]
+ArrBlocklistSelectionsVersion = 1
+ArrErrorCodesToBlocklist = ["arr-rule:movie-quality-legacy"]
 
 [Radarr-4K.Search]
 SearchMissing = true

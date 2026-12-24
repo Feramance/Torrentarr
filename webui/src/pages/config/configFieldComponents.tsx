@@ -12,7 +12,7 @@ import React, {
   type JSX,
 } from "react";
 import ReactMarkdown from "react-markdown";
-import Select from "react-select";
+import Select, { components, type OptionProps } from "react-select";
 import type { ConfigDocument } from "../../api/types";
 import {
   DURATION_UNITS,
@@ -48,6 +48,81 @@ import {
   type FieldDefinition,
   type ValidationError,
 } from "./configTypes";
+
+type RejectionOption = { value: string; label: string };
+
+function BlocklistCheckboxOption(props: OptionProps<RejectionOption, true>) {
+  return (
+    <components.Option {...props}>
+      <span aria-hidden="true" style={{ marginInlineEnd: "0.5em" }}>
+        {props.isSelected ? "☑" : "☐"}
+      </span>
+      {props.label}
+    </components.Option>
+  );
+}
+
+export function ArrBlocklistSelect({
+  id,
+  label,
+  invalid,
+  choices,
+  value,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  invalid: boolean;
+  choices: { id: string; label: string }[];
+  value: string[];
+  onChange: (selection: string[]) => void;
+}): JSX.Element {
+  const { theme } = useWebUI();
+  const selectStyles = useMemo(
+    () => getSelectStyles(isDarkTheme(theme)),
+    [theme],
+  );
+  const [unselectedLegacy, setUnselectedLegacy] = useState<string[]>([]);
+
+  const options = choices.map(({ id, label }) => ({ value: id, label }));
+  const known = new Set(options.map(({ value }) => value));
+  const legacy = [...new Set([...value, ...unselectedLegacy])].filter(
+    (entry) => !known.has(entry),
+  );
+  for (const entry of legacy) {
+    const literal = entry.startsWith("arr-exact:")
+      ? entry.slice("arr-exact:".length)
+      : entry;
+    options.push({
+      value: entry,
+      label: entry.startsWith("arr-rule:")
+        ? `Unavailable rule: ${entry}`
+        : `Legacy exact: ${literal}`,
+    });
+  }
+  const selected = options.filter((option) => value.includes(option.value));
+  return (
+    <Select<RejectionOption, true>
+      isMulti
+      isSearchable
+      inputId={id}
+      aria-label={label}
+      aria-invalid={invalid || undefined}
+      options={options}
+      value={selected}
+      components={{ Option: BlocklistCheckboxOption }}
+      closeMenuOnSelect={false}
+      blurInputOnSelect={false}
+      hideSelectedOptions={false}
+      onChange={(selection) => {
+        setUnselectedLegacy(legacy);
+        onChange(selection.map(({ value }) => value));
+      }}
+      placeholder="Choose rejection messages"
+      styles={selectStyles}
+    />
+  );
+}
 
 function FieldErrorText({
   message,
@@ -875,7 +950,16 @@ export function FieldGroup({
           <label htmlFor={dataPath} title={tooltip}>
             {field.label}
           </label>
-          {field.options?.length ? (
+          {field.ruleOptions ? (
+            <ArrBlocklistSelect
+              id={dataPath}
+              label={field.label}
+              invalid={Boolean(errorMessage)}
+              choices={field.ruleOptions}
+              value={tags}
+              onChange={(newTags) => onChange(path, field, newTags)}
+            />
+          ) : field.options?.length ? (
             <Select
               isMulti
               inputId={dataPath}

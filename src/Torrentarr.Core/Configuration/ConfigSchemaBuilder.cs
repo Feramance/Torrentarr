@@ -64,9 +64,10 @@ public static class ConfigSchemaBuilder
                 .Select(field => field.key == "Torrent.ReSearchStalled" ? RuntimeField(field) with
                 {
                     comments = "Blocklist the stalled release in Arr during grace, keeping the torrent in the client. Replacement searches require ReSearch."
-                } : field.key == "ArrErrorCodesToBlocklist" ? field with
+                } : field.key == "ArrErrorCodesToBlocklist" ? RuntimeField(field) with
                 {
-                    comments = "Arr import rejection messages that trigger blocklisting and safe cleanup. Empty or omitted disables it. Radarr/Sonarr custom-format upgrade entries accept standard score details; other messages must match exactly."
+                    comments = "Choose specific Arr queue rejection messages that trigger blocklisting and safe cleanup. Empty or omitted disables it. All existing safety checks still apply. Legacy custom messages remain exact matches.",
+                    ruleOptions = ArrBlocklistRules.Options
                 } : field),
                 RuntimeField(Field("EntrySearch.RecentGrabCooldownMinutes", "number", "Recent grab cooldown (minutes)", 0, minimum: 0)) with
                 { section = "Arr", description = "Defer proactive searches for items grabbed recently according to Arr history. Zero disables the cooldown." },
@@ -402,4 +403,5 @@ public sealed record ConfigSchemaField(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? minimum = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] double? maximum = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? arrKinds = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<ConfigSchemaField>? itemFields = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<ConfigSchemaField>? itemFields = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<ArrBlocklistOption>? ruleOptions = null);

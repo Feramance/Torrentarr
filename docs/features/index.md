@@ -68,9 +68,10 @@ When downloads fail, Torrentarr automatically triggers new searches to find alte
 ReSearch = true
 
 # Error codes that trigger re-search
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing movie file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:movie-quality-legacy",
+  "arr-rule:sample-indeterminate"
 ]
 ```
 

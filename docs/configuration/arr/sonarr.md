@@ -49,10 +49,11 @@ RssSyncTimer = 1
 RefreshDownloadsTimer = 1
 
 # Error messages to automatically blacklist
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing episode file(s)",
-  "Not a Custom Format upgrade for existing episode file(s).",
-  "Unable to determine if file is a sample"
+  "arr-rule:episode-quality-legacy",
+  "arr-rule:custom-format-upgrade",
+  "arr-rule:sample-indeterminate"
 ]
 ```
 
@@ -187,10 +188,11 @@ Tells Sonarr to update its download queue, ensuring it stays in sync with qBitto
 ### Arr Error Codes to Blacklist
 
 ```toml
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing episode file(s)",
-  "Not a Custom Format upgrade for existing episode file(s).",
-  "Unable to determine if file is a sample"
+  "arr-rule:episode-quality-legacy",
+  "arr-rule:custom-format-upgrade",
+  "arr-rule:sample-indeterminate"
 ]
 ```
 
@@ -203,12 +205,12 @@ When Sonarr encounters these error messages during import, Torrentarr will:
 
 **Common error codes to add:**
 
-- `"Not an upgrade for existing episode file(s)"` – Prevents re-downloading lower quality
-- `"Unable to determine if file is a sample"` – Blocks sample/fake files
-- `"Not a Custom Format upgrade for existing episode file(s)."` – Rejects imports that are not a custom-format upgrade
+- `"arr-rule:episode-quality-legacy"` – Prevents re-downloading lower quality
+- `"arr-rule:sample-indeterminate"` – Blocks sample/fake files
+- `"arr-rule:custom-format-upgrade"` – Rejects imports that are not a custom-format upgrade
 - `"This file is a Proper and ReEncodes are not configured as preferred"` – Blocks re-encodes
 
-Existing preferred-word upgrade entries for this Arr type migrate to the current custom-format wording. The built-in upgrade entry matches standard score details appended by Arr; other custom entries remain literal. An omitted or empty list stays disabled.
+Select messages using the checkbox dropdown. See [Arr rejection rules](blocklist-rules.md) for rule IDs, supported wording, exact legacy matching and safety checks.
 
 **Disable error handling:**
 
@@ -571,9 +573,10 @@ ReSearch = true
 ImportMode = "Auto"
 RssSyncTimer = 1
 RefreshDownloadsTimer = 1
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing episode file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:episode-quality-legacy",
+  "arr-rule:sample-indeterminate"
 ]
 
 [Sonarr-TV.EntrySearch]
@@ -641,7 +644,8 @@ ReSearch = true
 ImportMode = "Copy"  # Copy to preserve seeding for anime trackers
 RssSyncTimer = 1
 RefreshDownloadsTimer = 1
-ArrErrorCodesToBlocklist = ["Not an upgrade for existing episode file(s)"]
+ArrBlocklistSelectionsVersion = 1
+ArrErrorCodesToBlocklist = ["arr-rule:episode-quality-legacy"]
 
 [Sonarr-Anime.EntrySearch]
 SearchMissing = true

@@ -725,6 +725,7 @@ Delegate saveConfig = async (HttpContext ctx, TorrentarrConfig config, Configura
 
         var updatedConfig = FlatToConfig(flatConfig, config);
         TrackerRules.NormalizeNested(updatedConfig);
+        ArrBlocklistRules.Normalize(updatedConfig);
         var renames = body?["renames"] as Newtonsoft.Json.Linq.JObject;
         InstanceRenamePersistence.Validate(config, updatedConfig, renames);
         TrackerRules.RenameReferences(config, updatedConfig, renames);
@@ -1389,6 +1390,7 @@ app.MapPost("/web/config/save", async (TorrentarrConfig updatedConfig, Torrentar
             return Results.Json(new { error = passwordHashError }, statusCode: 403);
 
         TrackerRules.NormalizeNested(updatedConfig);
+        ArrBlocklistRules.Normalize(updatedConfig);
         if (updatedConfig.Settings.IssueAlertsSecretUrl == "[redacted]")
             updatedConfig.Settings.IssueAlertsSecretUrl = config.Settings.IssueAlertsSecretUrl;
         var liveValidation = reloader.Validate(updatedConfig);

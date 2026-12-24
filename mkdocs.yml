@@ -230,6 +230,7 @@ nav:
     - configuration/arr/sonarr.md
     - configuration/arr/lidarr.md
     - configuration/arr/readarr.md
+    - configuration/arr/blocklist-rules.md
   - Torrent Settings: configuration/torrents.md
   - Maintenance Configuration: configuration/maintenance.md
   - Search & Requests:

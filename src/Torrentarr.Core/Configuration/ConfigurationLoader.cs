@@ -2378,6 +2378,7 @@ public class ConfigurationLoader
                 sb.AppendLine($"importMode = \"{EscapeTomlString(instance.ImportMode)}\"");
             sb.AppendLine($"RssSyncTimer = {instance.RssSyncTimer}");
             sb.AppendLine($"RefreshDownloadsTimer = {instance.RefreshDownloadsTimer}");
+            sb.AppendLine($"{ArrBlocklistRules.FormatKey} = 1");
             if (instance.ArrErrorCodesToBlocklist.Count == 0
                 && ArrBlocklistRules.RecommendedUpgradeRule(ArrSectionHelper.ArrTypeFromSectionName(kvp.Key)) is { } upgradeRule)
                 sb.AppendLine($"# Optional ArrErrorCodesToBlocklist entry: \"{upgradeRule}\"");

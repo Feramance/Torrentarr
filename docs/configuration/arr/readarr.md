@@ -2,6 +2,9 @@
 
 This guide covers how to configure Readarr instances in Torrentarr for book (and audiobook) library management. Readarr is **author → book** only — there is no track layer like Lidarr.
 
+
+See [Arr rejection rules](blocklist-rules.md) for checkbox choices, migration and safety checks.
+
 ---
 
 ## Quick Start
@@ -19,9 +22,9 @@ ReSearch = true
 ImportMode = "Auto"
 RssSyncTimer = 1
 RefreshDownloadsTimer = 1
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing book file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:book-upgrade"
 ]
 
 [Readarr-Books.Torrent]

@@ -249,6 +249,9 @@ public static class ConfigValidationHelper
             return (false, "Arr shared file filter references must name a configured list.");
 
         foreach (var (name, arr) in config.ArrInstances)
+            if (arr.ArrErrorCodesToBlocklist == null || arr.ArrErrorCodesToBlocklist.Any(value => value == null))
+                return (false, $"Integration '{name}': Arr error codes to blocklist must contain only strings.");
+        foreach (var (name, arr) in config.ArrInstances)
             if (FailedTorrentRouting.Validate(config, arr) is { } routeError)
                 return (false, $"Integration '{name}': {routeError}");
         if (ValidateProtection(config) is { } hnrError) return (false, hnrError);
