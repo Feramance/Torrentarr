@@ -24,7 +24,7 @@ public class ProcessOrchestratorServiceTests
     [InlineData("priority", "fallback")]
     [InlineData("priority", "failure")]
     [InlineData("category", "shutdown")]
-    public async Task InventoryObservation_FencesOnlyAuthoritativeScope(string operation, string outcome)
+    public async Task InventoryObservation_OnlyConfirmedAbsenceOrPresentInterruptionFencesTimers(string operation, string outcome)
     {
         var config = new TorrentarrConfig();
         config.TorrentClients["one"] = new() { Host = "fixture" };
@@ -32,7 +32,7 @@ public class ProcessOrchestratorServiceTests
             .UseSqlite("Data Source=:memory:").Options);
         db.Database.OpenConnection(); db.Database.EnsureCreated();
         var seen = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - 10;
-        foreach (var (client, hash, category) in new[] { ("ONE", "MISSING", "movies"), ("ONE", "OTHER", "tv"), ("ONE", "PRESENT-UP", "tv"), ("ONE", "PRESENT-DL", "tv"), ("SIBLING", "MISSING", "movies") })
+        foreach (var (client, hash, category) in new[] { ("ONE", "MISSING", "movies"), ("ONE", "OTHER", "tv"), ("ONE", "PRESENT-UP", "tv"), ("ONE", "PRESENT-DL", "tv"), ("ONE", "PRESENT-MOVIE", "movies"), ("SIBLING", "MISSING", "movies") })
         {
             foreach (var kind in new[] { "download-observation", "upload", "download" })
                 db.TorrentTimers.Add(new()
@@ -55,10 +55,11 @@ public class ProcessOrchestratorServiceTests
         List<TorrentInfo> full =
         [
             new() { Hash = "present-up", AddedOn = 1, Category = "tv", State = "stalledUP", Progress = 1, NumSeeds = 0, NumLeechs = 0, Uploaded = 0 },
-            new() { Hash = "present-dl", AddedOn = 1, Category = "tv", State = "stalledDL", Progress = 0.3 }
+            new() { Hash = "present-dl", AddedOn = 1, Category = "tv", State = "stalledDL", Progress = 0.3 },
+            new() { Hash = "present-movie", AddedOn = 1, Category = "movies", State = "stalledUP", Progress = 1, NumSeeds = 0, NumLeechs = 0, Uploaded = 0 }
         ];
         clientMock.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((string? category, string? _, CancellationToken _) => category == null ? full : []);
+            .ReturnsAsync((string? category, string? _, CancellationToken _) => category == null ? full : full.Where(t => t.Category == category).ToList());
         if (outcome == "failure")
             clientMock.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
                 .ThrowsAsync(new IOException("fixture read failure"));
@@ -93,15 +94,16 @@ public class ProcessOrchestratorServiceTests
         timers.Where(t => t.Client == "SIBLING").Should().OnlyContain(t => t.StartedAtUtc == seen);
         foreach (var timer in timers.Where(t => t.Client == "ONE"))
         {
-            bool reset = outcome == "failure" ? timer.Kind != "download"
-                : outcome != "shutdown" && (operation != "category" || timer.Category == "movies")
+            bool reset = outcome is "success" or "fallback"
                     && (timer.Hash switch
                     {
-                        "PRESENT-UP" => timer.Kind == "download-observation",
-                        "PRESENT-DL" => timer.Kind == "upload",
-                        _ => true
+                        "PRESENT-MOVIE" => timer.Kind == "download-observation",
+                        "PRESENT-UP" => operation != "category" && timer.Kind == "download-observation",
+                        "PRESENT-DL" => operation != "category" && timer.Kind == "upload",
+                        _ => operation != "category"
                     });
-            // A complete missing identity invalidates base timers as well; incompatible present state only resets observations.
+            // Only a successful complete inventory establishes absence; a failed read or category-filtered omission does not.
+            // An incompatible observed state only interrupts the relevant observation clock.
             timer.StartedAtUtc.Should().Be(reset ? 0 : seen, $"{operation}/{outcome}/{timer.Hash}/{timer.Kind}");
         }
         if (outcome == "fallback")
