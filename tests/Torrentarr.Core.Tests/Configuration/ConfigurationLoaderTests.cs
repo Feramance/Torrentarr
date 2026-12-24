@@ -101,7 +101,7 @@ public class ConfigurationLoaderTests : IDisposable
 
             [Sonarr-TV]
             Category = "tv"
-            ArrErrorCodesToBlocklist = ["arr-rule:sample", "arr-exact:custom", "arr-rule:future", "Sample"]
+            ArrErrorCodesToBlocklist = ["arr-rule:sample", "arr-exact:custom", "arr-rule:future", 42, "Sample"]
 
             [Radarr]
             Category = "movies"
@@ -114,7 +114,7 @@ public class ConfigurationLoaderTests : IDisposable
             var loader = new ConfigurationLoader(_tempFilePath);
             var config = loader.Load();
             var legacy = config.ArrInstances["Sonarr-TV"].ArrErrorCodesToBlocklist;
-            legacy.Should().Equal("arr-exact:arr-rule:sample", "arr-exact:arr-exact:custom", "arr-exact:arr-rule:future", "arr-rule:sample");
+            legacy.Should().Equal("arr-exact:arr-rule:sample", "arr-exact:arr-exact:custom", "arr-exact:arr-rule:future", "42", "arr-rule:sample");
             var rules = config.ArrInstances["Radarr"].ArrErrorCodesToBlocklist;
             rules.Should().Equal("arr-rule:sample", "arr-exact:arr-rule:sample");
 

@@ -285,13 +285,12 @@ public static class ArrBlocklistRules
         {
             var arrType = ArrSectionHelper.ArrTypeFromSectionName(section);
             if (arrType == null || value is not TomlTable arr
-                || !arr.TryGetValue("ArrErrorCodesToBlocklist", out var entryList) || entryList is not TomlArray entries
-                || entries.Any(entry => entry is not string)) continue;
+                || !arr.TryGetValue("ArrErrorCodesToBlocklist", out var entryList) || entryList is not TomlArray entries) continue;
             var legacy = !arr.TryGetValue(FormatKey, out var format);
             if (!legacy && format is not 1L)
                 throw new InvalidDataException($"Unsupported {FormatKey} in '{section}'.");
             // Before IDs existed, even a string identical to a new ID was an exact user message.
-            var values = entries.Cast<string>().Select(entry => legacy && (entry.StartsWith(RulePrefix, StringComparison.Ordinal)
+            var values = entries.Select(entry => entry?.ToString() ?? "").Select(entry => legacy && (entry.StartsWith(RulePrefix, StringComparison.Ordinal)
                 || entry.StartsWith(ExactPrefix, StringComparison.Ordinal)) ? ExactPrefix + entry : entry);
             var migrated = new TomlArray();
             foreach (var entry in Normalize(arrType, values)) migrated.Add(entry);
