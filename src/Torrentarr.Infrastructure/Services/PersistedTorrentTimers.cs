@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -25,9 +26,105 @@ internal static class PersistedTorrentTimers
     internal const string Upload = "upload";
     internal const string LegacyUpload = "legacy-upload";
 
-    internal static string Evidence(TorrentClientInstanceConfig? cfg, TorrentInfo torrent, params object?[] values)
-        => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
-            new { Host = cfg?.Host, Port = cfg?.Port, Type = cfg?.Type, torrent.SavePath, torrent.ContentPath, Values = values })));
+    private sealed record InFlight(string Database, string Client, string Hash, long AddedOn, string Kind, string Category, long ObservedAt);
+    private static readonly ConcurrentDictionary<Guid, InFlight> ObservationsInFlight = new();
+
+    private static InFlight[] InFlightFor(TorrentarrDbContext db, string client, long observedAt)
+    {
+        var database = PendingAdditionalStallReset.DatabaseIdentity(db);
+        return ObservationsInFlight.Values.Where(item => item.Database == database && item.Client == client
+            && item.ObservedAt <= observedAt).ToArray();
+    }
+
+    private static string Fingerprint(object? value)
+        => Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(value)));
+
+    // Preserve the original fingerprint for existing databases, but retain per-field fingerprints
+    // to distinguish missing evidence from positive changes on subsequent partial responses.
+    internal static string Evidence(TorrentClientInstanceConfig? cfg, TorrentInfo torrent, params (object? Value, bool Known)[] values)
+    {
+        var original = Fingerprint(new
+        {
+            Host = cfg?.Host,
+            Port = cfg?.Port,
+            Type = cfg?.Type,
+            torrent.SavePath,
+            torrent.ContentPath,
+            Values = values.Select(v => v.Value).ToArray()
+        });
+        var parts = new[] { "v1", original, Fingerprint(new { Host = cfg?.Host, Port = cfg?.Port, Type = cfg?.Type }),
+            string.IsNullOrEmpty(torrent.SavePath) ? "-" : Fingerprint(torrent.SavePath),
+            string.IsNullOrEmpty(torrent.ContentPath) ? "-" : Fingerprint(torrent.ContentPath) };
+        return string.Join('|', parts.Concat(values.Select(v => v.Known ? Fingerprint(v.Value) : "-")));
+    }
+
+    private static (bool Compatible, bool Unknown) CompareEvidence(string oldEvidence, string newEvidence)
+    {
+        if (oldEvidence == newEvidence) return (true, false);
+        var next = newEvidence.Split('|');
+        if (next.Length < 5 || next[0] != "v1") return (false, false);
+        if (oldEvidence == next[1]) return (true, false); // exact evidence from the previous release
+        var previous = oldEvidence.Split('|');
+        if (previous.Length != next.Length || previous[0] != "v1")
+            return (false, next.Skip(2).Contains("-"));
+        var comparable = previous.Skip(2).Zip(next.Skip(2)).ToArray();
+        if (comparable.Any(pair => pair.First != "-" && pair.Second != "-" && pair.First != pair.Second))
+            return (false, false);
+        return (true, comparable.Any(pair => pair.First != "-" && pair.Second == "-"));
+    }
+
+    internal static bool HasPositiveEvidenceChange(string oldEvidence, string newEvidence)
+        => CompareEvidence(oldEvidence, newEvidence) is (false, false);
+
+    internal const string DownloadFence = "download-fence";
+    internal const string UploadFence = "upload-fence";
+    private static bool IsUploadKind(string kind) => kind is Upload or LegacyUpload or UploadFence;
+    private static string ScopeFenceKey(string client, bool upload)
+        => MaintenancePersistence.Key(client, "$TIMER-SCOPE", upload ? UploadFence : DownloadFence);
+
+    private static void AdvanceScopeFence(TorrentarrDbContext db, string client, bool upload, long observedAt)
+    {
+        if (observedAt <= 0) return;
+        var key = ScopeFenceKey(client, upload);
+        var saved = db.MaintenanceState.AsNoTracking().Where(s => s.Key == key).Select(s => s.Data).SingleOrDefault();
+        if (long.TryParse(saved, out var previous) && previous >= observedAt) return;
+        // One watermark per client and timer family, not a row for every healthy torrent.
+        db.Database.ExecuteSqlInterpolated($"""
+            INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, CAST({observedAt} AS TEXT))
+            ON CONFLICT (Key) DO UPDATE SET Data=excluded.Data WHERE CAST(Data AS INTEGER) < {observedAt}
+            """);
+        if (previous / 3600 == observedAt / 3600) return;
+        // A no-longer-observed client cannot have a fresh in-flight sample beyond the maximum scan age.
+        // Expire only these bookkeeping rows; actual torrent intervals are independent.
+        var suffix = $"|$TIMER-SCOPE|{(upload ? UploadFence : DownloadFence)}";
+        var cutoff = observedAt - 2L * TorrentScanInterval.AllowedSeconds.Max();
+        db.Database.ExecuteSqlInterpolated($"""
+            DELETE FROM torrentarr_maintenance_state
+            WHERE substr(Key, -length({suffix})) = {suffix} AND CAST(Data AS INTEGER) < {cutoff}
+            """);
+    }
+
+    internal static Task ApplyPendingScopeFenceAsync(TorrentarrDbContext db, string client, bool upload, long observedAt,
+        CancellationToken ct, ILogger logger, IOperationalIssueReporter? issues)
+        => SqliteWriteRetry.RunAsync(db, Operation, _ =>
+        {
+            AdvanceScopeFence(db, client, upload, observedAt);
+            return Task.FromResult(true);
+        }, ct, logger, issues, client: client);
+
+    private static bool TryAdvanceScopeFence(TorrentarrDbContext db, string client, bool upload, long observedAt, ILogger logger)
+    {
+        try
+        {
+            WithShortTimeout(db, () => { AdvanceScopeFence(db, client, upload, observedAt); return true; });
+            return true;
+        }
+        catch (Exception ex) when (SqliteWriteRetry.FindSqlite(ex) is { SqliteErrorCode: 5 or 6 })
+        {
+            PendingAdditionalStallReset.RecordTimer(db, client, "SCOPE", 1, upload ? UploadFence : DownloadFence, observedAt, logger);
+            return false;
+        }
+    }
 
     internal static bool IsFresh(TorrentInfo torrent, long now, int scanInterval)
         => torrent.ObservedAtUnixSeconds > 0 && torrent.ObservedAtUnixSeconds <= now
@@ -39,45 +136,62 @@ internal static class PersistedTorrentTimers
         if (torrent.AddedOn <= 0 || torrent.AddedOn > observedAt || start <= 0 || start > observedAt
             || duration < 0 || !torrent.HasObservedCategory || string.IsNullOrEmpty(torrent.Hash) || string.IsNullOrEmpty(torrent.ClientInstanceId))
             return null;
-        if ((kind is Download or MetadataObservation or DownloadObservation or DownloadBaseObservation) && PendingAdditionalStallReset.IsPending(db, torrent.ClientInstanceId)
-            || (kind is Upload or LegacyUpload) && PendingAdditionalStallReset.IsPending(db, torrent.ClientInstanceId, upload: true))
-            return null;
         var client = torrent.ClientInstanceId.ToUpperInvariant();
         var hash = torrent.Hash.ToUpperInvariant();
         var category = CategoryPathHelper.NormalizeCategory(torrent.Category);
-        var expires = start + duration;
-        // A single short write preserves the original start across restarts and recalculates expiry
-        // only from the current duration. An older scanner cannot overwrite newer observations.
-        var row = WithShortTimeout(db, () =>
+        var observationId = Guid.NewGuid();
+        ObservationsInFlight[observationId] = new(PendingAdditionalStallReset.DatabaseIdentity(db), client, hash,
+            torrent.AddedOn, kind, category, observedAt);
+        try
         {
-            var query = db.TorrentTimers.AsNoTracking().Where(t => t.Client == client && t.Hash == hash
-                && t.AddedOn == torrent.AddedOn && t.Kind == kind);
-            var existing = query.SingleOrDefault();
-            if (existing != null && (existing.ObservedAtUtc > observedAt
-                || existing.ObservedAtUtc == observedAt && (existing.StartedAtUtc == 0
-                    || existing.Category == category && existing.Evidence == evidence
-                    && existing.StartedAtUtc >= resetBefore && existing.StartedAtUtc <= observedAt
-                    && existing.ExpiresAtUtc == existing.StartedAtUtc + duration))) return existing;
-            db.Database.ExecuteSqlInterpolated($"""
+            if ((kind is Download or MetadataObservation or DownloadObservation or DownloadBaseObservation) && PendingAdditionalStallReset.IsPending(db, torrent.ClientInstanceId)
+                || (kind is Upload or LegacyUpload) && PendingAdditionalStallReset.IsPending(db, torrent.ClientInstanceId, upload: true))
+                return null;
+            var expires = start + duration;
+            var scopeKey = ScopeFenceKey(client, IsUploadKind(kind));
+            // Timestamps have second precision: permit a first observation from the same authoritative scan.
+            // Exact existing timer interruptions at that second still win over delayed writes.
+            // A single short write preserves the original start across restarts and recalculates expiry
+            // only from the current duration. An older scanner cannot overwrite newer observations.
+            var row = WithShortTimeout(db, () =>
+            {
+                var query = db.TorrentTimers.AsNoTracking().Where(t => t.Client == client && t.Hash == hash
+                    && t.AddedOn == torrent.AddedOn && t.Kind == kind);
+                var existing = query.SingleOrDefault();
+                var comparison = existing == null ? (Compatible: false, Unknown: false) : CompareEvidence(existing.Evidence, evidence);
+                // Do not replace an existing clock when a formerly-known field is omitted.
+                if (existing is { StartedAtUtc: > 0 } && existing.Category == category && comparison.Unknown) return null;
+                var priorEvidence = existing?.Evidence ?? "";
+                if (existing != null && (existing.ObservedAtUtc > observedAt
+                    || existing.ObservedAtUtc == observedAt && (existing.StartedAtUtc == 0
+                        || existing.Category == category && existing.Evidence == evidence
+                        && existing.StartedAtUtc >= resetBefore && existing.StartedAtUtc <= observedAt
+                        && existing.ExpiresAtUtc == existing.StartedAtUtc + duration))) return existing;
+                db.Database.ExecuteSqlInterpolated($"""
                 INSERT INTO torrentarr_timers (Client, Hash, AddedOn, Kind, Category, Evidence, ObservedAtUtc, StartedAtUtc, ExpiresAtUtc)
-                VALUES ({client}, {hash}, {torrent.AddedOn}, {kind}, {category}, {evidence}, {observedAt}, {start}, {expires})
+                SELECT {client}, {hash}, {torrent.AddedOn}, {kind}, {category}, {evidence}, {observedAt}, {start}, {expires}
+                WHERE NOT EXISTS (SELECT 1 FROM torrentarr_maintenance_state WHERE Key = {scopeKey} AND CAST(Data AS INTEGER) > {observedAt})
+                    OR EXISTS (SELECT 1 FROM torrentarr_timers WHERE Client={client} AND Hash={hash} AND AddedOn={torrent.AddedOn} AND Kind={kind})
                 ON CONFLICT (Client, Hash, AddedOn, Kind) DO UPDATE SET
                     StartedAtUtc = CASE WHEN StartedAtUtc = 0 THEN excluded.ObservedAtUtc
-                        WHEN Category = excluded.Category AND Evidence = excluded.Evidence
+                        WHEN Category = excluded.Category AND (Evidence = excluded.Evidence OR (Evidence = {priorEvidence} AND {comparison.Compatible}))
                         AND StartedAtUtc >= {resetBefore} AND StartedAtUtc <= excluded.ObservedAtUtc
                         THEN StartedAtUtc ELSE excluded.StartedAtUtc END,
                     ExpiresAtUtc = CASE WHEN StartedAtUtc = 0 THEN excluded.ObservedAtUtc + {duration}
-                        WHEN Category = excluded.Category AND Evidence = excluded.Evidence
+                        WHEN Category = excluded.Category AND (Evidence = excluded.Evidence OR (Evidence = {priorEvidence} AND {comparison.Compatible}))
                         AND StartedAtUtc >= {resetBefore} AND StartedAtUtc <= excluded.ObservedAtUtc
                         THEN StartedAtUtc + {duration} ELSE excluded.ExpiresAtUtc END,
                     Category = excluded.Category, Evidence = excluded.Evidence, ObservedAtUtc = excluded.ObservedAtUtc
-                WHERE excluded.ObservedAtUtc > ObservedAtUtc
-                    OR (excluded.ObservedAtUtc = ObservedAtUtc AND StartedAtUtc > 0)
+                WHERE (excluded.ObservedAtUtc > ObservedAtUtc
+                    OR (excluded.ObservedAtUtc = ObservedAtUtc AND StartedAtUtc > 0))
+                    AND (Evidence = {priorEvidence} OR Evidence = excluded.Evidence OR StartedAtUtc = 0)
                 """);
-            return query.SingleOrDefault();
-        });
-        return row != null && row.StartedAtUtc > 0 && row.ObservedAtUtc == observedAt && row.Evidence == evidence && row.Category == category
-            ? row : null;
+                return query.SingleOrDefault();
+            });
+            return row != null && row.StartedAtUtc > 0 && row.ObservedAtUtc == observedAt && row.Evidence == evidence && row.Category == category
+                ? row : null;
+        }
+        finally { ObservationsInFlight.TryRemove(observationId, out _); }
     }
 
     internal static void Forget(TorrentarrDbContext db, TorrentInfo torrent, long observedAt, params string[] kinds)
@@ -88,8 +202,16 @@ internal static class PersistedTorrentTimers
         var query = db.TorrentTimers.Where(t => t.Client == client && t.Hash == hash && t.AddedOn == torrent.AddedOn
             && (t.ObservedAtUtc < observedAt || t.ObservedAtUtc == observedAt && t.StartedAtUtc > 0));
         if (kinds.Length != 0) query = query.Where(t => kinds.Contains(t.Kind));
-        // Keep the invalidation timestamp so an older in-flight observation cannot recreate a cleared timer.
-        // Never-observed timers remain a no-op and do not acquire SQLite's writer lock.
+        // An absent row needs an exact receipt only if a first observation could currently be committing.
+        // Do not generate a receipt for every unrelated healthy torrent if the database is busy.
+        var inFlight = InFlightFor(db, client, observedAt);
+        foreach (var upload in kinds.Select(IsUploadKind).Distinct())
+            if (!TryAdvanceScopeFence(db, client, upload, observedAt, NullLogger.Instance))
+                foreach (var kind in inFlight.Concat(InFlightFor(db, client, observedAt))
+                    .Where(item => item.Hash == hash && item.AddedOn == torrent.AddedOn && kinds.Contains(item.Kind)
+                        && IsUploadKind(item.Kind) == upload).Select(item => item.Kind).Distinct())
+                    PendingAdditionalStallReset.RecordTimer(db, client, hash, torrent.AddedOn, kind, observedAt, NullLogger.Instance);
+        // Preserve the interruption timestamp even when a prior first observation is still in flight.
         try
         {
             WithShortTimeout(db, () => query.Any() ? query.ExecuteUpdate(update => update
@@ -161,6 +283,10 @@ internal static class PersistedTorrentTimers
         }
         try
         {
+            // Fence delayed first observations before selecting the existing rows to reconcile.
+            var inFlight = InFlightFor(db, client, observedAt);
+            var downloadFence = TryAdvanceScopeFence(db, clientId, upload: false, observedAt, logger);
+            var uploadFence = TryAdvanceScopeFence(db, clientId, upload: true, observedAt, logger);
             // Determine concrete interrupted rows even if a previous receipt cannot be flushed yet.
             var storageHolds = new Dictionary<(string Hash, long AddedOn), bool>();
             bool ScopeInterrupted(TorrentTimer row, TorrentInfo item)
@@ -171,20 +297,38 @@ internal static class PersistedTorrentTimers
                     storageHolds[key] = held = FreeSpacePauseGuard.IsOwnedOrMarked(db, clientId, item);
                 return held;
             }
-            expired = (await query.AsNoTracking().ToListAsync(ct))
-                .Where(t => !active.TryGetValue((t.Hash, t.AddedOn), out var item) ? IsAbsent(t) : t.Kind switch
+            bool Interrupted(TorrentTimer t) => !active.TryGetValue((t.Hash, t.AddedOn), out var item) ? IsAbsent(t) : t.Kind switch
+            {
+                Upload => StalledUploadTracker.DefinitelyInterruptsUpload(item, item.State) || ScopeInterrupted(t, item),
+                LegacyUpload => StalledUploadTracker.DefinitelyInterruptsUpload(item, item.State, legacy: true) || ScopeInterrupted(t, item),
+                MetadataObservation => TorrentProcessor.HasKnownNonMetadataState(item)
+                    || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item) || ScopeInterrupted(t, item),
+                DownloadBaseObservation => DownloadStallTracker.IsMetadata(item)
+                    || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item) || item.ReportedDownloadSpeed > 0 || ScopeInterrupted(t, item),
+                DownloadObservation => DownloadStallTracker.IsMetadata(item)
+                    || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item) || ScopeInterrupted(t, item),
+                _ => false
+            };
+            expired = (await query.AsNoTracking().ToListAsync(ct)).Where(Interrupted).ToArray();
+            if (!downloadFence || !uploadFence)
+            {
+                // A failed writer may have an older first insert not visible in the selected rows.
+                // Persist a precise receipt only for such active observations that this inventory actually interrupts.
+                foreach (var pending in inFlight.Concat(InFlightFor(db, client, observedAt)).Distinct())
                 {
-                    Upload => StalledUploadTracker.DefinitelyInterruptsUpload(item, item.State) || ScopeInterrupted(t, item),
-                    LegacyUpload => StalledUploadTracker.DefinitelyInterruptsUpload(item, item.State, legacy: true) || ScopeInterrupted(t, item),
-                    MetadataObservation => TorrentProcessor.HasKnownNonMetadataState(item)
-                        || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item) || ScopeInterrupted(t, item),
-                    DownloadBaseObservation => DownloadStallTracker.IsMetadata(item)
-                        || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item) || item.ReportedDownloadSpeed > 0 || ScopeInterrupted(t, item),
-                    DownloadObservation => DownloadStallTracker.IsMetadata(item)
-                        || TorrentProcessor.DefinitelyInterruptsAdditionalStall(item) || ScopeInterrupted(t, item),
-                    _ => false
-                }).ToArray();
-            if (!await PendingAdditionalStallReset.FlushAsync(db, clientId, ct, logger, issues))
+                    if (category != null && !inventoryByHash.Contains(pending.Hash)) continue;
+                    var row = new TorrentTimer
+                    {
+                        Client = pending.Client,
+                        Hash = pending.Hash,
+                        AddedOn = pending.AddedOn,
+                        Kind = pending.Kind,
+                        Category = pending.Category
+                    };
+                    if (Interrupted(row)) PendingAdditionalStallReset.RecordTimer(db, clientId, row.Hash, row.AddedOn, row.Kind, observedAt, logger);
+                }
+            }
+            if (!downloadFence || !uploadFence || !await PendingAdditionalStallReset.FlushAsync(db, clientId, ct, logger, issues))
             {
                 RecordObservedInterruptions();
                 return;

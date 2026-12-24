@@ -1057,10 +1057,13 @@ public class SeedingService : ISeedingService
         var now = _stalledUploads.UtcNow.ToUnixTimeSeconds();
         if (!PersistedTorrentTimers.IsFresh(torrent, now, client?.TorrentScanIntervalSeconds ?? 30)) return null;
         var seen = torrent.ObservedAtUnixSeconds;
+        var lastActivity = torrent.LastActivity > 0 && torrent.LastActivity <= seen ? torrent.LastActivity : 0;
+        var completion = torrent.CompletionOn > 0 && torrent.CompletionOn <= seen ? torrent.CompletionOn : 0;
         return PersistedTorrentTimers.Observe(_dbContext, torrent,
             legacy ? PersistedTorrentTimers.LegacyUpload : PersistedTorrentTimers.Upload,
-            PersistedTorrentTimers.Evidence(client, torrent, torrent.CompletionOn, torrent.ObservedUploaded, torrent.LastActivity),
-            seen, seen, duration)?.ExpiresAtUtc;
+            PersistedTorrentTimers.Evidence(client, torrent, (torrent.CompletionOn, completion > 0),
+                (torrent.ObservedUploaded, torrent.ObservedUploaded is >= 0), (torrent.LastActivity, lastActivity > 0)),
+            seen, seen, duration, Math.Max(lastActivity, completion))?.ExpiresAtUtc;
     }
 
     internal DateTimeOffset? IdleSeedingLimitAt(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers, DateTimeOffset now)
@@ -1207,7 +1210,7 @@ public class SeedingService : ISeedingService
                 continue;
             }
             var observedAt = _clock.GetUtcNow().ToUnixTimeSeconds();
-            await RetirementGuard.ForgetAsync(_dbContext, _config, instanceName, category, torrents, cancellationToken);
+            await RetirementGuard.ForgetAsync(_dbContext, _config, instanceName, category, torrents, observedAt, cancellationToken);
             foreach (var t in torrents)
             {
                 if (t.State.Contains("up", StringComparison.OrdinalIgnoreCase) ||

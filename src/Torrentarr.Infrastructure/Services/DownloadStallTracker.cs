@@ -43,9 +43,9 @@ public sealed class DownloadStallTracker
                 && t.Hash == torrent.Hash.ToUpperInvariant() && t.AddedOn == torrent.AddedOn && t.Kind == PersistedTorrentTimers.DownloadBaseObservation);
             if (previous is { StartedAtUtc: > 0 })
             {
-                var fallbackEvidence = PersistedTorrentTimers.Evidence(client, torrent, false, torrent.Downloaded, torrent.AmountLeft, 0L, resumedAt);
+                var fallbackEvidence = PersistedTorrentTimers.Evidence(client, torrent, (false, true), (torrent.Downloaded, torrent.ObservedDownloaded.HasValue), (torrent.AmountLeft, torrent.ObservedAmountLeft.HasValue), (0L, true), (resumedAt, true));
                 if (reference > previous.StartedAtUtc || CanObserveBaseFallback(torrent)
-                    && (previous.Evidence != fallbackEvidence || previous.Category != CategoryPathHelper.NormalizeCategory(torrent.Category)))
+                    && (PersistedTorrentTimers.HasPositiveEvidenceChange(previous.Evidence, fallbackEvidence) || previous.Category != CategoryPathHelper.NormalizeCategory(torrent.Category)))
                     PersistedTorrentTimers.Forget(db, torrent, observedAt, PersistedTorrentTimers.DownloadBaseObservation);
                 else if (CanObserveBaseFallback(torrent))
                     PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.DownloadBaseObservation, fallbackEvidence,
@@ -53,8 +53,9 @@ public sealed class DownloadStallTracker
             }
         }
         return PersistedTorrentTimers.Observe(db, torrent, kind,
-            PersistedTorrentTimers.Evidence(client, torrent, metadata, torrent.Downloaded, torrent.AmountLeft,
-                reference, resumedAt), observedAt, additional || !native ? observedAt : reference, duration, resumedAt)?.ExpiresAtUtc;
+            PersistedTorrentTimers.Evidence(client, torrent, (metadata, true), (torrent.Downloaded, torrent.ObservedDownloaded.HasValue),
+                (torrent.AmountLeft, torrent.ObservedAmountLeft.HasValue), (reference, native || !additional), (resumedAt, true)),
+            observedAt, additional || !native ? observedAt : reference, duration, additional && native ? reference : resumedAt)?.ExpiresAtUtc;
     }
 
     // When the native last-activity timestamp is not available, only verified stalled payload observations can start a base clock.

@@ -251,7 +251,7 @@ public partial class TorrentProcessor : ITorrentProcessor
                 if (!StalledUploadTracker.CanObserveDisconnected(torrent, torrent.State))
                     _stalledUploads?.ForgetDisconnected(id, torrent.Hash);
             }
-            await RetirementGuard.ForgetAsync(_dbContext, _config, id, category, torrents, ct);
+            await RetirementGuard.ForgetAsync(_dbContext, _config, id, category, torrents, observedAt, ct);
             _downloadStalls?.ForgetMissing(id, category, torrents);
             await PersistedTorrentTimers.ForgetMissingAsync(_dbContext, id, category, torrents, observedAt, ct, _logger, _issues);
             observedClients.Add(id);
@@ -886,11 +886,11 @@ public partial class TorrentProcessor : ITorrentProcessor
                 || latest.HasObservedSuperSeeding && torrent.HasObservedSuperSeeding && latest.SuperSeeding != torrent.SuperSeeding))
                 await ResetObservedStallAsync(torrent, readCompleted, includeBase: latest == null || latest.AddedOn != torrent.AddedOn, ct);
         }
-        if (fresh && !stallState && state != TorrentState.Unknown)
+        if (fresh && !stallState && DefinitelyInterruptsBaseStall(torrent, arrCfg))
             await ResetObservedStallAsync(torrent, observedAt, includeBase: true, ct);
         else if (fresh && !continuousStall && DefinitelyInterruptsAdditionalStall(torrent))
             await ResetObservedStallAsync(torrent, observedAt, includeBase: false, ct);
-        var continuousStallHold = continuousStall && (_dbContext.Database.IsSqlite()
+        var continuousStallHold = additionalGrace > 0 && AvailabilityStallUnknown(torrent, arrCfg) || continuousStall && (_dbContext.Database.IsSqlite()
             ? await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => DownloadStallTracker.ObserveDeadline(_dbContext, clientConfig, torrent, timeNow, pause.ResumedAt,
                 additionalGrace, additional: true), ct, _logger, _issues) is not { } expiry || timeNow < expiry
             : (_downloadStalls?.Observe(torrent, fresh, observedAt, maxObservationGap, _config.Revision, pause.ResumedAt).Seconds ?? 0)
@@ -1829,6 +1829,8 @@ public partial class TorrentProcessor : ITorrentProcessor
             return true; // within delay, stalled_ignore = True
         }
 
+        if (AvailabilityStallUnknown(torrent, arrCfg)) return true;
+
         // Not stalled: remove allowed_stalled tag if present (qBitrr line 6056-6059)
         if (HasTag(torrent, AllowedStalledTag))
         {
@@ -1878,11 +1880,31 @@ public partial class TorrentProcessor : ITorrentProcessor
             || state == TorrentState.Downloading && (torrent.Progress >= 1 || torrent.ReportedAvailability is >= 1);
     }
 
+    private static bool DefinitelyInterruptsBaseStall(TorrentInfo torrent, ArrInstanceConfig? arr)
+    {
+        if (torrent.IsAutomationExcluded() || TorrentTags.Has(torrent.Tags, FreeSpacePausedTag)) return true;
+        var state = ParseTorrentState(torrent.State);
+        if (state == TorrentState.Unknown) return false;
+        if (state is TorrentState.MetadataDownloading or TorrentState.ForcedMetaDL or TorrentState.StalledDownloading) return false;
+        if (state != TorrentState.Downloading && !(arr == null && state == TorrentState.ForcedDownloading)) return true;
+        return torrent.Progress >= 1 || torrent.ReportedAvailability is >= 1
+            || arr?.Torrent.StallCheckAvailability == true && torrent.ReportedDownloadSpeed > arr.Torrent.StallMinimumDownloadSpeed;
+    }
+
+    private static bool AvailabilityStallUnknown(TorrentInfo torrent, ArrInstanceConfig? arr)
+    {
+        var state = ParseTorrentState(torrent.State);
+        return (arr == null && state is TorrentState.Downloading or TorrentState.ForcedDownloading
+                || arr?.Torrent.StallCheckAvailability == true && state == TorrentState.Downloading)
+            && !DefinitelyInterruptsBaseStall(torrent, arr)
+            && (torrent.ReportedAvailability is not >= 0 || arr != null && torrent.ReportedDownloadSpeed is not >= 0);
+    }
+
     internal static bool AvailabilityIndicatesStall(TorrentInfo torrent, ArrInstanceConfig? arr)
     {
         if (arr == null)
             return ParseTorrentState(torrent.State) is (TorrentState.Downloading or TorrentState.ForcedDownloading)
-                && torrent.Availability < 1;
+                && torrent.ReportedAvailability is >= 0 and < 1;
 
         return arr.Torrent.StallCheckAvailability && ParseTorrentState(torrent.State) == TorrentState.Downloading
             && torrent.Progress is >= 0 and < 1 && torrent.ReportedAvailability is >= 0 and < 1

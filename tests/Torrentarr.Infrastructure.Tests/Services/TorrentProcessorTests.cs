@@ -2299,6 +2299,76 @@ public sealed class TorrentProcessorTests : IDisposable
     }
 
     [Theory]
+    [InlineData(null, 0L, false)]
+    [InlineData(.5, null, false)]
+    [InlineData(1.0, 0L, true)]
+    [InlineData(.5, 101L, true)]
+    public async Task PartialAvailabilityDoesNotInvalidateObservedDownloadingStall(double? availability, long? speed, bool reset)
+    {
+        var clock = new Mock<TimeProvider>();
+        var now = DateTimeOffset.UtcNow;
+        clock.Setup(c => c.GetUtcNow()).Returns(() => now);
+        var first = now.ToUnixTimeSeconds();
+        var config = new TorrentarrConfig();
+        config.Settings.Tagless = true;
+        config.TorrentClients["qBit"] = new() { Host = "fixture", ManagedCategories = ["tv"] };
+        config.ArrInstances["Sonarr"] = new()
+        {
+            Type = "sonarr",
+            Category = "tv",
+            Torrent = new()
+            {
+                StalledDelay = 1,
+                StallCheckAvailability = true,
+                StallMinimumDownloadSpeed = 100,
+                ResetStallOnDownloadProgress = true
+            }
+        };
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, new Mock<ITorrentClientRegistry>().Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(), clock: clock.Object);
+        var torrent = new TorrentInfo
+        {
+            Hash = "synthetic",
+            Category = "tv",
+            State = "downloading",
+            AddedOn = first - 3600,
+            LastActivity = first - 10,
+            Progress = .5,
+            Downloaded = 50,
+            AmountLeft = 50,
+            Availability = .5,
+            DownloadSpeed = 0,
+            ObservedAtUnixSeconds = first
+        };
+        var cfg = config.GetTorrentClient("qBit");
+        Assert.NotNull(DownloadStallTracker.ObserveDeadline(_db, cfg, torrent, first, 0, 60, additional: false));
+        Assert.Equal(first + 60, DownloadStallTracker.ObserveDeadline(_db, cfg, torrent, first, 0, 60, additional: true));
+        now = now.AddSeconds(30);
+        var partial = new TorrentInfo
+        {
+            Hash = torrent.Hash,
+            Category = torrent.Category,
+            State = torrent.State,
+            AddedOn = torrent.AddedOn,
+            LastActivity = torrent.LastActivity,
+            Progress = torrent.Progress,
+            Downloaded = torrent.Downloaded,
+            AmountLeft = torrent.AmountLeft,
+            ObservedAtUnixSeconds = now.ToUnixTimeSeconds()
+        };
+        if (availability.HasValue) partial.Availability = availability.Value;
+        if (speed.HasValue) partial.DownloadSpeed = speed.Value;
+        var process = typeof(TorrentProcessor).GetMethod("ProcessSingleTorrentAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        await (Task)process.Invoke(processor, [partial, "tv", new TorrentProcessingStats(), CancellationToken.None])!;
+        var marker = _db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.DownloadObservation);
+        Assert.Equal(reset ? 0 : first, marker.StartedAtUtc);
+        now = now.AddSeconds(35);
+        torrent.ObservedAtUnixSeconds = now.ToUnixTimeSeconds();
+        Assert.Equal(reset ? now.ToUnixTimeSeconds() + 60 : first + 60,
+            DownloadStallTracker.ObserveDeadline(_db, cfg, torrent, now.ToUnixTimeSeconds(), 0, 60, additional: true));
+    }
+
+    [Theory]
     [InlineData("disabled-policy", true)]
     [InlineData("failed-read", true)]
     [InlineData("missing-client", true)]

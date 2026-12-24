@@ -66,9 +66,9 @@ public sealed class RetirementGuardTests
         Assert.True(await Allowed(1183, restarted));
         Assert.False(await Allowed(1244, restarted));
         Assert.True(await Allowed(1304, restarted));
-        await RetirementGuard.ForgetAsync(restarted, config, "qBit", "movies", [], default);
+        await RetirementGuard.ForgetAsync(restarted, config, "qBit", "movies", [], 1305, default);
         Assert.True(await Allowed(1305, restarted)); // A category-filtered omission is not proof of absence.
-        await RetirementGuard.ForgetAsync(restarted, config, "qBit", null, [], default);
+        await RetirementGuard.ForgetAsync(restarted, config, "qBit", null, [], 1305, default);
         Assert.False(await Allowed(1305, restarted));
         Assert.True(await Allowed(1365, restarted));
         item.AddedOn = 1300;
@@ -109,10 +109,13 @@ public sealed class RetirementGuardTests
         item.ObservedAtUnixSeconds = 1060;
         Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1060, default));
         var unknown = new TorrentInfo { Hash = item.Hash, AddedOn = item.AddedOn };
-        await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [unknown], default);
+        await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [unknown], 1060, default);
         Assert.Equal(1000, db.RetirementUploads.AsNoTracking().Single().Since);
         unknown.UploadSpeed = 1;
-        await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [unknown], default);
+        await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [unknown], 1059, default);
+        await RetirementGuard.ForgetAsync(db, config, "qBit", null, [], 1059, default);
+        Assert.Equal(1000, db.RetirementUploads.AsNoTracking().Single().Since);
+        await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [unknown], 1060, default);
         Assert.Empty(db.RetirementUploads);
         item.ObservedAtUnixSeconds = 1061;
         Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1061, default));

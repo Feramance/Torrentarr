@@ -19,7 +19,7 @@ internal static class PendingAdditionalStallReset
     private static readonly ConcurrentDictionary<(string Database, string Client), long> PendingUpload = new();
     private static readonly ConcurrentDictionary<(string Database, string Client, string Hash, long AddedOn, string Kind), long> PendingTimers = new();
     private const string TimerSuffix = ".timer.pending";
-    private static bool IsUpload(string kind) => kind is PersistedTorrentTimers.Upload or PersistedTorrentTimers.LegacyUpload;
+    private static bool IsUpload(string kind) => kind is PersistedTorrentTimers.Upload or PersistedTorrentTimers.LegacyUpload or PersistedTorrentTimers.UploadFence;
 
 
     private static ((string Database, string Client) Key, string? Directory) Scope(TorrentarrDbContext db, string clientId, bool upload)
@@ -39,6 +39,8 @@ internal static class PendingAdditionalStallReset
             Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(client))) + (upload ? "-upload" : ""));
         return ((database, client), folder);
     }
+
+    internal static string DatabaseIdentity(TorrentarrDbContext db) => Scope(db, "", false).Key.Database;
 
     private static string[] Receipts(string? directory)
     {
@@ -74,6 +76,8 @@ internal static class PendingAdditionalStallReset
         if (!db.Database.IsSqlite() || addedOn <= 0 || observedAt <= 0 || string.IsNullOrEmpty(hash)) return;
         var scope = Scope(db, clientId, IsUpload(kind));
         var key = (scope.Key.Database, scope.Key.Client, hash.ToUpperInvariant(), addedOn, kind);
+        if (kind is PersistedTorrentTimers.UploadFence or PersistedTorrentTimers.DownloadFence
+            && PendingTimers.TryGetValue(key, out var existing) && existing >= observedAt) return;
         PendingTimers.AddOrUpdate(key, observedAt, (_, previous) => Math.Max(previous, observedAt));
         if (scope.Directory == null) return;
         try
@@ -131,7 +135,7 @@ internal static class PendingAdditionalStallReset
                     || seen <= 0 || addedOn <= 0 || IsUpload(parts[2]) != upload
                     || parts[2] is not (PersistedTorrentTimers.Upload or PersistedTorrentTimers.LegacyUpload
                         or PersistedTorrentTimers.Download or PersistedTorrentTimers.MetadataObservation or PersistedTorrentTimers.DownloadObservation
-                        or PersistedTorrentTimers.DownloadBaseObservation))
+                        or PersistedTorrentTimers.DownloadBaseObservation or PersistedTorrentTimers.DownloadFence or PersistedTorrentTimers.UploadFence))
                     throw new InvalidDataException("A pending timer receipt has an invalid identity.");
                 string hash;
                 try { hash = Encoding.UTF8.GetString(Convert.FromHexString(parts[3])); }
@@ -152,7 +156,10 @@ internal static class PendingAdditionalStallReset
             await PersistedTorrentTimers.ForgetObservationsForClientAsync(db, clientId, observedAt, upload, ct, logger, issues);
         foreach (var (key, timestamp) in exact)
         {
-            await PersistedTorrentTimers.ForgetObservedTimerAsync(db, clientId, key.Hash, key.AddedOn, key.Kind, timestamp, ct, logger, issues);
+            if (key.Kind is PersistedTorrentTimers.DownloadFence or PersistedTorrentTimers.UploadFence)
+                await PersistedTorrentTimers.ApplyPendingScopeFenceAsync(db, clientId, upload, timestamp, ct, logger, issues);
+            else
+                await PersistedTorrentTimers.ForgetObservedTimerAsync(db, clientId, key.Hash, key.AddedOn, key.Kind, timestamp, ct, logger, issues);
             if (PendingTimers.TryGetValue(key, out var savedTimer) && savedTimer <= timestamp)
                 PendingTimers.TryRemove(new KeyValuePair<(string Database, string Client, string Hash, long AddedOn, string Kind), long>(key, savedTimer));
         }

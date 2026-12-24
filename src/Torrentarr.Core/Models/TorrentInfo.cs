@@ -108,7 +108,10 @@ public class TorrentInfo
     public string ContentPath { get; set; } = "";
 
     [JsonProperty("amount_left")]
-    public long AmountLeft { get; set; }
+    public long AmountLeft { get => ObservedAmountLeft ?? 0; set => ObservedAmountLeft = value; }
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public long? ObservedAmountLeft { get; private set; }
 
     [JsonProperty("availability", NullValueHandling = NullValueHandling.Ignore)]
     public double Availability { get => ReportedAvailability ?? 0; set => ReportedAvailability = value; }
