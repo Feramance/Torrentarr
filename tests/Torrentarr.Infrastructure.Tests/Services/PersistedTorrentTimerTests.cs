@@ -703,8 +703,9 @@ public sealed class PersistedTorrentTimerTests
         if (omission.EndsWith("upload-speed", StringComparison.Ordinal) || omission.EndsWith("remaining", StringComparison.Ordinal))
         {
             Assert.Null(service.IdleSeedingLimitAt(partial, trackers, clock.Now));
+            var expectedBlocker = omission.EndsWith("remaining", StringComparison.Ordinal) ? "torrent.invalid-evidence" : "seeding.limit";
             Assert.Contains((await service.EvaluateRemovalAsync(partial, TorrentRemovalIntent.SeedingLimit)).Blockers,
-                blocker => blocker.Code == "seeding.limit");
+                blocker => blocker.Code == expectedBlocker);
         }
         Assert.Equal(first, db.TorrentTimers.AsNoTracking().Single().StartedAtUtc);
         clock.Now = clock.Now.AddSeconds(1);

@@ -1374,28 +1374,33 @@ static async Task<IResult> HandleTestConnection(TestConnectionRequest req, Torre
         var profiles = new List<QualityProfile>();
         var arrType = req.ArrType.ToLowerInvariant();
 
+        IDisposable client;
         Func<Task<SystemInfo>> getSystemInfo;
         Func<Task<List<QualityProfile>>> getProfiles;
 
         switch (arrType)
         {
             case "radarr":
-                var radarr = new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(uri, apiKey, skipTls, followRedirects: false);
+                var radarr = new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(uri, apiKey, skipTls);
+                client = radarr;
                 getSystemInfo = () => radarr.GetSystemInfoAsync();
                 getProfiles = () => radarr.GetQualityProfilesAsync();
                 break;
             case "sonarr":
-                var sonarr = new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(uri, apiKey, skipTls, followRedirects: false);
+                var sonarr = new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(uri, apiKey, skipTls);
+                client = sonarr;
                 getSystemInfo = () => sonarr.GetSystemInfoAsync();
                 getProfiles = () => sonarr.GetQualityProfilesAsync();
                 break;
             case "lidarr":
-                var lidarr = new Torrentarr.Infrastructure.ApiClients.Arr.LidarrClient(uri, apiKey, skipTls, followRedirects: false);
+                var lidarr = new Torrentarr.Infrastructure.ApiClients.Arr.LidarrClient(uri, apiKey, skipTls);
+                client = lidarr;
                 getSystemInfo = () => lidarr.GetSystemInfoAsync();
                 getProfiles = () => lidarr.GetQualityProfilesAsync();
                 break;
             case "readarr":
-                var readarr = new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(uri, apiKey, skipTls, followRedirects: false);
+                var readarr = new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(uri, apiKey, skipTls);
+                client = readarr;
                 getSystemInfo = () => readarr.GetSystemInfoAsync();
                 getProfiles = () => readarr.GetQualityProfilesAsync();
                 break;
@@ -1403,6 +1408,7 @@ static async Task<IResult> HandleTestConnection(TestConnectionRequest req, Torre
                 return Results.BadRequest(new { error = $"Invalid arrType: {req.ArrType}" });
         }
 
+        using var ownedClient = client;
         systemInfo = await getSystemInfo();
         if (string.IsNullOrWhiteSpace(systemInfo?.Version))
             return Results.Ok(new { success = false, message = "Connection test failed" });

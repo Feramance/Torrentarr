@@ -1901,10 +1901,11 @@ public sealed class TorrentProcessorTests : IDisposable
             RatioLimit = -1,
             SeedingTimeLimit = -1
         };
+        await using var arr = new IdleArrFixture();
         var config = new TorrentarrConfig();
         config.Settings.Tagless = true;
         config.QBitInstances[instance] = new();
-        config.ArrInstances["Radarr-HD"] = new() { Category = category, Type = "radarr", Torrent = { AutoDelete = true } };
+        config.ArrInstances["Radarr-HD"] = new() { Category = category, Type = "radarr", URI = arr.Url, Torrent = { AutoDelete = true } };
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
@@ -1995,6 +1996,7 @@ public sealed class TorrentProcessorTests : IDisposable
             AddedOn = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds(),
             CompletionOn = DateTimeOffset.UtcNow.AddHours(-1).ToUnixTimeSeconds()
         };
+        await using var arr = new IdleArrFixture();
         var config = new TorrentarrConfig();
         config.Settings.Tagless = true;
         config.QBitInstances[instance] = new()
@@ -2005,6 +2007,7 @@ public sealed class TorrentProcessorTests : IDisposable
         {
             Category = category,
             Type = "radarr",
+            URI = arr.Url,
             Torrent = { AutoDelete = true, FileExtensionAllowlist = [@"\.mkv$"] }
         };
         var client = new Mock<ITorrentClient>();

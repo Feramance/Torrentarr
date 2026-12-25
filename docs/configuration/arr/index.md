@@ -68,7 +68,7 @@ APIKey = "your-api-key-here"
 ```
 
 - **Name** - Unique identifier for this instance
-- **URI** - Full URL to the Arr application
+- **URI** - Final full URL to the Arr application, including any reverse-proxy base path. Use the actual HTTP or HTTPS endpoint rather than a URL that redirects; authenticated requests do not follow redirects to protect API keys and prevent operations against another endpoint.
 - **APIKey** - API key from Settings → General in the Arr UI
 
 ### Optional Settings

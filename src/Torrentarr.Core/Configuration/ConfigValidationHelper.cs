@@ -98,13 +98,25 @@ public static class ConfigValidationHelper
             "AllowInsecureExposure must be true when AuthDisabled is true and Host is 0.0.0.0 or ::");
     }
 
+    internal static string TorrentClientEnvironmentPrefix(string id)
+        => "TORRENTARR_CLIENT_" + string.Concat(id.Select(c => char.IsLetterOrDigit(c) ? char.ToUpperInvariant(c) : '_')) + "_";
+
     internal static string? DuplicateTorrentClientIdError(TorrentarrConfig config)
     {
         var duplicate = config.QBitInstances.Keys.Intersect(config.TorrentClients.Keys, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
         if (duplicate != null) return $"Torrent client instance '{duplicate}' is declared in both legacy and canonical sections.";
         var sameSection = config.QBitInstances.Keys.Concat(config.TorrentClients.Keys)
             .GroupBy(id => id, StringComparer.OrdinalIgnoreCase).FirstOrDefault(group => group.Skip(1).Any());
-        return sameSection == null ? null : $"Torrent client instance '{sameSection.Key}' is declared more than once (IDs are case-insensitive).";
+        if (sameSection != null) return $"Torrent client instance '{sameSection.Key}' is declared more than once (IDs are case-insensitive).";
+        var invalid = config.QBitInstances.Keys.Concat(config.TorrentClients.Keys).FirstOrDefault(id => id.Contains('|'));
+        if (invalid != null) return $"Torrent client instance '{invalid}' cannot contain '|'; it is reserved as a persisted state delimiter.";
+
+        string[] fields = ["TYPE", "DISABLED", "AUTO_RESUME", "HOST", "PORT", "USERNAME", "PASSWORD"];
+        var collision = config.TorrentClients.Keys.GroupBy(TorrentClientEnvironmentPrefix, StringComparer.Ordinal)
+            .FirstOrDefault(group => group.Skip(1).Any()
+                && fields.Any(field => !string.IsNullOrEmpty(Environment.GetEnvironmentVariable(group.Key + field))));
+        return collision == null ? null
+            : $"Torrent client environment overrides are ambiguous for {string.Join(", ", collision.Select(id => $"'{id}'"))} ({collision.Key}*). Rename one client or remove the overlapping overrides.";
     }
 
     public static (bool Ok, string? Error) ValidateTorrentClients(TorrentarrConfig config)

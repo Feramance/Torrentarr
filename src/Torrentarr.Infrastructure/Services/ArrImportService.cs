@@ -8,7 +8,6 @@ using Torrentarr.Infrastructure.Database;
 using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json.Linq;
 using Microsoft.Extensions.Logging;
-using Microsoft.Extensions.Logging.Abstractions;
 
 namespace Torrentarr.Infrastructure.Services;
 
@@ -18,7 +17,6 @@ public partial class ArrImportService : IArrImportService
     private readonly TorrentarrConfig _config;
     private readonly ITorrentClientRegistry _qbitManager;
     private readonly TorrentarrDbContext _dbContext;
-    private readonly ISearchExecutor _searchExecutor;
     private readonly IOperationalIssueReporter? _issues;
     private readonly SharedFileFilterService? _sharedFilters;
     private readonly ISeedingService? _seedingService;
@@ -29,7 +27,7 @@ public partial class ArrImportService : IArrImportService
         TorrentarrConfig config,
         ITorrentClientRegistry qbitManager,
         TorrentarrDbContext dbContext,
-        ISearchExecutor? searchExecutor = null, IOperationalIssueReporter? issues = null, SharedFileFilterService? sharedFilters = null, TimeProvider? clock = null,
+        IOperationalIssueReporter? issues = null, SharedFileFilterService? sharedFilters = null, TimeProvider? clock = null,
         ISeedingService? seedingService = null)
     {
         _logger = logger;
@@ -40,9 +38,6 @@ public partial class ArrImportService : IArrImportService
         _config = config;
         _qbitManager = qbitManager;
         _dbContext = dbContext;
-        var coordinator = new DatabaseRestartCoordinator();
-        _searchExecutor = searchExecutor ?? new SearchExecutor(NullLogger<SearchExecutor>.Instance, config, dbContext,
-            new QualityProfileSwitcherService(NullLogger<QualityProfileSwitcherService>.Instance, dbContext, coordinator, issues), coordinator, issues);
     }
 
     private OperationalIssueReport ImportIssue(string operation, string category, string hash) => new(
@@ -305,7 +300,8 @@ public partial class ArrImportService : IArrImportService
     private async Task<bool> IsImportQueueClearAsync(ArrInstanceConfig arr, TorrentInfo torrent, CancellationToken ct)
     {
         using var client = ArrImportClient.Create(arr);
-        return (await ReadOwnedImportQueueAsync(client, torrent, ct)).Count == 0;
+        return (await ReadOwnedImportQueueAsync(client, torrent, ct)).Count == 0
+            && !await HasUnfinishedImportCommandAsync(client, torrent.Hash, ct);
     }
 
     public async Task MarkAsImportedAsync(string instanceId, string hash, IEnumerable<string> tags, CancellationToken cancellationToken = default)

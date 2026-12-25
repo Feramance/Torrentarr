@@ -26,7 +26,9 @@ public static class HttpRetryHelper
         RestClient client,
         RestRequest request,
         CancellationToken ct = default, bool returnInternalServerError = false) =>
-        await ExecuteAsync(client, request, returnInternalServerError ? ArrMetadataFallbackPipeline : ArrPipeline, "Arr", ct);
+        // An ambiguous mutation reply can arrive after the server already applied it.
+        await ExecuteAsync(client, request,
+            IsRead(request) ? (returnInternalServerError ? ArrMetadataFallbackPipeline : ArrPipeline) : null, "Arr", ct);
 
     public static async Task<RestResponse> ExecuteQBitAsync(
         RestClient client,

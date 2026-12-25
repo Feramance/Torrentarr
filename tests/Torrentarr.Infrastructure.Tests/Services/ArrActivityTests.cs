@@ -69,6 +69,23 @@ public sealed class ArrActivityTests : IDisposable
         response.IsSuccessful.Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"id\":\"42\"}")]
+    [InlineData("{\"id\":42,\"id\":43}")]
+    [InlineData("{\"id\":42,\"Id\":43}")]
+    public async Task MalformedCommandReceiptCannotRecordActivityOrInvokeReceiptCallback(string payload)
+    {
+        await using var db = Db();
+        var request = new RestRequest("/api/v3/command", Method.Post);
+        var response = new RestResponse { StatusCode = HttpStatusCode.Accepted, IsSuccessStatusCode = true, ResponseStatus = ResponseStatus.Completed, Content = payload };
+        var callbacks = 0;
+        using (ArrActivityTracking.Begin(db, NullLogger.Instance, "Sonarr-one", _settings, "import", "hash", receipt: (_, _) => callbacks++))
+            await ArrActivityTracking.RecordAcceptedAsync(request, response, default);
+        callbacks.Should().Be(0);
+        (await db.ArrActivityOperations.ToListAsync()).Should().BeEmpty();
+    }
+
     [Fact]
     public async Task Tracking_AttributesNestedScopesAndPersistsWithoutChangingMainResponse()
     {
@@ -246,7 +263,7 @@ public sealed class ArrActivityTests : IDisposable
         var queryTimes = new List<long>();
         Task<JArray> Read(ArrInstanceConfig _, string resource, CancellationToken ct)
         {
-            if (resource == "command") return Task.FromResult(JArray.Parse("[{\"id\":1,\"status\":\"completed\"}]"));
+            if (resource == "command") return Task.FromResult(JArray.Parse("[{\"id\":1,\"name\":\"ManualImport\",\"status\":\"completed\"}]"));
             resource.Should().EndWith("&eventType=3");
             queryTimes.Add(DateTimeOffset.Parse(Uri.UnescapeDataString(resource.Split("date=")[1].Split('&')[0]),
                 System.Globalization.CultureInfo.InvariantCulture).ToUnixTimeSeconds());
@@ -281,7 +298,7 @@ public sealed class ArrActivityTests : IDisposable
         string? query = null;
         Task<JArray> Read(ArrInstanceConfig _, string resource, CancellationToken ct)
         {
-            if (resource == "command") return Task.FromResult(JArray.Parse("[{\"id\":1,\"status\":\"completed\"}]"));
+            if (resource == "command") return Task.FromResult(JArray.Parse("[{\"id\":1,\"name\":\"ManualImport\",\"status\":\"completed\"}]"));
             query = resource;
             return Task.FromResult(new JArray(new JObject { ["id"] = 5, ["downloadId"] = "HASH", ["eventType"] = eventType, ["date"] = Now.ToString("O") }));
         }
@@ -292,12 +309,27 @@ public sealed class ArrActivityTests : IDisposable
     }
 
     [Fact]
+    public async Task CollectorCannotCountMalformedCommandInventoryAsObservedCompletion()
+    {
+        await using (var db = Db()) { db.Add(Operation(1, "import", "HASH")); await db.SaveChangesAsync(); }
+        var statuses = new Dictionary<string, ProcessStatus> { ["Sonarr-one"] = new() { IsAlive = true, LastHeartbeat = Now.UtcDateTime, QueueCount = 7 } };
+        Task<JArray> Read(ArrInstanceConfig _, string resource, CancellationToken ct) => Task.FromResult(resource == "command"
+            ? new JArray(new JObject())
+            : new JArray(new JObject { ["id"] = 5, ["downloadId"] = "HASH", ["eventType"] = "downloadFolderImported", ["date"] = Now.ToString("O") }));
+        var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config, NullLogger<ArrActivityCollector>.Instance);
+        await collector.CollectAsync(Now, statuses, Read);
+        await using var check = Db();
+        (await check.ArrActivityOperations.SingleAsync()).Outcome.Should().Be("pending");
+        (await check.ArrActivitySamples.SingleAsync()).CompletionObserved.Should().BeFalse();
+    }
+
+    [Fact]
     public async Task Collector_RestartsWithPendingWorkAndSamplesFreshHeartbeatsOncePerMinute()
     {
         await using (var db = Db()) { db.Add(Operation(1)); await db.SaveChangesAsync(); }
         var statuses = new Dictionary<string, ProcessStatus> { ["Sonarr-one"] = new() { IsAlive = true, LastHeartbeat = Now.UtcDateTime, QueueCount = 7 } };
         var calls = 0;
-        Task<JArray> Read(ArrInstanceConfig _, string resource, CancellationToken ct) { calls++; return Task.FromResult(JArray.Parse("[{\"id\":1,\"status\":\"completed\",\"result\":\"successful\"}]")); }
+        Task<JArray> Read(ArrInstanceConfig _, string resource, CancellationToken ct) { calls++; return Task.FromResult(JArray.Parse("[{\"id\":1,\"name\":\"EpisodeSearch\",\"status\":\"completed\",\"result\":\"successful\"}]")); }
         var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config, NullLogger<ArrActivityCollector>.Instance);
         await collector.CollectAsync(Now, statuses, Read);
         await collector.CollectAsync(Now.AddSeconds(10), statuses, Read);

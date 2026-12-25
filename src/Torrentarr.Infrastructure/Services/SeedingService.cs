@@ -753,6 +753,11 @@ public class SeedingService : ISeedingService
             }
             if (torrent.Progress >= 1)
             {
+                if (torrent.ObservedAmountLeft != 0)
+                {
+                    Block("torrent.invalid-evidence", "The completed torrent has no consistent observation of zero remaining bytes.", "Wait for a complete fresh client sample.");
+                    return new(blockers);
+                }
                 if (TorrentProcessor.IsFinishedPausedUpload(torrent) && !StalledUploadTracker.HasVerifiedIdlePayload(torrent))
                     Block("torrent.invalid-evidence", "The paused upload is not confirmed complete and inactive.",
                         "Wait for a consistent client sample reporting zero remaining bytes and upload speed.");
@@ -858,6 +863,7 @@ public class SeedingService : ISeedingService
         {
             ("AddedOn", expected.AddedOn, current.AddedOn), ("Category", expected.Category, current.Category),
             ("State", expected.State, current.State), ("Progress", expected.Progress, current.Progress),
+            ("RemainingBytes", expected.ObservedAmountLeft, current.ObservedAmountLeft),
             ("LastActivity", expected.LastActivity, current.LastActivity), ("SavePath", expected.SavePath, current.SavePath),
             ("ContentPath", expected.ContentPath, current.ContentPath)
         };
@@ -867,7 +873,8 @@ public class SeedingService : ISeedingService
     internal static bool SameRemovalCandidate(TorrentInfo expected, TorrentInfo current, string? expectedState = null)
         => expected.EndpointBinding == current.EndpointBinding && expected.AddedOn == current.AddedOn && expected.Category == current.Category
             && (expectedState ?? expected.State) == current.State && expected.Progress == current.Progress && expected.LastActivity == current.LastActivity
-            && expected.SavePath == current.SavePath && expected.ContentPath == current.ContentPath;
+            && expected.SavePath == current.SavePath && expected.ContentPath == current.ContentPath
+            && (expected.Progress < 1 || expected.ObservedAmountLeft == current.ObservedAmountLeft);
 
     /// <summary>
     /// Check if torrent meets removal conditions based on RemoveMode.

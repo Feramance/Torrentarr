@@ -79,7 +79,7 @@ public static class RadarrSearchReceipt
             var colon = scope.LastIndexOf(':');
             if (separator <= 0 || colon <= separator || !int.TryParse(scope[(colon + 1)..], out var movieId) || movieId <= 0)
                 continue;
-            holds.Add((new Hold(id, row.Key[..separator], movieId), row.Key, row.Data, claim.AcceptedId.HasValue));
+            holds.Add((new Hold(id, row.Key[..separator], movieId), row.Key, row.Data, claim.AcceptedId is > 0));
         }
         return holds;
     }
@@ -205,6 +205,18 @@ public static class RadarrSearchReceipt
             ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.RemoveAcceptedSearchReceiptAsync(db, key, expected));
 
         if (!ownsNewClaim) ArrActivityTracking.RecordSearchRecovery();
+
+        // Old releases could persist zero for an ambiguous successful POST. It never proves
+        // acceptance, and even an untimed legacy row must not become a fresh submission.
+        if (claim.AcceptedId is <= 0)
+        {
+            var unknown = claim with { AcceptedId = null, SubmittedAt = claim.SubmittedAt ?? DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
+            var corrected = JsonConvert.SerializeObject(unknown);
+            if (!await MaintenancePersistence.FinishClaimAsync(db, key, stored!, corrected))
+                throw new RadarrSearchSubmissionUnknownException(previouslyHeld: true);
+            claim = unknown;
+            stored = corrected;
+        }
 
         if (claim.AcceptedId is { } knownId)
         {

@@ -152,7 +152,7 @@ public partial class ArrImportService
             }
             if (configuredQueueRejection && (arr.Torrent.RescueBlockedImports || rows.Any(row => !IsConfiguredQueueRejection(arr, row))))
                 throw new IOException("An affected Arr queue row is not a configured rejection.");
-            if ((requireClientRoute && !requireStall || configuredQueueRejection) && !await IsImportInactiveAsync(arr, torrent.Hash, ct))
+            if ((requireClientRoute && !requireStall || configuredQueueRejection) && !await IsImportInactiveAsync(_config, arr, torrent, ct))
                 throw new IOException("An affected Arr still has an active import; preserve its payload.");
             var candidates = rows.SelectMany(row => row.Candidates).DistinctBy(candidate => (candidate.ArrId, candidate.SeriesId)).ToArray();
             if (rows.Any(row => row.Id <= 0 || arr.ReSearch && row.Candidates.Length == 0)
@@ -594,7 +594,7 @@ public partial class ArrImportService
             return false;
 
         var currentRows = await ReadCurrentQueueRejectionRowsAsync(arr, queueId, torrent, values => MatchesQueueRejection(arr, values), ct);
-        if (currentRows == null || !await IsImportInactiveAsync(arr, torrent.Hash, ct) || !_config.IsOperationCurrent()) return false;
+        if (currentRows == null || !await IsImportInactiveAsync(_config, arr, torrent, ct) || !_config.IsOperationCurrent()) return false;
         if (!await HasNoQueueRejectionImportHistoryAsync(arr, torrent,
                 currentRows.Select(row => row.OutputPath).Concat(plan.Files.SelectMany(file => new[] { file.Path, file.OwnedPath })), ct)
             || await ReadImportPayloadProofAsync(torrent, plan, ct) != ImportPayloadProof.Matches) return false;
@@ -720,7 +720,7 @@ public partial class ArrImportService
         if (arr.Torrent.RescueBlockedImports || arr.ArrErrorCodesToBlocklist.Count == 0) return false;
         var started = DateTime.UtcNow;
         if (!await IsErrorBlocklistStillCurrentAsync(arr, queueId, torrent, values => MatchesQueueRejection(arr, values), ct)
-            || !await IsImportInactiveAsync(arr, torrent.Hash, ct) || !_config.IsOperationCurrent()) return false;
+            || !await IsImportInactiveAsync(_config, arr, torrent, ct) || !_config.IsOperationCurrent()) return false;
         if (HasUnsettledQueueRejectionImport(torrent))
         {
             if (!await ReconcileRejectedImportClaimAsync(arr, queueId, torrent, category, ct)) return false;
@@ -751,7 +751,7 @@ public partial class ArrImportService
         {
             if (HasUnsettledQueueRejectionImport(torrent)) return false;
             var rows = await ReadCurrentQueueRejectionRowsAsync(arr, queueId, torrent, values => MatchesQueueRejection(arr, values), token);
-            return rows != null && await IsImportInactiveAsync(arr, torrent.Hash, token)
+            return rows != null && await IsImportInactiveAsync(_config, arr, torrent, token)
                 && _qbitManager.GetClient(torrent.ClientInstanceId) is { } torrentClient
                 && await ConfirmedImportStillAllowsRemovalAsync(_dbContext, torrentClient, _config, torrent, token, _sharedFilters,
                     _qbitManager, configuredQueueRejection: true)
@@ -809,7 +809,7 @@ public partial class ArrImportService
                     || !action.Rows.ToHashSet().SetEquals(rows.Select(row => row.Id))
                     || rows.Any(row => !IsConfiguredQueueRejection(affected, row)
                         || !action.QueueEvidence.TryGetValue(row.Id, out var saved) || !MatchesQueueRowEvidence(row, saved))
-                    || !await IsImportInactiveAsync(affected, torrent.Hash, token)
+                    || !await IsImportInactiveAsync(_config, affected, torrent, token)
                     || final && !await ReconciledQueueRejectionHistoryStillClearAsync(affected, torrent, rows.Select(row => row.OutputPath), token)) return false;
             }
             return _config.IsOperationCurrent() && !HasUnsettledQueueRejectionImport(torrent)
@@ -990,17 +990,27 @@ public partial class ArrImportService
         try
         {
             var clients = await adapter.ReadActivityAsync("downloadclient", ct);
-            foreach (var group in clients.OfType<JObject>().Where(entry => entry.Value<string>("name") is { Length: > 0 })
+            if (clients.Any(row => row is not JObject entry || ArrQueuePaging.HasAmbiguousFields(entry)
+                || entry["name"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace(entry.Value<string>("name")))) return routes;
+            foreach (var group in clients.Cast<JObject>()
                 .GroupBy(entry => entry.Value<string>("name")!, StringComparer.OrdinalIgnoreCase))
             {
                 if (group.Count() != 1) continue;
                 var entry = group.Single();
-                if (!string.Equals(entry.Value<string>("implementation"), "QBittorrent", StringComparison.OrdinalIgnoreCase)
-                    || entry.Value<int?>("id") is not > 0 || entry["fields"] is not JArray fields) continue;
-                JToken? Field(string name) => fields.OfType<JObject>().SingleOrDefault(f => f.Value<string>("name") == name)?["value"];
+                if (entry["implementation"]?.Type != JTokenType.String
+                    || !string.Equals(entry.Value<string>("implementation"), "QBittorrent", StringComparison.OrdinalIgnoreCase)
+                    || entry["id"]?.Type != JTokenType.Integer || entry.Value<int?>("id") is not > 0
+                    || entry["fields"] is not JArray fields
+                    || fields.Any(row => row is not JObject field || ArrQueuePaging.HasAmbiguousFields(field)
+                        || field["name"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace(field.Value<string>("name")))
+                    || fields.Select(row => row.Value<string>("name")).Distinct(StringComparer.OrdinalIgnoreCase).Count() != fields.Count)
+                    continue;
+                JToken? Field(string name) => fields.Cast<JObject>().SingleOrDefault(f => f.Value<string>("name") == name)?["value"];
                 var host = Field("host")?.Value<string>();
-                if (string.IsNullOrWhiteSpace(host) || Field("port")?.Value<int?>() is not (>= 1 and <= 65535)
-                    || Field("useSsl")?.Type != JTokenType.Boolean) continue;
+                if (Field("host")?.Type != JTokenType.String || string.IsNullOrWhiteSpace(host)
+                    || Field("port")?.Type != JTokenType.Integer || Field("port")?.Value<int?>() is not (>= 1 and <= 65535)
+                    || Field("useSsl")?.Type != JTokenType.Boolean
+                    || Field("urlBase") is { Type: not (JTokenType.String or JTokenType.Null) }) continue;
                 var port = Field("port")!.Value<int>();
                 var scheme = Field("useSsl")!.Value<bool>() ? "https" : "http";
                 var urlBase = (Field("urlBase")?.Value<string>() ?? "").Trim('/');

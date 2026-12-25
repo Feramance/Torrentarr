@@ -970,6 +970,10 @@ public sealed class AuditFixRegressionTests
         (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeFalse();
         stub.QueuedDownloadId = "OTHER";
         (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeTrue();
+        stub.CommandInventory = """[{"id":7,"name":"ManualImport","status":"started","body":{"downloadId":"TARGET"}}]""";
+        (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeFalse("an active import command cannot prove completion");
+        stub.CommandInventory = "[]";
+        (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeTrue();
 
         config.QBitInstances["other"] = new() { Host = "fixture" };
         (await service.IsImportedAsync(torrent, "movies", submitted)).Should().BeFalse("unavailable clients cannot establish ownership");
@@ -1205,6 +1209,7 @@ public sealed class AuditFixRegressionTests
         public void ChangeMediaOnNextSecondRead() => _changeMediaAt = _profileReads + 2;
         public string ImportDroppedPath = "/downloads/current";
         public string? QueuedDownloadId;
+        public string CommandInventory = "[]";
         public ArrStub(string type)
         {
             var socket = new TcpListener(IPAddress.Loopback, 0); socket.Start(); var port = ((IPEndPoint)socket.LocalEndpoint).Port; socket.Stop();
@@ -1276,6 +1281,7 @@ public sealed class AuditFixRegressionTests
                             : [];
                         body = JsonSerializer.Serialize(new { page = 1, pageSize = 1000, totalRecords = records.Length, records });
                     }
+                    if (context.Request.HttpMethod == "GET" && path.EndsWith("/command")) body = CommandInventory;
                     if (context.Request.HttpMethod == "POST" && path == "/api/v3/command")
                     {
                         using var command = await JsonDocument.ParseAsync(context.Request.InputStream);

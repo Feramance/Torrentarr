@@ -327,7 +327,7 @@ public partial class ArrImportService
                 break;
             }
             if (receipt.ConfiguredQueueRejection && (arr.Torrent.RescueBlockedImports || HasUnsettledQueueRejectionImport(liveTorrent!)
-                || matches.Any(row => !IsConfiguredQueueRejection(arr, row)) || !await IsImportInactiveAsync(arr, hash, ct)
+                || matches.Any(row => !IsConfiguredQueueRejection(arr, row)) || !await IsImportInactiveAsync(_config, arr, liveTorrent!, ct)
                 || _qbitManager.GetClient(clientId) is not { } parkingClient
                 || !await ConfirmedImportStillAllowsRemovalAsync(_dbContext, parkingClient, _config, liveTorrent!, ct, _sharedFilters,
                     _qbitManager, configuredQueueRejection: true, originalCategory: receipt.Source)

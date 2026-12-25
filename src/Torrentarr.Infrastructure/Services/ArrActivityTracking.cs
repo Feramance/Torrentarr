@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
-using Newtonsoft.Json.Linq;
+using Torrentarr.Infrastructure.ApiClients.Arr;
 using RestSharp;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
@@ -42,7 +42,7 @@ internal sealed class ArrActivityTracking : IDisposable
             || request.Method != Method.Post || !request.Resource.TrimEnd('/').EndsWith("/command") || !response.IsSuccessful) return;
         try
         {
-            var id = JObject.Parse(response.Content ?? "{}")["id"]?.Value<int>() ?? 0;
+            var id = ArrCommandReceipt.ReadId(response.Content) ?? throw new IOException("Invalid command receipt.");
             await RecordObservedCommandAsync(id, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct);
         }
         catch (Exception ex)

@@ -5,6 +5,7 @@ using Microsoft.EntityFrameworkCore;
 using RestSharp;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Http;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -136,7 +137,7 @@ public static class OtherArrSearchReceipt
             return false;
         }
 
-        var commandId = ReadCommandId(response.Content);
+        var commandId = ArrCommandReceipt.ReadId(response.Content) ?? 0;
         if (!response.IsSuccessful || commandId <= 0)
         {
             ct.ThrowIfCancellationRequested();
@@ -149,18 +150,6 @@ public static class OtherArrSearchReceipt
         await ArrActivityTracking.RecordObservedCommandAsync(commandId, claim.SubmittedAt, ConfigMutationGuard.DispatchedActionToken(ct));
         ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.RemoveAcceptedSearchReceiptAsync(db, key, accepted));
         return true;
-    }
-
-    private static int ReadCommandId(string? content)
-    {
-        try
-        {
-            using var json = JsonDocument.Parse(content ?? "");
-            return json.RootElement.ValueKind == JsonValueKind.Object
-                && json.RootElement.TryGetProperty("id", out var id)
-                && id.ValueKind == JsonValueKind.Number && id.TryGetInt32(out var value) ? value : 0;
-        }
-        catch (JsonException) { return 0; }
     }
 
     private static Hold? Read(string? data)

@@ -88,6 +88,8 @@ For compatibility with qBitrr-style deployments, equivalent `QBITRR_*` aliases a
 - `TORRENTARR_QBIT_PASSWORD`
 - `TORRENTARR_QBIT_AUTO_RESUME` — override the literal client's automatic resume policy. For a named canonical torrent client, use `TORRENTARR_CLIENT_<ID>_AUTO_RESUME` (the ID is uppercased, punctuation replaced with underscores).
 
+Named client IDs such as `seed-a` and `seed_a` normalize to the same environment prefix. Torrentarr rejects a configuration when a nonempty supported override would apply to multiple clients; use distinct prefixes or remove the overlapping override. Client IDs must not contain `|`, which is reserved for persisted client and torrent identity.
+
 When both `TORRENTARR_*` and `QBITRR_*` variants are present for the same key, `TORRENTARR_*` takes precedence.
 
 ### Runtime mode overrides

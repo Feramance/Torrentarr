@@ -9,6 +9,7 @@ using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Database.Models;
 
@@ -306,11 +307,7 @@ public static class WorkerHistory
         if (info == null) return;
         int? commandId = null;
         if (info.SubjectType == "command" && response.IsSuccessful)
-        {
-            try { commandId = JObject.Parse(response.Content ?? "{}")["id"]?.Value<int>(); }
-            catch (Exception) { /* A missing receipt is an uncertain result, not completion. */ }
-            if (commandId is <= 0) commandId = null;
-        }
+            commandId = ArrCommandReceipt.ReadId(response.Content);
         var outcome = response.IsSuccessful ? info.SubjectType == "command" ? commandId.HasValue ? "submitted" : "unknown" : "completed"
             : response.ResponseStatus != ResponseStatus.Completed || (int)response.StatusCode == 0 ? "unknown" : "failed";
         if (info.Type == "torrent-add" && response.IsSuccessful && response.Content != "Ok.") outcome = "failed";

@@ -684,7 +684,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
 
         static string Command(string status, string hash) => JsonConvert.SerializeObject(new[]
         {
-            new { name = "ManualImport", status, body = new { files = new[] { new { downloadId = hash } } } }
+            new { id = 1, name = "ManualImport", status, body = new { files = new[] { new { downloadId = hash } } } }
         });
     }
 
@@ -702,6 +702,31 @@ public sealed class MaintenanceSafetyTests : IDisposable
         result.Success.Should().BeFalse();
         result.Error.Should().Contain("torrent.failed-category");
         _client.Verify(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(1L, false)]
+    [InlineData(0L, true)]
+    public async Task ObservedCompletedRemovalRequiresCurrentZeroRemainingBytes(long? freshRemaining, bool removed)
+    {
+        var expected = AddTorrent();
+        expected.State = "uploading";
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = false, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+
+        var json = Newtonsoft.Json.Linq.JObject.FromObject(expected);
+        if (freshRemaining.HasValue) json["amount_left"] = freshRemaining.Value;
+        else json.Remove("amount_left");
+        var current = json.ToObject<TorrentInfo>()!;
+        _torrents[0] = current;
+
+        var result = await _deletion.RemoveObservedTorrentAsync(expected, TorrentRemovalIntent.SeedingLimit);
+
+        result.Success.Should().Be(removed);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
+            removed ? Times.Once() : Times.Never());
+        if (!removed) File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
     }
 
     [Theory]
@@ -808,11 +833,13 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task FinalRemovalChecksCurrentPayloadAgainstSavedImport(bool recordOnly, bool payloadChanged)
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    public async Task FinalRemovalChecksCurrentPayloadAgainstSavedImport(bool recordOnly, bool payloadChanged, bool arrUnavailable)
     {
         var torrent = AddTorrent();
         torrent.State = "uploading";
@@ -824,7 +851,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _files[torrent.Hash][0].Progress = 1;
         _files[torrent.Hash][0].Priority = 1;
         _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
-        var arr = new ArrInstanceConfig { Category = "movies", Type = "radarr", URI = "http://127.0.0.1:8080/" };
+        await using var server = new IdleArrFixture(arrUnavailable);
+        var arr = new ArrInstanceConfig { Category = "movies", Type = "radarr", URI = server.Url };
         _config.ArrInstances["radarr-fixture"] = arr;
         var receipt = new ImportPlanReceipt
         {
@@ -863,17 +891,17 @@ public sealed class MaintenanceSafetyTests : IDisposable
         {
             var result = await _seeding.RemoveCompletedTorrentsAsync("movies");
             result.Errors.Should().BeEmpty();
-            result.TorrentsRemoved.Should().Be(payloadChanged ? 0 : 1);
-            result.TorrentsProtected.Should().Be(payloadChanged ? 1 : 0);
+            result.TorrentsRemoved.Should().Be(payloadChanged || arrUnavailable ? 0 : 1);
+            result.TorrentsProtected.Should().Be(payloadChanged || arrUnavailable ? 1 : 0);
         }
         else
         {
             var result = await _deletion.RemoveTorrentAsync("one", torrent.Hash, removeContent: true);
-            result.Success.Should().Be(!payloadChanged, result.Error);
-            if (payloadChanged) result.Error.Should().Contain("Fresh payload evidence");
+            result.Success.Should().Be(!payloadChanged && !arrUnavailable, result.Error);
+            if (payloadChanged || arrUnavailable) result.Error.Should().Contain("Fresh payload evidence");
         }
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), !recordOnly, It.IsAny<CancellationToken>()),
-            payloadChanged ? Times.Never() : Times.Once());
+            payloadChanged || arrUnavailable ? Times.Never() : Times.Once());
         File.Exists(local).Should().BeTrue();
     }
 

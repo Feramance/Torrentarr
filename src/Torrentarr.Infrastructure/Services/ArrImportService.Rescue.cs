@@ -407,12 +407,9 @@ public partial class ArrImportService
                 && operation.Kind == "import" && operation.SubmittedAt >= receipt.SubmittedAt)
             .Select(operation => operation.CommandId).ToListAsync(token);
         var commands = await client.GetCommandsAsync(token);
-        return commands.Any(command =>
-            knownCommands.Contains(command.Id)
-                && command.Status?.ToLowerInvariant() is not ("completed" or "failed" or "aborted" or "cancelled" or "canceled")
-            || knownCommands.Count == 0 && (string.Equals(command.Name, "ManualImport", StringComparison.OrdinalIgnoreCase)
-                    || string.IsNullOrWhiteSpace(command.Name))
-                && SearchExecutor.IsActiveCommandStatus(command.Status));
+        return commands.Any(command => SearchExecutor.IsActiveCommandStatus(command.Status)
+            && (knownCommands.Contains(command.Id)
+                || knownCommands.Count == 0 && string.Equals(command.Name, "ManualImport", StringComparison.OrdinalIgnoreCase)));
     }
 
     private async Task<bool> StoreRescueAsync(string key, ImportRescueReceipt receipt, string? previous, CancellationToken ct)

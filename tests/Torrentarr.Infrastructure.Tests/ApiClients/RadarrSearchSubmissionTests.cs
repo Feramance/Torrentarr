@@ -10,6 +10,8 @@ public sealed class RadarrSearchSubmissionTests
 {
     [Theory]
     [InlineData("matched", true)]
+    [InlineData("malformed success matched", true)]
+    [InlineData("limited gateway", true)]
     [InlineData("ordinary manual", false)]
     [InlineData("different movie", false)]
     [InlineData("duplicate receipt", false)]
@@ -25,7 +27,13 @@ public sealed class RadarrSearchSubmissionTests
             post.Request.Url!.AbsolutePath.Should().Be("/api/v3/command");
             string? receipt = post.Request.Headers["UserAgent"];
             receipt.Should().StartWith("Torrentarr/");
-            post.Response.StatusCode = 503;
+            post.Response.StatusCode = scenario == "malformed success matched" ? 201 : scenario == "limited gateway" ? 429 : 503;
+            if (scenario == "malformed success matched")
+            {
+                var invalid = """{"id":11,"id":12}"""u8.ToArray();
+                post.Response.ContentLength64 = invalid.Length;
+                await post.Response.OutputStream.WriteAsync(invalid, safety.Token);
+            }
             post.Response.Close();
 
             var read = await listener.GetContextAsync().WaitAsync(safety.Token);
@@ -35,10 +43,11 @@ public sealed class RadarrSearchSubmissionTests
             {
                 id = 12,
                 name = "MoviesSearch",
+                status = "started",
                 clientUserAgent = scenario == "ordinary manual" ? "browser" : receipt,
                 body = new { movieIds = new[] { scenario == "different movie" ? 9 : 8 } }
             };
-            var ordinary = new { id = 11, name = "MoviesSearch", clientUserAgent = "browser", body = new { movieIds = new[] { 8 } } };
+            var ordinary = new { id = 11, name = "MoviesSearch", status = "started", clientUserAgent = "browser", body = new { movieIds = new[] { 8 } } };
             var report = scenario switch
             {
                 "missing inventory" => "null",
@@ -58,12 +67,20 @@ public sealed class RadarrSearchSubmissionTests
     }
 
     [Theory]
-    [InlineData("{\"id\":{}}", 0)]
-    [InlineData("{\"id\":[]}", 0)]
-    [InlineData("{\"id\":922337203685477580812345}", 0)]
+    [InlineData("{}", null)]
+    [InlineData("{\"id\":{}}", null)]
+    [InlineData("{\"id\":[]}", null)]
+    [InlineData("{\"id\":922337203685477580812345}", null)]
     [InlineData("{\"id\":23}", 23)]
-    [InlineData("{\"id\":\"23\"}", 23)]
-    public async Task SuccessfulResponseRetainsAcceptanceRegardlessOfCommandId(string payload, int expectedId)
+    [InlineData("{\"id\":\"23\"}", null)]
+    [InlineData("{\"id\":23,\"id\":24}", null)]
+    [InlineData("{\"id\":23,\"Id\":24}", null)]
+    [InlineData("{\"id\":0}", null)]
+    [InlineData("{'id':23}", null)]
+    [InlineData("{\"id\":23,}", null)]
+    [InlineData("{/*comment*/\"id\":23}", null)]
+    [InlineData("{\"id\":0x17}", null)]
+    public async Task SuccessfulResponseRequiresVerifiedCommandId(string payload, int? expectedId)
     {
         using var listener = LoopbackHttpListener.Start(out var port);
         using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -76,7 +93,20 @@ public sealed class RadarrSearchSubmissionTests
         post.Response.ContentLength64 = bytes.Length;
         await post.Response.OutputStream.WriteAsync(bytes, safety.Token);
         post.Response.Close();
-        (await search).Should().BeTrue();
+        if (expectedId.HasValue) (await search).Should().BeTrue();
+        else
+        {
+            var receive = listener.GetContextAsync();
+            if (await Task.WhenAny(search, receive).WaitAsync(safety.Token) == receive)
+            {
+                var read = await receive;
+                read.Request.HttpMethod.Should().Be("GET");
+                read.Response.ContentLength64 = 2;
+                await read.Response.OutputStream.WriteAsync("[]"u8.ToArray(), safety.Token);
+                read.Response.Close();
+            }
+            await Assert.ThrowsAsync<RadarrSearchSubmissionUnknownException>(() => search);
+        }
         acceptedId.Should().Be(expectedId);
     }
 
@@ -91,6 +121,12 @@ public sealed class RadarrSearchSubmissionTests
         var search = client.SearchMovieAsync(8, safety.Token);
         var post = await listener.GetContextAsync().WaitAsync(safety.Token);
         post.Response.StatusCode = status;
+        if (accepted)
+        {
+            var body = """{"id":23}"""u8.ToArray();
+            post.Response.ContentLength64 = body.Length;
+            await post.Response.OutputStream.WriteAsync(body, safety.Token);
+        }
         post.Response.Close();
         (await search).Should().Be(accepted);
     }

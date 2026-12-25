@@ -95,6 +95,36 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
             }, deadline.Token);
     }
 
+    [Theory]
+    [InlineData("AlbumSearch", "{\"id\":23,\"id\":24}")]
+    [InlineData("AuthorSearch", "{\"id\":23,\"Id\":24}")]
+    [InlineData("BookSearch", "{\"id\":\"23\"}")]
+    [InlineData("BookSearch", "{}")]
+    [InlineData("AlbumSearch", "{'id':23}")]
+    [InlineData("AuthorSearch", "{\"id\":23,}")]
+    [InlineData("BookSearch", "{/*comment*/\"id\":23}")]
+    public async Task MalformedSuccessCannotReleaseDurableSearchHold(string command, string payload)
+    {
+        var config = new ArrInstanceConfig { URI = "http://fixture", Type = command == "AlbumSearch" ? "lidarr" : "readarr" };
+        var posts = 0;
+        Task<RestSharp.RestResponse> Post()
+        {
+            posts++;
+            return Task.FromResult(new RestSharp.RestResponse { IsSuccessStatusCode = true, StatusCode = HttpStatusCode.OK, ResponseStatus = RestSharp.ResponseStatus.Completed, Content = payload });
+        }
+        await using (var first = OpenDatabase())
+        {
+            await first.Database.EnsureCreatedAsync();
+            await Assert.ThrowsAsync<OtherArrSearchHeldException>(() => OtherArrSearchReceipt.SubmitAsync(first, "library", config, command, 8, Post, default));
+            var hold = Assert.Single(await OtherArrSearchReceipt.ListOfflineAsync(first));
+            Assert.Null(hold.AcceptedId);
+            Assert.NotNull(hold.SubmittedAt);
+        }
+        await using var reopened = OpenDatabase();
+        await Assert.ThrowsAsync<OtherArrSearchHeldException>(() => OtherArrSearchReceipt.SubmitAsync(reopened, "library", config, command, 8, Post, default));
+        Assert.Equal(1, posts);
+    }
+
     private static string ReceiptKey(ArrInstanceConfig config, string command, int mediaId) =>
         $"{OtherArrSearchReceipt.Prefix}{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(RadarrSearchReceipt.CanonicalEndpoint(config.URI))))}|{command}|{mediaId}";
 

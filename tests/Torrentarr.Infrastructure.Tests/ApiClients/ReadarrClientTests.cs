@@ -167,7 +167,7 @@ public sealed class ReadarrClientTests : IDisposable
             else if (_lastPath.StartsWith("/api/v1/author", StringComparison.Ordinal))
                 json = """[{"id":1,"authorName":"Ada","monitored":true}]""";
             else if (_lastPath.StartsWith("/api/v1/book", StringComparison.Ordinal))
-                json = """[{"id":10,"title":"Dune","authorId":1,"monitored":true}]""";
+                json = """[{"id":10,"title":"Dune","foreignBookId":"fixture-book","authorId":1,"monitored":true}]""";
             else if (_lastPath.StartsWith("/api/v1/command", StringComparison.Ordinal))
                 json = """{"id":99}""";
 

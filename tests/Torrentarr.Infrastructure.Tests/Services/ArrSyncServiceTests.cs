@@ -18,6 +18,36 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 /// </summary>
 public sealed class ArrSyncServiceTests : IDisposable
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OmbiDefaultPollDoesNotForwardCredentialOrAcceptRedirectedEvidence(bool skipTls)
+    {
+        await using var target = new Torrentarr.Infrastructure.Tests.ApiClients.ArrRedirectTests.RedirectFixture(
+            """[{"theMovieDbId":1,"approved":true}]""");
+        await using var origin = new Torrentarr.Infrastructure.Tests.ApiClients.ArrRedirectTests.RedirectFixture(
+            _ => (307, target.BaseUrl));
+        var arr = MakeInstance("radarr");
+        arr.Search.SearchMissing = true;
+        arr.Search.Ombi = new OmbiConfig
+        {
+            SearchOmbiRequests = true,
+            OmbiURI = origin.BaseUrl,
+            OmbiAPIKey = "fixture",
+            ApprovedOnly = true,
+            SkipTLSVerify = skipTls
+        };
+        var config = new TorrentarrConfig { ArrInstances = new() { ["Radarr"] = arr } };
+        _db.Movies.Add(new MoviesFilesModel { ArrInstance = "Radarr", ArrId = 1, TmdbId = 1, Monitored = true });
+        await _db.SaveChangesAsync();
+
+        await CreateService(config).MarkRequestsAsync("Radarr");
+
+        target.ReceivedKeys.Should().BeEmpty();
+        origin.ReceivedKeys.Should().ContainSingle().Which.Should().Be("fixture");
+        (await _db.Movies.AsNoTracking().SingleAsync()).IsRequest.Should().BeFalse();
+    }
+
     [Fact]
     public void GetCustomFormatNames_CombinesReportedTrackFormatsAndDistinguishesUnknownFromEmpty()
     {
@@ -800,72 +830,22 @@ public sealed class ArrSyncServiceTests : IDisposable
         await act.Should().NotThrowAsync();
     }
 
-    [Fact]
-    public void CalculateLidarrQualityMet_CutoffUpgradeAllowedAndLowQualityId_ReturnsFalse()
+    [Theory]
+    [InlineData(true, true, false)]
+    [InlineData(true, false, true)]
+    [InlineData(true, null, null)]
+    [InlineData(false, false, false)]
+    public void CalculateLidarrQualityMet_UsesNativeCutoffNotNumericQualityId(bool complete, bool? cutoffNotMet, bool? expected)
     {
-        var profile = new Torrentarr.Infrastructure.ApiClients.Arr.QualityProfile
+        var files = new[] { new TrackFile
         {
-            Cutoff = 10,
-            UpgradeAllowed = true
-        };
-        var files = new List<Torrentarr.Infrastructure.ApiClients.Arr.TrackFile>
-        {
-            new()
-            {
-                Quality = new Torrentarr.Infrastructure.ApiClients.Arr.Quality
-                {
-                    QualityDefinition = new Torrentarr.Infrastructure.ApiClients.Arr.QualityDefinition { Id = 4 }
-                }
-            }
-        };
-
-        ArrSyncService.CalculateLidarrQualityMet(true, profile, files).Should().BeFalse();
+            QualityCutoffNotMet = cutoffNotMet,
+            Quality = new() { QualityDefinition = new() { Id = 22 } }
+        } };
+        ArrSyncService.CalculateLidarrQualityMet(complete, files).Should().Be(expected);
     }
 
     [Fact]
-    public void CalculateLidarrQualityMet_UpgradeAllowedFalse_ReturnsTrueWhenHasAllTracks()
-    {
-        var profile = new Torrentarr.Infrastructure.ApiClients.Arr.QualityProfile
-        {
-            Cutoff = 10,
-            UpgradeAllowed = false
-        };
-        var files = new List<Torrentarr.Infrastructure.ApiClients.Arr.TrackFile>
-        {
-            new()
-            {
-                Quality = new Torrentarr.Infrastructure.ApiClients.Arr.Quality
-                {
-                    QualityDefinition = new Torrentarr.Infrastructure.ApiClients.Arr.QualityDefinition { Id = 4 }
-                }
-            }
-        };
-
-        ArrSyncService.CalculateLidarrQualityMet(true, profile, files).Should().BeTrue();
-    }
-
-    [Fact]
-    public void CalculateLidarrQualityMet_PercentOfTracksBelow100_ReturnsFalse()
-    {
-        var profile = new Torrentarr.Infrastructure.ApiClients.Arr.QualityProfile
-        {
-            Cutoff = 10,
-            UpgradeAllowed = true
-        };
-
-        ArrSyncService.CalculateLidarrQualityMet(false, profile, Array.Empty<Torrentarr.Infrastructure.ApiClients.Arr.TrackFile>())
-            .Should().BeFalse();
-    }
-
-    [Fact]
-    public void CalculateLidarrQualityMet_ApiErrorTreatsUnmetAsFalse()
-    {
-        var profile = new Torrentarr.Infrastructure.ApiClients.Arr.QualityProfile
-        {
-            Cutoff = 10,
-            UpgradeAllowed = true
-        };
-
-        ArrSyncService.CalculateLidarrQualityMet(true, profile, trackFiles: null).Should().BeTrue();
-    }
+    public void CalculateLidarrQualityMet_ApiErrorIsUnknown()
+        => ArrSyncService.CalculateLidarrQualityMet(true, trackFiles: null).Should().BeNull();
 }

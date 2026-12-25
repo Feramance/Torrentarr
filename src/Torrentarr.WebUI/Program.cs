@@ -1174,28 +1174,33 @@ app.MapPost("/web/arr/test-connection", async (HttpContext ctx, TorrentarrConfig
         var profiles = new List<QualityProfile>();
         var arrType = body.ArrType.ToLowerInvariant();
 
+        IDisposable client;
         Func<Task<SystemInfo>> getSystemInfo;
         Func<Task<List<QualityProfile>>> getProfiles;
 
         switch (arrType)
         {
             case "radarr":
-                var radarr = new RadarrClient(uri, apiKey, skipTls, followRedirects: false);
+                var radarr = new RadarrClient(uri, apiKey, skipTls);
+                client = radarr;
                 getSystemInfo = () => radarr.GetSystemInfoAsync();
                 getProfiles = () => radarr.GetQualityProfilesAsync();
                 break;
             case "sonarr":
-                var sonarr = new SonarrClient(uri, apiKey, skipTls, followRedirects: false);
+                var sonarr = new SonarrClient(uri, apiKey, skipTls);
+                client = sonarr;
                 getSystemInfo = () => sonarr.GetSystemInfoAsync();
                 getProfiles = () => sonarr.GetQualityProfilesAsync();
                 break;
             case "lidarr":
-                var lidarr = new LidarrClient(uri, apiKey, skipTls, followRedirects: false);
+                var lidarr = new LidarrClient(uri, apiKey, skipTls);
+                client = lidarr;
                 getSystemInfo = () => lidarr.GetSystemInfoAsync();
                 getProfiles = () => lidarr.GetQualityProfilesAsync();
                 break;
             case "readarr":
-                var readarr = new ReadarrClient(uri, apiKey, skipTls, followRedirects: false);
+                var readarr = new ReadarrClient(uri, apiKey, skipTls);
+                client = readarr;
                 getSystemInfo = () => readarr.GetSystemInfoAsync();
                 getProfiles = () => readarr.GetQualityProfilesAsync();
                 break;
@@ -1203,6 +1208,7 @@ app.MapPost("/web/arr/test-connection", async (HttpContext ctx, TorrentarrConfig
                 return Results.Ok(new { success = false, message = $"Invalid arrType: {body.ArrType}" });
         }
 
+        using var ownedClient = client;
         systemInfo = await getSystemInfo();
         if (string.IsNullOrWhiteSpace(systemInfo?.Version))
             return Results.Ok(new { success = false, message = "Connection test failed" });
@@ -1266,14 +1272,19 @@ app.MapPost("/web/arr/rebuild", async (HttpContext ctx, TorrentarrConfig config)
 
         bool success = arrCfg.Type?.ToLowerInvariant() switch
         {
-            "radarr" => await new RadarrClient(arrCfg.URI, arrCfg.APIKey, arrCfg.SkipTLSVerify).RescanAsync(),
-            "sonarr" => await new SonarrClient(arrCfg.URI, arrCfg.APIKey, arrCfg.SkipTLSVerify).RescanAsync(),
-            "lidarr" => await new LidarrClient(arrCfg.URI, arrCfg.APIKey, arrCfg.SkipTLSVerify).RescanAsync(),
-            "readarr" => await new ReadarrClient(arrCfg.URI, arrCfg.APIKey, arrCfg.SkipTLSVerify).RescanAsync(),
+            "radarr" => await RescanOwnedAsync(new RadarrClient(arrCfg.URI, arrCfg.APIKey, arrCfg.SkipTLSVerify), client => client.RescanAsync()),
+            "sonarr" => await RescanOwnedAsync(new SonarrClient(arrCfg.URI, arrCfg.APIKey, arrCfg.SkipTLSVerify), client => client.RescanAsync()),
+            "lidarr" => await RescanOwnedAsync(new LidarrClient(arrCfg.URI, arrCfg.APIKey, arrCfg.SkipTLSVerify), client => client.RescanAsync()),
+            "readarr" => await RescanOwnedAsync(new ReadarrClient(arrCfg.URI, arrCfg.APIKey, arrCfg.SkipTLSVerify), client => client.RescanAsync()),
             _ => false
         };
 
         return Results.Ok(new { success, instance = body.ArrInstanceName });
+
+        static async Task<bool> RescanOwnedAsync<T>(T client, Func<T, Task<bool>> rescan) where T : IDisposable
+        {
+            using (client) return await rescan(client);
+        }
     }
     catch (Exception ex)
     {

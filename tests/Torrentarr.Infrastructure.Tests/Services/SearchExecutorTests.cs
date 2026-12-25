@@ -1,6 +1,8 @@
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using System.Reflection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -57,6 +59,46 @@ public class SearchExecutorTests
             db,
             switcher,
             new DatabaseRestartCoordinator(), timing);
+    }
+
+    [Fact]
+    public void SearchScopeDisposesEveryOwnedArrClient()
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        using var provider = new ServiceCollection()
+            .AddScoped<ISearchExecutor>(_ => CreateService(dbContext: db)).BuildServiceProvider();
+        const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
+        var getClient = typeof(SearchExecutor).GetMethod("GetOrCreateClient", flags)!;
+        var transports = new List<HttpClient>();
+        try
+        {
+            ISearchExecutor executor;
+            using (var scope = provider.CreateScope())
+            {
+                executor = scope.ServiceProvider.GetRequiredService<ISearchExecutor>();
+                foreach (var type in new[] { "radarr", "sonarr", "lidarr", "readarr" })
+                {
+                    var config = new ArrInstanceConfig { Type = type, URI = "http://127.0.0.1:1", APIKey = "fixture" };
+                    var client = getClient.Invoke(executor, [type, config])!;
+                    getClient.Invoke(executor, [type, config]).Should().BeSameAs(client);
+                    var transport = client.GetType().GetField("_client", flags)!.GetValue(client)!;
+                    var http = (HttpClient)transport.GetType().GetProperty("HttpClient", flags)!.GetValue(transport)!;
+                    // This checks the actual owned HttpClient without performing any network I/O.
+                    ((Action)http.CancelPendingRequests).Should().NotThrow();
+                    transports.Add(http);
+                }
+            }
+
+            foreach (var http in transports)
+                ((Action)http.CancelPendingRequests).Should().Throw<ObjectDisposedException>();
+            Action reopen = () => getClient.Invoke(executor, ["after-scope", new ArrInstanceConfig { Type = "radarr", URI = "http://127.0.0.1:1" }]);
+            reopen.Should().Throw<TargetInvocationException>().WithInnerException<ObjectDisposedException>();
+        }
+        finally
+        {
+            foreach (var http in transports) http.Dispose();
+        }
     }
 
     [Theory]

@@ -1,4 +1,5 @@
 using System.Net;
+using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using RestSharp;
 using Torrentarr.Core.Configuration;
@@ -32,7 +33,17 @@ internal static class ArrImportClient
         var query = request.Resource.IndexOfAny(['?', '#']);
         var route = query < 0 ? request.Resource : request.Resource[..query];
         ArrClientResponse.EnsureSuccess(response, $"GET {route}");
-        return JToken.Parse(response.Content ?? throw new IOException("Missing import evidence."));
+        if (route.EndsWith("/command", StringComparison.OrdinalIgnoreCase))
+            return ArrCommandInventory.Read(response.Content);
+        var command = route.LastIndexOf("/command/", StringComparison.OrdinalIgnoreCase);
+        if (command >= 0)
+        {
+            if (!int.TryParse(route[(command + "/command/".Length)..], out var id) || id <= 0)
+                throw new IOException("Invalid command evidence request.");
+            return ArrCommandInventory.ReadSingle(response.Content, id);
+        }
+        return ArrEvidenceJson.Read(response.Content ?? throw new IOException("Missing import evidence."),
+            route.EndsWith("/queue", StringComparison.OrdinalIgnoreCase) ? DateParseHandling.None : DateParseHandling.DateTime);
     }
 
     internal static async Task<int> SubmitAsync(RestClient client, RestRequest request, JArray files, string mode, CancellationToken ct)
@@ -45,10 +56,10 @@ internal static class ArrImportClient
         if (response.ResponseStatus is ResponseStatus.Completed or ResponseStatus.Error && response.StatusCode is
             HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             throw new ImportSubmissionRejectedException(response.StatusCode);
-        await ArrActivityTracking.RecordAcceptedAsync(request, response, ConfigMutationGuard.DispatchedActionToken(ct));
         ArrClientResponse.EnsureSuccess(response, "POST ManualImport");
-        return JObject.Parse(response.Content ?? "{}")["id"]?.Value<int>() is > 0 and var id
-            ? id : throw new IOException("Arr accepted an import without a command receipt.");
+        var id = ArrCommandReceipt.ReadId(response.Content) ?? throw new IOException("Arr returned an invalid command receipt; acceptance is unknown.");
+        await ArrActivityTracking.RecordAcceptedAsync(request, response, ConfigMutationGuard.DispatchedActionToken(ct));
+        return id;
     }
 }
 

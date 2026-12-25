@@ -87,6 +87,27 @@ public sealed class WorkerHistoryTests : IDisposable
         finally { directory.Delete(recursive: true); }
     }
 
+    [Theory]
+    [InlineData("{\"id\":\"42\"}")]
+    [InlineData("{\"id\":42,\"id\":43}")]
+    [InlineData("{\"id\":42,\"Id\":43}")]
+    public async Task AmbiguousCommandResponseRemainsUnknownInWorkerHistory(string payload)
+    {
+        using (Begin())
+            await WorkerHistory.ExecuteAsync(new RestRequest("/api/v3/command", Method.Post)
+                .AddJsonBody(new { name = "MoviesSearch", movieIds = new[] { 42 } }), () => Task.FromResult(new RestResponse
+                {
+                    IsSuccessStatusCode = true,
+                    StatusCode = HttpStatusCode.Accepted,
+                    Content = payload,
+                    ResponseStatus = ResponseStatus.Completed
+                }));
+        await using var db = Db();
+        var row = await db.WorkerHistory.SingleAsync();
+        row.CommandId.Should().BeNull();
+        row.Outcome.Should().Be("unknown");
+    }
+
     private sealed class ReleaseOnBusy(Action release) : DbCommandInterceptor
     {
         internal int Errors { get; private set; }

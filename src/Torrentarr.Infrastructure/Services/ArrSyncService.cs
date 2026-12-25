@@ -328,7 +328,7 @@ public class ArrSyncService
 
     private async Task<IReadOnlyList<QualityProfile>?> SyncRadarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
-        var client = new RadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
+        using var client = new RadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
 
         _logger.LogInformation("Started updating database for {Instance}", instanceName);
@@ -492,7 +492,7 @@ public class ArrSyncService
 
     private async Task SyncRadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)
     {
-        var client = new RadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
+        using var client = new RadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
 
         var queueResponse = await client.GetAllQueueAsync(ct: ct);
         var queueItems = queueResponse;
@@ -543,7 +543,7 @@ public class ArrSyncService
 
     private async Task<IReadOnlyList<QualityProfile>?> SyncSonarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
-        var client = new SonarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
+        using var client = new SonarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
         var metadataCheckStarted = DateTime.UtcNow;
 
@@ -827,7 +827,7 @@ public class ArrSyncService
 
     private async Task SyncSonarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)
     {
-        var client = new SonarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
+        using var client = new SonarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
 
         var queueResponse = await client.GetAllQueueAsync(ct: ct);
         var queueItems = queueResponse;
@@ -1071,18 +1071,23 @@ public class ArrSyncService
 
     private async Task<IReadOnlyList<QualityProfile>?> SyncLidarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
-        var client = new LidarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
+        using var client = new LidarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
 
         _logger.LogInformation("Started updating database for {Instance}", instanceName);
+
+        // Fetch artists
+        var artists = await client.GetArtistsAsync(ct);
+        var metadataObservedAt = DateTime.UtcNow;
+        var albums = await client.GetAlbumsAsync(ct: ct);
+        var knownArtistIds = artists.Select(row => row.Id).ToHashSet();
+        if (albums.Any(row => !knownArtistIds.Contains(row.ArtistId)))
+            throw new IOException("Arr albums reference an unverified parent; preserving stored catalog.");
 
         var profileObservedAt = DateTime.UtcNow;
         var inventory = await client.ReadQualityProfileInventoryAsync(ct);
         var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
         var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
-
-        // Fetch artists
-        var artists = await client.GetArtistsAsync(ct);
 
         var artistProfileById = artists.ToDictionary(a => a.Id, a => a.QualityProfileId);
 
@@ -1143,9 +1148,6 @@ public class ArrSyncService
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
-        // Fetch all albums at once
-        var metadataObservedAt = DateTime.UtcNow;
-        var albums = await client.GetAlbumsAsync(ct: ct);
         var revision = _config.GetComponentRevision(instanceName);
         var receipts = _lidarrTransitions?.TakeForCatalog(instanceName, revision);
         var observedProfiles = new Dictionary<int, (int Profile, bool Inherited)>();
@@ -1238,6 +1240,16 @@ public class ArrSyncService
 
         var unverifiedInstalledAlbums = 0;
         var artistFiles = new Dictionary<int, ILookup<int, TrackFile>?>();
+        var artistTracks = new Dictionary<int, List<Track>?>();
+        async Task<List<Track>> ReadArtistTracksAsync(int artistId)
+        {
+            if (!artistTracks.TryGetValue(artistId, out var tracks))
+            {
+                artistTracks[artistId] = null;
+                artistTracks[artistId] = tracks = await client.GetTracksAsync(ct: ct, artistId: artistId);
+            }
+            return tracks ?? throw new IOException("Lidarr track inventory was unavailable for this artist.");
+        }
         // Compute search metadata for each album using bulk track files (one API call per album)
         foreach (var (lidarrAlbumId, albumEntity) in albumEntityByLidarrId)
         {
@@ -1278,17 +1290,33 @@ public class ArrSyncService
                             || file.AlbumId > 0 && file.AlbumId != lidarrAlbumId
                             || file.ArtistId > 0 && file.ArtistId != albumEntity.ArtistId)
                         || trackFiles.Select(file => file.Id).Distinct().Count() != trackFiles.Count
-                        || trackFiles.Count == 0 && stats?.TrackFileCount > 0;
+                        || stats?.TrackFileCount is < 0 || trackFiles.Count == 0 && stats?.TrackFileCount > 0;
+                    var advertisedFileCount = stats?.TrackFileCount;
+                    if (!installedFilesUnverified && (advertisedFileCount is > 0 && trackFiles!.Count != advertisedFileCount
+                        || advertisedFileCount == null && trackFiles!.Count == 0))
+                    {
+                        // Lidarr counts tracks with an attached file, not distinct files (e.g. one multi-track image).
+                        var tracks = await ReadArtistTracksAsync(albumEntity.ArtistId);
+                        var albumTracks = tracks.Where(track => track.AlbumId == lidarrAlbumId).ToArray();
+                        var linked = albumTracks.Where(track => track.TrackFileId is > 0).ToArray();
+                        // Missing statistics can use a complete empty file inventory only without contradictory current links.
+                        installedFilesUnverified = advertisedFileCount == null ? linked.Length > 0
+                            : albumTracks.Any(track => !track.TrackFileId.HasValue) || linked.Length != advertisedFileCount
+                                || !linked.Select(track => track.TrackFileId!.Value).ToHashSet().SetEquals(trackFiles.Select(file => file.Id));
+                    }
                     if (!installedFilesUnverified && trackFiles!.Count > 0)
                     {
                         albumEntity.HasFile = true;
                         albumEntity.CustomFormatNames = GetCustomFormatNames(trackFiles.Select(file => file.CustomFormats));
                         albumEntity.CustomFormatScore = trackFiles.All(file => file.CustomFormatScore.HasValue)
                             ? (int)(trackFiles.Sum(file => (long)file.CustomFormatScore!.Value) / trackFiles.Count) : null;
-                        installedFilesUnverified = stats?.PercentOfTracks == null;
-                        if (!installedFilesUnverified)
-                            albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, trackFiles);
-                        albumEntity.CustomFormatMet = !(albumEntity.CustomFormatScore < minCfScore);
+                        var qualityMet = CalculateLidarrQualityMet(hasAllTracks, trackFiles);
+                        installedFilesUnverified = stats?.PercentOfTracks is null or < 0 or > 100
+                            || qualityMet == null || searchConfig.CustomFormatUnmetSearch && (!albumEntity.CustomFormatScore.HasValue || !minCfScore.HasValue);
+                        if (stats?.PercentOfTracks is >= 0 and <= 100 && qualityMet.HasValue)
+                            albumEntity.QualityMet = qualityMet.Value;
+                        albumEntity.CustomFormatMet = !searchConfig.CustomFormatUnmetSearch && !minCfScore.HasValue
+                            || albumEntity.CustomFormatScore.HasValue && minCfScore.HasValue && albumEntity.CustomFormatScore >= minCfScore;
                     }
                     else if (!installedFilesUnverified) albumEntity.HasFile = false;
                     else albumEntity.CustomFormatScore = null;
@@ -1304,7 +1332,7 @@ public class ArrSyncService
             if (!installedFilesUnverified && !albumEntity.HasFile)
             {
                 albumEntity.CustomFormatScore = null;
-                albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, Array.Empty<TrackFile>());
+                albumEntity.QualityMet = hasAllTracks;
                 albumEntity.CustomFormatMet = true;
             }
 
@@ -1349,7 +1377,7 @@ public class ArrSyncService
         // Finish and validate every read before changing stored tracks, including legacy rows.
         foreach (var artist in artists)
         {
-            var tracks = await client.GetTracksAsync(ct: ct, artistId: artist.Id);
+            var tracks = await ReadArtistTracksAsync(artist.Id);
             var artistAlbumIds = albumEntityByLidarrId.Values.Where(a => a.ArtistId == artist.Id).Select(a => a.EntryId).ToHashSet();
             if (ShouldSkipDestructiveDelete(tracks.Count, existingTracks.Count(t => artistAlbumIds.Contains(t.AlbumId)), instanceName, $"tracks for artist {artist.Id}"))
                 return null;
@@ -1403,7 +1431,7 @@ public class ArrSyncService
 
     private async Task SyncLidarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)
     {
-        var client = new LidarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
+        using var client = new LidarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
 
         var queueResponse = await client.GetAllQueueAsync(ct: ct);
         var queueItems = queueResponse;
@@ -1454,17 +1482,22 @@ public class ArrSyncService
 
     private async Task<IReadOnlyList<QualityProfile>?> SyncReadarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
-        var client = new ReadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
+        using var client = new ReadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
 
         _logger.LogInformation("Started updating database for {Instance}", instanceName);
+
+        var authors = await client.GetAuthorsAsync(ct);
+        var metadataObservedAt = DateTime.UtcNow;
+        var books = await client.GetBooksAsync(ct: ct);
+        var knownAuthorIds = authors.Select(row => row.Id).ToHashSet();
+        if (books.Any(row => !knownAuthorIds.Contains(row.AuthorId)))
+            throw new IOException("Arr books reference an unverified parent; preserving stored catalog.");
 
         var profileObservedAt = DateTime.UtcNow;
         var inventory = await client.ReadQualityProfileInventoryAsync(ct);
         var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
         var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
-
-        var authors = await client.GetAuthorsAsync(ct);
 
         var authorProfileById = authors.ToDictionary(a => a.Id, a => a.QualityProfileId);
 
@@ -1526,9 +1559,6 @@ public class ArrSyncService
         }
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
-
-        var metadataObservedAt = DateTime.UtcNow;
-        var books = await client.GetBooksAsync(ct: ct);
 
         var fileCountByBook = books.ToDictionary(book => book.Id, book => book.Statistics?.BookFileCount);
         var authorNameById = authors.ToDictionary(a => a.Id, a => a.AuthorName);
@@ -1651,7 +1681,7 @@ public class ArrSyncService
             var hasVerifiedFiles = bookFiles is { Count: > 0 };
             var authorObserved = observedAuthors.Contains(bookEntity.ArrAuthorId);
             var installedFilesUnverified = !hasBook
-                || fileCount != 0 && (!authorObserved || fileCount > (bookFiles?.Count ?? 0))
+                || fileCount is < 0 || fileCount != 0 && (!authorObserved || fileCount.HasValue && fileCount.Value != (bookFiles?.Count ?? 0))
                 || fileCount == 0 && hasVerifiedFiles;
             if (hasVerifiedFiles) bookEntity.HasFile = true;
             if (hasVerifiedFiles && !installedFilesUnverified)
@@ -1660,8 +1690,13 @@ public class ArrSyncService
                 bookEntity.CustomFormatScore = bookFiles![0].CustomFormatScore;
                 bookEntity.CustomFormatNames = GetCustomFormatNames([bookFiles[0].CustomFormats]);
                 bookEntity.BookFileId = bookFiles[0].Id;
-                bookEntity.QualityMet = !bookFiles.Any(f => f.QualityCutoffNotMet);
-                bookEntity.CustomFormatMet = !(bookEntity.CustomFormatScore < minCfScore);
+                if (bookFiles.Any(file => file.QualityCutoffNotMet == true)) bookEntity.QualityMet = false;
+                else if (bookFiles.All(file => file.QualityCutoffNotMet == false)) bookEntity.QualityMet = true;
+                else installedFilesUnverified = true;
+                if (searchConfig.CustomFormatUnmetSearch && (!bookEntity.CustomFormatScore.HasValue || !minCfScore.HasValue))
+                    installedFilesUnverified = true;
+                bookEntity.CustomFormatMet = !searchConfig.CustomFormatUnmetSearch && !minCfScore.HasValue
+                    || bookEntity.CustomFormatScore.HasValue && minCfScore.HasValue && bookEntity.CustomFormatScore >= minCfScore;
             }
             else
             {
@@ -1697,7 +1732,7 @@ public class ArrSyncService
 
     private async Task SyncReadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)
     {
-        var client = new ReadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
+        using var client = new ReadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
 
         var queueResponse = await client.GetAllQueueAsync(ct: ct);
         var queueItems = queueResponse;
@@ -2024,35 +2059,13 @@ public class ArrSyncService
         return true;
     }
 
-    /// <summary>
-    /// qBitrr compute_quality_met: hasAllTracks (percentOfTracks == 100) and not quality-unmet.
-    /// Quality is unmet only when the profile has a cutoff, upgradeAllowed, and any track file
-    /// quality id is below cutoff. Null trackFiles (API error) treats unmet as false.
-    /// </summary>
-    internal static bool CalculateLidarrQualityMet(
-        bool hasAllTracks,
-        QualityProfile? profile,
-        IReadOnlyList<TrackFile>? trackFiles)
+    internal static bool? CalculateLidarrQualityMet(bool hasAllTracks, IReadOnlyList<TrackFile>? trackFiles)
     {
-        if (!hasAllTracks)
-            return false;
-        if (trackFiles == null)
-            return true;
-        return !IsLidarrQualityUnmet(profile, trackFiles);
-    }
-
-    internal static bool IsLidarrQualityUnmet(QualityProfile? profile, IReadOnlyList<TrackFile> trackFiles)
-    {
-        if (profile == null)
-            return false;
-        var cutoffId = profile.Cutoff;
-        if (!cutoffId.HasValue || cutoffId.Value <= 0)
-            return false;
-        if (!profile.UpgradeAllowed)
-            return false;
-
-        return trackFiles.Any(tf =>
-            (tf.Quality?.QualityDefinition?.Id ?? int.MaxValue) < cutoffId.Value);
+        if (!hasAllTracks) return false;
+        if (trackFiles == null) return null;
+        // Quality IDs are not ranks. Arr's native cutoff flag uses the actual profile ordering.
+        if (trackFiles.Any(file => file.QualityCutoffNotMet == true)) return false;
+        return trackFiles.All(file => file.QualityCutoffNotMet == false) ? true : null;
     }
 
     private static void UpdateMovieQueueFromApi(MovieQueueModel queue, QueueItem item)

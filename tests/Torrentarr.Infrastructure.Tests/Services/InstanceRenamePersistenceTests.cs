@@ -216,7 +216,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite($"Data Source={DbPath};Pooling=False"));
         using var provider = services.BuildServiceProvider();
         var collector = new ArrActivityCollector(provider.GetRequiredService<IServiceScopeFactory>(), provider, _after, NullLogger<ArrActivityCollector>.Instance);
-        await collector.CollectAsync(now, new Dictionary<string, ProcessStatus>(), (_, _, _) => Task.FromResult(JArray.Parse("""[{"id":42,"status":"completed","result":"successful"}]""")));
+        await collector.CollectAsync(now, new Dictionary<string, ProcessStatus>(), (_, _, _) => Task.FromResult(JArray.Parse("""[{"id":42,"name":"MoviesSearch","status":"completed","result":"successful"}]""")));
         var previous = await _db.ArrActivitySamples.AsNoTracking().SingleAsync(s => s.Minute == minute - 1);
         previous.Instance.Should().Be(replacement ? "Radarr-before" : "Radarr-after");
         previous.Server.Should().Be(server);

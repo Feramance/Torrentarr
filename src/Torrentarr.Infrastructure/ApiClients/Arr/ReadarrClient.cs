@@ -12,10 +12,10 @@ public partial class ReadarrClient : IArrActivityClient
     private readonly RestClient _client;
     private readonly string _apiKey;
 
-    public ReadarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false, bool followRedirects = true)
+    public ReadarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false)
     {
         _apiKey = apiKey;
-        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify, followRedirects: followRedirects));
+        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify));
     }
 
     public async Task<List<ReadarrAuthor>> GetAuthorsAsync(CancellationToken ct = default)
@@ -26,10 +26,7 @@ public partial class ReadarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/author");
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new List<ReadarrAuthor>();
-
-        return JsonConvert.DeserializeObject<List<ReadarrAuthor>>(response.Content) ?? new List<ReadarrAuthor>();
+        return ArrCatalogInventory.Read<ReadarrAuthor>(response.Content, "author");
     }
 
     public async Task<SystemInfo> GetSystemInfoAsync(CancellationToken ct = default)
@@ -68,14 +65,12 @@ public partial class ReadarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/book");
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new List<ReadarrBook>();
-
-        return JsonConvert.DeserializeObject<List<ReadarrBook>>(response.Content) ?? new List<ReadarrBook>();
+        return ArrCatalogInventory.Read<ReadarrBook>(response.Content, "book", "foreignBookId", parentId: "authorId", expectedParent: authorId,
+            additionalEvidence: item => ArrCatalogInventory.ValidFileCount(item, "bookFileCount"));
     }
 
     public async Task<bool> SearchAuthorAsync(int authorId, CancellationToken ct = default) =>
-        (await SubmitAuthorSearchAsync(authorId, ct)).IsSuccessful;
+        ArrCommandReceipt.Confirm(await SubmitAuthorSearchAsync(authorId, ct));
 
     internal Task<RestResponse> SubmitAuthorSearchAsync(int authorId, CancellationToken ct = default)
     {
@@ -86,7 +81,7 @@ public partial class ReadarrClient : IArrActivityClient
     }
 
     public async Task<bool> SearchBookAsync(List<int> bookIds, CancellationToken ct = default) =>
-        (await SubmitBookSearchAsync(bookIds, ct)).IsSuccessful;
+        ArrCommandReceipt.Confirm(await SubmitBookSearchAsync(bookIds, ct));
 
     internal Task<RestResponse> SubmitBookSearchAsync(List<int> bookIds, CancellationToken ct = default)
     {
@@ -178,9 +173,7 @@ public partial class ReadarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
         ArrClientResponse.EnsureSuccess(response, "GET commands");
-        if (string.IsNullOrWhiteSpace(response.Content)) throw new IOException("Arr returned no command inventory.");
-        return JsonConvert.DeserializeObject<List<CommandStatus>>(response.Content)
-            ?? throw new IOException("Arr returned an invalid command inventory.");
+        return ArrCommandInventory.ReadTyped(response.Content);
     }
 
     public async Task<bool> DeleteFromQueueAsync(int id, bool removeFromClient = true, bool blocklist = false, CancellationToken ct = default, bool skipRedownload = false, bool throwOnFailure = false, bool singleAttempt = false)
@@ -247,8 +240,8 @@ public partial class ReadarrClient : IArrActivityClient
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/bookfile");
-        return JsonConvert.DeserializeObject<List<ReadarrBookFile>>(response.Content ?? "")
-            ?? throw new IOException("Readarr did not return a book file inventory.");
+        return ArrCatalogInventory.Read<ReadarrBookFile>(response.Content, "book file", parentId: "bookId",
+            secondParentId: "authorId", expectedSecondParent: authorId, additionalEvidence: ArrCatalogInventory.ValidFileMetadata);
     }
 
     public async Task<bool> RescanAsync(CancellationToken ct = default)
@@ -416,5 +409,5 @@ public class ReadarrBookFile
     public int? CustomFormatScore { get; set; }
 
     [JsonProperty("qualityCutoffNotMet")]
-    public bool QualityCutoffNotMet { get; set; }
+    public bool? QualityCutoffNotMet { get; set; }
 }

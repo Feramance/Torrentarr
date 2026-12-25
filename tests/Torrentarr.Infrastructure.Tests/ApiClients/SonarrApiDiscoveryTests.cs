@@ -137,7 +137,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     public async Task ActivityEvidence_UsesClientApiAndPreservesBasePath(string type, string version)
     {
         _version = version;
-        _commandsJson = "[{\"id\":42,\"status\":\"completed\"}]";
+        _commandsJson = "[{\"id\":42,\"name\":\"EpisodeSearch\",\"status\":\"completed\"}]";
         _historyJson = "[{\"id\":99,\"downloadId\":\"HASH\",\"eventType\":\"downloadFolderImported\"}]";
         IArrActivityClient client = type switch
         {
@@ -430,7 +430,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     public async Task Blocklist_UnsubmittedRetriesAreSavedAndSubmittedOnNextCycle(bool failSubmission)
     {
         _queueJson = """{"records":[{"id":1,"downloadId":"ABC","seriesId":7,"episodeIds":[1,2]}]}""";
-        _commandsJson = failSubmission ? "[]" : """[{"name":"EpisodeSearch","status":"started"}]""";
+        _commandsJson = failSubmission ? "[]" : """[{"id":91,"name":"EpisodeSearch","status":"started"}]""";
         _failSearchWrites = failSubmission;
         var cfg = new TorrentarrConfig();
         var arr = new ArrInstanceConfig { Type = "sonarr", URI = _url, APIKey = _key, Category = "tv", ReSearch = true };
@@ -930,7 +930,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             {"id":13,"downloadId":"ABC","seriesId":7,"episodeIds":[4]},
             {"id":14,"downloadId":"OTHER","seriesId":7,"episodeIds":[99]}]}
             """;
-        _commandsJson = """[{"name":"EpisodeSearch","status":"started"}]""";
+        _commandsJson = """[{"id":91,"name":"EpisodeSearch","status":"started"}]""";
         _failWrites = failDelete;
 
         var cfg = new TorrentarrConfig();
@@ -1163,15 +1163,18 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     }
 
     [Theory]
-    [InlineData(502, true)]
-    [InlineData(400, false)]
-    public async Task Search_HoldSurvivesFreshExecutorWithoutBlockingDisjointCandidate(int status, bool held)
+    [InlineData(502, true, null)]
+    [InlineData(400, false, null)]
+    [InlineData(200, true, "{}")]
+    [InlineData(200, true, "{\"id\":\"23\"}")]
+    [InlineData(200, true, "{\"id\":23,\"id\":24}")]
+    public async Task Search_HoldSurvivesFreshExecutorWithoutBlockingDisjointCandidate(int status, bool held, string? malformed)
     {
         const string instance = "Sonarr-test";
         _version = "v3";
-        _failSearchWrites = true;
+        _failSearchWrites = malformed == null;
         _searchWriteError = status;
-        _commandResponseJson = """{"id":42}""";
+        _commandResponseJson = malformed ?? """{"id":42}""";
         using var scratch = new SearchHoldFixture();
         var config = new TorrentarrConfig();
         config.Settings.SearchLoopDelay = 1;
@@ -1198,6 +1201,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         }
 
         _failSearchWrites = false;
+        _commandResponseJson = """{"id":42}""";
         await using var reopened = scratch.Open();
         var result = await Executor(reopened).ExecuteSearchesAsync(instance, [Candidate(1), Candidate(2)]);
         result.SearchedIds.Should().Equal(held ? new[] { 2 } : new[] { 1, 2 });
@@ -1469,10 +1473,10 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                 : relative.EndsWith("/system/status") ? _statusJson ?? $"{{\"version\":\"{(_version == "v3" ? 4 : 5)}.0.0\"}}"
                 : relative.Contains("/queue?") ? _queueJson ?? "{\"records\":[{\"id\":1,\"episodeIds\":[1,2],\"seasonNumbers\":[1],\"sizeLeft\":100}]}"
                 : relative.Contains("/history/since?") ? _historyJson
-                : relative.EndsWith("/command") && ctx.Request.HttpMethod == "POST" && _commandResponseJson != null ? _commandResponseJson
+                : relative.EndsWith("/command") && ctx.Request.HttpMethod == "POST" ? _commandResponseJson ?? """{"id":42}"""
                 : relative.Contains("/wanted/") ? "{\"records\":[]}"
                 : relative.Contains("/episode?") && ctx.Request.QueryString["seriesId"] == "7" ? "[{\"id\":1,\"seriesId\":7,\"seasonNumber\":1,\"monitored\":true,\"airDateUtc\":\"2020-01-01T00:00:00Z\"},{\"id\":2,\"seriesId\":7,\"seasonNumber\":1,\"monitored\":true,\"airDateUtc\":\"2020-01-01T00:00:00Z\"}]"
-                : relative.Contains("/episode?") ? "[{\"id\":1,\"episodeFile\":{\"id\":8}}]"
+                : relative.Contains("/episode?") ? "[{\"id\":1,\"seriesId\":1,\"episodeFile\":{\"id\":8}}]"
                 : relative.EndsWith("/series/1") || relative.EndsWith("/series/7") ? JsonConvert.SerializeObject(new
                 {
                     id = relative.EndsWith("/series/1") ? 1 : 7,
@@ -1485,6 +1489,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                 : relative.EndsWith("/series") ? JsonConvert.SerializeObject(new[] { 1, 7 }.Select(id => new
                 {
                     id,
+                    tvdbId = id,
                     qualityProfileId = 1,
                     seasons = new[] { new { seasonNumber = 0, monitored = _specialsSeasonMonitored }, new { seasonNumber = 1, monitored = true }, new { seasonNumber = 2, monitored = true } }
                 }))
@@ -1494,7 +1499,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                         _requests.Count(r => r.Method == "POST"))
                     : _invalidInventoryAfterTwoSearches && _requests.Count(r => r.Method == "POST") >= 2 ? "{}"
                     : _limitAfterFirstSearch && _requests.Any(r => r.Method == "POST")
-                        ? """[{"name":"SeasonSearch","status":"started"}]""" : _commandsJson
+                        ? """[{"id":92,"name":"SeasonSearch","status":"started"}]""" : _commandsJson
                 : relative.Contains("/episodefile?") || relative.EndsWith("/qualityprofile") ? "[]" : "{}";
             if (relative.Contains("/queue?") && ctx.Request.QueryString["includeUnknownSeriesItems"] == "false")
             {

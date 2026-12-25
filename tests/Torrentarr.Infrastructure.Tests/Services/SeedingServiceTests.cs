@@ -371,6 +371,7 @@ public class SeedingServiceTests
             AddedOn = 1,
             IsPrivate = false,
             Progress = 1,
+            AmountLeft = 0,
             SeedingTime = 480000,
             Ratio = 0.048,
             RatioLimit = nativeRisk ? 1 : -1,

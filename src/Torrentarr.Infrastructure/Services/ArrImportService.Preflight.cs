@@ -462,51 +462,72 @@ public partial class ArrImportService
         Details = new JObject { ["method"] = "ManualImport", ["files"] = JArray.FromObject(receipt.Files.Take(500)) }.ToString(Formatting.None)
     });
 
-    internal static async Task<bool> IsImportInactiveAsync(ArrInstanceConfig arr, string hash, CancellationToken ct)
+    internal static async Task<bool> IsImportInactiveAsync(TorrentarrConfig config, ArrInstanceConfig arr,
+        TorrentInfo torrent, CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(30));
         using var client = ArrImportClient.Create(arr);
-        var queue = await ReadImportQueueAsync(client, hash, timeout.Token);
-        return queue.All(item => item["trackedDownloadState"]?.Value<string>() is { Length: > 0 } state
-            && !state.Equals("importing", StringComparison.OrdinalIgnoreCase))
-            && !await HasUnfinishedImportCommandAsync(client, hash, timeout.Token);
+        var queue = await ReadOwnedImportQueueAsync(config, client, torrent, timeout.Token);
+        return queue.All(item => KnownInactiveState(arr.Type, item["trackedDownloadState"]?.Value<string>()))
+            && !await HasUnfinishedImportCommandAsync(client, torrent.Hash, timeout.Token);
+    }
+
+    private static bool KnownInactiveState(string type, string? value)
+    {
+        var state = value?.ToLowerInvariant();
+        return state is "downloading" or "importpending" or "imported" or "ignored"
+            || (type.ToLowerInvariant() switch
+            {
+                "sonarr" or "radarr" => state is "importblocked" or "failedpending" or "failed",
+                "lidarr" => state is "importblocked" or "importfailed" or "downloadfailedpending" or "downloadfailed",
+                "readarr" => state is "importfailed" or "downloadfailedpending" or "downloadfailed",
+                _ => false
+            });
     }
 
     private static async Task<bool> HasUnfinishedImportCommandAsync(IArrImportClient client, string hash, CancellationToken ct)
     {
-        if (await client.ReadImportAsync("command", ct) is not JArray commands || commands.Any(item => item is not JObject))
-            throw new IOException("Invalid Arr command inventory.");
+        var commands = ArrCommandInventory.Validate(await client.ReadImportAsync("command", ct));
 
         foreach (var command in commands.Cast<JObject>())
         {
-            var status = command["status"]?.Value<string>()?.ToLowerInvariant();
-            if (string.IsNullOrWhiteSpace(status)) throw new IOException("An Arr command has no status.");
-            if (status is "completed" or "failed" or "aborted" or "cancelled" or "canceled") continue;
+            if (!ArrCommandInventory.IsActive(command["status"]!.Value<string>())) continue;
             var body = command["body"] as JObject;
-            var name = (body?["name"]?.Value<string>() ?? command["name"]?.Value<string>())?.ToLowerInvariant();
+            var name = command["name"]!.Value<string>()!.ToLowerInvariant();
             var import = name is "manualimport" or "downloadedmoviesscan" or "downloadedepisodesscan"
                 or "downloadedalbumsscan" or "downloadedbooksscan";
-            var ids = DownloadIds(command).Concat(DownloadIds(body));
+            var ids = DownloadIds(command).Concat(DownloadIds(body)).ToArray();
+            var anonymousFiles = false;
+            if (body?.Property("files", StringComparison.OrdinalIgnoreCase) is { } fileProperty
+                && (fileProperty.Name != "files" || fileProperty.Value.Type is not (JTokenType.Array or JTokenType.Null)))
+                throw new IOException("Invalid Arr command file evidence.");
             if (body?["files"] is JArray files)
             {
                 if (files.Any(file => file is not JObject)) throw new IOException("Invalid Arr command file evidence.");
-                ids = ids.Concat(files.Cast<JObject>().SelectMany(DownloadIds));
+                var fileIds = files.Cast<JObject>().Select(file => DownloadIds(file).ToArray()).ToArray();
+                anonymousFiles = ids.Length == 0 && fileIds.Any(file => file.Length == 0);
+                ids = ids.Concat(fileIds.SelectMany(file => file)).ToArray();
             }
-            var downloadIds = ids.ToArray();
-            if (downloadIds.Any(id => id.Equals(hash, StringComparison.OrdinalIgnoreCase))
-                || import && downloadIds.Length == 0)
+            if (ids.Any(id => id.Equals(hash, StringComparison.OrdinalIgnoreCase))
+                || import && (ids.Length == 0 || anonymousFiles))
                 return true;
         }
         return false;
 
-        static IEnumerable<string> DownloadIds(JObject? item) =>
-            new[] { item?["downloadClientId"]?.Value<string>(), item?["downloadId"]?.Value<string>() }
-                .OfType<string>().Where(id => !string.IsNullOrWhiteSpace(id));
+        static IEnumerable<string> DownloadIds(JObject? item)
+        {
+            if (item == null) yield break;
+            foreach (var field in new[] { "downloadClientId", "downloadId" })
+            {
+                var properties = item.Properties().Where(p => p.Name.Equals(field, StringComparison.OrdinalIgnoreCase)).ToArray();
+                if (properties.Length > 1 || properties.Length == 1
+                    && (properties[0].Name != field || properties[0].Value.Type is not (JTokenType.String or JTokenType.Null)))
+                    throw new IOException("Invalid Arr command download identity.");
+                if (properties.FirstOrDefault()?.Value.Value<string>() is { } id && !string.IsNullOrWhiteSpace(id)) yield return id;
+            }
+        }
     }
-
-    private static async Task<JArray> ReadImportQueueAsync(IArrImportClient client, string hash, CancellationToken ct) =>
-        new((await ReadImportQueueRecordsAsync(client, ct)).Where(item => HashMatches(item["downloadId"]?.Value<string>(), hash)));
 
     private Task<JArray> ReadOwnedImportQueueAsync(IArrImportClient client, TorrentInfo torrent, CancellationToken ct)
         => ReadOwnedImportQueueAsync(_config, client, torrent, ct);
@@ -516,30 +537,64 @@ public partial class ArrImportService
     {
         var records = await ReadImportQueueRecordsAsync(client, ct);
         var sameHash = records.Where(item => HashMatches(item["downloadId"]?.Value<string>(), torrent.Hash)).ToArray();
-        if (records.Any(item => string.IsNullOrWhiteSpace(item["downloadId"]?.Value<string>())
-            && (RescueOutputMatches(torrent, item["outputPath"]?.Value<string>(), config.GetTorrentClient(torrent.ClientInstanceId)?.Maintenance.PathMappings ?? [])
-                || matchesMappedPayload?.Invoke(item["outputPath"]?.Value<string>()) == true)))
-            throw new IOException("An Arr queue row for this payload has no verifiable download ID.");
         var named = sameHash.Where(item => !string.IsNullOrWhiteSpace(item["downloadClient"]?.Value<string>())).ToArray();
-        if (named.Length == 0) return new JArray(sameHash);
+        var anonymous = records.Where(item => string.IsNullOrWhiteSpace(item["downloadId"]?.Value<string>())).ToArray();
+        if (named.Length == 0 && anonymous.Length == 0) return new JArray(sameHash);
         if (client is not IArrActivityClient adapter) throw new IOException("Arr download-client evidence is unavailable.");
         var routes = await ReadQueueClientRoutesAsync(config, adapter, ct);
         if (named.Any(item => !routes.ContainsKey(item["downloadClient"]!.Value<string>()!)))
             throw new IOException("An Arr queue row reports an unverified download client.");
-        // Unnamed rows remain in scope. Only an independently verified endpoint may exclude a same-hash row.
-        return new JArray(sameHash.Where(item => !routes.TryGetValue(item["downloadClient"]?.Value<string>() ?? "", out var route)
-            || route.Instance.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)));
+
+        bool IndependentEndpoint(JObject item) =>
+            routes.TryGetValue(item["downloadClient"]?.Value<string>() ?? "", out var route)
+            && !route.Instance.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase);
+        var unresolved = anonymous.Where(item => !IndependentEndpoint(item)).ToArray();
+        if (unresolved.Length > 0)
+        {
+            // An ID-less row is not queue clearance unless its independent payload is positively established.
+            const string unknown = "An Arr queue row has no verifiable download ID or independent payload.";
+            if (unresolved.Any(item => !string.IsNullOrWhiteSpace(item["downloadClient"]?.Value<string>())
+                    && !routes.ContainsKey(item["downloadClient"]!.Value<string>()!))
+                || config.GetTorrentClient(torrent.ClientInstanceId) is not { Disabled: false } settings
+                || QueueClientHost(settings) is not { } host
+                || !routes.Values.Any(route => route.Instance.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)))
+                throw new IOException(unknown);
+            var outputs = unresolved.Select(item => item["outputPath"]?.Value<string>()).ToArray();
+            if (outputs.Any(output => QueuePayloadPath(output) == null
+                || RescueOutputMatches(torrent, output, settings.Maintenance.PathMappings)
+                || matchesMappedPayload?.Invoke(output) == true)) throw new IOException(unknown);
+            var copy = new QueueTorrentCopy(torrent.ClientInstanceId, host, torrent.ContentPath);
+            var aliases = QueuePathAliases(copy, [copy], await adapter.ReadActivityAsync("remotepathmapping", ct));
+            if (aliases == null) throw new IOException(unknown);
+            var local = QueuePayloadPath(new PathMappingService().Resolve(torrent.ContentPath, settings.Maintenance.PathMappings).LocalPath);
+            if (local != null) aliases = [.. aliases, local];
+            // Arr-side storage may be case-insensitive or normalize Unicode; textual aliases are not independence proof.
+            bool Overlaps(string left, string right)
+            {
+                // Treat repeated separators and Windows trailing dots/spaces as potential aliases.
+                static string NormalizeAlias(string value) => "/" + string.Join('/', value.Replace('\\', '/')
+                    .Split('/', StringSplitOptions.RemoveEmptyEntries).Select(part => part.Normalize().TrimEnd('.', ' ')));
+                left = NormalizeAlias(left);
+                right = NormalizeAlias(right);
+                return left.Equals(right, StringComparison.OrdinalIgnoreCase)
+                    || left.StartsWith(right + "/", StringComparison.OrdinalIgnoreCase)
+                    || right.StartsWith(left + "/", StringComparison.OrdinalIgnoreCase);
+            }
+            if (outputs.Any(output => aliases.Any(alias => Overlaps(QueuePayloadPath(output)!, alias))))
+                throw new IOException(unknown);
+        }
+        // Unnamed same-hash rows remain in scope. Only an independently verified endpoint may exclude one.
+        return new JArray(sameHash.Where(item => !IndependentEndpoint(item)));
     }
 
     private static Task<List<JObject>> ReadImportQueueRecordsAsync(IArrImportClient client, CancellationToken ct) =>
         ArrQueuePaging.ReadAllAsync<JObject>(async (page, size) =>
         {
-            var response = await client.ReadImportAsync($"queue?page={page}&pageSize={size}&includeUnknownSeriesItems=true&includeUnknownMovieItems=true", ct);
-            if (response is not JObject || response["records"] is not JArray items || items.Any(item => item is not JObject)
-                || response["page"]?.Value<int?>() is not > 0 || response["pageSize"]?.Value<int?>() is not > 0
-                || response["totalRecords"]?.Value<int?>() is not >= 0) throw new IOException("Invalid Arr queue evidence.");
-            return (response["page"]!.Value<int>(), response["pageSize"]!.Value<int>(), response["totalRecords"]!.Value<int>(), items.Cast<JObject>().ToList());
-        }, item => item["id"]?.Value<int>() ?? throw new IOException("Queue identity is missing."), ct);
+            var response = ArrQueuePaging.ValidatePage(await client.ReadImportAsync(
+                $"queue?page={page}&pageSize={size}&includeUnknownSeriesItems=true&includeUnknownMovieItems=true&includeUnknownArtistItems=true&includeUnknownAuthorItems=true", ct), page);
+            return (response["page"]!.Value<int>(), response["pageSize"]!.Value<int>(),
+                response["totalRecords"]!.Value<int>(), ((JArray)response["records"]!).Cast<JObject>().ToList());
+        }, item => item["id"]!.Value<int>(), ct);
 
     private static bool IsSelectedImportMedia(TorrentFileRecord file, string name, TorrentConfig policy,
         string type, SharedFileFilterService.View? filters) =>
@@ -1069,7 +1124,8 @@ public partial class ArrImportService
 
     internal static async Task<bool> ConfirmedImportStillAllowsRemovalAsync(TorrentarrDbContext db, ITorrentClient client,
         TorrentarrConfig config, TorrentInfo torrent, CancellationToken ct, SharedFileFilterService? sharedFilters = null,
-        ITorrentClientRegistry? registry = null, bool configuredQueueRejection = false, string? originalCategory = null)
+        ITorrentClientRegistry? registry = null, bool configuredQueueRejection = false, string? originalCategory = null,
+        bool requireFreshImportClearance = false)
     {
         using var configuration = config.BeginOperation();
         try
@@ -1079,7 +1135,9 @@ public partial class ArrImportService
             var key = ImportPlanReceipt.Key(torrent);
             var saved = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data);
             var json = await saved.SingleOrDefaultAsync(ct);
-            if (json == null) return true;
+            if (json == null)
+                return (!requireFreshImportClearance || await FreshImportClearanceAsync(config, registry, client, torrent, ct))
+                    && config.IsOperationCurrent() && json == await saved.SingleOrDefaultAsync(ct);
             var receipt = ImportPlanReceipt.Parse(json);
             if (receipt.Files.Any(file => file.State == "pending")) return false;
             if (configuredQueueRejection && receipt.AddedOn == torrent.AddedOn)
@@ -1087,7 +1145,9 @@ public partial class ArrImportService
                     && await ReadImportPayloadProofAsync(db, client, config, sharedFilters, torrent, receipt, ct, originalCategory: originalCategory) == ImportPayloadProof.Matches
                     && config.IsOperationCurrent() && json == await saved.SingleOrDefaultAsync(ct);
             if (receipt.QueueRejectionReconciled && receipt.AddedOn == torrent.AddedOn) return false;
-            if (receipt.AddedOn != torrent.AddedOn || receipt.State != "confirmed") return true;
+            if (receipt.AddedOn != torrent.AddedOn || receipt.State != "confirmed")
+                return (!requireFreshImportClearance || await FreshImportClearanceAsync(config, registry, client, torrent, ct))
+                    && config.IsOperationCurrent() && json == await saved.SingleOrDefaultAsync(ct);
             return receipt.Client.Equals(torrent.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(receipt.ClientEndpointBinding, torrent.EndpointBinding, StringComparison.Ordinal)
                 && HashMatches(receipt.Hash, torrent.Hash)
@@ -1095,12 +1155,52 @@ public partial class ArrImportService
                 && ClientPathKey(receipt.SavePath) == ClientPathKey(torrent.SavePath)
                 && await ReadImportPayloadProofAsync(db, client, config, sharedFilters, torrent, receipt, ct) == ImportPayloadProof.Matches
                 && await MappedImportEvidenceStillClearAsync(config, registry, torrent, receipt, ct)
+                && (!requireFreshImportClearance || await FreshImportClearanceAsync(config, registry, client, torrent, ct))
                 && config.IsOperationCurrent()
                 && json == await saved.SingleOrDefaultAsync(ct);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return false; }
         catch (Exception ex) when (ex is JsonException or InvalidDataException or IOException or UnauthorizedAccessException
             or HttpRequestException or TimeoutException or ArgumentException or FormatException or NotSupportedException or System.Data.Common.DbException)
+        { return false; }
+    }
+
+    // A prior import receipt proves what the Arr did, not that it is still idle now.
+    // Reconcile all current Arr owners; an unowned standalone torrent requires no Arr call.
+    internal static async Task<bool> FreshImportClearanceAsync(TorrentarrConfig config, ITorrentClientRegistry? registry,
+        ITorrentClient torrentClient, TorrentInfo torrent, CancellationToken ct)
+    {
+        if (torrent.Progress < 1 || torrent.AmountLeft != 0) return true;
+        var owners = config.ArrInstances.Values.Where(arr => CategoryOwnershipHelper.ArrOwnsTorrent(config, arr, torrent)).ToArray();
+        if (owners.Length == 0) return true;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            foreach (var owner in owners)
+            {
+                using var arr = ArrImportClient.Create(owner);
+                if (await HasUnfinishedImportCommandAsync(arr, torrent.Hash, timeout.Token)
+                    || (await ReadOwnedImportQueueAsync(config, arr, torrent, timeout.Token)).Count != 0) return false;
+            }
+            var current = await torrentClient.GetTorrentAsync(torrent.Hash, timeout.Token);
+            if (current == null || current.IsAutomationExcluded()
+                || !current.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase)
+                || torrent.AddedOn <= 0 || current.AddedOn != torrent.AddedOn
+                || current.EndpointBinding != torrent.EndpointBinding || current.Category != torrent.Category
+                || current.SavePath != torrent.SavePath || current.ContentPath != torrent.ContentPath
+                || current.Progress < 1 || current.ObservedAmountLeft != 0
+                || torrent.Ratio >= 0 && (!double.IsFinite(current.Ratio) || current.Ratio < torrent.Ratio))
+                return false;
+            if (torrent.SeedingTime >= 0 && current.SeedingTime < 0)
+                await TrackerObservation.RefreshPropertiesAsync(torrentClient, current, timeout.Token, readSeedingTime: true);
+            return (torrent.SeedingTime < 0 || current.SeedingTime >= torrent.SeedingTime)
+                && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
+                && ReferenceEquals(registry?.GetClient(torrent.ClientInstanceId), torrentClient);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return false; }
+        catch (Exception ex) when (ex is ArrApiException or JsonException or InvalidDataException or IOException or UnauthorizedAccessException
+            or HttpRequestException or TimeoutException or ArgumentException or FormatException or NotSupportedException)
         { return false; }
     }
 
@@ -1238,6 +1338,7 @@ public partial class ArrImportService
                     return ImportRescueOutcome.Pending;
                 if (proof == ImportPayloadProof.Changed) return ImportRescueOutcome.PayloadChanged;
                 if (proof != ImportPayloadProof.Matches || queue.Count > 0
+                    || await HasUnfinishedImportCommandAsync(client, torrent.Hash, token)
                     || !await MappedImportEvidenceStillClearAsync(_config, _qbitManager, torrent, receipt, token)
                     || !_config.IsOperationCurrent() || !await ImportReceiptIsCurrentAsync(key, previous, token))
                     return ImportRescueOutcome.Pending;
@@ -1304,6 +1405,13 @@ public partial class ArrImportService
             }));
             receipt.CheckedAt = now;
             SetPlanState(receipt);
+            // File history may be written before the import command finishes. Do not mark the
+            // plan complete (or let its caller tag/move the torrent) while that command may still run.
+            if (receipt.State == "confirmed" && (commands.Cast<JObject>().Any(command =>
+                    ArrCommandInventory.IsActive(command["status"]!.Value<string>())
+                    && pending.Any(file => file.CommandId == command["id"]!.Value<int>()))
+                || await HasUnfinishedImportCommandAsync(client, torrent.Hash, token)))
+                return ImportRescueOutcome.Pending;
             if (!await StoreImportPlanAsync(key, receipt, previous, token)) return ImportRescueOutcome.Pending;
             if (receipt.State != "pending")
             {

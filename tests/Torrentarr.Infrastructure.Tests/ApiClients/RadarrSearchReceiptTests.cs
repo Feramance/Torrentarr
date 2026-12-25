@@ -54,9 +54,10 @@ public sealed class RadarrSearchReceiptTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task MissingInventoryThenRestartReconcilesWithoutAnotherPostAndClearsOnlyItsClaim(bool replaceClaim)
+    [InlineData(false, 503)]
+    [InlineData(true, 503)]
+    [InlineData(false, 201)]
+    public async Task MissingInventoryThenRestartReconcilesWithoutAnotherPostAndClearsOnlyItsClaim(bool replaceClaim, int status)
     {
         await using (var setup = OpenDatabase())
             await setup.Database.EnsureCreatedAsync();
@@ -77,17 +78,17 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         string? receipt = null;
         var server = Task.Run(async () =>
         {
-            await ReplyAsync("POST", 503, request =>
+            await ReplyAsync("POST", status, request =>
             {
                 receipt = request.Headers["UserAgent"];
                 receipt.Should().StartWith("Torrentarr/");
-                return "{}";
+                return status == 201 ? """{"id":11,"id":12}""" : "{}";
             });
             await ReplyAsync("GET", 200, _ => "null");
             await ReplyAsync("GET", 200, _ => "[]");
             await ReplyAsync("GET", 200, _ => JsonConvert.SerializeObject(new[]
             {
-                new { id = 12, name = "MoviesSearch", clientUserAgent = receipt, body = new { movieIds = new[] { 8 } } }
+                new { id = 12, name = "MoviesSearch", status = "started", clientUserAgent = receipt, body = new { movieIds = new[] { 8 } } }
             }));
         });
 
@@ -235,7 +236,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         {
             await setup.Database.EnsureCreatedAsync();
             MaintenancePersistence.Write(setup, Key(8), new { Marker = $"Torrentarr/{preSend:N}" });
-            MaintenancePersistence.Write(setup, Key(9), new { Marker = $"Torrentarr/{confirmed:N}", AcceptedId = 0 });
+            MaintenancePersistence.Write(setup, Key(9), new { Marker = $"Torrentarr/{confirmed:N}", AcceptedId = 42 });
             MaintenancePersistence.Write(setup, Key(10), new { Marker = $"Torrentarr/{duplicated:N}" });
             MaintenancePersistence.Write(setup, Key(11), new { Marker = $"Torrentarr/{duplicated:N}", AcceptedId = 42 });
             await setup.SaveChangesAsync();
@@ -274,6 +275,44 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         (await restarted.MaintenanceState.AnyAsync(row => row.Key == oldKey, safety.Token)).Should().BeFalse();
         JObject.Parse((await restarted.MaintenanceState.SingleAsync(row => row.Key.EndsWith(":8|radarr-search"), safety.Token)).Data)
             ["AcceptedId"]!.Value<int>().Should().Be(123);
+    }
+
+    [Fact]
+    public async Task LegacyZeroReceiptCannotConfirmProgressAndCanOnlyReconcileExactMarker()
+    {
+        using var listener = LoopbackHttpListener.Start(out var port);
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var config = new ArrInstanceConfig { URI = $"http://127.0.0.1:{port}", Type = "radarr" };
+        var client = new RadarrClient(config.URI, "fixture");
+        var marker = RadarrClient.NewSearchReceipt();
+        var key = V2Key("first", config, 8);
+        await using var db = OpenDatabase();
+        await db.Database.EnsureCreatedAsync();
+        MaintenancePersistence.Write(db, key, new { Marker = marker, AcceptedId = 0, SubmittedAt = 123L });
+        await db.SaveChangesAsync();
+        async Task Reply(Task<bool> submission, string body)
+        {
+            var receive = listener.GetContextAsync();
+            if (await Task.WhenAny(submission, receive).WaitAsync(safety.Token) == receive)
+            {
+                var read = await receive;
+                read.Request.HttpMethod.Should().Be("GET");
+                var bytes = Encoding.UTF8.GetBytes(body);
+                read.Response.ContentLength64 = bytes.Length;
+                await read.Response.OutputStream.WriteAsync(bytes, safety.Token);
+                read.Response.Close();
+            }
+        }
+        var first = RadarrSearchReceipt.SubmitAsync(db, "first", config, client, 8, safety.Token);
+        await Reply(first, "[]");
+        await Assert.ThrowsAsync<RadarrSearchSubmissionUnknownException>(() => first);
+        var held = JObject.Parse((await db.MaintenanceState.AsNoTracking().SingleAsync()).Data);
+        held["AcceptedId"]!.Type.Should().Be(JTokenType.Null);
+        held.Value<long>("SubmittedAt").Should().Be(123);
+        var second = RadarrSearchReceipt.SubmitAsync(db, "first", config, client, 8, safety.Token);
+        await Reply(second, JsonConvert.SerializeObject(new[] { new { id = 23, name = "MoviesSearch", status = "started", clientUserAgent = marker, body = new { movieIds = new[] { 8 } } } }));
+        (await second).Should().BeTrue();
+        JObject.Parse((await db.MaintenanceState.AsNoTracking().SingleAsync()).Data).Value<int>("AcceptedId").Should().Be(23);
     }
 
     private static string V2Key(string instance, ArrInstanceConfig config, int movieId) => MaintenancePersistence.Key(instance,

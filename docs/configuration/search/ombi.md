@@ -101,6 +101,8 @@ ApprovedOnly = true
 | `OmbiURI` | String | Yes | Full URL to Ombi (e.g., `http://localhost:3579`) |
 | `OmbiAPIKey` | String | Yes | API key from Ombi settings |
 
+Use the final HTTP or HTTPS service URL, including any configured reverse-proxy base path. Authenticated requests do not follow redirects, so an address that redirects to another endpoint must be updated explicitly.
+
 ### Optional Settings
 
 | Setting | Type | Default | Description |

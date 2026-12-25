@@ -26,6 +26,60 @@ public class ConfigurationLoaderTests : IDisposable
 
     private void WriteToml(string content) => File.WriteAllText(_tempFilePath, content);
 
+    [Fact]
+    public void NamedClientEnvironmentOverridesRejectCollidingPrefixesWithoutRejectingUnusedAliases()
+    {
+        const string variable = "TORRENTARR_CLIENT_AUDIT_SEED_A_HOST";
+        var prior = Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+            WriteToml($$"""
+                [Settings]
+                ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+
+                [TorrentClient.audit-seed-a]
+                Host = "first.example"
+
+                [TorrentClient.audit_seed_a]
+                Host = "second.example"
+                """);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var original = loader.Load();
+            original.TorrentClients["audit-seed-a"].Host.Should().Be("first.example");
+            original.TorrentClients["audit_seed_a"].Host.Should().Be("second.example");
+
+            Environment.SetEnvironmentVariable(variable, "override.example");
+            FluentActions.Invoking(() => loader.Load()).Should().Throw<InvalidDataException>()
+                .WithMessage("*ambiguous*");
+            var validation = ConfigValidationHelper.ValidateTorrentClients(original);
+            validation.Ok.Should().BeFalse();
+            validation.Error.Should().Contain("TORRENTARR_CLIENT_AUDIT_SEED_A_").And.NotContain("override.example");
+            FluentActions.Invoking(() => loader.SerializeConfig(original)).Should().Throw<InvalidDataException>();
+            original.TorrentClients["audit-seed-a"].Host.Should().Be("first.example");
+            original.TorrentClients["audit_seed_a"].Host.Should().Be("second.example");
+        }
+        finally { Environment.SetEnvironmentVariable(variable, prior); }
+    }
+
+    [Fact]
+    public void ClientIdentityCannotContainThePersistedStateDelimiter()
+    {
+        WriteToml($$"""
+            [Settings]
+            ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+
+            [TorrentClient."audit|seed"]
+            Host = "first.example"
+            """);
+        var loader = new ConfigurationLoader(_tempFilePath);
+        FluentActions.Invoking(() => loader.Load()).Should().Throw<InvalidDataException>()
+            .WithMessage("*cannot contain*|*");
+        var config = new TorrentarrConfig();
+        config.QBitInstances["qBit|fixture"] = new() { Host = "fixture" };
+        ConfigValidationHelper.ValidateTorrentClients(config).Error.Should().Contain("cannot contain");
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

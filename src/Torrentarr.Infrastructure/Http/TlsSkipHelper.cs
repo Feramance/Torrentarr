@@ -10,12 +10,13 @@ namespace Torrentarr.Infrastructure.Http;
 /// </summary>
 public static class TlsSkipHelper
 {
-    public static RestClientOptions CreateRestOptions(string baseUrl, bool skipTlsVerify, TimeSpan? timeout = null, bool followRedirects = true)
+    public static RestClientOptions CreateRestOptions(string baseUrl, bool skipTlsVerify, TimeSpan? timeout = null)
     {
         var options = new RestClientOptions(baseUrl.TrimEnd('/'))
         {
             Timeout = timeout ?? TimeSpan.FromSeconds(30),
-            FollowRedirects = followRedirects
+            // Never forward credentials or accept evidence from a redirected endpoint.
+            FollowRedirects = false
         };
         if (skipTlsVerify)
             options.RemoteCertificateValidationCallback = static (_, _, _, _) => true;
@@ -28,12 +29,12 @@ public static class TlsSkipHelper
     /// </summary>
     public static HttpClient CreateHttpClient(bool skipTlsVerify, TimeSpan? timeout = null)
     {
-        HttpMessageHandler handler = skipTlsVerify
-            ? new HttpClientHandler
-            {
-                ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
-            }
-            : new HttpClientHandler();
+        var handler = new HttpClientHandler
+        {
+            AllowAutoRedirect = false,
+            ServerCertificateCustomValidationCallback = skipTlsVerify
+                ? HttpClientHandler.DangerousAcceptAnyServerCertificateValidator : null
+        };
 
         return new HttpClient(handler)
         {

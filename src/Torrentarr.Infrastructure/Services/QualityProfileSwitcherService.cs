@@ -133,43 +133,51 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
             switch (config.Type.ToLowerInvariant())
             {
                 case "radarr":
-                    var aliases = runtimeConfig == null ? [] : RadarrSearchReceipt.ManagedAliases(runtimeConfig, config);
-                    if (aliases.Length > 0 && !instance.Equals(aliases[0], StringComparison.OrdinalIgnoreCase))
                     {
-                        var issue = RadarrSearchReceipt.AliasIssue(instance, aliases[0]);
-                        logger.LogWarning("{Impact}", issue.Impact);
-                        if (issues != null) await issues.ReportAsync(issue, ct);
-                        return false;
+                        var aliases = runtimeConfig == null ? [] : RadarrSearchReceipt.ManagedAliases(runtimeConfig, config);
+                        if (aliases.Length > 0 && !instance.Equals(aliases[0], StringComparison.OrdinalIgnoreCase))
+                        {
+                            var issue = RadarrSearchReceipt.AliasIssue(instance, aliases[0]);
+                            logger.LogWarning("{Impact}", issue.Impact);
+                            if (issues != null) await issues.ReportAsync(issue, ct);
+                            return false;
+                        }
+                        var profileAliases = runtimeConfig == null ? [] : RadarrSearchReceipt.ProfileAliases(runtimeConfig, config);
+                        var ids = candidates?.Select(candidate => candidate.ArrId).Distinct().ToArray() ?? recoveryIds?.ToArray()
+                            ?? (profileAliases.Length < 2 ? [] : await db.Movies.Where(movie => movie.ArrInstance == instance
+                                && movie.OriginalProfileId != null).Select(movie => movie.ArrId).ToArrayAsync(ct));
+                        if (await RadarrSearchReceipt.HasAliasProfileAsync(db, instance, profileAliases, ids, ct))
+                            throw new IOException("A Radarr alias still owns a saved temporary profile for this movie.");
+                        using var r = new RadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
+                        return await ProcessAsync<MoviesFilesModel>(instance, config, candidates?.Select(c => c.ArrId).ToHashSet(), cutoff,
+                            async id => await r.GetMovieAsync(id, ct) is { } media && media.Id == id
+                                ? (media.QualityProfileId, media.TmdbId > 0 ? media.TmdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) : null) : (null, null),
+                            r.GetQualityProfilesAsync, (id, profile, expected, media) => r.UpdateMovieQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly);
                     }
-                    var profileAliases = runtimeConfig == null ? [] : RadarrSearchReceipt.ProfileAliases(runtimeConfig, config);
-                    var ids = candidates?.Select(candidate => candidate.ArrId).Distinct().ToArray() ?? recoveryIds?.ToArray()
-                        ?? (profileAliases.Length < 2 ? [] : await db.Movies.Where(movie => movie.ArrInstance == instance
-                            && movie.OriginalProfileId != null).Select(movie => movie.ArrId).ToArrayAsync(ct));
-                    if (await RadarrSearchReceipt.HasAliasProfileAsync(db, instance, profileAliases, ids, ct))
-                        throw new IOException("A Radarr alias still owns a saved temporary profile for this movie.");
-                    var r = new RadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
-                    return await ProcessAsync<MoviesFilesModel>(instance, config, candidates?.Select(c => c.ArrId).ToHashSet(), cutoff,
-                        async id => await r.GetMovieAsync(id, ct) is { } media && media.Id == id
-                            ? (media.QualityProfileId, media.TmdbId > 0 ? media.TmdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) : null) : (null, null),
-                        r.GetQualityProfilesAsync, (id, profile, expected, media) => r.UpdateMovieQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly);
                 case "sonarr":
-                    var s = new SonarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
-                    return await ProcessAsync<SeriesFilesModel>(instance, config, candidates?.Where(c => c.SeriesId.HasValue).Select(c => c.SeriesId!.Value).ToHashSet(), cutoff,
-                        async id => await s.GetSeriesAsync(id, ct) is { } media && media.Id == id
-                            ? (media.QualityProfileId, media.TvdbId > 0 ? media.TvdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) : null) : (null, null),
-                        s.GetQualityProfilesAsync, (id, profile, expected, media) => s.UpdateSeriesQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly);
+                    {
+                        using var s = new SonarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
+                        return await ProcessAsync<SeriesFilesModel>(instance, config, candidates?.Where(c => c.SeriesId.HasValue).Select(c => c.SeriesId!.Value).ToHashSet(), cutoff,
+                            async id => await s.GetSeriesAsync(id, ct) is { } media && media.Id == id
+                                ? (media.QualityProfileId, media.TvdbId > 0 ? media.TvdbId.ToString(System.Globalization.CultureInfo.InvariantCulture) : null) : (null, null),
+                            s.GetQualityProfilesAsync, (id, profile, expected, media) => s.UpdateSeriesQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly);
+                    }
                 case "lidarr":
-                    var l = new LidarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
-                    return await ProcessAsync<ArtistFilesModel>(instance, config, candidates?.Where(c => c.ArtistId.HasValue).Select(c => c.ArtistId!.Value).ToHashSet(), cutoff,
-                        async id => await l.GetArtistAsync(id, ct) is { } media && media.Id == id
-                            ? (media.QualityProfileId, media.ForeignArtistId) : (null, null),
-                        l.GetQualityProfilesAsync, (id, profile, expected, media) => UpdateLidarrAsync(l, instance, id, expected, profile, media, ct), ct, verifiedProfiles, recoveryIds, rebindOnly);
+                    {
+                        using var l = new LidarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
+                        return await ProcessAsync<ArtistFilesModel>(instance, config, candidates?.Where(c => c.ArtistId.HasValue).Select(c => c.ArtistId!.Value).ToHashSet(), cutoff,
+                            async id => await l.GetArtistAsync(id, ct) is { } media && media.Id == id
+                                ? (media.QualityProfileId, media.ForeignArtistId) : (null, null),
+                            l.GetQualityProfilesAsync, (id, profile, expected, media) => UpdateLidarrAsync(l, instance, id, expected, profile, media, ct), ct, verifiedProfiles, recoveryIds, rebindOnly);
+                    }
                 case "readarr":
-                    var b = new ReadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
-                    return await ProcessAsync<AuthorFilesModel>(instance, config, candidates?.Where(c => c.AuthorId.HasValue).Select(c => c.AuthorId!.Value).ToHashSet(), cutoff,
-                        async id => await b.GetAuthorAsync(id, ct) is { } media && media.Id == id
-                            ? (media.QualityProfileId, media.ForeignAuthorId) : (null, null),
-                        b.GetQualityProfilesAsync, (id, profile, expected, media) => b.UpdateAuthorQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly);
+                    {
+                        using var b = new ReadarrClient(config.URI, config.APIKey, config.SkipTLSVerify);
+                        return await ProcessAsync<AuthorFilesModel>(instance, config, candidates?.Where(c => c.AuthorId.HasValue).Select(c => c.AuthorId!.Value).ToHashSet(), cutoff,
+                            async id => await b.GetAuthorAsync(id, ct) is { } media && media.Id == id
+                                ? (media.QualityProfileId, media.ForeignAuthorId) : (null, null),
+                            b.GetQualityProfilesAsync, (id, profile, expected, media) => b.UpdateAuthorQualityProfileAsync(id, profile, ct, expected, media), ct, verifiedProfiles, recoveryIds, rebindOnly);
+                    }
                 default: return false;
             }
         }

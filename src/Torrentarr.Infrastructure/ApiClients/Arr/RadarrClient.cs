@@ -15,32 +15,26 @@ public partial class RadarrClient : IArrActivityClient
     private readonly RestClient _client;
     private readonly string _apiKey;
 
-    public RadarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false, bool followRedirects = true)
+    public RadarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false)
     {
         _apiKey = apiKey;
-        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify, followRedirects: followRedirects));
+        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify));
     }
 
     /// <summary>
     /// Get all movies
     /// </summary>
     public async Task<List<RadarrMovie>> GetMoviesAsync(CancellationToken ct = default)
-        => await ReadMoviesAsync(ct) ?? [];
+        => await GetMovieCatalogAsync(ct);
 
     internal async Task<List<RadarrMovie>> GetMovieCatalogAsync(CancellationToken ct)
-        => await ReadMoviesAsync(ct) ?? throw new InvalidDataException("Radarr did not return a movie catalog.");
-
-    private async Task<List<RadarrMovie>?> ReadMoviesAsync(CancellationToken ct)
     {
         var request = new RestRequest("/api/v3/movie", Method.Get);
         AddApiKeyHeader(request);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v3/movie");
-
-        return string.IsNullOrWhiteSpace(response.Content)
-            ? null
-            : JsonConvert.DeserializeObject<List<RadarrMovie>>(response.Content);
+        return ArrCatalogInventory.Read<RadarrMovie>(response.Content, "movie", "tmdbId", numericExternalId: true);
     }
 
     /// <summary>
@@ -100,19 +94,11 @@ public partial class RadarrClient : IArrActivityClient
             request.AddHeader("UserAgent", receipt);
 
             var response = await ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
-            if (response.IsSuccessful)
-            {
-                var commandId = 0;
-                try
-                {
-                    if (JObject.Parse(response.Content ?? "{}")["id"] is JValue { Type: JTokenType.Integer or JTokenType.String } id)
-                        int.TryParse(id.Value?.ToString(), out commandId);
-                }
-                catch (JsonException) { }
+            if (response.IsSuccessful && ArrCommandReceipt.ReadId(response.Content) is { } commandId)
                 return await ConfirmAsync(commandId);
-            }
 
-            if ((int)response.StatusCode is >= 400 and < 500 && response.StatusCode != HttpStatusCode.RequestTimeout)
+            if ((int)response.StatusCode is >= 400 and < 500
+                && response.StatusCode is not (HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests))
                 return false;
             ct.ThrowIfCancellationRequested();
         }
@@ -265,9 +251,7 @@ public partial class RadarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
         ArrClientResponse.EnsureSuccess(response, "GET commands");
-        if (string.IsNullOrWhiteSpace(response.Content)) throw new IOException("Arr returned no command inventory.");
-        return JsonConvert.DeserializeObject<List<CommandStatus>>(response.Content)
-            ?? throw new IOException("Arr returned an invalid command inventory.");
+        return ArrCommandInventory.ReadTyped(response.Content);
     }
 
     /// <summary>

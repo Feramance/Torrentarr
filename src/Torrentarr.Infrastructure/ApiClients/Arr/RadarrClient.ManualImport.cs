@@ -26,9 +26,9 @@ public partial class RadarrClient
         request.AddStringBody(command.ToString(Newtonsoft.Json.Formatting.None), DataFormat.Json);
         // The caller persists its claim first. Retrying an uncertain POST could import twice.
         var response = await ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
-        await ArrActivityTracking.RecordAcceptedAsync(request, response, ConfigMutationGuard.DispatchedActionToken(ct));
         ArrClientResponse.EnsureSuccess(response, "POST ManualImport");
-        return string.IsNullOrWhiteSpace(response.Content) ? null
-            : Newtonsoft.Json.JsonConvert.DeserializeObject<CommandResponse>(response.Content);
+        var receipt = ArrCommandReceipt.ReadResponse(response.Content);
+        await ArrActivityTracking.RecordAcceptedAsync(request, response, ConfigMutationGuard.DispatchedActionToken(ct));
+        return receipt;
     }
 }

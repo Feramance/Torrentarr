@@ -287,7 +287,7 @@ public class ConfigurationLoader
         // canonical instances, preventing accidental changes to legacy qBit sections.
         foreach (var (id, client) in config.TorrentClients)
         {
-            var prefix = "TORRENTARR_CLIENT_" + string.Concat(id.Select(c => char.IsLetterOrDigit(c) ? char.ToUpperInvariant(c) : '_')) + "_";
+            var prefix = ConfigValidationHelper.TorrentClientEnvironmentPrefix(id);
             ApplyEnvString(prefix + "TYPE", null, v => client.Type = v);
             ApplyEnvBool(prefix + "DISABLED", null, v => client.Disabled = v);
             ApplyEnvBool(prefix + "AUTO_RESUME", null, v => client.AutoResume = v);

@@ -202,12 +202,20 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
         var removalOutcome = "not-dispatched";
         var rejectionPayloadStaged = false;
+        var requireFreshImportClearance = !allowUnconfirmedImport && verifyQueueRejection == null
+            && intent is TorrentRemovalIntent.SeedingLimit or TorrentRemovalIntent.OrdinaryRetirement;
+        async Task<bool> CurrentImportClearanceAsync(TorrentInfo torrent) => !requireFreshImportClearance
+            || await ArrImportService.FreshImportClearanceAsync(_config, _registry, client, torrent, ct);
         async Task<bool> SendQueueTrackedDeletionAsync(bool deleteFiles)
         {
             bool removed;
             try
             {
                 await RequireFinalRejectionAsync();
+                if (!await CurrentImportClearanceAsync(expected))
+                    throw new RemovalBlockedException(new RemovalDecision([new("import.current",
+                        "Fresh Arr evidence no longer confirms that import is complete.",
+                        "Wait for a complete queue and import-command inspection.")]));
                 if (verifyQueueRejection != null && !rejectionPayloadStaged && !await ImportPayloadStillMatchesAsync(expected))
                     throw new MutationNotDispatchedException("The reconciled rejection payload changed before removal.");
                 if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
@@ -257,7 +265,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var sharedFilters = commandScope?.ServiceProvider.GetService<SharedFileFilterService>();
         Task<bool> ImportPayloadStillMatchesAsync(TorrentInfo torrent) => commandDb == null
             ? Task.FromResult(true)
-            : ArrImportService.ConfirmedImportStillAllowsRemovalAsync(commandDb, client, _config, torrent, ct, sharedFilters, registry: _registry, configuredQueueRejection: verifyQueueRejection != null);
+            : ArrImportService.ConfirmedImportStillAllowsRemovalAsync(commandDb, client, _config, torrent, ct, sharedFilters, registry: _registry, configuredQueueRejection: verifyQueueRejection != null,
+                requireFreshImportClearance: requireFreshImportClearance);
         const string importPayloadChanged = "Fresh payload evidence no longer confirms the saved import.";
         var command = commandDb == null ? null : TorrentStateCommands.TryDispatch(commandDb, expected,
             stalledRemoval ? TorrentStateCommands.Remove : TorrentStateCommands.Delete);
@@ -270,6 +279,12 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (command != null && !commandOutcomeHandled) TorrentStateCommands.RecordOutcome(commandDb!, command,
                 result.Success ? "confirmed" : removalOutcome);
             return result;
+        }
+        catch (RemovalBlockedException blocked) when (removalOutcome == "not-dispatched"
+            && blocked.Decision.Blockers.Any(blocker => blocker.Code == "import.current"))
+        {
+            if (command != null && !commandOutcomeHandled) TorrentStateCommands.RecordOutcome(commandDb!, command, removalOutcome);
+            return new(false, true, 0, blocked.Decision.Reason, Deferred: true) { RemovalDecision = blocked.Decision };
         }
         catch
         {
@@ -510,6 +525,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 }
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, stateBeforeOwnedPause, intent, allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
                 await RequireFinalRejectionAsync();
+                if (!await CurrentImportClearanceAsync(current)) throw new IOException(importPayloadChanged);
                 if (verifyQueueRejection != null && !await ImportPayloadStillMatchesAsync(current)) throw new IOException(importPayloadChanged);
                 var comparer = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
                 foreach (var source in localFiles.Distinct(comparer))
@@ -831,6 +847,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (current?.IsAutomationExcluded() == true) return Block("torrent.protected-tag", "Torrent is excluded from automation", "Review the torrent’s tags in qBittorrent.");
             if (current == null) return Block("torrent.missing", $"Torrent '{hash}' no longer exists on '{instanceId}'", "Refresh the torrent list; no deletion was sent.");
             current.ClientInstanceId = instanceId;
+            if (current.Progress >= 1 && current.ObservedAmountLeft != 0)
+                return Block("torrent.invalid-evidence", "The completed torrent has no consistent observation of zero remaining bytes.", "Wait for a complete fresh client sample.");
             var rescueDb = scope.ServiceProvider.GetService<TorrentarrDbContext>();
             if (rescueDb != null && ArrImportService.HasPendingSecondaryQueueAttribution(rescueDb, current))
                 return Block("import.queue-attribution", "A related Arr queue action or its attribution is unresolved.",
@@ -850,15 +868,15 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     || intent != RetirementGuard.Intent(_config, current))
                     return Block("import.confirmation-required", "The owning integration does not allow this removal before import confirmation.", "Review the integration's import and removal settings.");
                 if (expected == null || !SeedingService.SameRemovalCandidate(expected, current)
-                    || current.Progress != 1 || current.AmountLeft != 0 || current.CompletionOn <= 0
+                    || current.Progress != 1 || current.ObservedAmountLeft != 0 || current.CompletionOn <= 0
                     || now - current.CompletionOn < 60 || !SeedingService.IsUploadingState(current.State))
                     return Block("import.torrent-not-ready", "The completed torrent is in its import grace period or has changed.", "Wait for a fresh scan.");
                 if (rescueDb == null || await HasUnconfirmedRemovalHoldAsync(rescueDb, current, intent, now, ct)
-                    || !await ArrImportService.IsImportInactiveAsync(arr, current.Hash, ct))
+                    || !await ArrImportService.IsImportInactiveAsync(_config, arr, current, ct))
                     return Block("import.active", "An import may still be using this torrent's files.", "Wait for import reconciliation and a fresh Arr queue read.");
                 current = await ReadCurrentAsync();
                 if (current == null || !SeedingService.SameRemovalCandidate(expected, current)
-                    || current.AmountLeft != 0 || current.CompletionOn != expected.CompletionOn)
+                    || current.ObservedAmountLeft != 0 || current.CompletionOn != expected.CompletionOn)
                     return Block("torrent.changed", "The torrent changed while checking Arr's queue.", "Wait for a fresh scan.");
                 current.ClientInstanceId = instanceId;
                 if (MaintenanceRecovery.BlocksAutomaticRemoval(rescueDb, current, _config.GetTorrentClient(instanceId)!.Maintenance.ErrorRecovery))
@@ -882,7 +900,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
                         "Wait for a fresh stall evaluation.");
                 // The old timestamp identifies the worker's observation, not the current snapshot.
                 // Keep its identity/counters fence and reevaluate the trigger with fresh live evidence.
-                if (expected.Downloaded != current.Downloaded || expected.AmountLeft != current.AmountLeft)
+                if (expected.ObservedDownloaded != current.ObservedDownloaded || expected.ObservedAmountLeft != current.ObservedAmountLeft)
                     return Block("torrent.download-changed", "The torrent's downloaded or remaining bytes changed during authorization.", "Wait for a fresh stall evaluation.");
             }
             current.ObservedAtUnixSeconds = readCompletedAt;

@@ -19,12 +19,12 @@ public partial class SonarrClient : IArrActivityClient
     private readonly string _baseUrl;
     private readonly bool _skipTlsVerify;
 
-    public SonarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false, bool followRedirects = true)
+    public SonarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false)
     {
         _apiKey = apiKey;
         _baseUrl = baseUrl;
         _skipTlsVerify = skipTlsVerify;
-        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify, followRedirects: followRedirects));
+        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify));
     }
 
     /// <summary>
@@ -38,10 +38,7 @@ public partial class SonarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, $"GET /{request.Resource}");
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new List<SonarrSeries>();
-
-        return JsonConvert.DeserializeObject<List<SonarrSeries>>(response.Content) ?? new List<SonarrSeries>();
+        return ArrCatalogInventory.Read<SonarrSeries>(response.Content, "series", "tvdbId", numericExternalId: true);
     }
 
     /// <summary>
@@ -94,13 +91,10 @@ public partial class SonarrClient : IArrActivityClient
         var fallback = response.StatusCode == HttpStatusCode.InternalServerError;
         if (fallback) response = await ReadAsync(includeFiles: false);
         ArrClientResponse.EnsureSuccess(response, "GET Sonarr episode inventory");
-        if (string.IsNullOrWhiteSpace(response.Content))
-            throw new IOException("Arr returned no episode inventory.");
-        var episodes = JsonConvert.DeserializeObject<List<SonarrEpisode>>(response.Content)
-            ?? throw new IOException("Arr returned an invalid episode inventory.");
+        var episodes = ArrCatalogInventory.Read<SonarrEpisode>(response.Content, "episode", parentId: "seriesId", expectedParent: seriesId);
         if (fallback)
         {
-            var basic = JArray.Parse(response.Content);
+            var basic = JArray.Parse(response.Content!);
             if (basic.Any(row => row is not JObject || row["id"]?.Value<int?>() is not > 0
                 || row["seriesId"]?.Value<int?>() != seriesId || row["hasFile"]?.Type != JTokenType.Boolean
                 || (row["hasFile"]!.Value<bool>() ? row["episodeFileId"]?.Value<int?>() is not > 0
@@ -145,6 +139,8 @@ public partial class SonarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
         if (response.IsSuccessful)
         {
+            if (!ArrCommandReceipt.ReadId(response.Content).HasValue)
+                throw new SonarrSearchSubmissionUnknownException(FailureDiagnostics.Create("Sonarr", "search submission", "malformed-response"));
             await ArrActivityTracking.RecordAcceptedAsync(request, response, ConfigMutationGuard.DispatchedActionToken(ct));
             return true;
         }
@@ -270,9 +266,7 @@ public partial class SonarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
         ArrClientResponse.EnsureSuccess(response, "GET commands");
-        if (string.IsNullOrWhiteSpace(response.Content)) throw new IOException("Arr returned no command inventory.");
-        return JsonConvert.DeserializeObject<List<CommandStatus>>(response.Content)
-            ?? throw new IOException("Arr returned an invalid command inventory.");
+        return ArrCommandInventory.ReadTyped(response.Content);
     }
 
     /// <summary>

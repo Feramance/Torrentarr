@@ -1,0 +1,196 @@
+using System.Net;
+using System.Text;
+using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Infrastructure.ApiClients.Arr;
+using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
+using Torrentarr.Infrastructure.Services;
+using Xunit;
+
+namespace Torrentarr.Infrastructure.Tests.ApiClients;
+
+public sealed class ArrCatalogInventoryResponseTests
+{
+    private static readonly (string Path, string Row)[] Catalogs =
+    [
+        ("movie", """{"id":11,"tmdbId":21}"""), ("series", """{"id":11,"tvdbId":21}"""),
+        ("artist", """{"id":11}"""), ("album", """{"id":11,"artistId":1,"foreignAlbumId":"one"}"""),
+        ("author", """{"id":11}"""), ("book", """{"id":11,"authorId":1,"foreignBookId":"one"}"""),
+        ("episode", """{"id":11,"seriesId":1}"""), ("track", """{"id":11,"albumId":1,"artistId":1}""")
+    ];
+
+    public static IEnumerable<object[]> InvalidCatalogs()
+    {
+        foreach (var (path, row) in Catalogs)
+            foreach (var body in new[] { "", "null", "{}", "[{}]", "[null]", $"[{row},{{}}]", $"[{row},{row}]",
+                $"[{row.Replace("\"id\":11", "\"id\":\"11\"")}]", $"[{row.Replace("\"id\":11", "\"id\":11,\"Id\":12")}]",
+                $"[{row.Replace("\"id\":11", "\"id\":11,\"id\":12")}]" })
+                yield return [path, body];
+        yield return ["movie", """[{"id":1,"tmdbId":0}]"""];
+        yield return ["movie", """[{"id":1,"tmdbId":2},{"id":2,"tmdbId":2}]"""];
+        yield return ["series", """[{"id":1,"tvdbId":"2"}]"""];
+        yield return ["album", """[{"id":1,"artistId":1,"foreignAlbumId":null}]"""];
+        yield return ["album", """[{"id":1,"artistId":1,"foreignAlbumId":"a"},{"id":2,"artistId":1,"foreignAlbumId":"a"}]"""];
+        yield return ["book", """[{"id":1,"authorId":1,"foreignBookId":" "}]"""];
+        yield return ["album", """[{"id":1,"artistId":1,"foreignAlbumId":"one","statistics":{"trackFileCount":"0"}}]"""];
+        yield return ["album", """[{"id":1,"artistId":1,"foreignAlbumId":"one","statistics":{"trackFileCount":1,"percentOfTracks":"100"}}]"""];
+        yield return ["book", """[{"id":1,"authorId":1,"foreignBookId":"one","statistics":{"bookFileCount":-1}}]"""];
+        yield return ["episode", """[{"id":1,"seriesId":2}]"""];
+        yield return ["track", """[{"id":1,"artistId":2,"albumId":1}]"""];
+    }
+
+    [Theory]
+    [MemberData(nameof(InvalidCatalogs))]
+    public async Task InvalidCatalogNeverBecomesVerifiedSnapshot(string path, string body)
+    {
+        await using var server = new CatalogServer(name => name == path ? body : "[]");
+        await FluentActions.Awaiting(() => ReadAsync(path, server.Url)).Should().ThrowAsync<IOException>();
+    }
+
+    [Theory]
+    [InlineData("[{'id':11,'tmdbId':21}]")]
+    [InlineData("[{\"id\":11,\"tmdbId\":21},]")]
+    [InlineData("[/* malformed wire */{\"id\":11,\"tmdbId\":21}]")]
+    public async Task NonstandardJsonCannotBecomeCatalogEvidence(string body)
+    {
+        await using var server = new CatalogServer(name => name == "movie" ? body : "[]");
+        await FluentActions.Awaiting(() => ReadAsync("movie", server.Url)).Should().ThrowAsync<IOException>();
+    }
+
+    public static IEnumerable<object[]> ValidCatalogs() => Catalogs.Select(x => new object[] { x.Path, x.Row });
+
+    [Theory]
+    [MemberData(nameof(ValidCatalogs))]
+    public async Task ExplicitEmptyAndValidIdentitiesRemainAccepted(string path, string row)
+    {
+        await using var server = new CatalogServer(_ => "[]");
+        (await ReadAsync(path, server.Url)).Should().BeEmpty();
+        server.Response = _ => $"[{row}]";
+        (await ReadAsync(path, server.Url)).Should().Equal(11);
+    }
+
+    public static IEnumerable<object[]> BadSyncCatalogs()
+    {
+        foreach (var (app, path) in new[] { ("radarr", "movie"), ("sonarr", "series"), ("lidarr", "artist"),
+            ("lidarr", "album"), ("readarr", "author"), ("readarr", "book") })
+        {
+            var valid = Catalogs.Single(x => x.Path == path).Row;
+            yield return [app, path, "[{}]"];
+            yield return [app, path, $"[{valid},{{}}]"];
+        }
+        yield return ["lidarr", "album", """[{"id":11,"artistId":99,"foreignAlbumId":"one"}]"""];
+        yield return ["readarr", "book", """[{"id":11,"authorId":99,"foreignBookId":"one"}]"""];
+    }
+
+    [Theory]
+    [MemberData(nameof(BadSyncCatalogs))]
+    public async Task MalformedCatalogPreservesExistingRowsAndProfileRecovery(string app, string path, string body)
+    {
+        // Child failure must also stop the parent from replacing its previous inventory.
+        await using var server = new CatalogServer(name => name == path ? body : name is "artist" or "author" ? """[{"id":11}]""" : "[]");
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        const string instance = "Arr-Fake";
+        object prior = app switch
+        {
+            "radarr" => new MoviesFilesModel { ArrInstance = instance, ArrId = 7, TmdbId = 8, Title = "prior", OriginalProfileId = 1 },
+            "sonarr" => new SeriesFilesModel { ArrInstance = instance, ArrId = 7, TvdbId = 8, Title = "prior", OriginalProfileId = 1 },
+            "lidarr" => new ArtistFilesModel { ArrInstance = instance, ArrId = 7, Title = "prior", OriginalProfileId = 1 },
+            _ => new AuthorFilesModel { ArrInstance = instance, ArrId = 7, Title = "prior", OriginalProfileId = 1 }
+        };
+        db.Add(prior);
+        if (app == "lidarr") db.Albums.Add(new() { ArrInstance = instance, ArrId = 9, ArtistId = 7, ForeignAlbumId = "previous", Title = "prior" });
+        if (app == "readarr") db.Books.Add(new() { ArrInstance = instance, ArrId = 9, AuthorId = 7, ForeignBookId = "previous", Title = "prior" });
+        await db.SaveChangesAsync();
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances[instance] = new() { Type = app, Category = "fixture", URI = server.Url, APIKey = "fixture" };
+        var service = new ArrSyncService(NullLogger<ArrSyncService>.Instance, cfg, db, new DatabaseRestartCoordinator());
+        await FluentActions.Awaiting(() => service.SyncAsync(instance)).Should().ThrowAsync<IOException>();
+        db.ChangeTracker.Clear();
+        var ids = app switch
+        {
+            "radarr" => db.Movies.Select(x => x.ArrId),
+            "sonarr" => db.Series.Select(x => x.ArrId),
+            "lidarr" => db.Artists.Select(x => x.ArrId),
+            _ => db.Authors.Select(x => x.ArrId)
+        };
+        (await ids.ToListAsync()).Should().Equal(7);
+        var profiles = app switch
+        {
+            "radarr" => db.Movies.Select(x => x.OriginalProfileId),
+            "sonarr" => db.Series.Select(x => x.OriginalProfileId),
+            "lidarr" => db.Artists.Select(x => x.OriginalProfileId),
+            _ => db.Authors.Select(x => x.OriginalProfileId)
+        };
+        (await profiles.ToListAsync()).Should().Equal(1);
+        (await db.MaintenanceState.Where(x => x.Key.Contains("profile-orphan")).CountAsync()).Should().Be(0);
+        if (app == "lidarr") (await db.Albums.Select(x => x.ArrId).ToListAsync()).Should().Equal(9);
+        if (app == "readarr") (await db.Books.Select(x => x.ArrId).ToListAsync()).Should().Equal(9);
+    }
+
+    private static async Task<int[]> ReadAsync(string path, string url)
+    {
+        using var r = new RadarrClient(url, "fixture");
+        using var s = new SonarrClient(url, "fixture");
+        using var l = new LidarrClient(url, "fixture");
+        using var b = new ReadarrClient(url, "fixture");
+        return path switch
+        {
+            "movie" => (await r.GetMovieCatalogAsync(default)).Select(x => x.Id).ToArray(),
+            "series" => (await s.GetSeriesAsync()).Select(x => x.Id).ToArray(),
+            "artist" => (await l.GetArtistsAsync()).Select(x => x.Id).ToArray(),
+            "album" => (await l.GetAlbumsAsync(1)).Select(x => x.Id).ToArray(),
+            "author" => (await b.GetAuthorsAsync()).Select(x => x.Id).ToArray(),
+            "book" => (await b.GetBooksAsync(1)).Select(x => x.Id).ToArray(),
+            "episode" => (await s.GetEpisodesAsync(1)).Select(x => x.Id).ToArray(),
+            _ => (await l.GetTracksAsync(artistId: 1)).Select(x => x.Id).ToArray()
+        };
+    }
+
+    private sealed class CatalogServer : IAsyncDisposable
+    {
+        private readonly HttpListener _listener;
+        private readonly CancellationTokenSource _stop = new();
+        private readonly Task _loop;
+        public string Url { get; }
+        public Func<string, string> Response { get; set; }
+        public CatalogServer(Func<string, string> response)
+        {
+            Response = response;
+            _listener = LoopbackHttpListener.Start(out var port);
+            Url = $"http://127.0.0.1:{port}";
+            _loop = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!_stop.IsCancellationRequested)
+                    {
+                        var ctx = await _listener.GetContextAsync().WaitAsync(_stop.Token);
+                        var path = ctx.Request.Url!.AbsolutePath;
+                        var body = path == "/api" ? """{"current":"v3"}"""
+                            : path.EndsWith("/system/status") ? """{"version":"3.0.10"}"""
+                            : path.EndsWith("/qualityprofile") ? """[{"id":1,"name":"fixture"}]"""
+                            : Response(path.Split('/').Last());
+                        ctx.Response.StatusCode = 200;
+                        var bytes = Encoding.UTF8.GetBytes(body);
+                        ctx.Response.ContentLength64 = bytes.Length;
+                        await ctx.Response.OutputStream.WriteAsync(bytes, _stop.Token);
+                        ctx.Response.Close();
+                    }
+                }
+                catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
+            });
+        }
+        public async ValueTask DisposeAsync()
+        {
+            _stop.Cancel();
+            await _loop.WaitAsync(TimeSpan.FromSeconds(5));
+            _listener.Close();
+            _stop.Dispose();
+        }
+    }
+}

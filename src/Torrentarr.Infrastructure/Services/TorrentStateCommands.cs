@@ -244,7 +244,8 @@ internal static class TorrentStateCommands
         SharedFileFilterService? sharedFilters = null)
     {
         ct.ThrowIfCancellationRequested();
-        if (!await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(db, client, config, torrent, ct, sharedFilters, registry)
+        if (!await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(db, client, config, torrent, ct, sharedFilters, registry,
+                requireFreshImportClearance: kind == Delete)
             || !config.IsOperationCurrent()) return false;
         var command = TryDispatch(db, torrent, kind);
         if (command == null) return false;

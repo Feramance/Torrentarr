@@ -850,6 +850,21 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     }
 
     [Theory]
+    [InlineData("[{}]")]
+    [InlineData("""[{"id":100,"name":"ManualImport","status":"futureStatus"}]""")]
+    [InlineData("""[{"id":100,"status":"completed"}]""")]
+    public async Task MalformedCommandInventoryCannotConfirmRescueDespitePositiveHistory(string inventory)
+    {
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        _commandInventory = JArray.Parse(inventory);
+        _clock.Now = _clock.Now.AddMinutes(16);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        HasPendingReceipt(_db).Should().BeTrue();
+        _commands.Should().ContainSingle();
+    }
+
+    [Theory]
     [InlineData(201)]
     [InlineData(500)]
     public async Task ActiveImportsKeepTheHoldBeyondTheConfirmationWindow(int responseStatus)

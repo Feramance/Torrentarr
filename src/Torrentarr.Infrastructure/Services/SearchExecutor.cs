@@ -10,7 +10,7 @@ using Microsoft.Extensions.Logging;
 
 namespace Torrentarr.Infrastructure.Services;
 
-public class SearchExecutor : ISearchExecutor
+public class SearchExecutor : ISearchExecutor, IDisposable
 {
     private readonly ILogger<SearchExecutor> _logger;
     private readonly TorrentarrConfig _config;
@@ -25,15 +25,11 @@ public class SearchExecutor : ISearchExecutor
     private readonly SonarrSearchHolds.ReleaseRetries _sonarrReleaseRetries;
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
-    // Cached per-instance Arr clients — created once, reused across calls
+    // Owned per-instance Arr clients, reused only within this executor's scope.
     private readonly Dictionary<string, object> _clientCache = new(StringComparer.OrdinalIgnoreCase);
+    private bool _disposed;
 
-    private static readonly HashSet<string> ActiveCommandStatuses = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "queued", "started", "running"
-    };
-
-    internal static bool IsActiveCommandStatus(string status) => ActiveCommandStatuses.Contains(status);
+    internal static bool IsActiveCommandStatus(string status) => ArrCommandInventory.IsActive(status);
 
     private static readonly HashSet<string> SearchCommandNames = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -65,6 +61,15 @@ public class SearchExecutor : ISearchExecutor
         _profileSwitcher = profileSwitcher;
         _restartCoordinator = restartCoordinator;
         _issues = issues;
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        foreach (var client in _clientCache.Values.OfType<IDisposable>())
+            client.Dispose();
+        _clientCache.Clear();
     }
 
     public Task<SearchResult> ExecuteSearchesAsync(string instanceName, IEnumerable<SearchCandidate> candidates,
@@ -767,6 +772,7 @@ public class SearchExecutor : ISearchExecutor
 
     protected virtual object GetOrCreateClient(string instanceName, ArrInstanceConfig arrConfig)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
         if (_clientCache.TryGetValue(instanceName, out var cached))
             return cached;
         object client = arrConfig.Type.ToLowerInvariant() switch

@@ -139,6 +139,8 @@ Is4K = true  # IMPORTANT: Set to true for 4K instances
 | `OverseerrURI` | String | Yes | Full URL to Seerr (e.g., `http://localhost:5055`) |
 | `OverseerrAPIKey` | String | Yes | API key from Seerr settings |
 
+Use the final HTTP or HTTPS service URL, including any configured reverse-proxy base path. Authenticated requests do not follow redirects, so an address that redirects to another endpoint must be updated explicitly.
+
 ### Optional Settings
 
 | Setting | Type | Default | Description |

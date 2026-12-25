@@ -11,10 +11,10 @@ public partial class LidarrClient : IArrActivityClient
     private readonly RestClient _client;
     private readonly string _apiKey;
 
-    public LidarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false, bool followRedirects = true)
+    public LidarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false)
     {
         _apiKey = apiKey;
-        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify, followRedirects: followRedirects));
+        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify));
     }
 
     /// <summary>
@@ -28,10 +28,7 @@ public partial class LidarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/artist");
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new List<LidarrArtist>();
-
-        return JsonConvert.DeserializeObject<List<LidarrArtist>>(response.Content) ?? new List<LidarrArtist>();
+        return ArrCatalogInventory.Read<LidarrArtist>(response.Content, "artist");
     }
 
     /// <summary>
@@ -79,10 +76,8 @@ public partial class LidarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/album");
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new List<LidarrAlbum>();
-
-        return JsonConvert.DeserializeObject<List<LidarrAlbum>>(response.Content) ?? new List<LidarrAlbum>();
+        return ArrCatalogInventory.Read<LidarrAlbum>(response.Content, "album", "foreignAlbumId", parentId: "artistId", expectedParent: artistId,
+            additionalEvidence: item => ArrCatalogInventory.ValidFileCount(item, "trackFileCount", percent: true));
     }
 
     /// <summary>
@@ -102,14 +97,14 @@ public partial class LidarrClient : IArrActivityClient
         request.AddJsonBody(command);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
+        return ArrCommandReceipt.Confirm(response);
     }
 
     /// <summary>
     /// Trigger album search
     /// </summary>
     public async Task<bool> SearchAlbumAsync(List<int> albumIds, CancellationToken ct = default) =>
-        (await SubmitAlbumSearchAsync(albumIds, ct)).IsSuccessful;
+        ArrCommandReceipt.Confirm(await SubmitAlbumSearchAsync(albumIds, ct));
 
     internal Task<RestResponse> SubmitAlbumSearchAsync(List<int> albumIds, CancellationToken ct = default)
     {
@@ -245,9 +240,7 @@ public partial class LidarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
         ArrClientResponse.EnsureSuccess(response, "GET commands");
-        if (string.IsNullOrWhiteSpace(response.Content)) throw new IOException("Arr returned no command inventory.");
-        return JsonConvert.DeserializeObject<List<CommandStatus>>(response.Content)
-            ?? throw new IOException("Arr returned an invalid command inventory.");
+        return ArrCommandInventory.ReadTyped(response.Content);
     }
 
     /// <summary>
@@ -284,11 +277,10 @@ public partial class LidarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/track");
 
-        if (string.IsNullOrWhiteSpace(response.Content))
-            throw new IOException("Arr returned no track inventory.");
-
-        return JsonConvert.DeserializeObject<List<Track>>(response.Content)
-            ?? throw new IOException("Arr returned an invalid track inventory.");
+        return ArrCatalogInventory.Read<Track>(response.Content, "track", parentId: "artistId", expectedParent: artistId,
+            secondParentId: "albumId", expectedSecondParent: albumId, additionalEvidence: item =>
+                ArrCatalogInventory.OptionalInteger(item["trackFileId"], 0)
+                && item.Property("trackFileId", StringComparison.OrdinalIgnoreCase)?.Name is null or "trackFileId");
     }
 
     /// <summary>
@@ -374,12 +366,9 @@ public partial class LidarrClient : IArrActivityClient
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<TrackFile>>(response.Content) ?? new List<TrackFile>();
-        }
-
-        return new List<TrackFile>();
+        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/trackfile");
+        return ArrCatalogInventory.Read<TrackFile>(response.Content, "track file", parentId: "albumId", expectedParent: albumId,
+            secondParentId: "artistId", additionalEvidence: ArrCatalogInventory.ValidFileMetadata);
     }
 
     internal async Task<List<TrackFile>> ReadTrackFilesByArtistAsync(int artistId, CancellationToken ct)
@@ -390,8 +379,8 @@ public partial class LidarrClient : IArrActivityClient
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/trackfile");
-        return JsonConvert.DeserializeObject<List<TrackFile>>(response.Content ?? "")
-            ?? throw new IOException("Lidarr did not return an artist file inventory.");
+        return ArrCatalogInventory.Read<TrackFile>(response.Content, "artist track file", parentId: "albumId",
+            secondParentId: "artistId", expectedSecondParent: artistId, additionalEvidence: ArrCatalogInventory.ValidFileMetadata);
     }
 
     /// <summary>§6.7: Trigger a full library rescan (RescanArtist command)</summary>
@@ -603,6 +592,9 @@ public class TrackFile
 
     [JsonProperty("customFormats")]
     public List<CustomFormat>? CustomFormats { get; set; }
+
+    [JsonProperty("qualityCutoffNotMet")]
+    public bool? QualityCutoffNotMet { get; set; }
 
     [JsonProperty("customFormatScore")]
     public int? CustomFormatScore { get; set; }

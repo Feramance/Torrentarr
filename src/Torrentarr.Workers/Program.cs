@@ -432,13 +432,13 @@ class ArrWorkerService : BackgroundService
         {
             int? count = settings.Type.ToLowerInvariant() switch
             {
-                "radarr" => await ReadAsync(new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(settings.URI, settings.APIKey, settings.SkipTLSVerify),
+                "radarr" => await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(settings.URI, settings.APIKey, settings.SkipTLSVerify),
                     async client => (await client.GetQueueAsync(pageSize: 1, ct: timeout.Token)).TotalRecords),
-                "sonarr" => await ReadAsync(new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(settings.URI, settings.APIKey, settings.SkipTLSVerify),
+                "sonarr" => await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(settings.URI, settings.APIKey, settings.SkipTLSVerify),
                     async client => (await client.GetQueueAsync(pageSize: 1, ct: timeout.Token)).TotalRecords),
-                "lidarr" => await ReadAsync(new Torrentarr.Infrastructure.ApiClients.Arr.LidarrClient(settings.URI, settings.APIKey, settings.SkipTLSVerify),
+                "lidarr" => await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.LidarrClient(settings.URI, settings.APIKey, settings.SkipTLSVerify),
                     async client => (await client.GetQueueAsync(pageSize: 1, ct: timeout.Token)).TotalRecords),
-                "readarr" => await ReadAsync(new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(settings.URI, settings.APIKey, settings.SkipTLSVerify),
+                "readarr" => await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(settings.URI, settings.APIKey, settings.SkipTLSVerify),
                     async client => (await client.GetQueueAsync(pageSize: 1, ct: timeout.Token)).TotalRecords),
                 _ => null
             };
@@ -451,11 +451,11 @@ class ArrWorkerService : BackgroundService
             _runtimeMetrics.RecordQueueDepth(null, revision);
             _logger.LogDebug(ex, "Unable to read Arr queue depth for {Instance}", _context.InstanceName);
         }
+    }
 
-        static async Task<int> ReadAsync<T>(T client, Func<T, Task<int>> read) where T : IDisposable
-        {
-            using (client) return await read(client);
-        }
+    private static async Task<TResult> UseClientAsync<T, TResult>(T client, Func<T, Task<TResult>> action) where T : IDisposable
+    {
+        using (client) return await action(client);
     }
 
     private async Task RunTorrentLoopAsync(CancellationToken cancellationToken)
@@ -1119,10 +1119,10 @@ class ArrWorkerService : BackgroundService
             {
                 switch (_instanceConfig.Type.ToLowerInvariant())
                 {
-                    case "radarr": await new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify).RssSyncAsync(cancellationToken); break;
-                    case "sonarr": await new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify).RssSyncAsync(cancellationToken); break;
-                    case "lidarr": await new Torrentarr.Infrastructure.ApiClients.Arr.LidarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify).RssSyncAsync(cancellationToken); break;
-                    case "readarr": await new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify).RssSyncAsync(cancellationToken); break;
+                    case "radarr": await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify), client => client.RssSyncAsync(cancellationToken)); break;
+                    case "sonarr": await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify), client => client.RssSyncAsync(cancellationToken)); break;
+                    case "lidarr": await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.LidarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify), client => client.RssSyncAsync(cancellationToken)); break;
+                    case "readarr": await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify), client => client.RssSyncAsync(cancellationToken)); break;
                 }
                 _lastRssSync = now;
             }
@@ -1137,9 +1137,9 @@ class ArrWorkerService : BackgroundService
             {
                 switch (_instanceConfig.Type.ToLowerInvariant())
                 {
-                    case "radarr": await new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify).RefreshMonitoredDownloadsAsync(cancellationToken); break;
-                    case "sonarr": await new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify).RefreshMonitoredDownloadsAsync(cancellationToken); break;
-                    case "readarr": await new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify).RefreshMonitoredDownloadsAsync(cancellationToken); break;
+                    case "radarr": await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify), client => client.RefreshMonitoredDownloadsAsync(cancellationToken)); break;
+                    case "sonarr": await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify), client => client.RefreshMonitoredDownloadsAsync(cancellationToken)); break;
+                    case "readarr": await UseClientAsync(new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(_instanceConfig.URI, _instanceConfig.APIKey, _instanceConfig.SkipTLSVerify), client => client.RefreshMonitoredDownloadsAsync(cancellationToken)); break;
                 }
                 _lastRefreshDownloads = now;
             }

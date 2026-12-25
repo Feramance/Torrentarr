@@ -84,7 +84,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 {
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(TimeSpan.FromSeconds(20));
-                    var commands = await read(settings, "command", timeout.Token);
+                    var commands = ArrCommandInventory.Validate(await read(settings, "command", timeout.Token));
                     var server = ArrActivityTracking.ServerKey(settings);
                     var planRows = await db.MaintenanceState.FromSqlInterpolated($"""
                         SELECT Key, Data FROM torrentarr_maintenance_state
