@@ -251,6 +251,127 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
+    [InlineData("deferred", true)]
+    [InlineData("new-rejection", false)]
+    [InlineData("recent-rejection", false)]
+    [InlineData("newer-parked-rejection", false)]
+    [InlineData("connection-failure", false)]
+    [InlineData("accounting-failure", false)]
+    [InlineData("unowned", false)]
+    [InlineData("unconfirmed-pause", false)]
+    [InlineData("wrong-endpoint", false)]
+    [InlineData("wrong-incarnation", false)]
+    [InlineData("auto-resume-disabled", false)]
+    [InlineData("incomplete-identity", false)]
+    [InlineData("missing-observation", false)]
+    [InlineData("deadline-risk", false)]
+    [InlineData("unverified-alternative", false)]
+    public async Task RegistrationGroupDefersOnlyWhenEveryAffectedEntryHasVerifiedRoutineHandling(string scenario, bool resolved)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var old = now.AddHours(-2);
+        ClientConfig.AutoResume = scenario != "auto-resume-disabled";
+        ClientConfig.Maintenance.Unregistered.ParkIncomplete = true;
+        ClientConfig.Maintenance.Operations["UnregisteredCleanup"] = new() { Enabled = true, ExecutionMode = "automatic" };
+        ClientConfig.Trackers = [new() { Uri = "tracker.example", Protection = new()
+        {
+            Enabled = true, MinimumSeedHours = 192, FulfillmentHours = scenario == "deadline-risk" ? 1 : null
+        } }];
+        var torrents = Enumerable.Range(0, 5).Select(i => AddTorrent("affected-" + i, $"fixture-{i}.mkv")).ToArray();
+        foreach (var (torrent, index) in torrents.Select((t, i) => (t, i)))
+        {
+            torrent.AddedOn = now.AddDays(-2).ToUnixTimeSeconds() + index;
+            torrent.EndpointBinding = "fixture-endpoint";
+            torrent.IsPrivate = true;
+            torrent.Ratio = 0.1;
+            torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
+            if (index == 0) torrent.State = "stalledUP";
+            else
+            {
+                torrent.State = "stoppedDL";
+                torrent.Progress = scenario == "deadline-risk" && index == 4 ? 0.5 : 0;
+                torrent.AmountLeft = 100;
+                torrent.SeedingTime = 0;
+                MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership
+                {
+                    Owned = scenario != "unowned" || index != 4,
+                    PauseObserved = scenario != "unconfirmed-pause" || index != 4,
+                    AddedOn = scenario == "wrong-incarnation" && index == 4 ? torrent.AddedOn - 1 : torrent.AddedOn,
+                    EndpointBinding = scenario == "wrong-endpoint" && index == 4 ? "previous-endpoint" : torrent.EndpointBinding
+                });
+            }
+            // These are previously observed registration incidents. The normal inspection must
+            // independently clear the working entry and defer the actually parked entries.
+            await MaintenancePersistence.UpdateTrackerIssueAsync(_db,
+                MaintenancePersistence.Key("one", torrent.Hash, "tracker-issue"),
+                new("one", torrent.Hash, torrent.Name, "Earlier registration rejection", torrent.AddedOn), old, default);
+        }
+        var trackers = torrents.ToDictionary(t => t.Hash, t => new List<TorrentTracker>
+        {
+            new() { Url = "https://tracker.example/announce", Status = 1 },
+            new() { Url = "https://alternate.example/announce", Status = t == torrents[0] && scenario != "unverified-alternative" ? 2 : 1 }
+        });
+        if (scenario == "new-rejection") { trackers[torrents[4].Hash][0].Status = 4; trackers[torrents[4].Hash][0].Msg = "unregistered torrent"; }
+        if (scenario == "recent-rejection")
+            await MaintenanceRecovery.ObserveRegistrationAsync(_db, torrents[4],
+                [new() { Url = "https://tracker.example/announce", Status = 4, Msg = "unregistered torrent" }],
+                ClientConfig.Maintenance.Unregistered, now.AddMinutes(-1), default);
+        if (scenario == "connection-failure") { trackers[torrents[0].Hash][0].Status = 6; trackers[torrents[0].Hash][0].Msg = "Network is unreachable"; }
+        if (scenario == "accounting-failure") trackers[torrents[0].Hash][1].Msg = "Rate limit exceeded";
+        _client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string hash, CancellationToken _) => trackers[hash]);
+        if (scenario == "missing-observation")
+            _client.Setup(c => c.GetTorrentTrackersAsync(torrents[4].Hash, It.IsAny<CancellationToken>()))
+                .ThrowsAsync(new IOException("Tracker observations unavailable"));
+        const string code = "automation.tracker-registration";
+        _db.OperationalIssues.Add(new()
+        {
+            Code = code,
+            Category = "automation",
+            ClientInstance = "one",
+            SubjectType = "tracker",
+            SubjectId = "tracker.example",
+            FirstObserved = old.UtcDateTime,
+            LastObserved = old.UtcDateTime,
+            Severity = "warning",
+            EvidenceJson = System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(
+                AffectedTorrents: scenario == "incomplete-identity" ? 6 : 1, TorrentHashes: torrents.Select(t => t.Hash).ToArray()))
+        });
+        await _db.SaveChangesAsync();
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        using var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await Inspect(automation, default);
+        if (scenario == "newer-parked-rejection")
+        {
+            var parked = automation.GetStatus().TrackerIssues.Single(t => t.TorrentHash == torrents[4].Hash);
+            await MaintenancePersistence.UpdateTrackerIssueAsync(_db,
+                MaintenancePersistence.Key("one", parked.TorrentHash, "tracker-issue"),
+                parked with { Reason = "Parked incomplete torrent. The tracker rejection is still present." },
+                parked.ObservedAt!.Value.AddTicks(1), default);
+        }
+        await monitor.InspectAsync(default);
+        var group = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        (group.ResolvedAt != null).Should().Be(resolved);
+        if (resolved)
+        {
+            group.Resolution.Should().Contain("Tracker-account clearance was not verified");
+            automation.GetStatus().TrackerIssues.Should().HaveCount(4).And.OnlyContain(t => !t.RequiresAttention);
+            _seeding.HnrAllowsDelete(torrents[0], trackers[torrents[0].Hash]).Should().BeFalse();
+            trackers[torrents[4].Hash][0].Status = 4;
+            trackers[torrents[4].Hash][0].Msg = "unregistered torrent";
+            AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextInspection").Clear();
+            AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset>>(automation, "_nextFullInspection").Clear();
+            await Inspect(automation, default);
+            await monitor.InspectAsync(default);
+            (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.Should().BeNull("fresh rejections reopen the warning");
+        }
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task OldClientUnavailablePreviewRequiresSuccessfulFreshInventory(bool fails)

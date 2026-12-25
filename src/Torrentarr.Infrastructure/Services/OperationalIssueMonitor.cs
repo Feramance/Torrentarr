@@ -653,6 +653,12 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     && MaintenancePersistence.Read<RegistrationObservation>(db,
                         MaintenancePersistence.Key(p.ClientInstanceId, p.TorrentHash, "tracker-registration"))
                         .LastRejected > DateTimeOffset.UtcNow.AddMinutes(-6))) continue;
+                if (automation.VerifiedRegistrationDeferral(old, db, state) is { } deferredAt)
+                {
+                    await issues.ResolveVerifiedAsync(report, deferredAt,
+                        "Tracked in Manage; automatic free-space or alternate-tracker handling continues. Tracker-account clearance was not verified; HnR protection remains active.", ct);
+                    continue;
+                }
                 if (blocked.Length > 0)
                 {
                     var networkHosts = state.Protection.Where(p => p.ClientInstanceId == old.ClientInstance && NetworkFailure(p))
