@@ -19,7 +19,7 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 /// <summary>
 /// Tests for ArrSyncService.ScanQueueForBlocklistAsync.
-/// status == completed, trackedDownloadStatus == warning, trackedDownloadState is pending or blocked import,
+/// status == completed, trackedDownloadStatus == warning, trackedDownloadState is pending/blocked import or a Readarr failed import,
 /// and custom messages are exact; built-in upgrade rules recognize known Arr variants.
 /// </summary>
 public class ScanQueueForBlocklistTests
@@ -33,7 +33,8 @@ public class ScanQueueForBlocklistTests
     private static async Task<IReadOnlyList<int>> RunQueueAsync(ArrInstanceConfig cfg,
         IEnumerable<(int Id, string? DownloadId, string? Status, string? TrackedDownloadStatus,
             string? TrackedDownloadState, string? OutputPath, List<StatusMessage>? StatusMessages)> items,
-        bool allowed = true, bool ambiguous = false, bool sonarrV5 = false, string? priorHold = null, bool resolvePriorHold = false)
+        bool allowed = true, bool ambiguous = false, bool sonarrV5 = false, string? priorHold = null, bool resolvePriorHold = false,
+        int? readarrPartialImportAfterChecks = null)
     {
         var rows = items.Select(item => new
         {
@@ -64,6 +65,7 @@ public class ScanQueueForBlocklistTests
         listener.Start();
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var blocklisted = new List<int>();
+        var readarrHistoryChecks = 0;
         var requests = ServeAsync();
 
         var config = new TorrentarrConfig();
@@ -165,6 +167,9 @@ public class ScanQueueForBlocklistTests
                     var records = rows.Where(row => !blocklisted.Contains(row.id)).ToArray();
                     body = JsonSerializer.Serialize(new { page = 1, pageSize = 1000, totalRecords = records.Length, records });
                 }
+                else if (readarrPartialImportAfterChecks is { } checks && path.EndsWith("/history/since", StringComparison.Ordinal)
+                    && request.Request.QueryString["eventType"] == "3" && readarrHistoryChecks++ >= checks)
+                    body = JsonSerializer.Serialize(new[] { new { id = 80, eventType = "bookFileImported", downloadId = rows.Single().downloadId } });
                 else if (request.Request.HttpMethod == "DELETE")
                 {
                     request.Request.QueryString["removeFromClient"].Should().Be("false");
@@ -296,6 +301,36 @@ public class ScanQueueForBlocklistTests
             [new StatusMessage { Messages = [message] }])], allowed, sonarrV5: sonarrV5);
         if (configured && allowed) deleted.Should().ContainSingle().Which.Should().Be(42);
         else deleted.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData("readarr", "completed", "warning", "importFailed", true, true, true)]
+    [InlineData("readarr", "completed", "warning", "importFailed", true, false, false)]
+    [InlineData("readarr", "completed", "warning", "importFailed", false, true, false)]
+    [InlineData("readarr", "downloading", "warning", "importFailed", true, true, false)]
+    [InlineData("readarr", "completed", "ok", "importFailed", true, true, false)]
+    [InlineData("readarr", "completed", "warning", "downloading", true, true, false)]
+    [InlineData("radarr", "completed", "warning", "importFailed", true, true, false)]
+    public async Task ReadarrFailedImportRequiresConfiguredWarningAndHnrClearance(string kind, string status,
+        string trackedStatus, string state, bool configured, bool allowed, bool expected)
+    {
+        var cfg = new ArrInstanceConfig { Type = kind, ArrErrorCodesToBlocklist = ["Not an upgrade for existing book file(s)"] };
+        var message = configured ? "Not an upgrade for existing book file(s)" : "Unable to parse file";
+        var deleted = await RunQueueAsync(cfg, [Item(42, "hashX", status, trackedStatus, state,
+            [new StatusMessage { Messages = [message] }])], allowed);
+        if (expected) deleted.Should().ContainSingle().Which.Should().Be(42);
+        else deleted.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task ReadarrFailedImportNeverBlocklistsAnAlreadyPartiallyImportedDownload(int checksBeforeImport)
+    {
+        var cfg = new ArrInstanceConfig { Type = "readarr", ArrErrorCodesToBlocklist = ["Not an upgrade for existing book file(s)"] };
+        var deleted = await RunQueueAsync(cfg, [Item(42, "hashX", "completed", "warning", "importFailed",
+            [new StatusMessage { Messages = ["Not an upgrade for existing book file(s)"] }])], readarrPartialImportAfterChecks: checksBeforeImport);
+        deleted.Should().BeEmpty("Readarr event 3 proves a book was imported even though the download has an importFailed warning");
     }
 
     [Theory]

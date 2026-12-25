@@ -2216,7 +2216,7 @@ public class ArrSyncService
         foreach (var (id, hash, status, trackedStatus, state, _, messages) in items)
         {
             if (!_config.IsOperationCurrent()) return;
-            if (string.IsNullOrWhiteSpace(hash) || !ArrImportService.IsFailedImportWarning(status, trackedStatus, state)
+            if (string.IsNullOrWhiteSpace(hash) || !ArrImportService.IsFailedImportWarning(cfg.Type, status, trackedStatus, state)
                 || !ArrImportService.MatchesQueueRejection(cfg, messages)) continue;
             try
             {

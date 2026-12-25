@@ -1056,6 +1056,24 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         (await service.AssessTorrentCustomFormatAsync(_torrent.Hash, "media", true, default)).Should().Be(ArrImportService.FormatAssessment.BelowCurrent);
     }
 
+    [Fact]
+    public async Task ReadarrPreflightDefersConfiguredFailedImportToQueueReconciliation()
+    {
+        var arr = _config.ArrInstances["Arr"];
+        arr.Type = "readarr";
+        arr.Torrent.RescueBlockedImports = false;
+        arr.ArrErrorCodesToBlocklist = ["arr-rule:book-upgrade"];
+        _queueRows = [QueueRow(5, "/downloads/Pack", state: "importFailed")];
+        _queueRows[0]!["status"] = "completed";
+        _queueRows[0]!["trackedDownloadStatus"] = "warning";
+        _queueRows[0]!["statusMessages"] = JArray.FromObject(new[] { new { title = "Import", messages = new[] { "Not an upgrade for existing book file(s)" } } });
+        var result = await Service().TriggerImportAsync(_torrent, "media");
+        result.RoutineDeferral.Should().BeTrue();
+        result.Message.Should().Contain("Superseded by current configured Arr rejection policy");
+        _previewRequests.Should().BeEmpty();
+        _posts.Should().BeEmpty();
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

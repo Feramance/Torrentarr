@@ -543,19 +543,21 @@ public partial class ArrImportService
     private async Task<ParkingQueueRow[]> ReadOwnedQueueRowsAsync(ParkingQueue queue, TorrentInfo expected,
         bool removed, CancellationToken ct) => (await ReadOwnedQueueAsync(queue, expected, removed, ct)).Rows;
 
-    internal static bool IsFailedImportWarning(string? status, string? trackedStatus, string? state) =>
+    internal static bool IsFailedImportWarning(string? arrType, string? status, string? trackedStatus, string? state) =>
         string.Equals(status, "completed", StringComparison.OrdinalIgnoreCase)
         && string.Equals(trackedStatus, "warning", StringComparison.OrdinalIgnoreCase)
-        // Arr can move a rejected completed download to ImportBlocked instead of leaving it pending.
+        // Readarr emits ImportFailed for a completed download with rejected import results.
         && (string.Equals(state, "importPending", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(state, "importBlocked", StringComparison.OrdinalIgnoreCase));
+            || string.Equals(state, "importBlocked", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(arrType, "readarr", StringComparison.OrdinalIgnoreCase)
+                && string.Equals(state, "importFailed", StringComparison.OrdinalIgnoreCase));
 
     internal static bool MatchesQueueRejection(ArrInstanceConfig arr, IReadOnlyList<StatusMessage>? messages) =>
         messages?.Any(message => message.Messages?.Any(line => ArrBlocklistRules.Matches(arr.Type, arr.ArrErrorCodesToBlocklist, line)) == true
             || message.Messages is not { Count: > 0 } && ArrBlocklistRules.MatchesTitle(arr.Type, arr.ArrErrorCodesToBlocklist, message.Title)) == true;
 
     private static bool IsConfiguredQueueRejection(ArrInstanceConfig arr, ParkingQueueRow row) =>
-        IsFailedImportWarning(row.Status, row.TrackedStatus, row.State) && MatchesQueueRejection(arr, row.Messages);
+        IsFailedImportWarning(arr.Type, row.Status, row.TrackedStatus, row.State) && MatchesQueueRejection(arr, row.Messages);
 
     private bool HasUnsettledQueueRejectionImport(TorrentInfo torrent) =>
         ImportRescueReceipt.BlocksRemoval(_dbContext, torrent, TorrentRemovalIntent.RejectedByAllowlist, configuredQueueRejection: true)
@@ -637,9 +639,10 @@ public partial class ArrImportService
     {
         var saved = await _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == ImportPlanReceipt.Key(torrent))
             .Select(row => row.Data).SingleOrDefaultAsync(ct);
-        if (saved == null) return true;
-        var plan = ImportPlanReceipt.Parse(saved);
-        if (plan.AddedOn != torrent.AddedOn) return true;
+        var plan = saved == null ? null : ImportPlanReceipt.Parse(saved);
+        if (plan == null || plan.AddedOn != torrent.AddedOn)
+            return !arr.Type.Equals("readarr", StringComparison.OrdinalIgnoreCase)
+                || await HasNoQueueRejectionImportHistoryAsync(arr, torrent, outputPaths, ct);
         return plan.IsReconciledQueueRejection(torrent)
             && _config.ArrInstances.TryGetValue(plan.Instance, out var owner)
             && !owner.Torrent.RescueBlockedImports && owner.ArrErrorCodesToBlocklist.Count > 0
@@ -649,7 +652,7 @@ public partial class ArrImportService
             && await HasNoQueueRejectionImportHistoryAsync(arr, torrent,
                 outputPaths.Concat(plan.Files.SelectMany(file => new[] { file.Path, file.OwnedPath })), ct)
             && !await HasRecordedImportOperationAsync(torrent, ct)
-            && _config.IsOperationCurrent() && await ImportReceiptIsCurrentAsync(ImportPlanReceipt.Key(torrent), saved, ct);
+            && _config.IsOperationCurrent() && await ImportReceiptIsCurrentAsync(ImportPlanReceipt.Key(torrent), saved!, ct);
     }
 
     private Task<bool> HasRecordedImportOperationAsync(TorrentInfo torrent, CancellationToken ct) =>
@@ -679,19 +682,25 @@ public partial class ArrImportService
         if (torrent.AddedOn is <= 0 or > 253402300799 || _config.GetTorrentClient(torrent.ClientInstanceId) is not { } settings) return false;
         using var client = ArrImportClient.Create(arr);
         var since = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).ToString("O");
-        var eventType = arr.Type.ToLowerInvariant() is "lidarr" or "readarr" ? 8 : 3;
-        if (await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={eventType}", ct) is not JArray history
-            || history.Any(item => item is not JObject || string.IsNullOrWhiteSpace(item["downloadId"]?.Value<string>()))) return false;
+        // Readarr records individual imported books as event 3 even when the download has not completed import.
+        int[] eventTypes = arr.Type.ToLowerInvariant() switch { "readarr" => [3, 8], "lidarr" => [8], _ => [3] };
         // A hashless history row cannot exclude the current download across Arr path mappings.
         // Even partial import history for this hash or an overlapping source path retains the claim.
         var mapper = new PathMappingService();
         var paths = additionalPaths.Append(torrent.ContentPath).OfType<string>().Distinct(StringComparer.Ordinal)
             .SelectMany(path => new[] { QueuePayloadPath(path), QueuePayloadPath(mapper.Resolve(path, settings.Maintenance.PathMappings).LocalPath) })
             .OfType<string>().ToHashSet(StringComparer.Ordinal);
-        return paths.Count > 0 && !history.Any(item => HashMatches(item["downloadId"]?.Value<string>(), torrent.Hash)
-            || QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()) is { } dropped
-                && paths.Any(path => path == dropped || path.StartsWith(dropped + "/", StringComparison.Ordinal)
-                    || dropped.StartsWith(path + "/", StringComparison.Ordinal)));
+        if (paths.Count == 0) return false;
+        foreach (var eventType in eventTypes)
+        {
+            if (await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={eventType}", ct) is not JArray history
+                || history.Any(item => item is not JObject || string.IsNullOrWhiteSpace(item["downloadId"]?.Value<string>())
+                    || HashMatches(item["downloadId"]?.Value<string>(), torrent.Hash)
+                    || QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()) is { } dropped
+                        && paths.Any(path => path == dropped || path.StartsWith(dropped + "/", StringComparison.Ordinal)
+                            || dropped.StartsWith(path + "/", StringComparison.Ordinal)))) return false;
+        }
+        return true;
     }
 
     private static bool IsTerminalFileRejection(ArrInstanceConfig arr, ImportPlanFile file)
@@ -838,9 +847,13 @@ public partial class ArrImportService
     {
         using var queue = OpenParkingQueue(arr, allowSeriesFallback: true);
         var (owned, current, otherRows) = await ReadOwnedQueueAsync(queue, expected, removed: false, ct);
-        return !otherRows && current != null && SeedingService.SameRemovalCandidate(expected, current)
-            && owned.Any(row => row.Id == queueId)
-            && owned.All(row => IsFailedImportWarning(row.Status, row.TrackedStatus, row.State) && matches(row.Messages)) ? owned : null;
+        if (otherRows || current == null || !SeedingService.SameRemovalCandidate(expected, current)
+            || !owned.Any(row => row.Id == queueId)
+            || owned.Any(row => !IsFailedImportWarning(arr.Type, row.Status, row.TrackedStatus, row.State) || !matches(row.Messages))) return null;
+        // ImportFailed can describe a partial Readarr import; do not turn an already imported book into a failed download.
+        if (arr.Type.Equals("readarr", StringComparison.OrdinalIgnoreCase)
+            && !await HasNoQueueRejectionImportHistoryAsync(arr, current, owned.Select(row => row.OutputPath), ct)) return null;
+        return owned;
     }
 
     internal async Task<TorrentInfo?> ResolveErrorBlocklistTorrentAsync(ArrInstanceConfig arr, int queueId, string hash,
@@ -871,7 +884,7 @@ public partial class ArrImportService
             if (torrent.AddedOn <= 0 || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, torrent)) continue;
             var (owned, current, otherRows) = await ReadOwnedQueueAsync(queue, torrent, removed: false, ct);
             if (otherRows || !owned.Any(row => row.Id == queueId && (!named || row.VerifiedClientId.HasValue))
-                || owned.Any(row => !IsFailedImportWarning(row.Status, row.TrackedStatus, row.State) || !matches(row.Messages))) continue;
+                || owned.Any(row => !IsFailedImportWarning(arr.Type, row.Status, row.TrackedStatus, row.State) || !matches(row.Messages))) continue;
             if (match != null) return null;
             match = current;
         }

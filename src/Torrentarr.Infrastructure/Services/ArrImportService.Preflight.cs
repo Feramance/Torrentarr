@@ -190,7 +190,7 @@ public partial class ArrImportService
             if (queue.Any(item => string.Equals(item["trackedDownloadState"]?.Value<string>(), "importing", StringComparison.OrdinalIgnoreCase)))
                 return Held("Arr is already importing this download.");
             if (queue.First?["id"]?.Value<int?>() is > 0 and var rejectedRow
-                && queue.All(item => IsFailedImportWarning(item["status"]?.Value<string>(), item["trackedDownloadStatus"]?.Value<string>(),
+                && queue.All(item => IsFailedImportWarning(arr.Type, item["status"]?.Value<string>(), item["trackedDownloadStatus"]?.Value<string>(),
                     item["trackedDownloadState"]?.Value<string>()))
                 && await DeferConfiguredQueueRejectionAsync(arr, rejectedRow, torrent, category, ct))
                 return Held("Superseded by current configured Arr rejection policy.", routine: true);
