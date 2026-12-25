@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Torrentarr.Core.Configuration;
@@ -92,6 +93,204 @@ public sealed class OtherArrSearchReceiptTests : IDisposable
                 "AuthorSearch" => readarr.SubmitAuthorSearchAsync(8, deadline.Token),
                 _ => readarr.SubmitBookSearchAsync([8], deadline.Token)
             }, deadline.Token);
+    }
+
+    private static string ReceiptKey(ArrInstanceConfig config, string command, int mediaId) =>
+        $"{OtherArrSearchReceipt.Prefix}{Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(RadarrSearchReceipt.CanonicalEndpoint(config.URI))))}|{command}|{mediaId}";
+
+    [Theory]
+    [InlineData("AlbumSearch")]
+    [InlineData("AuthorSearch")]
+    [InlineData("BookSearch")]
+    public async Task VerifiedAbandonedPredispatchPreparesOnceAndRotatesReceipt(string command)
+    {
+        await using var db = OpenDatabase();
+        await db.Database.EnsureCreatedAsync();
+        var config = new ArrInstanceConfig { URI = "http://fixture", Type = command == "AlbumSearch" ? "lidarr" : "readarr" };
+        var key = ReceiptKey(config, command, 8);
+        var id = Guid.NewGuid();
+        MaintenancePersistence.Write(db, key, new
+        {
+            Id = id,
+            Instance = "library",
+            Command = command,
+            MediaId = 8,
+            AcceptedId = (int?)null,
+            SubmittedAt = (long?)null,
+            ReplacementAction = (string?)null,
+            Owner = "exited"
+        });
+        var preparations = 0;
+        var posts = 0;
+        using var activity = ArrActivityTracking.Begin(db, NullLogger.Instance, "library", config, "search", searchPreparation: () =>
+        { preparations++; return Task.FromResult(true); });
+        Task<RestSharp.RestResponse> Post()
+        {
+            Assert.Equal(1, preparations);
+            posts++;
+            return Task.FromResult(new RestSharp.RestResponse { IsSuccessStatusCode = true, StatusCode = HttpStatusCode.OK, ResponseStatus = RestSharp.ResponseStatus.Completed, Content = """{"id":123}""" });
+        }
+        Assert.True(await OtherArrSearchReceipt.SubmitAsync(db, "library", config, command, 8, Post, default));
+        Assert.True(await OtherArrSearchReceipt.SubmitAsync(db, "library", config, command, 8, Post, default));
+        Assert.Equal(1, preparations);
+        Assert.Equal(1, posts);
+        var receipt = JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await db.MaintenanceState.AsNoTracking().SingleAsync()).Data)!;
+        Assert.NotEqual(id, receipt.Id);
+        Assert.Equal(123, receipt.AcceptedId);
+        Assert.NotNull(receipt.SubmittedAt);
+    }
+
+    private static Task<RestSharp.RestResponse> AcceptedResponse() => Task.FromResult(new RestSharp.RestResponse
+    { IsSuccessStatusCode = true, StatusCode = HttpStatusCode.OK, ResponseStatus = RestSharp.ResponseStatus.Completed, Content = """{"id":123}""" });
+
+    [Theory]
+    [InlineData("alias")]
+    [InlineData("wrong action")]
+    [InlineData("timed")]
+    [InlineData("unknown owner")]
+    [InlineData("ownerless")]
+    [InlineData("missing accepted")]
+    [InlineData("missing submitted")]
+    [InlineData("missing replacement")]
+    [InlineData("duplicate submitted")]
+    [InlineData("unknown field")]
+    [InlineData("empty id")]
+    [InlineData("missing instance")]
+    [InlineData("wrong command")]
+    [InlineData("wrong media")]
+    [InlineData("wrong family")]
+    public async Task UnprovenOrMismatchedReceiptCannotPrepareOrPost(string scenario)
+    {
+        await using var db = OpenDatabase();
+        await db.Database.EnsureCreatedAsync();
+        var config = new ArrInstanceConfig { URI = "http://fixture", Type = scenario == "wrong family" ? "radarr" : "lidarr" };
+        var key = ReceiptKey(config, "AlbumSearch", 8);
+        var raw = JsonSerializer.SerializeToNode(new OtherArrSearchReceipt.Hold(Guid.NewGuid(), "library", "AlbumSearch", 8, Owner: "exited"))!.AsObject();
+        switch (scenario)
+        {
+            case "alias": raw["Instance"] = "other"; break;
+            case "wrong action": raw["ReplacementAction"] = "replacement"; break;
+            case "timed": raw["SubmittedAt"] = 123; break;
+            case "unknown owner": raw["Owner"] = Guid.NewGuid().ToString("N"); break;
+            case "ownerless": raw.Remove("Owner"); break;
+            case "missing accepted": raw.Remove("AcceptedId"); break;
+            case "missing submitted": raw.Remove("SubmittedAt"); break;
+            case "missing replacement": raw.Remove("ReplacementAction"); break;
+            case "unknown field": raw["Future"] = true; break;
+            case "empty id": raw["Id"] = Guid.Empty.ToString(); break;
+            case "missing instance": raw.Remove("Instance"); break;
+            case "wrong command": raw["Command"] = "AuthorSearch"; break;
+            case "wrong media": raw["MediaId"] = 9; break;
+        }
+        var data = raw.ToJsonString();
+        if (scenario == "duplicate submitted") data = data[..^1] + ",\"SubmittedAt\":null}";
+        await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {data})");
+        using var activity = ArrActivityTracking.Begin(db, NullLogger.Instance, "library", config, "search", searchPreparation: () =>
+            throw new InvalidOperationException("Unproven receipt cannot prepare"));
+        var held = await Assert.ThrowsAsync<OtherArrSearchHeldException>(() => OtherArrSearchReceipt.SubmitAsync(db, "library", config, "AlbumSearch", 8,
+            () => throw new InvalidOperationException("Unproven receipt cannot post"), default));
+        Assert.True(held.PreviouslyHeld);
+        Assert.Equal(data, (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data);
+    }
+
+    [Fact]
+    public async Task StartupGateAndVerifiedExitRecoverOnlyProvenUntimedOtherArrReceipts()
+    {
+        await using var db = OpenDatabase();
+        await db.Database.EnsureCreatedAsync();
+        var config = new ArrInstanceConfig { URI = "http://fixture", Type = "readarr" };
+        var key = ReceiptKey(config, "BookSearch", 8);
+        var exited = Guid.NewGuid().ToString("N");
+        var live = Guid.NewGuid().ToString("N");
+        using (TorrentCommandProcessOwner.OpenLease(_scratch.FullName, exited)) { }
+        using var liveLease = TorrentCommandProcessOwner.OpenLease(_scratch.FullName, live);
+        void Write(int id, string? owner, long? submitted = null, int? accepted = null)
+            => MaintenancePersistence.Write(db, ReceiptKey(config, "BookSearch", id), new OtherArrSearchReceipt.Hold(Guid.NewGuid(), "library", "BookSearch", id, accepted, submitted, Owner: owner));
+        Write(8, null);
+        Write(9, exited);
+        Write(10, live);
+        Write(11, exited, submitted: 123);
+        Write(12, null, accepted: 5);
+        Write(13, Guid.NewGuid().ToString("N"));
+        MaintenancePersistence.Write(db, $"{OtherArrSearchReceipt.Prefix}bad|BookSearch|14", new OtherArrSearchReceipt.Hold(Guid.NewGuid(), "library", "BookSearch", 14));
+        MaintenancePersistence.Write(db, ReceiptKey(config, "BookSearch", 15), new OtherArrSearchReceipt.Hold(Guid.NewGuid(), "library", "BookSearch", 16));
+        MaintenancePersistence.Write(db, ReceiptKey(config, "NewSearch", 17), new OtherArrSearchReceipt.Hold(Guid.NewGuid(), "library", "NewSearch", 17));
+        MaintenancePersistence.Write(db, ReceiptKey(config, "BookSearch", 18), new { Id = Guid.NewGuid(), Instance = "library", Command = "BookSearch", MediaId = 18, SubmittedAt = (long?)null, ReplacementAction = (string?)null });
+        var before = await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
+        using var oldProcessing = new FileStream(Path.Combine(_scratch.FullName, "old.toml.write-lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
+        var path = Path.Combine(_scratch.FullName, "new.toml");
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Assert.Equal(0, await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, path, _scratch.FullName, safety.Token));
+        var first = await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
+        Assert.Equal("exited", JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>(first[ReceiptKey(config, "BookSearch", 9)])!.Owner);
+        foreach (var (unchanged, data) in before.Where(row => row.Key != ReceiptKey(config, "BookSearch", 9))) Assert.Equal(data, first[unchanged]);
+        oldProcessing.Dispose();
+        liveLease.Dispose();
+        Assert.Equal(1, await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, _scratch.FullName, safety.Token));
+        Assert.Equal(1, await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, path, _scratch.FullName, safety.Token));
+        var after = await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
+        foreach (var id in new[] { 8, 9, 10 }) Assert.Equal("exited", JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>(after[ReceiptKey(config, "BookSearch", id)])!.Owner);
+        foreach (var (unchanged, data) in before.Where(row => !new[] { 8, 9, 10 }.Any(id => row.Key == ReceiptKey(config, "BookSearch", id)))) Assert.Equal(data, after[unchanged]);
+        Assert.Equal(0, await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, path, _scratch.FullName, safety.Token));
+    }
+
+    [Fact]
+    public async Task ActivePreparationCannotBeStolenByConcurrentCycle()
+    {
+        await using var db = OpenDatabase();
+        await db.Database.EnsureCreatedAsync();
+        await using var sibling = OpenDatabase();
+        var config = new ArrInstanceConfig { URI = "http://fixture", Type = "readarr" };
+        MaintenancePersistence.Write(db, ReceiptKey(config, "AuthorSearch", 8), new OtherArrSearchReceipt.Hold(Guid.NewGuid(), "library", "AuthorSearch", 8, Owner: "exited"));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var proceed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var winner = Task.Run(async () =>
+        {
+            using var activity = ArrActivityTracking.Begin(db, NullLogger.Instance, "library", config, "search", searchPreparation: async () =>
+            {
+                entered.SetResult();
+                await proceed.Task.WaitAsync(safety.Token);
+                return true;
+            });
+            return await OtherArrSearchReceipt.SubmitAsync(db, "library", config, "AuthorSearch", 8, AcceptedResponse, safety.Token);
+        });
+        try
+        {
+            await entered.Task.WaitAsync(safety.Token);
+            using (ArrActivityTracking.Begin(sibling, NullLogger.Instance, "library", config, "search", searchPreparation: () => throw new InvalidOperationException("Concurrent claimant cannot prepare profiles.")))
+            {
+                var held = await Assert.ThrowsAsync<OtherArrSearchHeldException>(() => OtherArrSearchReceipt.SubmitAsync(sibling, "library", config, "AuthorSearch", 8,
+                    () => throw new InvalidOperationException("Concurrent claimant cannot POST"), safety.Token));
+                Assert.True(held.PreviouslyHeld);
+            }
+            proceed.TrySetResult();
+            Assert.True(await winner);
+            Assert.Equal(123, JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await sibling.MaintenanceState.AsNoTracking().SingleAsync()).Data)!.AcceptedId);
+        }
+        finally { proceed.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task SameProcessAbandonedPredispatchRecoversAfterTimedSaveFails()
+    {
+        await using var db = OpenDatabase();
+        await db.Database.EnsureCreatedAsync();
+        var config = new ArrInstanceConfig { URI = "http://fixture", Type = "lidarr" };
+        await db.Database.ExecuteSqlRawAsync("""
+            CREATE TRIGGER timed_save_failure BEFORE UPDATE ON torrentarr_maintenance_state
+            WHEN json_extract(NEW.Data, '$.SubmittedAt') IS NOT NULL AND json_extract(OLD.Data, '$.SubmittedAt') IS NULL
+            BEGIN SELECT RAISE(ABORT, 'fixture timed save failed'); END;
+            """);
+        await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(() => OtherArrSearchReceipt.SubmitAsync(db, "library", config, "AlbumSearch", 8,
+            () => throw new InvalidOperationException("Failed timestamp cannot authorize POST"), default));
+        var prior = JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await db.MaintenanceState.AsNoTracking().SingleAsync()).Data)!;
+        Assert.Null(prior.SubmittedAt);
+        await db.Database.ExecuteSqlRawAsync("DROP TRIGGER timed_save_failure");
+        Assert.True(await OtherArrSearchReceipt.SubmitAsync(db, "library", config, "AlbumSearch", 8, AcceptedResponse, default));
+        var recovered = JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await db.MaintenanceState.AsNoTracking().SingleAsync()).Data)!;
+        Assert.NotEqual(prior.Id, recovered.Id);
+        Assert.Equal(123, recovered.AcceptedId);
     }
 
     [Theory]

@@ -14,34 +14,86 @@ namespace Torrentarr.Infrastructure.Services;
 public static class OtherArrSearchReceipt
 {
     internal const string Prefix = "OTHER-ARR-SEARCH|";
+    private static readonly string[] PredispatchFields = ["Id", "Instance", "Command", "MediaId", "AcceptedId", "SubmittedAt", "ReplacementAction"];
     public sealed record Hold(Guid Id, string Instance, string Command, int MediaId, int? AcceptedId = null, long? SubmittedAt = null,
-        string? ReplacementAction = null);
+        string? ReplacementAction = null, [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Owner = null);
+
+    internal static string EndpointHash(ArrInstanceConfig config) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(RadarrSearchReceipt.CanonicalEndpoint(config.URI))));
+
+    internal static string[] CommandsForType(string? type) => type?.ToLowerInvariant() switch
+    {
+        "lidarr" => ["AlbumSearch"],
+        "readarr" => ["AuthorSearch", "BookSearch"],
+        _ => []
+    };
+
+    private static bool IsPredispatch(string key, string raw, Hold? receipt)
+    {
+        if (receipt is not { AcceptedId: null, SubmittedAt: null, MediaId: > 0 } || receipt.Id == Guid.Empty
+            || string.IsNullOrWhiteSpace(receipt.Instance) || receipt.Command is not ("AlbumSearch" or "AuthorSearch" or "BookSearch")
+            || !key.StartsWith(Prefix, StringComparison.Ordinal)) return false;
+        var body = key.AsSpan(Prefix.Length);
+        var suffix = $"|{receipt.Command}|{receipt.MediaId}";
+        return body.Length == 64 + suffix.Length && body[64..].SequenceEqual(suffix)
+            && body[..64].ToString().All(Uri.IsHexDigit) && SearchPredispatchOwnership.HasExplicitProof(raw, PredispatchFields);
+    }
+
+    internal static bool IsAbandonedForOwner(string key, string raw, string instance, string scope)
+    {
+        var receipt = Read(raw);
+        return key.StartsWith(scope, StringComparison.Ordinal) && receipt?.Owner == SearchPredispatchOwnership.ExitedOwner
+            && StringComparer.OrdinalIgnoreCase.Equals(receipt.Instance, instance) && IsPredispatch(key, raw, receipt);
+    }
+
+    internal static async Task<int> MarkPredispatchRecoverableAsync(TorrentarrDbContext db, string? owner, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlite()) return 0;
+        var rows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(Prefix))
+            .Select(row => new { row.Key, row.Data }).ToListAsync(ct);
+        var changed = 0;
+        foreach (var row in rows)
+        {
+            var receipt = Read(row.Data);
+            if (receipt == null || receipt.Owner != owner || !IsPredispatch(row.Key, row.Data, receipt)) continue;
+            var next = JsonSerializer.Serialize(receipt with { Owner = SearchPredispatchOwnership.ExitedOwner });
+            changed += await db.Database.ExecuteSqlInterpolatedAsync(
+                $"UPDATE torrentarr_maintenance_state SET Data={next} WHERE Key={row.Key} AND Data={row.Data}", ct);
+        }
+        return changed;
+    }
 
     internal static async Task<bool> SubmitAsync(TorrentarrDbContext db, string instance, ArrInstanceConfig config,
         string command, int mediaId, Func<Task<RestResponse>> submit, CancellationToken ct)
     {
         if (mediaId <= 0) return false;
         var replacementAction = SonarrSearchHolds.RetryCompletion.Subject;
-        var endpoint = RadarrSearchReceipt.CanonicalEndpoint(config.URI);
-        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint)));
-        var key = $"{Prefix}{hash}|{command}|{mediaId}";
-        var claim = new Hold(Guid.NewGuid(), instance, command, mediaId, ReplacementAction: replacementAction);
+        var key = $"{Prefix}{EndpointHash(config)}|{command}|{mediaId}";
+        using var active = new SearchPredispatchOwnership.ActiveClaim();
+        var claim = new Hold(active.Id, instance, command, mediaId, ReplacementAction: replacementAction, Owner: SearchPredispatchOwnership.CurrentOwner);
         var data = JsonSerializer.Serialize(claim);
         var owns = await SqliteWriteRetry.RunAsync(db, "claim Arr search", token =>
             db.Database.ExecuteSqlInterpolatedAsync(
                 $"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {data}) ON CONFLICT(Key) DO NOTHING", token), ct) == 1;
         if (!owns)
         {
-            ArrActivityTracking.RecordSearchRecovery();
             var existing = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
                 .Select(row => row.Data).SingleOrDefaultAsync(ct);
             var prior = Read(existing);
-            if (prior?.AcceptedId is not > 0 || prior.Command != command || prior.MediaId != mediaId
+            if (prior == null || prior.Command != command || prior.MediaId != mediaId
                 || prior.ReplacementAction != replacementAction || !StringComparer.OrdinalIgnoreCase.Equals(prior.Instance, instance))
                 throw new OtherArrSearchHeldException(prior?.Id ?? Guid.Empty, previouslyHeld: true);
-            await ArrActivityTracking.RecordObservedCommandAsync(prior.AcceptedId.Value, prior.SubmittedAt, ct);
-            ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.RemoveAcceptedSearchReceiptAsync(db, key, existing!));
-            return true;
+            if (prior.AcceptedId is > 0)
+            {
+                ArrActivityTracking.RecordSearchRecovery();
+                await ArrActivityTracking.RecordObservedCommandAsync(prior.AcceptedId.Value, prior.SubmittedAt, ct);
+                ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.RemoveAcceptedSearchReceiptAsync(db, key, existing!));
+                return true;
+            }
+            // Preparation has to own a fresh marker before the first profile side effect.
+            if (!IsPredispatch(key, existing!, prior) || !CommandsForType(config.Type).Contains(command, StringComparer.Ordinal)
+                || !SearchPredispatchOwnership.CanTakeOver(prior.Id, prior.Owner)
+                || !await MaintenancePersistence.FinishClaimAsync(db, key, existing!, data))
+                throw new OtherArrSearchHeldException(prior.Id, previouslyHeld: true);
         }
 
         // A recovered acceptance is already proof. Only a new submission needs the

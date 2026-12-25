@@ -380,7 +380,12 @@ URL until that receipt is reconciled. Older receipts stored only a hash of the U
 
 Lidarr album and Readarr author/book searches are sent once. A lost or unreadable
 acknowledgement leaves a durable hold for that endpoint and command scope. A confirmed
-command ID is recovered as normal search progress without resending the command.
+command ID is recovered as normal search progress without resending the command. A
+verified current-format claim recorded before dispatch can recover automatically only
+after its preparation is known to have stopped. The same startup ownership barriers as
+Radarr apply. A known abandoned predispatch receipt can follow an explicit section rename
+on the same endpoint and Arr family; ambiguous or possibly dispatched search evidence
+remains with its original section.
 
 1. Stop every Host and Worker using the data directory. List unconfirmed holds with
    `Torrentarr.Host --other-arr-search-holds`.

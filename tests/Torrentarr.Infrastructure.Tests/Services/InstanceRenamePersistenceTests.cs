@@ -247,6 +247,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
     [InlineData("lidarr", false)]
     [InlineData("lidarr", true)]
     [InlineData("readarr", false)]
+    [InlineData("readarr", true)]
     public async Task ArrRename_RecoversAcceptedSearchWithoutReplay(string type, bool interruptPublication)
     {
         var prefix = type == "lidarr" ? "Lidarr" : "Readarr";
@@ -269,6 +270,21 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         var unrelatedKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|44";
         var unrelated = accepted with { MediaId = 44, Instance = prefix + "-other" };
         MaintenancePersistence.Write(_db, unrelatedKey, unrelated);
+        var abandoned = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 45, Owner: "exited");
+        var abandonedKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|45";
+        MaintenancePersistence.Write(_db, abandonedKey, abandoned);
+        var timed = abandoned with { Id = Guid.NewGuid(), MediaId = 46, SubmittedAt = 1234 };
+        var timedKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|46";
+        MaintenancePersistence.Write(_db, timedKey, timed);
+        var foreign = abandoned with { Id = Guid.NewGuid(), MediaId = 47 };
+        var foreignKey = $"OTHER-ARR-SEARCH|{new string('F', 64)}|{command}|47";
+        MaintenancePersistence.Write(_db, foreignKey, foreign);
+        var alias = abandoned with { Id = Guid.NewGuid(), Instance = prefix + "-other", MediaId = 48 };
+        var aliasKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|48";
+        MaintenancePersistence.Write(_db, aliasKey, alias);
+        var malformedKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|49";
+        MaintenancePersistence.Write(_db, malformedKey, new { Id = Guid.NewGuid(), Instance = oldName, Command = command, MediaId = 49, Owner = "exited", SubmittedAt = (long?)null, ReplacementAction = (string?)null });
+        var malformed = (await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == malformedKey)).Data;
 
         var renames = new JObject { [oldName] = newName };
         if (interruptPublication)
@@ -289,10 +305,38 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
                 .Where(row => row.Key == receiptKey).Select(row => row.Data).SingleAsync());
         (await ReadHold(uncertainKey)).Should().Be(uncertain);
         (await ReadHold(unrelatedKey)).Should().Be(unrelated);
+        (await ReadHold(abandonedKey)).Should().Be(abandoned with { Instance = newName });
+        (await ReadHold(timedKey)).Should().Be(timed);
+        (await ReadHold(foreignKey)).Should().Be(foreign);
+        (await ReadHold(aliasKey)).Should().Be(alias);
+        (await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == malformedKey)).Data.Should().Be(malformed);
 
         var resumed = await OtherArrSearchReceipt.SubmitAsync(_db, newName, config, command, 42,
             () => throw new InvalidOperationException("Accepted work must not be sent again."), default);
         resumed.Should().BeTrue();
+        var posts = 0;
+        (await OtherArrSearchReceipt.SubmitAsync(_db, newName, config, command, 45, () =>
+        {
+            posts++;
+            return Task.FromResult(new RestSharp.RestResponse { IsSuccessStatusCode = true, StatusCode = System.Net.HttpStatusCode.OK, ResponseStatus = RestSharp.ResponseStatus.Completed, Content = """{"id":123}""" });
+        }, default)).Should().BeTrue();
+        posts.Should().Be(1);
+        (await ReadHold(abandonedKey))!.Id.Should().NotBe(abandoned.Id);
+    }
+
+    [Fact]
+    public async Task OtherArrRenameDoesNotMovePredispatchProofAcrossDifferentEndpoints()
+    {
+        const string oldName = "Lidarr-before", newName = "Lidarr-after";
+        var original = new ArrInstanceConfig { Type = "lidarr", URI = "http://first.example.test" };
+        _before.ArrInstances[oldName] = original;
+        _after.ArrInstances[newName] = new() { Type = "lidarr", URI = "http://second.example.test" };
+        var key = $"{OtherArrSearchReceipt.Prefix}{OtherArrSearchReceipt.EndpointHash(original)}|AlbumSearch|8";
+        var receipt = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, "AlbumSearch", 8, Owner: "exited");
+        MaintenancePersistence.Write(_db, key, receipt);
+        await InstanceRenamePersistence.SaveAsync(_before, _after, new JObject { [oldName] = newName }, _loader, _db);
+        var after = JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data);
+        after.Should().Be(receipt);
     }
 
     [Theory]

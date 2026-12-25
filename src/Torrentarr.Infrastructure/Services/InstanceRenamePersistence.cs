@@ -137,6 +137,16 @@ public static class InstanceRenamePersistence
                         await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, OtherArrSearchPattern, "$.Instance", ct, acceptedOnly: true)));
                     var sourceArr = current.ArrInstances[rename.Name];
                     var destinationArr = updated.ArrInstances[destination];
+                    if (sourceArr.Type.Equals(destinationArr.Type, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(sourceArr.URI)
+                        && RadarrSearchReceipt.CanonicalEndpoint(sourceArr.URI) == RadarrSearchReceipt.CanonicalEndpoint(destinationArr.URI))
+                    {
+                        foreach (var command in OtherArrSearchReceipt.CommandsForType(sourceArr.Type))
+                        {
+                            var scope = $"{OtherArrSearchReceipt.Prefix}{OtherArrSearchReceipt.EndpointHash(sourceArr)}|{command}|";
+                            state.Add(new("torrentarr_maintenance_state", "OtherArrPredispatchInstance", rename.Name, destination,
+                                await AbandonedOtherArrRowsAsync(connection, transaction, rename.Name, scope, ct), scope));
+                        }
+                    }
                     if (sourceArr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
                         && destinationArr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(sourceArr.URI))
                     {
@@ -351,10 +361,47 @@ public static class InstanceRenamePersistence
         return rows;
     }
 
+    private static async Task<List<long>> AbandonedOtherArrRowsAsync(DbConnection connection, DbTransaction transaction,
+        string instance, string scope, CancellationToken ct)
+    {
+        await using var command = connection.CreateCommand(); command.Transaction = transaction;
+        command.CommandText = "SELECT rowid, Key, Data FROM torrentarr_maintenance_state WHERE substr(Key,1,length($scope))=$scope";
+        Add(command, "$scope", scope);
+        var rows = new List<long>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            if (OtherArrSearchReceipt.IsAbandonedForOwner(reader.GetString(1), reader.GetString(2), instance, scope)) rows.Add(reader.GetInt64(0));
+        return rows;
+    }
+
     private static async Task ApplyStateAsync(DbConnection connection, DbTransaction transaction, Journal journal, CancellationToken ct)
     {
         foreach (var move in journal.State)
         {
+            if (move.Table == "torrentarr_maintenance_state" && move.Column == "OtherArrPredispatchInstance")
+            {
+                foreach (var row in move.Rows)
+                {
+                    await using var read = connection.CreateCommand(); read.Transaction = transaction;
+                    read.CommandText = "SELECT Key, Data FROM torrentarr_maintenance_state WHERE rowid=$row";
+                    Add(read, "$row", row);
+                    string key; string data;
+                    await using (var reader = await read.ExecuteReaderAsync(ct))
+                    {
+                        if (!await reader.ReadAsync(ct)) throw new InvalidOperationException("Saved Arr search disappeared during rename recovery.");
+                        key = reader.GetString(0); data = reader.GetString(1);
+                    }
+                    if (move.ReceiptScope == null || (!OtherArrSearchReceipt.IsAbandonedForOwner(key, data, move.Source, move.ReceiptScope)
+                        && !OtherArrSearchReceipt.IsAbandonedForOwner(key, data, move.Destination, move.ReceiptScope)))
+                        throw new InvalidOperationException("Saved Arr predispatch proof changed during rename recovery.");
+                    await using var update = connection.CreateCommand(); update.Transaction = transaction;
+                    update.CommandText = "UPDATE torrentarr_maintenance_state SET Data=json_set(Data, '$.Instance', $destination) WHERE rowid=$row AND Key=$key AND Data=$data";
+                    Add(update, "$destination", move.Destination); Add(update, "$row", row); Add(update, "$key", key); Add(update, "$data", data);
+                    if (await update.ExecuteNonQueryAsync(ct) != 1)
+                        throw new InvalidOperationException("Saved Arr predispatch proof changed during rename recovery.");
+                }
+                continue;
+            }
             if (move.Table == "torrentarr_maintenance_state" && move.Column is "ImportPlanInstance" or "StalledQueueInstance" or "OtherArrSearchInstance")
             {
                 var (pattern, field, acceptedOnly) = move.Column switch

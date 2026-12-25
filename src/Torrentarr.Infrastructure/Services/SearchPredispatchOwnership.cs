@@ -1,0 +1,69 @@
+using System.Collections.Concurrent;
+using System.Text.Json;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Infrastructure.Database;
+
+namespace Torrentarr.Infrastructure.Services;
+
+/// <summary>Ownership evidence for an Arr search before its dispatch receipt is stamped.</summary>
+public static class SearchPredispatchOwnership
+{
+    internal const string ExitedOwner = "exited";
+    private static readonly string UnregisteredOwner = Guid.NewGuid().ToString("N");
+    internal static string CurrentOwner => TorrentCommandProcessOwner.Id ?? UnregisteredOwner;
+    private static readonly ConcurrentDictionary<Guid, byte> ActiveMarkers = new();
+
+    internal sealed class ActiveClaim : IDisposable
+    {
+        public Guid Id { get; } = Guid.NewGuid();
+        public ActiveClaim()
+        {
+            if (!ActiveMarkers.TryAdd(Id, 0)) throw new InvalidOperationException("Duplicate local Arr search marker.");
+        }
+        public void Dispose() => ActiveMarkers.TryRemove(Id, out _);
+    }
+
+    internal static bool CanTakeOver(Guid id, string? owner) => owner == ExitedOwner
+        || owner == CurrentOwner && !ActiveMarkers.ContainsKey(id);
+
+    // Both historical serializers emitted the two null fields. Missing, duplicate, or
+    // unknown fields cannot prove that a receipt uses the verified pre-dispatch format.
+    internal static bool HasExplicitProof(string raw, string[] required)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(raw);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in root.EnumerateObject())
+            {
+                if (!seen.Add(property.Name)) return false;
+                if (property.Name is "Owner" or "ReplacementAction")
+                {
+                    if (property.Value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)) return false;
+                }
+                else if (!required.Contains(property.Name, StringComparer.Ordinal)) return false;
+            }
+            return required.All(seen.Contains) && root.GetProperty("AcceptedId").ValueKind == JsonValueKind.Null
+                && root.GetProperty("SubmittedAt").ValueKind == JsonValueKind.Null;
+        }
+        catch (JsonException) { return false; }
+    }
+
+    // Ownerless claims predate process ownership. Drain existing processing, and require
+    // proof that even a prior worker using another config path cannot be preparing.
+    public static Task<int> RecoverStartupPredispatchAsync(TorrentarrDbContext db, string configPath, string dataDirectory, CancellationToken ct = default)
+        => ConfigMutationGuard.RunQueuedRenameAsync(configPath, async () =>
+        {
+            try { await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, dataDirectory, ct); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
+            if (TorrentCommandProcessOwner.HasUnverifiedForeignOwner(dataDirectory)) return 0;
+            return await SqliteWriteRetry.RunAsync(db, "recover predispatch Arr searches",
+                token => MarkRecoverableAsync(db, null, token), ct);
+        }, ct);
+
+    internal static async Task<int> MarkRecoverableAsync(TorrentarrDbContext db, string? owner, CancellationToken ct)
+        => await RadarrSearchReceipt.MarkPredispatchRecoverableAsync(db, owner, ct)
+            + await OtherArrSearchReceipt.MarkPredispatchRecoverableAsync(db, owner, ct);
+}

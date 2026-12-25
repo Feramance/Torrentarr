@@ -551,7 +551,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
             var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
             await SqliteWriteRetry.RunAsync(db, "recover exited worker dispatches",
                 async token => await TorrentStateCommands.MarkExitedWorkerCommandsUncertainAsync(db, owner, exitObservedAt, token)
-                    + await RadarrSearchReceipt.MarkPredispatchRecoverableAsync(db, owner, token),
+                    + await SearchPredispatchOwnership.MarkRecoverableAsync(db, owner, token),
                 ct, _logger, instance: instance);
         }
         catch (SqliteWriteBusyException) when (deferBusy && !ct.IsCancellationRequested)

@@ -289,7 +289,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         var config = new ArrInstanceConfig { URI = $"http://127.0.0.1:{port}", Type = "radarr" };
         var key = V2Key("first", config, 8);
         var oldMarker = RadarrClient.NewSearchReceipt();
-        MaintenancePersistence.Write(db, key, new { Marker = oldMarker, Owner = "exited" });
+        MaintenancePersistence.Write(db, key, new { Marker = oldMarker, AcceptedId = (int?)null, SubmittedAt = (long?)null, Owner = "exited" });
         var preparations = 0;
         var call = Task.Run(async () =>
         {
@@ -323,22 +323,25 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         var marker = RadarrClient.NewSearchReceipt();
         var key = V2Key("first", config, 8);
         var replacement = V2Key("first", config, 9);
-        MaintenancePersistence.Write(db, key, new { Marker = marker });
-        MaintenancePersistence.Write(db, replacement, new { Marker = marker, ReplacementAction = "original-scope" });
+        MaintenancePersistence.Write(db, key, new { Marker = marker, AcceptedId = (int?)null, SubmittedAt = (long?)null });
+        MaintenancePersistence.Write(db, replacement, new { Marker = marker, AcceptedId = (int?)null, SubmittedAt = (long?)null, ReplacementAction = "original-scope" });
         MaintenancePersistence.Write(db, V2Key("first", config, 10), new { Marker = marker, SubmittedAt = 123L });
         MaintenancePersistence.Write(db, V2Key("first", config, 11), new { Marker = marker, AcceptedId = 12 });
-        MaintenancePersistence.Write(db, V2Key("first", config, 12), new { Marker = marker, Owner = Guid.NewGuid().ToString("N") });
-        MaintenancePersistence.Write(db, V2Key("first", config, 13), new { Marker = "invalid" });
+        MaintenancePersistence.Write(db, V2Key("first", config, 12), new { Marker = marker, AcceptedId = (int?)null, SubmittedAt = (long?)null, Owner = Guid.NewGuid().ToString("N") });
+        MaintenancePersistence.Write(db, V2Key("first", config, 13), new { Marker = "invalid", AcceptedId = (int?)null, SubmittedAt = (long?)null });
         MaintenancePersistence.Write(db, MaintenancePersistence.Key("first", $"{ArrActivityTracking.ServerKey(config)}:14", "radarr-search"), new { Marker = marker });
         MaintenancePersistence.Write(db, MaintenancePersistence.Key("first", "V2-BAD:15", "radarr-search"), new { Marker = marker });
         await db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({V2Key("first", config, 16)}, {"invalid-json"})");
+        MaintenancePersistence.Write(db, V2Key("first", config, 17), new { Marker = marker, SubmittedAt = (long?)null });
+        MaintenancePersistence.Write(db, V2Key("first", config, 18), new { Marker = marker, AcceptedId = (int?)null });
+        MaintenancePersistence.Write(db, V2Key("first", config, 19), new { Marker = marker, AcceptedId = (int?)null, SubmittedAt = (long?)null, Unknown = true });
         var before = await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
         using var recoveryDb = OpenDatabase();
         var path = Path.Combine(_scratch.FullName, "config.toml");
         // A separate worker holds this shared file handle; do not rely on this process's in-memory reader count.
         using var processing = new FileStream(path + ".write-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
         using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var recovery = RadarrSearchReceipt.RecoverStartupPredispatchAsync(recoveryDb, path, _scratch.FullName, safety.Token);
+        var recovery = SearchPredispatchOwnership.RecoverStartupPredispatchAsync(recoveryDb, path, _scratch.FullName, safety.Token);
         recovery.IsCompleted.Should().BeFalse("an active preparation owns the cross-process processing barrier");
         (await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data)).Should().BeEquivalentTo(before);
         processing.Dispose();
@@ -352,7 +355,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         var mismatch = await FluentActions.Awaiting(() => RadarrSearchReceipt.SubmitAsync(db, "first", config,
             new RadarrClient(config.URI, "fixture"), 9, safety.Token)).Should().ThrowAsync<RadarrSearchSubmissionUnknownException>();
         mismatch.Which.PreviouslyHeld.Should().BeTrue();
-        (await RadarrSearchReceipt.RecoverStartupPredispatchAsync(recoveryDb, path, _scratch.FullName, safety.Token)).Should().Be(0);
+        (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(recoveryDb, path, _scratch.FullName, safety.Token)).Should().Be(0);
     }
 
     [Fact]
@@ -362,23 +365,23 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         await db.Database.EnsureCreatedAsync();
         var config = new ArrInstanceConfig { URI = "http://fixture", Type = "radarr" };
         var key = V2Key("first", config, 8);
-        MaintenancePersistence.Write(db, key, new { Marker = RadarrClient.NewSearchReceipt() });
+        MaintenancePersistence.Write(db, key, new { Marker = RadarrClient.NewSearchReceipt(), AcceptedId = (int?)null, SubmittedAt = (long?)null });
         var before = (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data;
         using var owner = TorrentCommandProcessOwner.OpenLease(_scratch.FullName, Guid.NewGuid().ToString("N"));
         using var oldProcessing = new FileStream(Path.Combine(_scratch.FullName, "old.toml.write-lock"),
             FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
         var configPath = Path.Combine(_scratch.FullName, "new.toml");
         using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        (await RadarrSearchReceipt.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(0);
+        (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(0);
         (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data.Should().Be(before);
         oldProcessing.Dispose();
         var unpublished = Path.Combine(Path.GetDirectoryName(owner.Name)!, Guid.NewGuid().ToString("N"));
         owner.Dispose();
         File.WriteAllBytes(unpublished, []);
-        (await RadarrSearchReceipt.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(0);
+        (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(0);
         (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data.Should().Be(before);
         File.Delete(unpublished);
-        (await RadarrSearchReceipt.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(1);
+        (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(1);
         JObject.Parse((await db.MaintenanceState.AsNoTracking().SingleAsync()).Data)["Owner"]!.Value<string>().Should().Be("exited");
     }
 
@@ -395,10 +398,10 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         using var liveLease = TorrentCommandProcessOwner.OpenLease(_scratch.FullName, live);
         var marker = RadarrClient.NewSearchReceipt();
         var key = V2Key("first", config, 8);
-        MaintenancePersistence.Write(db, key, new { Marker = marker, Owner = exited });
-        MaintenancePersistence.Write(db, V2Key("first", config, 9), new { Marker = marker, Owner = live });
+        MaintenancePersistence.Write(db, key, new { Marker = marker, AcceptedId = (int?)null, SubmittedAt = (long?)null, Owner = exited });
+        MaintenancePersistence.Write(db, V2Key("first", config, 9), new { Marker = marker, AcceptedId = (int?)null, SubmittedAt = (long?)null, Owner = live });
         MaintenancePersistence.Write(db, V2Key("first", config, 10), new { Marker = marker, Owner = exited, SubmittedAt = 123L });
-        MaintenancePersistence.Write(db, V2Key("first", config, 11), new { Marker = marker, Owner = unknown });
+        MaintenancePersistence.Write(db, V2Key("first", config, 11), new { Marker = marker, AcceptedId = (int?)null, SubmittedAt = (long?)null, Owner = unknown });
         var before = await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
         (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, _scratch.FullName)).Should().Be(1);
         var after = await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
@@ -418,7 +421,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var config = new ArrInstanceConfig { URI = $"http://127.0.0.1:{port}", Type = "radarr" };
         var key = V2Key("first", config, 8);
-        MaintenancePersistence.Write(db, key, new { Marker = RadarrClient.NewSearchReceipt(), Owner = "exited" });
+        MaintenancePersistence.Write(db, key, new { Marker = RadarrClient.NewSearchReceipt(), AcceptedId = (int?)null, SubmittedAt = (long?)null, Owner = "exited" });
         var other = alias ? V2Key("sibling", config, 8) : MaintenancePersistence.Key("first", $"{ArrActivityTracking.ServerKey(config)}:8", "radarr-search");
         MaintenancePersistence.Write(db, other, new { Marker = RadarrClient.NewSearchReceipt(), SubmittedAt = 123L });
         var before = await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
@@ -439,7 +442,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         var config = new ArrInstanceConfig { URI = $"http://127.0.0.1:{port}", Type = "radarr" };
         var key = V2Key("first", config, 8);
-        MaintenancePersistence.Write(db, key, new { Marker = RadarrClient.NewSearchReceipt(), Owner = "exited" });
+        MaintenancePersistence.Write(db, key, new { Marker = RadarrClient.NewSearchReceipt(), AcceptedId = (int?)null, SubmittedAt = (long?)null, Owner = "exited" });
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var proceed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var winner = Task.Run(async () =>

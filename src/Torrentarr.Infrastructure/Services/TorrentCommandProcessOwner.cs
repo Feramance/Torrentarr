@@ -82,7 +82,7 @@ public static class TorrentCommandProcessOwner
                     var exitedAt = DateTime.UtcNow.Ticks;
                     changed += await SqliteWriteRetry.RunAsync(db, "recover prior process dispatches",
                         async token => await TorrentStateCommands.MarkExitedWorkerCommandsUncertainAsync(db, owner, exitedAt, token)
-                            + await RadarrSearchReceipt.MarkPredispatchRecoverableAsync(db, owner, token), ct);
+                            + await SearchPredispatchOwnership.MarkRecoverableAsync(db, owner, token), ct);
                 }
                 // Owner IDs cannot be reused. A later sweep only has to check processes still alive.
                 File.Delete(path);
