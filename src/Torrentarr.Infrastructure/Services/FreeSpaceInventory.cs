@@ -2,7 +2,6 @@ using Microsoft.Extensions.Logging;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
-using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -16,24 +15,6 @@ public sealed class FreeSpaceInventory
     internal Dictionary<string, long> ObservedClients { get; } = new(StringComparer.OrdinalIgnoreCase);
     internal Dictionary<string, string?> ObservedEndpoints { get; } = new(StringComparer.OrdinalIgnoreCase);
     public bool Complete => FailedClients.Count == 0;
-
-    public static async Task PauseAndRollbackMarkerAsync(ITorrentClient client, string hash, Func<Task> clearMarker, CancellationToken ct)
-    {
-        using var observation = FailureObservation.Begin();
-        if (await client.PauseTorrentAsync(hash, ct)) return;
-        var cause = observation.Failure?.Summary ?? "No response evidence was supplied.";
-        try { await clearMarker(); }
-        catch (Exception ex) { throw new IOException("Free-space pause was unconfirmed and marker rollback failed. " + cause, ex); }
-        throw new IOException("Torrent client did not confirm free-space pause; pause marker rolled back. " + cause);
-    }
-
-    public static async Task ResumeAndClearMarkerAsync(ITorrentClient client, string hash, Func<Task> clearMarker, CancellationToken ct)
-    {
-        using var observation = FailureObservation.Begin();
-        if (!await client.ResumeTorrentAsync(hash, ct))
-            throw new IOException("Torrent client did not confirm free-space resume. " + observation.Failure?.Summary);
-        await clearMarker();
-    }
 
     public static async Task<FreeSpaceInventory> ReadAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
         ILogger logger, CancellationToken ct, TorrentarrDbContext? db = null)

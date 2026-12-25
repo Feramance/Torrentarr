@@ -29,7 +29,8 @@ internal static class TorrentStateCommands
     internal sealed record Receipt(string ActionId, string Kind, long AddedOn, string Stage, string? TargetCategory,
         long RecordedAt, string Category, string SavePath, string ContentPath,
         [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? Owner = null,
-        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? EndpointBinding = null);
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? EndpointBinding = null,
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? RollbackMarker = null);
     internal sealed record Dispatch(string Key, Receipt Receipt, bool Persisted);
 
     private static string Key(TorrentInfo torrent) =>
@@ -54,7 +55,23 @@ internal static class TorrentStateCommands
     private static Receipt Parse(string raw) =>
         JsonConvert.DeserializeObject<Receipt>(raw) ?? throw new InvalidDataException("Invalid torrent command evidence.");
 
-    private static bool Pending(Receipt receipt) => receipt.Stage is "dispatching" or "uncertain" or "awaiting-observation";
+    internal static string? StorageRollbackOutcome(Receipt receipt) => receipt.Kind == Pause ? receipt.Stage switch
+    {
+        "rejected-marker-rollback" => "rejected",
+        "superseded-marker-rollback" => "superseded",
+        "not-dispatched-marker-rollback" => "not-dispatched",
+        _ => null
+    } : null;
+
+    private static bool Pending(Receipt receipt) => receipt.Stage is "dispatching" or "uncertain" or "awaiting-observation" or "preparing-pause"
+        || StorageRollbackOutcome(receipt) != null;
+
+    internal static Dispatch? PendingStorageRollback(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        var receipt = PendingCommand(db, torrent);
+        return receipt != null && StorageRollbackOutcome(receipt) != null
+            ? new(Key(torrent), receipt, true) : null;
+    }
 
     internal static Receipt? PendingCommand(TorrentarrDbContext db, TorrentInfo torrent)
     {
@@ -87,7 +104,7 @@ internal static class TorrentStateCommands
             SELECT Key, Data FROM torrentarr_maintenance_state
             WHERE Key LIKE '%|state-command'
                 AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Kind') END IN ('storage-pause', 'storage-resume')
-                AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END IN ('dispatching', 'uncertain', 'awaiting-observation')
+                AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END IN ('dispatching', 'uncertain', 'awaiting-observation', 'preparing-pause', 'rejected-marker-rollback', 'superseded-marker-rollback', 'not-dispatched-marker-rollback')
             """).Any();
 
     internal static bool StorageDownloadCompleted(TorrentInfo torrent) => torrent.Progress >= 1 && torrent.AmountLeft == 0
@@ -111,10 +128,11 @@ internal static class TorrentStateCommands
     /// dispatched and, for destructive stall actions, storage protection still permits it.
     /// </summary>
     internal static Dispatch? TryDispatch(TorrentarrDbContext db, TorrentInfo torrent, string kind, string? targetCategory = null,
-        long observationStartedAt = 0, int retryIntervalSeconds = 30)
+        long observationStartedAt = 0, int retryIntervalSeconds = 30, bool prepareStoragePause = false)
     {
         var key = Key(torrent);
-        var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, torrent.AddedOn, "dispatching", targetCategory,
+        var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, torrent.AddedOn,
+            prepareStoragePause && kind == Pause ? "preparing-pause" : "dispatching", targetCategory,
             DateTime.UtcNow.Ticks, torrent.Category, torrent.SavePath, torrent.ContentPath, TorrentCommandProcessOwner.Id, torrent.EndpointBinding);
         if (!db.Database.IsSqlite()) return new(key, receipt, false);
 
@@ -247,12 +265,18 @@ internal static class TorrentStateCommands
     internal static void RecordOutcome(TorrentarrDbContext db, Dispatch command, string stage)
         => TryRecordOutcome(db, command, stage);
 
-    internal static Dispatch? TryRecordOutcome(TorrentarrDbContext db, Dispatch command, string stage, string? kind = null)
+    internal static Dispatch? TryRecordOutcome(TorrentarrDbContext db, Dispatch command, string stage, string? kind = null, string? rollbackMarker = null)
     {
         if (!command.Persisted) return null;
         var old = JsonConvert.SerializeObject(command.Receipt);
         // An observation collected while the original request was underway cannot settle its outcome.
-        var receipt = command.Receipt with { Stage = stage, Kind = kind ?? command.Receipt.Kind, RecordedAt = DateTime.UtcNow.Ticks };
+        var receipt = command.Receipt with
+        {
+            Stage = stage,
+            Kind = kind ?? command.Receipt.Kind,
+            RecordedAt = DateTime.UtcNow.Ticks,
+            RollbackMarker = rollbackMarker ?? command.Receipt.RollbackMarker
+        };
         var data = JsonConvert.SerializeObject(receipt);
         return db.Database.ExecuteSqlInterpolated($"""
             UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={command.Key} AND Data={old}
@@ -266,9 +290,13 @@ internal static class TorrentStateCommands
         => db.Database.IsSqlite()
             ? db.Database.ExecuteSqlInterpolatedAsync($"""
                 UPDATE torrentarr_maintenance_state
-                SET Data=json_set(Data, '$.Stage', 'uncertain', '$.RecordedAt', {exitObservedAt})
+                SET Data=json_set(Data, '$.Stage', CASE
+                    WHEN json_extract(Data, '$.Stage') = 'preparing-pause' THEN
+                        CASE WHEN json_extract(Data, '$.RollbackMarker') IN ('library', 'tag')
+                            THEN 'not-dispatched-marker-rollback' ELSE 'not-dispatched' END
+                    ELSE 'uncertain' END, '$.RecordedAt', {exitObservedAt})
                 WHERE (Key LIKE '%|state-command' OR Key LIKE '%|tag-command:%')
-                    AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END = 'dispatching'
+                    AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END IN ('dispatching', 'preparing-pause')
                     AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Owner') END = {owner}
                 """, ct)
             : Task.FromResult(0);
@@ -286,6 +314,12 @@ internal static class TorrentStateCommands
         if (receipt.EndpointBinding != torrent.EndpointBinding || !Pending(receipt) || receipt.AddedOn > torrent.AddedOn || observationStartedAt <= receipt.RecordedAt
             || onlyKind != null && receipt.Kind != onlyKind
             || nonStorageOnly && receipt.Kind is Pause or Resume) return;
+        if ((StorageRollbackOutcome(receipt) ?? (receipt.Stage == "preparing-pause" ? "not-dispatched" : null)) is { } rollbackOutcome)
+        {
+            if (receipt.AddedOn != torrent.AddedOn)
+                SetObservedOutcome(db, key, raw, receipt, rollbackOutcome, torrent.ClientInstanceId, torrent.Hash);
+            return;
+        }
         // A live request can still retry after its target first becomes visible.
         if (receipt.AddedOn == torrent.AddedOn && !CanObserveOutcome(receipt, observationStartedAt)) return;
         var stage = receipt.AddedOn != torrent.AddedOn
@@ -318,19 +352,34 @@ internal static class TorrentStateCommands
             var receipt = Parse(row.Data);
             if (receipt.EndpointBinding != inventory.ObservedEndpoints.GetValueOrDefault(row.Key[..separator])
                 || !Pending(receipt) || receipt.Kind == ProtectedRecycle || observedAt <= receipt.RecordedAt) continue;
-            SetObservedOutcome(db, row.Key, row.Data, receipt, receipt.Kind is Remove or Delete ? "confirmed" : "superseded");
+            if ((StorageRollbackOutcome(receipt) ?? (receipt.Stage == "preparing-pause" ? "not-dispatched" : null)) is { } rollbackOutcome)
+            {
+                var hashEnd = row.Key.IndexOf('|', separator + 1);
+                var actualClient = inventory.ObservedClients.Keys.First(id => id.Equals(row.Key[..separator], StringComparison.OrdinalIgnoreCase));
+                SetObservedOutcome(db, row.Key, row.Data, receipt, rollbackOutcome, actualClient, row.Key[(separator + 1)..hashEnd]);
+            }
+            else SetObservedOutcome(db, row.Key, row.Data, receipt, receipt.Kind is Remove or Delete ? "confirmed" : "superseded");
         }
     }
 
-    private static void SetObservedOutcome(TorrentarrDbContext db, string key, string raw, Receipt receipt, string stage)
+    private static void SetObservedOutcome(TorrentarrDbContext db, string key, string raw, Receipt receipt, string stage,
+        string? rollbackClient = null, string? rollbackHash = null)
     {
         var data = JsonConvert.SerializeObject(receipt with { Stage = stage });
-        using var transaction = stage == "confirmed" && receipt.Kind == RoutineResume
+        var retireLibraryMarker = rollbackClient != null && rollbackHash != null && receipt.RollbackMarker == "library";
+        using var transaction = retireLibraryMarker || stage == "confirmed" && receipt.Kind == RoutineResume
             ? db.Database.BeginTransaction() : null;
         var updated = db.Database.ExecuteSqlInterpolated($"""
             UPDATE torrentarr_maintenance_state SET Data={data} WHERE Key={key} AND Data={raw}
             """);
         if (transaction == null) return;
+        if (retireLibraryMarker)
+        {
+            if (updated == 1)
+                TaglessTorrentLibraryHelper.ClearRollbackMarker(db, rollbackClient!, rollbackHash!, receipt.AddedOn, allowUnbound: false);
+            transaction.Commit();
+            return;
+        }
         var clientEnd = key.IndexOf('|');
         var hashEnd = key.IndexOf('|', clientEnd + 1);
         var pauseKey = key[..(hashEnd + 1)] + "routine-pause";
