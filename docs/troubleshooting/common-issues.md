@@ -383,8 +383,9 @@ acknowledgement leaves a durable hold for that endpoint and command scope. A con
 command ID is recovered as normal search progress without resending the command. A
 verified current-format claim recorded before dispatch can recover automatically only
 after its preparation is known to have stopped. The same startup ownership barriers as
-Radarr apply. A known abandoned predispatch receipt can follow an explicit section rename
-on the same endpoint and Arr family; ambiguous or possibly dispatched search evidence
+Radarr apply. A verified predispatch receipt can follow an explicit section rename on
+the same endpoint and Arr family while retaining its owner; dispatch still requires
+proof that preparation stopped. Ambiguous or possibly dispatched search evidence
 remains with its original section.
 
 1. Stop every Host and Worker using the data directory. List unconfirmed holds with

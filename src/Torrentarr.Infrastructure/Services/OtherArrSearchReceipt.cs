@@ -38,10 +38,11 @@ public static class OtherArrSearchReceipt
             && body[..64].ToString().All(Uri.IsHexDigit) && SearchPredispatchOwnership.HasExplicitProof(raw, PredispatchFields);
     }
 
-    internal static bool IsAbandonedForOwner(string key, string raw, string instance, string scope)
+    internal static bool IsPredispatchForInstance(string key, string raw, string instance, string scope)
     {
         var receipt = Read(raw);
-        return key.StartsWith(scope, StringComparison.Ordinal) && receipt?.Owner == SearchPredispatchOwnership.ExitedOwner
+        // Renaming an instance does not authorize dispatch; the original process owner stays intact.
+        return key.StartsWith(scope, StringComparison.Ordinal) && receipt != null
             && StringComparer.OrdinalIgnoreCase.Equals(receipt.Instance, instance) && IsPredispatch(key, raw, receipt);
     }
 

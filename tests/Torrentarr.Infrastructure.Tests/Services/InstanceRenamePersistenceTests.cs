@@ -264,7 +264,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         acceptedJson["AdditionalEvidence"] = "untouched";
         MaintenancePersistence.Write(_db, key, acceptedJson);
 
-        var uncertain = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 43);
+        var uncertain = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 43, SubmittedAt: 1234);
         var uncertainKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|43";
         MaintenancePersistence.Write(_db, uncertainKey, uncertain);
         var unrelatedKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|44";
@@ -285,6 +285,18 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         var malformedKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|49";
         MaintenancePersistence.Write(_db, malformedKey, new { Id = Guid.NewGuid(), Instance = oldName, Command = command, MediaId = 49, Owner = "exited", SubmittedAt = (long?)null, ReplacementAction = (string?)null });
         var malformed = (await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == malformedKey)).Data;
+        var worker = Guid.NewGuid().ToString("N");
+        using var workerLease = TorrentCommandProcessOwner.OpenLease(_root, worker);
+        var workerKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|50";
+        var pendingWorker = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 50, Owner: worker);
+        MaintenancePersistence.Write(_db, workerKey, pendingWorker);
+        using var active = new SearchPredispatchOwnership.ActiveClaim();
+        var activeKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|51";
+        var pendingActive = new OtherArrSearchReceipt.Hold(active.Id, oldName, command, 51, Owner: SearchPredispatchOwnership.CurrentOwner);
+        MaintenancePersistence.Write(_db, activeKey, pendingActive);
+        var ownerlessKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|52";
+        var ownerless = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 52);
+        MaintenancePersistence.Write(_db, ownerlessKey, ownerless);
 
         var renames = new JObject { [oldName] = newName };
         if (interruptPublication)
@@ -310,6 +322,32 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         (await ReadHold(foreignKey)).Should().Be(foreign);
         (await ReadHold(aliasKey)).Should().Be(alias);
         (await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == malformedKey)).Data.Should().Be(malformed);
+
+        (await ReadHold(workerKey)).Should().Be(pendingWorker with { Instance = newName });
+        (await ReadHold(activeKey)).Should().Be(pendingActive with { Instance = newName });
+        (await ReadHold(ownerlessKey)).Should().Be(ownerless with { Instance = newName });
+        foreach (var id in new[] { 50, 51, 52 })
+        {
+            Func<Task> held = () => OtherArrSearchReceipt.SubmitAsync(_db, newName, config, command, id,
+                () => throw new InvalidOperationException("Unproven owner cannot post."), default);
+            await held.Should().ThrowAsync<OtherArrSearchHeldException>();
+        }
+        workerLease.Dispose();
+        (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(_db, _root, default)).Should().Be(1);
+        (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(_db, ConfigPath, _root)).Should().Be(1);
+        var recoveredPosts = 0;
+        foreach (var id in new[] { 50, 52 })
+        {
+            (await OtherArrSearchReceipt.SubmitAsync(_db, newName, config, command, id, () =>
+            {
+                recoveredPosts++;
+                return Task.FromResult(new RestSharp.RestResponse { IsSuccessStatusCode = true, StatusCode = System.Net.HttpStatusCode.OK, ResponseStatus = RestSharp.ResponseStatus.Completed, Content = """{"id":124}""" });
+            }, default)).Should().BeTrue();
+            (await OtherArrSearchReceipt.SubmitAsync(_db, newName, config, command, id,
+                () => throw new InvalidOperationException("Accepted work must not be sent again."), default)).Should().BeTrue();
+        }
+        recoveredPosts.Should().Be(2);
+        (await ReadHold(activeKey)).Should().Be(pendingActive with { Instance = newName });
 
         var resumed = await OtherArrSearchReceipt.SubmitAsync(_db, newName, config, command, 42,
             () => throw new InvalidOperationException("Accepted work must not be sent again."), default);

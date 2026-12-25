@@ -144,7 +144,7 @@ public static class InstanceRenamePersistence
                         {
                             var scope = $"{OtherArrSearchReceipt.Prefix}{OtherArrSearchReceipt.EndpointHash(sourceArr)}|{command}|";
                             state.Add(new("torrentarr_maintenance_state", "OtherArrPredispatchInstance", rename.Name, destination,
-                                await AbandonedOtherArrRowsAsync(connection, transaction, rename.Name, scope, ct), scope));
+                                await PredispatchOtherArrRowsAsync(connection, transaction, rename.Name, scope, ct), scope));
                         }
                     }
                     if (sourceArr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
@@ -361,7 +361,7 @@ public static class InstanceRenamePersistence
         return rows;
     }
 
-    private static async Task<List<long>> AbandonedOtherArrRowsAsync(DbConnection connection, DbTransaction transaction,
+    private static async Task<List<long>> PredispatchOtherArrRowsAsync(DbConnection connection, DbTransaction transaction,
         string instance, string scope, CancellationToken ct)
     {
         await using var command = connection.CreateCommand(); command.Transaction = transaction;
@@ -370,7 +370,7 @@ public static class InstanceRenamePersistence
         var rows = new List<long>();
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
-            if (OtherArrSearchReceipt.IsAbandonedForOwner(reader.GetString(1), reader.GetString(2), instance, scope)) rows.Add(reader.GetInt64(0));
+            if (OtherArrSearchReceipt.IsPredispatchForInstance(reader.GetString(1), reader.GetString(2), instance, scope)) rows.Add(reader.GetInt64(0));
         return rows;
     }
 
@@ -391,8 +391,8 @@ public static class InstanceRenamePersistence
                         if (!await reader.ReadAsync(ct)) throw new InvalidOperationException("Saved Arr search disappeared during rename recovery.");
                         key = reader.GetString(0); data = reader.GetString(1);
                     }
-                    if (move.ReceiptScope == null || (!OtherArrSearchReceipt.IsAbandonedForOwner(key, data, move.Source, move.ReceiptScope)
-                        && !OtherArrSearchReceipt.IsAbandonedForOwner(key, data, move.Destination, move.ReceiptScope)))
+                    if (move.ReceiptScope == null || (!OtherArrSearchReceipt.IsPredispatchForInstance(key, data, move.Source, move.ReceiptScope)
+                        && !OtherArrSearchReceipt.IsPredispatchForInstance(key, data, move.Destination, move.ReceiptScope)))
                         throw new InvalidOperationException("Saved Arr predispatch proof changed during rename recovery.");
                     await using var update = connection.CreateCommand(); update.Transaction = transaction;
                     update.CommandText = "UPDATE torrentarr_maintenance_state SET Data=json_set(Data, '$.Instance', $destination) WHERE rowid=$row AND Key=$key AND Data=$data";
