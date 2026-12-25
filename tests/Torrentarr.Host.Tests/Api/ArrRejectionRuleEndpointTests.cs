@@ -61,6 +61,23 @@ public sealed class ArrRejectionRuleEndpointTests(TorrentarrWebApplicationFactor
         else AssertUnavailable(result);
     }
 
+    [Theory]
+    [InlineData("0.1.0.1248", 29)]
+    [InlineData("0.4.18.2805", 30)]
+    public async Task ReadarrVersionProbeUsesVerifiedBookAndQueueWarnings(string version, int count)
+    {
+        using var arr = new StubArr();
+        using var client = factory.CreateClientWithApiToken();
+        var call = client.PostAsJsonAsync("/api/arr/rejection-rules", new { arrType = "readarr", uri = arr.Uri, apiKey = Secret });
+        await arr.ReplyAsync("/api/v1/system/status", JsonSerializer.Serialize(new { appName = "Readarr", version }));
+        var result = await ReadAsync(call);
+        Assert.Equal(version, result.GetProperty("version").GetString());
+        AssertOptions(result, "readarr", version);
+        Assert.Equal(count, result.GetProperty("options").GetArrayLength());
+        Assert.Contains(result.GetProperty("options").EnumerateArray(), option =>
+            option.GetProperty("label").GetString() == "Download wasn't grabbed by Readarr, skipping");
+    }
+
     [Fact]
     public async Task SonarrCanVerifyVersionUsingV5StatusWhenV3IsUnavailable()
     {

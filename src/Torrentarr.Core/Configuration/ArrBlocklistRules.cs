@@ -167,6 +167,7 @@ public static class ArrBlocklistRules
         Exact("radarr-encrypted-ungrabbed", "Download is encrypted and wasn't grabbed by Radarr, skipping automatic download handling", Radarr),
         Exact("lidarr-ungrabbed", "Download wasn't grabbed by Lidarr and not in a category, Skipping.", Lidarr),
         Exact("readarr-ungrabbed", "Download wasn't grabbed by Readarr and not in a category, Skipping.", Readarr),
+        Exact("readarr-failed-ungrabbed", "Download wasn't grabbed by Readarr, skipping", Readarr),
         Exact("series-title-mismatch", "Series title mismatch; automatic import is not possible. Check the download troubleshooting entry on the wiki for common causes.", Sonarr, "Series title mismatch; automatic import is not possible.", "Series title mismatch, automatic import is not possible."),
         Exact("movie-title-mismatch", "Movie title mismatch, automatic import is not possible. Manual Import required.", Radarr, "Movie title mismatch, automatic import is not possible.", "Movie title mismatch, Manual Import required."),
         Exact("artist-name-mismatch", "Artist name mismatch, automatic import is not possible. Check the download troubleshooting entry on the wiki for common causes.", Lidarr),

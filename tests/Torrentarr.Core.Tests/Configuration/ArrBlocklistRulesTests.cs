@@ -18,6 +18,9 @@ public class ArrBlocklistRulesTests
     [InlineData("sonarr", "arr-rule:episode-multi-season", "Multi-season download, unable to import automatically", false)]
     [InlineData("sonarr", "arr-rule:ambiguous-series-import", "Unable to import automatically, found multiple series: Example 1, Example 2", true)]
     [InlineData("sonarr", "arr-rule:sonarr-failed-ungrabbed-legacy", "Download wasn't grabbed by sonarr, skipping", true)]
+    [InlineData("readarr", "arr-rule:readarr-failed-ungrabbed", "Download wasn't grabbed by Readarr, skipping", true)]
+    [InlineData("readarr", "arr-rule:readarr-ungrabbed", "Download wasn't grabbed by Readarr, skipping", false)]
+    [InlineData("lidarr", "arr-rule:readarr-failed-ungrabbed", "Download wasn't grabbed by Readarr, skipping", false)]
     [InlineData("radarr", "arr-rule:radarr-failed-ungrabbed-legacy", "Download wasn't grabbed by Radarr, skipping", true)]
     [InlineData("sonarr", "arr-rule:sonarr-ungrabbed", "Download wasn't grabbed by sonarr, skipping", false)]
     [InlineData("radarr", "arr-rule:radarr-ungrabbed", "Download wasn't grabbed by Radarr, skipping", false)]
@@ -128,6 +131,7 @@ public class ArrBlocklistRulesTests
     [InlineData("radarr", "Not a preferred word upgrade for existing episode file(s)", "arr-rule:custom-format-upgrade")]
     [InlineData("sonarr", "Not a quality revision upgrade for existing movie file(s)", "arr-rule:episode-revision")]
     [InlineData("lidarr", "Not a preferred word upgrade for existing album file(s)", "Not a preferred word upgrade for existing album file(s)")]
+    [InlineData("readarr", "Download wasn't grabbed by Readarr, skipping", "arr-rule:readarr-failed-ungrabbed")]
     [InlineData("readarr", "Not an upgrade for existing movie file(s)", "Not an upgrade for existing movie file(s)")]
     [InlineData("readarr", "arr-rule:movie-quality-legacy", "arr-rule:movie-quality-legacy")]
     [InlineData("radarr", "arr-rule:episode-full-season-legacy", "arr-rule:episode-full-season-legacy")]
@@ -209,6 +213,8 @@ public class ArrBlocklistRulesTests
     [InlineData("radarr", "6.0.0.10217", "arr-rule:movie-quality", "Not an upgrade for existing movie file. Existing quality: {quality}. New Quality {quality}.")]
     [InlineData("radarr", "7.1.2.11103", "arr-rule:movie-quality", "Not an upgrade for existing movie file. Existing quality: {quality}. New Quality {quality}.")]
     [InlineData("lidarr", "3.1.6.5079", "arr-rule:track-quality", "Not an upgrade for existing track file(s). New Quality is {quality}")]
+    [InlineData("readarr", "0.1.0.1248", "arr-rule:readarr-failed-ungrabbed", "Download wasn't grabbed by Readarr, skipping")]
+    [InlineData("readarr", "0.4.18.2805", "arr-rule:readarr-failed-ungrabbed", "Download wasn't grabbed by Readarr, skipping")]
     [InlineData("readarr", "0.4.9.2730", "arr-rule:book-upgrade", "Not an upgrade for existing book file(s)")]
     public void UsesExactReleasedVersionWording(string arr, string version, string id, string expected)
     {
