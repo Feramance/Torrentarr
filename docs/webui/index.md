@@ -1145,16 +1145,15 @@ CORSOrigins = "*"
 
 ### Rate Limiting
 
-Protect against abuse with built-in rate limiting:
+The local login endpoint permits 10 attempts per IP per 15-minute window.
+The set-password endpoint permits 5 attempts per IP per 15-minute window.
+Each endpoint tracks at most 4,096 active address windows. At capacity, new
+addresses receive HTTP 429 until a window expires; existing addresses keep
+their original limits so rotating IPs cannot unlock a throttled address.
 
-```toml
-[WebUI]
-# Max requests per minute per IP
-RateLimit = 60
-
-# Burst allowance
-RateLimitBurst = 10
-```
+These built-in limits apply to the authentication endpoints, not all WebUI
+requests. For broader abuse protection on exposed installations, configure
+rate limiting at your trusted reverse proxy as well.
 
 ---
 

@@ -114,6 +114,36 @@ public sealed class TorrentProcessorAutoDeleteTests : IDisposable
         Directory.Delete(dir, true);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AutoDeleteCannotUseUnknownExtensionAsProofOfZeroValidMedia(bool timeout)
+    {
+        var directory = Directory.CreateTempSubdirectory("torrentarr-ad-pattern-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, timeout ? "movie." + new string('a', 100) + "!" : "movie.mkv");
+            await File.WriteAllTextAsync(path, "data");
+            var media = new Mock<IMediaValidationService>(MockBehavior.Strict);
+            var import = new Mock<IArrImportService>();
+            var deletion = new Mock<ISafeDeletionService>();
+            deletion.Setup(d => d.RemovePostImportTorrentAsync(It.IsAny<TorrentInfo>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new SafeDeletionResult(true, true, 1));
+            var processor = CreateProcessor(import.Object, media.Object, deletion.Object);
+            var config = new ArrInstanceConfig
+            {
+                Category = "movies",
+                Torrent = { AutoDelete = true,
+                FileExtensionAllowlist = timeout ? [@"\.(a+)+$"] : ["[invalid"] }
+            };
+            await processor.RunPostImportAutoDeleteCleanupAsync(new TorrentInfo { Hash = "abc", Category = "movies", ContentPath = path },
+                config, path, CancellationToken.None);
+            File.ReadAllText(path).Should().Be("data");
+            deletion.Verify(d => d.RemovePostImportTorrentAsync(It.IsAny<TorrentInfo>(), It.IsAny<CancellationToken>()), Times.Never());
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
     [Fact]
     public async Task AutoDeleteOn_ValidMedia_LeavesFilesAndSkipsBlocklist()
     {

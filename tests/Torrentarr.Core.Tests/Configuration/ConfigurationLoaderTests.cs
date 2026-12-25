@@ -27,6 +27,37 @@ public class ConfigurationLoaderTests : IDisposable
     private void WriteToml(string content) => File.WriteAllText(_tempFilePath, content);
 
     [Fact]
+    public void SpecialCategoryConflict_RejectsSaveAndStartupAfterEnvironmentOverrides()
+    {
+        const string variable = "TORRENTARR_SETTINGS_RECHECK_CATEGORY";
+        var prior = Environment.GetEnvironmentVariable(variable);
+        try
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+            WriteToml($$"""
+                [Settings]
+                ConfigVersion = "{{ConfigurationLoader.ExpectedConfigVersion}}"
+                FailedCategory = "failed"
+                RecheckCategory = "recheck"
+                """);
+            var loader = new ConfigurationLoader(_tempFilePath);
+            var config = loader.Load();
+            var original = File.ReadAllText(_tempFilePath);
+            config.Settings.RecheckCategory = "failed";
+            FluentActions.Invoking(() => loader.SaveConfig(config)).Should().Throw<InvalidDataException>()
+                .WithMessage("*different native torrent categories*");
+            File.ReadAllText(_tempFilePath).Should().Be(original);
+            Environment.SetEnvironmentVariable(variable, "failed");
+            FluentActions.Invoking(() => loader.Load()).Should().Throw<InvalidDataException>()
+                .WithMessage("*different native torrent categories*");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, prior);
+        }
+    }
+
+    [Fact]
     public void NamedClientEnvironmentOverridesRejectCollidingPrefixesWithoutRejectingUnusedAliases()
     {
         const string variable = "TORRENTARR_CLIENT_AUDIT_SEED_A_HOST";

@@ -106,7 +106,7 @@ internal static class TrackerRecovery
         if (requireTrackerRecovery && !settings.TrackerRecoveryEnabled) return "Automatic tracker recovery is disabled for this client.";
         if (!config.IsOperationCurrent()) return "Waiting for the latest configuration to take effect.";
         if (torrent.IsAutomationExcluded()) return "A manual ignore or recovery hold tag excludes this torrent from automation.";
-        if (settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase))
+        if (settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.Ordinal))
             return $"Category '{DiagnosticText.Safe(torrent.Category)}' is excluded from automatic recovery.";
         var excludedTag = TorrentTags.MatchAny(torrent.Tags, settings.Maintenance.ExcludedTags);
         return excludedTag == null ? null : $"Tag '{DiagnosticText.Safe(excludedTag)}' excludes this torrent from automatic recovery.";
@@ -281,7 +281,7 @@ internal static class TrackerRecovery
         if (retryTarget == null || TorrentStateCommands.IsPaused(retryTarget)
             || retryTarget.State.Contains("checking", StringComparison.OrdinalIgnoreCase)
             || MaintenanceRecovery.IsErrorState(retryTarget, settings.Maintenance.ErrorRecovery)
-            || settings.Maintenance.ExcludedCategories.Contains(retryTarget.Category, StringComparer.OrdinalIgnoreCase)
+            || settings.Maintenance.ExcludedCategories.Contains(retryTarget.Category, StringComparer.Ordinal)
             || TorrentTags.MatchAny(retryTarget.Tags, settings.Maintenance.ExcludedTags) != null)
         { Describe("Tracker retry deferred because current torrent identity or state could not be verified."); return false; }
         state.Attempts = Math.Min(state.Attempts + 1, 4);

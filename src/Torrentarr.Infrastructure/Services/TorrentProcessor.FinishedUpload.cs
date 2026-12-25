@@ -39,7 +39,7 @@ public partial class TorrentProcessor
     {
         var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
         if (_seedingService == null || settings is not { Disabled: false, AutoResume: true } || ResolveOwner(torrent) == null
-            || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
+            || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.Ordinal)
             || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
             return;
 

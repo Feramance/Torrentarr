@@ -235,6 +235,16 @@ public sealed class TrackerRecoveryTests : IDisposable
     }
 
     [Theory]
+    [InlineData("outside-arr", false)]
+    [InlineData("Outside-Arr", true)]
+    public async Task TrackerRetryExclusionUsesLiteralNativeCategory(string excluded, bool expected)
+    {
+        _settings.Maintenance.ExcludedCategories = [excluded];
+        (await Recover(DateTimeOffset.UtcNow)).Should().Be(expected);
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task RejectedOrUncertainRequestsRetainCooldown(bool throws)

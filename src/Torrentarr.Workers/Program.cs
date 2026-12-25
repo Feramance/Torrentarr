@@ -498,6 +498,11 @@ class ArrWorkerService : BackgroundService
                 await SleepLoopAsync("Torrent", "Waiting for category handoff", TimeSpan.FromSeconds(2), cancellationToken);
                 continue;
             }
+            if (!_instanceConfig.SearchOnly && ConfigValidationHelper.IsConflictingSpecialCategory(_config, CategoryPathHelper.NormalizeCategory(_instanceConfig.Category)))
+            {
+                await SleepLoopAsync("Torrent", "Category configuration conflict", TimeSpan.FromSeconds(2), cancellationToken);
+                continue;
+            }
             var intervals = TorrentScanSchedule.Intervals(_config);
             var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -932,7 +937,8 @@ class ArrWorkerService : BackgroundService
                     capacityUnavailable = true;
                 }
             }
-            if (!capacityUnavailable && retryConfig.ReSearch)
+            if (!capacityUnavailable && retryConfig.ReSearch
+                && (retryConfig.SearchOnly || !ConfigValidationHelper.IsConflictingSpecialCategory(_config, CategoryPathHelper.NormalizeCategory(retryConfig.Category))))
                 capacityUnavailable = await SonarrRetryQueue.ExecuteAsync(db,
                     scope.ServiceProvider.GetRequiredService<ISearchExecutor>(), _context.InstanceName, _logger, cancellationToken,
                     retryConfig, scope.ServiceProvider.GetService<IOperationalIssueReporter>(), deadline);
@@ -944,6 +950,7 @@ class ArrWorkerService : BackgroundService
             _catalogRevision = _config.GetComponentRevision(_context.InstanceName);
         }
         if (capacityUnavailable) return new SearchResult { CapacityUnavailable = true };
+        if (!_instanceConfig.SearchOnly && ConfigValidationHelper.IsConflictingSpecialCategory(_config, CategoryPathHelper.NormalizeCategory(_instanceConfig.Category))) return null;
         if (_instanceConfig.Search.SearchMissing && !_instanceConfig.ProcessingOnly && SearchDispatchDue)
             await syncService.MarkRequestsAsync(_context.InstanceName, cancellationToken);
 

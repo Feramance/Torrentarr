@@ -206,6 +206,8 @@ public class ConfigurationLoader
 
         // Apply TORRENTARR_* environment variable overrides (qBitrr parity: QBITRR_* env vars)
         ApplyEnvironmentOverrides(config);
+        if (ConfigValidationHelper.SpecialCategoryCollisionError(config) is { } specialError)
+            throw new InvalidDataException(specialError);
         foreach (var (id, client) in config.GetAllTorrentClients())
         {
             if (id == failedEnvironmentDownloadPathClient)
@@ -2190,6 +2192,8 @@ public class ConfigurationLoader
 
     public string SerializeConfig(TorrentarrConfig config)
     {
+        if (ConfigValidationHelper.SpecialCategoryCollisionError(config) is { } specialError)
+            throw new InvalidDataException(specialError);
         if (ConfigValidationHelper.DuplicateTorrentClientIdError(config) is { } duplicateClientId)
             throw new InvalidDataException(duplicateClientId);
         var toml = GenerateTomlContent(config);

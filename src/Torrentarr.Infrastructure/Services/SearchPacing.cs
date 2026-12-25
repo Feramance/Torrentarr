@@ -59,11 +59,11 @@ internal static class SearchPacing
     private static async Task<int?> ReadDownloadsAsync(TorrentarrConfig config, ArrInstanceConfig arr,
         ITorrentClientRegistry? registry, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(arr.Category)) return null;
+        var category = CategoryPathHelper.NormalizeCategory(arr.Category);
+        if (category.Length == 0) return null;
         var scoped = config.GetAllTorrentClients()
             .Where(pair => !pair.Value.Disabled && !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME"
-                && CategoryPathHelper.CategoryEquals(arr.Category, CategoryOwnershipHelper.ResolveOwningCategory(
-                    config, CategoryPathHelper.NormalizeCategory(arr.Category), pair.Key)))
+                && CategoryOwnershipHelper.ArrOwnsCategory(config, arr, category, pair.Key))
             .Select(pair => (pair.Key, Client: registry?.GetClient(pair.Key))).ToArray();
         if (scoped.Length == 0 || scoped.Any(pair => pair.Client == null)) return null;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -83,10 +83,11 @@ internal static class SearchPacing
 
     internal static int? CountActive(TorrentarrConfig config, ArrInstanceConfig arr, string clientId, IEnumerable<TorrentInfo> torrents)
     {
+        if (CategoryPathHelper.NormalizeCategory(arr.Category).Length == 0) return null;
         var active = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var torrent in torrents)
         {
-            if (!CategoryPathHelper.CategoryEquals(arr.Category, CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, clientId)))
+            if (!CategoryOwnershipHelper.ArrOwnsCategory(config, arr, torrent.Category, clientId))
                 continue;
             var state = torrent.State?.ToLowerInvariant();
             if (state is not ("downloading" or "forceddl" or "forceddownloading" or "metadl" or "forcedmetadl"

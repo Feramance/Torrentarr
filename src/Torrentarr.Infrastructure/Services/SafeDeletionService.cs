@@ -210,6 +210,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     verified = false;
                 }
             }
+            catch (FileFilterMatcher.PatternException ex)
+            {
+                throw new RemovalBlockedException(new RemovalDecision([new("allowlist.pattern-unavailable", ex.Message,
+                    "Correct the indicated file filter and wait for a fresh evaluation.")]));
+            }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger.LogDebug("Final allowlist inspection was unavailable: {ErrorType}.", ex.GetType().Name);
@@ -1023,11 +1028,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
         static string? NativeKey(TorrentFileInventoryItem file)
         {
-            var name = file.File.Name.Replace('\\', '/');
-            var path = file.ClientPath.Replace('\\', '/');
-            if (name.Length == 0 || name.StartsWith('/') || name.Length > 1 && name[1] == ':'
-                || (!path.StartsWith('/') && !(path.Length > 2 && char.IsAsciiLetter(path[0]) && path[1..3] == ":/"))
-                || path.Split('/').Any(part => part is "." or ".." || part.Contains('\0'))) return null;
+            if (!NativeClientPath.TryNormalize(file.ClientPath, out var path)
+                || !NativeClientPath.TryNormalizeRelative(file.File.Name, NativeClientPath.IsWindows(file.ClientPath), out _)) return null;
             return string.Join('/', path.Split('/', StringSplitOptions.RemoveEmptyEntries)).Normalize();
         }
         var nativeKeys = target.Files.Select(NativeKey).ToArray();
@@ -1150,6 +1152,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
             if (current?.IsAutomationExcluded() == true) return Block("torrent.protected-tag", "Torrent is excluded from automation", "Review the torrent’s tags in qBittorrent.");
             if (current == null) return Block("torrent.missing", $"Torrent '{hash}' no longer exists on '{instanceId}'", "Refresh the torrent list; no deletion was sent.");
             current.ClientInstanceId = instanceId;
+            if (ConfigValidationHelper.IsConflictingSpecialCategory(_config, current.Category))
+                return Block("config.special-category-conflict", "The torrent category has conflicting processing roles.", "Assign distinct native category names in Config and wait for a fresh scan.");
             if (!SeedingService.HasConsistentRemovalProgress(current, intent)
                 || expected != null && !SeedingService.HasConsistentRemovalProgress(expected, intent))
                 return Block("torrent.invalid-evidence", "Progress and remaining bytes do not establish a consistent complete or incomplete payload.", "Wait for a complete fresh client sample.");
@@ -1270,19 +1274,23 @@ public sealed class SafeDeletionService : ISafeDeletionService
             && (target.EndpointBinding == null || target.HasObservedCategory && (!client.Capabilities.Tags || target.HasObservedTags))
             && SeedingService.SameRemovalCandidate(expected, target);
 
+        string? patternFailure = null;
         string? LocalExclusion(TorrentInfo torrent, TorrentFileRecord file)
         {
+            // Existing filter syntax treats backslashes as separators; a literal POSIX filename cannot prove exclusion.
+            if (!NativeClientPath.TryJoin(torrent.SavePath, file.Name, out var clientPath)
+                || !NativeClientPath.MatchesPrefix(clientPath, torrent.ContentPath)
+                || !NativeClientPath.IsWindows(torrent.SavePath) && file.Name.Contains('\\')) return null;
             var owner = CategoryOwnershipHelper.ResolveOwningCategory(_config, torrent.Category, instanceId);
             var integration = owner == null ? null : CategoryOwnershipHelper.FindArrSectionForCategory(_config, owner);
-            return integration != null && _config.ArrInstances.GetValueOrDefault(integration)
-                is { Managed: true, SearchOnly: false, Torrent: { AutoDelete: true } filter }
-                ? FileFilterMatcher.LocalReason(file.Name, filter,
-                    filter.CaseSensitiveMatches ? System.Text.RegularExpressions.RegexOptions.None : System.Text.RegularExpressions.RegexOptions.IgnoreCase)
-                : null;
+            if (integration == null || _config.ArrInstances.GetValueOrDefault(integration)
+                is not { Managed: true, SearchOnly: false, Torrent: { AutoDelete: true } filter }) return null;
+            try { return new FileFilterMatcher(filter).LocalReason(file.Name); }
+            catch (FileFilterMatcher.PatternException ex) { patternFailure = ex.Message; return null; }
         }
         var reason = LocalExclusion(expected, expectedFile);
         var validation = ValidateFileSource(path, cfg);
-        if (reason == null || validation != null) return Denied(validation ?? "The original Arr filter no longer authorizes file cleanup.");
+        if (reason == null || validation != null) return Denied(patternFailure ?? validation ?? "The original Arr filter no longer authorizes file cleanup.");
         if (!TargetCurrent(expected)) return Denied("Torrent or client configuration changed.");
         if (CanMutatePayload([path], ct) != true) return Denied("The file may be reserved automation storage.");
 
@@ -1296,6 +1304,14 @@ public sealed class SafeDeletionService : ISafeDeletionService
         if (reviewedIdentity == null) return Denied("The local file identity is unavailable.");
         static string ObjectIdentity(string identity) => identity[(identity.LastIndexOf('/') + 1)..];
         var fullPath = Path.GetFullPath(path);
+        if (!NativeClientPath.TryJoin(expected.SavePath, expectedFile.Name, out var originalClientPath))
+            return Denied("The original native file path is unverified.");
+        var mappedPath = _paths.Resolve(originalClientPath, cfg.Maintenance.PathMappings).LocalPath;
+        var localComparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (mappedPath == null || !fullPath.Equals(mappedPath, localComparison)
+            && !(cfg.Type.Equals("qbittorrent", StringComparison.OrdinalIgnoreCase)
+                && fullPath.Equals(mappedPath + ".!qB", localComparison) && !File.Exists(mappedPath)))
+            return Denied("The selected file is not the original torrent's mapped native path.");
 
         var requirements = _config.GetAllTorrentClients().Keys
             .ToDictionary(id => id, _ => FileOwnership, StringComparer.OrdinalIgnoreCase);
@@ -1313,7 +1329,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         }
         var inventory = await _inventory.CollectAsync(requirements, ct);
         var owner = FindOwner(inventory);
-        if (owner == null) return Denied("The original excluded file and its sole torrent ownership could not be established.");
+        if (owner == null) return Denied(patternFailure ?? "The original excluded file and its sole torrent ownership could not be established.");
         TorrentInfo? authorizedTarget = null;
         var decision = await ProtectionDecisionAsync(instanceId, hash, ct, owner.Torrent,
             intent: TorrentRemovalIntent.RejectedByAllowlist, ownedFileCleanup: true,
@@ -1322,7 +1338,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
 
         inventory = await _inventory.CollectAsync(requirements, ct);
         var latest = FindOwner(inventory);
-        if (latest == null) return Denied("File ownership or exclusion changed during protection inspection.");
+        if (latest == null) return Denied(patternFailure ?? "File ownership or exclusion changed during protection inspection.");
         var current = await SeedingService.ReadRemovalTargetAsync(_config, _registry, client, authorizedTarget,
             TorrentRemovalIntent.RejectedByAllowlist, decision.RegistrationLossRetirement, ct);
         if (current == null || !TargetCurrent(current) || current.ObservedAmountLeft != 0)
@@ -1367,7 +1383,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             File.Delete(path);
             return true;
         }, ct);
-        if (!deleted) return Denied("The authorized torrent, file, or filter changed.");
+        if (!deleted) return Denied(patternFailure ?? "The authorized torrent, file, or filter changed.");
         await WorkerHistory.RecordAsync(new()
         {
             Type = "delete",

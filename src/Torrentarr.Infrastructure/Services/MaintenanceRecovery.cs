@@ -251,9 +251,10 @@ public static class MaintenanceRecovery
     {
         if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending() || !ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), client)
             || config.GetTorrentClient(torrent.ClientInstanceId) is not { Disabled: false } settings
+            || ConfigValidationHelper.IsConflictingSpecialCategory(config, torrent.Category)
             || torrent.IsAutomationExcluded() || torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase)
             || !client.Capabilities.Recheck || torrent.AddedOn <= 0
-            || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
+            || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.Ordinal)
             || TorrentTags.MatchAny(torrent.Tags, settings.Maintenance.ExcludedTags) != null)
             return false;
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
@@ -431,8 +432,8 @@ public static class MaintenanceRecovery
         var state = Read(db, torrent, "ErrorRecovery");
         if (!error) return false;
         var eligible = config.Enabled && config.States.Contains(torrent.State, StringComparer.OrdinalIgnoreCase)
-            && (config.IncludedCategories.Count == 0 || config.IncludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase))
-            && !config.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
+            && (config.IncludedCategories.Count == 0 || config.IncludedCategories.Contains(torrent.Category, StringComparer.Ordinal))
+            && !config.ExcludedCategories.Contains(torrent.Category, StringComparer.Ordinal)
             && TorrentTags.MatchAny(torrent.Tags, config.ExcludedTags) == null
             && torrent.AddedOn > 0 && DateTimeOffset.UtcNow.ToUnixTimeSeconds() - torrent.AddedOn >= Math.Max(minimumAgeSeconds, config.MinimumTorrentAgeMinutes * 60L);
         state.Reason = eligible ? "Repair is pending or exhausted; torrent is kept." : "Automatic repair is disabled, excluded, or waiting for its age grace; torrent is kept.";

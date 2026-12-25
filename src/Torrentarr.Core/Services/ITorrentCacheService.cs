@@ -71,6 +71,8 @@ public interface ITorrentCacheService
     /// </summary>
     void MarkFileFiltered(string qBitInstanceName, string hash);
 
+    void InvalidateFileFiltering(string instanceId, string hash);
+
     /// <summary>
     /// Check whether a deferred allowlist cleanup is still inside its retry cooldown.
     /// </summary>

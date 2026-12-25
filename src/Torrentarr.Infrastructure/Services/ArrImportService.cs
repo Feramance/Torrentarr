@@ -95,7 +95,7 @@ public partial class ArrImportService : IArrImportService
             return new() { Message = $"Unknown Arr type: {arr.Type}" };
         // Legacy callers must resolve the same explicit client identity as the processor.
         var torrent = await TorrentClientLookup.FindAsync(_qbitManager, hash, null, _logger, cancellationToken);
-        if (torrent == null || ClientPathKey(torrent.ContentPath) != ClientPathKey(contentPath))
+        if (torrent == null || !ImportPathEquals(torrent.ContentPath, contentPath))
             return new() { Message = "Import requires one uniquely owned torrent and its current content path." };
         return await TriggerImportAsync(torrent, arr.Category, cancellationToken);
     }
@@ -120,8 +120,9 @@ public partial class ArrImportService : IArrImportService
             if (receipt != null && receipt.AddedOn != torrent.AddedOn) receipt = null;
             var type = arr.Type.ToLowerInvariant();
             if (receipt != null && !HasImportReceiptScope(receipt, torrent, section, arr)) return false;
-            if (receipt is { State: "confirmed", ClientEndpointBinding: null } && torrent.EndpointBinding != null)
-                return await TryBindLegacyConfirmedImportAsync(key, previous!, receipt, torrent, arr, historySince, cancellationToken);
+            if (receipt is { State: "confirmed" } && (receipt.ClientEndpointBinding == null && torrent.EndpointBinding != null
+                || receipt.LegacyPathRisk(torrent) || !receipt.NativePathKeys && EffectiveLegacyPathRisk(torrent, _config.GetTorrentClient(torrent.ClientInstanceId))))
+                return torrent.EndpointBinding != null && await TryBindLegacyConfirmedImportAsync(key, previous!, receipt, torrent, arr, historySince, cancellationToken);
             if (receipt != null && !string.Equals(receipt.ClientEndpointBinding, torrent.EndpointBinding, StringComparison.Ordinal))
                 return false;
             if (receipt == null && (string.IsNullOrWhiteSpace(torrent.ClientInstanceId)
@@ -149,7 +150,8 @@ public partial class ArrImportService : IArrImportService
                 await ObserveAsync("preflight", category, torrent, verificationStartedAt, true, cancellationToken);
                 return true;
             }
-            if (await ReadImportPayloadProofAsync(torrent, receipt, cancellationToken) != ImportPayloadProof.Matches
+            if (await ReadImportPayloadProofAsync(torrent, receipt, cancellationToken,
+                    requireNativeSpelling: matching.Any(item => IsPosixImportPath(item["data"]?["droppedPath"]?.Value<string>()))) != ImportPayloadProof.Matches
                 || !_config.IsOperationCurrent()) return false;
             if (receipt.State == "confirmed")
             {
@@ -186,6 +188,7 @@ public partial class ArrImportService : IArrImportService
                         || !await MappedImportEvidenceStillClearAsync(_config, _qbitManager, torrent, receipt, cancellationToken, mapping)))
                 return false;
             SetPlanState(receipt);
+            if (receipt.State == "confirmed") receipt.NativePathKeys = true;
             if (receipt.State != "confirmed" || !await StoreImportPlanAsync(key, receipt, previous, cancellationToken)) return false;
             await ObserveAsync("preflight", category, torrent, verificationStartedAt, true, cancellationToken);
             return true;
@@ -211,25 +214,21 @@ public partial class ArrImportService : IArrImportService
 
         var mapper = new PathMappingService();
         string? Mapped(string path) => QueuePayloadPath(mapper.Resolve(path, settings.Maintenance.PathMappings).LocalPath);
-        if (QueuePayloadPath(torrent.SavePath) is not { } save || _qbitManager.GetClient(torrent.ClientInstanceId) is not { } client)
+        if (!NativeClientPath.TryNormalize(torrent.SavePath, out _) || _qbitManager.GetClient(torrent.ClientInstanceId) is not { } client)
             return false;
+        var matcher = new FileFilterMatcher(arr.Torrent);
         var filters = _sharedFilters?.Capture(arr.Torrent);
         if (arr.Torrent.SharedFileFilters.Count > 0 && filters?.Available != true) return false;
         var files = await client.GetTorrentFilesAsync(torrent.Hash, ct);
         if (files.Count is 0 or > 10000) return false;
 
-        var windowsPaths = !save.StartsWith('/') || save.StartsWith("//", StringComparison.Ordinal);
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var selected = 0;
         foreach (var file in files)
         {
             ct.ThrowIfCancellationRequested();
-            if (!windowsPaths && file.Name.Contains('\\')) return false;
-            var name = windowsPaths ? file.Name.Replace('\\', '/') : file.Name;
-            if (name.Contains(':') || name.Split('/').Any(part => part is "" or "." or "..") || file.Priority < 0)
-                return false;
-            if (!IsSelectedImportMedia(file, name, arr.Torrent, type, filters)) continue;
-            var raw = save.TrimEnd('/') + "/" + name;
+            if (!TryImportFilePath(torrent, file.Name, out var name, out var raw) || file.Priority < 0) return false;
+            if (!IsSelectedImportMedia(file, name, matcher, type, filters)) continue;
             if (QueuePayloadPath(raw) is not { } owned || !owned.StartsWith(root + "/", StringComparison.Ordinal)
                 && owned != root || file.Progress != 1 || !seen.Add(owned))
                 return false;
@@ -281,8 +280,8 @@ public partial class ArrImportService : IArrImportService
             && current.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
             && current.EndpointBinding == expected.EndpointBinding && !current.IsAutomationExcluded()
             && expected.HasObservedCategory && current.HasObservedCategory && current.Category == expected.Category
-            && ClientPathKey(current.ContentPath) == ClientPathKey(expected.ContentPath)
-            && ClientPathKey(current.SavePath) == ClientPathKey(expected.SavePath);
+            && ImportPathEquals(current.ContentPath, expected.ContentPath)
+            && ImportPathEquals(current.SavePath, expected.SavePath);
     }
 
     private sealed record VerifiedImportMapping(string Host, string ClientEndpoint, JArray Mappings);
@@ -304,8 +303,11 @@ public partial class ArrImportService : IArrImportService
     {
         bool Owns(string path) => AttributeQueuePath(dropped,
             [new(torrent.ClientInstanceId, mapping.Host, path)], mapping.Mappings) == torrent.ClientInstanceId;
-        return Owns(file.OwnedPath) && !receipt.Files.Any(other => !ReferenceEquals(other, file)
-            && (ExternalImportSourceMatches(other, dropped) || Owns(other.OwnedPath)));
+        string? Source(ImportPlanFile candidate) => candidate.NativeOwnedPath
+            ?? (!NativeClientPath.IsWindows(candidate.OwnedPath) ? candidate.OwnedPath : null);
+        var source = Source(file);
+        return source != null && Owns(source) && !receipt.Files.Any(other => !ReferenceEquals(other, file)
+            && (ExternalImportSourceMatches(other, dropped) || Source(other) is not { } otherSource || Owns(otherSource)));
     }
 
     private static async Task<bool> MappedImportEvidenceStillClearAsync(TorrentarrConfig config, ITorrentClientRegistry? registry,
@@ -325,13 +327,20 @@ public partial class ArrImportService : IArrImportService
 
         using var client = ArrImportClient.Create(arr);
         if (await HasUnfinishedImportCommandAsync(client, torrent.Hash, ct)) return false;
-        var sourcePaths = receipt.Files.Select(file => file.OwnedPath).Append(torrent.ContentPath).ToArray();
+        var sourcePaths = receipt.Files.Select(file => file.NativeOwnedPath
+            ?? (!NativeClientPath.IsWindows(file.OwnedPath) ? file.OwnedPath : null)).Append(torrent.ContentPath).ToArray();
+        if (sourcePaths.Any(string.IsNullOrEmpty)) return false;
         // Queue rows can use the same Arr-side namespace as history. An anonymous
         // row at this payload cannot prove that the Arr has finished with it.
         bool MatchesMappedPayload(string? output) => sourcePaths.Any(path =>
-            AttributeQueuePath(output, [new(torrent.ClientInstanceId, mapping.Host, path)], mapping.Mappings) == torrent.ClientInstanceId);
-        return (await ReadOwnedImportQueueAsync(config, client, torrent, ct, MatchesMappedPayload)).Count == 0
-            && config.IsOperationCurrent();
+            AttributeQueuePath(output, [new(torrent.ClientInstanceId, mapping.Host, path!)], mapping.Mappings) == torrent.ClientInstanceId);
+        if ((await ReadOwnedImportQueueAsync(config, client, torrent, ct, MatchesMappedPayload)).Count != 0 || !config.IsOperationCurrent()) return false;
+        if (!RequiresNativeSpelling(torrent, config.GetTorrentClient(torrent.ClientInstanceId), mappedFiles.Select(file => file.MappedHistorySource?.DroppedPath)))
+            return true;
+        if (registry.GetClient(torrent.ClientInstanceId) is not { } nativeClient) return false;
+        var current = await nativeClient.GetTorrentAsync(torrent.Hash, ct);
+        return ImportSourceMatches(torrent, current, requireComplete: false) && SameNativeSpelling(torrent, current!)
+            && config.IsOperationCurrent() && ReferenceEquals(registry.GetClient(torrent.ClientInstanceId), nativeClient);
     }
 
     private async Task<bool> IsImportQueueClearAsync(ArrInstanceConfig arr, TorrentInfo torrent, CancellationToken ct)

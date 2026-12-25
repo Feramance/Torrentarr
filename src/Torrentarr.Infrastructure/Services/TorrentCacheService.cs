@@ -126,6 +126,16 @@ public class TorrentCacheService : ITorrentCacheService
         }
     }
 
+    public void InvalidateFileFiltering(string instanceId, string hash)
+    {
+        lock (_lock)
+        {
+            var key = FileStateKey(instanceId, hash);
+            _filePrioritiesAppliedHashes.Remove(key);
+            _fileFilteredHashes.Remove(key);
+        }
+    }
+
     public bool IsAllowlistRetryCoolingDown(string qBitInstanceName, string hash, TimeSpan cooldown)
     {
         lock (_lock)

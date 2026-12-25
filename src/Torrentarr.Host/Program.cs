@@ -1724,7 +1724,7 @@ class ProcessOrchestratorService : BackgroundService
     private readonly SemaphoreSlim _configurationChanged = new(0, 1);
     private long _automationRevision;
     private readonly Dictionary<string, (int? Failed, int? Recheck)> _specialCategoryCounts = new(StringComparer.OrdinalIgnoreCase);
-    private (string Failed, string Recheck) _specialCategoryTargets = ("", "");
+    private (string Failed, string Recheck, bool FailedConflict, bool RecheckConflict) _specialCategoryTargets = ("", "", false, false);
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
     public ProcessOrchestratorService(
@@ -1773,8 +1773,10 @@ class ProcessOrchestratorService : BackgroundService
     {
         var failedCategory = CategoryPathHelper.SpecialCategoryTarget(_config.Settings.FailedCategory);
         var recheckCategory = CategoryPathHelper.SpecialCategoryTarget(_config.Settings.RecheckCategory);
-        var failedTargetChanged = _specialCategoryTargets.Failed != failedCategory;
-        var recheckTargetChanged = _specialCategoryTargets.Recheck != recheckCategory;
+        var failedConflict = ConfigValidationHelper.IsConflictingSpecialCategory(_config, failedCategory);
+        var recheckConflict = ConfigValidationHelper.IsConflictingSpecialCategory(_config, recheckCategory);
+        var failedTargetChanged = _specialCategoryTargets.Failed != failedCategory || _specialCategoryTargets.FailedConflict != failedConflict;
+        var recheckTargetChanged = _specialCategoryTargets.Recheck != recheckCategory || _specialCategoryTargets.RecheckConflict != recheckConflict;
         if (!failedTargetChanged && !recheckTargetChanged) return;
         foreach (var id in _specialCategoryCounts.Keys.ToArray())
         {
@@ -1782,10 +1784,10 @@ class ProcessOrchestratorService : BackgroundService
             _specialCategoryCounts[id] = (failedTargetChanged ? null : old.Failed,
                 recheckTargetChanged ? null : old.Recheck);
         }
-        _specialCategoryTargets = (failedCategory, recheckCategory);
+        _specialCategoryTargets = (failedCategory, recheckCategory, failedConflict, recheckConflict);
 
         // Config changes take effect even if no torrent client is currently connected.
-        void Invalidate(string name, string target)
+        void Invalidate(string name, string target, bool conflict)
         {
             _stateManager.Update(name, state =>
             {
@@ -1794,11 +1796,11 @@ class ProcessOrchestratorService : BackgroundService
                 state.MonitoredCategoryCount = target.Length == 0 ? 0 : 1;
                 state.HandledLastPass = null;
                 state.ObservedAt = null;
-                state.ObservationError = target.Length == 0 ? null : "Waiting for a fresh observation of the configured category.";
+                state.ObservationError = conflict ? SpecialCategoryConflictMessage : target.Length == 0 ? null : "Waiting for a fresh observation of the configured category.";
             });
         }
-        if (failedTargetChanged) Invalidate("Failed", failedCategory);
-        if (recheckTargetChanged) Invalidate("Recheck", recheckCategory);
+        if (failedTargetChanged) Invalidate("Failed", failedCategory, failedConflict);
+        if (recheckTargetChanged) Invalidate("Recheck", recheckCategory, recheckConflict);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -1842,6 +1844,7 @@ class ProcessOrchestratorService : BackgroundService
                     Kind = "category",
                     Alive = false,
                     CategoryCount = _specialCategoryTargets.Recheck.Length == 0 ? 0 : null,
+                    ObservationError = _specialCategoryTargets.RecheckConflict ? SpecialCategoryConflictMessage : null,
                     MonitoredCategoryCount = _specialCategoryTargets.Recheck.Length == 0 ? 0 : 1
                 });
                 _stateManager.Initialize("Failed", new ArrProcessState
@@ -1851,6 +1854,7 @@ class ProcessOrchestratorService : BackgroundService
                     Kind = "category",
                     Alive = false,
                     CategoryCount = _specialCategoryTargets.Failed.Length == 0 ? 0 : null,
+                    ObservationError = _specialCategoryTargets.FailedConflict ? SpecialCategoryConflictMessage : null,
                     MonitoredCategoryCount = _specialCategoryTargets.Failed.Length == 0 ? 0 : 1
                 });
             }
@@ -1931,12 +1935,14 @@ class ProcessOrchestratorService : BackgroundService
         }
     }
 
+    private const string SpecialCategoryConflictMessage = "Configured category has conflicting processing roles; automatic actions are held.";
+
     private async Task ProcessSpecialCategoriesAsync(CancellationToken cancellationToken, IReadOnlySet<string> clientIds)
     {
         using var processing = ConfigMutationGuard.EnterProcessing();
         var configured = _config.GetAllTorrentClients();
         RefreshSpecialCategoryTargets();
-        var (failedCategory, recheckCategory) = _specialCategoryTargets;
+        var (failedCategory, recheckCategory, failedConflict, recheckConflict) = _specialCategoryTargets;
         var failedHandled = 0;
         var recheckHandled = 0;
         var complete = true;
@@ -1950,10 +1956,12 @@ class ProcessOrchestratorService : BackgroundService
                 var recoveryDb = recoveryScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
                 var allTorrents = await ReadObservedInventoryAsync(recoveryScope.ServiceProvider, instanceName, null,
                     () => client.GetTorrentsAsync(cancellationToken: cancellationToken), cancellationToken);
-                MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, recheckCategory, client);
-                var failedTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && CategoryPathHelper.MatchesSpecialCategory(t.Category, failedCategory)).ToList();
-                var recheckTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && CategoryPathHelper.MatchesSpecialCategory(t.Category, recheckCategory)).ToList();
-                _specialCategoryCounts[instanceName] = (failedTorrents.Count, recheckTorrents.Count);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!_config.IsOperationCurrent()) return;
+                if (!recheckConflict) MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, recheckCategory, client);
+                var failedTorrents = allTorrents.Where(t => !failedConflict && !t.IsAutomationExcluded() && CategoryPathHelper.MatchesSpecialCategory(t.Category, failedCategory)).ToList();
+                var recheckTorrents = allTorrents.Where(t => !recheckConflict && !t.IsAutomationExcluded() && CategoryPathHelper.MatchesSpecialCategory(t.Category, recheckCategory)).ToList();
+                _specialCategoryCounts[instanceName] = (failedConflict ? null : failedTorrents.Count, recheckConflict ? null : recheckTorrents.Count);
                 foreach (var torrent in failedTorrents)
                 {
                     // §2.13: Settings-level IgnoreTorrentsYoungerThan applies to failed/recheck
@@ -2014,8 +2022,8 @@ class ProcessOrchestratorService : BackgroundService
                     ? _specialCategoryCounts.Values.Sum(counts => counts.Failed.GetValueOrDefault()) : null;
             s.MonitoredCategoryCount = failedCategory.Length == 0 ? 0 : 1;
             s.Alive = true;
-            s.ObservationError = complete ? null : "Some clients could not be inspected; retaining the last completed pass.";
-            if (complete) { s.HandledLastPass = failedHandled; s.ObservedAt = DateTimeOffset.UtcNow; }
+            s.ObservationError = failedConflict ? SpecialCategoryConflictMessage : complete ? null : "Some clients could not be inspected; retaining the last completed pass.";
+            if (complete && !failedConflict) { s.HandledLastPass = failedHandled; s.ObservedAt = DateTimeOffset.UtcNow; }
         });
         _stateManager.Update("Recheck", s =>
         {
@@ -2025,8 +2033,8 @@ class ProcessOrchestratorService : BackgroundService
                     ? _specialCategoryCounts.Values.Sum(counts => counts.Recheck.GetValueOrDefault()) : null;
             s.MonitoredCategoryCount = recheckCategory.Length == 0 ? 0 : 1;
             s.Alive = true;
-            s.ObservationError = complete ? null : "Some clients could not be inspected; retaining the last completed pass.";
-            if (complete) { s.HandledLastPass = recheckHandled; s.ObservedAt = DateTimeOffset.UtcNow; }
+            s.ObservationError = recheckConflict ? SpecialCategoryConflictMessage : complete ? null : "Some clients could not be inspected; retaining the last completed pass.";
+            if (complete && !recheckConflict) { s.HandledLastPass = recheckHandled; s.ObservedAt = DateTimeOffset.UtcNow; }
         });
     }
 

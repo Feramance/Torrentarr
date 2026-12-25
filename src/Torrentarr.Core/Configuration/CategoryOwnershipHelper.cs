@@ -8,7 +8,10 @@ namespace Torrentarr.Core.Configuration;
 public static class CategoryOwnershipHelper
 {
     public static bool ArrOwnsTorrent(TorrentarrConfig config, ArrInstanceConfig arr, TorrentInfo torrent)
-        => ResolveOwningCategory(config, torrent.Category, torrent.ClientInstanceId) is { Length: > 0 } owner
+        => ArrOwnsCategory(config, arr, torrent.Category, torrent.ClientInstanceId);
+
+    public static bool ArrOwnsCategory(TorrentarrConfig config, ArrInstanceConfig arr, string? category, string clientId)
+        => ResolveOwningCategory(config, category, clientId) is { Length: > 0 } owner
             && string.Equals(CategoryPathHelper.NormalizeCategory(arr.Category), owner, StringComparison.Ordinal);
 
     /// <summary>All category keys with active torrent processing (Arr categories + qBit-only managed).</summary>
@@ -18,7 +21,7 @@ public static class CategoryOwnershipHelper
         foreach (var a in config.ArrInstances.Values)
         {
             var cat = CategoryPathHelper.NormalizeCategory(a.Category);
-            if (!string.IsNullOrEmpty(cat))
+            if (!string.IsNullOrEmpty(cat) && !ConfigValidationHelper.IsConflictingSpecialCategory(config, cat))
                 keys.Add(cat);
         }
 
@@ -27,8 +30,8 @@ public static class CategoryOwnershipHelper
 
         var failed = CategoryPathHelper.SpecialCategoryTarget(config.Settings.FailedCategory);
         var recheck = CategoryPathHelper.SpecialCategoryTarget(config.Settings.RecheckCategory);
-        if (!string.IsNullOrEmpty(failed)) keys.Add(failed);
-        if (!string.IsNullOrEmpty(recheck)) keys.Add(recheck);
+        if (!string.IsNullOrEmpty(failed) && !ConfigValidationHelper.IsConflictingSpecialCategory(config, failed)) keys.Add(failed);
+        if (!string.IsNullOrEmpty(recheck) && !ConfigValidationHelper.IsConflictingSpecialCategory(config, recheck)) keys.Add(recheck);
 
         return keys;
     }
@@ -47,7 +50,7 @@ public static class CategoryOwnershipHelper
             foreach (var raw in qbit.ManagedCategories)
             {
                 var norm = CategoryPathHelper.NormalizeCategory(raw);
-                if (string.IsNullOrEmpty(norm))
+                if (string.IsNullOrEmpty(norm) || ConfigValidationHelper.IsConflictingSpecialCategory(config, norm))
                     continue;
                 if (!arrCategories.Contains(norm))
                     result.Add(norm);
@@ -60,9 +63,11 @@ public static class CategoryOwnershipHelper
     /// <summary>Find Arr section name for a category owner key.</summary>
     public static string? FindArrSectionForCategory(TorrentarrConfig config, string ownerCategory)
     {
+        if (ConfigValidationHelper.IsConflictingSpecialCategory(config, ownerCategory)) return null;
         // A raw special category must not alias a different canonical Arr owner.
         if (IsSpecialCategory(config, ownerCategory) && ownerCategory != CategoryPathHelper.NormalizeCategory(ownerCategory)) return null;
-        if (HasCompetingArrOwners(config, CategoryPathHelper.NormalizeCategory(ownerCategory))) return null;
+        if (ConfigValidationHelper.IsConflictingSpecialCategory(config, CategoryPathHelper.NormalizeCategory(ownerCategory))
+            || HasCompetingArrOwners(config, CategoryPathHelper.NormalizeCategory(ownerCategory))) return null;
         foreach (var (name, arr) in config.ArrInstances)
         {
             if (CategoryPathHelper.CategoryEquals(arr.Category, ownerCategory))
@@ -140,7 +145,7 @@ public static class CategoryOwnershipHelper
         string? torrentCategory,
         string? qbitSection = null)
     {
-        if (string.IsNullOrWhiteSpace(torrentCategory))
+        if (string.IsNullOrWhiteSpace(torrentCategory) || ConfigValidationHelper.IsConflictingSpecialCategory(config, torrentCategory))
             return null;
 
         var managed = BuildManagedObjectKeys(config);

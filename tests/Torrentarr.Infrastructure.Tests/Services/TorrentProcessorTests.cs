@@ -334,6 +334,19 @@ public sealed class TorrentProcessorTests : IDisposable
             It.IsAny<CancellationToken>()), delay == 0 && !recovers && !freeSpaceOwned ? Times.Once() : Times.Never());
     }
 
+    [Theory]
+    [InlineData("movies", false)]
+    [InlineData("Movies", true)]
+    public void RegistrationCleanupExclusionUsesLiteralNativeCategory(string excluded, bool expected)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { ManagedCategories = ["movies"] };
+        config.TorrentClients["client"].Maintenance.ExcludedCategories = [excluded];
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Category = "movies" };
+
+        TorrentProcessor.IsUnregisteredCleanupScope(config, torrent).Should().Be(expected);
+    }
+
     [Fact]
     public void RegistrationCleanupDoesNotExpandTheAutomaticCategoryScope()
     {
@@ -2329,6 +2342,126 @@ public sealed class TorrentProcessorTests : IDisposable
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), Times.Once);
         import.Verify(s => s.TriggerImportAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), category, It.IsAny<CancellationToken>()), Times.Once);
         client.Verify(c => c.SetFilePriorityAsync(It.IsAny<string>(), It.IsAny<int[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ExcludedFileCleanup_PassesExactPosixBackslashPathToDeletion()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var directory = new DisposableDownloadDirectory();
+        var literal = Path.Combine(directory.Path, @"A\B");
+        var unrelated = Path.Combine(directory.Path, "A", "B");
+        Directory.CreateDirectory(literal);
+        Directory.CreateDirectory(unrelated);
+        var excluded = Path.Combine(literal, "sample.txt");
+        var alias = Path.Combine(unrelated, "sample.txt");
+        File.WriteAllText(excluded, "owned");
+        File.WriteAllText(alias, "other");
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "qBit",
+            Hash = "literal-posix",
+            Category = "movies",
+            SavePath = @"/downloads/A\B",
+            ContentPath = @"/downloads/A\B",
+            AddedOn = 1,
+            Progress = 1
+        };
+        var config = new TorrentarrConfig();
+        config.QBitInstances["qBit"] = new()
+        {
+            Maintenance = { PathMappings = [new() { ClientPath = "/downloads", LocalPath = directory.Path }] }
+        };
+        var arr = new ArrInstanceConfig { Torrent = { AutoDelete = true, FileExtensionAllowlist = [@"\.mkv$"] } };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(
+            [new() { Index = 0, Name = "movie.mkv", Priority = 1 }, new() { Index = 1, Name = "sample.txt", Priority = 0 }]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
+        var safeDeletion = new Mock<ISafeDeletionService>();
+        safeDeletion.Setup(s => s.DeleteOwnedFileAsync(torrent, It.Is<TorrentFileRecord>(f => f.Name == "sample.txt"), excluded, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => { File.Delete(excluded); return true; });
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(),
+            Mock.Of<IArrImportService>(), Mock.Of<ISeedingService>(), new ImportPathTracker(), safeDeletion: safeDeletion.Object);
+        var cleanup = typeof(TorrentProcessor).GetMethod("CompleteExcludedFileCleanupAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        (await (Task<bool>)cleanup.Invoke(processor, [client.Object, torrent, arr, CancellationToken.None])!).Should().BeTrue();
+        File.Exists(excluded).Should().BeFalse();
+        File.ReadAllText(alias).Should().Be("other");
+        safeDeletion.Verify(s => s.DeleteOwnedFileAsync(torrent, It.Is<TorrentFileRecord>(f => f.Name == "sample.txt"), alias, It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task ExcludedFileCleanup_HoldsAmbiguousPosixRelativeBackslashFilter()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var directory = new DisposableDownloadDirectory();
+        const string literalName = @"title\sample\movie.mkv";
+        var literal = Path.Combine(directory.Path, literalName);
+        var alias = Path.Combine(directory.Path, "title", "sample", "movie.mkv");
+        Directory.CreateDirectory(Path.GetDirectoryName(alias)!);
+        File.WriteAllText(literal, "owned");
+        File.WriteAllText(alias, "other");
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "qBit",
+            Hash = "literal-filter",
+            Category = "movies",
+            SavePath = "/downloads",
+            ContentPath = "/downloads",
+            AddedOn = 1,
+            Progress = 1
+        };
+        var config = new TorrentarrConfig();
+        config.QBitInstances["qBit"] = new()
+        {
+            Maintenance = { PathMappings = [new() { ClientPath = "/downloads", LocalPath = directory.Path }] }
+        };
+        // A literal POSIX filename is not a folder named "sample".
+        var arr = new ArrInstanceConfig { Torrent = { AutoDelete = true, FolderExclusionRegex = ["^sample$"] } };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(
+            [new() { Index = 0, Name = "allowed.mkv", Priority = 1 }, new() { Index = 1, Name = literalName, Priority = 0 }]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
+        var safeDeletion = new Mock<ISafeDeletionService>();
+        safeDeletion.Setup(s => s.DeleteOwnedFileAsync(torrent, It.IsAny<TorrentFileRecord>(), alias, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => { File.Delete(alias); return true; });
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(),
+            Mock.Of<IArrImportService>(), Mock.Of<ISeedingService>(), new ImportPathTracker(), safeDeletion: safeDeletion.Object);
+        var cleanup = typeof(TorrentProcessor).GetMethod("CompleteExcludedFileCleanupAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+
+        (await (Task<bool>)cleanup.Invoke(processor, [client.Object, torrent, arr, CancellationToken.None])!).Should().BeFalse();
+        File.ReadAllText(literal).Should().Be("owned");
+        File.ReadAllText(alias).Should().Be("other");
+        safeDeletion.Verify(s => s.DeleteOwnedFileAsync(It.IsAny<TorrentInfo>(), It.IsAny<TorrentFileRecord>(),
+            It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public void ResolveOwnedPathWithoutMapping_UsesNativePosixFileIdentity()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var directory = new DisposableDownloadDirectory();
+        var literal = Path.Combine(directory.Path, @"A\B", "movie.mkv");
+        var alias = Path.Combine(directory.Path, "A", "B", "movie.mkv");
+        Directory.CreateDirectory(Path.GetDirectoryName(literal)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(alias)!);
+        File.WriteAllText(literal, "owned");
+        File.WriteAllText(alias, "other");
+        var config = new TorrentarrConfig();
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, Mock.Of<ITorrentClientRegistry>(), _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(),
+            Mock.Of<IArrImportService>(), Mock.Of<ISeedingService>(), new ImportPathTracker());
+        var resolve = typeof(TorrentProcessor).GetMethod("ResolveOwnedLocalPath", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var torrent = new TorrentInfo { ClientInstanceId = "qBit", SavePath = directory.Path, ContentPath = directory.Path };
+
+        ((string)resolve.Invoke(processor, [torrent, @"A\B/movie.mkv"])!).Should().Be(literal);
+        torrent.ContentPath = Path.Combine(directory.Path, "A");
+        Action outside = () => _ = resolve.Invoke(processor, [torrent, "a/B/movie.mkv"]);
+        outside.Should().Throw<TargetInvocationException>().WithInnerException<InvalidOperationException>();
     }
 
     private sealed class DisposableDownloadDirectory : IDisposable

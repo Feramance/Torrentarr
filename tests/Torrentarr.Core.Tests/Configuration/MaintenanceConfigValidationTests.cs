@@ -32,4 +32,34 @@ public class MaintenanceConfigValidationTests
         MaintenanceConfigValidation.Validate(config).Should().Contain("duplicates");
     }
 
+    [Fact]
+    public void Mappings_KeepDistinctPosixCaseAndLiteralBackslashes()
+    {
+        var root = Path.GetTempPath();
+        var storage = new MaintenanceConfig
+        {
+            PathMappings =
+            [
+                new() { ClientPath = "/downloads/Movies", LocalPath = root },
+                new() { ClientPath = "/downloads/movies", LocalPath = root },
+                new() { ClientPath = @"/downloads/A\B", LocalPath = root },
+                new() { ClientPath = "/downloads/A/B", LocalPath = root }
+            ]
+        };
+        MaintenanceConfigValidation.Validate(storage).Should().BeNull();
+        StorageConfigurationValidation.Validate(new() { Maintenance = storage }).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("relative", false)]
+    [InlineData("/downloads/../other", false)]
+    [InlineData(@"/downloads/A\B", true)]
+    [InlineData(@"\\server\share\downloads", true)]
+    [InlineData("//server", false)]
+    public void CategoryMappings_RequireVerifiedNativeAbsolutePrefix(string path, bool valid)
+    {
+        var config = new MaintenanceConfig { CategoryMappings = [new() { ClientPath = path, Category = "seed" }] };
+        (MaintenanceConfigValidation.Validate(config) == null).Should().Be(valid);
+    }
+
 }

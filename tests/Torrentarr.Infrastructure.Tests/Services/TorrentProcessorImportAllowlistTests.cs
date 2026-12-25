@@ -557,6 +557,93 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
             It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [Theory]
+    [InlineData("extension-invalid", "FileExtensionAllowlist")]
+    [InlineData("extension-matched-before-invalid", "FileExtensionAllowlist")]
+    [InlineData("extension-timeout", "FileExtensionAllowlist")]
+    [InlineData("extension-matched-before-timeout", "FileExtensionAllowlist")]
+    [InlineData("extension-blank", "FileExtensionAllowlist")]
+    [InlineData("filename-invalid", "FileNameExclusionRegex")]
+    [InlineData("folder-invalid", "FolderExclusionRegex")]
+    [InlineData("filename-timeout", "FileNameExclusionRegex")]
+    [InlineData("folder-timeout", "FolderExclusionRegex")]
+    public async Task UnknownFileFilterCannotAuthorizePriorityOrTorrentRemoval(string scenario, string field)
+    {
+        var issues = new Mock<IOperationalIssueReporter>();
+        var deletion = new Mock<ISafeDeletionService>();
+        var config = Config(autoDelete: true);
+        var longExtension = "." + new string('a', 180) + "!";
+        var path = "Movie/movie.mkv";
+        switch (scenario)
+        {
+            case "extension-invalid": config.Torrent.FileExtensionAllowlist = ["[invalid"]; break;
+            case "extension-matched-before-invalid": config.Torrent.FileExtensionAllowlist = [".mkv", "[invalid"]; break;
+            case "extension-timeout": config.Torrent.FileExtensionAllowlist = [@"\.(a+)+$"]; path = "Movie/movie" + longExtension; break;
+            case "extension-matched-before-timeout": config.Torrent.FileExtensionAllowlist = [longExtension, @"\.(a+)+$"]; path = "Movie/movie" + longExtension; break;
+            case "extension-blank": config.Torrent.FileExtensionAllowlist = [" "]; break;
+            case "filename-invalid": config.Torrent.FileNameExclusionRegex = ["[invalid"]; break;
+            case "folder-invalid": config.Torrent.FolderExclusionRegex = ["[invalid"]; break;
+            case "filename-timeout": config.Torrent.FileNameExclusionRegex = [@"^(a+)+$"]; path = "Movie/" + new string('a', 180) + "!.mkv"; break;
+            case "folder-timeout": config.Torrent.FolderExclusionRegex = [@"^(a+)+$"]; path = "Movie/" + new string('a', 180) + "!/movie.mkv"; break;
+        }
+        var client = new FileClient([TorrentFile(0, path)]);
+        var torrent = Torrent("/downloads/Movie");
+        var processor = CreateProcessor(deletion: deletion.Object, issues: issues.Object);
+        var result = await ApplyAsync(processor, torrent, config, client, completed: true);
+        Ready(result).Should().BeFalse();
+        Deleted(result).Should().BeFalse();
+        client.PriorityCalls.Should().Be(0);
+        deletion.Verify(d => d.RemoveRejectedAllowlistTorrentAsync(It.IsAny<TorrentInfo>(),
+            It.IsAny<Func<CancellationToken, Task<bool?>>>(), It.IsAny<CancellationToken>()), Times.Never());
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "torrent.file-filter.inspection"
+            && r.Evidence!.Removal!.Blockers.Any(b => b.Code == "allowlist.pattern-unavailable" && b.Reason.Contains(field))
+            && !r.Impact.Contains("[invalid")), It.IsAny<CancellationToken>()), Times.Once());
+    }
+
+    [Fact]
+    public async Task UnknownPatternRevokesOnlyCachedFilterProofAndIssueClearsAfterFreshSuccess()
+    {
+        var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
+        var torrent = Torrent("/downloads/Movie");
+        cache.MarkFileFiltered(torrent.ClientInstanceId, torrent.Hash);
+        cache.MarkFilePrioritiesApplied(torrent.ClientInstanceId, torrent.Hash);
+        cache.SetName(torrent.ClientInstanceId, torrent.Hash, "original name");
+        cache.MarkFileFiltered("other-client", torrent.Hash);
+        var config = new TorrentarrConfig();
+        var arr = Config(false);
+        arr.Category = torrent.Category;
+        arr.Torrent.FileExtensionAllowlist = ["[invalid"];
+        config.ArrInstances["Radarr"] = arr;
+        var issues = new Mock<IOperationalIssueReporter>();
+        const string inspectionCode = "torrent.file-filter.inspection";
+        _db.OperationalIssues.Add(new()
+        {
+            Code = inspectionCode,
+            Category = "automation",
+            ClientInstance = torrent.ClientInstanceId,
+            SubjectType = "torrent",
+            SubjectId = torrent.Hash,
+            ArrInstance = "Radarr",
+            LastObserved = DateTime.UtcNow
+        });
+        await _db.SaveChangesAsync();
+        var processor = CreateProcessor(cache: cache, issues: issues.Object, config: config);
+        var client = new FileClient([TorrentFile(0, "Movie/movie.mkv")]);
+        var reconcile = typeof(TorrentProcessor).GetMethod("ReconcileRemovalWarningsAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        Ready(await ApplyAsync(processor, torrent, arr, client, completed: true)).Should().BeFalse();
+        await (Task)reconcile.Invoke(processor, [torrent, torrent.Category, CancellationToken.None])!;
+        cache.IsFileFiltered(torrent.ClientInstanceId, torrent.Hash).Should().BeFalse();
+        cache.AreFilePrioritiesApplied(torrent.ClientInstanceId, torrent.Hash).Should().BeFalse();
+        cache.GetName(torrent.ClientInstanceId, torrent.Hash).Should().Be("original name");
+        cache.IsFileFiltered("other-client", torrent.Hash).Should().BeTrue();
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == inspectionCode), It.IsAny<CancellationToken>()), Times.Never());
+
+        arr.Torrent.FileExtensionAllowlist = [".mkv"];
+        Ready(await ApplyAsync(processor, torrent, arr, client, completed: true)).Should().BeTrue();
+        await (Task)reconcile.Invoke(processor, [torrent, torrent.Category, CancellationToken.None])!;
+        issues.Verify(i => i.ResolveAsync(It.Is<OperationalIssueReport>(r => r.Code == inspectionCode), It.IsAny<CancellationToken>()), Times.Once());
+    }
+
     [Fact]
     public async Task UnavailableSharedFilter_ReportsActionableHoldWithoutTouchingPriorities()
     {
@@ -595,8 +682,10 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
             It.IsAny<Func<CancellationToken, Task<bool?>>>(), It.IsAny<CancellationToken>()), eligibleFileAppears ? Times.Never() : Times.Once());
     }
 
-    [Fact]
-    public void SingleFileResolution_DoesNotSelectSiblingWithQbitFileName()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SingleFileResolution_DoesNotSelectSiblingWithQbitFileName(bool mapped)
     {
         var root = Directory.CreateTempSubdirectory("torrentarr-single-");
         try
@@ -606,11 +695,22 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
             File.WriteAllText(content, "content");
             File.WriteAllText(sibling, "sibling");
             var torrent = Torrent(content);
-            var method = typeof(TorrentProcessor).GetMethod("ResolveTorrentOwnedPath", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var config = new TorrentarrConfig();
+            if (mapped)
+            {
+                torrent.SavePath = "/downloads";
+                torrent.ContentPath = "/downloads/actual-download.mkv";
+                config.TorrentClients[torrent.ClientInstanceId] = new()
+                {
+                    Maintenance = new() { PathMappings = [new() { ClientPath = "/downloads", LocalPath = root.FullName }] }
+                };
+            }
+            var processor = CreateProcessor(config: config);
+            var method = typeof(TorrentProcessor).GetMethod("ResolveOwnedLocalPath", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
-            var resolved = (string)method.Invoke(null, [torrent, "name-from-qbit.txt"])!;
-
-            resolved.Should().Be(Path.GetFullPath(content));
+            var resolveSibling = () => method.Invoke(processor, [torrent, "name-from-qbit.txt"]);
+            resolveSibling.Should().Throw<TargetInvocationException>().WithInnerException<InvalidOperationException>();
+            method.Invoke(processor, [torrent, "actual-download.mkv"]).Should().Be(Path.GetFullPath(content));
         }
         finally
         {

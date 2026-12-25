@@ -754,6 +754,8 @@ public class SeedingService : ISeedingService
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         if (cfg?.Disabled != false) Block("client.disabled", $"Client '{torrent.ClientInstanceId}' is {(cfg == null ? "not configured" : "disabled")}", "Enable/configure this client before requesting removal.");
         if (!_config.IsOperationCurrent()) Block("config.pending", $"Applied revision {_config.Revision}; accepted revision {_config.LatestRevision}", "Wait for configuration activation to complete.");
+        if (ConfigValidationHelper.IsConflictingSpecialCategory(_config, torrent.Category))
+            Block("config.special-category-conflict", "The torrent category has conflicting processing roles.", "Assign distinct native category names in Config and wait for a fresh scan.");
         if (torrent.AddedOn <= 0 || torrent.AddedOn > now) Block("torrent.added-on", $"Invalid AddedOn={torrent.AddedOn}; now={now}", "Refresh torrent metadata from the client.");
         if (!double.IsFinite(torrent.Ratio) || torrent.Ratio < 0)
             Block("torrent.invalid-evidence", $"Progress={torrent.Progress}, ratio={torrent.Ratio}, seedingTime={torrent.SeedingTime}s", "Refresh invalid client statistics; removal remains blocked until evidence is valid.");

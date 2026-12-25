@@ -664,12 +664,8 @@ public partial class ArrImportService
 
     private static string? QueuePayloadPath(string? path)
     {
-        if (string.IsNullOrEmpty(path)) return null;
-        var key = path.StartsWith('/') && !path.StartsWith("//", StringComparison.Ordinal)
-            ? path.TrimEnd('/') : ClientPathKey(path);
-        if (key.Length == 0 || !key.StartsWith('/') && !(key.Length > 2 && char.IsAsciiLetter(key[0]) && key[1..3] == ":/")
-            || key.Split('/').Any(part => part is "." or "..")) return null;
-        return key;
+        var key = ClientPathKey(path);
+        return key.Length == 0 || !key.StartsWith('/') && !(key.Length > 2 && char.IsAsciiLetter(key[0]) && key[1..3] == ":/") ? null : key;
     }
 
     // A successful Sonarr queue DELETE acknowledges one tracked download, not one episode row.

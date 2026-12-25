@@ -1,3 +1,5 @@
+using Torrentarr.Core.Services;
+
 namespace Torrentarr.Core.Configuration;
 
 public static class MaintenanceConfigValidation
@@ -24,8 +26,8 @@ public static class MaintenanceConfigValidation
             return "Maintenance collections must be lists, not null.";
         if (config.CategoryTransitions.Any(rule => rule == null || string.IsNullOrWhiteSpace(rule.From) || string.IsNullOrWhiteSpace(rule.To) || rule.DelayMinutes < 0))
             return "Category transitions require From, To, and a non-negative delay.";
-        if (config.CategoryMappings.Any(rule => rule == null || string.IsNullOrWhiteSpace(rule.ClientPath) || string.IsNullOrWhiteSpace(rule.Category)))
-            return "Category mappings require a save path and category.";
+        if (config.CategoryMappings.Any(rule => rule == null || !NativeClientPath.TryNormalize(rule.ClientPath, out _) || string.IsNullOrWhiteSpace(rule.Category)))
+            return "Category mappings require an absolute client save path without traversal and a category.";
         if (config.TrackerAssignments.Any(rule => rule == null || string.IsNullOrWhiteSpace(rule.TrackerContains) || rule.Tags == null))
             return "Tracker assignments require tracker matching text and a tags list.";
         if (config.Operations == null || config.ErrorRecovery == null) return "Maintenance operation policies and recovery must not be null.";
@@ -56,13 +58,11 @@ public static class MaintenanceConfigValidation
         foreach (var (mapping, index) in config.PathMappings.Select((value, index) => (value, index)))
         {
             if (mapping == null || mapping.ClientPath == null || mapping.LocalPath == null) return $"PathMappings[{index}] requires both paths.";
-            var prefix = mapping.ClientPath.Replace('\\', '/').TrimEnd('/');
-            var windows = prefix.StartsWith("//", StringComparison.Ordinal) || prefix.Length >= 2 && char.IsAsciiLetter(prefix[0]) && prefix[1] == ':';
-            if (!AbsoluteClientPath(mapping.ClientPath) || Traversal(mapping.ClientPath))
+            if (!NativeClientPath.TryNormalize(mapping.ClientPath, out var prefix))
                 return $"PathMappings[{index}].ClientPath must be absolute without traversal segments.";
-            if (!Path.IsPathFullyQualified(mapping.LocalPath) || Traversal(mapping.LocalPath))
+            if (!StorageConfigMigration.TryNormalizeLocalPath(mapping.LocalPath, out _))
                 return $"PathMappings[{index}].LocalPath must be absolute on the Torrentarr host without traversal segments.";
-            if (!roots.Add(windows ? prefix.ToUpperInvariant() : prefix))
+            if (!roots.Add(NativeClientPath.IsWindows(prefix) ? prefix.ToUpperInvariant() : prefix))
                 return $"PathMappings[{index}].ClientPath duplicates another mapping.";
         }
         return null;
@@ -84,10 +84,4 @@ public static class MaintenanceConfigValidation
         })).All(valid => valid);
     }
 
-    private static bool Traversal(string path) => path.Replace('\\', '/').Split('/').Any(part => part is "." or "..");
-    private static bool AbsoluteClientPath(string path)
-    {
-        var normalized = path.Replace('\\', '/');
-        return normalized.StartsWith('/') || normalized.Length >= 3 && char.IsAsciiLetter(normalized[0]) && normalized[1] == ':' && normalized[2] == '/';
-    }
 }

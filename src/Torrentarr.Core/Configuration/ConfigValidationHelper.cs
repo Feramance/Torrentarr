@@ -248,8 +248,31 @@ public static class ConfigValidationHelper
             ? "Use a relative list path below the Torrentarr data directory." : null;
     }
 
+    public static bool IsConflictingSpecialCategory(TorrentarrConfig config, string? observedCategory)
+    {
+        var failed = CategoryPathHelper.MatchesSpecialCategory(observedCategory, config.Settings.FailedCategory);
+        var recheck = CategoryPathHelper.MatchesSpecialCategory(observedCategory, config.Settings.RecheckCategory);
+        if (!failed && !recheck) return false;
+        return failed && recheck
+            || config.ArrInstances.Values.Any(arr => CategoryPathHelper.NormalizeCategory(arr.Category) == observedCategory)
+            || config.GetAllTorrentClients().Values.Any(client =>
+                client.ManagedCategories.Any(category => CategoryPathHelper.NormalizeCategory(category) == observedCategory));
+    }
+
+    public static string? SpecialCategoryCollisionError(TorrentarrConfig config)
+    {
+        if (CategoryPathHelper.MatchesSpecialCategory(config.Settings.FailedCategory, config.Settings.RecheckCategory))
+            return "FailedCategory and RecheckCategory must identify different native torrent categories.";
+        if (IsConflictingSpecialCategory(config, config.Settings.FailedCategory))
+            return "FailedCategory conflicts with an Arr or torrent client managed category.";
+        if (IsConflictingSpecialCategory(config, config.Settings.RecheckCategory))
+            return "RecheckCategory conflicts with an Arr or torrent client managed category.";
+        return null;
+    }
+
     public static (bool Ok, string? Error) ValidateAll(TorrentarrConfig config)
     {
+        if (SpecialCategoryCollisionError(config) is { } specialError) return (false, specialError);
         if (config.Settings.HistoryRetentionDays <= 0)
             return (false, "History retention must be a positive number of days.");
         var shared = config.Settings.SharedFileFilters;
@@ -265,8 +288,12 @@ public static class ConfigValidationHelper
             return (false, "Arr shared file filter references must name a configured list.");
 
         foreach (var (name, arr) in config.ArrInstances)
+        {
             if (arr.ArrErrorCodesToBlocklist == null || arr.ArrErrorCodesToBlocklist.Any(value => value == null))
                 return (false, $"Integration '{name}': Arr error codes to blocklist must contain only strings.");
+            try { _ = new FileFilterMatcher(arr.Torrent); }
+            catch (FileFilterMatcher.PatternException ex) { return (false, $"Integration '{name}': {ex.Message}"); }
+        }
         foreach (var (name, arr) in config.ArrInstances)
             if (FailedTorrentRouting.Validate(config, arr) is { } routeError)
                 return (false, $"Integration '{name}': {routeError}");

@@ -201,7 +201,7 @@ FileNameExclusionRegex = [
 **Type:** List of file extensions
 **Default:** Common video/subtitle extensions
 
-Only allow files with these extensions. Regex extension patterns such as `'\.r[0-9]{2}'` are also supported and match the complete extension. Empty list = allow all. Filtering and media validation use the same matcher.
+Only allow files with these extensions. Regex extension patterns such as `'\.r[0-9]{2}'` are also supported and match the complete extension. Empty list = allow all. Filtering and media validation use the same matcher. Invalid patterns are rejected when saving settings; a legacy invalid pattern or an evaluation timeout holds filtering and cleanup instead of treating media as excluded.
 
 **Default:**
 

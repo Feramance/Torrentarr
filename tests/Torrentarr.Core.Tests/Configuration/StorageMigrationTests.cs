@@ -388,6 +388,110 @@ public sealed class StorageMigrationTests : IDisposable
             .Should().Contain("duplicate");
     }
 
+
+    [Fact]
+    public void LocalContainmentAndMonitorValidationRespectNativePathIdentity()
+    {
+        var root = Path.GetTempPath();
+        var ordinary = Path.Combine(root, "A", "B");
+        StorageConfigMigration.Contains(ordinary, Path.Combine(ordinary, "file")).Should().BeTrue();
+        if (OperatingSystem.IsWindows())
+        {
+            StorageConfigMigration.Contains(ordinary.ToUpperInvariant(), ordinary.ToLowerInvariant()).Should().BeTrue();
+            StorageConfigMigration.Contains(@"\\server\share\", @"\\SERVER\SHARE").Should().BeTrue();
+            StorageConfigMigration.Validate(new() { FreeSpace = [new() { Path = @"\\server\share\" }, new() { Path = @"\\SERVER\SHARE" }] })
+                .Should().Contain("duplicate");
+            return;
+        }
+        var literal = Path.Combine(root, @"A\B");
+        StorageConfigMigration.Contains(ordinary, Path.Combine(literal, "file")).Should().BeFalse();
+        StorageConfigMigration.Contains(literal, Path.Combine(literal, "file")).Should().BeTrue();
+        StorageConfigMigration.Contains(Path.Combine(root, "Movies"), Path.Combine(root, "movies", "file")).Should().BeFalse();
+        StorageConfigMigration.Validate(new() { FreeSpace = [new() { Path = ordinary }, new() { Path = literal }] }).Should().BeNull();
+        // A backslash followed by two dots is just a name on POSIX, not traversal.
+        StorageConfigMigration.Validate(new() { FreeSpace = [new() { Path = Path.Combine(root, @"A\..") }] }).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(@"C:\Downloads\Movie", "c:/downloads/")]
+    [InlineData(@"\\server\share\Downloads\Movie", "//SERVER/SHARE/downloads")]
+    [InlineData("/downloads/Movie", "/downloads")]
+    public void LocalDownloadPathMapsVerifiedNativePrefix(string remote, string prefix)
+    {
+        var root = Path.GetTempPath();
+        var client = new TorrentClientInstanceConfig { DownloadPath = remote };
+        client.Maintenance.PathMappings = [new() { ClientPath = prefix, LocalPath = root }];
+        StorageConfigMigration.LocalDownloadPath(client).Should().Be(Path.Combine(root, "Movie"));
+    }
+
+    [Fact]
+    public void LocalDownloadPathSelectsExactPosixMappingInsteadOfSlashAlias()
+    {
+        var ordinary = Path.Combine(Path.GetTempPath(), "ordinary");
+        var literal = Path.Combine(Path.GetTempPath(), "literal");
+        var client = new TorrentClientInstanceConfig { DownloadPath = @"/downloads/A\B/Movie" };
+        client.Maintenance.PathMappings =
+        [
+            new() { ClientPath = "/downloads/A/B", LocalPath = ordinary },
+            new() { ClientPath = @"/downloads/A\B", LocalPath = literal }
+        ];
+        StorageConfigMigration.LocalDownloadPath(client).Should().Be(Path.Combine(literal, "Movie"));
+        client.Maintenance.PathMappings.RemoveAt(1);
+        StorageConfigMigration.LocalDownloadPath(client).Should().BeNull();
+        client.Maintenance.PathMappings = [new() { ClientPath = "/downloads", LocalPath = literal }];
+        StorageConfigMigration.LocalDownloadPath(client).Should().Be(OperatingSystem.IsWindows() ? null : Path.Combine(literal, @"A\B", "Movie"));
+    }
+
+    [Fact]
+    public void LegacyReverseMappingDoesNotGuessWhenOnlySlashAliasExists()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Path.GetTempPath();
+        var local = Path.Combine(root, @"A\B", "Movie");
+        var mapped = Path.Combine(root, "A", "B");
+        var config = Load($"""
+            [Settings]
+            CompletedDownloadFolder = '{local}'
+            FreeSpace = "10G"
+            [qBit]
+            Host = "localhost"
+            [[qBit.Maintenance.PathMappings]]
+            ClientPath = "/remote"
+            LocalPath = '{mapped}'
+            """);
+        var client = config.QBitInstances["qBit"];
+        client.DownloadPath.Should().BeNull();
+        client.FreeSpace.Single().Path.Should().Be(local);
+        client.FreeSpace.Single().Enabled.Should().BeFalse();
+        client.Migration.Notices.Should().Contain(StorageConfigMigration.DownloadPathNotice);
+        client.Migration.Notices.Should().Contain(notice => StorageConfigMigration.IsFreeSpaceNotice(notice));
+        new ConfigurationLoader(_file).Load().QBitInstances["qBit"].Migration.Notices.Should().Equal(client.Migration.Notices);
+    }
+
+    [Fact]
+    public void LegacyPosixReverseMappingPreservesLiteralBackslashAndRejectsWindowsAlias()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Path.GetTempPath();
+        var local = Path.Combine(root, @"A\B", "Movie");
+        foreach (var target in new[] { "/remote", "C:/remote" })
+        {
+            var config = Load($"""
+                [Settings]
+                CompletedDownloadFolder = '{local}'
+                FreeSpace = "10G"
+                [qBit]
+                Host = "localhost"
+                [[qBit.Maintenance.PathMappings]]
+                ClientPath = '{target}'
+                LocalPath = '{root}'
+                """);
+            var client = config.QBitInstances["qBit"];
+            client.DownloadPath.Should().Be(target == "/remote" ? @"/remote/A\B/Movie" : null);
+            client.FreeSpace.Single().Enabled.Should().Be(target == "/remote");
+        }
+    }
+
     public void Dispose()
     {
         File.Delete(_file); File.Delete(_file + ".bak");

@@ -154,6 +154,223 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     };
 
     [Theory]
+    [InlineData("unchanged", true)]
+    [InlineData("readded", false)]
+    [InlineData("ignored", false)]
+    [InlineData("path", false)]
+    [InlineData("windows-mapped-case", false)]
+    public async Task LegacyRescueRevalidatesExactTargetAfterDurableClaim(string change, bool allowed)
+    {
+        if (change == "windows-mapped-case" && OperatingSystem.IsWindows()) return;
+        if (change == "windows-mapped-case")
+        {
+            _torrent.SavePath = @"C:\downloads\Main";
+            _torrent.ContentPath = @"C:\downloads\Main\Movie";
+            _config.TorrentClients["fixture"].Maintenance.PathMappings[0].ClientPath = @"C:\downloads";
+            Directory.CreateDirectory(Path.Combine(_directory, "Main", "Movie"));
+            File.WriteAllText(Path.Combine(_directory, "Main", "Movie", "video.mkv"), "data");
+            _queue[0]!["outputPath"] = Path.Combine(_directory, "Main", "Movie");
+            _preview[0]!["path"] = Path.Combine(_directory, "Main", "Movie", "video.mkv");
+        }
+        var afterClaim = false;
+        _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            using var observer = OpenDb();
+            if (!HasPendingReceipt(observer)) return _torrent;
+            afterClaim = true;
+            var current = CopyRescueTorrent();
+            switch (change)
+            {
+                case "readded": current.AddedOn++; break;
+                case "ignored": current.Tags = "torrentarr-ignored"; break;
+                case "path": current.ContentPath = "/downloads/Other"; break;
+                case "windows-mapped-case":
+                    current.SavePath = @"C:\downloads\main";
+                    current.ContentPath = @"C:\downloads\main\Movie";
+                    break;
+            }
+            return current;
+        });
+
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        _commands.Count.Should().Be(allowed ? 1 : 0);
+        HasPendingReceipt(_db).Should().Be(allowed, "known-unsent claims are restored, accepted claims are preserved");
+        if (!allowed) afterClaim.Should().BeTrue("the direct target must be read after the durable claim");
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task NativePosixSavePathDoesNotAuthorizeItsSlashAlias(bool rescue, bool exact)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(Path.Combine(_directory, @"A\B", "Movie"));
+        Directory.CreateDirectory(Path.Combine(_directory, "A", "B", "Movie"));
+        File.WriteAllText(Path.Combine(_directory, @"A\B", "Movie", "video.mkv"), "real");
+        File.WriteAllText(Path.Combine(_directory, "A", "B", "Movie", "video.mkv"), "fake");
+        _torrent.SavePath = @"/downloads/A\B";
+        _torrent.ContentPath = @"/downloads/A\B/Movie";
+        _queue[0]!["outputPath"] = _torrent.ContentPath;
+        _preview = [Candidate(exact ? @"/downloads/A\B/Movie/video.mkv" : "/downloads/A/B/Movie/video.mkv", 10, 4)];
+        _preview[0]!["customFormatScore"] = 750;
+
+        if (rescue) await Service().TryRescueImportAsync(_torrent, "movies");
+        else await Service().TriggerImportAsync(_torrent, "movies");
+
+        _commands.Count.Should().Be(exact ? 1 : 0);
+        if (exact) _commands.Single()["files"]![0]!["path"]!.Value<string>().Should().Be(@"/downloads/A\B/Movie/video.mkv");
+        File.ReadAllText(Path.Combine(_directory, "A", "B", "Movie", "video.mkv")).Should().Be("fake");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NativePosixRelativeBackslashCannotAuthorizeSlashAlias(bool rescue)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        File.WriteAllText(Path.Combine(_directory, @"Movie\video.mkv"), "real");
+        _torrent.ContentPath = "/downloads";
+        _queue[0]!["outputPath"] = _torrent.ContentPath;
+        _files[0].Name = @"Movie\video.mkv";
+        _preview[0]!["customFormatScore"] = 750;
+
+        if (rescue) await Service().TryRescueImportAsync(_torrent, "movies");
+        else await Service().TriggerImportAsync(_torrent, "movies");
+
+        _commands.Should().BeEmpty();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task NativePosixLocalMappingDoesNotAuthorizeItsSlashAlias(bool rescue, bool exact)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var mapped = Path.Combine(_directory, @"A\B");
+        var alias = Path.Combine(_directory, "A", "B");
+        Directory.CreateDirectory(Path.Combine(mapped, "Movie"));
+        Directory.CreateDirectory(Path.Combine(alias, "Movie"));
+        File.WriteAllText(Path.Combine(mapped, "Movie", "video.mkv"), "real");
+        File.WriteAllText(Path.Combine(alias, "Movie", "video.mkv"), "fake");
+        _config.TorrentClients["fixture"].Maintenance.PathMappings[0].LocalPath = mapped;
+        _queue[0]!["outputPath"] = Path.Combine(mapped, "Movie");
+        var path = Path.Combine(exact ? mapped : alias, "Movie", "video.mkv");
+        _preview = [Candidate(path, 10, 4)];
+        _preview[0]!["customFormatScore"] = 750;
+
+        if (rescue) await Service().TryRescueImportAsync(_torrent, "movies");
+        else await Service().TriggerImportAsync(_torrent, "movies");
+
+        _commands.Count.Should().Be(exact ? 1 : 0);
+        if (exact) _commands.Single()["files"]![0]!["path"]!.Value<string>().Should().Be(path);
+    }
+
+    [Theory]
+    [InlineData("pending")]
+    [InlineData("confirmed")]
+    public async Task LegacyRescueWithRawScopeCanVerifyExactNativePathAndHistoryWithoutReplay(string stage)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(Path.Combine(_directory, @"A\B", "Movie"));
+        File.WriteAllText(Path.Combine(_directory, @"A\B", "Movie", "video.mkv"), "real");
+        _torrent.SavePath = @"/downloads/A\B";
+        _torrent.ContentPath = @"/downloads/A\B/Movie";
+        var receipt = new ImportRescueReceipt
+        {
+            AddedOn = _torrent.AddedOn,
+            Server = ArrActivityTracking.ServerKey(_config.ArrInstances["Radarr-Movies"]),
+            OwnerCategory = "MOVIES",
+            MovieId = 10,
+            SavePath = _torrent.SavePath,
+            ContentPath = _torrent.ContentPath,
+            Path = @"/downloads/A\B/Movie/video.mkv",
+            SubmittedAt = _clock.Now.AddMinutes(-20).ToUnixTimeSeconds(),
+            Stage = stage
+        };
+        MaintenancePersistence.Write(_db, ImportRescueReceipt.Key(_torrent), receipt);
+        PublishPositiveRescueHistory();
+        _history[0]!["data"]!["droppedPath"] = receipt.Path;
+
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
+        _commands.Should().BeEmpty();
+        var saved = MaintenancePersistence.Read<ImportRescueReceipt>(_db, ImportRescueReceipt.Key(_torrent));
+        saved.Stage.Should().Be("confirmed");
+        saved.NativePathKeys.Should().BeTrue();
+        ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.OrdinaryRetirement).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("pending")]
+    [InlineData("confirmed")]
+    public async Task LegacyRescueWithAmbiguousRawScopeCannotConfirmOrExpireFromAliasedHistory(string stage)
+    {
+        if (OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(Path.Combine(_directory, @"A\B", "Movie"));
+        File.WriteAllText(Path.Combine(_directory, @"A\B", "Movie", "video.mkv"), "real");
+        _torrent.SavePath = @"/downloads/A\B";
+        _torrent.ContentPath = @"/downloads/A\B/Movie";
+        var receipt = new ImportRescueReceipt
+        {
+            AddedOn = _torrent.AddedOn,
+            Server = ArrActivityTracking.ServerKey(_config.ArrInstances["Radarr-Movies"]),
+            OwnerCategory = "MOVIES",
+            MovieId = 10,
+            SavePath = _torrent.SavePath,
+            ContentPath = _torrent.ContentPath,
+            Path = "/downloads/A/B/Movie/video.mkv",
+            SubmittedAt = _clock.Now.AddMinutes(-20).ToUnixTimeSeconds(),
+            Stage = stage
+        };
+        MaintenancePersistence.Write(_db, ImportRescueReceipt.Key(_torrent), receipt);
+        PublishPositiveRescueHistory();
+        _history[0]!["data"]!["droppedPath"] = receipt.Path;
+
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        _commands.Should().BeEmpty();
+        MaintenancePersistence.Read<ImportRescueReceipt>(_db, ImportRescueReceipt.Key(_torrent)).Stage.Should().Be(stage);
+        ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.OrdinaryRetirement).Should().BeTrue();
+    }
+
+    [Fact]
+    public void NativeImportKeysDistinguishPosixLiteralAndPreserveWindowsCaseSemantics()
+    {
+        ArrImportService.ClientPathKey(@"/downloads/A\B/video.mkv").Should().Be(@"/downloads/A\B/video.mkv");
+        ArrImportService.ClientPathKey(@"/downloads/A\B/video.mkv").Should().NotBe(ArrImportService.ClientPathKey("/downloads/A/B/video.mkv"));
+        ArrImportService.ClientPathKey(@"c:\Downloads\Movie.mkv").Should().Be(ArrImportService.ClientPathKey("C:/downloads/movie.mkv"));
+    }
+
+    [Fact]
+    public void LegacyRejectionAndRescueCannotTreatSlashAliasAsCurrentNativeScope()
+    {
+        _torrent.SavePath = @"/downloads/A\B";
+        _torrent.ContentPath = @"/downloads/A\B/Movie";
+        _torrent.EndpointBinding = new string('a', 64);
+        var plan = new ImportPlanReceipt
+        {
+            Hash = _torrent.Hash,
+            Client = _torrent.ClientInstanceId,
+            ClientEndpointBinding = _torrent.EndpointBinding,
+            AddedOn = _torrent.AddedOn,
+            SavePath = "/downloads/A/B",
+            ContentPath = "/downloads/A/B/Movie",
+            QueueRejectionReconciled = true,
+            Files = [new() { State = "blocked" }]
+        };
+        plan.IsReconciledQueueRejection(_torrent).Should().BeFalse();
+        new ImportRescueReceipt
+        {
+            AddedOn = _torrent.AddedOn,
+            ClientEndpointBinding = _torrent.EndpointBinding,
+            SavePath = plan.SavePath,
+            ContentPath = plan.ContentPath
+        }.MatchesTorrentScope(_torrent).Should().BeFalse();
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task MovieSync_UsesExactInstalledFileAndClearsScoreOnReplacement(bool batchUnsupported)
@@ -542,6 +759,18 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
 
         _commands.Should().BeEmpty();
         result.Message.Should().Contain("eligibility changed");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MalformedLegacyFilterKeepsRescuePendingInsteadOfDispatchOrNotApplicable(bool extension)
+    {
+        var policy = _config.ArrInstances["Radarr-Movies"].Torrent;
+        if (extension) policy.FileExtensionAllowlist = ["[invalid"];
+        else policy.FileNameExclusionRegex = ["[invalid"];
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        _commands.Should().BeEmpty();
     }
 
     [Fact]

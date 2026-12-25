@@ -27,6 +27,7 @@ public static class SharedFileFilterEndpoints
                     var options = arr.Torrent.CaseSensitiveMatches ? RegexOptions.None : RegexOptions.IgnoreCase;
                     reason = FileFilterMatcher.LocalReason(path, arr.Torrent, options) ?? view.Match(path);
                 }
+                catch (FileFilterMatcher.PatternException ex) { return Results.BadRequest(new { error = ex.Message }); }
                 catch (RegexMatchTimeoutException) { return Results.BadRequest(new { error = "Pattern evaluation exceeded its time limit." }); }
             }
 

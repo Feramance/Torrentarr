@@ -457,8 +457,8 @@ public static class InstanceRenamePersistence
                             foreach (var field in new[] { "Source", "Destination", "StorageRoot" })
                             {
                                 var path = data[field]?.Value<string>();
-                                if (path != null && StorageConfigMigration.Contains(directory.Source, path))
-                                    data[field] = directory.Destination + path[directory.Source.Length..];
+                                if (path != null && StorageConfigMigration.TryLocalRelativePath(directory.Source, path, out var relative))
+                                    data[field] = Path.Combine(directory.Destination, relative);
                             }
                         if (key.Contains("|recycle:", StringComparison.Ordinal))
                         {

@@ -135,9 +135,16 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                             foreach (var file in files)
                             {
                                 // Adapter names are relative to SavePath, including the top directory for multi-file torrents.
-                                var fileName = file.Name.Replace('\\', '/');
-                                var clientPath = torrent.SavePath.Replace('\\', '/').TrimEnd('/') + "/" + fileName;
-                                var invalidName = fileName.StartsWith('/') || fileName.Length > 1 && fileName[1] == ':';
+                                var invalidName = !NativeClientPath.TryJoin(torrent.SavePath, file.Name, out var clientPath);
+                                if (invalidName)
+                                {
+                                    item.LocalFilesComplete = item.RecycleFilesComplete = false;
+                                    if (ownership && !local)
+                                    {
+                                        item.FilesComplete = false;
+                                        Issue("unsafe-path", LocalError("unsafe-path"), torrent);
+                                    }
+                                }
                                 var mapping = local && !invalidName ? paths.Resolve(clientPath, cfg.Maintenance.PathMappings) : null;
                                 var localPath = mapping?.LocalPath;
                                 var expectedLocalPath = localPath;
@@ -254,9 +261,8 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
             {
                 var hash = item.Torrent.Hash.ToLowerInvariant();
                 var hashes = hash.Length > 40 ? new[] { hash, hash[..40] } : new[] { hash };
-                references = references.Concat(hashes.Select(h => paths.MapToLocal(
-                    item.Torrent.SavePath.TrimEnd('/', '\\') + "/." + h + ".parts",
-                    configured[item.Torrent.ClientInstanceId].Maintenance.PathMappings)));
+                references = references.Concat(hashes.Select(h => NativeClientPath.TryJoin(item.Torrent.SavePath, "." + h + ".parts", out var clientPath)
+                    ? paths.MapToLocal(clientPath, configured[item.Torrent.ClientInstanceId].Maintenance.PathMappings) : null));
             }
             foreach (var path in references.OfType<string>().Distinct())
             {

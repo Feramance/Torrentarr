@@ -33,7 +33,7 @@ public sealed class PathMappingServiceTests
     [InlineData("/movie.mkv", "/", "movie.mkv")]
     [InlineData("C:/movie.mkv", "C:/", "movie.mkv")]
     [InlineData(@"C:\Downloads\Movie\file.mkv", "c:/downloads", "Movie/file.mkv")]
-    [InlineData(@"/downloads\Movie/file.mkv", "/downloads", "Movie/file.mkv")]
+    [InlineData(@"\\Server\Share\Movie\file.mkv", "//server/share", "Movie/file.mkv")]
     public void Mapping_NormalizesSeparatorsAndPreservesRoots(string client, string prefix, string relative)
     {
         var root = TestPaths.TempPath;
@@ -42,10 +42,34 @@ public sealed class PathMappingServiceTests
         mapped.LocalPath.Should().Be(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar)));
     }
 
+    [Fact]
+    public void Mapping_DoesNotAliasPosixBackslashToSlash()
+    {
+        var root = TestPaths.TempPath;
+        var paths = new PathMappingService();
+        var literal = Path.Combine(root, "literal");
+        var nested = Path.Combine(root, "nested");
+        var mappings = new List<PathMappingConfig>
+        {
+            new() { ClientPath = @"/downloads/A\B", LocalPath = literal },
+            new() { ClientPath = "/downloads/A/B", LocalPath = nested }
+        };
+        paths.Resolve(@"/downloads/A\B/x.mkv", mappings).LocalPath.Should().Be(Path.Combine(literal, "x.mkv"));
+        paths.Resolve("/downloads/A/B/x.mkv", mappings).LocalPath.Should().Be(Path.Combine(nested, "x.mkv"));
+        paths.Resolve(@"/downloads\A/file.mkv", [new() { ClientPath = "/downloads", LocalPath = root }])
+            .Code.Should().Be("unmatched-prefix");
+        var broad = paths.Resolve(@"/downloads/A\B/x.mkv", [new() { ClientPath = "/downloads", LocalPath = root }]);
+        if (OperatingSystem.IsWindows())
+            broad.Code.Should().Be("unsafe-path");
+        else
+            broad.LocalPath.Should().Be(Path.Combine(root, @"A\B", "x.mkv"));
+    }
+
     [Theory]
     [InlineData("/downloads-other/file.mkv", "unmatched-prefix")]
     [InlineData("/downloads/../file.mkv", "unsafe-path")]
     [InlineData("relative/file.mkv", "unsafe-path")]
+    [InlineData(@"//server\share/file.mkv", "unsafe-path")]
     public void Mapping_ExplainsRejectedPaths(string client, string code)
     {
         var result = new PathMappingService().Resolve(client, [new() { ClientPath = "/downloads", LocalPath = TestPaths.TempPath }]);

@@ -1,5 +1,7 @@
+using Moq;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
@@ -37,6 +39,61 @@ public sealed class SearchPacingTests
         var snapshot = new SearchPacingObservation(count, null);
         Assert.Equal(hold, snapshot.DownloadHold(2) != null);
         Assert.Null(snapshot.DownloadHold(0));
+    }
+
+    [Theory]
+    [InlineData("FAILED /Child", "FAILED/Child", "downloading", false)]
+    [InlineData("FAILED /Child", "FAILED/Child", "unknown", false)]
+    [InlineData("RECHECK /Child", "RECHECK/Child", "downloading", true)]
+    [InlineData("failed /Child", "FAILED/Child", "downloading", false)]
+    public async Task RawSpecialCategoryCannotConsumeAnUnrelatedArrDownloadCeiling(
+        string special, string arrCategory, string specialState, bool recheck)
+    {
+        var config = new TorrentarrConfig();
+        if (recheck) config.Settings.RecheckCategory = special;
+        else config.Settings.FailedCategory = special;
+        const string queriedClient = "fixture-client";
+        config.TorrentClients[queriedClient] = new() { Host = "fixture", MatchSubcategories = true };
+        var arr = new ArrInstanceConfig { Category = arrCategory };
+        arr.Search.ActiveDownloadCeiling = 3;
+        config.ArrInstances["Arr"] = arr;
+        var torrents = new List<TorrentInfo>
+        {
+            new() { Category = arrCategory, Hash = "exact", State = "downloading" },
+            // DTOs deliberately lack an instance stamp; the queried client supplies ownership.
+            new() { Category = arrCategory + "/child", Hash = "prefix", State = "stalledDL" },
+            new() { Category = special, Hash = "special", State = specialState },
+            new() { Category = arrCategory.ToLowerInvariant(), Hash = "case-only", State = "downloading" }
+        };
+        Assert.Equal(special, CategoryOwnershipHelper.ResolveOwningCategory(config, special, queriedClient));
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync(torrents);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient(queriedClient)).Returns(client.Object);
+        var observation = await SearchPacing.ObserveAsync(config, arr, registry.Object, TimeProvider.System, CancellationToken.None);
+        Assert.Equal(2, observation.ActiveDownloads);
+        Assert.Null(observation.DownloadHold(arr.Search.ActiveDownloadCeiling));
+        Assert.NotNull(observation.DownloadHold(2));
+        client.Verify(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>()), Times.Once());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" / ")]
+    public async Task EmptyCanonicalArrCategoryCannotEstablishDownloadCapacity(string category)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["fixture"] = new() { Host = "fixture" };
+        var arr = new ArrInstanceConfig { Category = category };
+        arr.Search.ActiveDownloadCeiling = 2;
+        config.ArrInstances["Arr"] = arr;
+        var torrents = new[] { new TorrentInfo { Category = "unmanaged", Hash = "foreign", State = "downloading" } };
+        Assert.Null(SearchPacing.CountActive(config, arr, "fixture", torrents));
+        var registry = new Mock<ITorrentClientRegistry>();
+        var observation = await SearchPacing.ObserveAsync(config, arr, registry.Object, TimeProvider.System, CancellationToken.None);
+        Assert.Null(observation.ActiveDownloads);
+        Assert.Equal("Active-download evidence unavailable", observation.DownloadHold(arr.Search.ActiveDownloadCeiling));
+        registry.Verify(r => r.GetClient(It.IsAny<string>()), Times.Never());
     }
 
     [Fact]

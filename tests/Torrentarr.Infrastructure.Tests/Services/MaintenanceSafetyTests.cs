@@ -552,6 +552,28 @@ public sealed class MaintenanceSafetyTests : IDisposable
     private TorrentClientInstanceConfig ClientConfig => _config.TorrentClients["one"];
 
     [Fact]
+    public async Task ConflictingSpecialCategory_HoldsRemovalAndMaintenanceEvenWithPermissivePolicy()
+    {
+        var torrent = AddTorrent();
+        _config.Settings.FailedCategory = torrent.Category;
+        _config.Settings.RecheckCategory = torrent.Category;
+        ClientConfig.Maintenance.Scope = "all";
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = false, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        _client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+
+        MaintenanceCoordinator.IsCategoryAndTagInScope(torrent, ClientConfig, _config).Should().BeFalse();
+        (await MaintenanceRecovery.RequestExplicitAsync(_db, _config, _registry.Object, _client.Object, torrent, default)).Should().BeFalse();
+        (await _seeding.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit)).Blockers.Should()
+            .Contain(b => b.Code == "config.special-category-conflict");
+        var result = await _deletion.RemoveObservedTorrentAsync(torrent, TorrentRemovalIntent.SeedingLimit);
+        result.Success.Should().BeFalse();
+        result.Error.Should().Contain("config.special-category-conflict");
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
     public async Task PendingImportRescue_BlocksNativeRemovalEvenAfterThePolicyIsDisabled()
     {
         var torrent = AddTorrent();
@@ -1122,6 +1144,39 @@ public sealed class MaintenanceSafetyTests : IDisposable
         plan.Actions.Should().OnlyContain(action => !action.Destructive);
         if (expected == 1) plan.Actions.Single().Reason.Should().Contain("fixture coverage");
         if (linked == null) plan.Diagnostics.Should().Contain(diagnostic => diagnostic.Message.Contains("fixture coverage"));
+    }
+
+    [Theory]
+    [InlineData("Movies", false)]
+    [InlineData("movies", true)]
+    public async Task RootHardlinkAudit_UsesLiteralNativeCategorySelection(string category, bool expected)
+    {
+        var torrent = AddTorrent(); torrent.Tags = "noHL"; torrent.Category = category;
+        ClientConfig.Maintenance.Scope = "all";
+        ClientConfig.Maintenance.Hardlinks = new()
+        {
+            Enabled = true,
+            CountLinksInsideRoot = true,
+            RemoveClearedTag = true,
+            LibraryRoots = [_root],
+            Categories = ["movies"]
+        };
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "tag:NOHL"),
+            new TagOwnership { Owned = true, AddedOn = torrent.AddedOn });
+        var inspector = new Mock<IHardlinkInspector>();
+        inspector.Setup(service => service.InspectLibraryRootsAsync(It.IsAny<IReadOnlyList<string>>(),
+            It.IsAny<IReadOnlyList<string>>(), It.IsAny<IReadOnlyList<string>>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IReadOnlyList<string> paths, IReadOnlyList<string> roots, IReadOnlyList<string> ignored,
+                int budget, CancellationToken ct) => new HardlinkRootInspection(paths.ToDictionary(path => path, _ => (bool?)true), "fixture coverage", 1));
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
+            inspector.Object, _deletion, NullLogger<MaintenanceCoordinator>.Instance, _services.GetRequiredService<IServiceScopeFactory>());
+        _client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .Callback(() => torrent.Tags = "").ReturnsAsync(true);
+
+        var plan = await maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.HardlinkAudit] });
+        plan.Actions.Should().HaveCount(expected ? 1 : 0);
+        if (expected) (await maintenance.ApplyOnceAsync(plan.PlanId)).Applied.Should().Be(1);
+        _client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
     }
 
     [Fact]
@@ -8200,6 +8255,98 @@ public sealed class MaintenanceSafetyTests : IDisposable
             supported ? Times.Once() : Times.Never());
     }
 
+    [Theory]
+    [InlineData("transition", "movies", "/downloads", false)]
+    [InlineData("transition", "Movies", "/downloads", true)]
+    [InlineData("mapping", "Movies", "/data/movies", false)]
+    [InlineData("mapping", "Movies", "/data/Movies/sub", true)]
+    [InlineData("mapping", "Movies", "c:/data/movies/sub", true)]
+    [InlineData("tracker", "Movies", "/downloads", true)]
+    public async Task CategoryReconcilePreservesNativeCaseAndPathIdentity(string rule, string category, string path, bool expected)
+    {
+        var torrent = AddTorrent(); torrent.Category = category; torrent.SavePath = path; torrent.CompletionOn = 1;
+        ClientConfig.Maintenance.Scope = "all";
+        ClientConfig.Maintenance.Operations[nameof(MaintenanceOperation.CategoryReconcile)] = new() { Enabled = true, ExecutionMode = "manual" };
+        if (rule == "transition")
+            ClientConfig.Maintenance.CategoryTransitions = [new() { From = "Movies", To = "movies" }];
+        else if (rule == "mapping")
+            ClientConfig.Maintenance.CategoryMappings = [new() { ClientPath = path.StartsWith("c:") ? "C:/Data/Movies" : "/data/Movies", Category = "movies" }];
+        else
+        {
+            ClientConfig.Maintenance.TrackerAssignments = [new() { TrackerContains = "TRACKER.example", Category = "movies" }];
+            _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://tracker.example/announce" }]);
+        }
+        _client.Setup(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "movies", It.IsAny<CancellationToken>()))
+            .Callback(() => torrent.Category = "movies").ReturnsAsync(true);
+
+        var plan = await Preview(MaintenanceOperation.CategoryReconcile);
+        plan.Actions.Should().HaveCount(expected ? 1 : 0);
+        if (expected) (await Apply(plan)).Applied.Should().Be(1);
+        _client.Verify(c => c.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData("/data/Movies", "/data/movies/sub", false)]
+    [InlineData("/data/Movies", "/data/Movies/sub", true)]
+    [InlineData("/data/Movies", @"/data/Movies\sub", false)]
+    [InlineData(@"/data/Movies\sub", @"/data/Movies\sub/season", true)]
+    [InlineData(@"C:\Data\Movies", "c:/data/movies/sub", true)]
+    [InlineData(@"\\Server\Share\Movies", "//server/share/movies/sub", true)]
+    public async Task CategoryMappingUsesNativePathBoundaryBeforeChoosingTarget(string prefix, string path, bool expected)
+    {
+        var torrent = AddTorrent(); torrent.SavePath = path;
+        ClientConfig.Maintenance.Scope = "all";
+        ClientConfig.Maintenance.Operations[nameof(MaintenanceOperation.CategoryReconcile)] = new() { Enabled = true, ExecutionMode = "manual" };
+        ClientConfig.Maintenance.CategoryMappings = [new() { ClientPath = prefix, Category = "seed" }];
+        _client.Setup(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "seed", It.IsAny<CancellationToken>()))
+            .Callback(() => torrent.Category = "seed").ReturnsAsync(true);
+
+        var plan = await Preview(MaintenanceOperation.CategoryReconcile);
+        plan.Actions.Should().HaveCount(expected ? 1 : 0);
+        if (expected) (await Apply(plan)).Applied.Should().Be(1);
+        _client.Verify(c => c.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData(true, false, "Movies/Manual", false)]
+    [InlineData(false, true, "Movies/Manual", true)]
+    [InlineData(false, false, "Movies/Manual", true)]
+    public async Task ManagedMaintenanceUsesActualArrOwnerPrefixPolicy(bool clientPrefix, bool arrPrefix, string category, bool expected)
+    {
+        var torrent = AddTorrent(); torrent.Category = category;
+        ClientConfig.ManagedCategories = [];
+        ClientConfig.MatchSubcategories = clientPrefix;
+        _config.ArrInstances["radarr-parent"] = new() { Category = "Movies", MatchSubcategories = arrPrefix };
+        if (!clientPrefix && !arrPrefix)
+            _config.ArrInstances["radarr-child"] = new() { Category = "Movies/Manual", MatchSubcategories = false };
+        ClientConfig.Maintenance.Scope = "managed";
+        ClientConfig.Maintenance.Operations[nameof(MaintenanceOperation.CategoryReconcile)] = new() { Enabled = true, ExecutionMode = "manual" };
+        ClientConfig.Maintenance.CategoryMappings = [new() { ClientPath = "/downloads", Category = "seed" }];
+        _client.Setup(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "seed", It.IsAny<CancellationToken>()))
+            .Callback(() => torrent.Category = "seed").ReturnsAsync(true);
+
+        var plan = await Preview(MaintenanceOperation.CategoryReconcile);
+        plan.Actions.Should().HaveCount(expected ? 1 : 0);
+        if (expected) (await Apply(plan)).Applied.Should().Be(1);
+        _client.Verify(c => c.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData("Movies", false)]
+    [InlineData("movies", true)]
+    public async Task RecoveryHonorsLiteralCaseDistinctCategoryInclusionAndExclusion(string category, bool expected)
+    {
+        var torrent = AddTorrent(); torrent.Category = category; torrent.State = "missingFiles";
+        ClientConfig.Maintenance.Scope = "all";
+        ClientConfig.Maintenance.ExcludedCategories = ["Movies"];
+        var recovery = new RecoveryConfig { Enabled = true, MinimumTorrentAgeMinutes = 0, IncludedCategories = ["movies"], ExcludedCategories = ["Movies"] };
+        ClientConfig.Maintenance.ErrorRecovery = recovery;
+        _client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+
+        (await MaintenanceRecovery.ProcessAsync(_db, _config, _registry.Object, _client.Object, torrent, recovery, 0, true, default)).Should().Be(expected);
+        _client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
+    }
+
     [Fact]
     public async Task CategoryReconcileUsesTrackerAssignmentsForPreviewAndApply()
     {
@@ -8517,6 +8664,82 @@ public sealed class MaintenanceSafetyTests : IDisposable
         (await _deletion.DeleteOwnedFileAsync(torrent, _files[torrent.Hash][0], path)).Should().Be(allowed);
         File.Exists(Path.Combine(_root, "movie.mkv")).Should().Be(!allowed);
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task OwnedFileCleanup_NeverUnlinksUnrelatedSlashAliasOfPosixBackslashPath()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var torrent = AddTorrent();
+        ConfigureOwnedFileExclusion();
+        var literal = Path.Combine(_root, @"A\B", "movie.mkv");
+        var unrelated = Path.Combine(_root, "A", "B", "movie.mkv");
+        Directory.CreateDirectory(Path.GetDirectoryName(literal)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(unrelated)!);
+        File.Move(Path.Combine(_root, "movie.mkv"), literal);
+        File.WriteAllText(unrelated, "fake");
+        torrent.SavePath = @"/downloads/A\B";
+        torrent.ContentPath = @"/downloads/A\B/movie.mkv";
+
+        (await _deletion.DeleteOwnedFileAsync(torrent, _files[torrent.Hash][0], unrelated)).Should().BeFalse();
+        File.ReadAllText(unrelated).Should().Be("fake");
+        File.ReadAllText(literal).Should().Be("data");
+        var inventory = await _inventory.BuildAsync();
+        inventory.Torrents.Single().Files.Single().LocalPath.Should().Be(literal);
+        (await _deletion.DeleteOwnedFileAsync(torrent, _files[torrent.Hash][0], literal)).Should().BeTrue();
+        File.Exists(literal).Should().BeFalse();
+        File.ReadAllText(unrelated).Should().Be("fake");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task OwnedFileCleanup_HoldsFileOutsideReportedSingleFileContent()
+    {
+        var torrent = AddTorrent();
+        ConfigureOwnedFileExclusion();
+        torrent.ContentPath = "/downloads/actual.mkv";
+        File.WriteAllText(Path.Combine(_root, "actual.mkv"), "actual");
+        var path = Path.Combine(_root, "movie.mkv");
+        (await _deletion.DeleteOwnedFileAsync(torrent, _files[torrent.Hash][0], path)).Should().BeFalse();
+        File.ReadAllText(path).Should().Be("data");
+        File.ReadAllText(Path.Combine(_root, "actual.mkv")).Should().Be("actual");
+    }
+
+    [Fact]
+    public async Task OwnedFileCleanupDeniesMalformedLegacyFilterEvenAfterAnotherRuleMatches()
+    {
+        var torrent = AddTorrent();
+        ConfigureOwnedFileExclusion();
+        torrent.Ratio = 0;
+        torrent.SeedingTime = 1209600;
+        ClientConfig.CategorySeeding.MaxSeedingTime = 1209600;
+        ClientConfig.CategorySeeding.RemoveTorrent = 2;
+        _config.ArrInstances["Radarr-Movies"].Torrent.FileExtensionAllowlist = ["[invalid"];
+        var path = Path.Combine(_root, "movie.mkv");
+        (await _deletion.DeleteOwnedFileAsync(torrent, _files[torrent.Hash][0], path)).Should().BeFalse();
+        File.ReadAllText(path).Should().Be("data");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task GlobalInventory_HashAuxiliaryPathsPreserveTrailingPosixBackslash()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var torrent = AddTorrent();
+        var literal = Path.Combine(_root, @"A\");
+        var alias = Path.Combine(_root, "A");
+        Directory.CreateDirectory(literal);
+        Directory.CreateDirectory(alias);
+        File.Move(Path.Combine(_root, "movie.mkv"), Path.Combine(literal, "movie.mkv"));
+        File.WriteAllText(Path.Combine(alias, "movie.mkv"), "fake");
+        File.WriteAllText(Path.Combine(literal, ".abc.parts"), "owned");
+        File.WriteAllText(Path.Combine(alias, ".abc.parts"), "other");
+        torrent.SavePath = @"/downloads/A\";
+        torrent.ContentPath = @"/downloads/A\/movie.mkv";
+
+        var inventory = await _inventory.BuildAsync();
+        inventory.LocalPathReferences.Should().ContainKey(Path.Combine(literal, ".abc.parts"));
+        inventory.LocalPathReferences.Should().NotContainKey(Path.Combine(alias, ".abc.parts"));
     }
 
     [Fact]

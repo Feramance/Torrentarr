@@ -1,5 +1,6 @@
 using Tomlyn;
 using Tomlyn.Model;
+using Torrentarr.Core.Services;
 
 namespace Torrentarr.Core.Configuration;
 
@@ -30,29 +31,72 @@ public static class StorageConfigMigration
 
     private static readonly string[] LegacyKeys = ["CompletedDownloadFolder", "FreeSpace", "FreeSpaceFolder", "AutoPauseResume", "FreeSpaceThresholdGB"];
     private static StringComparison Comparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-    public static bool Contains(string root, string path)
+
+    internal static bool TryNormalizeLocalPath(string? path, out string normalized)
     {
-        root = root.Replace('\\', '/').TrimEnd('/');
-        path = path.Replace('\\', '/').TrimEnd('/');
-        var comparison = root.StartsWith("//", StringComparison.Ordinal) || root.Length > 1 && root[1] == ':' ? StringComparison.OrdinalIgnoreCase : Comparison;
-        return path.Equals(root, comparison) || path.StartsWith(root + "/", comparison);
+        normalized = "";
+        if (string.IsNullOrWhiteSpace(path) || path.Contains('\0') || path.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Any(p => p is "." or "..")) return false;
+        try
+        {
+            if (!Path.IsPathFullyQualified(path)) return false;
+            normalized = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return false; }
     }
+
+    public static bool TryLocalRelativePath(string root, string path, out string relative)
+    {
+        relative = "";
+        if (!TryNormalizeLocalPath(root, out var prefix) || !TryNormalizeLocalPath(path, out var candidate)) return false;
+        // UNC roots with or without a final separator identify the same local directory.
+        prefix = prefix.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        candidate = candidate.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (candidate.Equals(prefix, Comparison)) return true;
+        prefix += Path.DirectorySeparatorChar;
+        if (!candidate.StartsWith(prefix, Comparison)) return false;
+        relative = candidate[prefix.Length..];
+        return true;
+    }
+
+    // All callers outside migration compare paths on the Torrentarr host, not on the client.
+    public static bool Contains(string root, string path) => TryLocalRelativePath(root, path, out _);
 
     public static string? LocalDownloadPath(TorrentClientInstanceConfig client)
         => Map(client.DownloadPath, client.Maintenance.PathMappings, reverse: false);
 
+    private static bool WindowsRepresentable(string relative) => relative.Split('/').All(part =>
+        !part.Any(c => c is '\\' or ':' or '<' or '>' or '"' or '|' or '?' or '*' || char.IsControl(c))
+        && !part.EndsWith('.') && !part.EndsWith(' '));
+
     private static string? Map(string? path, List<PathMappingConfig> mappings, bool reverse)
     {
         if (!Usable(path)) return null;
-        if (mappings.Count == 0) return path;
-        var matches = mappings.Where(m => Contains(reverse ? m.LocalPath : m.ClientPath, path!))
-            .OrderByDescending(m => (reverse ? m.LocalPath : m.ClientPath).Length).ToList();
-        if (matches.Count == 0 || reverse && matches.Count > 1) return null;
-        var mapping = matches[0];
-        var prefix = (reverse ? mapping.LocalPath : mapping.ClientPath).Replace('\\', '/').TrimEnd('/');
-        var target = (reverse ? mapping.ClientPath : mapping.LocalPath).Replace('\\', '/').TrimEnd('/');
-        var mapped = target + path!.Replace('\\', '/')[prefix.Length..];
-        return mapped.Length == 0 ? "/" : mapped;
+        if (mappings.Count == 0)
+            return NativeClientPath.TryNormalize(path, out _) && NativeClientPath.IsWindows(path) == OperatingSystem.IsWindows()
+                && TryNormalizeLocalPath(path, out _) ? path : null;
+        if (reverse)
+        {
+            var matches = mappings.Select(m => (Mapping: m, Relative: TryLocalRelativePath(m.LocalPath, path!, out var suffix) ? suffix : null))
+                .Where(m => m.Relative != null).ToArray();
+            if (matches.Length != 1 || !NativeClientPath.TryNormalize(matches[0].Mapping.ClientPath, out var target)) return null;
+            var relative = matches[0].Relative!;
+            if (OperatingSystem.IsWindows()) relative = relative.Replace('\\', '/');
+            if (relative.Length == 0) return target;
+            if (NativeClientPath.IsWindows(target) && !WindowsRepresentable(relative)) return null;
+            return NativeClientPath.TryJoin(target, relative, out var mapped) ? mapped : null;
+        }
+        if (!NativeClientPath.TryNormalize(path, out var source)) return null;
+        var matching = mappings.Where(m => NativeClientPath.MatchesPrefix(path, m.ClientPath))
+            .Select(m => (Mapping: m, Prefix: NativeClientPath.TryNormalize(m.ClientPath, out var prefix) ? prefix : ""))
+            .OrderByDescending(m => m.Prefix.Length).ToArray();
+        if (matching.Length == 0 || matching.Length > 1 && matching[0].Prefix.Length == matching[1].Prefix.Length) return null;
+        var match = matching[0];
+        if (!TryNormalizeLocalPath(match.Mapping.LocalPath, out var localRoot)) return null;
+        var suffixPath = source[match.Prefix.Length..].TrimStart('/');
+        if (OperatingSystem.IsWindows() && !NativeClientPath.IsWindows(path) && !WindowsRepresentable(suffixPath)) return null;
+        var local = Path.Combine(localRoot, suffixPath.Replace('/', Path.DirectorySeparatorChar));
+        return TryNormalizeLocalPath(local, out var normalized) && Contains(localRoot, normalized) ? normalized : null;
     }
 
     private static object? Value(TomlTable table, string key) => table.TryGetValue(key, out var value) ? value : null;
@@ -116,18 +160,20 @@ public static class StorageConfigMigration
                 table["AutoResume"] = Convert.ToBoolean(autoResume);
             var client = ReadStorage(table);
             var completed = Value(legacy, "CompletedDownloadFolder")?.ToString();
+            var completedUnmapped = false;
             if (clients.Count == 1 && !Usable(client.DownloadPath) && Usable(completed))
             {
                 var download = Map(completed, client.Maintenance.PathMappings, reverse: true);
                 if (download != null) { table["DownloadPath"] = download; client.DownloadPath = download; }
-                else Warn(id, table, DownloadPathNotice);
+                else { completedUnmapped = true; Warn(id, table, DownloadPathNotice); }
             }
             if (table.ContainsKey("FreeSpace")) continue;
             var path = LocalDownloadPath(client);
-            var ambiguous = clients.Count > 1 && !Usable(path);
+            var explicitMonitor = Value(legacy, "FreeSpaceFolder")?.ToString();
+            var ambiguous = clients.Count > 1 && !Usable(path) || completedUnmapped && !Usable(explicitMonitor);
             if (clients.Count == 1 || ambiguous)
-                path = new[] { Value(legacy, "FreeSpaceFolder")?.ToString(), completed, path }.FirstOrDefault(Usable);
-            var validPath = Usable(path) && Path.IsPathFullyQualified(path!);
+                path = new[] { explicitMonitor, completed, path }.FirstOrDefault(Usable);
+            var validPath = TryNormalizeLocalPath(path, out _);
             var limit = Value(legacy, "FreeSpace")?.ToString() ?? "-1";
             if (!FreeSpaceThreshold.TryParse(limit, out var bytes)) throw new FormatException("Invalid legacy FreeSpace threshold.");
             var enabled = validPath && !ambiguous && bytes > 0 && (!legacy.TryGetValue("AutoPauseResume", out var auto) || Convert.ToBoolean(auto));
@@ -163,7 +209,12 @@ public static class StorageConfigMigration
                     Console.Error.WriteLine($"Storage migration [{id}]: {EnvironmentDownloadPathNotice}.");
                 }
             }
-            if (client.FreeSpace.Count == 0) table.Remove("FreeSpace");
+            if (client.FreeSpace.Count == 0)
+            {
+                // A failed legacy override must not create an enabled monitor on the wrong filesystem.
+                if (failedDownloadPathClient != id || keys.Contains("FreeSpaceFolder")) table.Remove("FreeSpace");
+                else table["FreeSpace"] = new TomlTableArray();
+            }
             else
             {
                 foreach (var monitor in client.FreeSpace)
@@ -176,7 +227,7 @@ public static class StorageConfigMigration
                     }
                     if (keys.Contains("AutoPauseResume")) monitor.Enabled = Convert.ToBoolean(legacy["AutoPauseResume"]) && FreeSpaceThreshold.Parse(Value(legacy, "FreeSpace")?.ToString() ?? monitor.Limit) > 0;
                     if (clients.Count == 1 && keys.Contains("FreeSpaceFolder")) monitor.Path = legacy["FreeSpaceFolder"].ToString()!;
-                    else if (clients.Count == 1 && keys.Contains("CompletedDownloadFolder") && !Usable(Value(legacy, "FreeSpaceFolder")?.ToString()))
+                    else if (clients.Count == 1 && failedDownloadPathClient != id && keys.Contains("CompletedDownloadFolder") && !Usable(Value(legacy, "FreeSpaceFolder")?.ToString()))
                         monitor.Path = legacy["CompletedDownloadFolder"].ToString()!;
                 }
                 table["FreeSpace"] = TomlSerializer.Deserialize<TomlTable>(TomlSerializer.Serialize(client))!["FreeSpace"];
@@ -192,10 +243,9 @@ public static class StorageConfigMigration
         var paths = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         foreach (var row in client.FreeSpace)
         {
-            if (row == null || string.IsNullOrWhiteSpace(row.Path) || !Path.IsPathFullyQualified(row.Path)
-                || row.Path.Replace('\\', '/').Split('/').Any(p => p is "." or ".."))
+            if (row == null || !TryNormalizeLocalPath(row.Path, out var normalized))
                 return "FreeSpace paths must be absolute local paths without traversal segments.";
-            if (!paths.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(row.Path)))) return "FreeSpace contains a duplicate path.";
+            if (!paths.Add(normalized.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar))) return "FreeSpace contains a duplicate path.";
             if (!FreeSpaceThreshold.TryParse(row.Limit, out var limit) || limit < 0) return "FreeSpace limits must be nonnegative integers with an optional K, M, G, or T suffix.";
         }
         return null;

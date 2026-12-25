@@ -19,7 +19,7 @@ public sealed class NativeCategoryScopeTests
         var config = new TorrentarrConfig();
         var client = new QBitConfig { MatchSubcategories = true, ManagedCategories = [configured] };
         config.QBitInstances["one"] = client;
-        var torrent = new TorrentInfo { Category = actual };
+        var torrent = new TorrentInfo { Category = actual, ClientInstanceId = "one" };
 
         MaintenanceCoordinator.IsCategoryAndTagInScope(torrent, client, config).Should().Be(expected);
         CategorySeedingApiResolver.SelectAggregateTorrents([torrent], configured, matchSubcategories: true)

@@ -336,15 +336,14 @@ FailedCategory = "failed"
 **Type:** String
 **Default:** `"failed"`
 
-qBittorrent category for manually marking torrents as failed.
+Exact native qBittorrent category for requesting automatic removal of a failed torrent. A blank value disables it. It must differ from RecheckCategory and ordinary Arr/client-managed category names.
 
 **How to use:**
 
 1. In qBittorrent, move a torrent to this category
 2. Torrentarr detects it on next loop
-3. Torrentarr marks it as failed in Arr
-4. Triggers re-search (if enabled)
-5. Removes torrent and files
+3. Torrentarr checks removal eligibility, including configured seeding and HnR protection, data sharing, and recycle safety
+4. If allowed, Torrentarr removes the torrent according to the applicable safe-removal policy; otherwise it retains it. Moving a torrent here does not itself blocklist the Arr item or trigger a replacement search.
 
 **Use cases:**
 
@@ -363,14 +362,13 @@ RecheckCategory = "recheck"
 **Type:** String
 **Default:** `"recheck"`
 
-qBittorrent category for forcing torrent recheck.
+Exact native qBittorrent category for requesting a torrent recheck. A blank value disables it. It must differ from FailedCategory and ordinary Arr/client-managed category names.
 
 **How to use:**
 
 1. Move torrent to this category in qBittorrent
-2. Torrentarr forces a full recheck
-3. Moves torrent back to original category
-4. Continues normal processing
+2. Torrentarr requests a native recheck when the client supports it and current safety and eligibility checks pass
+3. The torrent remains in this category until you move it back; Torrentarr does not repeatedly recheck an unchanged torrent already handled.
 
 **Use cases:**
 

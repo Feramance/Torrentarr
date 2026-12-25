@@ -6,6 +6,40 @@ namespace Torrentarr.Core.Tests.Configuration;
 
 public class ConfigValidationHelperTests
 {
+    [Theory]
+    [InlineData("FAILED", "FAILED", "normal", "seed", true)]
+    [InlineData("FAILED/Child", "RECHECK", " FAILED / Child ", "seed", true)]
+    [InlineData("FAILED", "RECHECK", "normal", " RECHECK ", true)]
+    [InlineData("FAILED /Child", "RECHECK", "FAILED/Child", "seed", false)]
+    [InlineData("FAILED", "RECHECK", "failed", "recheck", false)]
+    [InlineData("", "   ", "normal", "seed", false)]
+    public void SpecialCategoryRoles_RequireDistinctNativeNames(string failed, string recheck, string arrCategory, string managed, bool collision)
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.FailedCategory = failed;
+        config.Settings.RecheckCategory = recheck;
+        config.ArrInstances["radarr"] = new() { Type = "radarr", Category = arrCategory };
+        config.TorrentClients["one"] = new() { ManagedCategories = [managed] };
+        config.TorrentClients["two"] = new() { ManagedCategories = ["independent"] };
+
+        ConfigValidationHelper.ValidateAll(config).Ok.Should().Be(!collision);
+        foreach (var target in new[] { failed, recheck }.Where(t => !string.IsNullOrWhiteSpace(t)))
+        {
+            var conflict = ConfigValidationHelper.IsConflictingSpecialCategory(config, target);
+            if (conflict)
+            {
+                CategoryOwnershipHelper.ResolveOwningCategory(config, target, "one").Should().BeNull();
+                CategoryOwnershipHelper.ResolveOwningCategory(config, target, "two").Should().BeNull();
+                CategoryOwnershipHelper.FindArrSectionForCategory(config, target).Should().BeNull();
+                CategoryOwnershipHelper.BuildManagedObjectKeys(config).Should().NotContain(target);
+                CategoryOwnershipHelper.GetQBitOnlyManagedCategories(config).Should().NotContain(target);
+            }
+            else
+                CategoryOwnershipHelper.ResolveOwningCategory(config, target, "one").Should().Be(target);
+        }
+        CategoryOwnershipHelper.ResolveOwningCategory(config, "independent", "two").Should().Be("independent");
+    }
+
     [Fact]
     public void ValidateArrCategoryPaths_RejectsOverlappingCategories()
     {

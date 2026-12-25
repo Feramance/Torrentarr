@@ -4,7 +4,6 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Globalization;
-using System.Text.RegularExpressions;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 using Microsoft.Extensions.Logging;
@@ -188,6 +187,7 @@ public class MediaValidationService : IMediaValidationService
         }
         if (_issues != null) await _issues.ResolveAsync(FileIssue(directoryPath), cancellationToken);
         result.TotalFiles = files.Length;
+        var matchesExtension = extensionAllowlist == null ? null : FileFilterMatcher.ExtensionAllowlistMatcher(extensionAllowlist);
 
         foreach (var file in files)
         {
@@ -200,8 +200,7 @@ public class MediaValidationService : IMediaValidationService
             if (extension.Equals(".parts", StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            if (extensionAllowlist != null && extensionAllowlist.Count > 0 &&
-                !MatchesExtensionAllowlist(file, extensionAllowlist))
+            if (matchesExtension != null && !matchesExtension(file))
                 continue;
 
             var validationResult = await ValidateFileAsync(file, cancellationToken);
@@ -221,30 +220,7 @@ public class MediaValidationService : IMediaValidationService
     }
 
     internal static bool MatchesExtensionAllowlist(string filePath, IReadOnlyCollection<string> allowlist)
-    {
-        var ext = Path.GetExtension(filePath);
-        foreach (var allowed in allowlist)
-        {
-            if (string.IsNullOrWhiteSpace(allowed))
-                continue;
-            if (string.Equals(allowed, ext, StringComparison.OrdinalIgnoreCase))
-                return true;
-            var dotted = allowed.StartsWith('.') ? allowed : "." + allowed;
-            if (string.Equals(dotted, ext, StringComparison.OrdinalIgnoreCase))
-                return true;
-            try
-            {
-                if (Regex.IsMatch(ext, "^(?:" + allowed + ")$", RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100)))
-                    return true;
-            }
-            catch (ArgumentException)
-            {
-                // skip invalid regex patterns
-            }
-            catch (RegexMatchTimeoutException) { }
-        }
-        return false;
-    }
+        => FileFilterMatcher.ExtensionAllowlistMatcher(allowlist)(filePath);
 
     public async Task<bool> UpdateFFprobeAsync(CancellationToken cancellationToken = default)
     {

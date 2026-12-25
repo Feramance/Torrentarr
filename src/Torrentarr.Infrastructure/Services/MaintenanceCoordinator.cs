@@ -294,7 +294,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 }
                 var candidates = allItems.Where(i => IsInScope(i.Torrent, cfg, effective, operation) && IsOperationScope(i.Torrent, cfg.Maintenance, operation)).ToList();
                 if (operation == MaintenanceOperation.HardlinkAudit)
-                    candidates = candidates.Where(i => (cfg.Maintenance.Hardlinks.Categories.Count == 0 || cfg.Maintenance.Hardlinks.Categories.Contains(i.Torrent.Category, StringComparer.OrdinalIgnoreCase))
+                    candidates = candidates.Where(i => (cfg.Maintenance.Hardlinks.Categories.Count == 0 || cfg.Maintenance.Hardlinks.Categories.Contains(i.Torrent.Category, StringComparer.Ordinal))
                         && TorrentTags.MatchAny(i.Torrent.Tags, cfg.Maintenance.Hardlinks.ExcludedTags) == null).ToList();
                 result.Excluded = allItems.Count - candidates.Count;
                 var inspectable = candidates.Where(i => (!required.HasFlag(InventoryRequirements.Trackers) || i.TrackersComplete)
@@ -1451,7 +1451,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         {
             if (cursors != null) cursors[cursorKey] = item.Torrent.Hash;
             if (cfg.Maintenance.Hardlinks.Categories.Count > 0
-                && !cfg.Maintenance.Hardlinks.Categories.Contains(item.Torrent.Category, StringComparer.OrdinalIgnoreCase)) continue;
+                && !cfg.Maintenance.Hardlinks.Categories.Contains(item.Torrent.Category, StringComparer.Ordinal)) continue;
             if (TorrentTags.MatchAny(item.Torrent.Tags, cfg.Maintenance.Hardlinks.ExcludedTags) != null) continue;
             var largest = item.Files.Where(f => f.LocalPath != null).OrderByDescending(f => f.File.Size).FirstOrDefault();
             if (TorrentTags.Has(item.Torrent.Tags, cfg.Maintenance.Hardlinks.Tag) && !cfg.Maintenance.Hardlinks.RemoveClearedTag) continue;
@@ -1611,17 +1611,17 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             var mapping = cfg.Maintenance.CategoryMappings
                 .Where(m => !string.IsNullOrWhiteSpace(m.ClientPath))
                 .OrderByDescending(m => m.ClientPath.Length)
-                .FirstOrDefault(m => PathBoundaryMatch(item.Torrent.SavePath, m.ClientPath));
-            if (mapping != null && !item.Torrent.Category.Equals(mapping.Category, StringComparison.OrdinalIgnoreCase))
+                .FirstOrDefault(m => NativeClientPath.MatchesPrefix(item.Torrent.SavePath, m.ClientPath));
+            if (mapping != null && item.Torrent.Category != mapping.Category)
                 yield return CategoryAction(id, item, mapping.Category, "Save path maps to a different category.",
                     client.Capabilities.Categories ? null : "Client does not support categories.");
-            var transition = cfg.Maintenance.CategoryTransitions.FirstOrDefault(t => t.From.Equals(item.Torrent.Category, StringComparison.OrdinalIgnoreCase));
-            if (transition != null && item.Torrent.Progress >= 1 && item.Torrent.CompletionOn > 0
+            var transition = cfg.Maintenance.CategoryTransitions.FirstOrDefault(t => t.From == item.Torrent.Category);
+            if (transition != null && transition.To != item.Torrent.Category && item.Torrent.Progress >= 1 && item.Torrent.CompletionOn > 0
                 && DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(item.Torrent.CompletionOn) >= TimeSpan.FromMinutes(transition.DelayMinutes))
                 yield return CategoryAction(id, item, transition.To, "Completed torrent reached its category-transition delay.",
                     client.Capabilities.Categories ? null : "Client does not support categories.");
             if (assignment != null && !string.IsNullOrWhiteSpace(assignment.Category)
-                && !item.Torrent.Category.Equals(assignment.Category, StringComparison.OrdinalIgnoreCase))
+                && item.Torrent.Category != assignment.Category)
                 yield return CategoryAction(id, item, assignment.Category, "Tracker assignment selected this category.", client.Capabilities.Categories ? null : "Client does not support categories.");
         }
     }
@@ -1754,6 +1754,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
 
     internal static bool IsCategoryAndTagInScope(TorrentInfo torrent, TorrentClientInstanceConfig cfg, TorrentarrConfig config, MaintenanceOperation? operation = null)
     {
+        if (ConfigValidationHelper.IsConflictingSpecialCategory(config, torrent.Category)) return false;
         if (cfg.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.Ordinal)) return false;
         if (torrent.IsAutomationExcluded() || TorrentTags.MatchAny(torrent.Tags, cfg.Maintenance.ExcludedTags) != null) return false;
         var scope = operation.HasValue ? MaintenancePolicies.Get(cfg.Maintenance, operation.Value)?.Scope : null;
@@ -1761,19 +1762,17 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         {
             "all" => true,
             "explicit" => cfg.Maintenance.ExplicitCategories.Contains(torrent.Category, StringComparer.Ordinal),
-            _ => CategoryPathHelper.MatchesObserved(torrent.Category, cfg.ManagedCategories, cfg.MatchSubcategories) != null
-                || config.ArrInstances.Values.Any(a =>
-                    CategoryPathHelper.MatchesObserved(torrent.Category, [a.Category], cfg.MatchSubcategories) != null)
+            _ => IsManagedMaintenanceCategory(torrent, cfg, config)
         };
     }
 
-    private static bool PathBoundaryMatch(string candidate, string prefix)
+    private static bool IsManagedMaintenanceCategory(TorrentInfo torrent, TorrentClientInstanceConfig cfg, TorrentarrConfig config)
     {
-        if (string.IsNullOrWhiteSpace(prefix)) return false;
-        var fullCandidate = candidate.Replace('\\', '/').TrimEnd('/');
-        var fullPrefix = prefix.Replace('\\', '/').TrimEnd('/');
-        return fullCandidate.Equals(fullPrefix, StringComparison.OrdinalIgnoreCase)
-            || fullCandidate.StartsWith(fullPrefix + "/", StringComparison.OrdinalIgnoreCase);
+        if (cfg.Disabled || !ReferenceEquals(config.GetTorrentClient(torrent.ClientInstanceId), cfg)) return false;
+        var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, torrent.ClientInstanceId);
+        return owner != null
+            && !CategoryPathHelper.MatchesSpecialCategory(owner, config.Settings.FailedCategory)
+            && !CategoryPathHelper.MatchesSpecialCategory(owner, config.Settings.RecheckCategory);
     }
 
     private string? OwnedTag(string id, TorrentInfo torrent, string tag)

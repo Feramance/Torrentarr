@@ -199,6 +199,27 @@ public class MediaValidationServiceTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnknownDirectoryExtensionCannotProveZeroValidMedia(bool timeout)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "torrentarr-ffprobe-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var extension = timeout ? "." + new string('a', 100) + "!" : ".mkv";
+            await File.WriteAllTextAsync(Path.Combine(dir, "movie" + extension), "x");
+            var pattern = timeout ? @"\.(a+)+$" : "[invalid";
+            var act = () => CreateService().ValidateDirectoryAsync(dir, extensionAllowlist: [pattern]);
+            await act.Should().ThrowAsync<IOException>().WithMessage("*FileExtensionAllowlist*");
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task ProbeStartupFailureIsReportedWithoutChangingInvalidResult()
     {

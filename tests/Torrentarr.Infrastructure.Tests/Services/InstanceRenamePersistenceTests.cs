@@ -145,7 +145,8 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         var newPath = Path.Combine(recycle, "qBit-after", "media");
         Directory.CreateDirectory(Path.GetDirectoryName(oldPath)!); File.WriteAllText(oldPath, "keep");
         var key = RecycleLedger.Key("qBit-before", oldPath);
-        MaintenancePersistence.Write(_db, key, new RecycleEntry(key, "qBit-before", "/downloads/media", oldPath, DateTimeOffset.UtcNow, "needs-recovery", "abc") { StorageRoot = Path.GetDirectoryName(oldPath) });
+        var source = OperatingSystem.IsWindows() ? "/downloads/media" : Path.Combine(recycle, @"qBit-before\literal", "media");
+        MaintenancePersistence.Write(_db, key, new RecycleEntry(key, "qBit-before", source, oldPath, DateTimeOffset.UtcNow, "needs-recovery", "abc") { StorageRoot = Path.GetDirectoryName(oldPath) });
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "recovery:ErrorRecovery"), new RecoveryIncident { AddedOn = 1, Attempts = 1, Stage = "unconfirmed" });
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "protection:tracker:policy"), new ProtectionObservation { AddedOn = 1, SeedSeconds = 123 });
         var preserved = new[] { "/downloads/media" };
@@ -157,6 +158,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         var entry = Newtonsoft.Json.JsonConvert.DeserializeObject<RecycleEntry>(_db.MaintenanceState.AsNoTracking().Single(row => row.Key == RecycleLedger.Key("qBit-after", newPath)).Data)!;
         entry.ClientInstanceId.Should().Be("qBit-after"); entry.Destination.Should().Be(newPath); entry.State.Should().Be("needs-recovery");
         entry.StorageRoot.Should().Be(Path.GetDirectoryName(newPath));
+        entry.Source.Should().Be(source);
         File.ReadAllText(newPath).Should().Be("keep"); File.Exists(oldPath).Should().BeFalse();
         var recovery = MaintenancePersistence.Read<RecoveryIncident>(_db, MaintenancePersistence.Key("qBit-after", "abc", "recovery:ErrorRecovery"));
         recovery.Attempts.Should().Be(1); recovery.Stage.Should().Be("unconfirmed");

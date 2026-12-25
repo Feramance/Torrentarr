@@ -299,6 +299,23 @@ public class ActiveWorkerSearchTests
         harness.Media.Verify(m => m.SearchQualityUpgradesAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task ConflictingSpecialCategory_PreservesCatalogButHoldsNormalSearch(bool searchOnly, bool dispatch)
+    {
+        var instance = new ArrInstanceConfig { Category = "ordinary", SearchOnly = searchOnly, Search = new() { SearchMissing = true } };
+        using var harness = new Harness(instance);
+        var config = harness.Provider.GetRequiredService<TorrentarrConfig>();
+        config.Settings.FailedCategory = "ordinary";
+        harness.Media.Setup(m => m.SearchMissingMediaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new SearchResult { LoopCompleted = false });
+        await harness.Worker.ProcessSearchAsync(default);
+        harness.Worker.CatalogSyncDue.Should().BeFalse();
+        harness.Media.Verify(m => m.SearchMissingMediaAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            dispatch ? Times.Once() : Times.Never());
+    }
+
     [Fact]
     public async Task MissingSearchErrorDoesNotDispatchAdditiveUpgrade()
     {

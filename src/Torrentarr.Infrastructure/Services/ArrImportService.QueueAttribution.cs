@@ -157,8 +157,6 @@ public partial class ArrImportService
             || row["host"]?.Type != JTokenType.String || row["remotePath"]?.Type != JTokenType.String
             || row["localPath"]?.Type != JTokenType.String)) return null;
         // Validate independently of the Torrentarr host OS: destination is in the Arr container.
-        var raw = copy.Path.StartsWith('/') && !copy.Path.StartsWith("//", StringComparison.Ordinal)
-            ? copy.Path.TrimEnd('/') : copy.Path.Replace('\\', '/').TrimEnd('/');
         if (QueuePayloadPath(copy.Path) is not { } source) return null;
         var configured = mappings.OfType<JObject>().Where(entry =>
                 entry.Value<string>("host")!.Trim('[', ']').Equals(copy.Host, StringComparison.OrdinalIgnoreCase))
@@ -173,6 +171,6 @@ public partial class ArrImportService
         if (prefixes.Length == 0) return [source];
         var (remote, local) = prefixes[0];
         if (prefixes.Length > 1 && prefixes[1].Remote!.Length == remote!.Length) return null;
-        return QueuePayloadPath(local + raw[remote!.Length..]) is { } translated ? [source, translated] : null;
+        return TranslateImportPath(copy.Path, remote!, local!) is { } translated ? [source, translated] : null;
     }
 }

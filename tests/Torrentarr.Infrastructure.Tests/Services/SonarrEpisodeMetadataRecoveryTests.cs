@@ -155,7 +155,8 @@ public class SonarrEpisodeMetadataRecoveryTests
     private static (ArrSyncService Service, ArrInstanceConfig Arr, Mock<IOperationalIssueReporter> Issues) Sync(SonarrFixture api, TorrentarrDbContext db)
     {
         var config = new TorrentarrConfig();
-        var arr = new ArrInstanceConfig { Type = "sonarr", URI = api.Url, Category = "tv", APIKey = "fixture" };
+        // An ephemeral loopback port may be reused while a previous fixture's discovery is still cached.
+        var arr = new ArrInstanceConfig { Type = "sonarr", URI = api.Url, Category = "tv", APIKey = Guid.NewGuid().ToString("N") };
         arr.Search.SearchMissing = true;
         config.ArrInstances["Sonarr"] = arr;
         var issues = new Mock<IOperationalIssueReporter>();

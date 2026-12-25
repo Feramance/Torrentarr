@@ -257,8 +257,8 @@ docker rm torrentarr
 # Run the docker run command again
 ```
 
-!!! tip "Auto-Updates"
-    Torrentarr has a built-in auto-update feature that works in Docker. It will pull the latest image and restart the container automatically if configured.
+!!! tip "Docker updates"
+    Torrentarr can show when a new release is available, but its built-in updater cannot update Docker installations. Pull the updated image and recreate the container using the commands above or your container manager, keeping the existing volume mappings and configuration.
 
 ## Troubleshooting Quick Reference
 

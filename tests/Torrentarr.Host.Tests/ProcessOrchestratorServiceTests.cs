@@ -15,8 +15,10 @@ namespace Torrentarr.Host.Tests;
 
 public class ProcessOrchestratorServiceTests
 {
-    [Fact]
-    public async Task FailedCategoryRemovalReceivesExactObservedTorrent()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedCategoryRemovalReceivesExactObservedTorrent(bool superseded)
     {
         var config = new TorrentarrConfig(); config.TorrentClients["one"] = new() { Host = "fixture" };
         var target = new TorrentInfo
@@ -30,7 +32,18 @@ public class ProcessOrchestratorServiceTests
             EndpointBinding = "fixture"
         };
         var client = new Mock<ITorrentClient>();
-        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([target]);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (superseded)
+            {
+                var next = new TorrentarrConfig();
+                next.Settings.RecheckCategory = next.Settings.FailedCategory;
+                next.TorrentClients["one"] = new() { Host = "fixture" };
+                // The native read returns despite a newly accepted conflicting revision.
+                config.Apply(next, 1);
+            }
+            return [target];
+        });
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["one"] = client.Object });
         registry.Setup(r => r.GetClient("one")).Returns(client.Object);
@@ -43,34 +56,44 @@ public class ProcessOrchestratorServiceTests
             config, registry.Object, provider.GetRequiredService<IServiceScopeFactory>(), new ProcessStateManager(), deletion.Object);
         var method = typeof(ProcessOrchestratorService).GetMethod("ProcessSpecialCategoriesAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        using var configuration = config.BeginAutomationOperation();
         await (Task)method.Invoke(service, [CancellationToken.None, new HashSet<string> { "one" }])!;
         deletion.Verify(d => d.RemoveObservedTorrentAsync(It.Is<TorrentInfo>(t => t.Hash == target.Hash && t.AddedOn == target.AddedOn
             && t.EndpointBinding == target.EndpointBinding && t.Category == target.Category), TorrentRemovalIntent.SeedingLimit,
-            It.IsAny<CancellationToken>()), Times.Once());
+            It.IsAny<CancellationToken>()), superseded ? Times.Never() : Times.Once());
         deletion.Verify(d => d.RemoveTorrentAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
     }
 
     [Theory]
-    [InlineData("FAILED", "RECHECK", "failed", false, false)]
-    [InlineData("FAILED", "RECHECK", "recheck", false, false)]
-    [InlineData("", "RECHECK", "", false, false)]
-    [InlineData("FAILED", "", "", false, false)]
-    [InlineData("   ", "RECHECK", "", false, false)]
-    [InlineData("FAILED", "RECHECK", "FAILED", true, false)]
-    [InlineData("FAILED", "RECHECK", "RECHECK", false, true)]
-    [InlineData("FAILED /Child", "RECHECK", "FAILED/Child", false, false)]
-    [InlineData("FAILED /Child", "RECHECK", "FAILED /Child", true, false)]
-    [InlineData("FAILED", "RECHECK /Child", "RECHECK/Child", false, false)]
-    [InlineData("FAILED", "RECHECK /Child", "RECHECK /Child", false, true)]
-    [InlineData("FAILED/Child", "RECHECK", "FAILED/ Child", false, false)]
+    [InlineData("FAILED", "RECHECK", "failed", false, false, "")]
+    [InlineData("FAILED", "RECHECK", "recheck", false, false, "")]
+    [InlineData("", "RECHECK", "", false, false, "")]
+    [InlineData("FAILED", "", "", false, false, "")]
+    [InlineData("   ", "RECHECK", "", false, false, "")]
+    [InlineData("FAILED", "RECHECK", "FAILED", true, false, "")]
+    [InlineData("FAILED", "RECHECK", "RECHECK", false, true, "")]
+    [InlineData("FAILED /Child", "RECHECK", "FAILED/Child", false, false, "")]
+    [InlineData("FAILED /Child", "RECHECK", "FAILED /Child", true, false, "")]
+    [InlineData("FAILED", "RECHECK /Child", "RECHECK/Child", false, false, "")]
+    [InlineData("FAILED", "RECHECK /Child", "RECHECK /Child", false, true, "")]
+    [InlineData("FAILED/Child", "RECHECK", "FAILED/ Child", false, false, "")]
+    [InlineData("FAILED", "FAILED", "FAILED", false, false, "same")]
+    [InlineData("FAILED", "RECHECK", "FAILED", false, false, "arr")]
+    [InlineData("FAILED", "RECHECK", "RECHECK", false, false, "client")]
+    [InlineData("FAILED", "RECHECK", "RECHECK", false, true, "arr")]
+    [InlineData("FAILED", "RECHECK", "FAILED", true, false, "client")]
+    [InlineData("FAILED /Child", "RECHECK", "FAILED /Child", true, false, "raw-distinct")]
     public async Task SpecialCategoryActionsAndCountsRequireExactNonemptyNativeCategory(
-        string failed, string recheck, string observed, bool remove, bool check)
+        string failed, string recheck, string observed, bool remove, bool check, string conflict)
     {
         var config = new TorrentarrConfig();
         config.Settings.FailedCategory = failed;
         config.Settings.RecheckCategory = recheck;
         config.Settings.IgnoreTorrentsYoungerThan = 0;
         config.TorrentClients["one"] = new() { Host = "fixture" };
+        if (conflict == "arr") config.ArrInstances["radarr"] = new() { Category = "FAILED", Type = "radarr" };
+        if (conflict == "client") config.TorrentClients["two"] = new() { ManagedCategories = ["RECHECK"] };
+        if (conflict == "raw-distinct") config.ArrInstances["radarr"] = new() { Category = "FAILED/Child", Type = "radarr" };
         var torrent = new TorrentInfo
         {
             Hash = "fixture",
@@ -115,8 +138,12 @@ public class ProcessOrchestratorServiceTests
         deletion.Verify(d => d.RemoveObservedTorrentAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.SeedingLimit, It.IsAny<CancellationToken>()),
             remove ? Times.Once() : Times.Never());
         client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), check ? Times.Once() : Times.Never());
-        states.GetState("Failed")!.CategoryCount.Should().Be(remove ? 1 : 0);
-        states.GetState("Recheck")!.CategoryCount.Should().Be(check ? 1 : 0);
+        var failedConflict = conflict is "same" or "arr";
+        var recheckConflict = conflict is "same" or "client";
+        states.GetState("Failed")!.CategoryCount.Should().Be(failedConflict ? null : remove ? 1 : 0);
+        states.GetState("Recheck")!.CategoryCount.Should().Be(recheckConflict ? null : check ? 1 : 0);
+        if (failedConflict) states.GetState("Failed")!.ObservationError.Should().Contain("conflicting processing roles");
+        if (recheckConflict) states.GetState("Recheck")!.ObservationError.Should().Contain("conflicting processing roles");
         states.GetState("Failed")!.Category.Should().Be(string.IsNullOrWhiteSpace(failed) ? "" : failed);
         states.GetState("Recheck")!.Category.Should().Be(string.IsNullOrWhiteSpace(recheck) ? "" : recheck);
         states.GetState("Failed")!.MonitoredCategoryCount.Should().Be(string.IsNullOrWhiteSpace(failed) ? 0 : 1);
@@ -156,10 +183,19 @@ public class ProcessOrchestratorServiceTests
         states.GetState("Failed")!.CategoryCount.Should().Be(1);
         states.GetState("Recheck")!.CategoryCount.Should().Be(1);
 
-        config.Settings.FailedCategory = "NEW";
-        client.Setup(c => c.GetTorrentsAsync(null, It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("fixture outage"));
         var refresh = typeof(ProcessOrchestratorService).GetMethod("RefreshConfiguration",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+        config.ArrInstances["radarr"] = new() { Type = "radarr", Category = "FAILED" };
+        refresh.Invoke(service, null);
+        states.GetState("Failed")!.CategoryCount.Should().BeNull();
+        states.GetState("Failed")!.Category.Should().Be("FAILED");
+        states.GetState("Failed")!.ObservationError.Should().Contain("conflicting processing roles");
+        states.GetState("Failed")!.HandledLastPass.Should().BeNull();
+        states.GetState("Failed")!.ObservedAt.Should().BeNull();
+        states.GetState("Recheck")!.CategoryCount.Should().Be(1);
+
+        config.Settings.FailedCategory = "NEW";
+        client.Setup(c => c.GetTorrentsAsync(null, It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException("fixture outage"));
         refresh.Invoke(service, null);
         // No new inventory read is needed to invalidate old-scope counts.
         client.Verify(c => c.GetTorrentsAsync(null, It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once());
