@@ -205,6 +205,93 @@ public sealed class ArrActivityTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadarrCollectorUsesDurableFileDispatchAndFenceBeforeLateCommandResponse()
+    {
+        _settings.Type = "readarr";
+        await using var db = Db();
+        var operation = Operation(1, "import", "HASH"); operation.Type = "readarr"; operation.ClientInstance = "client";
+        var dispatch = operation.SubmittedAt - 30;
+        var fence = operation.SubmittedAt - 10;
+        var files = new List<ImportPlanFile>
+        {
+            new() { CommandId = 1, SubmittedAt = dispatch, Path = "/downloads/first.m4b", Source = "first", MediaIds = [12], State = "confirmed" },
+            new() { CommandId = 1, SubmittedAt = dispatch, HistoryNotBefore = fence, Path = "/downloads/second.m4b", Source = "second", MediaIds = [12], State = "confirmed" }
+        };
+        var plan = new ImportPlanReceipt
+        {
+            Type = "readarr",
+            Server = operation.Server,
+            Instance = operation.Instance,
+            Client = operation.ClientInstance,
+            Hash = "hash",
+            AddedOn = dispatch - 100,
+            State = "confirmed",
+            ContentPath = "/downloads",
+            SavePath = "/downloads",
+            Files = files
+        };
+        MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", "HASH", "import-plan"), plan);
+        db.Add(operation); await db.SaveChangesAsync();
+        JObject Event(int id, string path, long time) => new()
+        {
+            ["id"] = id,
+            ["downloadId"] = "HASH",
+            ["eventType"] = "bookFileImported",
+            ["bookId"] = 12,
+            ["date"] = DateTimeOffset.FromUnixTimeSeconds(time).ToString("O"),
+            ["data"] = new JObject { ["droppedPath"] = path }
+        };
+        var history = new JArray(Event(2, files[0].Path, dispatch - 1), Event(3, files[1].Path, fence - 1),
+            Event(4, "/downloads/unrelated.m4b", operation.SubmittedAt + 1));
+        var queryTimes = new List<long>();
+        Task<JArray> Read(ArrInstanceConfig _, string resource, CancellationToken ct)
+        {
+            if (resource == "command") return Task.FromResult(JArray.Parse("[{\"id\":1,\"status\":\"completed\"}]"));
+            resource.Should().EndWith("&eventType=3");
+            queryTimes.Add(DateTimeOffset.Parse(Uri.UnescapeDataString(resource.Split("date=")[1].Split('&')[0]),
+                System.Globalization.CultureInfo.InvariantCulture).ToUnixTimeSeconds());
+            // Return stale rows too: the local verifier must enforce each file's own floor.
+            return Task.FromResult((JArray)history.DeepClone());
+        }
+        var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config, NullLogger<ArrActivityCollector>.Instance);
+        var statuses = new Dictionary<string, ProcessStatus>();
+        await collector.CollectAsync(Now, statuses, Read);
+        (await db.ArrActivityOperations.AsNoTracking().SingleAsync()).Outcome.Should().Be("pending");
+        history.Add(Event(10, files[0].Path, dispatch + 1));
+        await collector.CollectAsync(Now.AddMinutes(1), statuses, Read);
+        (await db.ArrActivityOperations.AsNoTracking().SingleAsync()).Outcome.Should().Be("pending", "second history is older than its file fence");
+        history.Add(Event(11, files[1].Path, fence + 1));
+        await collector.CollectAsync(Now.AddMinutes(2), statuses, Read);
+        var confirmed = await db.ArrActivityOperations.AsNoTracking().SingleAsync();
+        confirmed.Outcome.Should().Be("completed");
+        confirmed.EvidenceId.Should().Be("history:10", "only an exact command-file proof can be claimed, even when the response arrived later");
+        queryTimes.Should().Equal(dispatch, dispatch, dispatch);
+    }
+
+    [Theory]
+    [InlineData("sonarr", "downloadFolderImported", 3)]
+    [InlineData("radarr", "downloadFolderImported", 3)]
+    [InlineData("lidarr", "downloadImported", 8)]
+    public async Task OtherArrCollectorsKeepTheirActivityResponseTimeBound(string type, string eventType, int numeric)
+    {
+        _settings.Type = type;
+        await using var db = Db();
+        var operation = Operation(1, "import", "HASH"); operation.Type = type;
+        db.Add(operation); await db.SaveChangesAsync();
+        string? query = null;
+        Task<JArray> Read(ArrInstanceConfig _, string resource, CancellationToken ct)
+        {
+            if (resource == "command") return Task.FromResult(JArray.Parse("[{\"id\":1,\"status\":\"completed\"}]"));
+            query = resource;
+            return Task.FromResult(new JArray(new JObject { ["id"] = 5, ["downloadId"] = "HASH", ["eventType"] = eventType, ["date"] = Now.ToString("O") }));
+        }
+        var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config, NullLogger<ArrActivityCollector>.Instance);
+        await collector.CollectAsync(Now, new Dictionary<string, ProcessStatus>(), Read);
+        query.Should().Be($"history/since?date={Uri.EscapeDataString(DateTimeOffset.FromUnixTimeSeconds(operation.SubmittedAt).ToString("O"))}&eventType={numeric}");
+        (await db.ArrActivityOperations.AsNoTracking().SingleAsync()).Outcome.Should().Be("completed");
+    }
+
+    [Fact]
     public async Task Collector_RestartsWithPendingWorkAndSamplesFreshHeartbeatsOncePerMinute()
     {
         await using (var db = Db()) { db.Add(Operation(1)); await db.SaveChangesAsync(); }
