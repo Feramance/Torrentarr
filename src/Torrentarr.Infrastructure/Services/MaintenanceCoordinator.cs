@@ -32,6 +32,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     private readonly Dictionary<string, (MaintenanceRunSummary Run, CancellationTokenSource Cancellation)> _activeRuns = new();
     private readonly List<MaintenanceAction> _activeActions = new();
     private const int ScheduledClientLimit = 2;
+    internal const string ScheduleClaimSaveError = "The schedule claim could not be saved.";
     private readonly Dictionary<string, Task> _scheduledClients = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, long> _lastScheduledAdmission = new(StringComparer.OrdinalIgnoreCase);
     private long _scheduledAdmissionSequence;
@@ -664,7 +665,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    RecordScheduleOutcome(id, due, minute, "The schedule claim could not be saved.", ex);
+                    RecordScheduleOutcome(id, due, minute, ScheduleClaimSaveError, ex);
                 }
             }
         }

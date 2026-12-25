@@ -409,6 +409,60 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
         && run.Errors.Count == run.Failed && run.Errors.All(error => error.EndsWith(
             ": import.rescue: Import rescue is pending or this failed outcome has already been rescued Next: Wait for reconciliation and preserve confirmed imports from failed outcomes.", StringComparison.Ordinal));
 
+    private static bool IsCleanScheduledPartial(MaintenanceRunSummary run) => run is
+    {
+        Trigger: "scheduled", Result: "partial", Failed: 0, Errors.Count: 0, Blocked: 0, Pending: 0, Skipped: > 0,
+        ClientInstanceIds.Count: 1, OperationResults.Count: > 0
+    }
+        && run.CompletedAt >= run.StartedAt && run.OperationResults.All(result => result.State == "ready"
+            && result.Uninspectable == 0 && result.BlockedActions == 0
+            && string.Equals(result.ClientInstanceId, run.ClientInstanceIds[0], StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsScheduleClaimFailure(MaintenanceRunSummary run) => run is
+    { Trigger: "scheduled", Result: "failed", Failed: > 0, ClientInstanceIds.Count: 1 }
+        && run.Errors is [MaintenanceCoordinator.ScheduleClaimSaveError];
+
+    private static string ScheduleClaimImpact(string client, int count) =>
+        DiagnosticText.Safe($"{count} action(s) failed for {client}. {MaintenanceCoordinator.ScheduleClaimSaveError}");
+
+    private static string ScheduleClaimEvidence(MaintenanceRunSummary run) => DiagnosticText.Safe($"Maintenance schedule claim run: {run.RunId}");
+
+    private static bool HasScheduleClaimEvidence(OperationalIssue issue, MaintenanceRunSummary run)
+    {
+        try { return issue.Evidence?.Detail == ScheduleClaimEvidence(run); }
+        catch (System.Text.Json.JsonException) { return false; }
+    }
+
+    private async Task ResolveRecoveredScheduleClaimAsync(TorrentarrDbContext db, OperationalIssueReport issue,
+        MaintenanceRunSummary run, (MaintenanceRunSummary Run, DateTime ReportedAt)? failure, CancellationToken ct)
+    {
+        var watermark = run.StartedAt.UtcDateTime;
+        if (failure is { } reported)
+        {
+            // A failure discovered in the same history scan is reported now, even though its run is older.
+            if (!IsScheduleClaimFailure(reported.Run) || reported.Run.CompletedAt >= run.StartedAt) return;
+            watermark = reported.ReportedAt.AddTicks(1);
+        }
+        bool MatchesClaimFailure(string impact, DateTime observedAt, bool exactRun) => observedAt < watermark
+            && (observedAt < run.StartedAt.UtcDateTime
+                ? Enumerable.Range(1, Enum.GetValues<MaintenanceOperation>().Length).Any(count => impact == ScheduleClaimImpact(run.ClientInstanceIds[0], count))
+                : exactRun && failure is { } identified && impact == ScheduleClaimImpact(identified.Run.ClientInstanceIds[0], identified.Run.Failed));
+        // Observe queued reports first: a concurrent flush can move one from memory into the database.
+        var pending = issues.Pending?.SingleOrDefault(p => !p.Resolved && p.Report.Code == issue.Code
+            && p.Report.SubjectType == issue.SubjectType && p.Report.SubjectId == issue.SubjectId
+            && p.Report.ArrInstance == "" && p.Report.ClientInstance == "");
+        var stored = await db.OperationalIssues.AsNoTracking().SingleOrDefaultAsync(row => row.Code == issue.Code
+            && row.SubjectType == issue.SubjectType && row.SubjectId == issue.SubjectId && row.ArrInstance == ""
+            && row.ClientInstance == "" && row.ResolvedAt == null, ct);
+        if (stored == null && pending == null
+            || stored != null && !MatchesClaimFailure(stored.Impact, stored.LastObserved,
+                failure is { } persisted && HasScheduleClaimEvidence(stored, persisted.Run))
+            || pending != null && !MatchesClaimFailure(DiagnosticText.Safe(pending.Report.Impact), pending.ObservedAt,
+                failure is { } queued && pending.Report.Evidence?.Detail == ScheduleClaimEvidence(queued.Run))) return;
+        await issues.ResolveVerifiedAsync(issue, watermark,
+            "A later scheduled maintenance run completed without execution failures; the schedule claim recovered.", ct);
+    }
+
     internal async Task InspectAsync(CancellationToken ct)
     {
         using var scope = scopes.CreateScope();
@@ -645,6 +699,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 .OrderBy(run => run.CompletedAt)
                 .ThenBy(run => run.StartedAt)
                 .Select(run => (Scope: System.Text.Json.JsonSerializer.Serialize(run.ClientInstanceIds.Select(id => id.ToUpperInvariant()).Distinct().Order()), Run: run)).ToArray();
+            var newFailures = new Dictionary<string, (MaintenanceRunSummary Run, DateTime ReportedAt)>(StringComparer.Ordinal);
             // Seed completion cursors before reporting: reporting writes a later wall-clock timestamp.
             if (services.GetService<TorrentarrDbContext>() is { } historyDb)
                 foreach (var group in history.GroupBy(item => item.Scope).Where(group => !_maintenanceRuns.ContainsKey(group.Key)))
@@ -659,9 +714,20 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     var ids = observedRuns.Where(item => item.Run.CompletedAt == last.CompletedAt).Select(item => item.Run.RunId).ToHashSet();
                     // Recover an old active issue even when its report timestamp followed the successful run.
                     if ((last.Result == "success" || IsLegacyImportDeferral(last)) && previous.ResolvedAt == null) ids.Remove(last.RunId);
+                    if (previous.ResolvedAt == null && IsCleanScheduledPartial(last))
+                    {
+                        // A restart can follow reporting the old failure but precede processing its recovery.
+                        var failure = observedRuns.LastOrDefault(item => item.Run.Failed > 0 || item.Run.Errors.Count > 0 || item.Run.Result == "failed").Run;
+                        if (failure != null && IsScheduleClaimFailure(failure) && failure.CompletedAt < last.StartedAt
+                            && previous.Impact == ScheduleClaimImpact(failure.ClientInstanceIds[0], failure.Failed)
+                            && HasScheduleClaimEvidence(previous, failure))
+                        {
+                            ids.Remove(last.RunId);
+                            newFailures[group.Key] = (failure, previous.LastObserved);
+                        }
+                    }
                     _maintenanceRuns[group.Key] = (last.CompletedAt!.Value, ids);
                 }
-            var newFailures = new HashSet<string>(StringComparer.Ordinal);
             foreach (var latest in history)
             {
                 var completedAt = latest.Run.CompletedAt!.Value;
@@ -684,7 +750,7 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                     var historicalImpact = DiagnosticText.Safe(issue.Impact);
                     var verificationStartedAt = DateTime.UtcNow;
                     // Only correct the actual stored report for this legacy guard, never a genuine failure in the same scope.
-                    if (!newFailures.Contains(latest.Scope) && services.GetService<TorrentarrDbContext>() is { } stored
+                    if (!newFailures.ContainsKey(latest.Scope) && services.GetService<TorrentarrDbContext>() is { } stored
                         && await stored.OperationalIssues.AsNoTracking().AnyAsync(row => row.Code == issue.Code && row.SubjectType == issue.SubjectType
                             && row.SubjectId == latest.Scope && row.ArrInstance == "" && row.ClientInstance == "" && row.ResolvedAt == null
                             && row.Impact == historicalImpact, ct)
@@ -695,9 +761,13 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                 }
                 else if (latest.Run.Result == "success" || failed)
                 {
-                    if (failed) newFailures.Add(latest.Scope);
+                    if (IsScheduleClaimFailure(latest.Run)) issue = issue.WithEvidence(ScheduleClaimEvidence(latest.Run));
                     await Observe(issue, failed, ct);
+                    if (failed) newFailures[latest.Scope] = (latest.Run, DateTime.UtcNow);
                 }
+                else if (IsCleanScheduledPartial(latest.Run) && services.GetService<TorrentarrDbContext>() is { } scheduleDb)
+                    await ResolveRecoveredScheduleClaimAsync(scheduleDb, issue, latest.Run,
+                        newFailures.TryGetValue(latest.Scope, out var failure) ? failure : null, ct);
                 // A verified successful run can also close records written by the former per-client reporter.
                 if (latest.Run.Result == "success")
                     foreach (var client in latest.Run.ClientInstanceIds)
