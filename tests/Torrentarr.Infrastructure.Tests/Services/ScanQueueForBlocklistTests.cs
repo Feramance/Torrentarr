@@ -34,7 +34,7 @@ public class ScanQueueForBlocklistTests
         IEnumerable<(int Id, string? DownloadId, string? Status, string? TrackedDownloadStatus,
             string? TrackedDownloadState, string? OutputPath, List<StatusMessage>? StatusMessages)> items,
         bool allowed = true, bool ambiguous = false, bool sonarrV5 = false, string? priorHold = null, bool resolvePriorHold = false,
-        int? readarrPartialImportAfterChecks = null)
+        int? readarrPartialImportAfterChecks = null, bool newerPriorHold = false, string? otherBlocker = null)
     {
         var rows = items.Select(item => new
         {
@@ -87,7 +87,7 @@ public class ScanQueueForBlocklistTests
                 ClientInstance = "one",
                 SubjectType = "torrent",
                 SubjectId = rows.Single().downloadId!,
-                LastObserved = DateTime.UtcNow.AddMinutes(-1),
+                LastObserved = DateTime.UtcNow.AddMinutes(newerPriorHold ? 1 : -1),
                 EvidenceJson = JsonSerializer.Serialize(new IssueEvidence(Detail: priorHold))
             });
             await db.SaveChangesAsync();
@@ -126,7 +126,9 @@ public class ScanQueueForBlocklistTests
         var protection = new Mock<ISeedingService>();
         protection.Setup(service => service.EvaluateRemovalAsync(It.IsAny<TorrentInfo>(), TorrentRemovalIntent.SeedingLimit,
             It.IsAny<CancellationToken>())).ReturnsAsync(allowed ? new RemovalDecision([])
-                : new RemovalDecision([new("hnr.seed-time", "Seed time still required.", "Keep seeding.")]));
+                : new RemovalDecision(otherBlocker == null
+                    ? [new("hnr.seed-time", "Seed time still required.", "Keep seeding.")]
+                    : [new("hnr.seed-time", "Seed time still required.", "Keep seeding."), new(otherBlocker, "Other hold.", "Retry later.")]));
         await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(protection.Object).BuildServiceProvider();
         var deletion = new SafeDeletionService(registry.Object, Mock.Of<ITorrentInventoryService>(), Mock.Of<IPathMappingService>(),
             config, NullLogger<SafeDeletionService>.Instance, services.GetRequiredService<IServiceScopeFactory>());
@@ -335,13 +337,21 @@ public class ScanQueueForBlocklistTests
 
     [Theory]
     [InlineData("IOException: An affected Arr queue row is not a configured rejection.", true)]
+    [InlineData("SqliteException: SQLite Error 5: 'database is locked'.", true)]
+    [InlineData("SqliteException: SQLite Error 6: 'database table is locked'.", true)]
+    [InlineData("SqliteException: SQLite Error 19: 'constraint failed'.", false)]
     [InlineData("IOException: An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.", false)]
-    public async Task VerifiedBlockedRejectionRetiresOnlyOldClassificationErrorDuringHnrWait(string priorHold, bool resolvePriorHold)
+    [InlineData("IOException: Native removal requires verified ownership across all torrent clients.", false)]
+    [InlineData("SqliteException: SQLite Error 5: 'database is locked'.", false, true)]
+    [InlineData("SqliteException: SQLite Error 5: 'database is locked'.", false, false, "database.timer-contention")]
+    public async Task VerifiedBlockedRejectionRetiresOnlyOldVerifiedLocalErrorsDuringHnrWait(string priorHold,
+        bool resolvePriorHold, bool newerPriorHold = false, string? otherBlocker = null)
     {
         var cfg = new ArrInstanceConfig { Type = "sonarr", ArrErrorCodesToBlocklist = ["Not a Custom Format upgrade for existing episode file(s)."] };
         var deleted = await RunQueueAsync(cfg, [Item(42, "hashX", "completed", "warning", "importBlocked",
             [new StatusMessage { Messages = ["Not a Custom Format upgrade for existing episode file(s). New: [] (-1) do not improve on Existing: [HD] (20)"] }])],
-            allowed: false, sonarrV5: true, priorHold: priorHold, resolvePriorHold: resolvePriorHold);
+            allowed: false, sonarrV5: true, priorHold: priorHold, resolvePriorHold: resolvePriorHold,
+            newerPriorHold: newerPriorHold, otherBlocker: otherBlocker);
         deleted.Should().BeEmpty();
     }
 

@@ -821,7 +821,7 @@ public partial class ArrImportService
         else
         {
             // A verified, journaled rejection can still be waiting for normal HnR clearance.
-            // Retire only the older rejection-classification error, never a dispatch or ownership failure.
+            // Retire only an older classification or SQLite contention error after verified preparation, never a dispatch or ownership failure.
             if (instance != null && _issues != null && _config.IsOperationCurrent()
                 && result.RemovalDecision?.Blockers is { Count: > 0 } blockers
                 && blockers.All(blocker => blocker.Code.StartsWith("hnr.", StringComparison.Ordinal))
@@ -830,7 +830,9 @@ public partial class ArrImportService
                 var previous = await _dbContext.OperationalIssues.AsNoTracking().FirstOrDefaultAsync(i =>
                     i.Code == "import.stalled-blocklist" && i.ArrInstance == instance && i.ClientInstance == torrent.ClientInstanceId
                     && i.SubjectType == "torrent" && i.SubjectId == torrent.Hash && i.ResolvedAt == null && i.LastObserved < started, ct);
-                if (previous?.Evidence?.Detail == "IOException: An affected Arr queue row is not a configured rejection.")
+                if (previous?.Evidence?.Detail is "IOException: An affected Arr queue row is not a configured rejection."
+                    or "SqliteException: SQLite Error 5: 'database is locked'."
+                    or "SqliteException: SQLite Error 6: 'database table is locked'.")
                     await _issues.ResolveVerifiedAsync(StalledQueueIssue(torrent, instance), started,
                         "Current Arr rejection is verified; normal protection remains in effect.", ct);
             }
