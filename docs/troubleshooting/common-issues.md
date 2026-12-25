@@ -355,8 +355,11 @@ control. An old section's matching unresolved receipt can hold the movie
 under its replacement as well; do not delete the database to bypass it.
 
 A current-format search claim recorded before dispatch can recover automatically once
-Torrentarr has proved its preparation stopped. It rechecks the exact endpoint, item,
-replacement scope and other holds before preparing again. Older receipts or any claim
+Torrentarr has proved its preparation stopped. During startup, ownerless claims require
+an exclusive configuration barrier and no unresolved prior process owner markers. If
+changing configuration paths from a build predating process markers, first stop every
+old Host and Worker. Torrentarr rechecks the exact endpoint, item, replacement scope
+and other holds before preparing again. Older receipts or any claim
 whose dispatch might have started remain held. Because Radarr command history is finite,
 missing history does not prove that no command ran, and never authorizes an automatic retry.
 

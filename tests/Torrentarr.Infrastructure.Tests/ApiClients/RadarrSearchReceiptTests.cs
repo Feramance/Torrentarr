@@ -338,7 +338,7 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         // A separate worker holds this shared file handle; do not rely on this process's in-memory reader count.
         using var processing = new FileStream(path + ".write-lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
         using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        var recovery = RadarrSearchReceipt.RecoverStartupPredispatchAsync(recoveryDb, path, safety.Token);
+        var recovery = RadarrSearchReceipt.RecoverStartupPredispatchAsync(recoveryDb, path, _scratch.FullName, safety.Token);
         recovery.IsCompleted.Should().BeFalse("an active preparation owns the cross-process processing barrier");
         (await db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data)).Should().BeEquivalentTo(before);
         processing.Dispose();
@@ -352,7 +352,34 @@ public sealed class RadarrSearchReceiptTests : IDisposable
         var mismatch = await FluentActions.Awaiting(() => RadarrSearchReceipt.SubmitAsync(db, "first", config,
             new RadarrClient(config.URI, "fixture"), 9, safety.Token)).Should().ThrowAsync<RadarrSearchSubmissionUnknownException>();
         mismatch.Which.PreviouslyHeld.Should().BeTrue();
-        (await RadarrSearchReceipt.RecoverStartupPredispatchAsync(recoveryDb, path, safety.Token)).Should().Be(0);
+        (await RadarrSearchReceipt.RecoverStartupPredispatchAsync(recoveryDb, path, _scratch.FullName, safety.Token)).Should().Be(0);
+    }
+
+    [Fact]
+    public async Task StartupRecoveryDefersForForeignProcessWithDifferentConfigPath()
+    {
+        await using var db = OpenDatabase();
+        await db.Database.EnsureCreatedAsync();
+        var config = new ArrInstanceConfig { URI = "http://fixture", Type = "radarr" };
+        var key = V2Key("first", config, 8);
+        MaintenancePersistence.Write(db, key, new { Marker = RadarrClient.NewSearchReceipt() });
+        var before = (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data;
+        using var owner = TorrentCommandProcessOwner.OpenLease(_scratch.FullName, Guid.NewGuid().ToString("N"));
+        using var oldProcessing = new FileStream(Path.Combine(_scratch.FullName, "old.toml.write-lock"),
+            FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
+        var configPath = Path.Combine(_scratch.FullName, "new.toml");
+        using var safety = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        (await RadarrSearchReceipt.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(0);
+        (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data.Should().Be(before);
+        oldProcessing.Dispose();
+        var unpublished = Path.Combine(Path.GetDirectoryName(owner.Name)!, Guid.NewGuid().ToString("N"));
+        owner.Dispose();
+        File.WriteAllBytes(unpublished, []);
+        (await RadarrSearchReceipt.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(0);
+        (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data.Should().Be(before);
+        File.Delete(unpublished);
+        (await RadarrSearchReceipt.RecoverStartupPredispatchAsync(db, configPath, _scratch.FullName, safety.Token)).Should().Be(1);
+        JObject.Parse((await db.MaintenanceState.AsNoTracking().SingleAsync()).Data)["Owner"]!.Value<string>().Should().Be("exited");
     }
 
     [Fact]

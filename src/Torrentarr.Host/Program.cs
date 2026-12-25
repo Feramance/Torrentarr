@@ -488,7 +488,7 @@ try
         {
             TorrentCommandProcessOwner.Start(basePath);
             await TorrentCommandProcessOwner.RecoverExitedAsync(db);
-            await RadarrSearchReceipt.RecoverStartupPredispatchAsync(db, ConfigurationLoader.GetDefaultConfigPath());
+            await RadarrSearchReceipt.RecoverStartupPredispatchAsync(db, ConfigurationLoader.GetDefaultConfigPath(), basePath);
         }
     }
 

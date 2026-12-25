@@ -53,9 +53,17 @@ public static class RadarrSearchReceipt
 
     // Ownerless V2 rows predate the liveness field. Drain existing processing before marking
     // their preparation abandoned; a worker cannot still be preparing a profile inside this barrier.
-    public static Task<int> RecoverStartupPredispatchAsync(TorrentarrDbContext db, string configPath, CancellationToken ct = default)
-        => ConfigMutationGuard.RunQueuedRenameAsync(configPath, () => SqliteWriteRetry.RunAsync(db, "recover predispatch Radarr searches",
-            token => MarkPredispatchRecoverableAsync(db, null, token), ct), ct);
+    public static Task<int> RecoverStartupPredispatchAsync(TorrentarrDbContext db, string configPath, string dataDirectory, CancellationToken ct = default)
+        => ConfigMutationGuard.RunQueuedRenameAsync(configPath, async () =>
+        {
+            // A prior worker can have a different config path in this same data directory.
+            // Its marker must be released before we can assume ownerless preparation stopped.
+            try { await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(db, dataDirectory, ct); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; }
+            if (TorrentCommandProcessOwner.HasUnverifiedForeignOwner(dataDirectory)) return 0;
+            return await SqliteWriteRetry.RunAsync(db, "recover predispatch Radarr searches",
+                token => MarkPredispatchRecoverableAsync(db, null, token), ct);
+        }, ct);
 
     // A verified process exit ends its preparation, but is never evidence about a timed POST.
     internal static async Task<int> MarkPredispatchRecoverableAsync(TorrentarrDbContext db, string? owner, CancellationToken ct)

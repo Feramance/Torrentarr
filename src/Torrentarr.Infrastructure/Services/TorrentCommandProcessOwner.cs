@@ -20,6 +20,26 @@ public static class TorrentCommandProcessOwner
 
     private static string DirectoryPath(string dataDirectory) => Path.Combine(dataDirectory, ".torrentarr-command-owners");
 
+    // Ownerless legacy search claims cannot identify a worker. Any other marker (even
+    // unpublished or inaccessible) denies recovery until the existing exit scan proves it gone.
+    internal static bool HasUnverifiedForeignOwner(string dataDirectory)
+    {
+        try
+        {
+            var sawOwn = Id == null;
+            foreach (var path in Directory.EnumerateFileSystemEntries(DirectoryPath(dataDirectory)))
+            {
+                var owner = Path.GetFileName(path);
+                if (!Guid.TryParseExact(owner, "N", out _)) continue;
+                if (owner != Id) return true;
+                sawOwn = true;
+            }
+            return !sawOwn;
+        }
+        catch (DirectoryNotFoundException) { return Id != null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return true; }
+    }
+
     internal static FileStream OpenLease(string dataDirectory, string owner)
     {
         var directory = DirectoryPath(dataDirectory);
