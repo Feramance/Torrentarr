@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using Microsoft.EntityFrameworkCore;
@@ -17,7 +18,66 @@ public static class RadarrSearchReceipt
     private const string MarkerPrefix = "Torrentarr/";
     public sealed record Hold(Guid Id, string Instance, int MovieId);
 
-    private sealed record Claim(string Marker, int? AcceptedId = null, long? SubmittedAt = null, string? ReplacementAction = null);
+    private const string ExitedOwner = "exited";
+    private static readonly string UnregisteredOwner = Guid.NewGuid().ToString("N");
+    private static string CurrentOwner => TorrentCommandProcessOwner.Id ?? UnregisteredOwner;
+    private static readonly ConcurrentDictionary<string, byte> ActiveMarkers = new(StringComparer.Ordinal);
+
+    private sealed record Claim(string Marker, int? AcceptedId = null, long? SubmittedAt = null, string? ReplacementAction = null,
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? Owner = null);
+
+    private sealed class ActiveClaim : IDisposable
+    {
+        public string Marker { get; } = RadarrClient.NewSearchReceipt();
+        public ActiveClaim()
+        {
+            if (!ActiveMarkers.TryAdd(Marker, 0)) throw new InvalidOperationException("Duplicate local Radarr search marker.");
+        }
+        public void Dispose() => ActiveMarkers.TryRemove(Marker, out _);
+    }
+
+    private static bool ValidMarker(string? marker) => marker != null && marker.StartsWith(MarkerPrefix, StringComparison.Ordinal)
+        && Guid.TryParseExact(marker.AsSpan(MarkerPrefix.Length), "N", out var id) && id != Guid.Empty;
+
+    private static bool IsV2Key(string key)
+    {
+        if (!key.EndsWith("|" + Kind, StringComparison.Ordinal)) return false;
+        var scope = key.AsSpan(0, key.Length - Kind.Length - 1);
+        var separator = scope.LastIndexOf('|');
+        var colon = scope.LastIndexOf(':');
+        return separator > 0 && colon == separator + 1 + "V2-".Length + 64
+            && scope[(separator + 1)..].StartsWith("V2-", StringComparison.Ordinal)
+            && scope[(separator + 4)..colon].ToString().All(Uri.IsHexDigit)
+            && int.TryParse(scope[(colon + 1)..], out var movieId) && movieId > 0;
+    }
+
+    // Ownerless V2 rows predate the liveness field. Drain existing processing before marking
+    // their preparation abandoned; a worker cannot still be preparing a profile inside this barrier.
+    public static Task<int> RecoverStartupPredispatchAsync(TorrentarrDbContext db, string configPath, CancellationToken ct = default)
+        => ConfigMutationGuard.RunQueuedRenameAsync(configPath, () => SqliteWriteRetry.RunAsync(db, "recover predispatch Radarr searches",
+            token => MarkPredispatchRecoverableAsync(db, null, token), ct), ct);
+
+    // A verified process exit ends its preparation, but is never evidence about a timed POST.
+    internal static async Task<int> MarkPredispatchRecoverableAsync(TorrentarrDbContext db, string? owner, CancellationToken ct)
+    {
+        if (!db.Database.IsSqlite()) return 0;
+        var rows = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.EndsWith("|" + Kind)
+            && row.Key.Contains("|V2-")).Select(row => new { row.Key, row.Data }).ToListAsync(ct);
+        var changed = 0;
+        foreach (var row in rows)
+        {
+            if (!IsV2Key(row.Key)) continue;
+            Claim? claim;
+            try { claim = JsonConvert.DeserializeObject<Claim>(row.Data); }
+            catch (JsonException) { continue; }
+            if (claim is not { AcceptedId: null, SubmittedAt: null } || claim.Owner != owner || !ValidMarker(claim.Marker)) continue;
+            var next = JsonConvert.SerializeObject(claim with { Owner = ExitedOwner });
+            // Preserve the key and replacement scope; only the matching search may take over later.
+            changed += await db.Database.ExecuteSqlInterpolatedAsync(
+                $"UPDATE torrentarr_maintenance_state SET Data={next} WHERE Key={row.Key} AND Data={row.Data}", ct);
+        }
+        return changed;
+    }
 
     private static async Task<List<(Hold Hold, string Key, string Data, bool Confirmed)>> ReadHoldsAsync(TorrentarrDbContext db)
     {
@@ -29,10 +89,8 @@ public static class RadarrSearchReceipt
             Claim? claim;
             try { claim = JsonConvert.DeserializeObject<Claim>(row.Data); }
             catch (JsonException) { continue; }
-            if (claim is not { Marker: { } marker }
-                || !marker.StartsWith(MarkerPrefix, StringComparison.Ordinal)
-                || !Guid.TryParseExact(marker.AsSpan(MarkerPrefix.Length), "N", out var id) || id == Guid.Empty)
-                continue;
+            if (claim is not { Marker: { } marker } || !ValidMarker(marker)) continue;
+            var id = Guid.ParseExact(marker.AsSpan(MarkerPrefix.Length), "N");
             var scope = row.Key.AsSpan(0, row.Key.Length - Kind.Length - 1);
             var separator = scope.LastIndexOf('|');
             var colon = scope.LastIndexOf(':');
@@ -93,20 +151,30 @@ public static class RadarrSearchReceipt
         var replacementAction = SonarrSearchHolds.RetryCompletion.Subject;
         var canonicalUri = CanonicalEndpoint(config.URI);
         var canonicalHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonicalUri)));
-        var key = MaintenancePersistence.Key(instance, $"V2-{canonicalHash}:{movieId}", Kind);
+        var currentKey = MaintenancePersistence.Key(instance, $"V2-{canonicalHash}:{movieId}", Kind);
+        var key = currentKey;
+        using var active = new ActiveClaim();
+        var candidateClaim = new Claim(active.Marker, ReplacementAction: replacementAction, Owner: CurrentOwner);
+        var candidate = JsonConvert.SerializeObject(candidateClaim);
         async Task<string?> ReadAsync() => await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
             .Select(row => row.Data).SingleOrDefaultAsync(ct);
+        var scope = instance.ToUpperInvariant() + "|";
+        var suffix = $":{movieId}|{Kind}";
+        var currentSuffix = $"|V2-{canonicalHash}{suffix}";
+        var rawLegacySuffix = $"|{ArrActivityTracking.ServerKey(config)}{suffix}";
+        var canonicalLegacySuffix = $"|{canonicalHash}{suffix}";
+        var legacyRows = db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(scope)
+            && !row.Key.StartsWith(scope + "V2-") && row.Key.EndsWith(suffix));
+        Task<bool> AliasHoldAsync() => db.MaintenanceState.AsNoTracking().AnyAsync(row => !row.Key.StartsWith(scope)
+            && (row.Key.EndsWith(currentSuffix) || row.Key.EndsWith(rawLegacySuffix)
+                || row.Key.EndsWith(canonicalLegacySuffix)), ct);
 
         var stored = await ReadAsync();
         var ownsNewClaim = false;
         if (stored == null)
         {
             // Previous keys stored only a case-sensitive URL hash; an unknown hash can't prove a distinct endpoint.
-            var scope = instance.ToUpperInvariant() + "|";
-            var suffix = $":{movieId}|{Kind}";
-            var legacy = await db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(scope)
-                && !row.Key.StartsWith(scope + "V2-") && row.Key.EndsWith(suffix))
-                .Select(row => new { row.Key, row.Data }).Take(2).ToListAsync(ct);
+            var legacy = await legacyRows.Select(row => new { row.Key, row.Data }).Take(2).ToListAsync(ct);
             if (legacy is [var prior] && (prior.Key == MaintenancePersistence.Key(instance,
                     $"{ArrActivityTracking.ServerKey(config)}:{movieId}", Kind)
                 || prior.Key == MaintenancePersistence.Key(instance, $"{canonicalHash}:{movieId}", Kind)))
@@ -121,16 +189,9 @@ public static class RadarrSearchReceipt
         {
             // A previously managed alias may still own the external command; do not migrate
             // that receipt to a different catalog/profile owner or start another command.
-            var scope = instance.ToUpperInvariant() + "|";
-            var currentSuffix = $"|V2-{canonicalHash}:{movieId}|{Kind}";
-            var rawLegacySuffix = $"|{ArrActivityTracking.ServerKey(config)}:{movieId}|{Kind}";
-            var canonicalLegacySuffix = $"|{canonicalHash}:{movieId}|{Kind}";
-            if (await db.MaintenanceState.AsNoTracking().AnyAsync(row => !row.Key.StartsWith(scope)
-                && (row.Key.EndsWith(currentSuffix) || row.Key.EndsWith(rawLegacySuffix)
-                    || row.Key.EndsWith(canonicalLegacySuffix)), ct))
+            if (await AliasHoldAsync())
                 throw new RadarrSearchSubmissionUnknownException(previouslyHeld: true);
 
-            var candidate = JsonConvert.SerializeObject(new Claim(RadarrClient.NewSearchReceipt(), ReplacementAction: replacementAction));
             ownsNewClaim = await SqliteWriteRetry.RunAsync(db, "claim Radarr search",
                 token => db.Database.ExecuteSqlInterpolatedAsync(
                     $"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {candidate}) ON CONFLICT(Key) DO NOTHING", token), ct) == 1;
@@ -142,6 +203,20 @@ public static class RadarrSearchReceipt
         catch (JsonException) { throw new RadarrSearchSubmissionUnknownException(previouslyHeld: true); }
         if (claim == null || string.IsNullOrEmpty(claim.Marker) || claim.ReplacementAction != replacementAction)
             throw new RadarrSearchSubmissionUnknownException(previouslyHeld: !ownsNewClaim);
+
+        if (!ownsNewClaim && key == currentKey && claim.AcceptedId == null && claim.SubmittedAt == null
+            && ValidMarker(claim.Marker) && (claim.Owner == ExitedOwner
+                || claim.Owner == CurrentOwner && !ActiveMarkers.ContainsKey(claim.Marker)))
+        {
+            // Rotate the marker before preparing. Another caller may have already acquired it;
+            // never run preparation unless this exact compare-and-swap succeeds.
+            if (await legacyRows.AnyAsync(ct) || await AliasHoldAsync()
+                || !await MaintenancePersistence.FinishClaimAsync(db, key, stored!, candidate))
+                throw new RadarrSearchSubmissionUnknownException(previouslyHeld: true);
+            ownsNewClaim = true;
+            claim = candidateClaim;
+            stored = candidate;
+        }
 
         void FinishAfterProgress(string expected) =>
             ArrActivityTracking.CompleteSearchAfterProgress(() => MaintenancePersistence.RemoveAcceptedSearchReceiptAsync(db, key, expected));

@@ -354,9 +354,11 @@ holds with their owning section managed on its own before transferring
 control. An old section's matching unresolved receipt can hold the movie
 under its replacement as well; do not delete the database to bypass it.
 
-An interrupted search can leave a hold even if Torrentarr stopped before sending the
-command. Because Radarr command history is finite, missing history does not prove that
-no command ran. Torrentarr never releases the hold automatically on that evidence.
+A current-format search claim recorded before dispatch can recover automatically once
+Torrentarr has proved its preparation stopped. It rechecks the exact endpoint, item,
+replacement scope and other holds before preparing again. Older receipts or any claim
+whose dispatch might have started remain held. Because Radarr command history is finite,
+missing history does not prove that no command ran, and never authorizes an automatic retry.
 
 1. Stop every Host and Worker using that data directory. Then list unconfirmed
    holds with `Torrentarr.Host --radarr-search-holds`.

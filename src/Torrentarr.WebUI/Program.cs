@@ -278,6 +278,7 @@ using (var scope = app.Services.CreateScope())
     {
         TorrentCommandProcessOwner.Start(basePath);
         await TorrentCommandProcessOwner.RecoverExitedAsync(db);
+        await RadarrSearchReceipt.RecoverStartupPredispatchAsync(db, ConfigurationLoader.GetDefaultConfigPath());
     }
 }
 
