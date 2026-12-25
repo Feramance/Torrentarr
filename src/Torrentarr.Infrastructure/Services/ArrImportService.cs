@@ -179,13 +179,10 @@ public partial class ArrImportService : IArrImportService
         if (root == null || settings == null) return false;
         var dropped = history.Select(item => QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()))
             .OfType<string>().ToHashSet(StringComparer.Ordinal);
-        if (dropped.Count == 0 || !await IsUniqueExternalImportOwnerAsync(torrent, ct)) return false;
+        if (dropped.Count == 0) return false;
 
         var mapper = new PathMappingService();
         string? Mapped(string path) => QueuePayloadPath(mapper.Resolve(path, settings.Maintenance.PathMappings).LocalPath);
-        if (type != "readarr" && (dropped.Contains(root) || Mapped(torrent.ContentPath) is { } mappedRoot && dropped.Contains(mappedRoot)))
-            return true; // Keep exact, attributable content-root evidence compatible for download-level history.
-
         if (QueuePayloadPath(torrent.SavePath) is not { } save || _qbitManager.GetClient(torrent.ClientInstanceId) is not { } client)
             return false;
         var filters = _sharedFilters?.Capture(arr.Torrent);
@@ -206,7 +203,7 @@ public partial class ArrImportService : IArrImportService
             if (!IsSelectedImportMedia(file, name, arr.Torrent, type, filters)) continue;
             var raw = save.TrimEnd('/') + "/" + name;
             if (QueuePayloadPath(raw) is not { } owned || !owned.StartsWith(root + "/", StringComparison.Ordinal)
-                && (type != "readarr" || owned != root) || file.Progress != 1 || !seen.Add(owned))
+                && owned != root || file.Progress != 1 || !seen.Add(owned))
                 return false;
             var mapped = Mapped(raw);
             if (mapped != null && mapped != owned && !seen.Add(mapped)) return false;
@@ -214,7 +211,9 @@ public partial class ArrImportService : IArrImportService
             selected++;
         }
         // A single imported file cannot confirm a pack whose other selected media have no history.
-        return selected > 0 && await IsUniqueExternalImportOwnerAsync(torrent, ct);
+        return selected > 0 && ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client)
+            && await IsUniqueExternalImportOwnerAsync(torrent, ct)
+            && ReferenceEquals(_qbitManager.GetClient(torrent.ClientInstanceId), client);
     }
 
     // Arr's fallback history does not identify a client or incarnation. Never infer ownership
@@ -225,27 +224,37 @@ public partial class ArrImportService : IArrImportService
     private static async Task<bool> IsUniqueExternalImportOwnerAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
         TorrentInfo expected, CancellationToken ct)
     {
-        var found = false;
+        if (expected.AddedOn <= 0 || !ConfigCurrent()) return false;
+        ITorrentClient? ownerClient = null;
+        var observedClients = new List<(string Id, ITorrentClient Client)>();
         foreach (var (id, settings) in config.GetAllTorrentClients())
         {
             var owner = id.Equals(expected.ClientInstanceId, StringComparison.OrdinalIgnoreCase);
             if (!owner && (string.IsNullOrWhiteSpace(settings.Host) || settings.Host == "CHANGE_ME")) continue;
             var client = settings.Disabled ? null : registry.GetClient(id);
-            if (client == null) return false;
+            if (client == null || client.Identity is { } identity && !identity.InstanceId.Equals(id, StringComparison.OrdinalIgnoreCase)) return false;
+            observedClients.Add((id, client));
             var current = await client.GetTorrentAsync(expected.Hash, ct);
+            if (!ConfigCurrent() || !ReferenceEquals(registry.GetClient(id), client)) return false;
             if (!owner)
             {
                 if (current != null) return false;
                 continue;
             }
-            if (current == null || current.AddedOn != expected.AddedOn || current.IsAutomationExcluded()
-                || !CategoryPathHelper.CategoryEquals(current.Category, expected.Category)
-                || ClientPathKey(current.ContentPath) != ClientPathKey(expected.ContentPath)
-                || ClientPathKey(current.SavePath) != ClientPathKey(expected.SavePath))
-                return false;
-            found = true;
+            if (!MatchesOwner(current)) return false;
+            ownerClient = client;
         }
-        return found;
+        // Sibling queries may have taken time or retired an already-checked connection.
+        return ownerClient != null && MatchesOwner(await ownerClient.GetTorrentAsync(expected.Hash, ct))
+            && ConfigCurrent() && observedClients.All(entry => ReferenceEquals(registry.GetClient(entry.Id), entry.Client));
+
+        bool ConfigCurrent() => config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending();
+        bool MatchesOwner(TorrentInfo? current) => current != null && current.AddedOn == expected.AddedOn
+            && current.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
+            && current.EndpointBinding == expected.EndpointBinding && !current.IsAutomationExcluded()
+            && CategoryPathHelper.CategoryEquals(current.Category, expected.Category)
+            && ClientPathKey(current.ContentPath) == ClientPathKey(expected.ContentPath)
+            && ClientPathKey(current.SavePath) == ClientPathKey(expected.SavePath);
     }
 
     private sealed record VerifiedImportMapping(string Host, string ClientEndpoint, JArray Mappings);

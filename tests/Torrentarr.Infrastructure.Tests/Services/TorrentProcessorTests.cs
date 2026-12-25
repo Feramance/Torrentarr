@@ -75,7 +75,8 @@ public sealed class TorrentProcessorTests : IDisposable
             AmountLeft = 0,
             UploadSpeed = 0,
             RatioLimit = -1,
-            SeedingTimeLimit = -1
+            SeedingTimeLimit = -1,
+            InactiveSeedingTimeLimit = -1
         };
         var config = new TorrentarrConfig();
         config.Settings.Tagless = true;
@@ -138,7 +139,7 @@ public sealed class TorrentProcessorTests : IDisposable
         var client = new Mock<ITorrentClient>();
         client.Setup(c => c.GetCategoriesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(new Dictionary<string, TorrentClientCategory>
         {
-            ["movies/4k"] = new(),
+            ["movies/4k"] = new() { ShareLimits = new(-2, -2, -2, "Default", "Default") },
             ["movies"] = new() { ShareLimits = new(1, -2, -1, "Default", "Default") }
         });
         client.Setup(c => c.GetGlobalShareLimitsAsync(It.IsAny<CancellationToken>()))
@@ -202,6 +203,7 @@ public sealed class TorrentProcessorTests : IDisposable
             CompletionOn = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds(),
             RatioLimit = -1,
             SeedingTimeLimit = -1,
+            InactiveSeedingTimeLimit = -1,
             IsPrivate = false
         };
         var first = Torrent("stoppedUP");
@@ -443,6 +445,7 @@ public sealed class TorrentProcessorTests : IDisposable
         if (owned) MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", torrent.Hash, "routine-pause"),
             new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn });
         var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
@@ -450,8 +453,10 @@ public sealed class TorrentProcessorTests : IDisposable
         var seeding = new Mock<ISeedingService>();
         seeding.Setup(s => s.GetProtectionDecisions(torrent, It.IsAny<IReadOnlyList<TorrentTracker>>(), false))
             .Returns([new() { State = protection == "native-stop" ? "protected" : protection, NativeStopLimitRisk = protection == "native-stop" }]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance,
-            new Mock<ITorrentClientRegistry>().Object, _db, config,
+            registry.Object, _db, config,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding.Object);
         var resume = typeof(TorrentProcessor).GetMethod("HandleProtectedPauseAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
         (await (Task<bool>)resume.Invoke(processor, [client.Object, torrent, CancellationToken.None])!).Should().Be(expected || protection == "native-stop");
@@ -958,6 +963,8 @@ public sealed class TorrentProcessorTests : IDisposable
             .ReturnsAsync(() => [Row(changedEndpoint ? "new" : "verified")]);
         client.Setup(c => c.GetTorrentsAsync(category, It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => [Row("verified")]);
+        client.Setup(c => c.GetTorrentAsync("manual", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => Row(changedEndpoint ? "new" : "verified"));
         client.Setup(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient(name)).Returns(client.Object);
@@ -1688,6 +1695,7 @@ public sealed class TorrentProcessorTests : IDisposable
             ContentPath = "/downloads/completed/item",
             RatioLimit = -1,
             SeedingTimeLimit = -1,
+            InactiveSeedingTimeLimit = -1,
             IsPrivate = false,
             QBitInstanceName = instance
         };
@@ -1899,7 +1907,8 @@ public sealed class TorrentProcessorTests : IDisposable
             UploadSpeed = 0,
             IsPrivate = false,
             RatioLimit = -1,
-            SeedingTimeLimit = -1
+            SeedingTimeLimit = -1,
+            InactiveSeedingTimeLimit = -1
         };
         await using var arr = new IdleArrFixture();
         var config = new TorrentarrConfig();

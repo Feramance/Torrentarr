@@ -255,10 +255,9 @@ public partial class ArrImportService
                     var history = await ArrActivityCollector.ReadAsync(arr,
                         $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType=3", token);
                     var operation = new ArrActivityOperation { Type = "radarr", DownloadId = torrent.Hash, SubmittedAt = receipt.SubmittedAt };
-                    if (history.Any(item => item["movieId"]?.Value<int?>() == receipt.MovieId
-                        && ArrActivityCollector.PositiveImport(item, operation)
-                        && (item["data"]?["droppedPath"]?.Value<string>() is not { Length: > 0 } dropped
-                            || ClientPathKey(dropped) == ClientPathKey(receipt.Path))) && matching.Length == 0
+                    if (history.Any(item => ArrActivityCollector.PositiveImport(item, operation)
+                        && ArrActivityCollector.NativeHistoryId(item["movieId"]) == receipt.MovieId
+                        && ClientPathKey(item["data"]!["droppedPath"]!.Value<string>()) == ClientPathKey(receipt.Path)) && matching.Length == 0
                         && !await RescueImportActiveAsync(client, instance, receipt, torrent, token)
                         && await RescueTorrentUnchangedAsync(torrent, token, requireMissing: allowMissing))
                     {

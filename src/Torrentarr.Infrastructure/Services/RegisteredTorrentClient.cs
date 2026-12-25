@@ -131,6 +131,11 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
     public Task<bool> RecheckTorrentsAsync(List<string> hashes, CancellationToken ct = default) => UseAsync(() => client.RecheckTorrentsAsync(hashes, ct));
     public Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, CancellationToken ct = default) => UseAsync(() => client.SetShareLimitsAsync(hash, ratioLimit, seedingTimeLimit, ct));
     public Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, long inactiveSeedingTimeLimit, CancellationToken ct = default) => UseAsync(() => client.SetShareLimitsAsync(hash, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, ct));
+    public Task<bool> SetShareLimitsAsync(TorrentInfo expected, double ratioLimit, long seedingTimeLimit, long? inactiveSeedingTimeLimit, CancellationToken ct = default)
+        => expected.EndpointBinding != EndpointBinding ? Task.FromResult(false)
+            : UseAsync(() => client is QBittorrentClient qbit
+                ? qbit.SetShareLimitsVerifiedAsync(expected, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, isCurrent, ct)
+                : client.SetShareLimitsAsync(expected, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, ct));
     public Task<bool> SetDownloadLimitAsync(string hash, long limit, CancellationToken ct = default) => UseAsync(() => client.SetDownloadLimitAsync(hash, limit, ct));
     public Task<bool> SetUploadLimitAsync(string hash, long limit, CancellationToken ct = default) => UseAsync(() => client.SetUploadLimitAsync(hash, limit, ct));
     public Task<bool> SetSuperSeedingAsync(string hash, bool enabled, CancellationToken ct = default) => UseAsync(() => client.SetSuperSeedingAsync(hash, enabled, ct));

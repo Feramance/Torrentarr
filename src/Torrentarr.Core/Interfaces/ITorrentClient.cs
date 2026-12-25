@@ -43,6 +43,9 @@ public interface ITorrentClient
     Task<bool> RecheckTorrentsAsync(List<string> hashes, CancellationToken ct = default);
     Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, CancellationToken ct = default);
     Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, long inactiveSeedingTimeLimit, CancellationToken ct = default) => Task.FromResult(false);
+    // Adapters must bind the mutation to a fresh observation of this exact torrent.
+    Task<bool> SetShareLimitsAsync(TorrentInfo expected, double ratioLimit, long seedingTimeLimit, long? inactiveSeedingTimeLimit, CancellationToken ct = default)
+        => Task.FromResult(false);
     Task<bool> SetDownloadLimitAsync(string hash, long limit, CancellationToken ct = default);
     Task<bool> SetUploadLimitAsync(string hash, long limit, CancellationToken ct = default);
     Task<bool> SetSuperSeedingAsync(string hash, bool enabled, CancellationToken ct = default);

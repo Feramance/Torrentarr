@@ -153,7 +153,9 @@ public partial class TorrentProcessor : ITorrentProcessor
         if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
             || run && !CanResumeAutomatically(torrent)) return false;
         return LogActionResult(torrent, action, await TorrentStateCommands.SetRunningAsync(
-            _dbContext, client, torrent, run, observedAt, ct, ownRoutinePause: true));
+            _dbContext, _config, _qbitManager, client, torrent, run, observedAt, ct, ownRoutinePause: true,
+            authorizeCurrent: run ? CanResumeAutomatically : current => !current.SuperSeeding
+                && !current.State.Equals("forcedUP", StringComparison.OrdinalIgnoreCase)));
     }
 
     private async Task<bool> HandleProtectedPauseAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
@@ -675,8 +677,10 @@ public partial class TorrentProcessor : ITorrentProcessor
             ContentPath = torrent.ContentPath,
             State = torrent.State,
             Progress = torrent.Progress,
-            LastActivity = torrent.LastActivity
+            LastActivity = torrent.LastActivity,
+            EndpointBinding = torrent.EndpointBinding
         };
+        if (torrent.ObservedAmountLeft is { } remaining) inspected.AmountLeft = remaining;
         var hasValidMedia = false;
         FailureDiagnosis? validationFailure = null;
         if (Directory.Exists(contentPath))

@@ -332,6 +332,30 @@ public class SeedingService : ISeedingService
         }
     }
 
+    private Task<TorrentInfo?> ReadMutationTargetAsync(ITorrentClient client, TorrentInfo expected, CancellationToken ct,
+        bool exactRemovalCandidate = false)
+        => ReadMutationTargetAsync(_config, _qbitManager, client, expected, ct, exactRemovalCandidate);
+
+    internal static async Task<TorrentInfo?> ReadMutationTargetAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
+        ITorrentClient client, TorrentInfo expected, CancellationToken ct, bool exactRemovalCandidate = false)
+    {
+        bool Current() => config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
+            && config.GetTorrentClient(expected.ClientInstanceId) is { Disabled: false }
+            && ReferenceEquals(registry.GetClient(expected.ClientInstanceId), client);
+        if (!Current() || expected.AddedOn <= 0 || expected.IsAutomationExcluded()) return null;
+
+        var current = await client.GetTorrentAsync(expected.Hash, ct);
+        if (!Current() || current == null || current.IsAutomationExcluded()
+            || !current.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
+            || current.EndpointBinding != expected.EndpointBinding || current.AddedOn != expected.AddedOn
+            || current.EndpointBinding != null && (!current.HasObservedCategory || client.Capabilities.Tags && !current.HasObservedTags)
+            || current.Category != expected.Category || current.SavePath != expected.SavePath
+            || current.ContentPath != expected.ContentPath
+            || exactRemovalCandidate && !SameRemovalCandidate(expected, current)) return null;
+        current.ClientInstanceId = expected.ClientInstanceId;
+        return current;
+    }
+
     private async Task<List<TorrentTracker>> ReadTrackerEvidenceAsync(ITorrentClient client, TorrentInfo torrent,
         CancellationToken ct, bool readPrivacy = false)
     {
@@ -558,7 +582,7 @@ public class SeedingService : ISeedingService
         }
         foreach (var decision in decisions.Where(d => d.State != "eligible"))
         {
-            decision.NativeStopLimitRisk = torrent.RatioLimit != -1 || torrent.SeedingTimeLimit != -1 || (torrent.InactiveSeedingTimeLimit.HasValue && torrent.InactiveSeedingTimeLimit != -1);
+            decision.NativeStopLimitRisk = !NativeLimitsUnlimited(torrent);
             if (decision.NativeStopLimitRisk) decision.Reason += " Native stop limits may interrupt seeding; changes require verification.";
         }
         foreach (var decision in decisions)
@@ -572,10 +596,8 @@ public class SeedingService : ISeedingService
         IReadOnlyCollection<string> requested, CancellationToken ct)
     {
         if (!client.Capabilities.TrackerMutation || requested.Count == 0) return;
-        var current = (await ReadInventoryAsync(torrent.ClientInstanceId, client, null, ct, authoritative: false))
-            .FirstOrDefault(t => t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
-        if (current == null || !SameRemovalCandidate(torrent, current)) return;
-        current.ClientInstanceId = torrent.ClientInstanceId;
+        var current = await ReadMutationTargetAsync(client, torrent, ct, exactRemovalCandidate: true);
+        if (current == null) return;
         var announces = (await ReadTrackerEvidenceAsync(client, current, ct, readPrivacy: true))
             .Where(t => t.Tier >= 0 && ExtractTrackerHost(t.Url).Length != 0).ToList();
         if (!HnrAllowsDelete(current, announces)) return;
@@ -588,7 +610,12 @@ public class SeedingService : ISeedingService
             remaining.Remove(tracker.Url);
             remove.Add(tracker.Url);
         }
-        if (remove.Count != 0 && !await client.RemoveTrackersAsync(current.Hash, remove, ct))
+        if (remove.Count == 0) return;
+        var latest = await ReadMutationTargetAsync(client, current, ct, exactRemovalCandidate: true);
+        if (latest == null || latest.IsPrivate.HasValue && latest.IsPrivate != current.IsPrivate) return;
+        latest.IsPrivate ??= current.IsPrivate;
+        if (!HnrAllowsDelete(latest, announces)) return;
+        if (!await client.RemoveTrackersAsync(latest.Hash, remove, ct))
             throw new IOException("Torrent client rejected tracker removal.");
     }
 
@@ -1460,40 +1487,115 @@ public class SeedingService : ISeedingService
     internal Task ReconcileProtectionLimitsAsync(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers, CancellationToken ct) =>
         ReconcileProtectionLimitsFromDecisionsAsync(torrent, GetProtectionDecisions(torrent, trackers, observe: true), ct);
 
+    private static bool ValidRatioLimit(double? value) => value.HasValue && double.IsFinite(value.Value)
+        && (value.Value is -2 or -1 || value.Value >= 0);
+    private static bool ValidTimeLimit(long? value) => value is >= -2;
+    private static bool NativeLimitsKnown(TorrentInfo torrent) => ValidRatioLimit(torrent.ReportedRatioLimit)
+        && ValidTimeLimit(torrent.ReportedSeedingTimeLimit)
+        && (ValidTimeLimit(torrent.InactiveSeedingTimeLimit) || torrent.InactiveSeedingTimeLimit == null && torrent.HasVerifiedNoInactiveSeedingTimeLimit);
+    private static bool NativeLimitsUnlimited(TorrentInfo torrent) => NativeLimitsKnown(torrent)
+        && torrent.ReportedRatioLimit == -1 && torrent.ReportedSeedingTimeLimit == -1
+        && torrent.InactiveSeedingTimeLimit is null or -1;
+
     internal async Task ReconcileProtectionLimitsFromDecisionsAsync(TorrentInfo torrent, IReadOnlyList<ProtectionDecision> decisions, CancellationToken ct)
     {
-        if (torrent.IsAutomationExcluded()) return;
+        using var configuration = _config.BeginOperation();
+        using var cycle = _config.BeginCycle(ct);
+        ct = cycle.Token;
+        if (torrent.IsAutomationExcluded() || torrent.AddedOn <= 0 || !NativeLimitsKnown(torrent)) return;
         var client = GetClient(torrent);
         if (client == null || !client.Capabilities.PerTorrentLimits || !_config.IsOperationCurrent()) return;
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, torrent.EndpointBinding == null
             ? "native-limits" : "native-limits:" + torrent.EndpointBinding);
-        var state = MaintenancePersistence.Read<ProtectionObservation>(_dbContext, key);
+        var saved = _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data);
+        var previous = await saved.SingleOrDefaultAsync(ct);
+        var state = previous == null ? new ProtectionObservation()
+            : Newtonsoft.Json.JsonConvert.DeserializeObject<ProtectionObservation>(previous)
+                ?? throw new InvalidDataException("Invalid native-limit protection receipt.");
         if (state.AddedOn != torrent.AddedOn) state = new();
-        var configured = torrent.IsPrivate != false || HasConfiguredProtection(torrent);
-        if (!configured && !state.PreviousRatioLimit.HasValue) return;
-        var blocked = configured && decisions.Any(d => d.State != "eligible");
-        var unlimited = torrent.RatioLimit == -1 && torrent.SeedingTimeLimit == -1
-            && (torrent.InactiveSeedingTimeLimit == null || torrent.InactiveSeedingTimeLimit == -1);
-        async Task<bool> Set(double ratio, long time, long? inactive) => inactive.HasValue
-            ? await client.SetShareLimitsAsync(torrent.Hash, ratio, time, inactive.Value, ct)
-            : await client.SetShareLimitsAsync(torrent.Hash, ratio, time, ct);
-        if (blocked && !unlimited)
+        bool HasPrior() => state.PreviousRatioLimit.HasValue || state.PreviousTimeLimit.HasValue
+            || state.PreviousInactiveTimeLimit.HasValue;
+        bool Blocked(TorrentInfo target, IReadOnlyList<ProtectionDecision> evidence)
+            => (target.IsPrivate != false || HasConfiguredProtection(target))
+                && (evidence.Count == 0 || evidence.Any(d => d.State != "eligible"));
+        if (Blocked(torrent, decisions) ? NativeLimitsUnlimited(torrent) : !HasPrior()) return;
+
+        // Only candidates that may need a mutation get additional fresh tracker and identity reads.
+        var trackers = await ReadTrackerEvidenceAsync(client, torrent, ct);
+        var current = await ReadMutationTargetAsync(client, torrent, ct);
+        if (current == null || !NativeLimitsKnown(current)) return;
+        await TrackerObservation.RefreshPropertiesAsync(client, current, ct, readPrivacy: true, readSeedingTime: true);
+        if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending() || !ReferenceEquals(GetClient(torrent), client)) return;
+        var blocked = Blocked(current, GetProtectionDecisions(current, trackers));
+
+        bool KnownOriginalRatio() => ValidRatioLimit(state.PreviousRatioLimit)
+            && (state.NativeLimitsObserved || state.PreviousRatioLimit != 0);
+        bool KnownOriginalTime() => ValidTimeLimit(state.PreviousTimeLimit)
+            && (state.NativeLimitsObserved || state.PreviousTimeLimit != 0);
+        bool SameOriginals() => current.ReportedRatioLimit == state.PreviousRatioLimit
+            && current.ReportedSeedingTimeLimit == state.PreviousTimeLimit
+            && (!current.InactiveSeedingTimeLimit.HasValue || state.PreviousInactiveTimeLimit == null
+                || current.InactiveSeedingTimeLimit == state.PreviousInactiveTimeLimit);
+        bool Current() => _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
+            && ReferenceEquals(GetClient(torrent), client);
+        async Task<bool> ClaimAsync()
         {
-            state.AddedOn = torrent.AddedOn;
-            // A partially applied request must not replace original limits with unlimited values.
-            if (!state.PreviousRatioLimit.HasValue || torrent.RatioLimit != -1) state.PreviousRatioLimit = torrent.RatioLimit;
-            if (!state.PreviousTimeLimit.HasValue || torrent.SeedingTimeLimit != -1) state.PreviousTimeLimit = torrent.SeedingTimeLimit;
-            if (!state.PreviousInactiveTimeLimit.HasValue || torrent.InactiveSeedingTimeLimit is not null and not -1) state.PreviousInactiveTimeLimit = torrent.InactiveSeedingTimeLimit;
-            MaintenancePersistence.Write(_dbContext, key, state);
-            // Keep the risk until a subsequent client inventory confirms the requested limits.
-            if (!await Set(-1, -1, torrent.InactiveSeedingTimeLimit.HasValue ? -1 : null))
+            state.NativeLimitAttempt = Guid.NewGuid().ToString("N");
+            var value = Newtonsoft.Json.JsonConvert.SerializeObject(state);
+            return Current() && await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+                    INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {value})
+                    ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data WHERE Data={previous ?? ""}
+                    """, ct) == 1;
+        }
+        async Task ForgetAsync()
+        {
+            if (previous != null && _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
+                && ReferenceEquals(GetClient(torrent), client))
+                await MaintenancePersistence.FinishClaimAsync(_dbContext, key, previous, null);
+        }
+
+        if (blocked)
+        {
+            if (NativeLimitsUnlimited(current)) return;
+            // Keep the original value where our previous request already cleared that component.
+            // Legacy zero values cannot be distinguished from absent evidence unless observed now.
+            var hadPrior = HasPrior();
+            if (hadPrior && (current.ReportedRatioLimit == -1 && !KnownOriginalRatio()
+                || current.ReportedSeedingTimeLimit == -1 && !KnownOriginalTime()
+                || state.PreviousInactiveTimeLimit.HasValue && !ValidTimeLimit(state.PreviousInactiveTimeLimit)))
+                return;
+            state.AddedOn = current.AddedOn;
+            if (!hadPrior || current.ReportedRatioLimit != -1) state.PreviousRatioLimit = current.ReportedRatioLimit;
+            if (!state.PreviousTimeLimit.HasValue || current.ReportedSeedingTimeLimit != -1) state.PreviousTimeLimit = current.ReportedSeedingTimeLimit;
+            if (!state.PreviousInactiveTimeLimit.HasValue || current.InactiveSeedingTimeLimit is not null and not -1)
+                state.PreviousInactiveTimeLimit = current.InactiveSeedingTimeLimit;
+            state.NativeLimitsObserved = true;
+            if (!await ClaimAsync() || !Current()) return;
+            if (!await client.SetShareLimitsAsync(current, -1, -1, current.InactiveSeedingTimeLimit.HasValue ? -1 : null, ct))
                 _logger.LogWarning("Unable to clear conflicting native stop limits for {Hash}; protection remains active", torrent.Hash);
         }
-        else if (!blocked && state.PreviousRatioLimit.HasValue)
+        else if (HasPrior())
         {
-            // Restore only values still owned by Torrentarr, preserving later user changes.
-            if (!unlimited || await Set(state.PreviousRatioLimit.Value, state.PreviousTimeLimit ?? -1, state.PreviousInactiveTimeLimit))
-                MaintenancePersistence.Write(_dbContext, key, new ProtectionObservation());
+            if (!KnownOriginalRatio() || !KnownOriginalTime()
+                || state.PreviousInactiveTimeLimit.HasValue && !ValidTimeLimit(state.PreviousInactiveTimeLimit))
+                return;
+            // If a verified old client no longer supports an originally observed field, retain that receipt
+            // until a compatible version can restore it; still restore the supported ratio/time.
+            if (SameOriginals())
+            {
+                if (state.PreviousInactiveTimeLimit == null || current.InactiveSeedingTimeLimit.HasValue) await ForgetAsync();
+                return;
+            }
+            // A partial clearing/restoration can be recovered, but any third value is a user edit.
+            if ((current.ReportedRatioLimit != -1 && current.ReportedRatioLimit != state.PreviousRatioLimit)
+                || (current.ReportedSeedingTimeLimit != -1 && current.ReportedSeedingTimeLimit != state.PreviousTimeLimit)
+                || (state.PreviousInactiveTimeLimit.HasValue && current.InactiveSeedingTimeLimit.HasValue
+                    && current.InactiveSeedingTimeLimit != -1 && current.InactiveSeedingTimeLimit != state.PreviousInactiveTimeLimit))
+            { await ForgetAsync(); return; }
+            if (!await ClaimAsync() || !Current()) return;
+            if (!await client.SetShareLimitsAsync(current, state.PreviousRatioLimit!.Value, state.PreviousTimeLimit!.Value,
+                current.InactiveSeedingTimeLimit.HasValue ? state.PreviousInactiveTimeLimit ?? current.InactiveSeedingTimeLimit : null, ct))
+                _logger.LogWarning("Unable to restore native stop limits for {Hash}; original limits remain pending", torrent.Hash);
         }
     }
 
@@ -1540,6 +1642,7 @@ public class SeedingService : ISeedingService
             try
             {
                 var limitBytes = dlLimit > 0 ? dlLimit * 1024 : -1;
+                if (await ReadMutationTargetAsync(client, torrent, cancellationToken) == null) return;
                 var accepted = await client.SetDownloadLimitAsync(torrent.Hash, limitBytes, cancellationToken);
                 _logger.LogInformation("Download limit requested for '{Name}': {Limit} KB/s, accepted={Accepted}", torrent.Name, dlLimit, accepted);
             }
@@ -1555,6 +1658,7 @@ public class SeedingService : ISeedingService
             try
             {
                 var limitBytes = ulLimit > 0 ? ulLimit * 1024 : -1;
+                if (await ReadMutationTargetAsync(client, torrent, cancellationToken) == null) return;
                 var accepted = await client.SetUploadLimitAsync(torrent.Hash, limitBytes, cancellationToken);
                 _logger.LogInformation("Upload limit requested for '{Name}': {Limit} KB/s, accepted={Accepted}", torrent.Name, ulLimit, accepted);
             }
@@ -1570,43 +1674,37 @@ public class SeedingService : ISeedingService
         TorrentInfo torrent,
         CancellationToken cancellationToken)
     {
-        var meetsRequirements = await MeetsSeedingRequirementsAsync(torrent.Hash, torrent.Category, torrent.QBitInstanceName, cancellationToken);
-        var hasAllowedSeedingTag = HasTag(torrent, AllowedSeedingTag);
+        var current = await ReadMutationTargetAsync(client, torrent, cancellationToken);
+        if (current == null || current.Progress < 1 || HasTag(current, FreeSpacePausedTag)) return;
+        await TrackerObservation.RefreshPropertiesAsync(client, current, cancellationToken, readSeedingTime: true);
+        IReadOnlyList<TorrentTracker> announces = _config.Settings.TrackerRules is { Count: > 0 }
+            ? await ReadTrackerEvidenceAsync(client, current, cancellationToken) : [];
+        var observedSeedingTime = current.SeedingTime;
+        current = await ReadMutationTargetAsync(client, current, cancellationToken);
+        if (current == null || current.Progress < 1 || HasTag(current, FreeSpacePausedTag)) return;
+        if (current.SeedingTime < 0) current.SeedingTime = observedSeedingTime;
+        var stats = GetSeedingStats(current, announces);
+        var meetsRequirements = stats.MeetsTimeRequirement && stats.MeetsRatioRequirement;
+        var hasAllowedSeedingTag = HasTag(current, AllowedSeedingTag);
+        if (meetsRequirements == hasAllowedSeedingTag) return;
 
-        if (meetsRequirements && !hasAllowedSeedingTag)
+        if (_config.Settings.Tagless || !client.Capabilities.Tags)
         {
-            if (_config.Settings.Tagless || _qbitManager.GetClient(torrent.QBitInstanceName)?.Capabilities.Tags == false)
-            {
-                await _dbContext.TorrentLibrary
-                    .Where(t => t.Hash == torrent.Hash && t.QbitInstance == torrent.QBitInstanceName)
-                    .ExecuteUpdateAsync(s => s.SetProperty(t => t.AllowedSeeding, true), cancellationToken);
-            }
-            else
-            {
-                if (!await client.AddTagsAsync(
-                    new List<string> { torrent.Hash },
-                    new List<string> { AllowedSeedingTag },
-                    cancellationToken)) throw new IOException("Torrent client rejected the seeding tag update.");
-            }
-            _logger.LogInformation("AllowedSeeding set for torrent {Name} (Tagless={Tagless})", torrent.Name, _config.Settings.Tagless);
+            var changed = await _dbContext.TorrentLibrary
+                .Where(t => t.Hash == current.Hash && t.QbitInstance == current.QBitInstanceName
+                    && t.TorrentAddedOn == current.AddedOn && t.Category == current.Category)
+                .ExecuteUpdateAsync(s => s.SetProperty(t => t.AllowedSeeding, meetsRequirements), cancellationToken);
+            if (changed == 0) return;
         }
-        else if (!meetsRequirements && hasAllowedSeedingTag)
+        else
         {
-            if (_config.Settings.Tagless || _qbitManager.GetClient(torrent.QBitInstanceName)?.Capabilities.Tags == false)
-            {
-                await _dbContext.TorrentLibrary
-                    .Where(t => t.Hash == torrent.Hash && t.QbitInstance == torrent.QBitInstanceName)
-                    .ExecuteUpdateAsync(s => s.SetProperty(t => t.AllowedSeeding, false), cancellationToken);
-            }
-            else
-            {
-                if (!await client.RemoveTagsAsync(
-                    new List<string> { torrent.Hash },
-                    TorrentTags.ForRemoval(torrent.Tags, AllowedSeedingTag),
-                    cancellationToken)) throw new IOException("Torrent client rejected the seeding tag update.");
-            }
-            _logger.LogInformation("AllowedSeeding cleared for torrent {Name} (Tagless={Tagless})", torrent.Name, _config.Settings.Tagless);
+            var accepted = meetsRequirements
+                ? await client.AddTagsAsync([current.Hash], [AllowedSeedingTag], cancellationToken)
+                : await client.RemoveTagsAsync([current.Hash], TorrentTags.ForRemoval(current.Tags, AllowedSeedingTag), cancellationToken);
+            if (!accepted) throw new IOException("Torrent client rejected the seeding tag update.");
         }
+        _logger.LogInformation("AllowedSeeding updated for torrent {Name}: {Allowed} (Tagless={Tagless})",
+            current.Name, meetsRequirements, _config.Settings.Tagless);
     }
 
     private bool HasTag(TorrentInfo torrent, string tag)
@@ -1622,7 +1720,7 @@ public class SeedingService : ISeedingService
             if (dbEntry == null) return false;
             return tag switch
             {
-                AllowedSeedingTag => dbEntry.AllowedSeeding,
+                AllowedSeedingTag => dbEntry.TorrentAddedOn == torrent.AddedOn && dbEntry.Category == torrent.Category && dbEntry.AllowedSeeding,
                 FreeSpacePausedTag => dbEntry.FreeSpacePaused,
                 _ => false
             };
@@ -1793,6 +1891,7 @@ public class SeedingService : ISeedingService
             // AddTrackerIfMissing: torrent lacks this tracker → inject it
             if (client.Capabilities.TrackerMutation && cfg.AddTrackerIfMissing && !cfg.RemoveIfExists && !isPresent && !string.IsNullOrEmpty(cfg.Uri))
             {
+                if (await ReadMutationTargetAsync(client, torrent, ct) == null) return;
                 _logger.LogInformation("AddTrackerIfMissing: adding tracker host {Host} to [{Name}]", TrackerLogHost(cfg.Uri), torrent.Name);
                 if (!await client.AddTrackersAsync(torrent.Hash, new List<string> { cfg.Uri }, ct)) throw new IOException("Torrent client rejected tracker addition.");
                 _logger.LogInformation("Client accepted tracker addition for {Hash} on {Client}", torrent.Hash, torrent.ClientInstanceId);
@@ -1809,7 +1908,9 @@ public class SeedingService : ISeedingService
         }
         if (client.Capabilities.SuperSeeding && superSeedMode.HasValue && torrent.SuperSeeding != superSeedMode.Value)
         {
-            if (!await client.SetSuperSeedingAsync(torrent.Hash, superSeedMode.Value, ct)) throw new IOException("Torrent client rejected super-seeding update.");
+            var current = await ReadMutationTargetAsync(client, torrent, ct);
+            if (current == null) return;
+            if (current.SuperSeeding != superSeedMode.Value && !await client.SetSuperSeedingAsync(torrent.Hash, superSeedMode.Value, ct)) throw new IOException("Torrent client rejected super-seeding update.");
             torrent.SuperSeeding = superSeedMode.Value;
             _logger.LogInformation("Client accepted super-seeding update for {Hash} on {Client}: enabled={Enabled}", torrent.Hash, torrent.ClientInstanceId, superSeedMode.Value);
         }
@@ -1818,6 +1919,7 @@ public class SeedingService : ISeedingService
         var newTags = tagsToAdd.Where(t => !existingTagSet.Contains(t) && !TorrentInfo.IsReservedAutomationTag(t)).ToList();
         if (client.Capabilities.Tags && newTags.Count > 0)
         {
+            if (await ReadMutationTargetAsync(client, torrent, ct) == null) return;
             _logger.LogInformation("AddTags: adding {Tags} to [{Name}]", string.Join(", ", newTags), torrent.Name);
             if (!await client.AddTagsAsync(new List<string> { torrent.Hash }, newTags, ct)) throw new IOException("Torrent client rejected tracker tag update.");
             _logger.LogInformation("Client accepted tracker tag update for {Hash} on {Client}", torrent.Hash, torrent.ClientInstanceId);

@@ -1095,8 +1095,8 @@ public partial class ArrImportService
             || body["files"] is not JArray submitted || submitted.OfType<JObject>().Count(item =>
                 HashMatches(item.Value<string>("downloadId"), receipt.Hash)
                 && QueuePayloadPath(item.Value<string>("path")) == source) != 1) return false;
-        if (ImportEvidenceTime(command["started"]) is not { } start
-            || ImportEvidenceTime(command["ended"]) is not { } end || end < start) return false;
+        if (ArrActivityCollector.ImportEvidenceTime(command["started"]) is not { } start
+            || ArrActivityCollector.ImportEvidenceTime(command["ended"]) is not { } end || end < start) return false;
         var operation = new ArrActivityOperation
         {
             Type = receipt.Type,
@@ -1104,23 +1104,12 @@ public partial class ArrImportService
             SubmittedAt = Math.Max(file.SubmittedAt, file.HistoryNotBefore)
         };
         return file.MediaIds.All(id => history.OfType<JObject>().Any(item =>
-            ImportEvidenceTime(item["date"]) is { } time && time >= start && time <= end
+            ArrActivityCollector.ImportEvidenceTime(item["date"]) is { } time && time >= start && time <= end
             && ConfirmsImportFile(item, operation, file, id)
             && QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()) == source
             && QueuePayloadPath(item["data"]?["importedPath"]?.Value<string>()) is { } destination && destination != source
             && !string.Equals(item["data"]?["importMode"]?.Value<string>(), "copy", StringComparison.OrdinalIgnoreCase)));
     }
-
-    // Keep Arr's full timestamp precision: even history in the same whole second
-    // can predate the movement command that is supposed to account for the absence.
-    private static DateTimeOffset? ImportEvidenceTime(JToken? token) => token switch
-    {
-        JValue { Value: DateTime date } when date.Kind != DateTimeKind.Unspecified => new DateTimeOffset(date),
-        JValue { Value: DateTimeOffset date } => date,
-        JValue { Value: string text } when DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture,
-            System.Globalization.DateTimeStyles.AssumeUniversal, out var date) => date,
-        _ => null
-    };
 
     internal static async Task<bool> ConfirmedImportStillAllowsRemovalAsync(TorrentarrDbContext db, ITorrentClient client,
         TorrentarrConfig config, TorrentInfo torrent, CancellationToken ct, SharedFileFilterService? sharedFilters = null,
@@ -1411,7 +1400,13 @@ public partial class ArrImportService
                     ArrCommandInventory.IsActive(command["status"]!.Value<string>())
                     && pending.Any(file => file.CommandId == command["id"]!.Value<int>()))
                 || await HasUnfinishedImportCommandAsync(client, torrent.Hash, token)))
+            {
+                // Keep the original pending files and throttle repeated evidence reads. Only touch
+                // this exact receipt; a sibling may already have reconciled or replaced it.
+                if (_config.IsOperationCurrent() && _dbContext.Database.IsSqlite())
+                    await _dbContext.Database.ExecuteSqlInterpolatedAsync($"UPDATE torrentarr_maintenance_state SET Data=json_set(Data, '$.CheckedAt', {now}) WHERE Key={key} AND Data={previous}", token);
                 return ImportRescueOutcome.Pending;
+            }
             if (!await StoreImportPlanAsync(key, receipt, previous, token)) return ImportRescueOutcome.Pending;
             if (receipt.State != "pending")
             {
@@ -1453,10 +1448,20 @@ public partial class ArrImportService
             && (ExternalImportSourceMatches(file, dropped) || mappedSourceMatches?.Invoke(dropped) == true)).ToArray();
         if (file.MediaIds.Length == 0)
         {
-            var field = operation.Type switch { "radarr" => "movieId", "sonarr" => "episodeId", "readarr" => "bookId", _ => null };
-            if (field == null) return false;
-            var ids = matches.Select(item => item[field]?.Value<int?>() ?? 0).Where(id => id > 0).Distinct().ToArray();
-            if (ids.Length == 0 || operation.Type != "sonarr" && ids.Length != 1) return false;
+            var field = operation.Type switch { "radarr" => "movieId", "sonarr" => "episodeId", "readarr" => "bookId", "lidarr" => "trackId", _ => null };
+            var parent = operation.Type switch { "radarr" => "movieId", "sonarr" => "seriesId", "readarr" => "authorId", "lidarr" => "artistId", _ => null };
+            if (field == null || parent == null) return false;
+            var ids = matches.Select(item => ArrActivityCollector.NativeHistoryId(item[field])!.Value).Distinct().ToArray();
+            var parents = matches.Select(item => ArrActivityCollector.NativeHistoryId(item[parent])!.Value).Distinct().ToArray();
+            if (ids.Length == 0 || operation.Type is "radarr" or "readarr" && ids.Length != 1 || parents.Length != 1
+                || file.ParentId != 0 && file.ParentId != parents[0]) return false;
+            if (operation.Type == "lidarr")
+            {
+                var albums = matches.Select(item => ArrActivityCollector.NativeHistoryId(item["albumId"])!.Value).Distinct().ToArray();
+                if (albums.Length != 1 || file.AlbumId != 0 && file.AlbumId != albums[0]) return false;
+                file.AlbumId = albums[0];
+            }
+            file.ParentId = parents[0];
             file.MediaIds = ids;
         }
         else if (!file.MediaIds.All(id => matches.Any(item => MatchesImportMedia(item, operation.Type, file, id))))
@@ -1471,19 +1476,20 @@ public partial class ArrImportService
     internal static bool ConfirmsImportFile(JObject item, ArrActivityOperation operation, ImportPlanFile file, int id)
     {
         if (!ArrActivityCollector.PositiveImport(item, operation)) return false;
-        var dropped = item["data"]?["droppedPath"]?.Value<string>();
-        if (operation.Type == "readarr" && string.IsNullOrWhiteSpace(dropped)
-            || !string.IsNullOrWhiteSpace(dropped) && ClientPathKey(dropped) != ClientPathKey(file.Path)) return false;
-        return MatchesImportMedia(item, operation.Type, file, id);
+        var dropped = item["data"]!["droppedPath"]!.Value<string>()!;
+        return ClientPathKey(dropped) == ClientPathKey(file.Path) && MatchesImportMedia(item, operation.Type, file, id);
     }
 
     private static bool MatchesImportMedia(JObject item, string type, ImportPlanFile file, int id) => type switch
     {
-        "radarr" => item["movieId"]?.Value<int?>() == id,
-        "sonarr" => item["episodeId"]?.Value<int?>() == id,
-        "readarr" => item["bookId"]?.Value<int?>() == id,
-        // Lidarr history is album-scoped; an exact source path is required to confirm a track file.
-        "lidarr" => !string.IsNullOrWhiteSpace(item["data"]?["droppedPath"]?.Value<string>()) && item["albumId"]?.Value<int?>() == file.AlbumId,
+        "radarr" => ArrActivityCollector.NativeHistoryId(item["movieId"]) == id,
+        "sonarr" => ArrActivityCollector.NativeHistoryId(item["episodeId"]) == id
+            && (file.ParentId == 0 || ArrActivityCollector.NativeHistoryId(item["seriesId"]) == file.ParentId),
+        "readarr" => ArrActivityCollector.NativeHistoryId(item["bookId"]) == id
+            && (file.ParentId == 0 || ArrActivityCollector.NativeHistoryId(item["authorId"]) == file.ParentId),
+        "lidarr" => ArrActivityCollector.NativeHistoryId(item["trackId"]) == id && file.AlbumId > 0 && file.ParentId > 0
+            && ArrActivityCollector.NativeHistoryId(item["albumId"]) == file.AlbumId
+            && ArrActivityCollector.NativeHistoryId(item["artistId"]) == file.ParentId,
         _ => false
     };
 

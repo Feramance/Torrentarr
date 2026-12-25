@@ -30,6 +30,7 @@ public sealed class ProtectionLimitTests
             SeedingTimeLimit = 120,
             InactiveSeedingTimeLimit = 30
         };
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         await service.ReconcileProtectionLimitsAsync(torrent, [], default);
         torrent.RatioLimit.Should().Be(2);
         torrent.SeedingTimeLimit.Should().Be(120, "an accepted request does not prove application");
@@ -41,11 +42,295 @@ public sealed class ProtectionLimitTests
         saved.PreviousRatioLimit.Should().Be(2);
         saved.PreviousTimeLimit.Should().Be(120);
         saved.PreviousInactiveTimeLimit.Should().Be(30);
-        client.Verify(c => c.SetShareLimitsAsync("hash", -1, -1, -1, It.IsAny<CancellationToken>()), Times.Exactly(2));
+        client.Verify(c => c.SetShareLimitsAsync(It.Is<TorrentInfo>(t => t.Hash == "hash"), -1, -1, -1, It.IsAny<CancellationToken>()), Times.Exactly(2));
         // Risk clears only when a later inventory observes every native limit cleared.
         torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
         service.GetProtectionDecisions(torrent, []).Should().ContainSingle().Which.NativeStopLimitRisk.Should().BeFalse();
         client.Verify(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task MissingNativeLimitsNeverBecomeRestorableZero(bool missingRatio, bool missingTime)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new();
+        var (service, client, db) = Create(config);
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            IsPrivate = true,
+            Progress = 1,
+            State = "uploading",
+            InactiveSeedingTimeLimit = 30
+        };
+        if (!missingRatio) torrent.RatioLimit = 2;
+        if (!missingTime) torrent.SeedingTimeLimit = 120;
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        var state = MaintenancePersistence.Read<ProtectionObservation>(db, MaintenancePersistence.Key("client", "hash", "native-limits"));
+        state.PreviousRatioLimit.Should().BeNull();
+        state.PreviousTimeLimit.Should().BeNull();
+        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Theory]
+    [InlineData("readded")]
+    [InlineData("repointed")]
+    [InlineData("ignored")]
+    public async Task StaleProtectionSnapshotNeverClearsNativeLimitsOfReplacement(string change)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new();
+        var (service, client, db) = Create(config);
+        using var database = db;
+        TorrentInfo Target() => new()
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            EndpointBinding = "endpoint",
+            IsPrivate = true,
+            Progress = 1,
+            State = "uploading",
+            Category = "media",
+            SavePath = "/downloads",
+            ContentPath = "/downloads/fixture",
+            RatioLimit = 2,
+            SeedingTimeLimit = 120,
+            InactiveSeedingTimeLimit = 30,
+            Tags = ""
+        };
+        var snapshot = Target();
+        var current = Target();
+        if (change == "readded") current.AddedOn++;
+        if (change == "repointed") current.EndpointBinding = "other";
+        if (change == "ignored") current.Tags = TorrentTags.Ignored;
+        client.Setup(c => c.GetTorrentAsync(snapshot.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(current);
+        client.Setup(c => c.GetTorrentTrackersAsync(snapshot.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        await service.ReconcileProtectionLimitsAsync(snapshot, [], default);
+        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task UnknownInactiveFieldIsNotAssumedUnsupported(bool verifiedLegacy)
+    {
+        var (service, client, db) = Create();
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            IsPrivate = true,
+            RatioLimit = 2,
+            SeedingTimeLimit = 120,
+            HasVerifiedNoInactiveSeedingTimeLimit = verifiedLegacy
+        };
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), -1, -1, null, It.IsAny<CancellationToken>()),
+            verifiedLegacy ? Times.Once() : Times.Never());
+        var state = MaintenancePersistence.Read<ProtectionObservation>(db, MaintenancePersistence.Key("client", "hash", "native-limits"));
+        state.NativeLimitsObserved.Should().Be(verifiedLegacy);
+        state.PreviousInactiveTimeLimit.Should().BeNull();
+        torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1;
+        service.GetProtectionDecisions(torrent, []).Should().ContainSingle().Which.NativeStopLimitRisk.Should().Be(!verifiedLegacy);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RestorationWaitsForObservedOriginalsEvenWhenTheReplyIsAcceptedOrLost(bool lostReply)
+    {
+        var (service, client, db) = Create();
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            IsPrivate = true,
+            RatioLimit = 0,
+            SeedingTimeLimit = 120,
+            InactiveSeedingTimeLimit = 30
+        };
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        var key = MaintenancePersistence.Key("client", "hash", "native-limits");
+        MaintenancePersistence.Read<ProtectionObservation>(db, key).PreviousRatioLimit.Should().Be(0, "observed zero is a legitimate original");
+        torrent.RatioLimit = -1; torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
+        torrent.IsPrivate = false;
+        var restore = client.Setup(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), 0, 120, 30, It.IsAny<CancellationToken>()));
+        if (lostReply) restore.ThrowsAsync(new HttpRequestException("Fixture lost the restore reply."));
+        else restore.ReturnsAsync(true);
+        if (lostReply) await FluentActions.Awaiting(() => service.ReconcileProtectionLimitsAsync(torrent, [], default)).Should().ThrowAsync<HttpRequestException>();
+        else await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        MaintenancePersistence.Read<ProtectionObservation>(db, key).PreviousRatioLimit.Should().Be(0);
+        torrent.RatioLimit = 0; torrent.SeedingTimeLimit = 120; // partial positive restore observation
+        torrent.InactiveSeedingTimeLimit = 30;
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        MaintenancePersistence.Read<ProtectionObservation>(db, key).PreviousRatioLimit.Should().BeNull();
+        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), 0, 120, 30, It.IsAny<CancellationToken>()), Times.Once());
+    }
+
+    [Fact]
+    public async Task UnverifiedLegacyZeroReceiptIsNeverRestored()
+    {
+        var (service, client, db) = Create();
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            IsPrivate = false,
+            RatioLimit = -1,
+            SeedingTimeLimit = -1,
+            InactiveSeedingTimeLimit = -1
+        };
+        var key = MaintenancePersistence.Key("client", "hash", "native-limits");
+        MaintenancePersistence.Write(db, key, new ProtectionObservation
+        {
+            AddedOn = 1,
+            PreviousRatioLimit = 0,
+            PreviousTimeLimit = 120,
+            PreviousInactiveTimeLimit = 30
+        });
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<CancellationToken>()), Times.Never());
+        MaintenancePersistence.Read<ProtectionObservation>(db, key).NativeLimitsObserved.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task NativeLimitReconciliationDoesNotOverwriteANewerReceipt()
+    {
+        var (service, client, db) = Create();
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            IsPrivate = true,
+            RatioLimit = 2,
+            SeedingTimeLimit = 120,
+            InactiveSeedingTimeLimit = 30
+        };
+        var key = MaintenancePersistence.Key("client", "hash", "native-limits");
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            MaintenancePersistence.Write(db, key, new ProtectionObservation
+            {
+                AddedOn = 1,
+                PreviousRatioLimit = 7,
+                PreviousTimeLimit = 90,
+                PreviousInactiveTimeLimit = 30,
+                NativeLimitsObserved = true
+            });
+            return torrent;
+        });
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<CancellationToken>()), Times.Never());
+        MaintenancePersistence.Read<ProtectionObservation>(db, key).PreviousRatioLimit.Should().Be(7);
+    }
+
+    [Fact]
+    public async Task FreshTrackerRegistrationLossPreventsStaleNativeLimitClearing()
+    {
+        var (service, client, db) = Create();
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            IsPrivate = true,
+            RatioLimit = 2,
+            SeedingTimeLimit = 120,
+            InactiveSeedingTimeLimit = 30
+        };
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(
+            [new() { Url = "https://fixture.example/announce", Status = 4, Msg = "torrent has been deleted" }]);
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Fact]
+    public async Task ConfigChangeDuringTrackerReadDoesNotAdmitOldNativeLimitAction()
+    {
+        var config = new TorrentarrConfig(); config.TorrentClients["client"] = new();
+        var (service, client, db) = Create(config);
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            IsPrivate = true,
+            RatioLimit = 2,
+            SeedingTimeLimit = 120,
+            InactiveSeedingTimeLimit = 30
+        };
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            var revised = new TorrentarrConfig(); revised.TorrentClients["client"] = new() { Disabled = true };
+            config.Apply(revised, 1);
+            return new List<TorrentTracker>();
+        });
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Fact]
+    public async Task VerifiedLegacyDowngradeRestoresOnlySupportedFieldsAndKeepsUnavailableOriginal()
+    {
+        var (service, client, db) = Create();
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            IsPrivate = false,
+            RatioLimit = -1,
+            SeedingTimeLimit = -1,
+            HasVerifiedNoInactiveSeedingTimeLimit = true
+        };
+        var key = MaintenancePersistence.Key("client", "hash", "native-limits");
+        MaintenancePersistence.Write(db, key, new ProtectionObservation
+        {
+            AddedOn = 1,
+            PreviousRatioLimit = 2,
+            PreviousTimeLimit = 120,
+            PreviousInactiveTimeLimit = 30,
+            NativeLimitsObserved = true
+        });
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), 2, 120, null, It.IsAny<CancellationToken>()), Times.Once());
+        torrent.RatioLimit = 2; torrent.SeedingTimeLimit = 120;
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), 2, 120, null, It.IsAny<CancellationToken>()), Times.Once());
+        MaintenancePersistence.Read<ProtectionObservation>(db, key).PreviousInactiveTimeLimit.Should().Be(30);
+        torrent.HasVerifiedNoInactiveSeedingTimeLimit = false;
+        torrent.InactiveSeedingTimeLimit = -1;
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), 2, 120, 30, It.IsAny<CancellationToken>()), Times.Once());
+        torrent.InactiveSeedingTimeLimit = 30;
+        await service.ReconcileProtectionLimitsAsync(torrent, [], default);
+        MaintenancePersistence.Read<ProtectionObservation>(db, key).PreviousInactiveTimeLimit.Should().BeNull();
     }
 
     private static (SeedingService Service, Mock<ITorrentClient> Client, TorrentarrDbContext Db) Create(
@@ -57,11 +342,16 @@ public sealed class ProtectionLimitTests
         db.Database.EnsureCreated();
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
-        client.Setup(c => c.SetShareLimitsAsync(It.IsAny<string>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<long>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
-        client.Setup(c => c.SetShareLimitsAsync(It.IsAny<string>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        client.Setup(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("client")).Returns(client.Object);
-        return (new SeedingService(NullLogger<SeedingService>.Instance, db, config ?? new TorrentarrConfig(), registry.Object, clock: clock), client, db);
+        if (config == null)
+        {
+            config = new TorrentarrConfig();
+            config.TorrentClients["client"] = new();
+        }
+        return (new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object, clock: clock), client, db);
     }
 
     [Theory]
@@ -381,11 +671,13 @@ public sealed class ProtectionLimitTests
             InactiveSeedingTimeLimit = 30
         };
         List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }];
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
         var clearCalls = 0;
-        client.Setup(c => c.SetShareLimitsAsync("hash", -1, -1, -1, It.IsAny<CancellationToken>()))
+        client.Setup(c => c.SetShareLimitsAsync(It.Is<TorrentInfo>(t => t.Hash == "hash"), -1, -1, -1, It.IsAny<CancellationToken>()))
             .ReturnsAsync(() => !clearRejected || ++clearCalls > 1);
         await service.ReconcileProtectionLimitsAsync(torrent, trackers, default);
-        client.Verify(c => c.SetShareLimitsAsync("hash", -1, -1, -1, It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.SetShareLimitsAsync(It.Is<TorrentInfo>(t => t.Hash == "hash"), -1, -1, -1, It.IsAny<CancellationToken>()), Times.Once);
         if (clearRejected)
         {
             torrent.RatioLimit.Should().Be(1);
@@ -401,8 +693,14 @@ public sealed class ProtectionLimitTests
         var seedTime = revisedWhileProtected ? 120 : 60;
         var inactiveTime = revisedWhileProtected ? 45 : 30;
         var restoreCalls = 0;
-        client.Setup(c => c.SetShareLimitsAsync("hash", ratio, seedTime, inactiveTime, It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => !restoreRejected || ++restoreCalls > 1);
+        client.Setup(c => c.SetShareLimitsAsync(It.Is<TorrentInfo>(t => t.Hash == "hash"), ratio, seedTime, inactiveTime, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (restoreRejected && ++restoreCalls <= 1) return false;
+                // This fixture simulates a later client inventory observing the restored values.
+                torrent.RatioLimit = ratio; torrent.SeedingTimeLimit = seedTime; torrent.InactiveSeedingTimeLimit = inactiveTime;
+                return true;
+            });
         torrent.Ratio = 1;
         torrent.RatioLimit = userChanged ? 2 : -1;
         torrent.SeedingTimeLimit = -1; torrent.InactiveSeedingTimeLimit = -1;
@@ -416,18 +714,20 @@ public sealed class ProtectionLimitTests
         await service.ReconcileProtectionLimitsAsync(torrent, trackers, default);
         if (!removeRule) await service.ReconcileProtectionLimitsAsync(torrent, trackers, default);
         var restore = !userChanged && !replaced;
-        client.Verify(c => c.SetShareLimitsAsync("hash", ratio, seedTime, inactiveTime, It.IsAny<CancellationToken>()), restore ? Times.Once() : Times.Never());
+        client.Verify(c => c.SetShareLimitsAsync(It.Is<TorrentInfo>(t => t.Hash == "hash"), ratio, seedTime, inactiveTime, It.IsAny<CancellationToken>()), restore ? Times.Once() : Times.Never());
         if (restoreRejected)
         {
             var key = MaintenancePersistence.Key("client", "hash", "native-limits");
             MaintenancePersistence.Read<ProtectionObservation>(db, key).PreviousRatioLimit.Should().Be(ratio);
             await service.ReconcileProtectionLimitsAsync(torrent, trackers, default);
             restoreCalls.Should().Be(2);
+            MaintenancePersistence.Read<ProtectionObservation>(db, key).PreviousRatioLimit.Should().Be(ratio, "accepted is not yet a verified observation");
+            await service.ReconcileProtectionLimitsAsync(torrent, trackers, default);
             MaintenancePersistence.Read<ProtectionObservation>(db, key).PreviousRatioLimit.Should().BeNull();
         }
         // A completed restore (or a user edit) releases ownership and cannot be replayed.
         await service.ReconcileProtectionLimitsAsync(torrent, trackers, default);
-        client.Verify(c => c.SetShareLimitsAsync("hash", ratio, seedTime, inactiveTime, It.IsAny<CancellationToken>()), restore ? Times.Exactly(restoreRejected ? 2 : 1) : Times.Never());
+        client.Verify(c => c.SetShareLimitsAsync(It.Is<TorrentInfo>(t => t.Hash == "hash"), ratio, seedTime, inactiveTime, It.IsAny<CancellationToken>()), restore ? Times.Exactly(restoreRejected ? 2 : 1) : Times.Never());
     }
 
     [Fact]
@@ -446,10 +746,12 @@ public sealed class ProtectionLimitTests
             InactiveSeedingTimeLimit = 30
         };
         List<TorrentTracker> trackers = [new() { Url = "https://unknown.example/announce", Status = 2 }];
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
 
         await service.ReconcileProtectionLimitsAsync(torrent, trackers, default);
 
-        client.Verify(c => c.SetShareLimitsAsync("hash", -1, -1, -1, It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.SetShareLimitsAsync(It.Is<TorrentInfo>(t => t.Hash == "hash"), -1, -1, -1, It.IsAny<CancellationToken>()), Times.Once);
         var state = MaintenancePersistence.Read<ProtectionObservation>(
             db, MaintenancePersistence.Key("client", "hash", "native-limits"));
         state.PreviousRatioLimit.Should().Be(1);
@@ -475,7 +777,7 @@ public sealed class ProtectionLimitTests
 
         await service.ReconcileProtectionLimitsAsync(torrent, [], default);
 
-        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<string>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
+        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<CancellationToken>()), Times.Never);
         client.Verify(c => c.SetShareLimitsAsync(It.IsAny<string>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
@@ -509,10 +811,12 @@ public sealed class ProtectionLimitTests
             InactiveSeedingTimeLimit = 30
         };
         List<TorrentTracker> trackers = [new() { Url = "https://tracker.example/announce", Status = 2 }];
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(trackers);
 
         await service.ReconcileProtectionLimitsAsync(torrent, trackers, default);
 
-        client.Verify(c => c.SetShareLimitsAsync("hash", -1, -1, -1, It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.SetShareLimitsAsync(It.Is<TorrentInfo>(t => t.Hash == "hash"), -1, -1, -1, It.IsAny<CancellationToken>()), Times.Once);
         var state = MaintenancePersistence.Read<ProtectionObservation>(db, key);
         state.AddedOn.Should().Be(2);
         state.PreviousRatioLimit.Should().Be(1);
@@ -547,7 +851,7 @@ public sealed class ProtectionLimitTests
         await service.ApplySeedingLimitsAsync(torrent);
 
         client.Verify(c => c.GetTorrentTrackersAsync("hash", It.IsAny<CancellationToken>()), Times.Once);
-        client.Verify(c => c.SetShareLimitsAsync("hash", -1, -1, -1, It.IsAny<CancellationToken>()), Times.Never);
+        client.Verify(c => c.SetShareLimitsAsync(It.Is<TorrentInfo>(t => t.Hash == "hash"), -1, -1, -1, It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Theory]

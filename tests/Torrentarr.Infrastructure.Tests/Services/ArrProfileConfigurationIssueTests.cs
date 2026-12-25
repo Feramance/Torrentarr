@@ -49,7 +49,7 @@ public class ArrProfileConfigurationIssueTests
         var server = RespondAsync();
         try
         {
-            await SyncWithInventory(200, "null");
+            await SyncWithInventory(200, "null", true);
             await SyncWithInventory(200, """[{"id":7,"name":"Old Main"},{"id":8,"name":"Old Temp"}]""");
             missing.Should().BeEmpty();
             resolved.Should().BeEmpty();
@@ -67,9 +67,13 @@ public class ArrProfileConfigurationIssueTests
                 await db.SaveChangesAsync();
             }
 
-            await SyncWithInventory(401, "[]", type == "readarr");
-            await SyncWithInventory(200, """[{"id":"7","name":"Old Main"},{"id":8,"name":"Old Temp"}]""");
+            await SyncWithInventory(401, "[]", true);
+            await SyncWithInventory(200, """[{"id":"7","name":"Old Main"},{"id":8,"name":"Old Temp"}]""", true);
             missing.Should().ContainSingle();
+            resolved.Should().BeEmpty();
+            await SyncWithInventory(200, """[{"id":7,"name":"Old Main"},{"id":8,"name":"Old Temp"},{"id":9,"name":"OLD TEMP"}]""");
+            missing.Should().HaveCount(2);
+            missing[1].Evidence!.Detail.Should().Contain("Ambiguous temporary profiles: 'Old Temp'");
             resolved.Should().BeEmpty();
 
             arr.Search.QualityProfileMappings.Clear();
@@ -89,8 +93,10 @@ public class ArrProfileConfigurationIssueTests
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             Volatile.Write(ref inventoryReply, new InventoryReply(status, payload));
             var before = Volatile.Read(ref requests);
-            if (throwsOnFailure)
+            if (throwsOnFailure && status != 200)
                 await FluentActions.Awaiting(() => sync.SyncAsync("Test", timeout.Token)).Should().ThrowAsync<ArrApiException>();
+            else if (throwsOnFailure)
+                await FluentActions.Awaiting(() => sync.SyncAsync("Test", timeout.Token)).Should().ThrowAsync<IOException>();
             else
                 await sync.SyncAsync("Test", timeout.Token);
             (Volatile.Read(ref requests) - before).Should().Be(1, "the catalog reads the profile inventory only once");

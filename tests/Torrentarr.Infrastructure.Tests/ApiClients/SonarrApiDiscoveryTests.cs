@@ -43,6 +43,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     private bool _keepQueueAfterDelete;
     private string? _profilesJson;
     private bool _specialsSeasonMonitored;
+    private bool _omitSpecialsSeasonMonitoring;
     private bool _enumDeleteContract;
     private int _automaticSearches;
     private (bool Remove, bool Blocklist)? _deletion;
@@ -80,14 +81,15 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     [Theory]
     [InlineData("radarr", "v3", "downloadFolderImported")]
     [InlineData("sonarr", "v5", "downloadFolderImported")]
-    [InlineData("lidarr", "v1", "downloadImported")]
+    [InlineData("lidarr", "v1", "trackFileImported")]
     [InlineData("readarr", "v1", "bookFileImported")]
     public async Task ImportConfirmationRequiresCurrentHistoryAndCompleteQueue(string type, string version, string eventType)
     {
         _version = version;
         var config = new TorrentarrConfig();
         config.ArrInstances[type] = new() { Category = "media", Type = type, URI = _url, APIKey = _key };
-        if (type == "readarr") config.ArrInstances[type].Torrent.FileExtensionAllowlist = [".epub"];
+        var extension = type switch { "readarr" => ".epub", "lidarr" => ".flac", _ => ".mkv" };
+        config.ArrInstances[type].Torrent.FileExtensionAllowlist = [extension];
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var added = DateTimeOffset.Parse("2026-11-04T12:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
@@ -98,25 +100,39 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             ClientInstanceId = "qBit",
             AddedOn = added.ToUnixTimeSeconds(),
             Category = "media",
-            ContentPath = type == "readarr" ? "/downloads/current.epub" : "/downloads/current",
+            ContentPath = "/downloads/current" + extension,
             SavePath = "/downloads"
         };
         var client = new Moq.Mock<ITorrentClient>();
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
-        if (type == "readarr") client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>()))
-            .ReturnsAsync([new TorrentFileRecord { Name = "current.epub", Progress = 1, Priority = 1 }]);
+        client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TorrentFileRecord { Name = "current" + extension, Progress = 1, Priority = 1 }]);
         var registry = new Moq.Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
         var service = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
-        _historyJson = JsonConvert.SerializeObject(new[] { new { id = 99, downloadId = "HASH", eventType, bookId = 12, date = added.AddSeconds(1), data = new { droppedPath = torrent.ContentPath } } });
+        var history = new JObject
+        {
+            ["id"] = 99,
+            ["downloadId"] = "HASH",
+            ["eventType"] = eventType,
+            ["date"] = added.AddSeconds(1).ToString("O"),
+            ["data"] = new JObject { ["droppedPath"] = torrent.ContentPath }
+        };
+        foreach (var field in type switch
+        {
+            "radarr" => new[] { "movieId" },
+            "sonarr" => ["seriesId", "episodeId"],
+            "lidarr" => ["artistId", "albumId", "trackId"],
+            _ => ["authorId", "bookId"]
+        }) history[field] = 12;
+        _historyJson = new JArray(history).ToString(Formatting.None);
 
         _queuePage = page => page == 1
             ? """{"page":1,"pageSize":1,"totalRecords":2,"records":[{"id":1,"downloadId":"OTHER"}]}"""
             : """{"page":2,"pageSize":1,"totalRecords":2,"records":[{"id":2,"downloadId":"HASH"}]}""";
         (await service.IsImportedAsync(torrent, "media", added)).Should().BeFalse();
         _requests.Should().Contain(request => request.Path.Contains("page=2"));
-        var expectedHistoryEventType = type == "lidarr" ? 8 : 3;
-        _requests.Should().Contain(request => request.Path.Contains("/history/since?") && request.Path.Contains($"eventType={expectedHistoryEventType}"));
+        _requests.Should().Contain(request => request.Path.Contains("/history/since?") && request.Path.Contains("eventType=3"));
 
         _queuePage = page => page == 1
             ? """{"page":1,"pageSize":1,"totalRecords":2,"records":[{"id":1,"downloadId":"OTHER"}]}"""
@@ -1421,14 +1437,17 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     }
 
     [Theory]
-    [InlineData("v3", "smart")]
-    [InlineData("v3", "series")]
-    [InlineData("v5", "smart")]
-    [InlineData("v5", "series")]
-    public async Task BlocklistSeriesSearch_CannotImplicitlySearchSpecials(string version, string mode)
+    [InlineData("v3", "smart", false)]
+    [InlineData("v3", "series", false)]
+    [InlineData("v5", "smart", false)]
+    [InlineData("v5", "series", false)]
+    [InlineData("v3", "series", true)]
+    [InlineData("v5", "series", true)]
+    public async Task BlocklistSeriesSearch_CannotImplicitlySearchSpecials(string version, string mode, bool unknownSpecialsMonitoring)
     {
         _version = version;
         _specialsSeasonMonitored = true;
+        _omitSpecialsSeasonMonitoring = unknownSpecialsMonitoring;
         _queueJson = """{"records":[{"id":1,"downloadId":"ABC","seriesId":7,"episodeIds":[1,2]}]}""";
         var cfg = new TorrentarrConfig();
         cfg.Settings.SearchLoopDelay = 1;
@@ -1451,8 +1470,16 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
         await db.SaveChangesAsync();
         (await BlocklistVerifiedAsync(cfg, db)).Should().BeTrue();
         var commands = _requests.Where(r => r.Method == "POST").Select(r => JObject.Parse(r.Body)).ToList();
-        commands.Should().ContainSingle();
-        commands.Should().OnlyContain(c => c.Value<string>("name") == "SeasonSearch" && c.Value<int>("seasonNumber") != 0);
+        if (unknownSpecialsMonitoring)
+        {
+            commands.Should().NotBeEmpty().And.OnlyContain(c => c.Value<string>("name") == "EpisodeSearch");
+            commands.SelectMany(c => c["episodeIds"]!.Values<int>()).Should().NotContain(4);
+        }
+        else
+        {
+            commands.Should().ContainSingle();
+            commands.Should().OnlyContain(c => c.Value<string>("name") == "SeasonSearch" && c.Value<int>("seasonNumber") != 0);
+        }
         (await db.Episodes.SingleAsync(e => e.ArrId == 4)).Searched.Should().BeFalse();
         _requests.Count(r => r.Path.EndsWith("/series")).Should().Be(1);
     }
@@ -1475,8 +1502,8 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                 : relative.Contains("/history/since?") ? _historyJson
                 : relative.EndsWith("/command") && ctx.Request.HttpMethod == "POST" ? _commandResponseJson ?? """{"id":42}"""
                 : relative.Contains("/wanted/") ? "{\"records\":[]}"
-                : relative.Contains("/episode?") && ctx.Request.QueryString["seriesId"] == "7" ? "[{\"id\":1,\"seriesId\":7,\"seasonNumber\":1,\"monitored\":true,\"airDateUtc\":\"2020-01-01T00:00:00Z\"},{\"id\":2,\"seriesId\":7,\"seasonNumber\":1,\"monitored\":true,\"airDateUtc\":\"2020-01-01T00:00:00Z\"}]"
-                : relative.Contains("/episode?") ? "[{\"id\":1,\"seriesId\":1,\"episodeFile\":{\"id\":8}}]"
+                : relative.Contains("/episode?") && ctx.Request.QueryString["seriesId"] == "7" ? "[{\"id\":1,\"seriesId\":7,\"seasonNumber\":1,\"monitored\":true,\"hasFile\":false,\"airDateUtc\":\"2020-01-01T00:00:00Z\"},{\"id\":2,\"seriesId\":7,\"seasonNumber\":1,\"monitored\":true,\"hasFile\":false,\"airDateUtc\":\"2020-01-01T00:00:00Z\"}]"
+                : relative.Contains("/episode?") ? "[{\"id\":1,\"seriesId\":1,\"monitored\":true,\"seasonNumber\":1,\"hasFile\":true,\"episodeFileId\":8,\"episodeFile\":{\"id\":8}}]"
                 : relative.EndsWith("/series/1") || relative.EndsWith("/series/7") ? JsonConvert.SerializeObject(new
                 {
                     id = relative.EndsWith("/series/1") ? 1 : 7,
@@ -1489,6 +1516,7 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                 : relative.EndsWith("/series") ? JsonConvert.SerializeObject(new[] { 1, 7 }.Select(id => new
                 {
                     id,
+                    monitored = true,
                     tvdbId = id,
                     qualityProfileId = 1,
                     seasons = new[] { new { seasonNumber = 0, monitored = _specialsSeasonMonitored }, new { seasonNumber = 1, monitored = true }, new { seasonNumber = 2, monitored = true } }
@@ -1501,6 +1529,12 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
                     : _limitAfterFirstSearch && _requests.Any(r => r.Method == "POST")
                         ? """[{"id":92,"name":"SeasonSearch","status":"started"}]""" : _commandsJson
                 : relative.Contains("/episodefile?") || relative.EndsWith("/qualityprofile") ? "[]" : "{}";
+            if (_omitSpecialsSeasonMonitoring && relative.EndsWith("/series", StringComparison.Ordinal))
+            {
+                var series = JArray.Parse(json);
+                foreach (var item in series) ((JObject)item["seasons"]![0]!).Remove("monitored");
+                json = series.ToString(Formatting.None);
+            }
             if (relative.Contains("/queue?") && ctx.Request.QueryString["includeUnknownSeriesItems"] == "false")
             {
                 var queue = JObject.Parse(json);

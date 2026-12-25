@@ -169,14 +169,29 @@ internal static class TorrentStateCommands
     internal static bool IsPaused(TorrentInfo torrent) =>
         torrent.IsStopped || torrent.State.StartsWith("paused", StringComparison.OrdinalIgnoreCase);
 
-    internal static async Task<bool> SetRunningAsync(TorrentarrDbContext db, ITorrentClient client,
-        TorrentInfo torrent, bool run, long observedAt, CancellationToken ct, bool ownRoutinePause = false)
+    internal static async Task<bool> SetRunningAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry, ITorrentClient client,
+        TorrentInfo torrent, bool run, long observedAt, CancellationToken ct, bool ownRoutinePause = false,
+        Func<TorrentInfo, bool>? authorizeCurrent = null)
     {
         ct.ThrowIfCancellationRequested();
         var kind = run ? RoutineResume : RoutinePause;
         Reconcile(db, torrent, observedAt, nonStorageOnly: true);
         var command = TryDispatch(db, torrent, kind, observationStartedAt: observedAt);
         if (command == null) return false;
+
+        if (!await VerifyBeforeStateDispatchAsync(db, config, registry, client, torrent, command, ct, current =>
+            IsPaused(current) == run && !current.SuperSeeding
+            && current.ObservedAmountLeft == torrent.ObservedAmountLeft
+            && (torrent.Ratio < 0 || current.Ratio >= torrent.Ratio)
+            && (torrent.SeedingTime < 0 || current.SeedingTime < 0 || current.SeedingTime >= torrent.SeedingTime)
+            && (!current.IsPrivate.HasValue || current.IsPrivate == torrent.IsPrivate)
+            && current.ReportedRatioLimit == torrent.ReportedRatioLimit && current.ReportedSeedingTimeLimit == torrent.ReportedSeedingTimeLimit
+            && current.InactiveSeedingTimeLimit == torrent.InactiveSeedingTimeLimit
+            && current.ShareLimitAction == torrent.ShareLimitAction && current.ShareLimitsMode == torrent.ShareLimitsMode
+            && current.EffectiveRatioLimit == torrent.EffectiveRatioLimit && current.EffectiveSeedingTimeLimit == torrent.EffectiveSeedingTimeLimit
+            && current.EffectiveInactiveSeedingTimeLimit == torrent.EffectiveInactiveSeedingTimeLimit
+            && (!run || !FreeSpacePauseGuard.IsOwnedOrMarked(db, current))
+            && (authorizeCurrent == null || authorizeCurrent(current)))) return false;
 
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
         using var failure = FailureObservation.Begin();
@@ -206,19 +221,16 @@ internal static class TorrentStateCommands
     }
 
     internal static async Task<SafeDeletionResult> ChangePlacementAsync(TorrentarrDbContext db, TorrentarrConfig config,
-        ITorrentClient client, TorrentInfo torrent, string? category, long observedAt, CancellationToken ct)
+        ITorrentClientRegistry registry, ITorrentClient client, TorrentInfo torrent, string? category, long observedAt, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         Reconcile(db, torrent, observedAt, nonStorageOnly: true);
         var command = TryDispatch(db, torrent, category == null ? AutomaticManagement : Park, category);
         if (command == null)
             return new(false, true, 0, "A competing state command or protection requires reconciliation.", Deferred: true);
-        if (ct.IsCancellationRequested || !config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
-        {
-            RecordOutcome(db, command, "not-dispatched");
-            ct.ThrowIfCancellationRequested();
-            return new(false, true, 0, "Configuration changed before the placement request was sent.", Deferred: true);
-        }
+        if (!await VerifyBeforeStateDispatchAsync(db, config, registry, client, torrent, command, ct, current =>
+            current.AutoManaged == torrent.AutoManaged && !FreeSpacePauseGuard.IsOwnedOrMarked(db, current)))
+            return new(false, true, 0, "Torrent state changed or could not be verified before the placement request was sent.", Deferred: true);
 
         using var failure = FailureObservation.Begin();
         bool accepted;
@@ -237,6 +249,37 @@ internal static class TorrentStateCommands
         RecordOutcome(db, command, accepted ? "awaiting-observation" : rejected ? "rejected" : "uncertain");
         return accepted ? new(true, true, 0)
             : new(false, true, 0, rejected ? "Torrent client rejected the placement request." : "Placement outcome is unconfirmed.");
+    }
+
+    private static async Task<bool> VerifyBeforeStateDispatchAsync(TorrentarrDbContext db, TorrentarrConfig config,
+        ITorrentClientRegistry registry, ITorrentClient client, TorrentInfo expected, Dispatch command,
+        CancellationToken ct, Func<TorrentInfo, bool> authorize)
+    {
+        try
+        {
+            var current = await SeedingService.ReadMutationTargetAsync(config, registry, client, expected, ct, exactRemovalCandidate: true);
+            ct.ThrowIfCancellationRequested();
+            if (current != null && !MaintenanceRecovery.HasPendingRecheck(db, current) && authorize(current)
+                && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
+                && ReferenceEquals(registry.GetClient(expected.ClientInstanceId), client)) return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            RecordOutcome(db, command, "not-dispatched");
+            throw;
+        }
+        catch (Exception ex) when (ex is IOException or HttpRequestException or TimeoutException or ObjectDisposedException
+            or InvalidOperationException or Newtonsoft.Json.JsonException or OperationCanceledException)
+        {
+            // No mutation has been dispatched. An unavailable target cannot authorize this claim.
+        }
+        catch
+        {
+            RecordOutcome(db, command, "not-dispatched");
+            throw;
+        }
+        RecordOutcome(db, command, "not-dispatched");
+        return false;
     }
 
     internal static async Task<bool> DeleteRecordAsync(TorrentarrDbContext db, ITorrentClient client,

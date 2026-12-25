@@ -18,11 +18,11 @@ internal static class ArrCatalogInventory
             var externalIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var row in rows)
             {
-                if (row is not JObject item || item.Properties().Select(p => p.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != item.Count
+                if (row is not JObject item || !UniqueFields(item)
                     || !PositiveInteger(item["id"]) || !ids.Add(item["id"]!.Value<int>())
                     || !ValidParent(item, parentId, expectedParent) || !ValidParent(item, secondParentId, expectedSecondParent)
                     || additionalEvidence?.Invoke(item) == false)
-                    throw new JsonSerializationException("Invalid or repeated catalog identity.");
+                    throw new JsonSerializationException("Invalid or repeated catalog identity or state evidence.");
 
                 if (externalId != null)
                 {
@@ -36,8 +36,86 @@ internal static class ArrCatalogInventory
         }
         catch (Exception ex) when (ex is JsonException or OverflowException or InvalidCastException)
         {
-            throw new IOException($"Arr {entity} inventory lacks complete valid identities; preserving stored catalog.");
+            throw new IOException($"Arr {entity} inventory lacks complete valid identity or state evidence; preserving stored catalog.");
         }
+    }
+
+    internal static bool ValidMovieState(JObject item)
+        => ValidMonitoredProfile(item) && ValidMediaPresence(item, "movieFileId", "movieFile", legacyMovie: true);
+
+    internal static bool ValidEpisodeState(JObject item)
+        => ValidMonitoring(item) && item["seasonNumber"] != null && item["seasonNumber"]!.Type != JTokenType.Null
+            && OptionalInteger(item["seasonNumber"], 0) && ValidMediaPresence(item, "episodeFileId", "episodeFile", legacyMovie: false);
+
+    internal static bool ValidMonitoredProfile(JObject item)
+        => ValidMonitoring(item) && PositiveInteger(item["qualityProfileId"]);
+
+    internal static bool ValidSeriesState(JObject item)
+    {
+        if (!ValidMonitoredProfile(item) || item.Property("seasons", StringComparison.OrdinalIgnoreCase)?.Name is not (null or "seasons"))
+            return false;
+        var seasons = item["seasons"];
+        if (seasons == null || seasons.Type == JTokenType.Null) return true;
+        if (seasons is not JArray rows) return false;
+        var numbers = new HashSet<int>();
+        return rows.All(row => row is JObject season && UniqueFields(season) && ValidMonitoring(season)
+            && season["seasonNumber"] is { Type: not JTokenType.Null } number && OptionalInteger(number, 0) && numbers.Add(number.Value<int>()));
+    }
+
+    internal static bool ValidAlbumState(JObject item)
+    {
+        if (!ValidOptionalProfile(item) || !ValidFileCount(item, "trackFileCount", percent: true)
+            || item.Property("artist", StringComparison.OrdinalIgnoreCase)?.Name is not (null or "artist")) return false;
+        var artist = item["artist"];
+        // Stock Lidarr albums inherit the artist profile. Its optional embedded artist is corroborating evidence.
+        return artist == null || artist.Type == JTokenType.Null || artist is JObject owner && UniqueFields(owner)
+            && PositiveInteger(owner["id"]) && owner["id"]!.Value<int>() == item["artistId"]!.Value<int>()
+            && PositiveInteger(owner["qualityProfileId"]);
+    }
+
+    internal static bool ValidBookState(JObject item)
+        => ValidOptionalProfile(item) && ValidFileCount(item, "bookFileCount");
+
+    private static bool ValidMonitoring(JObject item) => item["monitored"]?.Type == JTokenType.Boolean;
+
+    private static bool ValidOptionalProfile(JObject item)
+        => ValidMonitoring(item) && item.Property("qualityProfileId", StringComparison.OrdinalIgnoreCase)?.Name is null or "qualityProfileId"
+            && (item["qualityProfileId"] == null || item["qualityProfileId"]!.Type == JTokenType.Null || PositiveInteger(item["qualityProfileId"]));
+
+    private static bool UniqueFields(JObject value)
+        => value.Properties().Select(p => p.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() == value.Count;
+
+    private static bool ValidMediaPresence(JObject item, string fileIdName, string fileName, bool legacyMovie)
+    {
+        if (item.Property("hasFile", StringComparison.OrdinalIgnoreCase)?.Name is not (null or "hasFile")
+            || item.Property(fileIdName, StringComparison.OrdinalIgnoreCase)?.Name is { } idName && idName != fileIdName
+            || item.Property(fileName, StringComparison.OrdinalIgnoreCase)?.Name is { } embeddedName && embeddedName != fileName)
+            return false;
+
+        var hasFile = item["hasFile"];
+        var fileId = item[fileIdName];
+        var embedded = item[fileName];
+        var embeddedPresent = embedded != null && embedded.Type != JTokenType.Null;
+        if (fileId != null && (fileId.Type == JTokenType.Null || !OptionalInteger(fileId, 0))
+            || embeddedPresent && (embedded is not JObject file || !PositiveInteger(file["id"])
+                || !UniqueFields(file)))
+            return false;
+
+        if (hasFile?.Type == JTokenType.Boolean)
+        {
+            var installed = hasFile.Value<bool>();
+            if (fileId != null && (fileId.Value<int>() > 0) != installed || !installed && embeddedPresent)
+                return false;
+            // Radarr v3 exposes the boolean but may omit a top-level file ID; Sonarr maps both.
+            return legacyMovie || !installed || fileId != null && fileId.Value<int>() > 0;
+        }
+
+        // Newer Radarr links nullable hasFile from a separate statistics read; its native movieFileId
+        // is the same evidence used for that statistic, including during a concurrent catalog addition.
+        if (!legacyMovie || hasFile != null && hasFile.Type != JTokenType.Null || fileId == null
+            || fileId.Value<int>() == 0 && embeddedPresent) return false;
+        item["hasFile"] = fileId.Value<int>() > 0;
+        return true;
     }
 
     internal static bool OptionalInteger(JToken? value, int minimum = int.MinValue)
@@ -52,7 +130,7 @@ internal static class ArrCatalogInventory
         if (item.Property("statistics", StringComparison.OrdinalIgnoreCase)?.Name is not (null or "statistics")) return false;
         var stats = item["statistics"];
         if (stats == null || stats.Type == JTokenType.Null) return true;
-        if (stats is not JObject fields || fields.Properties().Select(p => p.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() != fields.Count
+        if (stats is not JObject fields || !UniqueFields(fields)
             || fields.Property(count, StringComparison.OrdinalIgnoreCase)?.Name is { } countName && countName != count
             || !OptionalInteger(fields[count], 0)) return false;
         if (!percent) return true;

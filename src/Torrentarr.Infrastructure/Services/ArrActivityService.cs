@@ -105,7 +105,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                         // Readarr can finish a file before the POST response records the activity operation.
                         var since = DateTimeOffset.FromUnixTimeSeconds(eligible.Where(o => o.Kind == "import").Min(o =>
                             ReadarrCommandFiles(o, importPlans).Select(ReadarrHistoryFloor).DefaultIfEmpty(o.SubmittedAt).Min()));
-                        var eventType = ImportHistoryEventType(settings.Type);
+                        var eventType = ImportHistoryEventType(settings.Type, aggregateLidarr: true);
                         history = await read(settings, $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", timeout.Token);
                     }
                     await ReconcileAsync(db, eligible, commands, history, now, ct, importPlans);
@@ -368,7 +368,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                 // Readarr publishes per-file history, not a whole-download success event.
                 var evidence = operation.Type == "readarr"
                     ? ReadarrCommandEvidence(operation, importPlans, history, Unclaimed)
-                    : history.FirstOrDefault(h => PositiveImport(h, operation) && Unclaimed(h));
+                    : history.FirstOrDefault(h => PositiveImport(h, operation, aggregateLidarr: true) && Unclaimed(h));
                 if (evidence == null) continue;
                 operation.EvidenceId = "history:" + evidence["id"]!.Value<string>();
                 claimed.Add((operation.Instance, operation.Server, operation.Type, operation.EvidenceId));
@@ -416,19 +416,57 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         return selected;
     }
 
-    internal static int ImportHistoryEventType(string type) => type.Equals("lidarr", StringComparison.OrdinalIgnoreCase) ? 8 : 3;
+    internal static int ImportHistoryEventType(string type, bool aggregateLidarr = false) =>
+        aggregateLidarr && type.Equals("lidarr", StringComparison.OrdinalIgnoreCase) ? 8 : 3;
 
-    internal static bool PositiveImport(JToken history, ArrActivityOperation operation)
+    internal static int? NativeHistoryId(JToken? value) => value is JValue { Type: JTokenType.Integer, Value: long number }
+        && number is > 0 and <= int.MaxValue ? (int)number : null;
+
+    private static bool UnambiguousFields(JObject value) => value.Properties().Select(p => p.Name)
+        .Distinct(StringComparer.OrdinalIgnoreCase).Count() == value.Count;
+
+    // Stock history emits an ISO timestamp with an explicit UTC/offset, not an ambiguous local date.
+    internal static DateTimeOffset? ImportEvidenceTime(JToken? token) => token switch
     {
-        var type = history["eventType"]?.Value<string>();
-        var expected = operation.Type switch { "lidarr" => "downloadImported", "readarr" => "bookFileImported", _ => "downloadFolderImported" };
-        var numeric = ImportHistoryEventType(operation.Type).ToString(System.Globalization.CultureInfo.InvariantCulture);
-        return history["id"] != null && !string.IsNullOrEmpty(operation.DownloadId)
-            && string.Equals(history["downloadId"]?.Value<string>(), operation.DownloadId, StringComparison.OrdinalIgnoreCase)
-            && (string.Equals(type, expected, StringComparison.OrdinalIgnoreCase) || type == numeric)
-            && (operation.Type != "readarr" || history["bookId"]?.Value<int?>() is > 0
-                && !string.IsNullOrWhiteSpace(history["data"]?["droppedPath"]?.Value<string>()))
-            && EvidenceTimestamp(history["date"]) is var date && date >= 0 && date >= operation.SubmittedAt;
+        JValue { Value: DateTime date } when date.Kind != DateTimeKind.Unspecified => new DateTimeOffset(date),
+        JValue { Value: DateTimeOffset date } => date,
+        JValue { Value: string text } when (text.EndsWith('Z') || text.Length > 6 && text[^6] is '+' or '-' && text[^3] == ':')
+            && DateTimeOffset.TryParseExact(text, ["yyyy-MM-dd'T'HH:mm:ssK", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK"],
+                System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var date) => date,
+        _ => null
+    };
+
+    internal static bool PositiveImport(JToken history, ArrActivityOperation operation, bool aggregateLidarr = false)
+    {
+        aggregateLidarr &= operation.Type == "lidarr";
+        if (history is not JObject row || !UnambiguousFields(row) || NativeHistoryId(row["id"]) == null
+            || string.IsNullOrEmpty(operation.DownloadId) || row["downloadId"] is not JValue { Value: string downloadId }
+            || !string.Equals(downloadId, operation.DownloadId, StringComparison.OrdinalIgnoreCase)
+            || ImportEvidenceTime(row["date"]) is not { } date || date.ToUnixTimeSeconds() < Math.Max(0, operation.SubmittedAt))
+            return false;
+        var expected = operation.Type switch
+        {
+            "lidarr" => aggregateLidarr ? "downloadImported" : "trackFileImported",
+            "readarr" => "bookFileImported",
+            "radarr" or "sonarr" => "downloadFolderImported",
+            _ => null
+        };
+        var numeric = ImportHistoryEventType(operation.Type, aggregateLidarr);
+        if (expected == null || !(row["eventType"] is JValue { Value: string name }
+                && (string.Equals(name, expected, StringComparison.OrdinalIgnoreCase) || name == numeric.ToString(System.Globalization.CultureInfo.InvariantCulture))
+            || row["eventType"] is JValue { Type: JTokenType.Integer, Value: long code } && code == numeric))
+            return false;
+        if (!aggregateLidarr && (row["data"] is not JObject data || !UnambiguousFields(data)
+            || data["droppedPath"] is not JValue { Value: string dropped } || string.IsNullOrWhiteSpace(dropped))) return false;
+        return operation.Type switch
+        {
+            "radarr" => NativeHistoryId(row["movieId"]) != null,
+            "sonarr" => NativeHistoryId(row["seriesId"]) != null && NativeHistoryId(row["episodeId"]) != null,
+            "readarr" => NativeHistoryId(row["authorId"]) != null && NativeHistoryId(row["bookId"]) != null,
+            "lidarr" => NativeHistoryId(row["artistId"]) != null && NativeHistoryId(row["albumId"]) != null
+                && (aggregateLidarr || NativeHistoryId(row["trackId"]) != null),
+            _ => false
+        };
     }
 }
 

@@ -164,26 +164,31 @@ public sealed class EndpointReconciliationTests : IDisposable
         config.TorrentClients["one"] = new();
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
-        client.Setup(c => c.SetShareLimitsAsync(It.IsAny<string>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        client.Setup(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var registry = new Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("one")).Returns(client.Object);
         var torrent = Torrent("original");
         torrent.IsPrivate = true;
         torrent.RatioLimit = 3;
         torrent.SeedingTimeLimit = 60;
+        torrent.HasVerifiedNoInactiveSeedingTimeLimit = true;
+        torrent.Tags = ""; torrent.Category = "media";
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([]);
         using (var first = Open())
             await new SeedingService(NullLogger<SeedingService>.Instance, first, config, registry.Object)
                 .ReconcileProtectionLimitsFromDecisionsAsync(torrent, [new() { State = "protected" }], default);
         torrent.RatioLimit = -1;
         torrent.SeedingTimeLimit = -1;
+        torrent.IsPrivate = false;
         torrent.EndpointBinding = "replacement";
         using var reopened = Open();
         var seeding = new SeedingService(NullLogger<SeedingService>.Instance, reopened, config, registry.Object);
         await seeding.ReconcileProtectionLimitsFromDecisionsAsync(torrent, [new() { State = "eligible" }], default);
-        client.Verify(c => c.SetShareLimitsAsync(torrent.Hash, 3, 60, It.IsAny<CancellationToken>()), Times.Never());
+        client.Verify(c => c.SetShareLimitsAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), 3, 60, null, It.IsAny<CancellationToken>()), Times.Never());
         torrent.EndpointBinding = "original";
         await seeding.ReconcileProtectionLimitsFromDecisionsAsync(torrent, [new() { State = "eligible" }], default);
-        client.Verify(c => c.SetShareLimitsAsync(torrent.Hash, 3, 60, It.IsAny<CancellationToken>()), Times.Once());
+        client.Verify(c => c.SetShareLimitsAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), 3, 60, null, It.IsAny<CancellationToken>()), Times.Once());
     }
 
     private static TorrentInfo Torrent(string? endpoint) => new()

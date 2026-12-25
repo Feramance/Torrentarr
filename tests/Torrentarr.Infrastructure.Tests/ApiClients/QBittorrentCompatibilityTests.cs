@@ -3,8 +3,16 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using FluentAssertions;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using Newtonsoft.Json;
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Configuration;
+using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Services;
 using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Xunit;
 
@@ -17,6 +25,289 @@ public sealed class QBittorrentCompatibilityTests
     private const string ActionFields = "\"name\":\"fixture\",\"save_path\":\"/downloads\",\"state\":\"uploading\",\"progress\":1,\"ratio\":0,\"added_on\":1,\"completion_on\":2,\"last_activity\":2,\"time_active\":2,\"seeding_time\":1,\"eta\":0,\"size\":123,\"total_size\":123";
     private static string Torrent(string hash, string protectedFields = "\"category\":\"\",\"tags\":\"\",\"super_seeding\":false")
         => $"{{\"hash\":\"{hash}\",{protectedFields},{ActionFields}}}";
+
+    private const string UnlimitedPreferences = """
+        {"max_ratio_enabled":false,"max_ratio":-1,"max_seeding_time_enabled":false,"max_seeding_time":-1,
+         "max_inactive_seeding_time_enabled":false,"max_inactive_seeding_time":-1,"max_ratio_act":3,"share_limits_mode":"MatchAny"}
+        """;
+
+    [Theory]
+    [InlineData("\"max_ratio_enabled\":false", "\"max_ratio_enabled\":\"false\"")]
+    [InlineData("\"max_ratio_enabled\":false", "\"max_ratio_enabled\":true,\"max_ratio_enabled\":false")]
+    [InlineData("\"max_ratio_enabled\":false", "\"max_ratio_enabled\":false,\"Max_Ratio_Enabled\":true")]
+    [InlineData("\"max_ratio\":-1", "\"max_ratio\":0.5")]
+    [InlineData("\"max_ratio_act\":3", "\"max_ratio_act\":\"2\"")]
+    [InlineData("\"share_limits_mode\":\"MatchAny\"", "\"share_limits_mode\":null")]
+    public async Task MalformedGlobalShareLimitsCannotBecomeUnlimited(string field, string replacement)
+    {
+        await using var server = new QBitServer("v5.3.1") { Preferences = UnlimitedPreferences.Replace(field, replacement) };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetGlobalShareLimitsAsync()).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Theory]
+    [InlineData("v4.5.5", true)]
+    [InlineData("v5.3.1", false)]
+    public async Task MissingGlobalFieldsRequireVerifiedLegacyVersion(string version, bool legacy)
+    {
+        await using var server = new QBitServer(version) { Preferences = """
+            {"max_ratio_enabled":false,"max_ratio":-1,"max_seeding_time_enabled":false,"max_seeding_time":-1,"max_ratio_act":3}
+            """ };
+        using var client = server.Client();
+        if (legacy)
+            (await client.GetGlobalShareLimitsAsync()).Should().Be(new NativeShareLimits(-1, -1, -1, "MatchAny", "RemoveWithContent"));
+        else
+            await FluentActions.Awaiting(() => client.GetGlobalShareLimitsAsync()).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Fact]
+    public async Task ModernExplicitUnlimitedGlobalLimitsArePreserved()
+    {
+        await using var server = new QBitServer("v5.3.1") { Preferences = UnlimitedPreferences };
+        using var client = server.Client();
+        (await client.GetGlobalShareLimitsAsync()).Should().Be(new NativeShareLimits(-1, -1, -1, "MatchAny", "RemoveWithContent"));
+        server.Requests.Should().ContainSingle();
+    }
+
+    [Theory]
+    [InlineData("\"ratio_limit\":-1", "\"ratio_limit\":\"-1\"")]
+    [InlineData("\"ratio_limit\":-1", "\"ratio_limit\":1,\"ratio_limit\":-1")]
+    [InlineData("\"share_limits_mode\":\"Default\"", "\"share_limits_mode\":null")]
+    [InlineData("\"share_limit_action\":\"Default\"", "\"share_limit_action\":\"Unknown\"")]
+    public async Task MalformedCategoryShareLimitsCannotBecomeUnlimited(string field, string replacement)
+    {
+        await using var server = new QBitServer("v5.3.1") { Categories = """
+            {"films":{"name":"films","savePath":"/downloads","ratio_limit":-1,"seeding_time_limit":-1,
+              "inactive_seeding_time_limit":-1,"share_limit_action":"Default","share_limits_mode":"Default"}}
+            """.Replace(field, replacement) };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetCategoriesAsync()).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Theory]
+    [InlineData("v5.1.0", true)]
+    [InlineData("v5.3.1", false)]
+    public async Task MissingCategoryLimitsRequireVerifiedLegacyVersion(string version, bool legacy)
+    {
+        await using var server = new QBitServer(version) { Categories = """{"movies":{"name":"movies","savePath":"/downloads"}}""" };
+        using var client = server.Client();
+        if (legacy)
+            (await client.GetCategoriesAsync())["movies"].ShareLimits.Should()
+                .Be(new NativeShareLimits(-2, -2, -2, "Default", "Default"));
+        else
+            await FluentActions.Awaiting(() => client.GetCategoriesAsync()).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Theory]
+    [InlineData("v5.2.1", true)]
+    [InlineData("v5.3.1", false)]
+    public async Task MissingCategoryModeRequiresVerifiedLegacyVersion(string version, bool legacy)
+    {
+        await using var server = new QBitServer(version) { Categories = """
+            {"movies":{"name":"movies","savePath":"/downloads","ratio_limit":-1,"seeding_time_limit":-1,
+              "inactive_seeding_time_limit":-1,"share_limit_action":"Default"}}
+            """ };
+        using var client = server.Client();
+        if (legacy)
+            (await client.GetCategoriesAsync())["movies"].ShareLimits.Should().Be(new NativeShareLimits(-1, -1, -1, "Default", "Default"));
+        else
+            await FluentActions.Awaiting(() => client.GetCategoriesAsync()).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Theory]
+    [InlineData("v4.5.5", true)]
+    [InlineData("v5.3.1", false)]
+    public async Task MissingInactiveLimitOnlyVerifiedLegacyCanBeUnsupported(string version, bool legacy)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        row["ratio_limit"] = -1;
+        row["seeding_time_limit"] = -1;
+        await using var server = new QBitServer(version) { Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString() };
+        using var client = server.Client();
+        var observed = (await client.GetTorrentAsync(Hash))!;
+        observed.InactiveSeedingTimeLimit.Should().BeNull();
+        observed.HasVerifiedNoInactiveSeedingTimeLimit.Should().Be(legacy);
+        (await TorrentProcessor.NativeLimitsBlockResumeAsync(client, observed, 2000, default))
+            .Should().Be(!legacy);
+    }
+
+    [Theory]
+    [InlineData("added_on", "3")]
+    [InlineData("category", "\"changed\"")]
+    [InlineData("tags", "\"torrentarr-ignored\"")]
+    [InlineData("ratio_limit", "1")]
+    [InlineData("share_limit_action", "\"Stop\"")]
+    [InlineData("inactive_seeding_time_limit", "null")]
+    public async Task ExpectedShareLimitMutationDoesNotDispatchAgainstChangedTarget(string field, string value)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        row["ratio_limit"] = -1; row["seeding_time_limit"] = -1; row["inactive_seeding_time_limit"] = -1;
+        row["share_limit_action"] = "RemoveWithContent"; row["share_limits_mode"] = "MatchAny";
+        await using var server = new QBitServer("v5.3.1") { Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString() };
+        using var client = server.Client();
+        var observed = (await client.GetTorrentAsync(Hash))!;
+        row[field] = Newtonsoft.Json.Linq.JToken.Parse(value);
+        server.Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString();
+        (await client.SetShareLimitsAsync(observed, -1, -1, -1)).Should().BeFalse();
+        server.Requests.Should().NotContain(r => r.Path.EndsWith("/setShareLimits"));
+    }
+
+    [Theory]
+    [InlineData("completion_on", "3", false)]
+    [InlineData("progress", "0.5", false)]
+    [InlineData("ratio", "0.1", false)]
+    [InlineData("seeding_time", "10", false)]
+    [InlineData("ratio", "0.6", true)]
+    public async Task ShareLimitRestoreRequiresCurrentCompletionAndNondecreasingSeedingEvidence(string field, string value, bool allowed)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        row["ratio_limit"] = -1; row["seeding_time_limit"] = -1; row["inactive_seeding_time_limit"] = -1;
+        row["share_limit_action"] = "RemoveWithContent"; row["share_limits_mode"] = "MatchAny";
+        row["ratio"] = .5; row["seeding_time"] = 100;
+        await using var server = new QBitServer("v5.3.1") { Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString() };
+        using var client = server.Client();
+        var observed = (await client.GetTorrentAsync(Hash))!;
+        row[field] = Newtonsoft.Json.Linq.JToken.Parse(value);
+        server.Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString();
+        (await client.SetShareLimitsAsync(observed, 2, 120, 30)).Should().Be(allowed);
+        server.Requests.Count(r => r.Path.EndsWith("/setShareLimits")).Should().Be(allowed ? 1 : 0);
+    }
+
+    [Theory]
+    [InlineData(1, 100, true)]
+    [InlineData(1, 99, false)]
+    [InlineData(2, 200, false)]
+    public async Task LegacyRestoreRequiresExactNativePropertiesWhenListHasNoSeedTime(long addition, long seedTime, bool allowed)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        row.Remove("seeding_time");
+        row["ratio_limit"] = -1; row["seeding_time_limit"] = -1;
+        await using var server = new QBitServer("v4.3.3")
+        {
+            Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString(),
+            Properties = $"{{\"addition_date\":{addition},\"seeding_time\":{seedTime}}}"
+        };
+        using var client = server.Client();
+        var observed = (await client.GetTorrentAsync(Hash))!;
+        observed.SeedingTime.Should().Be(-1);
+        observed.SeedingTime = 100; // Previously verified exact native properties.
+        server.Requests.Clear();
+        (await client.SetShareLimitsAsync(observed, 2, 120, null)).Should().Be(allowed);
+        server.Requests.Select(r => r.Path.Split('/').Last()).Should().Equal(allowed
+            ? new[] { "version", "properties", "info", "setShareLimits" }
+            : new[] { "version", "properties" });
+    }
+
+    [Theory]
+    [InlineData("tags", "\"torrentarr-ignored\"")]
+    [InlineData("ratio_limit", "1")]
+    public async Task LegacyRestoreRechecksRawTargetAfterPropertiesRead(string field, string changedValue)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        row.Remove("seeding_time");
+        row["ratio_limit"] = -1; row["seeding_time_limit"] = -1;
+        await using var server = new QBitServer("v4.3.3") { Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString() };
+        using var client = server.Client();
+        var observed = (await client.GetTorrentAsync(Hash))!;
+        observed.SeedingTime = 100;
+        server.ReadProperties = () =>
+        {
+            row[field] = Newtonsoft.Json.Linq.JToken.Parse(changedValue);
+            server.Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString();
+            return """{"addition_date":1,"seeding_time":100}""";
+        };
+        server.Requests.Clear();
+        (await client.SetShareLimitsAsync(observed, 2, 120, null)).Should().BeFalse();
+        server.Requests.Select(r => r.Path.Split('/').Last()).Should().Equal("version", "properties", "info");
+    }
+
+    [Theory]
+    [InlineData("v4.5.5", null)]
+    [InlineData("v5.3.1", -1L)]
+    public async Task ExpectedShareLimitMutationPreservesVerifiedStockSettings(string version, long? inactive)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        row["ratio_limit"] = 1; row["seeding_time_limit"] = 60;
+        if (inactive.HasValue)
+        {
+            row["inactive_seeding_time_limit"] = 30;
+            row["share_limit_action"] = "RemoveWithContent";
+            row["share_limits_mode"] = "MatchAny";
+        }
+        await using var server = new QBitServer(version) { Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString() };
+        using var client = server.Client();
+        var observed = (await client.GetTorrentAsync(Hash))!;
+        server.Requests.Clear();
+        (await client.SetShareLimitsAsync(observed, -1, -1, inactive)).Should().BeTrue();
+        server.Requests.Select(r => r.Path.Split('/').Last()).Should().Equal("version", "info", "setShareLimits");
+        var sent = server.Requests.Should().ContainSingle(r => r.Path.EndsWith("/setShareLimits")).Which;
+        sent.Form["ratioLimit"].Should().Be("-1");
+        sent.Form["seedingTimeLimit"].Should().Be("-1");
+        if (inactive.HasValue)
+        {
+            sent.Form["shareLimitAction"].Should().Be("RemoveWithContent");
+            sent.Form["shareLimitsMode"].Should().Be("MatchAny");
+            sent.Form["inactiveSeedingTimeLimit"].Should().Be("-1");
+        }
+        else sent.Form.Should().NotContainKey("inactiveSeedingTimeLimit");
+    }
+
+    [Theory]
+    [InlineData("malformed", 0)]
+    [InlineData("late change", 0)]
+    [InlineData("unlimited", 1)]
+    public async Task FinishedUploadNeverResumesAgainstUnverifiedOrNewlyRestrictiveNativeLimits(string scenario, int resumes)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash, "\"category\":\"movies\",\"tags\":\"\",\"super_seeding\":false"));
+        row["state"] = "stoppedUP";
+        row["amount_left"] = 0; row["upspeed"] = 0; row["private"] = true;
+        row["ratio_limit"] = -2; row["seeding_time_limit"] = -1; row["inactive_seeding_time_limit"] = -1;
+        row["share_limit_action"] = "Default"; row["share_limits_mode"] = "Default";
+        var reads = 0;
+        await using var server = new QBitServer("v5.3.1")
+        {
+            Inventory = new Newtonsoft.Json.Linq.JArray(row).ToString(),
+            Categories = """
+                {"movies":{"name":"movies","savePath":"/downloads","ratio_limit":-2,"seeding_time_limit":-2,
+                  "inactive_seeding_time_limit":-2,"share_limit_action":"Default","share_limits_mode":"Default"}}
+                """,
+            ReadPreferences = () => ++reads == 1 && scenario == "malformed"
+                ? UnlimitedPreferences.Replace("\"max_ratio_enabled\":false", "\"max_ratio_enabled\":\"false\"")
+                : reads >= 2 && scenario == "late change"
+                    ? UnlimitedPreferences.Replace("\"max_ratio_enabled\":false", "\"max_ratio_enabled\":true")
+                        .Replace("\"max_ratio\":-1", "\"max_ratio\":0")
+                    : UnlimitedPreferences
+        };
+        using var client = server.Client();
+        using var db = new TorrentarrDbContext(
+            new DbContextOptionsBuilder<TorrentarrDbContext>()
+                .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.Settings.Tagless = true;
+        config.TorrentClients["qBit"] = new();
+        config.ArrInstances["Radarr"] = new() { Category = "movies", Type = "radarr" };
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(x => x.GetClient("qBit")).Returns(client);
+        registry.Setup(x => x.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["qBit"] = client });
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(x => x.FinishedUploadLimitsMet(It.IsAny<TorrentInfo>(), It.IsAny<IReadOnlyList<TorrentTracker>>())).Returns(false);
+        seeding.Setup(x => x.GetProtectionDecisions(It.IsAny<TorrentInfo>(), It.IsAny<IReadOnlyList<TorrentTracker>>(), false))
+            .Returns([new() { State = "protected" }]);
+        var processor = new TorrentProcessor(
+            NullLogger<TorrentProcessor>.Instance,
+            registry.Object, db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance),
+            new(), seedingService: seeding.Object);
+        var observed = (await client.GetTorrentAsync(Hash))!;
+        var resume = typeof(TorrentProcessor).GetMethod("ResumeFinishedUploadAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
+
+        await (Task)resume.Invoke(processor, [client, observed, 0, true, CancellationToken.None])!;
+        reads.Should().Be(scenario == "malformed" ? 1 : 2);
+        server.Requests.Count(r => r.Path.EndsWith("/start")).Should().Be(resumes);
+    }
 
     [Theory]
     [InlineData("v4.1.1")]
@@ -203,7 +494,7 @@ public sealed class QBittorrentCompatibilityTests
     {
         await using var server = new QBitServer("v5.3.1") { Properties = body };
         using var client = server.Client();
-        var properties = await ((Torrentarr.Core.Interfaces.ITorrentClient)client).GetTorrentPropertiesAsync(Hash);
+        var properties = await ((ITorrentClient)client).GetTorrentPropertiesAsync(Hash);
         properties!.IsPrivate.Should().Be(expected);
     }
 
@@ -741,11 +1032,15 @@ public sealed class QBittorrentCompatibilityTests
         public int LoginStatus { get; init; } = 204;
         public bool RedirectMutation { get; init; }
         public bool ExpireMutation { get; set; }
-        public string? Inventory { get; init; }
+        public string? Inventory { get; set; }
         public string? FullInventory { get; init; }
         public string? Properties { get; init; }
+        public Func<string>? ReadProperties { get; set; }
         public string? Files { get; init; }
         public string? Trackers { get; init; }
+        public string? Preferences { get; set; }
+        public Func<string>? ReadPreferences { get; init; }
+        public string? Categories { get; set; }
 
         private string[] RequiredShareLimitParameters => Version.StartsWith("v5.3", StringComparison.Ordinal)
             ? ["hashes", "ratioLimit", "seedingTimeLimit", "inactiveSeedingTimeLimit", "shareLimitAction", "shareLimitsMode"]
@@ -785,9 +1080,11 @@ public sealed class QBittorrentCompatibilityTests
                         var content = "";
                         if (path.EndsWith("/version")) { context.Response.StatusCode = VersionStatus; content = Version; }
                         else if (path.EndsWith("/info")) { context.Response.StatusCode = InventoryStatus; content = (context.Request.Url.Query.Length == 0 ? FullInventory : null) ?? Inventory ?? DefaultInventory(); }
+                        else if (path.EndsWith("/preferences")) { context.Response.StatusCode = 200; content = ReadPreferences?.Invoke() ?? Preferences ?? "{}"; }
+                        else if (path.EndsWith("/categories")) { context.Response.StatusCode = 200; content = Categories ?? "{}"; }
                         else if (path.EndsWith("/files")) { context.Response.StatusCode = 200; content = Files ?? "[]"; }
                         else if (path.EndsWith("/trackers")) { context.Response.StatusCode = 200; content = Trackers ?? "[]"; }
-                        else if (path.EndsWith("/properties")) { context.Response.StatusCode = 200; content = Properties ?? "{}"; }
+                        else if (path.EndsWith("/properties")) { context.Response.StatusCode = 200; content = ReadProperties?.Invoke() ?? Properties ?? "{}"; }
                         else if (path.EndsWith("/login"))
                         {
                             context.Response.StatusCode = LoginStatus;

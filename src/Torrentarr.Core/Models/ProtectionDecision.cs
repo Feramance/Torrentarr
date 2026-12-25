@@ -54,6 +54,8 @@ public sealed class ProtectionObservation
     public double? PreviousRatioLimit { get; set; }
     public long? PreviousTimeLimit { get; set; }
     public long? PreviousInactiveTimeLimit { get; set; }
+    public bool NativeLimitsObserved { get; set; }
+    public string? NativeLimitAttempt { get; set; }
 }
 
 public static class TrackerProtectionEvaluator

@@ -17,6 +17,21 @@ public sealed class ArrEvidenceJsonTests
     public void NonstandardJsonCannotBecomeRawEvidence(string text)
         => Assert.ThrowsAny<JsonException>(() => ArrEvidenceJson.Read(text, DateParseHandling.None));
 
+    [Theory]
+    [InlineData("[{\"id\":1},{\"id\":1}]")]
+    [InlineData("[{\"id\":1,\"Id\":2}]")]
+    [InlineData("[{\"id\":\"1\"}]")]
+    [InlineData("[{}]")]
+    public void HistoryInventoryRequiresUniqueNativeRecordIds(string json)
+        => Assert.ThrowsAny<JsonException>(() => ArrEvidenceJson.ReadHistory(json));
+
+    [Fact]
+    public void HistoryInventoryPreservesExactRawDateText()
+    {
+        var rows = ArrEvidenceJson.ReadHistory("[{\"id\":1,\"date\":\"2026-01-02T03:04:05.001Z\"}]");
+        Assert.Equal(JTokenType.String, rows[0]["date"]!.Type);
+    }
+
     [Fact]
     public void StrictJsonKeepsExistingDateParsingAndIntegerIdentity()
     {

@@ -198,7 +198,9 @@ public class SeedingServiceTests
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
         var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
         (await service.EnsureAllTrackerTagsExistAsync()).Should().BeTrue();
-        await service.ApplyTrackerActionsForTorrentAsync(new() { ClientInstanceId = "client", Hash = "hash" });
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Hash = "hash", AddedOn = 1 };
+        client.Setup(c => c.GetTorrentAsync("hash", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        await service.ApplyTrackerActionsForTorrentAsync(torrent);
         client.Verify(c => c.CreateTagsAsync(It.Is<List<string>>(tags => tags.Count == 1 && tags[0] == "tracker-tag"), It.IsAny<CancellationToken>()), Times.Once);
         client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.Is<List<string>>(tags => tags.Count == 1 && tags[0] == "tracker-tag"), It.IsAny<CancellationToken>()), Times.Once);
     }
@@ -217,6 +219,7 @@ public class SeedingServiceTests
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
+        client.Setup(c => c.GetTorrentAsync("hash", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         client.Setup(c => c.GetTorrentTrackersAsync("hash", It.IsAny<CancellationToken>())).ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
         client.Setup(c => c.RemoveTrackersAsync("hash", It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(r => r.GetClient("client")).Returns(client.Object);
@@ -245,7 +248,8 @@ public class SeedingServiceTests
         client.Setup(c => c.SetSuperSeedingAsync("hash", desired, It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(r => r.GetClient("client")).Returns(client.Object);
         var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
-        var torrent = new TorrentInfo { Hash = "hash", ClientInstanceId = "client", SuperSeeding = observed };
+        var torrent = new TorrentInfo { Hash = "hash", ClientInstanceId = "client", SuperSeeding = observed, AddedOn = 1 };
+        client.Setup(c => c.GetTorrentAsync("hash", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         await service.ApplyTrackerActionsForTorrentAsync(torrent);
         await service.ApplyTrackerActionsForTorrentAsync(torrent);
         client.Verify(c => c.SetSuperSeedingAsync("hash", desired, It.IsAny<CancellationToken>()), observed == desired ? Times.Never() : Times.Once());
@@ -375,7 +379,8 @@ public class SeedingServiceTests
             SeedingTime = 480000,
             Ratio = 0.048,
             RatioLimit = nativeRisk ? 1 : -1,
-            SeedingTimeLimit = -1
+            SeedingTimeLimit = -1,
+            InactiveSeedingTimeLimit = -1
         }, TorrentRemovalIntent.RejectedByAllowlist);
         decision.Blockers.Should().ContainSingle().Which.Code.Should().Be(code);
         decision.IsExpectedPolicyDeferral().Should().Be(code is "hnr.protected" or "hnr.protected.native-stop-risk" or "hnr.unknown");
@@ -409,7 +414,8 @@ public class SeedingServiceTests
             UploadSpeed = 0,
             SeedingTime = 90000,
             RatioLimit = -1,
-            SeedingTimeLimit = -1
+            SeedingTimeLimit = -1,
+            InactiveSeedingTimeLimit = -1
         };
         var protection = service.GetProtectionDecisions(torrent, trackers).Should().ContainSingle().Subject;
         protection.LocalEstimate.Should().BeTrue();

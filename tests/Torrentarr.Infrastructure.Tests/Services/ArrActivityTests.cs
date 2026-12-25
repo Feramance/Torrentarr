@@ -138,13 +138,13 @@ public sealed class ArrActivityTests : IDisposable
         await ArrActivityCollector.ReconcileAsync(db, [first, retry], commands, [], Now);
         first.ConfirmedAt.Should().BeNull();
         var history = new JArray(
-            new JObject { ["id"] = 5, ["downloadId"] = "OTHER", ["eventType"] = "downloadFolderImported", ["date"] = Now.ToString("O") },
+            new JObject { ["id"] = 5, ["downloadId"] = "OTHER", ["eventType"] = "downloadFolderImported", ["movieId"] = 12, ["seriesId"] = 10, ["episodeId"] = 12, ["data"] = new JObject { ["droppedPath"] = "/downloads/movie.mkv" }, ["date"] = Now.ToString("O") },
             new JObject { ["id"] = 6, ["downloadId"] = "HASH", ["eventType"] = "grabbed", ["date"] = Now.ToString("O") },
-            new JObject { ["id"] = 7, ["downloadId"] = "HASH", ["eventType"] = "downloadFolderImported", ["date"] = Now.AddDays(-1).ToString("O") });
+            new JObject { ["id"] = 7, ["downloadId"] = "HASH", ["eventType"] = "downloadFolderImported", ["movieId"] = 12, ["seriesId"] = 10, ["episodeId"] = 12, ["data"] = new JObject { ["droppedPath"] = "/downloads/movie.mkv" }, ["date"] = Now.AddDays(-1).ToString("O") });
         await ArrActivityCollector.ReconcileAsync(db, [first, retry], commands, history, Now);
         first.ConfirmedAt.Should().BeNull();
-        history.Add(new JObject { ["id"] = 8, ["downloadId"] = "hash", ["eventType"] = "downloadFolderImported", ["date"] = Now.ToString("O") });
-        history.Add(new JObject { ["id"] = 9, ["downloadId"] = "HASH", ["eventType"] = "downloadFolderImported", ["date"] = Now.ToString("O") });
+        history.Add(new JObject { ["id"] = 8, ["downloadId"] = "hash", ["eventType"] = "downloadFolderImported", ["movieId"] = 12, ["seriesId"] = 10, ["episodeId"] = 12, ["data"] = new JObject { ["droppedPath"] = "/downloads/movie.mkv" }, ["date"] = Now.ToString("O") });
+        history.Add(new JObject { ["id"] = 9, ["downloadId"] = "HASH", ["eventType"] = "downloadFolderImported", ["movieId"] = 12, ["seriesId"] = 10, ["episodeId"] = 12, ["data"] = new JObject { ["droppedPath"] = "/downloads/movie.mkv" }, ["date"] = Now.ToString("O") });
         await ArrActivityCollector.ReconcileAsync(db, [first, retry], commands, history, Now);
         await db.SaveChangesAsync(); first.ConfirmedAt.Should().Be(Now.ToUnixTimeSeconds());
         retry.Outcome.Should().Be("duplicate"); retry.ConfirmedAt.Should().BeNull();
@@ -153,12 +153,12 @@ public sealed class ArrActivityTests : IDisposable
     [Theory]
     [InlineData("radarr", "downloadFolderImported", true)]
     [InlineData("sonarr", "downloadFolderImported", true)]
-    [InlineData("lidarr", "downloadImported", true)]
+    [InlineData("lidarr", "downloadImported", false)]
     [InlineData("readarr", "downloadImported", false)]
     [InlineData("readarr", "8", false)]
     [InlineData("readarr", "bookFileImported", true)]
     [InlineData("readarr", "3", true)]
-    [InlineData("lidarr", "trackFileImported", false)]
+    [InlineData("lidarr", "trackFileImported", true)]
     [InlineData("readarr", "bookImportIncomplete", false)]
     public void Imports_UseTypeSpecificBatchEvidence(string type, string eventType, bool expected)
     {
@@ -168,11 +168,61 @@ public sealed class ArrActivityTests : IDisposable
             ["id"] = 2,
             ["downloadId"] = "HASH",
             ["eventType"] = eventType,
+            ["movieId"] = 12,
+            ["seriesId"] = 10,
+            ["episodeId"] = 12,
+            ["artistId"] = 10,
+            ["albumId"] = 12,
+            ["trackId"] = 12,
             ["date"] = Now.ToString("O"),
             ["bookId"] = 12,
+            ["authorId"] = 10,
             ["data"] = new JObject { ["droppedPath"] = "/downloads/book.epub" }
         };
         ArrActivityCollector.PositiveImport(evidence, operation).Should().Be(expected);
+    }
+
+    [Theory]
+    [InlineData("id", "0")]
+    [InlineData("id", "null")]
+    [InlineData("id", "\"2\"")]
+    [InlineData("movieId", "\"12\"")]
+    [InlineData("date", "\"12/25/2026\"")]
+    [InlineData("data", "{}")]
+    [InlineData("data", "{\"droppedPath\":\"/downloads/movie.mkv\",\"DroppedPath\":\"/downloads/other.mkv\"}")]
+    [InlineData("eventType", "3.0")]
+    [InlineData("downloadId", "123")]
+    public void ImportHistoryRejectsNonNativeEvidence(string field, string json)
+    {
+        var operation = Operation(1, "import", "HASH"); operation.Type = "radarr";
+        var evidence = new JObject
+        {
+            ["id"] = 2,
+            ["downloadId"] = "HASH",
+            ["movieId"] = 12,
+            ["eventType"] = "downloadFolderImported",
+            ["date"] = Now.ToString("O"),
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/movie.mkv" }
+        };
+        evidence[field] = JToken.Parse(json);
+        ArrActivityCollector.PositiveImport(evidence, operation).Should().BeFalse();
+    }
+
+    [Fact]
+    public void ImportHistoryRejectsAmbiguousCaseAliases()
+    {
+        var operation = Operation(1, "import", "HASH"); operation.Type = "radarr";
+        var evidence = new JObject
+        {
+            ["id"] = 2,
+            ["downloadId"] = "HASH",
+            ["movieId"] = 12,
+            ["MovieId"] = 99,
+            ["eventType"] = "downloadFolderImported",
+            ["date"] = Now.ToString("O"),
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/movie.mkv" }
+        };
+        ArrActivityCollector.PositiveImport(evidence, operation).Should().BeFalse();
     }
 
     [Fact]
@@ -206,6 +256,7 @@ public sealed class ArrActivityTests : IDisposable
             ["eventType"] = "bookFileImported",
             ["date"] = Now.ToString("O"),
             ["bookId"] = 12,
+            ["authorId"] = 10,
             ["data"] = new JObject { ["droppedPath"] = path }
         };
         var history = new JArray(Event(2, files[0].Path));
@@ -255,6 +306,7 @@ public sealed class ArrActivityTests : IDisposable
             ["downloadId"] = "HASH",
             ["eventType"] = "bookFileImported",
             ["bookId"] = 12,
+            ["authorId"] = 10,
             ["date"] = DateTimeOffset.FromUnixTimeSeconds(time).ToString("O"),
             ["data"] = new JObject { ["droppedPath"] = path }
         };
@@ -300,7 +352,7 @@ public sealed class ArrActivityTests : IDisposable
         {
             if (resource == "command") return Task.FromResult(JArray.Parse("[{\"id\":1,\"name\":\"ManualImport\",\"status\":\"completed\"}]"));
             query = resource;
-            return Task.FromResult(new JArray(new JObject { ["id"] = 5, ["downloadId"] = "HASH", ["eventType"] = eventType, ["date"] = Now.ToString("O") }));
+            return Task.FromResult(new JArray(new JObject { ["id"] = 5, ["downloadId"] = "HASH", ["eventType"] = eventType, ["movieId"] = 12, ["seriesId"] = 10, ["episodeId"] = 12, ["artistId"] = 10, ["albumId"] = 12, ["trackId"] = 12, ["data"] = new JObject { ["droppedPath"] = "/downloads/file" }, ["date"] = Now.ToString("O") }));
         }
         var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config, NullLogger<ArrActivityCollector>.Instance);
         await collector.CollectAsync(Now, new Dictionary<string, ProcessStatus>(), Read);
@@ -315,7 +367,7 @@ public sealed class ArrActivityTests : IDisposable
         var statuses = new Dictionary<string, ProcessStatus> { ["Sonarr-one"] = new() { IsAlive = true, LastHeartbeat = Now.UtcDateTime, QueueCount = 7 } };
         Task<JArray> Read(ArrInstanceConfig _, string resource, CancellationToken ct) => Task.FromResult(resource == "command"
             ? new JArray(new JObject())
-            : new JArray(new JObject { ["id"] = 5, ["downloadId"] = "HASH", ["eventType"] = "downloadFolderImported", ["date"] = Now.ToString("O") }));
+            : new JArray(new JObject { ["id"] = 5, ["downloadId"] = "HASH", ["eventType"] = "downloadFolderImported", ["movieId"] = 12, ["seriesId"] = 10, ["episodeId"] = 12, ["data"] = new JObject { ["droppedPath"] = "/downloads/movie.mkv" }, ["date"] = Now.ToString("O") }));
         var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config, NullLogger<ArrActivityCollector>.Instance);
         await collector.CollectAsync(Now, statuses, Read);
         await using var check = Db();
@@ -607,6 +659,10 @@ public sealed class ArrActivityTests : IDisposable
             ["id"] = 8,
             ["downloadId"] = "HASH",
             ["eventType"] = "downloadFolderImported",
+            ["movieId"] = 12,
+            ["seriesId"] = 10,
+            ["episodeId"] = 12,
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/movie.mkv" },
             ["date"] = Now.ToString("O")
         });
         await ArrActivityCollector.ReconcileAsync(db, [replacement], [], history, Now);

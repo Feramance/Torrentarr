@@ -192,13 +192,15 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         token is JValue { Type: JTokenType.Integer, Value: long number } && number >= min && number <= max;
 
     private async Task<bool> IsVerifiedLegacyVersionAsync(Version min, Version max, CancellationToken ct)
+        => await ReadExactVersionAsync(ct) is { } version && version >= min && version <= max;
+
+    private async Task<Version?> ReadExactVersionAsync(CancellationToken ct)
     {
         // Legacy wire layouts require a fresh exact version, not the cached mutation compatibility version.
         var text = (await GetVersionAsync(ct)).Trim();
         ct.ThrowIfCancellationRequested();
         if (text.StartsWith('v') || text.StartsWith('V')) text = text[1..];
-        return Version.TryParse(text, out var version) && version >= min && version <= max
-            && version.Build >= 0 && version.Revision < 0;
+        return Version.TryParse(text, out var version) && version.Build >= 0 && version.Revision < 0 ? version : null;
     }
 
     private static bool IsPseudoTracker(JObject row) =>
@@ -297,6 +299,18 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     private static bool IsNumberInRange(JToken? value, double min, double max)
         => value?.Type is JTokenType.Integer or JTokenType.Float && value.Value<double>() >= min && value.Value<double>() <= max;
 
+    private static bool IsNativeRatioLimit(JToken? value, bool allowDefault)
+        => allowDefault && IsNumberInRange(value, -2, -2)
+            || IsNumberInRange(value, -1, -1) || IsNumberInRange(value, 0, double.MaxValue);
+
+    private static bool IsShareLimitAction(JToken? value, bool allowDefault)
+        => value?.Type == JTokenType.String && (value.Value<string>() is "Stop" or "Remove" or "RemoveWithContent" or "EnableSuperSeeding"
+            || allowDefault && value.Value<string>() == "Default");
+
+    private static bool IsShareLimitMode(JToken? value, bool allowDefault)
+        => value?.Type == JTokenType.String && (value.Value<string>() is "MatchAny" or "MatchAll"
+            || allowDefault && value.Value<string>() == "Default");
+
     private static bool OptionalEvidence(JObject row, string name, Func<JToken, bool> valid)
     {
         var property = row.Property(name, StringComparison.OrdinalIgnoreCase);
@@ -308,11 +322,14 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         return true;
     }
 
-    private async Task<List<TorrentInfo>> ReadTorrentInventoryAsync(RestResponse response, CancellationToken ct)
+    private async Task<List<TorrentInfo>> ReadTorrentInventoryAsync(RestResponse response, CancellationToken ct, Version? verifiedVersion = null)
     {
         try
         {
             var rows = ReadStrictInventoryRows(response);
+            var possiblyLegacyInactive = rows.Where(row => row["ratio_limit"] != null && row["seeding_time_limit"] != null
+                && row.Property("inactive_seeding_time_limit", StringComparison.OrdinalIgnoreCase) == null
+                && row.Property("max_inactive_seeding_time", StringComparison.OrdinalIgnoreCase) == null).ToHashSet();
             foreach (var item in rows)
             {
                 // Stock inventories always include the identity and action-defining scalar values.
@@ -342,7 +359,8 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                         !OptionalEvidence(item, name, v => IsNumberInRange(v, -2, -2) || IsNumberInRange(v, -1, -1) || IsNumberInRange(v, 0, double.MaxValue)))
                     || new[] { "seeding_time_limit", "inactive_seeding_time_limit", "max_seeding_time", "max_inactive_seeding_time" }.Any(name =>
                         !OptionalEvidence(item, name, v => IsIntegerInRange(v, -2, long.MaxValue)))
-                    || new[] { "share_limit_action", "share_limits_mode" }.Any(name => !OptionalEvidence(item, name, v => v.Type == JTokenType.String)))
+                    || !OptionalEvidence(item, "share_limit_action", v => IsShareLimitAction(v, allowDefault: true))
+                    || !OptionalEvidence(item, "share_limits_mode", v => IsShareLimitMode(v, allowDefault: true)))
                     throw new JsonSerializationException("Missing or invalid torrent action evidence.");
                 // Native seeding time is mandatory from 4.3.4; only verified older releases may omit it.
                 if (item.Property("seeding_time", StringComparison.OrdinalIgnoreCase) is { } time
@@ -351,7 +369,8 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             }
             if (rows.Any(row => row["seeding_time"] == null))
             {
-                if (!await IsVerifiedLegacyVersionAsync(new Version(4, 1, 0), new Version(4, 3, 3), ct))
+                verifiedVersion ??= await ReadExactVersionAsync(ct);
+                if (verifiedVersion == null || verifiedVersion < new Version(4, 1, 0) || verifiedVersion > new Version(4, 3, 3))
                     throw new JsonSerializationException("Unverified missing native seeding time.");
                 foreach (var row in rows.Where(row => row["seeding_time"] == null))
                 {
@@ -360,7 +379,20 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                     if (row["completion_on"]!.Value<long>() == uint.MaxValue) row["completion_on"] = -1;
                 }
             }
-            var inventory = rows.Select(row => row.ToObject<TorrentInfo>()!).ToList();
+            var legacyInactive = false;
+            if (possiblyLegacyInactive.Count > 0)
+                try
+                {
+                    verifiedVersion ??= await ReadExactVersionAsync(ct);
+                    legacyInactive = verifiedVersion != null && verifiedVersion >= new Version(4, 1, 0) && verifiedVersion < new Version(4, 6);
+                }
+                catch (HttpRequestException) { /* Unverified optional native fields remain unknown. */ }
+            var inventory = rows.Select(row =>
+            {
+                var torrent = row.ToObject<TorrentInfo>()!;
+                torrent.HasVerifiedNoInactiveSeedingTimeLimit = legacyInactive && possiblyLegacyInactive.Contains(row);
+                return torrent;
+            }).ToList();
             if (inventory.Any(t => t.Hash is not { Length: 40 or 64 } hash || !hash.All(Uri.IsHexDigit))
                 || inventory.Select(t => t.Hash).Distinct(StringComparer.OrdinalIgnoreCase).Count() != inventory.Count)
                 throw new JsonSerializationException("Invalid or duplicated torrent identity.");
@@ -504,7 +536,10 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     /// <summary>
     /// Get all torrents
     /// </summary>
-    public virtual async Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null, CancellationToken cancellationToken = default)
+    public virtual Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null, CancellationToken cancellationToken = default)
+        => GetTorrentInventoryAsync(category, sort, cancellationToken);
+
+    private async Task<List<TorrentInfo>> GetTorrentInventoryAsync(string? category, string? sort, CancellationToken cancellationToken, Version? verifiedVersion = null)
     {
         var request = new RestRequest("/api/v2/torrents/info", Method.Get);
         AddAuthCookie(request);
@@ -517,10 +552,13 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var response = await ExecuteAuthenticatedAsync(request, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
 
-        return await ReadTorrentInventoryAsync(response, cancellationToken);
+        return await ReadTorrentInventoryAsync(response, cancellationToken, verifiedVersion);
     }
 
-    public virtual async Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
+    public virtual Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
+        => GetTorrentForVersionAsync(hash, ct);
+
+    private async Task<TorrentInfo?> GetTorrentForVersionAsync(string hash, CancellationToken ct, Version? verifiedVersion = null)
     {
         if (hash.Length is not (40 or 64) || !hash.All(Uri.IsHexDigit))
             throw new ArgumentException("Expected a torrent info hash.", nameof(hash));
@@ -528,15 +566,23 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         AddAuthCookie(request);
         var response = await ExecuteAuthenticatedAsync(request, ct);
         ct.ThrowIfCancellationRequested();
-        var inventory = await ReadTorrentInventoryAsync(response, ct);
+        var inventory = await ReadTorrentInventoryAsync(response, ct, verifiedVersion);
         if (inventory.Count == 0) return null;
         if (inventory.Count == 1 && string.Equals(inventory[0].Hash, hash, StringComparison.OrdinalIgnoreCase))
             return inventory[0];
         // 4.1.0 ignores the hashes filter; 4.1.1 introduced it. Verify the exact version
         // only on a mismatched response and obtain a fresh, explicitly unfiltered inventory.
-        var version = (await GetVersionAsync(ct)).Trim();
-        if (version.Equals("v4.1.0", StringComparison.OrdinalIgnoreCase) || version == "4.1.0")
-            return (await GetTorrentsAsync(cancellationToken: ct)).SingleOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+        if (verifiedVersion != null)
+        {
+            if (verifiedVersion == new Version(4, 1, 0))
+                return (await GetTorrentInventoryAsync(null, null, ct, verifiedVersion)).SingleOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+        }
+        else
+        {
+            var version = (await GetVersionAsync(ct)).Trim();
+            if (version.Equals("v4.1.0", StringComparison.OrdinalIgnoreCase) || version == "4.1.0")
+                return (await GetTorrentsAsync(cancellationToken: ct)).SingleOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+        }
         throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent by hash", "malformed-response"));
     }
 
@@ -657,15 +703,61 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var request = new RestRequest("/api/v2/torrents/categories", Method.Get);
         AddAuthCookie(request);
 
-        var response = await ExecuteAsync(request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
+        var response = await ExecuteAuthenticatedAsync(request, ct);
+        if (!response.IsSuccessful)
+            throw new DependencyHttpException(ResponseFailure.Diagnose(response, "qBittorrent", "categories")!, response.ErrorException);
+        try
         {
-            return JsonConvert.DeserializeObject<Dictionary<string, CategoryInfo>>(response.Content)
-                   ?? new Dictionary<string, CategoryInfo>();
-        }
+            if (ReadStrictJson(response.Content) is not JObject categories)
+                throw new JsonSerializationException("Invalid category inventory.");
+            var result = new Dictionary<string, CategoryInfo>(StringComparer.Ordinal);
+            Version? legacy = null;
+            foreach (var property in categories.Properties())
+            {
+                if (property.Value is not JObject row || HasAmbiguousFields(row)
+                    || row["name"]?.Type != JTokenType.String || row["name"]!.Value<string>() != property.Name
+                    || row["savePath"]?.Type != JTokenType.String)
+                    throw new JsonSerializationException("Invalid category identity.");
+                var names = new[] { "ratio_limit", "seeding_time_limit", "inactive_seeding_time_limit", "share_limit_action", "share_limits_mode" };
+                if (names.All(name => row.Property(name, StringComparison.OrdinalIgnoreCase) == null))
+                {
+                    legacy ??= await ReadExactVersionAsync(ct);
+                    if (legacy == null || legacy < new Version(4, 1, 0) || legacy >= new Version(5, 2))
+                        throw new JsonSerializationException("Unverified category share limits.");
+                    // Before 5.2 categories had no native share limits.
+                    result.Add(property.Name, new CategoryInfo
+                    {
+                        Name = property.Name,
+                        SavePath = row["savePath"]!.Value<string>()!,
+                        RatioLimit = -2,
+                        SeedingTimeLimit = -2,
+                        InactiveSeedingTimeLimit = -2,
+                        ShareLimitsMode = "Default",
+                        ShareLimitAction = "Default"
+                    });
+                    continue;
+                }
 
-        return new Dictionary<string, CategoryInfo>();
+                if (row.Property("share_limits_mode", StringComparison.OrdinalIgnoreCase) == null)
+                {
+                    legacy ??= await ReadExactVersionAsync(ct);
+                    if (legacy == null || legacy < new Version(5, 2) || legacy >= new Version(5, 3))
+                        throw new JsonSerializationException("Unverified category mode.");
+                    row["share_limits_mode"] = "Default";
+                }
+                if (!IsNativeRatioLimit(row["ratio_limit"], true)
+                    || !IsIntegerInRange(row["seeding_time_limit"], -2, int.MaxValue)
+                    || !IsIntegerInRange(row["inactive_seeding_time_limit"], -2, int.MaxValue)
+                    || !IsShareLimitAction(row["share_limit_action"], true) || !IsShareLimitMode(row["share_limits_mode"], true))
+                    throw new JsonSerializationException("Invalid category share limits.");
+                result.Add(property.Name, row.ToObject<CategoryInfo>()!);
+            }
+            return result;
+        }
+        catch (Exception ex) when (ex is JsonException or OverflowException or InvalidCastException)
+        {
+            throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "categories", "malformed-response"));
+        }
     }
 
     /// <summary>
@@ -873,9 +965,17 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     public Task<bool> SetShareLimitsAsync(string hash, double ratioLimit, long seedingTimeLimit, CancellationToken ct = default)
         => SetShareLimitsCoreAsync(hash, ratioLimit, seedingTimeLimit, null, ct);
 
-    private async Task<bool> SetShareLimitsCoreAsync(string hash, double ratio, long time, long? inactive, CancellationToken ct)
+    public Task<bool> SetShareLimitsAsync(TorrentInfo expected, double ratioLimit, long seedingTimeLimit, long? inactiveSeedingTimeLimit, CancellationToken ct = default)
+        => SetShareLimitsCoreAsync(expected.Hash, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, ct, expected);
+
+    internal Task<bool> SetShareLimitsVerifiedAsync(TorrentInfo expected, double ratioLimit, long seedingTimeLimit,
+        long? inactiveSeedingTimeLimit, Func<bool>? isCurrent, CancellationToken ct)
+        => SetShareLimitsCoreAsync(expected.Hash, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, ct, expected, isCurrent);
+
+    private async Task<bool> SetShareLimitsCoreAsync(string hash, double ratio, long time, long? inactive, CancellationToken ct,
+        TorrentInfo? expected = null, Func<bool>? isCurrent = null)
     {
-        var version = await DetectVersionAsync(ct);
+        var version = expected == null ? await DetectVersionAsync(ct) : await ReadExactVersionAsync(ct);
         if (version == null)
         {
             Serilog.Log.Warning("qBittorrent [{Instance}] setShareLimits skipped for {Hash}: no usable client version is available",
@@ -884,12 +984,22 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         }
         var supportsAction = version >= new Version(5, 2);
         var supportsMode = version >= new Version(5, 3);
+        var restoring = expected != null && (ratio != -1 || time != -1 || inactive is not (null or -1));
+        long? verifiedLegacySeedingTime = null;
+        if (restoring && expected!.SeedingTime >= 0 && version >= new Version(4, 1, 0) && version <= new Version(4, 3, 3))
+        {
+            // These stock versions omit list seeding time. Verify it before the final raw target read.
+            var properties = await GetTorrentPropertiesAsync(hash, ct);
+            if (properties == null || properties.AdditionDate != expected.AddedOn || properties.SeedingTime < expected.SeedingTime)
+                return false;
+            verifiedLegacySeedingTime = properties.SeedingTime;
+        }
         TorrentInfo? current = null;
-        if (supportsAction || (version >= new Version(4, 6) && !inactive.HasValue))
+        if (expected != null || supportsAction || (version >= new Version(4, 6) && !inactive.HasValue))
         {
             try
             {
-                current = await GetTorrentAsync(hash, ct);
+                current = expected == null ? await GetTorrentAsync(hash, ct) : await GetTorrentForVersionAsync(hash, ct, version);
             }
             catch (HttpRequestException ex)
             {
@@ -897,14 +1007,24 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                     Identity.InstanceId, hash, (int?)ex.StatusCode);
                 return false;
             }
-            if (current == null || (!inactive.HasValue && !current.InactiveSeedingTimeLimit.HasValue)
+            if (current == null || (version >= new Version(4, 6) && !inactive.HasValue && !current.InactiveSeedingTimeLimit.HasValue)
                 || (supportsAction && string.IsNullOrEmpty(current.ShareLimitAction))
-                || (supportsMode && string.IsNullOrEmpty(current.ShareLimitsMode)))
+                || (supportsMode && string.IsNullOrEmpty(current.ShareLimitsMode))
+                || expected != null && !MatchesShareLimitTarget(expected, current, version, inactive))
             {
                 Serilog.Log.Warning("qBittorrent [{Instance}] setShareLimits skipped for {Hash}: required current settings are unavailable",
                     Identity.InstanceId, hash);
                 return false;
             }
+        }
+        if (restoring)
+        {
+            // Restoring a native limit may activate its removal action immediately.
+            var seedTime = current!.SeedingTime < 0 ? verifiedLegacySeedingTime : current.SeedingTime;
+            if (current.CompletionOn != expected!.CompletionOn || current.Progress != expected.Progress
+                || expected.Ratio >= 0 && (current.Ratio < expected.Ratio || !double.IsFinite(current.Ratio))
+                || expected.SeedingTime >= 0 && (seedTime == null || seedTime < expected.SeedingTime))
+                return false;
         }
         var request = new RestRequest("api/v2/torrents/setShareLimits", Method.Post);
         AddAuthCookie(request);
@@ -917,7 +1037,28 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             request.AddParameter("shareLimitAction", current!.ShareLimitAction);
         if (supportsMode)
             request.AddParameter("shareLimitsMode", current!.ShareLimitsMode);
+        if (isCurrent != null && !isCurrent()) return false;
         return await ExecuteMutationAsync(request, hash, ct);
+    }
+
+    private bool MatchesShareLimitTarget(TorrentInfo expected, TorrentInfo current, Version version, long? inactive)
+    {
+        if (expected.AddedOn <= 0 || !current.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
+            || expected.ClientInstanceId != Identity.InstanceId
+            || expected.EndpointBinding != null && expected.EndpointBinding != Torrentarr.Infrastructure.Services.TagAssignmentCommands.Scope("qbittorrent|" + TagLockEndpoint)
+            || !expected.HasObservedCategory || !expected.HasObservedTags || !expected.HasObservedSuperSeeding
+            || expected.AddedOn != current.AddedOn || expected.Category != current.Category
+            || expected.SavePath != current.SavePath || expected.ContentPath != current.ContentPath
+            || !current.HasObservedCategory || !current.HasObservedTags || !current.HasObservedSuperSeeding
+            || expected.Tags != current.Tags || expected.SuperSeeding != current.SuperSeeding || current.IsAutomationExcluded()
+            || expected.ReportedRatioLimit == null || expected.ReportedSeedingTimeLimit == null
+            || current.ReportedRatioLimit != expected.ReportedRatioLimit || current.ReportedSeedingTimeLimit != expected.ReportedSeedingTimeLimit
+            || current.InactiveSeedingTimeLimit != expected.InactiveSeedingTimeLimit
+            || current.ShareLimitAction != expected.ShareLimitAction || current.ShareLimitsMode != expected.ShareLimitsMode)
+            return false;
+        return version >= new Version(4, 6)
+            ? current.InactiveSeedingTimeLimit != null && inactive.HasValue
+            : current.HasVerifiedNoInactiveSeedingTimeLimit && expected.HasVerifiedNoInactiveSeedingTimeLimit && inactive == null;
     }
 
     /// <summary>
@@ -1108,24 +1249,56 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var response = await ExecuteAuthenticatedAsync(request, ct);
         if (!response.IsSuccessful || string.IsNullOrEmpty(response.Content)) return null;
 
-        var preferences = Newtonsoft.Json.Linq.JObject.Parse(response.Content);
-        double? ReadLimit(string key) => (bool?)preferences[key + "_enabled"] switch
+        try
         {
-            false => -1,
-            true => (double?)preferences[key],
-            _ => null
-        };
-        return new(ReadLimit("max_ratio"), ReadLimit("max_seeding_time"),
-            ReadLimit("max_inactive_seeding_time"),
-            (string?)preferences["share_limits_mode"] ?? "MatchAny",
-            (int?)preferences["max_ratio_act"] switch
+            if (ReadStrictJson(response.Content) is not JObject preferences || HasAmbiguousFields(preferences))
+                throw new JsonSerializationException("Invalid share limit preferences.");
+            double ReadLimit(string key, bool ratio = false)
             {
-                0 => "Stop",
-                1 => "Remove",
-                2 => "EnableSuperSeeding",
-                3 => "RemoveWithContent",
-                _ => null
-            });
+                var value = preferences[key];
+                if (preferences[key + "_enabled"]?.Type != JTokenType.Boolean
+                    || !(ratio ? IsNativeRatioLimit(value, false) : IsIntegerInRange(value, -1, int.MaxValue)))
+                    throw new JsonSerializationException("Invalid global share limit.");
+                var limit = value!.Value<double>();
+                if (preferences[key + "_enabled"]!.Value<bool>() != (limit >= 0))
+                    throw new JsonSerializationException("Inconsistent global share limit.");
+                return limit;
+            }
+            Version? legacy = null;
+            if (preferences.Property("max_inactive_seeding_time", StringComparison.OrdinalIgnoreCase) == null
+                && preferences.Property("max_inactive_seeding_time_enabled", StringComparison.OrdinalIgnoreCase) == null)
+            {
+                legacy = await ReadExactVersionAsync(ct);
+                if (legacy == null || legacy < new Version(4, 1, 0) || legacy >= new Version(4, 6))
+                    throw new JsonSerializationException("Unverified missing global inactive seeding limit.");
+                preferences["max_inactive_seeding_time"] = -1;
+                preferences["max_inactive_seeding_time_enabled"] = false;
+            }
+            if (preferences.Property("share_limits_mode", StringComparison.OrdinalIgnoreCase) == null)
+            {
+                legacy ??= await ReadExactVersionAsync(ct);
+                if (legacy == null || legacy < new Version(4, 1, 0) || legacy >= new Version(5, 3))
+                    throw new JsonSerializationException("Unverified missing global share limit mode.");
+                preferences["share_limits_mode"] = "MatchAny";
+            }
+            if (!IsShareLimitMode(preferences["share_limits_mode"], false)
+                || !IsIntegerInRange(preferences["max_ratio_act"], 0, 3))
+                throw new JsonSerializationException("Invalid global share limit mode or action.");
+            return new(ReadLimit("max_ratio", ratio: true), ReadLimit("max_seeding_time"),
+                ReadLimit("max_inactive_seeding_time"), preferences["share_limits_mode"]!.Value<string>(),
+                preferences["max_ratio_act"]!.Value<int>() switch
+                {
+                    0 => "Stop",
+                    1 => "Remove",
+                    2 => "EnableSuperSeeding",
+                    3 => "RemoveWithContent",
+                    _ => null
+                });
+        }
+        catch (Exception ex) when (ex is JsonException or OverflowException or InvalidCastException)
+        {
+            throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "share limit preferences", "malformed-response"));
+        }
     }
 
     public async Task<bool?> GetAlternateSpeedLimitsStateAsync(CancellationToken ct = default)

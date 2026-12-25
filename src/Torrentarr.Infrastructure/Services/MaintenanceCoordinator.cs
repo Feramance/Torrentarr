@@ -1118,11 +1118,11 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     {
                         if (!action.Arguments.TryGetValue("category", out var category) || category == null)
                             return new(false, true, 0, "A category change requires an explicit target category.", Deferred: true);
-                        return await TorrentStateCommands.ChangePlacementAsync(db, _config, client, torrent, category, observedAt, ct);
+                        return await TorrentStateCommands.ChangePlacementAsync(db, _config, _registry, client, torrent, category, observedAt, ct);
                     }
                     if (action.Kind == MaintenanceActionKind.SetAutomaticManagement)
-                        return await TorrentStateCommands.ChangePlacementAsync(db, _config, client, torrent, null, observedAt, ct);
-                    return Result(await TorrentStateCommands.SetRunningAsync(db, client, torrent,
+                        return await TorrentStateCommands.ChangePlacementAsync(db, _config, _registry, client, torrent, null, observedAt, ct);
+                    return Result(await TorrentStateCommands.SetRunningAsync(db, _config, _registry, client, torrent,
                         action.Kind == MaintenanceActionKind.Resume, observedAt, ct));
                 }
             case MaintenanceActionKind.RemoveUnregisteredEntry:

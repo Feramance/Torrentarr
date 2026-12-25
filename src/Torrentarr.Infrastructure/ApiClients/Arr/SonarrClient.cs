@@ -38,7 +38,8 @@ public partial class SonarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, $"GET /{request.Resource}");
 
-        return ArrCatalogInventory.Read<SonarrSeries>(response.Content, "series", "tvdbId", numericExternalId: true);
+        return ArrCatalogInventory.Read<SonarrSeries>(response.Content, "series", "tvdbId", numericExternalId: true,
+            additionalEvidence: ArrCatalogInventory.ValidSeriesState);
     }
 
     /// <summary>
@@ -63,12 +64,7 @@ public partial class SonarrClient : IArrActivityClient
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<SonarrSeries>(response.Content);
-        }
-
-        return null;
+        return ArrQualityProfilePut.ReadMedia<SonarrSeries>(response, seriesId, "tvdbId");
     }
 
     /// <summary>
@@ -91,18 +87,10 @@ public partial class SonarrClient : IArrActivityClient
         var fallback = response.StatusCode == HttpStatusCode.InternalServerError;
         if (fallback) response = await ReadAsync(includeFiles: false);
         ArrClientResponse.EnsureSuccess(response, "GET Sonarr episode inventory");
-        var episodes = ArrCatalogInventory.Read<SonarrEpisode>(response.Content, "episode", parentId: "seriesId", expectedParent: seriesId);
+        var episodes = ArrCatalogInventory.Read<SonarrEpisode>(response.Content, "episode", parentId: "seriesId", expectedParent: seriesId,
+            additionalEvidence: ArrCatalogInventory.ValidEpisodeState);
         if (fallback)
-        {
-            var basic = JArray.Parse(response.Content!);
-            if (basic.Any(row => row is not JObject || row["id"]?.Value<int?>() is not > 0
-                || row["seriesId"]?.Value<int?>() != seriesId || row["hasFile"]?.Type != JTokenType.Boolean
-                || (row["hasFile"]!.Value<bool>() ? row["episodeFileId"]?.Value<int?>() is not > 0
-                    : row["episodeFileId"]?.Value<int?>() is not (null or 0)))
-                || episodes.Select(ep => ep.Id).Distinct().Count() != episodes.Count)
-                throw new IOException("Sonarr basic episode inventory lacks complete media identity or file-presence evidence.");
             foreach (var episode in episodes) episode.FileMetadataUnavailable = episode.HasFile;
-        }
         return episodes;
     }
 
@@ -361,15 +349,14 @@ public partial class SonarrClient : IArrActivityClient
     public async Task<bool> UpdateSeriesQualityProfileAsync(int seriesId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null, string? expectedMedia = null)
     {
         var request = await CreateRequestAsync($"series/{seriesId}", Method.Get, ct);
-        return await ArrQualityProfilePut.UpdateAsync(_client, _apiKey, request.Resource, qualityProfileId, ct, expectedProfileId, singleSubmission: expectedMedia != null, matchesMedia: expectedMedia == null ? null : resource => resource.Value<int?>("id") == seriesId
-            && resource.Value<int?>("tvdbId")?.ToString(System.Globalization.CultureInfo.InvariantCulture) == expectedMedia);
+        return await ArrQualityProfilePut.UpdateAsync(_client, _apiKey, request.Resource, seriesId, "tvdbId", qualityProfileId, ct, expectedProfileId, singleSubmission: expectedMedia != null, expectedMedia: expectedMedia);
     }
 
     /// <summary>
     /// Get quality profiles
     /// </summary>
     public async Task<List<QualityProfile>> GetQualityProfilesAsync(CancellationToken ct = default)
-        => (await ReadQualityProfileInventoryAsync(ct)).Profiles;
+        => (await ReadQualityProfileInventoryAsync(ct)).RequireVerified();
 
     internal async Task<ArrQualityProfileInventory> ReadQualityProfileInventoryAsync(CancellationToken ct)
     {
@@ -377,6 +364,7 @@ public partial class SonarrClient : IArrActivityClient
         AddApiKeyHeader(request);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
+        ArrClientResponse.EnsureSuccess(response, "GET qualityprofile");
         return ArrQualityProfileInventory.Read(response);
     }
 

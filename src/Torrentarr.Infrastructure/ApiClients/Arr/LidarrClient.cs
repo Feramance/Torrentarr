@@ -28,7 +28,7 @@ public partial class LidarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/artist");
 
-        return ArrCatalogInventory.Read<LidarrArtist>(response.Content, "artist");
+        return ArrCatalogInventory.Read<LidarrArtist>(response.Content, "artist", additionalEvidence: ArrCatalogInventory.ValidMonitoredProfile);
     }
 
     /// <summary>
@@ -54,12 +54,7 @@ public partial class LidarrClient : IArrActivityClient
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<LidarrArtist>(response.Content);
-        }
-
-        return null;
+        return ArrQualityProfilePut.ReadMedia<LidarrArtist>(response, artistId, "foreignArtistId");
     }
 
     /// <summary>
@@ -77,7 +72,7 @@ public partial class LidarrClient : IArrActivityClient
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/album");
 
         return ArrCatalogInventory.Read<LidarrAlbum>(response.Content, "album", "foreignAlbumId", parentId: "artistId", expectedParent: artistId,
-            additionalEvidence: item => ArrCatalogInventory.ValidFileCount(item, "trackFileCount", percent: true));
+            additionalEvidence: ArrCatalogInventory.ValidAlbumState);
     }
 
     /// <summary>
@@ -148,8 +143,7 @@ public partial class LidarrClient : IArrActivityClient
     /// </summary>
     public Task<bool> UpdateArtistQualityProfileAsync(int artistId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null,
         bool singleSubmission = false, string? expectedMedia = null) =>
-        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/artist/{artistId}", qualityProfileId, ct, expectedProfileId, singleSubmission || expectedMedia != null, matchesMedia: expectedMedia == null ? null : resource => resource.Value<int?>("id") == artistId
-            && resource.Value<string>("foreignArtistId") == expectedMedia);
+        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/artist/{artistId}", artistId, "foreignArtistId", qualityProfileId, ct, expectedProfileId, singleSubmission || expectedMedia != null, expectedMedia: expectedMedia);
 
     /// <summary>
     /// Get wanted/missing albums
@@ -347,7 +341,7 @@ public partial class LidarrClient : IArrActivityClient
     /// Get quality profiles
     /// </summary>
     public async Task<List<QualityProfile>> GetQualityProfilesAsync(CancellationToken ct = default)
-        => (await ReadQualityProfileInventoryAsync(ct)).Profiles;
+        => (await ReadQualityProfileInventoryAsync(ct)).RequireVerified();
 
     internal async Task<ArrQualityProfileInventory> ReadQualityProfileInventoryAsync(CancellationToken ct)
     {
@@ -355,6 +349,7 @@ public partial class LidarrClient : IArrActivityClient
         AddApiKeyHeader(request);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
+        ArrClientResponse.EnsureSuccess(response, "GET qualityprofile");
         return ArrQualityProfileInventory.Read(response);
     }
 

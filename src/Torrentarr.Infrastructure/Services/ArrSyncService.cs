@@ -251,13 +251,17 @@ public class ArrSyncService
         var missingMain = mappings.Keys.Where(name => !names.Contains(name)).ToArray();
         var missingTemp = mappings.Values.Distinct(StringComparer.OrdinalIgnoreCase)
             .Where(name => !temporaryNames.Contains(name)).ToArray();
-        var valid = missingMain.Length == 0 && missingTemp.Length == 0;
+        var ambiguousMain = mappings.Keys.Where(name => inventory.Profiles.Count(profile =>
+            profile.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) > 1).ToArray();
+        var ambiguousTemp = mappings.Values.Distinct(StringComparer.OrdinalIgnoreCase).Where(name => inventory.Profiles.Count(profile =>
+            profile.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) > 1).ToArray();
+        var valid = missingMain.Length == 0 && missingTemp.Length == 0 && ambiguousMain.Length == 0 && ambiguousTemp.Length == 0;
         if (_issues != null)
         {
             var issue = new OperationalIssueReport("arr.profile.configuration", "system",
-                "Configured quality profiles are missing in Arr",
+                "Configured quality profiles are missing or ambiguous in Arr",
                 "Temporary profile switching and recovery are held for the affected mappings.",
-                "Update the Arr instance's Quality Profile Mappings to match profiles that exist in Arr.",
+                "Update the Arr instance's Quality Profile Mappings to match unique profiles in Arr.",
                 ArrInstance: instance, Target: "config");
             if (valid)
             {
@@ -271,7 +275,8 @@ public class ArrSyncService
             }
             else
                 await _issues.ReportAsync(issue.WithEvidence(
-                    $"Missing main profiles: {Describe(missingMain)}. Missing temporary profiles: {Describe(missingTemp)}."), ct);
+                    $"Missing main profiles: {Describe(missingMain)}. Missing temporary profiles: {Describe(missingTemp)}. " +
+                    $"Ambiguous main profiles: {Describe(ambiguousMain)}. Ambiguous temporary profiles: {Describe(ambiguousTemp)}."), ct);
         }
 
         return valid;
@@ -349,7 +354,7 @@ public class ArrSyncService
 
         var profileObservedAt = DateTime.UtcNow;
         var inventory = await client.ReadQualityProfileInventoryAsync(ct);
-        var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
+        var profileDict = inventory.RequireVerified().ToDictionary(p => p.Id);
         var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
 
         var dbMovies = await _db.Movies
@@ -553,7 +558,7 @@ public class ArrSyncService
 
         var profileObservedAt = DateTime.UtcNow;
         var inventory = await client.ReadQualityProfileInventoryAsync(ct);
-        var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
+        var profileDict = inventory.RequireVerified().ToDictionary(p => p.Id);
         var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
         var seriesProfileById = seriesList.ToDictionary(s => s.Id, s => s.QualityProfileId);
 
@@ -1086,7 +1091,7 @@ public class ArrSyncService
 
         var profileObservedAt = DateTime.UtcNow;
         var inventory = await client.ReadQualityProfileInventoryAsync(ct);
-        var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
+        var profileDict = inventory.RequireVerified().ToDictionary(p => p.Id);
         var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
 
         var artistProfileById = artists.ToDictionary(a => a.Id, a => a.QualityProfileId);
@@ -1496,7 +1501,7 @@ public class ArrSyncService
 
         var profileObservedAt = DateTime.UtcNow;
         var inventory = await client.ReadQualityProfileInventoryAsync(ct);
-        var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
+        var profileDict = inventory.RequireVerified().ToDictionary(p => p.Id);
         var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
 
         var authorProfileById = authors.ToDictionary(a => a.Id, a => a.QualityProfileId);

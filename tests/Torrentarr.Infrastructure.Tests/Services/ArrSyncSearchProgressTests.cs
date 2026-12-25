@@ -79,6 +79,110 @@ public class ArrSyncSearchProgressTests
         else (await db.Tracks.SingleAsync()).Title.Should().Be("Track");
     }
 
+    [Theory]
+    [InlineData("radarr", """[{"id":1,"tmdbId":1,"monitored":true,"qualityProfileId":1}]""")]
+    [InlineData("radarr", """[{"id":1,"tmdbId":1,"monitored":true,"qualityProfileId":1,"hasFile":"false"}]""")]
+    [InlineData("radarr", """[{"id":1,"tmdbId":1,"monitored":true,"qualityProfileId":1,"hasFile":false,"movieFileId":71}]""")]
+    [InlineData("sonarr", """[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1}]""")]
+    [InlineData("sonarr", """[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1,"hasFile":"false"}]""")]
+    [InlineData("sonarr", """[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1,"hasFile":false,"episodeFileId":71}]""")]
+    public async Task UnverifiedFilePresenceNeverOverwritesPreviousInstalledMedia(string app, string malformed)
+    {
+        using var api = new ArrSyncStub();
+        var radarr = app == "radarr";
+        var resource = radarr ? "movie" : "episode";
+        api.Responses[resource] = radarr
+            ? """[{"id":1,"tmdbId":1,"monitored":true,"qualityProfileId":1,"hasFile":true,"movieFileId":71,"year":2000}]"""
+            : """[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1,"hasFile":true,"episodeFileId":71,"episodeNumber":1,"airDateUtc":"2000-01-01T00:00:00Z"}]""";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = app, URI = api.Url, Category = "test", APIKey = "test", Search = new() { SearchMissing = true } };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Test");
+        async Task<(bool HasFile, int FileId)> Stored()
+        {
+            if (radarr)
+            {
+                var movie = await db.Movies.AsNoTracking().SingleAsync();
+                return (movie.HasFile, movie.MovieFileId);
+            }
+            var episode = await db.Episodes.AsNoTracking().SingleAsync();
+            return (episode.HasFile, episode.EpisodeFileId ?? 0);
+        }
+        (await Stored()).Should().Be((true, 71));
+
+        api.Responses[resource] = malformed;
+        db.ChangeTracker.Clear();
+        await FluentActions.Awaiting(() => sync.SyncAsync("Test")).Should().ThrowAsync<IOException>();
+        db.ChangeTracker.Clear();
+        (await Stored()).Should().Be((true, 71));
+        (await SearchCatalogState.ReadAsync(db, SearchCatalogState.ObservationKey("Test"), default))!.Ready.Should().BeFalse();
+
+        api.Responses[resource] = radarr ? """[{"id":1,"tmdbId":1,"monitored":true,"qualityProfileId":1,"hasFile":false,"movieFileId":0}]"""
+            : """[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1,"hasFile":false,"episodeFileId":0}]""";
+        await sync.SyncAsync("Test");
+        db.ChangeTracker.Clear();
+        (await Stored()).Should().Be((false, 0));
+    }
+
+    [Theory]
+    [InlineData("radarr", "movie", """[{"id":1,"tmdbId":1,"qualityProfileId":1,"hasFile":false}]""")]
+    [InlineData("radarr", "movie", """[{"id":1,"tmdbId":1,"monitored":true,"qualityProfileId":"2","hasFile":false}]""")]
+    [InlineData("sonarr", "series", """[{"id":1,"tvdbId":1,"monitored":"false","qualityProfileId":1}]""")]
+    [InlineData("sonarr", "series", """[{"id":1,"tvdbId":1,"monitored":true}]""")]
+    [InlineData("sonarr", "episode", """[{"id":1,"seriesId":1,"hasFile":false,"seasonNumber":1}]""")]
+    [InlineData("lidarr", "artist", """[{"id":1,"monitored":true,"qualityProfileId":"2"}]""")]
+    [InlineData("lidarr", "album", """[{"id":1,"artistId":1,"foreignAlbumId":"album","monitored":"false"}]""")]
+    [InlineData("readarr", "author", """[{"id":1,"monitored":true}]""")]
+    [InlineData("readarr", "book", """[{"id":1,"authorId":1,"foreignBookId":"book"}]""")]
+    public async Task UnverifiedMonitoringOrProfileCannotRewriteStoredSearchEligibility(string app, string resource, string malformed)
+    {
+        using var api = new ArrSyncStub();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = app, URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync(); await db.Database.EnsureCreatedAsync();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Test");
+
+        async Task<(bool? Monitored, int? Profile)> ReadStored()
+        {
+            var row = resource switch
+            {
+                "movie" => await db.Movies.AsNoTracking().Select(m => new { Monitored = (bool?)m.Monitored, m.QualityProfileId }).SingleAsync(),
+                "series" => await db.Series.AsNoTracking().Select(m => new { Monitored = (bool?)m.Monitored, m.QualityProfileId }).SingleAsync(),
+                "episode" => await db.Episodes.AsNoTracking().Select(m => new { Monitored = (bool?)m.Monitored, m.QualityProfileId }).SingleAsync(),
+                "artist" => await db.Artists.AsNoTracking().Select(m => new { Monitored = (bool?)m.Monitored, m.QualityProfileId }).SingleAsync(),
+                "album" => await db.Albums.AsNoTracking().Select(m => new { Monitored = (bool?)m.Monitored, m.QualityProfileId }).SingleAsync(),
+                "author" => await db.Authors.AsNoTracking().Select(m => new { Monitored = (bool?)m.Monitored, m.QualityProfileId }).SingleAsync(),
+                _ => await db.Books.AsNoTracking().Select(m => new { Monitored = (bool?)m.Monitored, m.QualityProfileId }).SingleAsync()
+            };
+            return (row.Monitored, row.QualityProfileId);
+        }
+        (await ReadStored()).Should().Be(((bool?)true, (int?)1));
+        api.Responses[resource] = malformed;
+        db.ChangeTracker.Clear();
+        await FluentActions.Awaiting(() => sync.SyncAsync("Test")).Should().ThrowAsync<IOException>();
+        db.ChangeTracker.Clear();
+        (await ReadStored()).Should().Be(((bool?)true, (int?)1));
+        (await SearchCatalogState.ReadAsync(db, SearchCatalogState.ObservationKey("Test"), default))!.Ready.Should().BeFalse();
+
+        api.Responses.Remove(resource);
+        api.Monitored = false;
+        api.Responses["qualityprofile"] = """[{"id":1,"name":"Default"},{"id":2,"name":"New"}]""";
+        var parent = app switch { "radarr" => "movie", "sonarr" => "series", "lidarr" => "artist", _ => "author" };
+        api.Responses[parent] = app switch
+        {
+            "radarr" => """[{"id":1,"tmdbId":1,"hasFile":false,"monitored":false,"qualityProfileId":2}]""",
+            "sonarr" => """[{"id":1,"tvdbId":1,"monitored":false,"qualityProfileId":2}]""",
+            "lidarr" => """[{"id":1,"foreignArtistId":"artist","artistName":"Artist","monitored":false,"qualityProfileId":2}]""",
+            _ => """[{"id":1,"foreignAuthorId":"author","authorName":"Author","monitored":false,"qualityProfileId":2}]"""
+        };
+        await sync.SyncAsync("Test");
+        (await ReadStored()).Should().Be(((bool?)false, (int?)2));
+    }
+
     [Fact]
     public async Task LidarrCatalogRefreshSuppliesStockArtistIdToMissingAlbumSearch()
     {
@@ -326,7 +430,7 @@ public class ArrSyncSearchProgressTests
     public async Task LidarrUnavailableTrackEvidenceIsReadOnlyOncePerArtistCycle()
     {
         using var api = new ArrSyncStub();
-        api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1},{"id":2,"foreignAlbumId":"two","artistId":1}]""";
+        api.Responses["album"] = """[{"id":1,"foreignAlbumId":"one","artistId":1,"monitored":true},{"id":2,"foreignAlbumId":"two","artistId":1,"monitored":true}]""";
         api.Responses["trackfile"] = "[]";
         api.Responses["track"] = "[{}]";
         var config = new TorrentarrConfig();
@@ -442,7 +546,7 @@ public class ArrSyncSearchProgressTests
     public async Task PartialArtistEmptyInventory_DoesNotRemoveOtherStoredTracks()
     {
         using var api = new ArrSyncStub();
-        api.Responses["artist"] = "[{\"id\":1,\"foreignArtistId\":\"one\",\"artistName\":\"One\",\"monitored\":true},{\"id\":2,\"foreignArtistId\":\"two\",\"artistName\":\"Two\",\"monitored\":true}]";
+        api.Responses["artist"] = "[{\"id\":1,\"foreignArtistId\":\"one\",\"artistName\":\"One\",\"monitored\":true,\"qualityProfileId\":1},{\"id\":2,\"foreignArtistId\":\"two\",\"artistName\":\"Two\",\"monitored\":true,\"qualityProfileId\":1}]";
         api.Responses["album"] = "[{\"id\":1,\"foreignAlbumId\":\"one\",\"artistId\":1,\"monitored\":true},{\"id\":2,\"foreignAlbumId\":\"two\",\"artistId\":2,\"monitored\":true}]";
         api.Responses["track:1"] = "[{\"id\":1,\"albumId\":1,\"artistId\":1,\"title\":\"One\"}]";
         api.Responses["track:2"] = "[{\"id\":2,\"albumId\":2,\"artistId\":2,\"title\":\"Two\"}]";
@@ -473,7 +577,7 @@ public class ArrSyncSearchProgressTests
         episode.Searched = true;
         db.Episodes.Add(new() { ArrInstance = "Other", ArrId = 1, Title = "Other" });
         await db.SaveChangesAsync();
-        api.Responses["episode"] = "[{\"id\":1,\"seriesId\":1,\"title\":\"Changed\",\"monitored\":true,\"seasonNumber\":1,\"episodeNumber\":1,\"airDateUtc\":\"2000-01-01T00:00:00Z\"},{\"id\":2,\"seriesId\":1,\"title\":\"New\",\"monitored\":true,\"seasonNumber\":1,\"episodeNumber\":2,\"airDateUtc\":\"2000-01-02T00:00:00Z\"}]";
+        api.Responses["episode"] = "[{\"id\":1,\"seriesId\":1,\"title\":\"Changed\",\"monitored\":true,\"hasFile\":false,\"seasonNumber\":1,\"episodeNumber\":1,\"airDateUtc\":\"2000-01-01T00:00:00Z\"},{\"id\":2,\"seriesId\":1,\"title\":\"New\",\"monitored\":true,\"hasFile\":false,\"seasonNumber\":1,\"episodeNumber\":2,\"airDateUtc\":\"2000-01-02T00:00:00Z\"}]";
         db.ChangeTracker.Clear();
         await sync.SyncAsync("Test");
         episode = await db.Episodes.SingleAsync(e => e.ArrInstance == "Test" && e.ArrId == 1);
@@ -602,10 +706,10 @@ internal sealed class ArrSyncStub : IDisposable
             "series" => new[] { new { id = 1, tvdbId = 1, title = "Series", monitored = Monitored, qualityProfileId = 1 } },
             "episode" => new[] { new { id = 1, seriesId = 1, title = "Episode", monitored = Monitored, seasonNumber = 1, episodeNumber = 1, airDateUtc = EpisodeAirDate, hasFile = false } },
             "artist" => new[] { new { id = 1, foreignArtistId = "artist", artistName = "Artist", monitored = Monitored, qualityProfileId = 1 } },
-            "album" => new[] { new { id = 1, foreignAlbumId = "album", title = "Album", artistId = 1, monitored = Monitored, qualityProfileId = 1, releaseDate = "2000-01-01T00:00:00Z" } },
+            "album" => new[] { new { id = 1, foreignAlbumId = "album", title = "Album", artistId = 1, monitored = Monitored, releaseDate = "2000-01-01T00:00:00Z" } },
             "track" => new[] { new { id = 1, albumId = 1, artistId = 1, title = "Track", trackNumber = TrackNumber, hasFile = true, duration = 180000 } },
             "author" => new[] { new { id = 1, foreignAuthorId = "author", authorName = "Author", monitored = Monitored, qualityProfileId = 1 } },
-            "book" => new[] { new { id = 1, foreignBookId = "book", title = "Book", authorId = 1, monitored = Monitored, qualityProfileId = 1, releaseDate = "2000-01-01T00:00:00Z" } },
+            "book" => new[] { new { id = 1, foreignBookId = "book", title = "Book", authorId = 1, monitored = Monitored, releaseDate = "2000-01-01T00:00:00Z" } },
             _ => Array.Empty<object>()
         };
         var bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(data));

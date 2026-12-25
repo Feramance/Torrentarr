@@ -51,6 +51,7 @@ public class EqualTorrentClientTests
         client.Setup(c => c.AddTrackersAsync(It.IsAny<string>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         client.Setup(c => c.SetSuperSeedingAsync(It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(torrents.ToList());
+        client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync((string hash, CancellationToken _) => torrents.FirstOrDefault(t => t.Hash == hash));
         return client;
     }
 
@@ -75,10 +76,10 @@ public class EqualTorrentClientTests
     [InlineData("super-seed-rejected")]
     public async Task SeedingMaintenanceCollectsFailuresWithoutSkippingIndependentWork(string failure)
     {
-        var bad = new TorrentInfo { Hash = "bad", Category = "movies", Progress = 1 };
-        var after = new TorrentInfo { Hash = "after", Category = "movies", Progress = 1 };
+        var bad = new TorrentInfo { Hash = "bad", Category = "movies", Progress = 1, AddedOn = 1 };
+        var after = new TorrentInfo { Hash = "after", Category = "movies", Progress = 1, AddedOn = 1 };
         var first = Client("one", bad, after);
-        var healthy = Client("two", new TorrentInfo { Hash = "healthy", Category = "movies", Progress = 1 });
+        var healthy = Client("two", new TorrentInfo { Hash = "healthy", Category = "movies", Progress = 1, AddedOn = 1 });
         if (failure == "inventory") first.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException());
         if (failure == "tag-exception") first.Setup(c => c.AddTagsAsync(It.Is<List<string>>(h => h.Contains("bad")), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException());
         if (failure == "tag-rejected") first.Setup(c => c.AddTagsAsync(It.Is<List<string>>(h => h.Contains("bad")), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
@@ -196,8 +197,8 @@ public class EqualTorrentClientTests
     [InlineData(false)]
     public async Task SeedingTags_UseOwningClientWhenOtherClientFailsOrHasSameHash(bool offline)
     {
-        var first = Client("one", new TorrentInfo { Hash = "abc", Category = "movies", Progress = 1 });
-        var second = Client("two", new TorrentInfo { Hash = "abc", Category = "movies", Progress = 1 });
+        var first = Client("one", new TorrentInfo { Hash = "abc", Category = "movies", Progress = 1, AddedOn = 1 });
+        var second = Client("two", new TorrentInfo { Hash = "abc", Category = "movies", Progress = 1, AddedOn = 1 });
         if (offline)
             second.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
                 .ThrowsAsync(new HttpRequestException());
@@ -224,7 +225,7 @@ public class EqualTorrentClientTests
         var client = Client("named");
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent with { Tags = tagless });
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => [new TorrentInfo { Hash = "abc", Category = "movies", Progress = 1 }]);
+            .ReturnsAsync(() => [new TorrentInfo { Hash = "abc", Category = "movies", Progress = 1, AddedOn = 1 }]);
         client.Setup(c => c.GetTorrentTrackersAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
         var registry = Registry(("named", client));
         var config = new TorrentarrConfig();

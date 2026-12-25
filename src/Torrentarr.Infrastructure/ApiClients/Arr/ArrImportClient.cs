@@ -42,6 +42,8 @@ internal static class ArrImportClient
                 throw new IOException("Invalid command evidence request.");
             return ArrCommandInventory.ReadSingle(response.Content, id);
         }
+        if (route.EndsWith("/history/since", StringComparison.OrdinalIgnoreCase))
+            return ArrEvidenceJson.ReadHistory(response.Content);
         return ArrEvidenceJson.Read(response.Content ?? throw new IOException("Missing import evidence."),
             route.EndsWith("/queue", StringComparison.OrdinalIgnoreCase) ? DateParseHandling.None : DateParseHandling.DateTime);
     }

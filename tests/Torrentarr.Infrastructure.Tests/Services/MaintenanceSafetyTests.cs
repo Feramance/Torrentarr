@@ -431,6 +431,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         torrent.IsPrivate = true;
         torrent.Ratio = 0;
         torrent.RatioLimit = torrent.SeedingTimeLimit = -1;
+        torrent.InactiveSeedingTimeLimit = -1;
         torrent.State = "stoppedDL";
         torrent.Progress = 0.5;
         torrent.AmountLeft = 2;
@@ -727,6 +728,43 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
             removed ? Times.Once() : Times.Never());
         if (!removed) File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("current", true)]
+    [InlineData("readded", false)]
+    [InlineData("unknown-remaining", false)]
+    public async Task PostImportAutoDeleteRetainsObservedEndpointAndCompletionAtActualRemovalBoundary(string observation, bool removed)
+    {
+        var torrent = AddTorrent();
+        torrent.State = "uploading";
+        torrent.EndpointBinding = "observed-endpoint";
+        ClientConfig.CategorySeeding.Protection = new() { Enabled = false, CompletionMode = "or", AllowClientRatioClearance = true, AdditionalSeedHours = 0 };
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        var source = Path.Combine(_root, "movie.mkv");
+        var observed = torrent;
+        if (observation == "unknown-remaining")
+        {
+            var json = Newtonsoft.Json.Linq.JObject.FromObject(torrent);
+            json.Remove("amount_left");
+            observed = json.ToObject<TorrentInfo>()!;
+            observed.EndpointBinding = torrent.EndpointBinding;
+        }
+        var media = new Mock<IMediaValidationService>();
+        media.Setup(m => m.ValidateFileAsync(source, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (observation == "readded") torrent.AddedOn++;
+            return new MediaValidationResult { IsValid = false };
+        });
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, _registry.Object, _db, _config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new DatabaseRestartCoordinator(),
+            mediaValidation: media.Object, safeDeletion: _deletion);
+
+        await processor.RunPostImportAutoDeleteCleanupAsync(observed,
+            new ArrInstanceConfig { Category = "movies", Torrent = { AutoDelete = true } }, source, default);
+
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()),
+            removed ? Times.Once() : Times.Never());
     }
 
     [Theory]
@@ -1240,7 +1278,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         ClientConfig.Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "or", AllowClientRatioClearance = true, MinimumRatio = 2 }, Uri = "https://tracker.example", }];
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
-        _client.Setup(c => c.SetShareLimitsAsync(torrent.Hash, -1, -1, -1, It.IsAny<CancellationToken>())).ReturnsAsync(accepted);
+        _client.Setup(c => c.SetShareLimitsAsync(It.Is<TorrentInfo>(t => t.Hash == torrent.Hash), -1, -1, -1, It.IsAny<CancellationToken>())).ReturnsAsync(accepted);
         using var automation = new TorrentAutomationService(_config, _registry.Object,
             _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
         var reporter = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
@@ -4799,6 +4837,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var torrent = AddTorrent();
         torrent.IsPrivate = true;
         torrent.RatioLimit = torrent.SeedingTimeLimit = -1;
+        torrent.InactiveSeedingTimeLimit = -1;
         torrent.Tags = TorrentTags.FreeSpacePaused;
         ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { MinimumSeedHours = 48, FulfillmentHours = 1 } }];
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))

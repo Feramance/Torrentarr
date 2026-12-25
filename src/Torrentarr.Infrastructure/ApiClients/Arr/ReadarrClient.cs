@@ -26,7 +26,7 @@ public partial class ReadarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/author");
 
-        return ArrCatalogInventory.Read<ReadarrAuthor>(response.Content, "author");
+        return ArrCatalogInventory.Read<ReadarrAuthor>(response.Content, "author", additionalEvidence: ArrCatalogInventory.ValidMonitoredProfile);
     }
 
     public async Task<SystemInfo> GetSystemInfoAsync(CancellationToken ct = default)
@@ -46,12 +46,7 @@ public partial class ReadarrClient : IArrActivityClient
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<ReadarrAuthor>(response.Content);
-        }
-
-        return null;
+        return ArrQualityProfilePut.ReadMedia<ReadarrAuthor>(response, authorId, "foreignAuthorId");
     }
 
     public async Task<List<ReadarrBook>> GetBooksAsync(int? authorId = null, CancellationToken ct = default)
@@ -66,7 +61,7 @@ public partial class ReadarrClient : IArrActivityClient
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/book");
 
         return ArrCatalogInventory.Read<ReadarrBook>(response.Content, "book", "foreignBookId", parentId: "authorId", expectedParent: authorId,
-            additionalEvidence: item => ArrCatalogInventory.ValidFileCount(item, "bookFileCount"));
+            additionalEvidence: ArrCatalogInventory.ValidBookState);
     }
 
     public async Task<bool> SearchAuthorAsync(int authorId, CancellationToken ct = default) =>
@@ -108,8 +103,7 @@ public partial class ReadarrClient : IArrActivityClient
     }
 
     public Task<bool> UpdateAuthorQualityProfileAsync(int authorId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null, string? expectedMedia = null) =>
-        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/author/{authorId}", qualityProfileId, ct, expectedProfileId, singleSubmission: expectedMedia != null, matchesMedia: expectedMedia == null ? null : resource => resource.Value<int?>("id") == authorId
-            && resource.Value<string>("foreignAuthorId") == expectedMedia);
+        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/author/{authorId}", authorId, "foreignAuthorId", qualityProfileId, ct, expectedProfileId, singleSubmission: expectedMedia != null, expectedMedia: expectedMedia);
 
     /// <summary>
     /// Sets <c>qualityProfileId</c> on a raw Readarr author payload so a PUT keeps
@@ -220,7 +214,7 @@ public partial class ReadarrClient : IArrActivityClient
     }
 
     public async Task<List<QualityProfile>> GetQualityProfilesAsync(CancellationToken ct = default)
-        => (await ReadQualityProfileInventoryAsync(ct)).Profiles;
+        => (await ReadQualityProfileInventoryAsync(ct)).RequireVerified();
 
     internal async Task<ArrQualityProfileInventory> ReadQualityProfileInventoryAsync(CancellationToken ct)
     {

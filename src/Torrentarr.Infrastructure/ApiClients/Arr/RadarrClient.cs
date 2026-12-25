@@ -34,7 +34,8 @@ public partial class RadarrClient : IArrActivityClient
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v3/movie");
-        return ArrCatalogInventory.Read<RadarrMovie>(response.Content, "movie", "tmdbId", numericExternalId: true);
+        return ArrCatalogInventory.Read<RadarrMovie>(response.Content, "movie", "tmdbId", numericExternalId: true,
+            additionalEvidence: ArrCatalogInventory.ValidMovieState);
     }
 
     /// <summary>
@@ -60,12 +61,7 @@ public partial class RadarrClient : IArrActivityClient
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
 
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<RadarrMovie>(response.Content);
-        }
-
-        return null;
+        return ArrQualityProfilePut.ReadMedia<RadarrMovie>(response, movieId, "tmdbId");
     }
 
     /// <summary>
@@ -149,7 +145,7 @@ public partial class RadarrClient : IArrActivityClient
     /// Get quality profiles
     /// </summary>
     public async Task<List<QualityProfile>> GetQualityProfilesAsync(CancellationToken ct = default)
-        => (await ReadQualityProfileInventoryAsync(ct)).Profiles;
+        => (await ReadQualityProfileInventoryAsync(ct)).RequireVerified();
 
     internal async Task<ArrQualityProfileInventory> ReadQualityProfileInventoryAsync(CancellationToken ct)
     {
@@ -157,6 +153,7 @@ public partial class RadarrClient : IArrActivityClient
         AddApiKeyHeader(request);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
+        ArrClientResponse.EnsureSuccess(response, "GET qualityprofile");
         return ArrQualityProfileInventory.Read(response);
     }
 
@@ -336,8 +333,7 @@ public partial class RadarrClient : IArrActivityClient
     /// Update movie quality profile, preserving unmapped fields via a raw JSON round-trip.
     /// </summary>
     public Task<bool> UpdateMovieQualityProfileAsync(int movieId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null, string? expectedMedia = null) =>
-        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v3/movie/{movieId}", qualityProfileId, ct, expectedProfileId, singleSubmission: expectedMedia != null, matchesMedia: expectedMedia == null ? null : resource => resource.Value<int?>("id") == movieId
-            && resource.Value<int?>("tmdbId")?.ToString(System.Globalization.CultureInfo.InvariantCulture) == expectedMedia);
+        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v3/movie/{movieId}", movieId, "tmdbId", qualityProfileId, ct, expectedProfileId, singleSubmission: expectedMedia != null, expectedMedia: expectedMedia);
 
     /// <summary>
     /// Get custom formats

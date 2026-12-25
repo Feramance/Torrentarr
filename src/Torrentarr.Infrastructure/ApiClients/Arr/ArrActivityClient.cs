@@ -16,6 +16,8 @@ internal static class ArrActivityResponse
         ArrClientResponse.EnsureSuccess(response, "GET activity evidence " + route);
         if (route.EndsWith("/command", StringComparison.OrdinalIgnoreCase))
             return ArrCommandInventory.Read(response.Content);
+        if (route.EndsWith("/history/since", StringComparison.OrdinalIgnoreCase))
+            return ArrEvidenceJson.ReadHistory(response.Content);
         return ArrEvidenceJson.Read(response.Content ?? throw new IOException("Missing activity evidence")) as JArray
             ?? throw new IOException("Invalid activity evidence.");
     }

@@ -61,8 +61,8 @@ public class TaglessScopingTests
     {
         await using var db = CreateDb();
         db.TorrentLibrary.AddRange(
-            new TorrentLibrary { Hash = "abc", Category = "radarr", QbitInstance = "qBit", AllowedSeeding = true },
-            new TorrentLibrary { Hash = "abc", Category = "radarr", QbitInstance = "qBit-seedbox", AllowedSeeding = false });
+            new TorrentLibrary { Hash = "abc", Category = "radarr", QbitInstance = "qBit", TorrentAddedOn = 1, AllowedSeeding = true },
+            new TorrentLibrary { Hash = "abc", Category = "radarr", QbitInstance = "qBit-seedbox", TorrentAddedOn = 1, AllowedSeeding = false });
         await db.SaveChangesAsync();
 
         var config = new TorrentarrConfig { Settings = { Tagless = true } };
@@ -72,8 +72,8 @@ public class TaglessScopingTests
             config,
             new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance));
 
-        var seedboxTorrent = new TorrentInfo { Hash = "abc", QBitInstanceName = "qBit-seedbox" };
-        var primaryTorrent = new TorrentInfo { Hash = "abc", QBitInstanceName = "qBit" };
+        var seedboxTorrent = new TorrentInfo { Hash = "abc", Category = "radarr", AddedOn = 1, QBitInstanceName = "qBit-seedbox" };
+        var primaryTorrent = new TorrentInfo { Hash = "abc", Category = "radarr", AddedOn = 1, QBitInstanceName = "qBit" };
 
         InvokeHasTag(svc, seedboxTorrent, TorrentTags.AllowedSeeding).Should().BeFalse();
         InvokeHasTag(svc, primaryTorrent, TorrentTags.AllowedSeeding).Should().BeTrue();

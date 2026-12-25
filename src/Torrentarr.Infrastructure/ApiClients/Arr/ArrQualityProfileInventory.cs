@@ -7,21 +7,45 @@ namespace Torrentarr.Infrastructure.ApiClients.Arr;
 
 internal sealed record ArrQualityProfileInventory(List<QualityProfile> Profiles, bool Verified)
 {
+    internal List<QualityProfile> RequireVerified() => Verified ? Profiles
+        : throw new IOException("Arr quality profile inventory is incomplete or invalid.");
+
     internal static ArrQualityProfileInventory Read(RestResponse response)
     {
-        if (!response.IsSuccessful || string.IsNullOrWhiteSpace(response.Content))
+        if (!response.IsSuccessful || response.StatusCode != HttpStatusCode.OK) return new([], false);
+        try
+        {
+            if (ArrEvidenceJson.Read(response.Content, DateParseHandling.None) is not JArray rows) return new([], false);
+            var ids = new HashSet<int>();
+            foreach (var row in rows)
+            {
+                if (row is not JObject profile || HasAmbiguousFields(profile)
+                    || !PositiveInteger(profile["id"]) || !ids.Add(profile["id"]!.Value<int>())
+                    || profile["name"]?.Type != JTokenType.String || profile["name"]!.Value<string>() is not { } name
+                    || string.IsNullOrWhiteSpace(name)
+                    || !Optional(profile, "minFormatScore", value => value.Type == JTokenType.Null || Integer(value))
+                    || !Optional(profile, "cutoff", value => value.Type == JTokenType.Null || Integer(value) && value.Value<int>() >= 0)
+                    || !Optional(profile, "upgradeAllowed", value => value.Type == JTokenType.Boolean))
+                    return new([], false);
+            }
+            var profiles = rows.ToObject<List<QualityProfile>>();
+            return profiles == null ? new([], false) : new(profiles, true);
+        }
+        catch (Exception ex) when (ex is JsonException or OverflowException or InvalidCastException)
+        {
             return new([], false);
-
-        var json = JsonConvert.DeserializeObject<JToken>(response.Content, new JsonSerializerSettings { DateParseHandling = DateParseHandling.None });
-        if (json is null || json.Type == JTokenType.Null) return new([], false);
-        var profiles = json.ToObject<List<QualityProfile>>() ?? [];
-        // A successful HTTP response alone is not proof of a complete inventory.
-        var verified = response.StatusCode == HttpStatusCode.OK && json is JArray rows
-            && rows.All(row => row is JObject profile
-                && profile.GetValue("id", StringComparison.OrdinalIgnoreCase)?.Type == JTokenType.Integer
-                && profile.GetValue("name", StringComparison.OrdinalIgnoreCase)?.Type == JTokenType.String)
-            && profiles.All(profile => profile is { Id: > 0 } && !string.IsNullOrWhiteSpace(profile.Name))
-            && profiles.Select(profile => profile.Id).Distinct().Count() == profiles.Count;
-        return new(profiles, verified);
+        }
     }
+
+    internal static bool PositiveInteger(JToken? value) => Integer(value) && value!.Value<int>() > 0;
+
+    private static bool Integer(JToken? value) => value is JValue { Type: JTokenType.Integer, Value: long number }
+        && number is >= int.MinValue and <= int.MaxValue;
+
+    internal static bool HasAmbiguousFields(JObject value) => value.Properties().Select(property => property.Name)
+        .Distinct(StringComparer.OrdinalIgnoreCase).Count() != value.Count;
+
+    private static bool Optional(JObject item, string name, Func<JToken, bool> valid)
+        => item.Property(name, StringComparison.OrdinalIgnoreCase) is not { } property
+            || property.Name == name && valid(property.Value);
 }

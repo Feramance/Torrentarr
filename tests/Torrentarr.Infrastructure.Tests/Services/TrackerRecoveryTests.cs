@@ -14,6 +14,7 @@ public sealed class TrackerRecoveryTests : IDisposable
 {
     private readonly TorrentarrDbContext _db = new(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
     private readonly Mock<ITorrentClient> _client = new();
+    private readonly Mock<ITorrentClientRegistry> _registry = new();
     private readonly TorrentarrConfig _config = new();
     private readonly TorrentClientInstanceConfig _settings = new();
     private readonly TorrentInfo _torrent = new()
@@ -34,13 +35,34 @@ public sealed class TrackerRecoveryTests : IDisposable
     public TrackerRecoveryTests()
     {
         _db.Database.OpenConnection(); _db.Database.EnsureCreated();
+        _config.TorrentClients["client"] = _settings;
+        _registry.Setup(r => r.GetClient("client")).Returns(_client.Object);
+        _client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string hash, CancellationToken _) => hash == _torrent.Hash ? _torrent : null);
         _client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         _client.Setup(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         _client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync([_torrent]);
         _client.Setup(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>())).ReturnsAsync(true);
     }
     private Task<bool> Recover(DateTimeOffset now, bool budget = true, CancellationToken ct = default) =>
-        TrackerRecovery.RecoverAsync(_db, _config, _settings, _client.Object, _torrent, _trackers, _decisions, now, budget, ct);
+        TrackerRecovery.RecoverAsync(_db, _config, _settings, _client.Object, _torrent, _trackers, _decisions, now, budget, ct, _registry.Object);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ReannounceDoesNotApplyToReplacementOrNewlyIgnoredTorrent(bool ignored)
+    {
+        var fresh = Newtonsoft.Json.Linq.JObject.FromObject(_torrent).ToObject<TorrentInfo>()!;
+        fresh.ClientInstanceId = _torrent.ClientInstanceId;
+        if (ignored) fresh.Tags = TorrentTags.Ignored;
+        else fresh.AddedOn++;
+        _client.Setup(c => c.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(fresh);
+
+        (await Recover(DateTimeOffset.UtcNow)).Should().BeFalse();
+
+        _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+        MaintenancePersistence.Read<TrackerRetryState>(_db, MaintenancePersistence.Key("client", _torrent.Hash, "tracker-retry")).Attempts.Should().Be(0);
+    }
 
     [Fact]
     public async Task RetriesUseDurableExponentialCooldown_AndNeverClearProtection()
@@ -151,6 +173,8 @@ public sealed class TrackerRecoveryTests : IDisposable
         (await Recover(now.AddMinutes(31))).Should().BeFalse("the tracker-wide cooldown survives a different torrent and a new helper call");
         _decisions[0].NextTrackerRetry.Should().Be(now.AddMinutes(40));
         _torrent.ClientInstanceId = "another-client";
+        _config.TorrentClients["another-client"] = _settings;
+        _registry.Setup(r => r.GetClient("another-client")).Returns(_client.Object);
         (await Recover(now.AddMinutes(31))).Should().BeTrue("clients retain independent announce cooldowns");
     }
 
@@ -260,6 +284,8 @@ public sealed class TrackerRecoveryTests : IDisposable
         _torrent.AddedOn = 2;
         (await Recover(now.AddMinutes(1))).Should().BeTrue();
         _torrent.ClientInstanceId = "another-client";
+        _config.TorrentClients["another-client"] = _settings;
+        _registry.Setup(r => r.GetClient("another-client")).Returns(_client.Object);
         (await Recover(now.AddMinutes(1))).Should().BeTrue();
     }
 

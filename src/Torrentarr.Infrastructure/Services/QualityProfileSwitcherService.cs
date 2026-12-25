@@ -345,8 +345,8 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         var mapped = config.Search.QualityProfileMappings.TryGetValue(main.Name, out var targetName);
                         if (!mapped && verifiedProfiles == null)
                             throw new InvalidOperationException("Legacy profile intent does not match a configured main profile.");
-                        var target = mapped ? available.SingleOrDefault(p => p.Name.Equals(targetName, StringComparison.OrdinalIgnoreCase))
-                            ?? throw new IOException("Configured temporary quality profile is absent.") : main;
+                        if (mapped) _ = RequireUniqueConfiguredProfile(available, main.Name);
+                        var target = mapped ? RequireUniqueConfiguredProfile(available, targetName!) : main;
                         // Do not infer the original of an unbound, already-active temporary profile from an ambiguous mapping.
                         if (legacyPrepare && observed != main.Id && (observed != target.Id || !uniqueReverse))
                             throw new InvalidOperationException("Legacy profile intent cannot be reconciled with the current profile mapping; manual reconciliation required.");
@@ -446,8 +446,8 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                         if (verifiedProfiles != null && issues != null) await issues.ResolveAsync(issue, ct);
                         continue;
                     }
-                    var target = available.FirstOrDefault(p => p.Name.Equals(targetName, StringComparison.OrdinalIgnoreCase))
-                        ?? throw new IOException("Configured temporary quality profile is absent.");
+                    _ = RequireUniqueConfiguredProfile(available, currentName);
+                    var target = RequireUniqueConfiguredProfile(available, targetName);
                     if (target.Id == observed)
                     {
                         logger.LogInformation("Temporary profile unchanged for {Instance}/{Id}: already using {Profile}", instance, id, currentName);
@@ -488,6 +488,12 @@ public class QualityProfileSwitcherService(ILogger<QualityProfileSwitcherService
                 ids != null ? string.Join(",", ids.Order()) : recoveryIds != null ? string.Join(",", recoveryIds.Order()) : ""), ct);
         if (missingNames.Count > 0) await RefreshProfileNamesAsync<T>(instance, missingNames, available, profiles, ct);
         return ok;
+    }
+
+    private static QualityProfile RequireUniqueConfiguredProfile(IEnumerable<QualityProfile> profiles, string name)
+    {
+        var matches = profiles.Where(profile => profile.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        return matches is [var match] ? match : throw new IOException("Configured quality profile name is missing or ambiguous.");
     }
 
     private static void ValidateCatalogMedia(object row, string media)

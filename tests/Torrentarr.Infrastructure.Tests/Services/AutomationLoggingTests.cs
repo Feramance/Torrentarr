@@ -60,7 +60,9 @@ public class AutomationLoggingTests
         var registry = new Mock<Torrentarr.Core.Interfaces.ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("seedbox")).Returns(client.Object);
         var service = new SeedingService(logger, db, config, registry.Object);
-        await service.ApplyTrackerActionsForTorrentAsync(new() { Hash = "abc", QBitInstanceName = "seedbox", Name = "Example" });
+        var torrent = new Torrentarr.Core.Models.TorrentInfo { Hash = "abc", QBitInstanceName = "seedbox", Name = "Example", AddedOn = 1 };
+        client.Setup(c => c.GetTorrentAsync("abc", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        await service.ApplyTrackerActionsForTorrentAsync(torrent);
         var messages = string.Join('\n', logger.Messages);
         messages.Should().Contain("tracker.example").And.Contain("Client accepted tracker addition")
             .And.NotContain("password").And.NotContain("private-passkey").And.NotContain("token=secret");

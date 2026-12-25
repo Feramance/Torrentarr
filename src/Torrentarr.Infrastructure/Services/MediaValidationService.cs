@@ -301,7 +301,7 @@ public class MediaValidationService : IMediaValidationService
         var startInfo = new ProcessStartInfo
         {
             FileName = _ffprobePath,
-            Arguments = $"-v error -print_format json -show_format -show_streams \"{filePath}\"",
+            ArgumentList = { "-v", "error", "-print_format", "json", "-show_format", "-show_streams", "-i", filePath },
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             UseShellExecute = false,
@@ -310,21 +310,27 @@ public class MediaValidationService : IMediaValidationService
 
         using var process = new Process { StartInfo = startInfo };
         process.Start();
-
-        var outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
-        await Task.WhenAll(outputTask, errorTask);
-        var output = await outputTask;
-        var error = await errorTask;
-
-        await process.WaitForExitAsync(cancellationToken);
-
-        if (process.ExitCode != 0)
+        try
         {
-            throw new Exception($"ffprobe failed: {error}");
-        }
+            var outputTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
+            var errorTask = process.StandardError.ReadToEndAsync(cancellationToken);
+            await Task.WhenAll(outputTask, errorTask);
+            await process.WaitForExitAsync(cancellationToken);
 
-        return JsonSerializer.Deserialize<FFprobeResult>(output);
+            if (process.ExitCode != 0)
+                throw new Exception($"ffprobe failed: {await errorTask}");
+
+            return JsonSerializer.Deserialize<FFprobeResult>(await outputTask);
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { }
+                await process.WaitForExitAsync(CancellationToken.None);
+            }
+        }
     }
 
     private string GetCurrentVersion()
@@ -460,6 +466,7 @@ public class MediaValidationService : IMediaValidationService
             {
                 try { process.Kill(entireProcessTree: true); }
                 catch (InvalidOperationException) { }
+                await process.WaitForExitAsync(CancellationToken.None);
             }
         }
     }

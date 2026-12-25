@@ -464,7 +464,8 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         var restarted = Service(restartedDb);
         (await restarted.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
         _history = [new JObject { ["id"] = 99, ["movieId"] = 20, ["downloadId"] = _torrent.Hash,
-            ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O") }];
+            ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O"),
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/Movie/video.mkv" } }];
         (await restarted.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
         _history[0]!["movieId"] = 10;
         (await restarted.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
@@ -522,7 +523,8 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     {
         _queue = [];
         _history = [new JObject { ["id"] = 99, ["movieId"] = 10, ["downloadId"] = _torrent.Hash,
-            ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O") }];
+            ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O"),
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/Movie/video.mkv" } }];
     }
 
     [Theory]
@@ -701,7 +703,8 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         await _db.SaveChangesAsync();
         _queue = [];
         if (imported) _history = [new JObject { ["id"] = 99, ["movieId"] = 10, ["downloadId"] = _torrent.Hash,
-            ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O") }];
+            ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O"),
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/Movie/video.mkv" } }];
         if (activeCommand) _commandInventory[0]!["status"] = "started";
         _config.ArrInstances["Radarr-Movies"].Torrent.RescueBlockedImports = false;
 
@@ -829,7 +832,8 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
         _queue = [];
         _history = [new JObject { ["id"] = 99, ["movieId"] = 10, ["downloadId"] = _torrent.Hash,
-            ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O") }];
+            ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O"),
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/Movie/video.mkv" } }];
         _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Hash = _torrent.Hash, AddedOn = 2, Category = "movies", State = "uploading", Progress = 1,
                 SavePath = _torrent.SavePath, ContentPath = _torrent.ContentPath }]);
@@ -1167,7 +1171,8 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         var originalQueue = _queue;
         _queue = [];
         _history = [new JObject { ["id"] = 99, ["movieId"] = 10, ["downloadId"] = _torrent.Hash,
-            ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O") }];
+            ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O"),
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/Movie/video.mkv" } }];
         (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
         _queue = originalQueue;
         EnableParking();
@@ -1285,15 +1290,16 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         ["id"] = 10,
         ["tmdbId"] = 123,
         ["title"] = "Fixture Movie",
+        ["monitored"] = true,
         ["qualityProfileId"] = 2,
         ["movieFileId"] = _movieFileId,
         ["hasFile"] = _movieFileId > 0,
-        ["movieFile"] = new JObject
+        ["movieFile"] = _movieFileId > 0 ? new JObject
         {
             ["id"] = _movieFileId,
             ["movieId"] = _embeddedMovieId,
             ["qualityCutoffNotMet"] = _embeddedCutoff
-        }
+        } : null
     };
 
     private JObject MovieFileEvidence() => new()

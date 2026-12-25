@@ -115,7 +115,7 @@ internal static class TrackerRecovery
     internal static async Task<bool> RecoverAsync(TorrentarrDbContext db, TorrentarrConfig config,
         TorrentClientInstanceConfig settings, ITorrentClient client, TorrentInfo torrent,
         IReadOnlyList<TorrentTracker> trackers, IReadOnlyList<ProtectionDecision> decisions,
-        DateTimeOffset now, bool withinBudget, CancellationToken ct)
+        DateTimeOffset now, bool withinBudget, CancellationToken ct, ITorrentClientRegistry registry)
     {
         using var failureObservation = FailureObservation.Begin();
         var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "tracker-retry");
@@ -219,13 +219,17 @@ internal static class TrackerRecovery
                 t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
             if (current == null || !SeedingService.SameRemovalCandidate(torrent, current)
                 || !(current.IsStopped || current.State.Contains("paused", StringComparison.OrdinalIgnoreCase))
-                || current.RatioLimit != -1 || current.SeedingTimeLimit != -1 || current.InactiveSeedingTimeLimit is not (null or -1)
+                || current.ReportedRatioLimit != -1 || current.ReportedSeedingTimeLimit != -1
+                || current.InactiveSeedingTimeLimit != -1 && !current.HasVerifiedNoInactiveSeedingTimeLimit
                 || current.IsAutomationExcluded() || TorrentTags.Has(current.Tags, TorrentTags.FreeSpacePaused)
                 || TorrentTags.MatchAny(current.Tags, settings.Maintenance.ExcludedTags) != null
                 || !config.IsOperationCurrent())
             { Describe("Fresh torrent state does not permit automatic resume."); return false; }
             current.ClientInstanceId = torrent.ClientInstanceId;
-            Describe(await TorrentStateCommands.SetRunningAsync(db, client, current, true, observedAt, ct)
+            Describe(await TorrentStateCommands.SetRunningAsync(db, config, registry, client, current, true, observedAt, ct,
+                authorizeCurrent: fresh => fresh.ReportedRatioLimit == -1 && fresh.ReportedSeedingTimeLimit == -1
+                    && (fresh.InactiveSeedingTimeLimit == -1 || fresh.HasVerifiedNoInactiveSeedingTimeLimit)
+                    && settings.AutoResume && TorrentTags.MatchAny(fresh.Tags, settings.Maintenance.ExcludedTags) == null)
                 ? "Resume requested; waiting for a fresh observation." : "Automatic resume was deferred or not confirmed.");
             return false;
         }
@@ -257,6 +261,13 @@ internal static class TrackerRecovery
         if (state.NextAttempt > now) { Describe(state.Status); return false; }
         if (!withinBudget) { Describe("Waiting for the next automatic tracker retry budget."); return false; }
         ct.ThrowIfCancellationRequested();
+        var retryTarget = await SeedingService.ReadMutationTargetAsync(config, registry, client, torrent, ct);
+        if (retryTarget == null || TorrentStateCommands.IsPaused(retryTarget)
+            || retryTarget.State.Contains("checking", StringComparison.OrdinalIgnoreCase)
+            || MaintenanceRecovery.IsErrorState(retryTarget, settings.Maintenance.ErrorRecovery)
+            || settings.Maintenance.ExcludedCategories.Contains(retryTarget.Category, StringComparer.OrdinalIgnoreCase)
+            || TorrentTags.MatchAny(retryTarget.Tags, settings.Maintenance.ExcludedTags) != null)
+        { Describe("Tracker retry deferred because current torrent identity or state could not be verified."); return false; }
         state.Attempts = Math.Min(state.Attempts + 1, 4);
         state.NextAttempt = now.AddMinutes(Math.Min(60, 10 * Math.Pow(2, state.Attempts - 1)));
         state.Status = "Announce requested; waiting for a fresh successful tracker response.";

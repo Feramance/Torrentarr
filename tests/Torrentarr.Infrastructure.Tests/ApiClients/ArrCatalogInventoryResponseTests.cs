@@ -16,10 +16,10 @@ public sealed class ArrCatalogInventoryResponseTests
 {
     private static readonly (string Path, string Row)[] Catalogs =
     [
-        ("movie", """{"id":11,"tmdbId":21}"""), ("series", """{"id":11,"tvdbId":21}"""),
-        ("artist", """{"id":11}"""), ("album", """{"id":11,"artistId":1,"foreignAlbumId":"one"}"""),
-        ("author", """{"id":11}"""), ("book", """{"id":11,"authorId":1,"foreignBookId":"one"}"""),
-        ("episode", """{"id":11,"seriesId":1}"""), ("track", """{"id":11,"albumId":1,"artistId":1}""")
+        ("movie", """{"id":11,"tmdbId":21,"hasFile":false,"monitored":true,"qualityProfileId":1}"""), ("series", """{"id":11,"tvdbId":21,"monitored":true,"qualityProfileId":1}"""),
+        ("artist", """{"id":11,"monitored":true,"qualityProfileId":1}"""), ("album", """{"id":11,"artistId":1,"foreignAlbumId":"one","monitored":true}"""),
+        ("author", """{"id":11,"monitored":true,"qualityProfileId":1}"""), ("book", """{"id":11,"authorId":1,"foreignBookId":"one","monitored":true}"""),
+        ("episode", """{"id":11,"seriesId":1,"hasFile":false,"monitored":true,"seasonNumber":1}"""), ("track", """{"id":11,"albumId":1,"artistId":1}""")
     ];
 
     public static IEnumerable<object[]> InvalidCatalogs()
@@ -29,16 +29,47 @@ public sealed class ArrCatalogInventoryResponseTests
                 $"[{row.Replace("\"id\":11", "\"id\":\"11\"")}]", $"[{row.Replace("\"id\":11", "\"id\":11,\"Id\":12")}]",
                 $"[{row.Replace("\"id\":11", "\"id\":11,\"id\":12")}]" })
                 yield return [path, body];
-        yield return ["movie", """[{"id":1,"tmdbId":0}]"""];
-        yield return ["movie", """[{"id":1,"tmdbId":2},{"id":2,"tmdbId":2}]"""];
-        yield return ["series", """[{"id":1,"tvdbId":"2"}]"""];
-        yield return ["album", """[{"id":1,"artistId":1,"foreignAlbumId":null}]"""];
-        yield return ["album", """[{"id":1,"artistId":1,"foreignAlbumId":"a"},{"id":2,"artistId":1,"foreignAlbumId":"a"}]"""];
-        yield return ["book", """[{"id":1,"authorId":1,"foreignBookId":" "}]"""];
-        yield return ["album", """[{"id":1,"artistId":1,"foreignAlbumId":"one","statistics":{"trackFileCount":"0"}}]"""];
-        yield return ["album", """[{"id":1,"artistId":1,"foreignAlbumId":"one","statistics":{"trackFileCount":1,"percentOfTracks":"100"}}]"""];
-        yield return ["book", """[{"id":1,"authorId":1,"foreignBookId":"one","statistics":{"bookFileCount":-1}}]"""];
-        yield return ["episode", """[{"id":1,"seriesId":2}]"""];
+        yield return ["movie", """[{"id":1,"tmdbId":0,"hasFile":false,"monitored":true,"qualityProfileId":1}]"""];
+        yield return ["movie", """[{"id":1,"tmdbId":2,"hasFile":false,"monitored":true,"qualityProfileId":1},{"id":2,"tmdbId":2,"hasFile":false,"monitored":true,"qualityProfileId":1}]"""];
+        yield return ["series", """[{"id":1,"tvdbId":"2","monitored":true,"qualityProfileId":1}]"""];
+        yield return ["album", """[{"id":1,"artistId":1,"monitored":true,"foreignAlbumId":null}]"""];
+        yield return ["album", """[{"id":1,"artistId":1,"monitored":true,"foreignAlbumId":"a"},{"id":2,"artistId":1,"monitored":true,"foreignAlbumId":"a"}]"""];
+        yield return ["book", """[{"id":1,"authorId":1,"monitored":true,"foreignBookId":" "}]"""];
+        yield return ["album", """[{"id":1,"artistId":1,"monitored":true,"foreignAlbumId":"one","statistics":{"trackFileCount":"0"}}]"""];
+        yield return ["album", """[{"id":1,"artistId":1,"monitored":true,"foreignAlbumId":"one","statistics":{"trackFileCount":1,"percentOfTracks":"100"}}]"""];
+        yield return ["book", """[{"id":1,"authorId":1,"monitored":true,"foreignBookId":"one","statistics":{"bookFileCount":-1}}]"""];
+        yield return ["movie", """[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1}]"""];
+        yield return ["movie", """[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"hasFile":"false","movieFileId":0}]"""];
+        yield return ["movie", """[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"hasFile":false,"movieFileId":71}]"""];
+        yield return ["movie", """[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"hasFile":true,"movieFileId":0}]"""];
+        yield return ["movie", """[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"movieFileId":"71"}]"""];
+        yield return ["movie", """[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"hasFile":false,"movieFile":{"id":71}}]"""];
+        yield return ["movie", """[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"hasFile":true,"movieFile":{"id":"71"}}]"""];
+        yield return ["episode", """[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1}]"""];
+        yield return ["episode", """[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1,"hasFile":"false"}]"""];
+        yield return ["episode", """[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1,"hasFile":false,"episodeFileId":71}]"""];
+        yield return ["episode", """[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1,"hasFile":true}]"""];
+        yield return ["episode", """[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1,"hasFile":true,"episodeFileId":"71"}]"""];
+        yield return ["episode", """[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1,"hasFile":false,"episodeFile":{"id":71}}]"""];
+        yield return ["episode", """[{"id":1,"seriesId":2,"hasFile":false,"seasonNumber":1,"monitored":true}]"""];
+        foreach (var (path, row) in Catalogs.Where(item => item.Path != "track"))
+        {
+            yield return [path, $"[{row.Replace(",\"monitored\":true", "")}]"];
+            yield return [path, $"[{row.Replace("\"monitored\":true", "\"monitored\":\"true\"")}]"];
+            if (path is "movie" or "series" or "artist" or "author")
+                yield return [path, $"[{row.Replace(",\"qualityProfileId\":1", "")}]"];
+            if (path is "movie" or "series" or "artist" or "author")
+                yield return [path, $"[{row.Replace("\"qualityProfileId\":1", "\"qualityProfileId\":\"1\"")}]"];
+            if (path is "album" or "book")
+                yield return [path, $"[{row.TrimEnd('}')},\"qualityProfileId\":\"1\"}}]"];
+        }
+        yield return ["series", """[{"id":1,"tvdbId":2,"monitored":true,"qualityProfileId":1,"seasons":[{"seasonNumber":0}]}]"""];
+        yield return ["series", """[{"id":1,"tvdbId":2,"monitored":true,"qualityProfileId":1,"seasons":[{"seasonNumber":0,"monitored":"false"}]}]"""];
+        yield return ["series", """[{"id":1,"tvdbId":2,"monitored":true,"qualityProfileId":1,"seasons":[{"monitored":true}]}]"""];
+        yield return ["series", """[{"id":1,"tvdbId":2,"monitored":true,"qualityProfileId":1,"seasons":[{"seasonNumber":0,"monitored":true},{"seasonNumber":0,"monitored":false}]}]"""];
+        yield return ["episode", """[{"id":1,"seriesId":1,"monitored":true,"hasFile":false}]"""];
+        yield return ["episode", """[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":"1","hasFile":false}]"""];
+        yield return ["album", """[{"id":1,"artistId":1,"foreignAlbumId":"one","monitored":true,"artist":{"id":1,"qualityProfileId":"1"}}]"""];
         yield return ["track", """[{"id":1,"artistId":2,"albumId":1}]"""];
     }
 
@@ -72,6 +103,31 @@ public sealed class ArrCatalogInventoryResponseTests
         (await ReadAsync(path, server.Url)).Should().Equal(11);
     }
 
+    [Theory]
+    [InlineData("""[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"hasFile":true,"movieFile":{"id":71}}]""", true)]
+    [InlineData("""[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"hasFile":false}]""", false)]
+    [InlineData("""[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"movieFileId":71}]""", true)]
+    [InlineData("""[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"hasFile":null,"movieFileId":71}]""", true)]
+    [InlineData("""[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"movieFileId":0}]""", false)]
+    [InlineData("""[{"id":1,"tmdbId":2,"monitored":true,"qualityProfileId":1,"hasFile":null,"movieFileId":0}]""", false)]
+    public async Task RadarrNativePresenceSupportsLegacyBooleanAndModernExplicitFileId(string body, bool installed)
+    {
+        await using var server = new CatalogServer(_ => body);
+        using var client = new RadarrClient(server.Url, "fixture");
+        (await client.GetMovieCatalogAsync(default)).Single().HasFile.Should().Be(installed);
+    }
+
+    [Theory]
+    [InlineData("""[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1,"hasFile":true,"episodeFileId":71}]""", true)]
+    [InlineData("""[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1,"hasFile":false,"episodeFileId":0}]""", false)]
+    [InlineData("""[{"id":1,"seriesId":1,"monitored":true,"seasonNumber":1,"hasFile":false}]""", false)]
+    public async Task SonarrExplicitPresenceAcceptsLegacyNoFileShape(string body, bool installed)
+    {
+        await using var server = new CatalogServer(_ => body);
+        using var client = new SonarrClient(server.Url, "fixture");
+        (await client.GetEpisodesAsync(1)).Single().HasFile.Should().Be(installed);
+    }
+
     public static IEnumerable<object[]> BadSyncCatalogs()
     {
         foreach (var (app, path) in new[] { ("radarr", "movie"), ("sonarr", "series"), ("lidarr", "artist"),
@@ -81,8 +137,8 @@ public sealed class ArrCatalogInventoryResponseTests
             yield return [app, path, "[{}]"];
             yield return [app, path, $"[{valid},{{}}]"];
         }
-        yield return ["lidarr", "album", """[{"id":11,"artistId":99,"foreignAlbumId":"one"}]"""];
-        yield return ["readarr", "book", """[{"id":11,"authorId":99,"foreignBookId":"one"}]"""];
+        yield return ["lidarr", "album", """[{"id":11,"artistId":99,"foreignAlbumId":"one","monitored":true}]"""];
+        yield return ["readarr", "book", """[{"id":11,"authorId":99,"foreignBookId":"one","monitored":true}]"""];
     }
 
     [Theory]
@@ -90,7 +146,7 @@ public sealed class ArrCatalogInventoryResponseTests
     public async Task MalformedCatalogPreservesExistingRowsAndProfileRecovery(string app, string path, string body)
     {
         // Child failure must also stop the parent from replacing its previous inventory.
-        await using var server = new CatalogServer(name => name == path ? body : name is "artist" or "author" ? """[{"id":11}]""" : "[]");
+        await using var server = new CatalogServer(name => name == path ? body : name is "artist" or "author" ? """[{"id":11,"monitored":true,"qualityProfileId":1}]""" : "[]");
         await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();

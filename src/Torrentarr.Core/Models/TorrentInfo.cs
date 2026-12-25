@@ -193,6 +193,8 @@ public class TorrentInfo
 
     [JsonProperty("inactive_seeding_time_limit")]
     public long? InactiveSeedingTimeLimit { get; set; }
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public bool HasVerifiedNoInactiveSeedingTimeLimit { get; set; }
 
     [JsonProperty("max_ratio")]
     [System.Text.Json.Serialization.JsonIgnore]

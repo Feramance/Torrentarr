@@ -162,10 +162,10 @@ public sealed class ReadarrClientTests : IDisposable
                     && !string.IsNullOrEmpty(_lastBody))
                     json = _lastBody;
                 else
-                    json = """{"id":1,"authorName":"Ada","monitored":true,"qualityProfileId":1,"metadataProfileId":7,"tags":[3,8],"monitorNewItems":"all"}""";
+                    json = """{"id":1,"authorName":"Ada","foreignAuthorId":"fixture-author","monitored":true,"qualityProfileId":1,"metadataProfileId":7,"tags":[3,8],"monitorNewItems":"all"}""";
             }
             else if (_lastPath.StartsWith("/api/v1/author", StringComparison.Ordinal))
-                json = """[{"id":1,"authorName":"Ada","monitored":true}]""";
+                json = """[{"id":1,"authorName":"Ada","monitored":true,"qualityProfileId":1}]""";
             else if (_lastPath.StartsWith("/api/v1/book", StringComparison.Ordinal))
                 json = """[{"id":10,"title":"Dune","foreignBookId":"fixture-book","authorId":1,"monitored":true}]""";
             else if (_lastPath.StartsWith("/api/v1/command", StringComparison.Ordinal))

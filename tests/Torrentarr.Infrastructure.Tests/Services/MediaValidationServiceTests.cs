@@ -83,6 +83,66 @@ public class MediaValidationServiceTests : IDisposable
         else await Assert.ThrowsAsync<IOException>(verify);
     }
 
+    [SkippableFact]
+    public async Task ProbePreservesQuotedFilenameAsOneInputArgument()
+    {
+        if (OperatingSystem.IsWindows()) { Skip.If(true, "Uses a temporary POSIX fixture executable."); return; }
+        var file = Path.Combine(_probeDirectory, "a \"quoted\" file.mkv");
+        await File.WriteAllTextAsync(file, "fixture");
+        var probe = Path.Combine(_probeDirectory, "ffprobe");
+        await File.WriteAllTextAsync(probe, """
+            #!/bin/sh
+            [ "$#" -eq 8 ] && [ "$7" = '-i' ] && [ -f "$8" ] || exit 1
+            printf '%s\n' '{"format":{"format_name":"matroska","duration":"1.0"},"streams":[]}'
+            """);
+        File.SetUnixFileMode(probe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+        var result = await CreateService().ValidateFileAsync(file);
+
+        result.IsValid.Should().BeTrue(result.ErrorMessage);
+        result.IsMediaFile.Should().BeTrue();
+        result.Format.Should().Be("matroska");
+    }
+
+    [SkippableFact]
+    public async Task CancelledProbeIsKilledAndReaped()
+    {
+        if (OperatingSystem.IsWindows()) { Skip.If(true, "Uses a temporary POSIX fixture executable."); return; }
+        var file = Path.Combine(_probeDirectory, "fixture.mkv");
+        await File.WriteAllTextAsync(file, "fixture");
+        var pidPath = Path.Combine(_probeDirectory, "probe.pid");
+        var probe = Path.Combine(_probeDirectory, "ffprobe");
+        await File.WriteAllTextAsync(probe, """
+            #!/bin/sh
+            printf '%s' "$$" > "$(dirname "$0")/probe.pid"
+            exec sleep 30
+            """);
+        File.SetUnixFileMode(probe, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        using var cancellation = new CancellationTokenSource();
+        var validation = CreateService().ValidateFileAsync(file, cancellation.Token);
+        System.Diagnostics.Process? child = null;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            while (!File.Exists(pidPath) || new FileInfo(pidPath).Length == 0)
+                await Task.Delay(20, timeout.Token);
+            var pid = int.Parse(await File.ReadAllTextAsync(pidPath, timeout.Token));
+            child = System.Diagnostics.Process.GetProcessById(pid);
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => validation);
+            child.HasExited.Should().BeTrue("cancellation must terminate and reap the actual running probe");
+        }
+        finally
+        {
+            cancellation.Cancel();
+            if (child != null)
+            {
+                if (!child.HasExited) { child.Kill(entireProcessTree: true); await child.WaitForExitAsync(); }
+                child.Dispose();
+            }
+        }
+    }
+
     [Fact]
     public async Task ValidateFileAsync_MissingFFprobe_TreatsFileAsValid()
     {

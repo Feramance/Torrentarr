@@ -508,13 +508,6 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                             }
                             var decisions = seeding.GetProtectionDecisions(torrent, trackers, observe: true);
                             await seeding.ReconcileProtectionLimitsFromDecisionsAsync(torrent, decisions, inspectionCt);
-                            if (torrent.RatioLimit == -1 && torrent.SeedingTimeLimit == -1
-                                && torrent.InactiveSeedingTimeLimit is null or -1)
-                                foreach (var decision in decisions.Where(d => d.NativeStopLimitRisk))
-                                {
-                                    decision.NativeStopLimitRisk = false;
-                                    decision.Reason = decision.Reason.Replace(" Native stop limits may interrupt seeding; changes require verification.", "");
-                                }
                             var paused = TorrentStateCommands.IsPaused(torrent);
                             var managedPause = paused && decisions.Any(d => d.State != "eligible") && FreeSpacePauseGuard.IsOwnedOrMarked(db, torrent);
                             foreach (var decision in decisions)
@@ -536,7 +529,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                                 urgent |= NeedsFreshInspection(decision);
                             }
                             if (await TrackerRecovery.RecoverAsync(db, _config, cfg, client, torrent, trackers, decisions,
-                                Clock.GetUtcNow(), trackerRetries < 2, inspectionCt)) trackerRetries++;
+                                Clock.GetUtcNow(), trackerRetries < 2, inspectionCt, _registry)) trackerRetries++;
                             if (freshTrackers)
                             {
                                 try

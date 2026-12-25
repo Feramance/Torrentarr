@@ -7,6 +7,7 @@ using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Http;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -682,8 +683,9 @@ public partial class ArrImportService
         if (torrent.AddedOn is <= 0 or > 253402300799 || _config.GetTorrentClient(torrent.ClientInstanceId) is not { } settings) return false;
         using var client = ArrImportClient.Create(arr);
         var since = DateTimeOffset.FromUnixTimeSeconds(torrent.AddedOn).ToString("O");
-        // Readarr records individual imported books as event 3 even when the download has not completed import.
-        int[] eventTypes = arr.Type.ToLowerInvariant() switch { "readarr" => [3, 8], "lidarr" => [8], _ => [3] };
+        // Lidarr and Readarr record per-file import before a download-level completion.
+        var type = arr.Type.ToLowerInvariant();
+        int[] eventTypes = type is "readarr" or "lidarr" ? [3, 8] : [3];
         // A hashless history row cannot exclude the current download across Arr path mappings.
         // Even partial import history for this hash or an overlapping source path retains the claim.
         var mapper = new PathMappingService();
@@ -693,9 +695,13 @@ public partial class ArrImportService
         if (paths.Count == 0) return false;
         foreach (var eventType in eventTypes)
         {
-            if (await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={eventType}", ct) is not JArray history
-                || history.Any(item => item is not JObject || string.IsNullOrWhiteSpace(item["downloadId"]?.Value<string>())
-                    || HashMatches(item["downloadId"]?.Value<string>(), torrent.Hash)
+            JToken evidence;
+            try { evidence = await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={eventType}", ct); }
+            catch (JsonException) { return false; }
+            if (evidence is not JArray history || history.Any(item => item is not JObject row || row["downloadId"] is not JValue { Value: string hash }
+                    || string.IsNullOrWhiteSpace(hash) || !ArrActivityCollector.PositiveImport(row, new ArrActivityOperation
+                    { Type = type, DownloadId = hash, SubmittedAt = torrent.AddedOn }, aggregateLidarr: eventType == 8)
+                    || HashMatches(hash, torrent.Hash)
                     || QueuePayloadPath(item["data"]?["droppedPath"]?.Value<string>()) is { } dropped
                         && paths.Any(path => path == dropped || path.StartsWith(dropped + "/", StringComparison.Ordinal)
                             || dropped.StartsWith(path + "/", StringComparison.Ordinal)))) return false;
