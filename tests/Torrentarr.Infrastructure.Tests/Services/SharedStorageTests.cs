@@ -23,6 +23,7 @@ public sealed class SharedStorageTests : IDisposable
     public SharedStorageTests()
     {
         _registry.Setup(r => r.GetAllClients()).Returns(_clients);
+        _registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns((string id) => _clients.GetValueOrDefault(id));
         _db = new(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         _db.Database.OpenConnection(); _db.Database.EnsureCreated();
     }

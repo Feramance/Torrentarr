@@ -111,7 +111,7 @@ All processes share:
 - `DatabaseHealthService` — SQLite WAL checkpoint, VACUUM, integrity checks
 - `ConnectivityService` — Internet connectivity detection; checked at top of each worker loop iteration
 - `QBittorrentConnectionManager` — Connection pooling/management
-- `ArrWorkerManager` — Per-instance worker process lifecycle; exponential backoff (2×1.5^n up to 30 min); RSS sync + RefreshMonitoredDownloads timers
+- `WorkerProcessSupervisor` — Starts, monitors and restarts separate per-Arr worker processes; each `ArrWorkerService` runs torrent/search loops and RSS sync + RefreshMonitoredDownloads timers
 - `BCryptPasswordHasher` — BCrypt password hashing for local auth credential storage
 - `ConfigReloader` — Hot-reloads config from disk; signals dependent services on change
 - `ProcessStateManager` — Tracks worker process health and restart state across all Arr instances

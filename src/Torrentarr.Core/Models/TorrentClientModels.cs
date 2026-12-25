@@ -85,7 +85,7 @@ public class TorrentPropertiesRecord
     public long TimeElapsed { get; set; }
 
     [JsonProperty("seeding_time")]
-    public long SeedingTime { get; set; }
+    public long SeedingTime { get; set; } = -1;
 
     [JsonProperty("nb_connections")]
     public int NbConnections { get; set; }
@@ -158,31 +158,4 @@ public class TorrentTransferRecord
 
     [JsonProperty("total_peer_connections")]
     public long TotalPeerConnections { get; set; }
-}
-
-public class TorrentClientSnapshot
-{
-    [JsonProperty("rid")]
-    public long Revision { get; set; }
-
-    [JsonProperty("full_update")]
-    public bool? FullUpdate { get; set; }
-
-    [JsonProperty("torrents")]
-    public Dictionary<string, TorrentInfo>? Torrents { get; set; }
-
-    [JsonProperty("torrents_removed")]
-    public List<string>? TorrentsRemoved { get; set; }
-
-    [JsonProperty("categories")]
-    public Dictionary<string, TorrentClientCategory>? Categories { get; set; }
-
-    [JsonProperty("categories_removed")]
-    public List<string>? CategoriesRemoved { get; set; }
-
-    [JsonProperty("tags")]
-    public List<string>? Tags { get; set; }
-
-    [JsonProperty("tags_removed")]
-    public List<string>? TagsRemoved { get; set; }
 }

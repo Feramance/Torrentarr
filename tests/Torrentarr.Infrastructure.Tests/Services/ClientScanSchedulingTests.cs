@@ -154,38 +154,10 @@ public class ClientScanSchedulingTests
         slow.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Exactly(2));
     }
 
-    [Fact]
-    public async Task InProcessMetrics_RefreshOnlyDueClientsAndRetainOtherCounts()
-    {
-        var fast = Client(); var slow = Client();
-        fast.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Enumerable.Range(0, 4).Select(_ => new TorrentInfo()).ToList());
-        slow.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Enumerable.Range(0, 7).Select(_ => new TorrentInfo()).ToList());
-        var registry = new Mock<ITorrentClientRegistry>();
-        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["fast"] = fast.Object, ["slow"] = slow.Object });
-        var config = Configuration();
-        using var provider = new ServiceCollection().BuildServiceProvider();
-        var states = new ProcessStateManager();
-        states.Initialize("Radarr-torrent", new ArrProcessState { Name = "Radarr-torrent" });
-        using var manager = new ArrWorkerManager(NullLogger<ArrWorkerManager>.Instance,
-            provider.GetRequiredService<IServiceScopeFactory>(), config, states, Mock.Of<IConnectivityService>(), registry: registry.Object);
-        var arr = new ArrInstanceConfig { Category = "movies" };
-        await manager.UpdateTorrentCountsAsync("Radarr", arr, new HashSet<string> { "fast", "slow" }, default);
-        states.GetState("Radarr-torrent")!.CategoryCount.Should().Be(11);
-        fast.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(Enumerable.Range(0, 2).Select(_ => new TorrentInfo()).ToList());
-        await manager.UpdateTorrentCountsAsync("Radarr", arr, new HashSet<string> { "fast" }, default);
-        states.GetState("Radarr-torrent")!.CategoryCount.Should().Be(9);
-        slow.Verify(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Once);
-    }
-
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task CategoryLoops_ProcessOnlyDueClientsAndStopCleanly(bool qbitOnly, bool failFirst)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task QBitOnlyCategoryLoop_ProcessesOnlyDueClientsAndStopsCleanly(bool failFirst)
     {
         var clock = new ScanClock();
         var config = Configuration();
@@ -218,34 +190,17 @@ public class ClientScanSchedulingTests
         var scopes = provider.GetRequiredService<IServiceScopeFactory>();
         var states = new ProcessStateManager();
         var logger = new Mock<ILogger<QBitCategoryWorkerManager>>();
-        Task running;
+        using var manager = new QBitCategoryWorkerManager(logger.Object, config, scopes, states, connectivity.Object, reloader.Object)
+        { Clock = clock };
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-        if (qbitOnly)
-        {
-            using var manager = new QBitCategoryWorkerManager(logger.Object,
-                config, scopes, states, connectivity.Object, reloader.Object)
-            { Clock = clock };
-            running = (Task)typeof(QBitCategoryWorkerManager).GetMethod("RunCategoryLoopAsync", flags)!
-                .Invoke(manager, ["movies", "state", stop.Token])!;
-            try { await running; }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-        }
-        else
-        {
-            using var manager = new ArrWorkerManager(NullLogger<ArrWorkerManager>.Instance, scopes, config, states,
-                connectivity.Object, reloader: reloader.Object, registry: registry.Object)
-            { Clock = clock };
-            var arr = new ArrInstanceConfig { Category = "movies", RssSyncTimer = 0, RefreshDownloadsTimer = 0 };
-            running = (Task)typeof(ArrWorkerManager).GetMethod("RunTorrentLoopAsync", flags)!
-                .Invoke(manager, ["Radarr", arr, "state", stop.Token])!;
-            await running;
-        }
+        var running = (Task)typeof(QBitCategoryWorkerManager).GetMethod("RunCategoryLoopAsync", flags)!
+            .Invoke(manager, ["movies", "state", stop.Token])!;
+        try { await running; }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         seen.Should().HaveCount(25);
         seen.Count(ids => ids.Contains("slow")).Should().Be(2);
         seen.Should().OnlyContain(ids => ids.Contains("fast"));
-        if (failFirst && !qbitOnly)
-            seen[1].Should().Equal(new[] { "fast" }, "a client outage must not force a full rescan");
-        if (failFirst && qbitOnly)
+        if (failFirst)
             logger.Invocations.Where(i => i.Method.Name == "Log")
                 .Should().Contain(i => (LogLevel)i.Arguments[0]! == LogLevel.Information)
                 .And.NotContain(i => (LogLevel)i.Arguments[0]! == LogLevel.Error);

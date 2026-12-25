@@ -12,7 +12,7 @@ Torrentarr is a **C# port** of [qBitrr](https://github.com/Feramance/qBitrr) (Py
 
 - **HnR protection:** All incomplete torrents at or above their configured threshold are preserved. Partial ratio clearance and the legacy evaluator are removed; see [seeding migration](../configuration/seeding.md#unified-protection-and-migration).
 - **Product release numbers:** Torrentarr’s **major** version is **one ahead** of qBitrr’s (e.g. qBitrr 5.x, Torrentarr 6.x) so the two products are not confused. Your `config.toml` `ConfigVersion` follows Torrentarr’s schema, not qBitrr’s tag.
-- **How it runs:** Torrentarr uses a .NET **Host** plus **Web UI** and **per-Arr in-process worker tasks** (search and torrent loops), not a single Python process and not OS-forked Arr workers.
+- **How it runs:** Torrentarr uses a .NET **Host** plus **Web UI** and **per-Arr worker processes**, each running independent search and torrent loops. The Host supervises subprocesses instead of Python’s pathos forks.
 
 ## Do I need the parity matrix?
 

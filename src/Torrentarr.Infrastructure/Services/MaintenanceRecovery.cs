@@ -101,7 +101,7 @@ public static class MaintenanceRecovery
         => config.ParkIncomplete && double.IsFinite(torrent.Progress) && torrent.Progress is >= 0 and < 1;
 
     internal static bool CanParkDownload(TorrentInfo torrent) => torrent.State is "downloading" or "stalledDL" or "metaDL"
-        && torrent.DownloadSpeed == 0 && !torrent.SuperSeeding
+        && torrent.ReportedDownloadSpeed == 0 && !torrent.SuperSeeding
         && !torrent.IsAutomationExcluded();
 
     internal static bool CanRetireRejectedEntry(TorrentInfo torrent) => StalledUploadTracker.HasVerifiedIdlePayload(torrent)

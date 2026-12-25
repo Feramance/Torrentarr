@@ -15,7 +15,8 @@ namespace Torrentarr.Infrastructure.Services;
 internal static class TagAssignmentCommands
 {
     internal sealed record Receipt(string Id, string Kind, string Tag, string? Legacy, long RecordedAt, string Stage,
-        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? Owner = null);
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? Owner = null,
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] string? ExactRemoval = null);
     internal sealed record Dispatch(string Key, Receipt Receipt, bool Persisted);
 
     internal static string Scope(string endpoint) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint)));
@@ -25,17 +26,18 @@ internal static class TagAssignmentCommands
     private static bool Observed(Receipt receipt, TorrentInfo torrent) => receipt.Kind switch
     {
         "add" => TorrentTags.Has(torrent.Tags, receipt.Tag),
-        "remove" => !TorrentTags.Has(torrent.Tags, receipt.Tag),
+        "remove" => receipt.ExactRemoval == null ? !TorrentTags.Has(torrent.Tags, receipt.Tag)
+            : !TorrentTags.Split(torrent.Tags).Contains(receipt.ExactRemoval, StringComparer.Ordinal),
         "migrate" => TorrentTags.Split(torrent.Tags).Contains(receipt.Tag, StringComparer.Ordinal)
             && !TorrentTags.Split(torrent.Tags).Contains(receipt.Legacy, StringComparer.Ordinal),
         _ => false
     };
 
     internal static async Task<Dispatch?> TryDispatchAsync(TorrentarrDbContext db, string scope, ITorrentClient client,
-        string hash, string tag, string kind, CancellationToken ct, string? legacy = null)
+        string hash, string tag, string kind, CancellationToken ct, string? legacy = null, string? exactRemoval = null)
     {
         var key = Key(scope, hash, tag);
-        var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, tag, legacy, DateTime.UtcNow.Ticks, "dispatching", TorrentCommandProcessOwner.Id);
+        var receipt = new Receipt(Guid.NewGuid().ToString("N"), kind, tag, legacy, DateTime.UtcNow.Ticks, "dispatching", TorrentCommandProcessOwner.Id, exactRemoval);
         if (!db.Database.IsSqlite()) return new(key, receipt, false);
 
         var previousRaw = await db.MaintenanceState.AsNoTracking().Where(row => row.Key == key)
@@ -51,7 +53,7 @@ internal static class TagAssignmentCommands
                     || DateTime.UtcNow.Ticks - previous.RecordedAt < TimeSpan.FromSeconds(60).Ticks) return null;
                 var current = await client.GetTorrentAsync(hash, ct);
                 if (current != null && !Observed(previous, current)
-                    && (previous.Kind != kind || previous.Tag != tag || previous.Legacy != legacy)) return null;
+                    && (previous.Kind != kind || previous.Tag != tag || previous.Legacy != legacy || previous.ExactRemoval != exactRemoval)) return null;
             }
         }
         receipt = receipt with { RecordedAt = DateTime.UtcNow.Ticks };
@@ -78,19 +80,20 @@ internal static class TagAssignmentCommands
     }
 
     internal static async Task<bool> ApplyAsync(TorrentarrDbContext db, string scope, ITorrentClient client,
-        List<string> hashes, List<string> tags, bool adding, CancellationToken ct)
+        List<string> hashes, List<string> tags, bool adding, CancellationToken ct, Func<Task<bool>>? canDispatch = null, bool exactRemoval = false)
     {
         var success = true;
         var ordinary = tags.Where(tag => !TorrentTags.Canonical(tag).StartsWith("torrentarr-", StringComparison.OrdinalIgnoreCase)).ToList();
         if (ordinary.Count > 0)
-            success = adding ? await client.AddTagsAsync(hashes, ordinary, ct) : await client.RemoveTagsAsync(hashes, ordinary, ct);
+            success = (canDispatch == null || await canDispatch())
+                && (adding ? await client.AddTagsAsync(hashes, ordinary, ct) : await client.RemoveTagsAsync(hashes, ordinary, ct));
 
         var managed = tags.Except(ordinary, StringComparer.Ordinal).GroupBy(tag => TorrentTags.Canonical(tag), StringComparer.OrdinalIgnoreCase);
         foreach (var group in managed)
         {
-            // A removal of a logical managed tag must also remove any aliases created by
-            // an earlier migration. Restrict changes to explicitly requested tag families.
-            var names = adding ? group.ToList()
+            // Logical removal normally includes aliases, but a rollback owns only the exact assignment it made.
+            var exactName = !adding && exactRemoval ? group.Single() : null;
+            var names = adding || exactName != null ? group.ToList()
                 : (await client.GetTagsAsync(ct)).Where(tag => TorrentTags.Equivalent(tag, group.Key))
                     .Concat(group).Append(group.Key).Distinct(StringComparer.Ordinal).ToList();
             var dispatches = new List<(string Hash, Dispatch Command)>();
@@ -99,12 +102,13 @@ internal static class TagAssignmentCommands
             {
                 foreach (var hash in hashes.Distinct(StringComparer.OrdinalIgnoreCase))
                 {
-                    var command = await TryDispatchAsync(db, scope, client, hash, group.Key, adding ? "add" : "remove", ct);
+                    var command = await TryDispatchAsync(db, scope, client, hash, group.Key, adding ? "add" : "remove", ct, exactRemoval: exactName);
                     if (command == null) success = false;
                     else dispatches.Add((hash, command));
                 }
                 if (dispatches.Count == 0) continue;
-                ct.ThrowIfCancellationRequested();
+                if (canDispatch != null && !await canDispatch()) { success = false; continue; }
+                if (ct.IsCancellationRequested) throw new MutationNotDispatchedException("Tag assignment was cancelled before dispatch.");
                 var admitted = dispatches.Select(item => item.Hash).ToList();
                 outcome = "uncertain";
                 using var failure = FailureObservation.Begin();

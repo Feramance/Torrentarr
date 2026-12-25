@@ -43,6 +43,8 @@ public sealed class MaintenanceAction
     public string? ReviewedOrphanIdentity { get; init; }
     [Newtonsoft.Json.JsonIgnore, JsonIgnore]
     public IReadOnlyList<RecycleFileSnapshot> ReviewedRecycleFiles { get; init; } = [];
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public (long AddedOn, string? EndpointBinding)? ReviewedTagTarget { get; init; }
     public string Id { get; init; } = Guid.NewGuid().ToString("N");
     public MaintenanceActionKind Kind { get; init; }
     public MaintenanceOperation Operation { get; set; }

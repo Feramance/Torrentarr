@@ -3,7 +3,7 @@ using System.Collections.Concurrent;
 namespace Torrentarr.Infrastructure.Services;
 
 /// <summary>
-/// Per-instance runtime state tracked by ArrWorkerManager and exposed via /web/processes
+/// Per-instance runtime state exposed via /web/processes
 /// </summary>
 public class ArrProcessState
 {
@@ -33,7 +33,7 @@ public class ArrProcessState
 
 /// <summary>
 /// Singleton that tracks per-Arr-instance runtime state. Thread-safe.
-/// Populated by ArrWorkerManager and by the Host's ProcessOrchestratorService (Recheck, Failed, FreeSpaceManager).
+/// Populated by the Host's ProcessOrchestratorService and qBittorrent-only category workers; Arr child process states are supplied by WorkerProcessSupervisor.
 /// Read by /web/processes and /api/processes endpoints.
 /// </summary>
 public class ProcessStateManager

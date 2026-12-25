@@ -57,7 +57,6 @@ public interface ITorrentClient
     Task<TorrentTransferRecord?> GetTransferInfoAsync(CancellationToken ct = default);
     Task<NativeShareLimits?> GetGlobalShareLimitsAsync(CancellationToken ct = default) => Task.FromResult<NativeShareLimits?>(null);
     Task<bool?> GetAlternateSpeedLimitsStateAsync(CancellationToken ct = default) => Task.FromResult<bool?>(null);
-    Task<TorrentClientSnapshot?> GetMainDataAsync(long? revision = null, CancellationToken ct = default);
     Task<IReadOnlyDictionary<string, byte[]>> ExportResumeDataAsync(string hash, CancellationToken ct = default);
 }
 

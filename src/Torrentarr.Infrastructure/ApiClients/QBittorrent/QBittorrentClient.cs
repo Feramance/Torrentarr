@@ -58,7 +58,8 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
         TagLockEndpoint = new Uri(baseUrl).GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped).TrimEnd('/');
         var options = TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify);
-        if (apiKey != null) options.FollowRedirects = false;
+        // Never allow an HTTP redirect to replay a mutation against another endpoint.
+        options.FollowRedirects = false;
         _client = new RestClient(options);
         if (apiKey != null) _client.AddDefaultHeader("Authorization", $"Bearer {apiKey}");
     }
@@ -78,11 +79,32 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request, async () =>
         {
             var response = await ExecuteAsync(request, ct, recordHistory: false);
-            if (_apiKey == null && !UsesBypass && response.StatusCode == HttpStatusCode.Forbidden && await LoginAsync(ct))
+            if (_apiKey == null && !UsesBypass && response.StatusCode == HttpStatusCode.Forbidden
+                && response.ResponseStatus is ResponseStatus.Completed or ResponseStatus.Error)
             {
-                Serilog.Log.Debug("qBittorrent session renewed for {ClientInstance}; retrying {Method} {Route}", Identity.InstanceId, request.Method, request.Resource.Split('?', '#')[0]);
-                request.AddOrUpdateHeader("Cookie", _cookie!);
-                response = await ExecuteAsync(request, ct, recordHistory: false);
+                var read = HttpRetryHelper.IsRead(request);
+                try
+                {
+                    if (await LoginAsync(ct) && read)
+                    {
+                        Serilog.Log.Debug("qBittorrent session renewed for {ClientInstance}; retrying {Method} {Route}", Identity.InstanceId, request.Method, request.Resource.Split('?', '#')[0]);
+                        request.AddOrUpdateHeader("Cookie", _cookie!);
+                        response = await ExecuteAsync(request, ct, recordHistory: false);
+                    }
+                }
+                catch (Exception ex) when (!read)
+                {
+                    // The initial POST was explicitly refused; a failed refresh must not change its outcome.
+                    Serilog.Log.Warning("qBittorrent session refresh after a refused mutation failed for {ClientInstance}: {Error}",
+                        Identity.InstanceId, DiagnosticText.Error(ex));
+                }
+                if (!read)
+                {
+                    // A renewed session is not permission to replay against a possibly re-added torrent.
+                    // Preserve the refusal; the next caller must revalidate current target evidence.
+                    if (ResponseFailure.Diagnose(response, "qBittorrent", request.Resource) is { } refusal)
+                        FailureObservation.Record(refusal);
+                }
             }
             return response;
         }, Identity.InstanceId, ct);
@@ -119,12 +141,16 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     {
         var response = await ExecuteAuthenticatedAsync(request, ct);
         if (response.IsSuccessful) return true;
-        ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
+        if (!IsExplicitRefusal(response)) ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
         var diagnosis = ResponseFailure.Diagnose(response, "qBittorrent", request.Resource)!;
         Serilog.Log.Warning("qBittorrent [{Instance}] {Operation} unsuccessful for {Hash}: {Summary}; cause={Cause}; HTTP {Status}, {ResponseStatus}",
             Identity.InstanceId, request.Resource, hash, diagnosis.Summary, diagnosis.Cause, (int)response.StatusCode, response.ResponseStatus);
         return false;
     }
+
+    private static bool IsExplicitRefusal(RestResponse response) => (int)response.StatusCode is >= 400 and < 500
+        && response.StatusCode is not HttpStatusCode.RequestTimeout and not HttpStatusCode.TooManyRequests
+        && response.ResponseStatus is ResponseStatus.Completed or ResponseStatus.Error;
 
     private static List<T> ReadInventoryList<T>(RestResponse response)
     {
@@ -268,28 +294,79 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         }
     }
 
-    private static List<TorrentInfo> ReadTorrentInventory(RestResponse response)
+    private static bool IsNumberInRange(JToken? value, double min, double max)
+        => value?.Type is JTokenType.Integer or JTokenType.Float && value.Value<double>() >= min && value.Value<double>() <= max;
+
+    private static bool OptionalEvidence(JObject row, string name, Func<JToken, bool> valid)
     {
-        if (!response.IsSuccessful)
-            throw new DependencyHttpException(ResponseFailure.Diagnose(response, "qBittorrent", "inventory")!, response.ErrorException);
+        var property = row.Property(name, StringComparison.OrdinalIgnoreCase);
+        if (property == null) return true;
+        if (property.Name != name) return false;
+        if (property.Value.Type != JTokenType.Null) return valid(property.Value);
+        // Nullable observations must survive both omitted values and explicit JSON null.
+        property.Remove();
+        return true;
+    }
+
+    private async Task<List<TorrentInfo>> ReadTorrentInventoryAsync(RestResponse response, CancellationToken ct)
+    {
         try
         {
-            // Every stock 4.1+ inventory row includes these protection fields, even when empty or false.
-            // Do not turn missing fields or coerced JSON values into permission to operate on a torrent.
-            if (ReadStrictJson(response.Content) is not JArray rows || rows.Any(row => row is not JObject item
-                || HasAmbiguousFields(item) || item["hash"]?.Type != JTokenType.String
-                || item["category"]?.Type != JTokenType.String || item["tags"]?.Type != JTokenType.String
-                || item["super_seeding"]?.Type != JTokenType.Boolean
-                || item.Property("private", StringComparison.OrdinalIgnoreCase) is { } privacy
-                    && (privacy.Name != "private" || privacy.Value.Type is not (JTokenType.Boolean or JTokenType.Null))))
-                throw new JsonSerializationException("Missing or invalid torrent protection evidence.");
-            var inventory = rows.ToObject<List<TorrentInfo>>()!;
+            var rows = ReadStrictInventoryRows(response);
+            foreach (var item in rows)
+            {
+                // Stock inventories always include the identity and action-defining scalar values.
+                // Never let a missing/coerced progress or ratio manufacture HnR clearance.
+                if (item["hash"]?.Type != JTokenType.String || item["category"]?.Type != JTokenType.String
+                    || item["tags"]?.Type != JTokenType.String || item["super_seeding"]?.Type != JTokenType.Boolean
+                    || item["name"]?.Type != JTokenType.String || item["save_path"]?.Type != JTokenType.String
+                    || item["state"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace(item["state"]!.Value<string>())
+                    || !IsNumberInRange(item["progress"], 0, 1)
+                    || !(IsNumberInRange(item["ratio"], 0, double.MaxValue) || IsNumberInRange(item["ratio"], -1, -1))
+                    || !IsIntegerInRange(item["added_on"], 1, long.MaxValue)
+                    || !IsIntegerInRange(item["completion_on"], -1, long.MaxValue)
+                    || !IsIntegerInRange(item["last_activity"], long.MinValue, long.MaxValue)
+                    || !IsIntegerInRange(item["time_active"], 0, long.MaxValue)
+                    || !IsIntegerInRange(item["eta"], -1, long.MaxValue)
+                    || !IsIntegerInRange(item["size"], 0, long.MaxValue)
+                    || !IsIntegerInRange(item["total_size"], -1, long.MaxValue)
+                    || !OptionalEvidence(item, "private", v => v.Type == JTokenType.Boolean)
+                    || !OptionalEvidence(item, "content_path", v => v.Type == JTokenType.String)
+                    || !OptionalEvidence(item, "auto_tmm", v => v.Type == JTokenType.Boolean)
+                    || !OptionalEvidence(item, "availability", v => IsNumberInRange(v, -1, -1) || IsNumberInRange(v, 0, double.MaxValue))
+                    || new[] { "dlspeed", "upspeed", "downloaded", "uploaded", "amount_left" }.Any(name =>
+                        !OptionalEvidence(item, name, v => IsIntegerInRange(v, 0, long.MaxValue)))
+                    || new[] { "num_complete", "num_seeds", "num_leechs" }.Any(name =>
+                        !OptionalEvidence(item, name, v => IsIntegerInRange(v, -1, int.MaxValue)))
+                    || new[] { "ratio_limit", "max_ratio" }.Any(name =>
+                        !OptionalEvidence(item, name, v => IsNumberInRange(v, -2, -2) || IsNumberInRange(v, -1, -1) || IsNumberInRange(v, 0, double.MaxValue)))
+                    || new[] { "seeding_time_limit", "inactive_seeding_time_limit", "max_seeding_time", "max_inactive_seeding_time" }.Any(name =>
+                        !OptionalEvidence(item, name, v => IsIntegerInRange(v, -2, long.MaxValue)))
+                    || new[] { "share_limit_action", "share_limits_mode" }.Any(name => !OptionalEvidence(item, name, v => v.Type == JTokenType.String)))
+                    throw new JsonSerializationException("Missing or invalid torrent action evidence.");
+                // Native seeding time is mandatory from 4.3.4; only verified older releases may omit it.
+                if (item.Property("seeding_time", StringComparison.OrdinalIgnoreCase) is { } time
+                    && (time.Name != "seeding_time" || !IsIntegerInRange(time.Value, 0, long.MaxValue)))
+                    throw new JsonSerializationException("Invalid native seeding time.");
+            }
+            if (rows.Any(row => row["seeding_time"] == null))
+            {
+                if (!await IsVerifiedLegacyVersionAsync(new Version(4, 1, 0), new Version(4, 3, 3), ct))
+                    throw new JsonSerializationException("Unverified missing native seeding time.");
+                foreach (var row in rows.Where(row => row["seeding_time"] == null))
+                {
+                    row["seeding_time"] = -1;
+                    // Older Qt toTime_t() represents an invalid completion date as an unsigned -1.
+                    if (row["completion_on"]!.Value<long>() == uint.MaxValue) row["completion_on"] = -1;
+                }
+            }
+            var inventory = rows.Select(row => row.ToObject<TorrentInfo>()!).ToList();
             if (inventory.Any(t => t.Hash is not { Length: 40 or 64 } hash || !hash.All(Uri.IsHexDigit))
                 || inventory.Select(t => t.Hash).Distinct(StringComparer.OrdinalIgnoreCase).Count() != inventory.Count)
                 throw new JsonSerializationException("Invalid or duplicated torrent identity.");
             return inventory;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or OverflowException or InvalidCastException)
         {
             throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "inventory", "malformed-response"));
         }
@@ -440,7 +517,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var response = await ExecuteAuthenticatedAsync(request, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
 
-        return ReadTorrentInventory(response);
+        return await ReadTorrentInventoryAsync(response, cancellationToken);
     }
 
     public virtual async Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
@@ -451,7 +528,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         AddAuthCookie(request);
         var response = await ExecuteAuthenticatedAsync(request, ct);
         ct.ThrowIfCancellationRequested();
-        var inventory = ReadTorrentInventory(response);
+        var inventory = await ReadTorrentInventoryAsync(response, ct);
         if (inventory.Count == 0) return null;
         if (inventory.Count == 1 && string.Equals(inventory[0].Hash, hash, StringComparison.OrdinalIgnoreCase))
             return inventory[0];
@@ -477,8 +554,14 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         if (!string.IsNullOrEmpty(savePath))
             request.AddParameter("savepath", savePath);
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful && response.Content == "Ok.";
+        var response = await ExecuteAuthenticatedAsync(request, ct);
+        if (response.IsSuccessful)
+        {
+            if (response.Content == "Ok.") return true;
+            throw new HttpRequestException("Remote torrent addition outcome is uncertain.");
+        }
+        if (!IsExplicitRefusal(response)) ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
+        return false;
     }
 
     /// <summary>
@@ -502,10 +585,8 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var response = await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
             () => HttpRetryHelper.ExecuteQBitOnceAsync(_client, request, ct), Identity.InstanceId, ct);
         if (response.IsSuccessful) return true;
+        if (IsExplicitRefusal(response)) return false;
         ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
-        if ((int)response.StatusCode is >= 400 and < 500
-            && response.StatusCode is not HttpStatusCode.RequestTimeout and not HttpStatusCode.TooManyRequests)
-            return false;
         throw new HttpRequestException($"Remote {operation} outcome is uncertain (HTTP {(int)response.StatusCode}).",
             response.ErrorException, response.StatusCode);
     }
@@ -565,8 +646,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", string.Join("|", hashes));
         request.AddParameter("category", category);
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
@@ -717,7 +797,8 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         AddAuthCookie(request);
         request.AddQueryParameter("hash", hash);
 
-        var response = await ExecuteAsync(request, ct);
+        var response = await ExecuteAuthenticatedAsync(request, ct);
+        ct.ThrowIfCancellationRequested();
 
         if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
         {
@@ -726,7 +807,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                 if (ReadStrictJson(response.Content) is not JObject json || HasAmbiguousFields(json))
                     throw new JsonSerializationException("Invalid torrent properties.");
                 // Do not mistake a differently cased canonical field for legacy absence.
-                foreach (var field in new[] { "private", "is_private", "has_metadata", "piece_size", "pieces_num" })
+                foreach (var field in new[] { "private", "is_private", "has_metadata", "piece_size", "pieces_num", "addition_date", "seeding_time" })
                     if (json.Property(field, StringComparison.OrdinalIgnoreCase) is { } property && property.Name != field)
                         throw new JsonSerializationException("Invalid torrent privacy property casing.");
                 // Canonical privacy can be explicitly null; never replace it with a deprecated
@@ -742,8 +823,15 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                     && (canonical != null ? metadata == null || metadataKnown : metadataKnown)
                     ? privacy.Value<bool>() : null;
                 json.Remove("is_private");
+                // Unknown/malformed native counters cannot become a coerced zero or a false identity.
+                var addition = IsIntegerInRange(json["addition_date"], 1, long.MaxValue) ? json["addition_date"]!.Value<long>() : 0;
+                var seedTime = IsIntegerInRange(json["seeding_time"], 0, long.MaxValue) ? json["seeding_time"]!.Value<long>() : -1;
+                json.Remove("addition_date");
+                json.Remove("seeding_time");
                 var properties = json.ToObject<TorrentProperties>()!;
                 properties.IsPrivate = isPrivate;
+                properties.AdditionDate = addition;
+                properties.SeedingTime = seedTime;
                 return properties;
             }
             catch (Exception ex) when (ex is JsonException or OverflowException)
@@ -843,8 +931,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", hash);
         request.AddParameter("limit", limit);
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
@@ -858,8 +945,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", hash);
         request.AddParameter("limit", limit);
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
@@ -873,8 +959,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", hash);
         request.AddParameter("value", enabled ? "true" : "false");
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteMutationAsync(request, null, ct);
     }
 
     public async Task<bool> SetAutomaticManagementAsync(List<string> hashes, bool enabled, CancellationToken ct = default)
@@ -883,8 +968,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         AddAuthCookie(request);
         request.AddParameter("hashes", string.Join("|", hashes));
         request.AddParameter("enable", enabled.ToString().ToLowerInvariant());
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
@@ -895,8 +979,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var request = new RestRequest("api/v2/torrents/topPrio", Method.Post);
         AddAuthCookie(request);
         request.AddParameter("hashes", hash);
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
@@ -910,8 +993,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hash", hash);
         request.AddParameter("urls", string.Join("\n", urls));
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
@@ -925,8 +1007,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hash", hash);
         request.AddParameter("urls", string.Join("|", urls));
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
@@ -957,8 +1038,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("id", string.Join("|", fileIds));
         request.AddParameter("priority", priority);
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
@@ -973,8 +1053,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         if (!string.IsNullOrEmpty(savePath))
             request.AddParameter("savePath", savePath);
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
@@ -988,8 +1067,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("category", name);
         request.AddParameter("savePath", savePath);
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
@@ -1002,8 +1080,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
         request.AddParameter("categories", name);
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteMutationAsync(request, null, ct);
     }
 
     /// <summary>
@@ -1058,27 +1135,6 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var response = await ExecuteAuthenticatedAsync(request, ct);
         ct.ThrowIfCancellationRequested();
         return response.IsSuccessful ? response.Content?.Trim() switch { "0" => false, "1" => true, _ => null } : null;
-    }
-
-    /// <summary>
-    /// Get main data (sync API for real-time updates)
-    /// </summary>
-    public async Task<MainData?> GetMainDataAsync(long? rid = null, CancellationToken ct = default)
-    {
-        var request = new RestRequest("api/v2/sync/maindata", Method.Get);
-        AddAuthCookie(request);
-
-        if (rid.HasValue)
-            request.AddQueryParameter("rid", rid.Value);
-
-        var response = await ExecuteAsync(request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<MainData>(response.Content);
-        }
-
-        return null;
     }
 
     private void AddAuthCookie(RestRequest request)
@@ -1151,25 +1207,6 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         };
     }
 
-    async Task<TorrentClientSnapshot?> ITorrentClient.GetMainDataAsync(long? revision, CancellationToken ct)
-    {
-        var value = await GetMainDataAsync(revision, ct);
-        if (value == null) return null;
-        return new TorrentClientSnapshot
-        {
-            Revision = value.Rid,
-            FullUpdate = value.FullUpdate,
-            Torrents = value.Torrents,
-            TorrentsRemoved = value.TorrentsRemoved,
-            Categories = value.Categories?.ToDictionary(
-                pair => pair.Key,
-                pair => new TorrentClientCategory { Name = pair.Value.Name, SavePath = pair.Value.SavePath }),
-            CategoriesRemoved = value.CategoriesRemoved,
-            Tags = value.Tags,
-            TagsRemoved = value.TagsRemoved
-        };
-    }
-
     public Task<IReadOnlyDictionary<string, byte[]>> ExportResumeDataAsync(string hash, CancellationToken ct = default)
         => Task.FromResult<IReadOnlyDictionary<string, byte[]>>(new Dictionary<string, byte[]>());
 }
@@ -1237,7 +1274,7 @@ public class TorrentProperties
     public long TimeElapsed { get; set; }
 
     [JsonProperty("seeding_time")]
-    public long SeedingTime { get; set; }
+    public long SeedingTime { get; set; } = -1;
 
     [JsonProperty("nb_connections")]
     public int NbConnections { get; set; }
@@ -1316,115 +1353,4 @@ public class TransferInfo
 
     [JsonProperty("total_peer_connections")]
     public long TotalPeerConnections { get; set; }
-}
-
-/// <summary>
-/// Main data for sync API
-/// </summary>
-public class MainData
-{
-    [JsonProperty("rid")]
-    public long Rid { get; set; }
-
-    [JsonProperty("full_update")]
-    public bool? FullUpdate { get; set; }
-
-    [JsonProperty("torrents")]
-    public Dictionary<string, TorrentInfo>? Torrents { get; set; }
-
-    [JsonProperty("torrents_removed")]
-    public List<string>? TorrentsRemoved { get; set; }
-
-    [JsonProperty("categories")]
-    public Dictionary<string, CategoryInfo>? Categories { get; set; }
-
-    [JsonProperty("categories_removed")]
-    public List<string>? CategoriesRemoved { get; set; }
-
-    [JsonProperty("tags")]
-    public List<string>? Tags { get; set; }
-
-    [JsonProperty("tags_removed")]
-    public List<string>? TagsRemoved { get; set; }
-
-    [JsonProperty("server_state")]
-    public ServerState? ServerState { get; set; }
-}
-
-/// <summary>
-/// Server state for sync API
-/// </summary>
-public class ServerState
-{
-    [JsonProperty("alltime_dl")]
-    public long AllTimeDownloaded { get; set; }
-
-    [JsonProperty("alltime_ul")]
-    public long AllTimeUploaded { get; set; }
-
-    [JsonProperty("average_time_queue")]
-    public long AverageTimeQueue { get; set; }
-
-    [JsonProperty("connection_status")]
-    public string ConnectionStatus { get; set; } = "";
-
-    [JsonProperty("dht_nodes")]
-    public long DhtNodes { get; set; }
-
-    [JsonProperty("dl_info_data")]
-    public long DownloadData { get; set; }
-
-    [JsonProperty("dl_info_speed")]
-    public long DownloadSpeed { get; set; }
-
-    [JsonProperty("dl_rate_limit")]
-    public long DownloadRateLimit { get; set; }
-
-    [JsonProperty("free_space_on_disk")]
-    public long FreeSpaceOnDisk { get; set; }
-
-    [JsonProperty("global_ratio")]
-    public string GlobalRatio { get; set; } = "";
-
-    [JsonProperty("queued_io_jobs")]
-    public long QueuedIoJobs { get; set; }
-
-    [JsonProperty("queued_network_jobs")]
-    public long QueuedNetworkJobs { get; set; }
-
-    [JsonProperty("read_cache_hits")]
-    public string ReadCacheHits { get; set; } = "";
-
-    [JsonProperty("read_cache_overload")]
-    public string ReadCacheOverload { get; set; } = "";
-
-    [JsonProperty("refresh_interval")]
-    public long RefreshInterval { get; set; }
-
-    [JsonProperty("total_buffers_size")]
-    public long TotalBuffersSize { get; set; }
-
-    [JsonProperty("total_peer_connections")]
-    public long TotalPeerConnections { get; set; }
-
-    [JsonProperty("total_queued_size")]
-    public long TotalQueuedSize { get; set; }
-
-    [JsonProperty("total_wasted_session")]
-    public long TotalWastedSession { get; set; }
-
-    [JsonProperty("up_info_data")]
-    public long UploadData { get; set; }
-
-    [JsonProperty("up_info_speed")]
-    public long UploadSpeed { get; set; }
-
-    [JsonProperty("up_rate_limit")]
-    public long UploadRateLimit { get; set; }
-
-    [JsonProperty("use_alt_speed_limits")]
-    public bool UseAltSpeedLimits { get; set; }
-
-    [JsonProperty("write_cache_overload")]
-    public string WriteCacheOverload { get; set; } = "";
 }

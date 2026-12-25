@@ -11,7 +11,7 @@ internal static class TorrentTagMigration
 {
     internal static async Task<TagMigrationResult> ApplyAsync(string id, ITorrentClient client,
         IReadOnlySet<string> confirmedTags, TorrentarrDbContext db, CancellationToken ct, Action? confirmTarget = null,
-        string? scope = null)
+        string? scope = null, string? endpointBinding = null)
     {
         scope ??= TagAssignmentCommands.Scope(id);
         confirmTarget?.Invoke();
@@ -68,11 +68,12 @@ internal static class TorrentTagMigration
             try
             {
                 var current = await client.GetTorrentAsync(hash, ct);
-                if (current == null || current.AddedOn != entry.Torrent.AddedOn
-                    || !TorrentTags.Split(current.Tags).Contains(entry.Legacy, StringComparer.Ordinal))
+                if (!SameTarget(entry.Torrent, current, endpointBinding)
+                    || !TorrentTags.Split(current!.Tags).Contains(entry.Legacy, StringComparer.Ordinal))
                     continue; // Removed or re-added torrents must not receive stale assignments.
 
-                if (!HasDestination(current, destination))
+                var destinationCreated = !HasDestination(current!, destination);
+                if (destinationCreated)
                 {
                     confirmTarget?.Invoke();
                     ct.ThrowIfCancellationRequested();
@@ -87,7 +88,7 @@ internal static class TorrentTagMigration
                     updated.Add(hash);
                 }
                 current = await client.GetTorrentAsync(hash, ct);
-                if (current == null || current.AddedOn != entry.Torrent.AddedOn || !HasDestination(current, destination))
+                if (!SameTarget(entry.Torrent, current, endpointBinding) || !HasDestination(current!, destination))
                 {
                     incomplete = true;
                     continue;
@@ -95,12 +96,15 @@ internal static class TorrentTagMigration
                 confirmTarget?.Invoke();
                 var ownership = MaintenancePersistence.Read<TagOwnership>(db,
                     MaintenancePersistence.Key(id, hash, "tag:" + entry.Legacy.ToUpperInvariant()));
-                if (ownership.Owned && ownership.AddedOn == entry.Torrent.AddedOn)
-                    MaintenancePersistence.Write(db, MaintenancePersistence.Key(id, hash, "tag:" + destination.ToUpperInvariant()), ownership);
+                var binding = endpointBinding ?? entry.Torrent.EndpointBinding;
+                var ownsLegacy = ownership.Matches(entry.Torrent.AddedOn, binding, entry.Legacy);
+                if (destinationCreated && ownsLegacy)
+                    MaintenancePersistence.Write(db, MaintenancePersistence.Key(id, hash, "tag:" + destination.ToUpperInvariant()),
+                        new TagOwnership { Owned = true, AddedOn = entry.Torrent.AddedOn, EndpointBinding = binding, Tag = destination });
 
                 // Never delete a legacy tag globally: other torrents may acquire it while
                 // migration runs. Only remove the assignment whose replacement was verified.
-                if (TorrentTags.Split(current.Tags).Contains(entry.Legacy, StringComparer.Ordinal))
+                if (TorrentTags.Split(current!.Tags).Contains(entry.Legacy, StringComparer.Ordinal))
                 {
                     ct.ThrowIfCancellationRequested();
                     outcome = "uncertain";
@@ -113,12 +117,15 @@ internal static class TorrentTagMigration
                     }
                 }
                 current = await client.GetTorrentAsync(hash, ct);
-                if (current == null || current.AddedOn != entry.Torrent.AddedOn || !HasDestination(current, destination)
-                    || TorrentTags.Split(current.Tags).Contains(entry.Legacy, StringComparer.Ordinal))
+                if (!SameTarget(entry.Torrent, current, endpointBinding) || !HasDestination(current!, destination)
+                    || TorrentTags.Split(current!.Tags).Contains(entry.Legacy, StringComparer.Ordinal))
                 {
                     incomplete = true;
                     continue;
                 }
+                if (ownsLegacy)
+                    MaintenancePersistence.Write(db, MaintenancePersistence.Key(id, hash, "tag:" + entry.Legacy.ToUpperInvariant()),
+                        new TagOwnership { AddedOn = entry.Torrent.AddedOn, EndpointBinding = binding, Tag = entry.Legacy });
                 outcome = "confirmed";
                 migrated.Add(entry.Legacy);
             }
@@ -133,6 +140,12 @@ internal static class TorrentTagMigration
             incomplete = true;
         return new(id, migrated.Count, updated.Count, incomplete ? "Some legacy assignments remain unverified. Review the updated list and retry." : null);
     }
+
+    private static bool SameTarget(TorrentInfo expected, TorrentInfo? current, string? endpointBinding)
+        => current != null && string.Equals(current.Hash, expected.Hash, StringComparison.OrdinalIgnoreCase)
+            && current.AddedOn == expected.AddedOn
+            && (endpointBinding == null || expected.EndpointBinding == null || expected.EndpointBinding == endpointBinding)
+            && (current.EndpointBinding ?? endpointBinding) == (expected.EndpointBinding ?? endpointBinding);
 
     private static bool HasDestination(TorrentInfo torrent, string destination) =>
         TorrentTags.Split(torrent.Tags).Contains(destination, StringComparer.Ordinal);

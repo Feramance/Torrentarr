@@ -8,9 +8,11 @@ namespace Torrentarr.Infrastructure.Services;
 
 public partial class TorrentProcessor
 {
+    private static bool IsPausedUploadCandidate(TorrentInfo torrent) =>
+        ParseTorrentState(torrent.State) == TorrentState.PausedUploading && torrent.Progress == 1;
+
     internal static bool IsFinishedPausedUpload(TorrentInfo torrent) =>
-        ParseTorrentState(torrent.State) == TorrentState.PausedUploading
-        && torrent.Progress == 1 && torrent.AmountLeft == 0;
+        IsPausedUploadCandidate(torrent) && torrent.ObservedAmountLeft == 0;
 
     private async Task<TorrentInfo?> ReadPausedUploadAsync(ITorrentClient client, TorrentInfo observed, CancellationToken ct)
     {
@@ -73,6 +75,7 @@ public partial class TorrentProcessor
 
         var observedAt = DateTime.UtcNow.Ticks;
         var beforeResume = await ReadPausedUploadAsync(client, current, ct);
+        if (beforeResume != null) await TrackerObservation.RefreshPropertiesAsync(client, beforeResume, ct, readSeedingTime: true);
         if (beforeResume == null || beforeResume.Tags != current.Tags || beforeResume.Ratio != current.Ratio
             || beforeResume.SeedingTime != current.SeedingTime || NativeLimits(beforeResume) != NativeLimits(current)
             || HasTag(beforeResume, FreeSpacePausedTag) || FreeSpaceService.OwnsStoragePause(beforeResume, beforeResume.ClientInstanceId, _dbContext)

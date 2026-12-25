@@ -101,7 +101,7 @@ public static class QbitOverviewBuilder
                     arrName,
                     totalSize = visible.Sum(t => t.Size),
                     avgRatio = visible.Count > 0 ? visible.Average(t => t.Ratio) : 0.0,
-                    avgSeedingTime = visible.Count > 0 ? visible.Average(t => (double)t.SeedingTime) : 0.0,
+                    avgSeedingTime = TorrentClientApiBuilder.AverageSeedingTime(visible),
                     seedingConfig = CategorySeedingApiResolver.ResolveAggregate(cfg, instanceName, qbit, catName, inCat),
                     managedBy = arrCategories.Contains(catName) ? "arr" : "qbit",
                     torrentCount = visible.Count,

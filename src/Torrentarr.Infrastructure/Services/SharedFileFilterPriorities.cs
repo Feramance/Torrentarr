@@ -1,6 +1,9 @@
-using Torrentarr.Core.Configuration;
+using Microsoft.EntityFrameworkCore;
+using Newtonsoft.Json;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Database;
 
 namespace Torrentarr.Infrastructure.Services;
@@ -10,41 +13,141 @@ internal static class SharedFileFilterPriorities
     internal sealed class State
     {
         public long AddedOn { get; set; }
+        public string? EndpointBinding { get; set; }
+        public string? ReceiptId { get; set; }
         public List<Entry> Entries { get; set; } = [];
     }
-    internal sealed record Entry(int Index, string Name, int Priority);
-
-    internal static State Read(TorrentarrDbContext db, TorrentInfo torrent)
+    internal sealed record Entry(int Index, string Name, int Priority, long? Size = null)
     {
-        var state = MaintenancePersistence.Read<State>(db, Key(torrent));
-        return state.AddedOn == torrent.AddedOn && torrent.AddedOn > 0 ? state : new() { AddedOn = torrent.AddedOn };
+        internal bool Matches(TorrentFileRecord file) => Index == file.Index && Name == file.Name
+            && (!Size.HasValue || Size == file.Size);
+    }
+
+    internal static State Read(TorrentarrDbContext db, TorrentInfo torrent) => Read(torrent, ReadJson(db, Key(torrent)));
+
+    private static State Read(TorrentInfo torrent, string? json)
+    {
+        var state = json == null ? new State() : JsonConvert.DeserializeObject<State>(json)
+            ?? throw new InvalidDataException("Invalid file priority receipt.");
+        return state.AddedOn == torrent.AddedOn && torrent.AddedOn > 0
+            && state.EndpointBinding == torrent.EndpointBinding
+            ? state : new() { AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding };
+    }
+
+    private static string? ReadJson(TorrentarrDbContext db, string key) =>
+        db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
+
+    private static async Task<bool> SwapAsync(TorrentarrDbContext db, string key, string? before, string? after, CancellationToken ct)
+    {
+        if (before == after) return ReadJson(db, key) == before;
+        if (before != null) return await MaintenancePersistence.FinishClaimAsync(db, key, before, after);
+        return (await db.Database.ExecuteSqlInterpolatedAsync(
+            $"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {after}) ON CONFLICT(Key) DO NOTHING", ct)) == 1;
     }
 
     private static string Key(TorrentInfo torrent)
-        => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "shared-filter-priorities");
+        => MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, torrent.EndpointBinding == null
+            ? "shared-filter-priorities" : "endpoint:" + torrent.EndpointBinding + "|shared-filter-priorities");
 
     internal static async Task<bool> ReconcileAsync(TorrentarrDbContext db, ITorrentClient client, TorrentInfo torrent,
-        TorrentConfig cfg, IReadOnlyList<TorrentFileRecord> files, IReadOnlyList<TorrentFileRecord> excluded, CancellationToken ct)
+        IReadOnlyList<TorrentFileRecord> files, IReadOnlyList<TorrentFileRecord> excluded, Func<bool> configurationCurrent,
+        Func<TorrentInfo, Task<bool>>? canExclude, CancellationToken ct)
     {
-        var state = Read(db, torrent);
+        if (!configurationCurrent()) return false;
+        var key = Key(torrent);
+        var receipt = ReadJson(db, key);
+        var state = Read(torrent, receipt);
         var excludedIds = excluded.Select(file => file.Index).ToHashSet();
-        foreach (var owned in state.Entries.ToArray())
+        // One batch per original priority: every mutation gets fresh endpoint/identity/file evidence.
+        foreach (var group in state.Entries.Where(entry => !excludedIds.Contains(entry.Index)).GroupBy(entry => entry.Priority).ToArray())
         {
-            var file = files.SingleOrDefault(file => file.Index == owned.Index && file.Name == owned.Name);
-            if (file != null && excludedIds.Contains(file.Index)) continue;
-            if (file?.Priority == 0
-                && !await client.SetFilePriorityAsync(torrent.Hash, [file.Index], owned.Priority, ct))
-                return false;
-            state.Entries.Remove(owned);
-            MaintenancePersistence.Write(db, Key(torrent), state);
+            var current = await ReadVerifiedAsync(client, torrent, files, ct);
+            if (current == null || !configurationCurrent() || ReadJson(db, key) != receipt) return false;
+            var restore = current.Value.Files.Where(file => file.Priority == 0 && group.Any(entry => entry.Matches(file)))
+                .Select(file => file.Index).ToArray();
+            if (restore.Length > 0 && !await client.SetFilePriorityAsync(torrent.Hash, restore, group.Key, ct)) return false;
+            foreach (var entry in group) state.Entries.Remove(entry);
+            state.ReceiptId = Guid.NewGuid().ToString("N");
+            var next = state.Entries.Count > 0 ? JsonConvert.SerializeObject(state) : null;
+            if (!await SwapAsync(db, key, receipt, next, ct)) return false;
+            receipt = next;
         }
 
-        var newEntries = excluded.Where(file => file.Priority > 0
-            && !state.Entries.Any(owned => owned.Index == file.Index && owned.Name == file.Name)).ToArray();
-        if (newEntries.Length > 0 && torrent.AddedOn <= 0) return false;
-        state.Entries.AddRange(newEntries.Select(file => new Entry(file.Index, file.Name, file.Priority)));
-        if (state.Entries.Count > 0) MaintenancePersistence.Write(db, Key(torrent), state);
-        else await MaintenancePersistence.DeleteAsync(db, Key(torrent), ct);
-        return true;
+        if (!excluded.Any(file => file.Priority > 0)) return true;
+        var inspected = await ReadVerifiedAsync(client, torrent, files, ct);
+        if (inspected == null || inspected.Value.Torrent.SuperSeeding || !configurationCurrent()) return false;
+        var targets = inspected.Value.Files.Where(file => excludedIds.Contains(file.Index) && file.Priority > 0).ToArray();
+        if (targets.Length == 0) return true;
+        if (canExclude == null || !await canExclude(inspected.Value.Torrent)) return false;
+        foreach (var file in targets)
+        {
+            state.Entries.RemoveAll(entry => entry.Index == file.Index);
+            state.Entries.Add(new(file.Index, file.Name, file.Priority, file.Size));
+        }
+        // Persist the original priority before dispatch so a lost response remains recoverable.
+        state.ReceiptId = Guid.NewGuid().ToString("N");
+        var staged = JsonConvert.SerializeObject(state);
+        if (!await SwapAsync(db, key, receipt, staged, ct)) return false;
+        var dispatched = false;
+        try
+        {
+            // Tracker inspection and receipt persistence can outlive the observed target.
+            var final = await ReadVerifiedAsync(client, torrent, files, ct);
+            if (final == null || final.Value.Torrent.SuperSeeding
+                || final.Value.Torrent.Progress != inspected.Value.Torrent.Progress
+                || final.Value.Torrent.State != inspected.Value.Torrent.State
+                || final.Value.Torrent.CompletionOn != inspected.Value.Torrent.CompletionOn
+                || final.Value.Torrent.LastActivity < inspected.Value.Torrent.LastActivity
+                || !double.IsFinite(final.Value.Torrent.Ratio) || final.Value.Torrent.Ratio < inspected.Value.Torrent.Ratio
+                || final.Value.Torrent.SeedingTime >= 0 && inspected.Value.Torrent.SeedingTime >= 0
+                    && final.Value.Torrent.SeedingTime < inspected.Value.Torrent.SeedingTime
+                || final.Value.Torrent.IsPrivate.HasValue && inspected.Value.Torrent.IsPrivate.HasValue
+                    && final.Value.Torrent.IsPrivate != inspected.Value.Torrent.IsPrivate
+                || targets.Any(target => !final.Value.Files.Any(file => file.Index == target.Index && file.Priority == target.Priority))
+                || !configurationCurrent() || ReadJson(db, key) != staged) return false;
+            // Tracker acceptance can change while the priority receipt is being persisted.
+            // Recheck the final target, also resolving legacy native properties when needed.
+            if (!await canExclude(final.Value.Torrent) || !configurationCurrent() || ReadJson(db, key) != staged) return false;
+            using var failure = FailureObservation.Begin();
+            dispatched = true;
+            var accepted = await client.SetFilePriorityAsync(torrent.Hash, targets.Select(file => file.Index).ToArray(), 0, ct);
+            if (!accepted && TorrentStateCommands.IsDefinitiveRejection(failure.Failure)) dispatched = false;
+            return accepted;
+        }
+        catch (MutationNotDispatchedException)
+        {
+            dispatched = false;
+            return false;
+        }
+        finally
+        {
+            if (!dispatched)
+            {
+                await SwapAsync(db, key, staged, receipt, CancellationToken.None);
+            }
+        }
+    }
+
+    private static async Task<(TorrentInfo Torrent, List<TorrentFileRecord> Files)?> ReadVerifiedAsync(
+        ITorrentClient client, TorrentInfo expected, IReadOnlyList<TorrentFileRecord> files, CancellationToken ct)
+    {
+        var currentFiles = await client.GetTorrentFilesAsync(expected.Hash, ct);
+        var current = await ReadTargetAsync(client, expected, ct);
+        if (current == null || !TorrentInventoryService.HasUsableFiles(current, currentFiles)
+            || !files.Select(file => (file.Index, file.Name, file.Size)).ToHashSet()
+                .SetEquals(currentFiles.Select(file => (file.Index, file.Name, file.Size)))) return null;
+        return (current, currentFiles);
+    }
+
+    private static async Task<TorrentInfo?> ReadTargetAsync(ITorrentClient client, TorrentInfo expected, CancellationToken ct)
+    {
+        var current = await client.GetTorrentAsync(expected.Hash, ct);
+        if (current == null || expected.AddedOn <= 0 || current.AddedOn != expected.AddedOn
+            || !current.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
+            || current.EndpointBinding != expected.EndpointBinding || current.Category != expected.Category
+            || current.SavePath != expected.SavePath || current.ContentPath != expected.ContentPath
+            || current.IsAutomationExcluded()) return null;
+        current.ClientInstanceId = expected.ClientInstanceId;
+        return current;
     }
 }

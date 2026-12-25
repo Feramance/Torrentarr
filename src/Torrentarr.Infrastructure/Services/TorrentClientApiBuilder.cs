@@ -125,12 +125,14 @@ public static class TorrentClientApiBuilder
                         ? CategorySeedingApiResolver.ResolveAggregatePolicy(config, id, cfg, category, inCategory)
                         : (object?)CategorySeedingApiResolver.ResolveAggregate(config, id, cfg, category, inCategory)
                 };
-                if (extendedPolicy) row["avgSeedingTimeDays"] = seeding.Count > 0 ? seeding.Average(t => t.SeedingTime) / 86400.0 : 0.0;
-                else row["avgSeedingTime"] = inCategory.Count > 0 ? inCategory.Average(t => (double)t.SeedingTime) : 0.0;
+                if (extendedPolicy) row["avgSeedingTimeDays"] = AverageSeedingTime(seeding, 86400);
+                else row["avgSeedingTime"] = AverageSeedingTime(inCategory);
                 categories.Add(row);
             }
         }
         if (inspected == 0 && failure != null && snapshots == null) throw failure;
         return categories;
     }
+    internal static double AverageSeedingTime(IReadOnlyCollection<TorrentInfo> torrents, double unit = 1)
+        => torrents.Count == 0 ? 0 : torrents.Where(t => t.SeedingTime >= 0).Select(t => t.SeedingTime / unit).DefaultIfEmpty(-1).Average();
 }

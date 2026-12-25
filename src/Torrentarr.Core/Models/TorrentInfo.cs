@@ -69,12 +69,14 @@ public class TorrentInfo
 
     [JsonProperty("uploaded", NullValueHandling = NullValueHandling.Ignore)]
     public long Uploaded { get => ObservedUploaded ?? 0; set => ObservedUploaded = value; }
+    public bool ShouldSerializeUploaded() => ObservedUploaded.HasValue;
 
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public long? ObservedUploaded { get; private set; }
 
     [JsonProperty("downloaded")]
     public long Downloaded { get => ObservedDownloaded ?? 0; set => ObservedDownloaded = value; }
+    public bool ShouldSerializeDownloaded() => ObservedDownloaded.HasValue;
 
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public long? ObservedDownloaded { get; private set; }
@@ -116,6 +118,7 @@ public class TorrentInfo
 
     [JsonProperty("availability", NullValueHandling = NullValueHandling.Ignore)]
     public double Availability { get => ReportedAvailability ?? 0; set => ReportedAvailability = value; }
+    public bool ShouldSerializeAvailability() => ReportedAvailability.HasValue;
 
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public double? ReportedAvailability { get; private set; }
@@ -141,12 +144,14 @@ public class TorrentInfo
 
     [JsonProperty("num_complete", NullValueHandling = NullValueHandling.Ignore)]
     public int CompletePeers { get => ObservedSeeders ?? 0; set => ObservedSeeders = value; }
+    public bool ShouldSerializeCompletePeers() => ObservedSeeders.HasValue;
 
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public int? ObservedSeeders { get; private set; }
 
     [JsonProperty("dlspeed", NullValueHandling = NullValueHandling.Ignore)]
     public long DownloadSpeed { get => ReportedDownloadSpeed ?? 0; set => ReportedDownloadSpeed = value; }
+    public bool ShouldSerializeDownloadSpeed() => ReportedDownloadSpeed.HasValue;
 
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public long? ReportedDownloadSpeed { get; private set; }
@@ -167,17 +172,22 @@ public class TorrentInfo
     public int? ObservedConnectedLeechers { get; private set; }
     [JsonProperty("num_incomplete")]
     public int IncompletePeers { get; set; }
-    [JsonProperty("total_size")]
-    public long TotalSize { get; set; }
+    [JsonProperty("total_size", NullValueHandling = NullValueHandling.Ignore)]
+    public long TotalSize { get => ObservedTotalSize ?? 0; set => ObservedTotalSize = value; }
+    public bool ShouldSerializeTotalSize() => ObservedTotalSize.HasValue;
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public long? ObservedTotalSize { get; private set; }
     [JsonProperty("time_active")]
     public long TimeActive { get; set; }
     [JsonProperty("ratio_limit", NullValueHandling = NullValueHandling.Ignore)]
     public double RatioLimit { get => ReportedRatioLimit ?? 0; set => ReportedRatioLimit = value; }
+    public bool ShouldSerializeRatioLimit() => ReportedRatioLimit.HasValue;
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public double? ReportedRatioLimit { get; private set; }
 
     [JsonProperty("seeding_time_limit", NullValueHandling = NullValueHandling.Ignore)]
     public long SeedingTimeLimit { get => ReportedSeedingTimeLimit ?? 0; set => ReportedSeedingTimeLimit = value; }
+    public bool ShouldSerializeSeedingTimeLimit() => ReportedSeedingTimeLimit.HasValue;
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public long? ReportedSeedingTimeLimit { get; private set; }
 

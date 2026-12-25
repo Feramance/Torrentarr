@@ -900,7 +900,7 @@ public partial class ArrImportService
 
         var inventory = await client.GetTorrentFilesAsync(expected.Hash, ct);
         // File inventory is keyed only by hash. Verify the same torrent still owns it.
-        if (inventory.Count is 0 or > 10000 || !IsExpected(await client.GetTorrentAsync(expected.Hash, ct)))
+        if (inventory.Count > 10000 || !TorrentInventoryService.HasUsableFiles(expected, inventory) || !IsExpected(await client.GetTorrentAsync(expected.Hash, ct)))
             return ImportPayloadProof.Unavailable;
         var save = current!.SavePath.TrimEnd('/', '\\');
         var root = ClientPathKey(current!.ContentPath);
@@ -919,7 +919,7 @@ public partial class ArrImportService
         var planned = receipt.Files.Select(file => file.OwnedPath).ToHashSet(StringComparer.Ordinal);
         var added = new List<string>();
         SharedFileFilterService.View? filters = null;
-        HashSet<(int Index, string Name)>? heldPriorities = null;
+        List<SharedFileFilterPriorities.Entry>? heldPriorities = null;
         foreach (var (path, (_, file)) in ownedFiles)
         {
             ct.ThrowIfCancellationRequested();
@@ -929,8 +929,8 @@ public partial class ArrImportService
             if (file.Priority <= 0)
             {
                 heldPriorities ??= SharedFileFilterPriorities.Read(db, expected).Entries
-                    .Where(entry => entry.Priority > 0).Select(entry => (entry.Index, entry.Name)).ToHashSet();
-                if (!heldPriorities.Contains((file.Index, file.Name))) continue;
+                    .Where(entry => entry.Priority > 0).ToList();
+                if (!heldPriorities.Any(entry => entry.Matches(file))) continue;
             }
             if (arr.Torrent.SharedFileFilters.Count > 0)
             {
@@ -1074,6 +1074,8 @@ public partial class ArrImportService
         using var configuration = config.BeginOperation();
         try
         {
+            if (ImportRescueReceipt.BlocksRemoval(db, torrent, TorrentRemovalIntent.OrdinaryRetirement,
+                allowUnconfirmedImport: true, configuredQueueRejection: configuredQueueRejection)) return false;
             var key = ImportPlanReceipt.Key(torrent);
             var saved = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data);
             var json = await saved.SingleOrDefaultAsync(ct);

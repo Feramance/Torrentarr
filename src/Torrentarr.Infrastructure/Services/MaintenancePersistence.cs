@@ -148,7 +148,17 @@ internal static class MaintenancePersistence
 internal sealed record TrackerIssueObservation(string Key, TorrentAutomationIssue? Issue, DateTimeOffset ObservedAt);
 
 internal sealed class ScanCursor { public string Position { get; set; } = ""; }
-internal sealed class TagOwnership { public bool Owned { get; set; } public long AddedOn { get; set; } }
+internal sealed class TagOwnership
+{
+    public bool Owned { get; set; }
+    public long AddedOn { get; set; }
+    public string? EndpointBinding { get; set; }
+    public string? Tag { get; set; }
+
+    internal bool Matches(long addedOn, string? endpointBinding, string tag) => Owned && addedOn > 0
+        && AddedOn == addedOn && EndpointBinding == endpointBinding
+        && (Tag == tag || Tag == null && endpointBinding == null);
+}
 
 internal sealed class PauseOwnership
 {

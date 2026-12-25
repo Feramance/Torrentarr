@@ -12,6 +12,25 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public class QbitOverviewBuilderTests
 {
     [Theory]
+    [InlineData(60, 60)]
+    [InlineData(-1, -1)]
+    public async Task OverviewAndCategorySummariesExcludeUnknownNativeSeedTime(long otherTime, double expected)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Host = "fixture", ManagedCategories = ["movies"] };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Hash = "unknown", Category = "movies", SeedingTime = -1, State = "uploading" },
+                new() { Hash = "known", Category = "movies", SeedingTime = otherTime, State = "uploading" }]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        var overview = JObject.FromObject(await QbitOverviewBuilder.BuildAsync(config, registry.Object, null));
+        overview["categories"]!.Single()["avgSeedingTime"]!.Value<double>().Should().Be(expected);
+        var rows = JArray.FromObject(await TorrentClientApiBuilder.CategoriesAsync(config, registry.Object));
+        rows.Single()["avgSeedingTime"]!.Value<double>().Should().Be(expected);
+    }
+
+    [Theory]
     [InlineData(true, false, 2)]
     [InlineData(false, true, 1)]
     [InlineData(null, true, 2)]

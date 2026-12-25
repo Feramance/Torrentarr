@@ -129,14 +129,12 @@ public partial class ReadarrClient : IArrActivityClient
         AddApiKeyHeader(request);
         request.AddQueryParameter("page", page.ToString());
         request.AddQueryParameter("pageSize", pageSize.ToString());
+        request.AddQueryParameter("includeUnknownAuthorItems", "true");
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/queue");
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new ReadarrQueueResponse();
-
-        return JsonConvert.DeserializeObject<ReadarrQueueResponse>(response.Content) ?? new ReadarrQueueResponse();
+        return ArrQueuePaging.ReadPage<ReadarrQueueResponse>(response.Content, page);
     }
 
     public Task<List<ReadarrQueueItem>> GetAllQueueAsync(CancellationToken ct = default)

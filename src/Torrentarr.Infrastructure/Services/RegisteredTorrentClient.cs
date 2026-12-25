@@ -99,23 +99,29 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
         .Where(tag => !TorrentInfo.IsReservedAutomationTag(tag))
         .Select(tag => canonicalize ? TorrentTags.Canonical(tag) : tag).Distinct(StringComparer.Ordinal).ToList();
 
-    private Task<bool> UpdateAssignmentsAsync(List<string> hashes, List<string> tags, bool adding, CancellationToken ct)
+    internal Task<bool> UpdateVerifiedTagAsync(string hash, string tag, bool adding, Func<Task<bool>> canDispatch,
+        CancellationToken ct, bool exactRemoval = false)
+        => UpdateAssignmentsAsync([hash], [tag], adding, ct, canDispatch, exactRemoval);
+
+    private Task<bool> UpdateAssignmentsAsync(List<string> hashes, List<string> tags, bool adding, CancellationToken ct,
+        Func<Task<bool>>? canDispatch = null, bool exactRemoval = false)
     {
         var allowed = Allowed(tags, adding);
         if (allowed.Count == 0) return Task.FromResult(true);
         return UseAsync(async () =>
         {
             if (scopes == null)
-                return adding ? await client.AddTagsAsync(hashes, allowed, ct) : await client.RemoveTagsAsync(hashes, allowed, ct);
+                return (canDispatch == null || await canDispatch())
+                    && (adding ? await client.AddTagsAsync(hashes, allowed, ct) : await client.RemoveTagsAsync(hashes, allowed, ct));
             await using var scope = scopes.CreateAsyncScope();
             return await TagAssignmentCommands.ApplyAsync(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
-                _tagScope, client, hashes, allowed, adding, ct);
+                _tagScope, client, hashes, allowed, adding, ct, canDispatch, exactRemoval);
         });
     }
 
     internal Task<TagMigrationResult> MigrateTagsAsync(string id, IReadOnlySet<string> confirmedTags,
         TorrentarrDbContext db, Action confirmTarget, CancellationToken ct)
-        => UseAsync(() => TorrentTagMigration.ApplyAsync(id, client, confirmedTags, db, ct, confirmTarget, _tagScope));
+        => UseAsync(() => TorrentTagMigration.ApplyAsync(id, client, confirmedTags, db, ct, confirmTarget, _tagScope, EndpointBinding));
 
     public Task<List<string>> GetTagsAsync(CancellationToken ct = default) => UseAsync(() => client.GetTagsAsync(ct));
     public Task<List<TorrentTracker>> GetTorrentTrackersAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.GetTorrentTrackersAsync(hash, ct));
@@ -139,7 +145,6 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
     public Task<TorrentTransferRecord?> GetTransferInfoAsync(CancellationToken ct = default) => UseAsync(() => client.GetTransferInfoAsync(ct));
     public Task<NativeShareLimits?> GetGlobalShareLimitsAsync(CancellationToken ct = default) => UseAsync(() => client.GetGlobalShareLimitsAsync(ct));
     public Task<bool?> GetAlternateSpeedLimitsStateAsync(CancellationToken ct = default) => UseAsync(() => client.GetAlternateSpeedLimitsStateAsync(ct));
-    public Task<TorrentClientSnapshot?> GetMainDataAsync(long? revision = null, CancellationToken ct = default) => UseAsync(() => client.GetMainDataAsync(revision, ct));
     public Task<IReadOnlyDictionary<string, byte[]>> ExportResumeDataAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.ExportResumeDataAsync(hash, ct));
 }
 

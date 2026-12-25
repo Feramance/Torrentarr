@@ -154,6 +154,18 @@ describe("torrent overview parity", () => {
     expect(screen.getAllByText("private").length).toBe(2);
     expect(screen.getByText(/Average ratio 2.00/)).toBeInTheDocument();
   });
+  it("shows unknown average seed time for legacy inventory without native evidence", async () => {
+    vi.mocked(api.getQbitOverview).mockResolvedValue({
+      ready: true,
+      instances: ["qBit-home"],
+      categories: [{ ...category(), avgSeedingTime: -1, torrents: [] }],
+    });
+    view();
+    fireEvent.click(await screen.findByRole("button", { name: /movies.*Arr/ }));
+    expect(
+      await screen.findByText(/Average seed time Unknown/),
+    ).toBeInTheDocument();
+  });
   it("loads category pages only when expanded and keeps full totals", async () => {
     vi.mocked(api.getQbitOverview).mockResolvedValue({
       ready: true,

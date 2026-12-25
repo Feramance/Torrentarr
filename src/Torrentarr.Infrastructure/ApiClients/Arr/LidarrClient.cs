@@ -187,14 +187,12 @@ public partial class LidarrClient : IArrActivityClient
 
         request.AddQueryParameter("page", page.ToString());
         request.AddQueryParameter("pageSize", pageSize.ToString());
+        request.AddQueryParameter("includeUnknownArtistItems", "true");
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/queue");
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new LidarrQueueResponse();
-
-        return JsonConvert.DeserializeObject<LidarrQueueResponse>(response.Content) ?? new LidarrQueueResponse();
+        return ArrQueuePaging.ReadPage<LidarrQueueResponse>(response.Content, page);
     }
 
     /// <summary>

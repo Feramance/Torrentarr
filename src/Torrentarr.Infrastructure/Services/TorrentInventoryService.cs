@@ -15,9 +15,11 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
             .ToDictionary(id => id, _ => InventoryRequirements.All, StringComparer.OrdinalIgnoreCase), ct);
     public async Task<TorrentInventory> CollectAsync(IReadOnlyDictionary<string, InventoryRequirements> requirements, CancellationToken ct = default, string? candidateHash = null)
     {
+        using var configuration = config.BeginOperation();
         var ownership = requirements.Values.Any(r => r.HasFlag(InventoryRequirements.GlobalOwnership));
         var result = new TorrentInventory { OwnershipRequested = ownership && candidateHash == null };
         var configured = config.GetAllTorrentClients();
+        var ownershipVerifications = new List<Func<Task>>();
         if (ownership)
         {
             foreach (var (id, cfg) in configured.Where(p => HasEndpoint(p.Value)))
@@ -65,6 +67,7 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                     for (var index = 0; index < batch.Length; index++)
                         await InspectTorrentAsync(batch[index], requests[index]);
                 }
+                ownershipVerifications.Add(VerifyOwnershipSnapshotAsync);
             }
             else
             {
@@ -99,9 +102,9 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 }
 
                 result.Torrents.Add(item);
-                if (required.HasFlag(InventoryRequirements.Properties) && !torrent.IsPrivate.HasValue)
+                if (required.HasFlag(InventoryRequirements.Properties) && (!torrent.IsPrivate.HasValue || torrent.SeedingTime < 0))
                 {
-                    try { torrent.IsPrivate = (await client.GetTorrentPropertiesAsync(torrent.Hash, ct))?.IsPrivate; }
+                    try { await TrackerObservation.RefreshPropertiesAsync(client, torrent, ct, readPrivacy: true, readSeedingTime: true); }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     { Issue("properties-failed", "Torrent privacy inspection failed.", torrent, blocksOwnership: false); }
                 }
@@ -112,10 +115,22 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                     {
                         try
                         {
+                            if (candidateHash != null && files != null)
+                            {
+                                var (absent, changed) = await RecheckAsync(torrent);
+                                if (absent)
+                                {
+                                    result.Torrents.Remove(item);
+                                    return;
+                                }
+                                if (changed) files = null;
+                            }
                             if (files == null) throw new IOException("Torrent file enumeration failed.");
-                            item.FilesComplete = files.Count > 0 || torrent.Size == 0;
+                            item.FilesComplete = HasUsableFiles(torrent, files);
                             item.RecycleFilesComplete = item.LocalFilesComplete = local && item.FilesComplete;
-                            if (!item.FilesComplete) Issue("empty-file-list", "File ownership is unavailable for a nonempty torrent.", torrent);
+                            if (!item.FilesComplete)
+                                Issue(files.Count == 0 ? "empty-file-list" : "file-list-failed",
+                                    "The file list cannot establish complete ownership.", torrent);
                             foreach (var file in files)
                             {
                                 // Adapter names are relative to SavePath, including the top directory for multi-file torrents.
@@ -162,6 +177,40 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 }
             }
 
+            async Task VerifyOwnershipSnapshotAsync()
+            {
+                var inspected = result.Torrents.Where(item => item.Torrent.ClientInstanceId.Equals(id, StringComparison.OrdinalIgnoreCase)).ToArray();
+                try
+                {
+                    // One final full inventory per client fences the batched per-hash reads without N+1 target requests.
+                    var current = await client.GetTorrentsAsync(cancellationToken: ct);
+                    if (!ReferenceEquals(registry.GetClient(id), client) || !config.IsOperationCurrent())
+                        throw new IOException("Torrent client changed during ownership inspection.");
+                    var byHash = current.ToLookup(torrent => torrent.Hash, StringComparer.OrdinalIgnoreCase);
+                    var changed = current.Count != inspected.Length;
+                    foreach (var item in inspected)
+                    {
+                        var matches = byHash[item.Torrent.Hash].ToArray();
+                        if (matches.Length == 1 && SameOwner(item.Torrent, matches[0])) continue;
+                        changed = true;
+                        MarkIncomplete(item);
+                    }
+                    if (changed) Issue("file-list-failed", "Torrent ownership changed during file enumeration; inspect again.");
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    foreach (var item in inspected) MarkIncomplete(item);
+                    Issue("file-list-failed", "The current torrent ownership inventory could not be verified.");
+                }
+            }
+
+            static void MarkIncomplete(TorrentInventoryItem item)
+            {
+                item.FilesComplete = false;
+                item.LocalFilesComplete = false;
+                item.RecycleFilesComplete = false;
+            }
+
             async Task<(List<TorrentFileRecord>? Files, bool Missing)> FetchFilesAsync(TorrentInfo torrent)
             {
                 try { return (await client.GetTorrentFilesAsync(torrent.Hash, ct), false); }
@@ -174,8 +223,8 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 {
                     var current = await client.GetTorrentAsync(torrent.Hash, ct);
                     ct.ThrowIfCancellationRequested();
-                    return current == null ? (true, false) : (false, current.AddedOn != torrent.AddedOn
-                        || current.SavePath != torrent.SavePath || current.ContentPath != torrent.ContentPath);
+                    if (!ReferenceEquals(registry.GetClient(id), client) || !config.IsOperationCurrent()) return (false, true);
+                    return current == null ? (true, false) : (false, !SameOwner(torrent, current));
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException) { return (false, true); }
             }
@@ -193,6 +242,8 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                     torrent != null || clientPath != null || localPath != null ? new(torrent?.Hash, torrent?.Name, clientPath, localPath) : null, file);
             }
         }
+        foreach (var verify in ownershipVerifications)
+            await verify();
         foreach (var item in result.Torrents)
         {
             var qbit = configured[item.Torrent.ClientInstanceId].Type.Equals("qbittorrent", StringComparison.OrdinalIgnoreCase);
@@ -216,6 +267,27 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
         result.Warnings.AddRange(result.Diagnostics.Select(d => $"[{d.ClientInstanceId}] {d.Message} ({d.AffectedFiles} files, {d.AffectedTorrents} torrents)"));
         return result;
     }
+    private static bool SameOwner(TorrentInfo expected, TorrentInfo current) =>
+        expected.AddedOn > 0 && current.AddedOn == expected.AddedOn
+        && current.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
+        && current.EndpointBinding == expected.EndpointBinding
+        && current.SavePath == expected.SavePath && current.ContentPath == expected.ContentPath;
+
+    internal static bool HasUsableFiles(TorrentInfo torrent, IReadOnlyList<TorrentFileRecord> files)
+    {
+        if (files.Count == 0 || files.Any(file => string.IsNullOrWhiteSpace(file.Name) || file.Index < 0 || file.Priority < 0 || file.Size < 0)
+            || files.Select(file => file.Index).Distinct().Count() != files.Count) return false;
+        if (torrent.ObservedTotalSize is not { } remaining) return true;
+        if (remaining < 0) return false;
+        // qBittorrent's total size can include invisible padding files; a smaller sum is not proof of truncation.
+        foreach (var file in files)
+        {
+            if (file.Size > remaining) return false;
+            remaining -= file.Size;
+        }
+        return true;
+    }
+
     internal static bool IsMappingBlocker(string code) =>
         code is "missing-mapping" or "unmatched-prefix" or "invalid-mapping" or "inaccessible-local-root";
 

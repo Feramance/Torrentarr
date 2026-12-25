@@ -46,6 +46,60 @@ public class TorrentTagMigrationTests
     }
 
     [Fact]
+    public async Task MigrationDoesNotClaimPreexistingCanonicalTag()
+    {
+        await using var db = CreateDatabase();
+        var client = CreateClient(out _, out var assignments, out _);
+        assignments[Hash].Add(Destination); // Explicitly assigned by the user.
+        MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", Hash, "tag:" + Custom.ToUpperInvariant()),
+            new TagOwnership { Owned = true, AddedOn = 123 });
+        Assert.Null((await Run(client, db)).Error);
+        Assert.Contains(Destination, assignments[Hash]);
+        Assert.DoesNotContain(Custom, assignments[Hash]);
+        Assert.False(MaintenancePersistence.Read<TagOwnership>(db,
+            MaintenancePersistence.Key("client", Hash, "tag:" + Destination.ToUpperInvariant())).Owned);
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("previous-endpoint", false)]
+    [InlineData("current-endpoint", true)]
+    public async Task MigrationTransfersOnlyExactEndpointOwnership(string? previousEndpoint, bool expected)
+    {
+        await using var db = CreateDatabase();
+        var client = CreateClient(out _, out var assignments, out _);
+        var previousKey = MaintenancePersistence.Key("client", Hash, "tag:" + Custom.ToUpperInvariant());
+        MaintenancePersistence.Write(db, previousKey,
+            new TagOwnership { Owned = true, AddedOn = 123, EndpointBinding = previousEndpoint, Tag = Custom });
+        var result = await TorrentTagMigration.ApplyAsync("client", client.Object,
+            new HashSet<string> { Ignore, Custom, Unused }, db, default, endpointBinding: "current-endpoint");
+
+        Assert.Null(result.Error);
+        Assert.Contains(Destination, assignments[Hash]);
+        Assert.Equal(expected, MaintenancePersistence.Read<TagOwnership>(db,
+            MaintenancePersistence.Key("client", Hash, "tag:" + Destination.ToUpperInvariant())).Owned);
+        Assert.Equal(!expected, MaintenancePersistence.Read<TagOwnership>(db, previousKey).Owned);
+    }
+
+    [Fact]
+    public async Task MigrationKeepsLegacyAssignmentWhenTorrentReaddedAfterCopy()
+    {
+        await using var db = CreateDatabase();
+        var client = CreateClient(out _, out var assignments, out var calls);
+        client.Setup(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((string hash, CancellationToken _) => new TorrentInfo
+            {
+                Hash = hash,
+                Tags = string.Join(", ", assignments[hash]),
+                AddedOn = hash == Hash && calls.Contains("add") ? 124 : 123
+            });
+        var result = await Run(client, db);
+        Assert.NotNull(result.Error);
+        Assert.Contains(Ignore, assignments[Hash]);
+        Assert.Contains(Custom, assignments[Hash]);
+    }
+
+    [Fact]
     public async Task RetryAfterUnconfirmedRemovalReusesVerifiedAssignments()
     {
         await using var db = CreateDatabase();

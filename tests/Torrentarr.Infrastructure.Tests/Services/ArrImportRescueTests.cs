@@ -12,6 +12,7 @@ using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
+using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
@@ -37,6 +38,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     private readonly TorrentInfo _torrent;
     private readonly List<TorrentFileRecord> _files;
     private JArray _queue;
+    private JObject? _queueEnvelopeOverride;
     private JArray _preview;
     private JArray _history = [];
     private JArray _commandInventory = [new JObject { ["id"] = 100, ["name"] = "ManualImport", ["status"] = "completed" }];
@@ -469,6 +471,212 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         HasPendingReceipt(restartedDb).Should().BeFalse();
         _commands.Should().ContainSingle();
         _client.Verify(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    private RegisteredTorrentClient BindRescueEndpoint(int port, bool present = true)
+    {
+        var registered = new RegisteredTorrentClient(new RescueEndpointFixture(port,
+            () => present ? [CopyRescueTorrent()] : [], () => _files));
+        _registry.Setup(registry => registry.GetClient("fixture")).Returns(registered);
+        _registry.Setup(registry => registry.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["fixture"] = registered });
+        _torrent.EndpointBinding = registered.EndpointBinding;
+        return registered;
+    }
+
+    private TorrentInfo CopyRescueTorrent() => new()
+    {
+        Hash = _torrent.Hash,
+        AddedOn = _torrent.AddedOn,
+        ClientInstanceId = _torrent.ClientInstanceId,
+        Category = _torrent.Category,
+        ContentPath = _torrent.ContentPath,
+        SavePath = _torrent.SavePath,
+        CompletionOn = _torrent.CompletionOn,
+        Progress = _torrent.Progress,
+        AmountLeft = _torrent.AmountLeft,
+        State = _torrent.State,
+        Name = _torrent.Name,
+        Tags = _torrent.Tags
+    };
+
+    private sealed class RescueEndpointFixture(int port, Func<List<TorrentInfo>> inventory,
+        Func<List<TorrentFileRecord>> files)
+        : QBittorrentClient("127.0.0.1", port, "fixture", "fixture", instanceId: "fixture")
+    {
+        public override Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null,
+            CancellationToken cancellationToken = default) => Task.FromResult(inventory());
+        public override Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
+            => Task.FromResult(inventory().SingleOrDefault(item => item.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)));
+        public override Task<List<TorrentFile>> GetTorrentFilesAsync(string hash, CancellationToken ct = default) =>
+            Task.FromResult(files().Select(file => new TorrentFile
+            {
+                Index = file.Index,
+                Name = file.Name,
+                Size = file.Size,
+                Progress = file.Progress,
+                Priority = file.Priority
+            }).ToList());
+    }
+
+    private void PublishPositiveRescueHistory()
+    {
+        _queue = [];
+        _history = [new JObject { ["id"] = 99, ["movieId"] = 10, ["downloadId"] = _torrent.Hash,
+            ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O") }];
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConfirmedEarlierRescueCannotAuthorizeReplacementEndpoint(bool legacy)
+    {
+        using var original = legacy ? null : BindRescueEndpoint(10001);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
+        using var replacement = BindRescueEndpoint(10002);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().NotBe(ImportRescueOutcome.Confirmed);
+        _commands.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task StaleImportedLibraryFlagCannotAuthorizeReplacementAndCurrentPlanCanSupersedeHold()
+    {
+        using var original = BindRescueEndpoint(10001);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
+        _db.TorrentLibrary.Add(new()
+        {
+            Hash = _torrent.Hash,
+            QbitInstance = "fixture",
+            Category = "movies",
+            ArrInstance = "Radarr-Movies",
+            TorrentAddedOn = _torrent.AddedOn,
+            Imported = true
+        });
+        await _db.SaveChangesAsync();
+
+        using var replacement = BindRescueEndpoint(10002);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.PayloadChanged);
+        ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.OrdinaryRetirement).Should().BeTrue();
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, replacement, _config, _torrent, default))
+            .Should().BeFalse();
+
+        // A current-scope modern receipt supersedes the obsolete legacy hold, but its final payload proof must still pass.
+        var arr = _config.ArrInstances["Radarr-Movies"];
+        MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), new ImportPlanReceipt
+        {
+            Hash = _torrent.Hash,
+            Client = "fixture",
+            ClientEndpointBinding = _torrent.EndpointBinding,
+            Instance = "Radarr-Movies",
+            Server = ArrActivityTracking.ServerKey(arr),
+            Type = "radarr",
+            AddedOn = _torrent.AddedOn,
+            ContentPath = _torrent.ContentPath,
+            SavePath = _torrent.SavePath,
+            State = "confirmed",
+            Files =
+            [
+                new ImportPlanFile
+                {
+                    State = "confirmed",
+                    SubmittedAt = _clock.Now.ToUnixTimeSeconds(),
+                    MediaIds = [10],
+                    Source = "Movie/video.mkv",
+                    Path = "/downloads/Movie/video.mkv"
+                }
+            ]
+        });
+        ImportRescueReceipt.BlocksRemoval(_db, _torrent, TorrentRemovalIntent.OrdinaryRetirement).Should().BeFalse();
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, replacement, _config, _torrent, default))
+            .Should().BeFalse("the fixture modern receipt has no actual payload proof");
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task PendingRescueCannotBeSettledByReplacementEndpoint(bool legacy, bool missing)
+    {
+        using var original = legacy ? null : BindRescueEndpoint(10001);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        _db.TorrentLibrary.Add(new()
+        {
+            Hash = _torrent.Hash,
+            QbitInstance = "fixture",
+            Category = "movies",
+            ArrInstance = "Radarr-Movies",
+            TorrentAddedOn = _torrent.AddedOn,
+            ImportSubmittedAt = _clock.Now.ToUnixTimeSeconds()
+        });
+        await _db.SaveChangesAsync();
+        PublishPositiveRescueHistory();
+        using var replacement = BindRescueEndpoint(10002, present: !missing);
+        _clock.Now = _clock.Now.AddMinutes(16);
+        if (missing) await Service().ReconcileImportRescuesAsync("movies");
+        else (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        HasPendingReceipt(_db).Should().BeTrue();
+        (await _db.TorrentLibrary.AsNoTracking().SingleAsync()).Imported.Should().BeFalse();
+        _commands.Should().ContainSingle();
+    }
+
+    [Fact]
+    public async Task ConfirmedRescueStillRequiresCurrentRegisteredEndpointForOldSnapshot()
+    {
+        using var original = BindRescueEndpoint(10001);
+        var originalBinding = _torrent.EndpointBinding;
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
+        using var replacement = BindRescueEndpoint(10002);
+        _torrent.EndpointBinding = originalBinding;
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().NotBe(ImportRescueOutcome.Confirmed);
+    }
+
+    [Fact]
+    public async Task RescuePositiveHistoryRequiresObservedZeroRemainingOnFreshTorrent()
+    {
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        TorrentInfo WithoutRemainingBytes() => new()
+        {
+            Hash = _torrent.Hash,
+            ClientInstanceId = _torrent.ClientInstanceId,
+            AddedOn = _torrent.AddedOn,
+            Category = _torrent.Category,
+            SavePath = _torrent.SavePath,
+            ContentPath = _torrent.ContentPath,
+            Progress = 1,
+            State = _torrent.State
+        };
+        var current = WithoutRemainingBytes();
+        _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => [current]);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        HasPendingReceipt(_db).Should().BeTrue();
+        current.AmountLeft = 0;
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Confirmed);
+        current = WithoutRemainingBytes();
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MissingRescueQueueIdentityCannotEstablishClearance(bool malformedEnvelope)
+    {
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        PublishPositiveRescueHistory();
+        if (malformedEnvelope)
+            _queueEnvelopeOverride = new JObject { ["page"] = 1, ["pageSize"] = 1000 };
+        else _queue = [new JObject { ["id"] = 11, ["downloadId"] = JValue.CreateNull() }];
+        _clock.Now = _clock.Now.AddMinutes(16);
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        HasPendingReceipt(_db).Should().BeTrue();
+        _commands.Should().ContainSingle();
     }
 
     [Theory]
@@ -988,7 +1196,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                             _queue[0]!["downloadId"] = _torrent.Hash;
                             _preview[0]!["downloadId"] = _torrent.Hash;
                         }
-                        response = new JObject { ["page"] = 1, ["pageSize"] = 100, ["totalRecords"] = _queue.Count, ["records"] = _queue.DeepClone() }; break;
+                        response = _queueEnvelopeOverride ?? new JObject { ["page"] = 1, ["pageSize"] = 100, ["totalRecords"] = _queue.Count, ["records"] = _queue.DeepClone() }; break;
                     case "/api/v3/queue/7" when context.Request.HttpMethod == "DELETE":
                         _queueDeletes.Enqueue((context.Request.QueryString["removeFromClient"],
                             context.Request.QueryString["blocklist"], context.Request.QueryString["skipRedownload"]));

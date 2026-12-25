@@ -29,7 +29,7 @@ This report tracks user-facing paths vs qBitrr. Closed gaps from the follow-up p
 [full-parity-matrix.md](full-parity-matrix.md) maps the split `qBitrr/arss/` package plus:
 
 - `config_reload_policy.py` → `ConfigReloader`
-- `process_lifecycle.py` → `ArrWorkerManager` / `ProcessStateManager`
+- `process_lifecycle.py` → `WorkerProcessSupervisor` / `WorkerHeartbeat`
 - `quality_profile_helpers.py` → `QualityProfileSwitcherService`
 - `radarr_availability.py` → `MinimumAvailabilityCheck`
 - `qbit_seeding_config.py` → `SeedingLimitMerge`
@@ -98,37 +98,35 @@ Production path: `Torrentarr.Workers/Program.cs`; Host owns worker lifecycle thr
 
 ### Startup (once)
 
-1. Log search flags (`SearchMissing`, `DoUpgradeSearch`, `QualityUnmetSearch`, `CustomFormatUnmetSearch`).
-2. Mark search/torrent process states alive.
-3. `ProbeArrVersionAsync` (5s, non-blocking).
-4. If `UseTempForMissing && ForceResetTempProfiles` → `QualityProfileSwitcherService.ForceResetAllTempProfilesAsync`.
-5. `QBitCategoryEnsureService.EnsureCategoryOnAllInstancesAsync` + `SeedingService.EnsureAllTrackerTagsExistAsync`.
-6. If `FFprobeAutoUpdate`, `IMediaValidationService.UpdateFFprobeAsync` once.
+1. Start the Arr subprocess and publish worker heartbeat state.
+2. Connect configured torrent clients unless `SearchOnly`.
+3. Ensure categories and tracker tags unless `SearchOnly`.
+4. If temporary profiles are disabled or `ForceResetTempProfiles` is enabled → `QualityProfileSwitcherService.ForceResetAllTempProfilesAsync`.
 
-### Dual in-process loops
+### Independent loops within each Arr process
 
-Two tasks per Arr instance (joined with `Task.WhenAll`; still one `_workers` entry):
+Each Arr process runs torrent and search tasks plus a separate queue-depth poll, joined with `Task.WhenAll`:
 
 | Loop | Each iteration | Sleep |
 | --- | --- | --- |
-| **Torrent** | connectivity → `ProcessTorrentsAsync` if `!SearchOnly` → RSS / refresh timers | remainder of `LoopSleepTimer` |
-| **Search** | connectivity → `SyncAsync` + `MarkRequestsAsync` (if `SearchMissing`) + counts → `RunSearchAsync` if `ShouldRunSearch` | remainder of `LoopSleepTimer` (search execution still throttled by `SearchRequestsEvery`) |
+| **Torrent** | connectivity (unless `SearchOnly`) → RSS / refresh timers → due-client `ProcessTorrentsAsync` if `!SearchOnly` | next client scan or periodic command |
+| **Search** | connectivity (unless `SearchOnly`) → due catalog sync → request marking (if `SearchMissing`) → `ProcessSearchAsync` | next catalog or search dispatch deadline |
 
 | Step | Gate | Torrentarr | qBitrr |
 | --- | --- | --- | --- |
 | Connectivity | `PingURLS` fail | sleep `NoInternetSleepTimer`, skip that loop’s cycle | same idea |
 | Torrents | `!SearchOnly` | torrent task: `TorrentProcessor.ProcessTorrentsAsync` + import-path cleanup | separate torrent process |
-| Sync | always (search task) | `ArrSyncService.SyncAsync` + `MarkRequestsAsync` if `SearchMissing` + `UpdateCountsAsync` | `db_update` in search/torrent loops |
+| Sync | always (search task) | due `ArrSyncService.SyncAsync` + `MarkRequestsAsync` if `SearchMissing` | `db_update` in search/torrent loops |
 | RSS / refresh | timers | torrent task | same commands |
-| Search | `SearchMissing` and `!ProcessingOnly` and `SearchRequestsEvery` elapsed | search task: `RunSearchAsync` | separate search process, spawned when `search_missing` is true |
-| Backoff | error | per-loop `min(2×1.5^n, 30)` minutes | process restart limits |
-| Sleep | remainder of `LoopSleepTimer` | **two tasks** | two OS processes |
+| Search | any search mode enabled, `!ProcessingOnly`, and `SearchRequestsEvery` elapsed | search task: `ProcessSearchAsync` | separate search process, spawned when `search_missing` is true |
+| Backoff | error | per-loop 2, 5, 10, 20, and 30 minutes | process restart limits |
+| Sleep | due-client scans / catalog refresh and search dispatch timers | **independent tasks** | two OS processes |
 
-**Arch:** no `RestartLoopException` / pathos forks. Search is not blocked behind torrent processing. Sync stays on the search task at `LoopSleepTimer` so it is not deferred to `SearchRequestsEvery`. WAL + `SaveChangesWithRetryAsync` remain the lock equivalent.
+**Arch:** no `RestartLoopException` / pathos forks. Search is not blocked behind torrent processing. Catalog refresh stays on the search task at `LoopSleepTimer` so it is not deferred to `SearchRequestsEvery`. WAL + `SaveChangesWithRetryAsync` remain the lock equivalent.
 
-**Match:** `SearchMissing` is the master switch for the search loop, upgrade/CF search, and Ombi/Overseerr request marking (`ShouldRunSearch` / `MarkRequestsAsync` / `RunSearchAsync`).
+**Match:** `SearchMissing` gates missing searches and Ombi/Overseerr request marking; explicitly enabled upgrade, quality-unmet, and custom-format-unmet searches can run independently.
 
-Restart limits (`AutoRestartProcesses`, `MaxProcessRestarts`, `ProcessRestartWindow`, `ProcessRestartDelay`) apply per Arr instance. **Match** with qBitrr process-restart policy, implemented as task restart rather than OS-process restart.
+Restart limits (`AutoRestartProcesses`, `MaxProcessRestarts`, `ProcessRestartWindow`, `ProcessRestartDelay`) apply per Arr instance. **Match** with qBitrr process-restart policy, implemented by the Host supervisor restarting isolated OS worker processes.
 
 ---
 
@@ -136,7 +134,7 @@ Restart limits (`AutoRestartProcesses`, `MaxProcessRestarts`, `ProcessRestartWin
 
 ```mermaid
 flowchart TD
-  start[RunSearchAsync]
+  start[ProcessSearchAsync]
   start --> temp{UseTempForMissing and timeout}
   temp -->|yes| restore[RestoreTimedOutProfilesAsync]
   temp -->|no| mode
@@ -154,7 +152,7 @@ flowchart TD
   again -->|yes| reset[Reset Searched and Upgrade flags]
 ```
 
-Implementation: [`ArrWorkerManager.RunSearchAsync`](https://github.com/Feramance/Torrentarr/blob/master/src/Torrentarr.Infrastructure/Services/ArrWorkerManager.cs), [`ArrMediaService`](https://github.com/Feramance/Torrentarr/blob/master/src/Torrentarr.Infrastructure/Services/ArrMediaService.cs), [`SearchExecutor`](https://github.com/Feramance/Torrentarr/blob/master/src/Torrentarr.Infrastructure/Services/SearchExecutor.cs).
+Implementation: [`ArrWorkerService.ProcessSearchAsync`](https://github.com/Feramance/Torrentarr/blob/master/src/Torrentarr.Workers/Program.cs), [`ArrMediaService`](https://github.com/Feramance/Torrentarr/blob/master/src/Torrentarr.Infrastructure/Services/ArrMediaService.cs), [`SearchExecutor`](https://github.com/Feramance/Torrentarr/blob/master/src/Torrentarr.Infrastructure/Services/SearchExecutor.cs).
 
 ### Missing-media candidates (`GetSearchCandidatesAsync`)
 
@@ -330,7 +328,7 @@ After a successful `Downloaded*Scan` (`TriggerImportAsync`), if `Torrent.AutoDel
 
 ## 9. Architecture differences
 
-Closed in the follow-up pass (now **Match**): ffprobe post-import AutoDelete cleanup, `SearchMissing` master switch, explicit `loop_completed`, Lidarr `QualityMet`, removal of unused `IsQualityUpgradeAsync`, matrix/`arss/` + extra modules, feature/process docs.
+Closed in the follow-up pass (now **Match**): ffprobe post-import AutoDelete cleanup, `SearchMissing` gating, explicit `loop_completed`, Lidarr `QualityMet`, removal of unused `IsQualityUpgradeAsync`, matrix/`arss/` + extra modules, feature/process docs.
 
 Remaining:
 

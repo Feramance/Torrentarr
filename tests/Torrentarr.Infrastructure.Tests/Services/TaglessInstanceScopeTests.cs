@@ -131,6 +131,7 @@ public sealed class TaglessInstanceScopeTests
             Hash = hash,
             Category = "radarr",
             Progress = primaryComplete ? 1.0 : 0.5,
+            AmountLeft = primaryComplete ? 0 : 100,
             State = primaryComplete ? "stalledUP" : "stalledDL",
             AddedOn = knownAddition ? addedOn : 0,
             CompletionOn = primaryComplete ? completionOn : 0
@@ -140,6 +141,7 @@ public sealed class TaglessInstanceScopeTests
             Hash = hash,
             Category = "radarr",
             Progress = 1.0,
+            AmountLeft = 0,
             State = "stalledUP",
             AddedOn = addedOn,
             CompletionOn = completionOn

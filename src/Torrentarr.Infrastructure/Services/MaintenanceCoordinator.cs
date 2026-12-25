@@ -835,14 +835,15 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                             }, linked.Token, action.TorrentHash);
                     }
                     var staleReason = budgetReason ?? await RevalidateActionAsync(action, inventory, seeding, linked.Token, hardlinkScans);
+                    linked.Token.ThrowIfCancellationRequested();
+                    if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
+                        throw new OperationCanceledException("Maintenance configuration changed during validation.");
                     if (staleReason != null)
                     {
                         _logger.LogDebug("Maintenance action deferred: {ActionId}; reason={Reason}", action.Id, staleReason);
                         run.Skipped++; run.SkippedReasons.Add($"{action.TorrentName ?? action.Path}: {staleReason}");
                         continue;
                     }
-                    if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
-                        throw new OperationCanceledException("Maintenance configuration changed during validation.");
                     SafeDeletionResult result;
                     if (action.Kind == MaintenanceActionKind.DeleteExpiredRecycleItem)
                     {
@@ -860,7 +861,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     else
                     {
                         _logger.LogInformation("Maintenance action requested: {ActionId}; kind={Kind}; name={Name}", action.Id, action.Kind, action.TorrentName);
-                        result = await ApplyActionAsync(action, inventory, linked.Token);
+                        result = await ApplyActionAsync(action, inventory, linked.Token, once);
                     }
                     _logger.LogInformation("Maintenance action result: {ActionId}; accepted={Accepted}; deferred={Deferred}; contentPreserved={Preserved}; bytesMoved={BytesMoved}; error={Error}", action.Id, result.Success, result.Deferred, result.ContentPreserved, result.BytesMoved, result.Error ?? "none");
                     if (result.Deferred)
@@ -989,7 +990,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         return true;
     }
 
-    private async Task<SafeDeletionResult> ApplyActionAsync(MaintenanceAction action, TorrentInventory inventory, CancellationToken ct)
+    private async Task<SafeDeletionResult> ApplyActionAsync(MaintenanceAction action, TorrentInventory inventory, CancellationToken ct, bool once)
     {
         if (action.Kind == MaintenanceActionKind.RegisterRecycleEntry)
         {
@@ -1027,19 +1028,68 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     return new(false, true, 0, "Reserved tag cannot be changed by maintenance.");
                 var adding = action.Kind == MaintenanceActionKind.AddTag;
                 var tag = adding ? TorrentTags.Canonical(action.Arguments["tag"]) : action.Arguments["tag"];
-                if (adding && TorrentTags.Has(tagTorrent.Tags, tag))
-                    return new(false, true, 0, "The torrent already has the tag.");
-                if (!adding && !OwnsTag(action.ClientInstanceId, action.TorrentHash!, tag, tagTorrent.AddedOn))
-                    return new(false, true, 0, "Tag is not owned by Torrentarr.");
-                var success = adding ? await client.AddTagsAsync([action.TorrentHash!], [tag], ct)
-                    : await client.RemoveTagsAsync([action.TorrentHash!], [tag], ct);
-                if (success)
+                var deferred = false;
+                bool SameTagTarget(TorrentInfo current) => string.Equals(current.Hash, tagTorrent.Hash, StringComparison.OrdinalIgnoreCase)
+                    && current.AddedOn > 0 && current.AddedOn == tagTorrent.AddedOn
+                    && current.EndpointBinding == tagTorrent.EndpointBinding
+                    && (current.EndpointBinding == null || current.HasObservedTags);
+                async Task<bool> CanDispatchTagAsync()
+                {
+                    var current = await client.GetTorrentAsync(action.TorrentHash!, ct);
+                    var settings = _config.GetTorrentClient(action.ClientInstanceId);
+                    if (current == null || !SameTagTarget(current)
+                        || current.EndpointBinding != null && !current.HasObservedCategory
+                        || current.Category != tagTorrent.Category || current.Tags != tagTorrent.Tags
+                        || current.SavePath != tagTorrent.SavePath || current.ContentPath != tagTorrent.ContentPath
+                        || current.IsPrivate.HasValue && tagTorrent.IsPrivate.HasValue && current.IsPrivate != tagTorrent.IsPrivate
+                        || settings == null || settings.Disabled || !settings.Maintenance.Enabled
+                        || !MaintenanceRequirements.Enabled(action.Operation, settings.Maintenance)
+                        || !once && !CanRunAutomatically(action.ClientInstanceId, action.Operation)
+                        || !IsInScope(current, settings, operation: action.Operation)
+                        || !IsOperationScope(current, settings.Maintenance, action.Operation)
+                        || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                        || !ReferenceEquals(client, _registry.GetClient(action.ClientInstanceId))
+                        || (adding ? TorrentTags.Has(current.Tags, tag) : OwnedTag(action.ClientInstanceId, current, tag) == null))
+                    {
+                        deferred = true;
+                        return false;
+                    }
+                    // A positively absent assignment cannot retain its prior ownership if this request is later unverified.
+                    if (adding && OwnsTag(action.ClientInstanceId, current, tag)) RecordTagOwnership(false);
+                    return true;
+                }
+                var success = client is RegisteredTorrentClient registered
+                    ? await registered.UpdateVerifiedTagAsync(action.TorrentHash!, tag, adding, CanDispatchTagAsync, ct)
+                    : await CanDispatchTagAsync() && (adding ? await client.AddTagsAsync([action.TorrentHash!], [tag], ct)
+                        : await client.RemoveTagsAsync([action.TorrentHash!], [tag], ct));
+                if (deferred)
+                    return new(false, true, 0, "Torrent or tag ownership changed after review.", Deferred: true);
+                if (!success) return Result(false);
+
+                void RecordTagOwnership(bool owned)
                 {
                     using var tagScope = _scopes.CreateScope();
-                    MaintenancePersistence.Write(tagScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
-                        MaintenancePersistence.Key(action.ClientInstanceId, action.TorrentHash!, "tag:" + tag.ToUpperInvariant()), new TagOwnership { Owned = adding, AddedOn = tagTorrent.AddedOn });
+                    string[] tags = adding ? [tag] : TorrentTags.Split(tagTorrent.Tags).Where(value => TorrentTags.Equivalent(value, tag)).ToArray();
+                    foreach (var assigned in tags)
+                        MaintenancePersistence.Write(tagScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
+                            MaintenancePersistence.Key(action.ClientInstanceId, action.TorrentHash!, "tag:" + assigned.ToUpperInvariant()),
+                            new TagOwnership { Owned = owned, AddedOn = tagTorrent.AddedOn, EndpointBinding = tagTorrent.EndpointBinding, Tag = assigned });
                 }
-                return Result(success);
+                // Acknowledged removals retire ownership even when the response cannot be checked:
+                // a later manual reassignment must not inherit the previous claim.
+                if (!adding) RecordTagOwnership(false);
+                TorrentInfo? confirmed = null;
+                try { confirmed = await client.GetTorrentAsync(action.TorrentHash!, ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning("Unable to verify accepted maintenance tag request ({ErrorType}).", ex.GetType().Name);
+                }
+                if (confirmed == null || !SameTagTarget(confirmed)
+                    || !ReferenceEquals(client, _registry.GetClient(action.ClientInstanceId))
+                    || (adding ? !TorrentTags.Split(confirmed.Tags).Contains(tag, StringComparer.Ordinal) : TorrentTags.Has(confirmed.Tags, tag)))
+                    return new(false, true, 0, "Tag request was accepted but the assignment could not be verified.", Deferred: true);
+                if (adding) RecordTagOwnership(true);
+                return Result(true);
             case MaintenanceActionKind.Recheck:
                 {
                     using var recoveryScope = _scopes.CreateScope();
@@ -1060,7 +1110,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         && t.Torrent.Hash == action.TorrentHash).Torrent;
                     if (torrent == null || torrent.IsAutomationExcluded() || torrent.Tags != planned.Tags
                         || torrent.AutoManaged != planned.AutoManaged || !SeedingService.SameRemovalCandidate(planned, torrent)
-                        || torrent.State.Equals("moving", StringComparison.OrdinalIgnoreCase))
+                        || torrent.State.Equals("moving", StringComparison.OrdinalIgnoreCase)
+                        || action.Kind == MaintenanceActionKind.ParkTorrent && !MaintenanceRecovery.CanParkDownload(torrent))
                         return new(false, true, 0, "Torrent state changed after review.", Deferred: true);
                     torrent.ClientInstanceId = action.ClientInstanceId;
                     if (action.Kind == MaintenanceActionKind.SetCategory)
@@ -1127,6 +1178,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             var item = inventory.Torrents.FirstOrDefault(i => i.Torrent.ClientInstanceId.Equals(action.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
                 && i.Torrent.Hash.Equals(action.TorrentHash, StringComparison.OrdinalIgnoreCase));
             if (item == null || !IsInScope(item.Torrent, cfg, operation: action.Operation) || !IsOperationScope(item.Torrent, cfg.Maintenance, action.Operation)) return "Torrent no longer exists or is outside maintenance scope.";
+            if (action.Kind is MaintenanceActionKind.AddTag or MaintenanceActionKind.RemoveTag
+                && action.ReviewedTagTarget != (item.Torrent.AddedOn, item.Torrent.EndpointBinding))
+                return "Torrent identity changed after preview.";
             if (action.Kind is MaintenanceActionKind.SetCategory or MaintenanceActionKind.SetAutomaticManagement or MaintenanceActionKind.ParkTorrent
                 && !await seeding.HnrAllowsDeleteAsync(item.Torrent, "maintenance interruption or policy change", ct))
                 return "HnR obligations must clear before maintenance can interrupt activity or change category protection.";
@@ -1346,39 +1400,20 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 if (cfg.Maintenance.Hardlinks.RemoveClearedTag
                     && OwnedTag(id, item.Torrent, cfg.Maintenance.Hardlinks.Tag) is { } ownedTag)
                 {
-                    var remove = TagAction(id, item, ownedTag,
+                    actions.Add(TagAction(id, item, ownedTag,
                         rootInspection == null ? "Additional hardlinks found; remove Torrentarr-owned tag."
-                            : $"Library hardlink found; remove Torrentarr-owned tag. {rootInspection.Evidence}", null);
-                    actions.Add(new MaintenanceAction
-                    {
-                        Kind = MaintenanceActionKind.RemoveTag,
-                        ClientInstanceId = id,
-                        TorrentHash = item.Torrent.Hash,
-                        TorrentName = item.Torrent.Name,
-                        Reason = remove.Reason,
-                        Arguments = remove.Arguments,
-                        RequiredCapabilities = ["tags"]
-                    });
+                            : $"Library hardlink found; remove Torrentarr-owned tag. {rootInspection.Evidence}",
+                        client.Capabilities.Tags ? null : "Client does not support tags.", removing: true));
                 }
                 continue;
             }
             if (TorrentTags.Has(item.Torrent.Tags, cfg.Maintenance.Hardlinks.Tag)) continue;
-            actions.Add(new MaintenanceAction
-            {
-                Kind = MaintenanceActionKind.AddTag,
-                ClientInstanceId = id,
-                TorrentHash = item.Torrent.Hash,
-                TorrentName = item.Torrent.Name,
-                Path = largest?.LocalPath,
-                Reason = rootInspection != null
+            actions.Add(TagAction(id, item, cfg.Maintenance.Hardlinks.Tag,
+                rootInspection != null
                     ? $"{(links == null ? "Library coverage is unknown." : "Largest torrent file has no hardlink in the configured library roots.")} {rootInspection.Evidence}"
                     : links == null ? "Hardlink count could not be determined." : "Largest torrent file has no additional hardlinks.",
-                Arguments = new() { ["tag"] = cfg.Maintenance.Hardlinks.Tag },
-                RequiredCapabilities = ["tags"],
-                BlockedReason = !client.Capabilities.Tags ? "Client does not support tags."
-                    : links == null ? "Hardlink inspection failed."
-                    : null
-            });
+                !client.Capabilities.Tags ? "Client does not support tags."
+                    : links == null ? "Hardlink inspection failed." : null, path: largest?.LocalPath));
         }
         return actions;
     }
@@ -1563,17 +1598,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             foreach (var item in items.Where(i => MaintenanceRecovery.HealthyTracker(i.Trackers)))
             {
                 if (OwnedTag(id, item.Torrent, tag) is not { } ownedTag) continue;
-                yield return new MaintenanceAction
-                {
-                    Kind = MaintenanceActionKind.RemoveTag,
-                    ClientInstanceId = id,
-                    TorrentHash = item.Torrent.Hash,
-                    TorrentName = item.Torrent.Name,
-                    Arguments = new() { ["tag"] = ownedTag },
-                    Reason = "Tracker recovered; remove Torrentarr-owned issue tag.",
-                    RequiredCapabilities = ["tags"],
-                    BlockedReason = client.Capabilities.Tags ? null : "Client does not support tags."
-                };
+                yield return TagAction(id, item, ownedTag, "Tracker recovered; remove Torrentarr-owned issue tag.",
+                    client.Capabilities.Tags ? null : "Client does not support tags.", removing: true);
             }
     }
 
@@ -1591,17 +1617,20 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         return hasError;
     }
 
-    private static MaintenanceAction TagAction(string id, TorrentInventoryItem item, string tag, string reason, string? blocked) => new()
-    {
-        Kind = MaintenanceActionKind.AddTag,
-        ClientInstanceId = id,
-        TorrentHash = item.Torrent.Hash,
-        TorrentName = item.Torrent.Name,
-        Reason = reason,
-        Arguments = new() { ["tag"] = tag },
-        RequiredCapabilities = ["tags"],
-        BlockedReason = blocked
-    };
+    private static MaintenanceAction TagAction(string id, TorrentInventoryItem item, string tag, string reason, string? blocked,
+        bool removing = false, string? path = null) => new()
+        {
+            Kind = removing ? MaintenanceActionKind.RemoveTag : MaintenanceActionKind.AddTag,
+            ReviewedTagTarget = (item.Torrent.AddedOn, item.Torrent.EndpointBinding),
+            Path = path,
+            ClientInstanceId = id,
+            TorrentHash = item.Torrent.Hash,
+            TorrentName = item.Torrent.Name,
+            Reason = reason,
+            Arguments = new() { ["tag"] = tag },
+            RequiredCapabilities = ["tags"],
+            BlockedReason = blocked
+        };
 
     private static IEnumerable<MaintenanceAction> PlanRepair(
         string id, TorrentClientInstanceConfig cfg, ITorrentClient client, IEnumerable<TorrentInventoryItem> items)
@@ -1621,12 +1650,12 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             };
     }
 
-    private bool OwnsTag(string id, string hash, string tag, long addedOn)
+    private bool OwnsTag(string id, TorrentInfo torrent, string tag)
     {
         using var scope = _scopes.CreateScope();
         var ownership = MaintenancePersistence.Read<TagOwnership>(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
-            MaintenancePersistence.Key(id, hash, "tag:" + tag.ToUpperInvariant()));
-        return ownership.Owned && ownership.AddedOn == addedOn;
+            MaintenancePersistence.Key(id, torrent.Hash, "tag:" + tag.ToUpperInvariant()));
+        return ownership.Matches(torrent.AddedOn, torrent.EndpointBinding, tag);
     }
 
     internal static bool IsOperationScope(TorrentInfo torrent, MaintenanceConfig cfg, MaintenanceOperation operation)
@@ -1668,9 +1697,12 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             || fullCandidate.StartsWith(fullPrefix + "/", StringComparison.OrdinalIgnoreCase);
     }
 
-    private string? OwnedTag(string id, TorrentInfo torrent, string tag) =>
-        TorrentTags.Split(torrent.Tags).FirstOrDefault(candidate =>
-            TorrentTags.Equivalent(candidate, tag) && OwnsTag(id, torrent.Hash, candidate, torrent.AddedOn));
+    private string? OwnedTag(string id, TorrentInfo torrent, string tag)
+    {
+        // Registered removals include the logical tag's aliases. Never remove a manual alias.
+        var candidates = TorrentTags.Split(torrent.Tags).Where(candidate => TorrentTags.Equivalent(candidate, tag)).ToArray();
+        return candidates.All(candidate => OwnsTag(id, torrent, candidate)) ? candidates.FirstOrDefault() : null;
+    }
 
     private string Fingerprint()
     {

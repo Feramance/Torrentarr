@@ -215,10 +215,7 @@ public partial class SonarrClient : IArrActivityClient
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, $"GET /{request.Resource}");
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new SonarrQueueResponse();
-
-        var queue = JsonConvert.DeserializeObject<SonarrQueueResponse>(response.Content) ?? new SonarrQueueResponse();
+        var queue = ArrQueuePaging.ReadPage<SonarrQueueResponse>(response.Content, page);
         foreach (var item in queue.Records) item.NormalizeEpisodeIds();
         return queue;
     }

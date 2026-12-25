@@ -107,7 +107,7 @@ internal static class TorrentStateCommands
                 AND CASE WHEN json_valid(Data) THEN json_extract(Data, '$.Stage') END IN ('dispatching', 'uncertain', 'awaiting-observation', 'preparing-pause', 'rejected-marker-rollback', 'superseded-marker-rollback', 'not-dispatched-marker-rollback')
             """).Any();
 
-    internal static bool StorageDownloadCompleted(TorrentInfo torrent) => torrent.Progress >= 1 && torrent.AmountLeft == 0
+    internal static bool StorageDownloadCompleted(TorrentInfo torrent) => torrent.Progress >= 1 && torrent.ObservedAmountLeft == 0
         && TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State)
         && !torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase);
 

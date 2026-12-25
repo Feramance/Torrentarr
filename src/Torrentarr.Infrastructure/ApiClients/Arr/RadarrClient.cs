@@ -207,14 +207,12 @@ public partial class RadarrClient : IArrActivityClient
 
         request.AddQueryParameter("page", page.ToString());
         request.AddQueryParameter("pageSize", pageSize.ToString());
+        request.AddQueryParameter("includeUnknownMovieItems", "true");
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v3/queue");
 
-        if (string.IsNullOrEmpty(response.Content))
-            return new QueueResponse();
-
-        return JsonConvert.DeserializeObject<QueueResponse>(response.Content) ?? new QueueResponse();
+        return ArrQueuePaging.ReadPage<QueueResponse>(response.Content, page);
     }
 
     /// <summary>

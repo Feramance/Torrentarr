@@ -32,7 +32,7 @@ public static class HttpRetryHelper
         RestClient client,
         RestRequest request,
         CancellationToken ct = default) =>
-        await ExecuteAsync(client, request, QBitPipeline, "qBittorrent", ct);
+        await ExecuteAsync(client, request, IsRead(request) ? QBitPipeline : null, "qBittorrent", ct);
 
     public static Task<RestResponse> ExecuteQBitOnceAsync(RestClient client, RestRequest request, CancellationToken ct)
         => ExecuteAsync(client, request, null, "qBittorrent", ct);

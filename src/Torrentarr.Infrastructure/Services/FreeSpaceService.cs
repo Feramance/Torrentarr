@@ -567,19 +567,34 @@ public class FreeSpaceService(
                         {
                             if (!await HasClientMarker(current, cancellationToken))
                             {
-                                // Only this backing store was absent before this attempt. Preserve any pre-existing marker.
-                                rollbackMarker = Tagless(current) ? "library" : "tag";
-                                var preparing = TorrentStateCommands.TryRecordOutcome(db, command, "preparing-pause", rollbackMarker: rollbackMarker);
-                                if (preparing == null && command.Persisted)
+                                // Journal only after the backing store was freshly observed absent, immediately before writing it.
+                                void PrepareMarker(string store)
                                 {
-                                    outcomeRecorded = true;
-                                    throw new IOException("Free-space pause preparation was superseded.");
+                                    var preparing = TorrentStateCommands.TryRecordOutcome(db, command, "preparing-pause", rollbackMarker: store);
+                                    if (preparing == null && command.Persisted)
+                                    {
+                                        outcomeRecorded = true;
+                                        throw new IOException("Free-space pause preparation was superseded.");
+                                    }
+                                    command = preparing ?? command;
+                                    rollbackMarker = store;
                                 }
-                                command = preparing ?? command;
-                                if (rollbackMarker == "library")
+                                if (Tagless(current))
+                                {
+                                    PrepareMarker("library");
                                     await TaglessTorrentLibraryHelper.SetFreeSpacePausedAsync(db, current.Torrent.Hash,
                                         current.Torrent.Category, current.InstanceName, true, cancellationToken, current.Torrent.AddedOn);
-                                else await SetClientTagAsync(current, true, cancellationToken);
+                                }
+                                else
+                                {
+                                    try { await SetClientTagAsync(current, true, cancellationToken, () => PrepareMarker("tag")); }
+                                    catch (MutationNotDispatchedException)
+                                    {
+                                        // The tag itself was never sent. Do not remove a marker another actor may have added.
+                                        rollbackMarker = null;
+                                        throw;
+                                    }
+                                }
                             }
                             if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
                                 || !ReferenceEquals(registry.GetClient(current.InstanceName), current.Client)
@@ -713,7 +728,7 @@ public class FreeSpaceService(
                                         requireTrackerRecovery: routineOwned && !marked) != null) return null;
                                 if (seeding != null)
                                 {
-                                    var trackers = await TrackerObservation.ReadAsync(item.Client, current, cancellationToken);
+                                    var trackers = await TrackerObservation.ReadAsync(item.Client, current, cancellationToken, readPrivacy: true);
                                     if (TrackerRecovery.ResumeCooldownActive(db, item.InstanceName, trackers, DateTimeOffset.UtcNow))
                                     {
                                         logger.LogInformation("FreeSpace: [{Client}] Resume withheld for {Hash}: tracker announce cooldown is active", item.InstanceName, torrent.Hash);
@@ -959,28 +974,52 @@ public class FreeSpaceService(
         await FinishPauseRollbackAsync(item, pending, CancellationToken.None);
     }
 
-    private async Task FinishPauseRollbackAsync(FreeSpaceTorrent item, TorrentStateCommands.Dispatch command, CancellationToken ct)
+    private async Task<FreeSpaceTorrent?> ReadRollbackTargetAsync(FreeSpaceTorrent item, TorrentStateCommands.Dispatch command, CancellationToken ct)
     {
         var receipt = command.Receipt;
-        var outcome = TorrentStateCommands.StorageRollbackOutcome(receipt);
-        if (outcome == null || receipt.EndpointBinding != null && receipt.AddedOn <= 0
+        if (receipt.EndpointBinding != null && receipt.AddedOn <= 0
             || !ReferenceEquals(registry.GetClient(item.InstanceName), item.Client)
             || await ReadCurrentAsync(item, ct, includeExcluded: true) is not { } current
             || current.ObservationStartedAt <= receipt.RecordedAt
             || current.Torrent.AddedOn != receipt.AddedOn || current.Torrent.EndpointBinding != receipt.EndpointBinding
             || !ReferenceEquals(registry.GetClient(item.InstanceName), item.Client)
-            || command.Persisted && TorrentStateCommands.PendingStorageRollback(db, current.Torrent) != command) return;
+            || command.Persisted && TorrentStateCommands.PendingStorageRollback(db, current.Torrent) != command) return null;
+        return current;
+    }
+
+    private async Task FinishPauseRollbackAsync(FreeSpaceTorrent item, TorrentStateCommands.Dispatch command, CancellationToken ct)
+    {
+        var receipt = command.Receipt;
+        var outcome = TorrentStateCommands.StorageRollbackOutcome(receipt);
+        if (outcome == null || await ReadRollbackTargetAsync(item, command, ct) is not { } current) return;
 
         if (receipt.RollbackMarker == "tag")
         {
             if (!current.Client.Capabilities.Tags) return;
-            // Do not remove any alias or unrelated marker created outside this attempt.
-            var tags = TorrentTags.Split(current.Torrent.Tags).ToList();
-            if (tags.Contains(PausedTag, StringComparer.Ordinal))
+            // Logical managed-tag removal expands aliases. A rollback owns only the exact canonical assignment.
+            if (TorrentTags.Split(current.Torrent.Tags).Contains(PausedTag, StringComparer.Ordinal))
             {
-                if (!await current.Client.RemoveTagsAsync([current.Torrent.Hash], [PausedTag], ct))
+                FreeSpaceTorrent? verified = null;
+                async Task<bool> CanRemoveAsync()
+                {
+                    if (await ReadRollbackTargetAsync(current, command, ct) is not { } latest) return false;
+                    verified = latest;
+                    return TorrentTags.Split(latest.Torrent.Tags).Contains(PausedTag, StringComparer.Ordinal);
+                }
+                var accepted = current.Client is RegisteredTorrentClient registered
+                    ? await registered.UpdateVerifiedTagAsync(current.Torrent.Hash, PausedTag, false, CanRemoveAsync, ct, exactRemoval: true)
+                    : await CanRemoveAsync() && await current.Client.RemoveTagsAsync([current.Torrent.Hash], [PausedTag], ct);
+                if (verified == null) return; // Endpoint/addition changed; keep the rollback pending.
+                if (!accepted && TorrentTags.Split(verified.Torrent.Tags).Contains(PausedTag, StringComparer.Ordinal))
                     throw new IOException("Torrent client rejected free-space marker rollback.");
-                current.Torrent.Tags = string.Join(",", tags.Where(tag => tag != PausedTag));
+                if (accepted && current.Client is RegisteredTorrentClient)
+                {
+                    var observed = await ReadRollbackTargetAsync(verified, command, ct);
+                    if (observed == null || TorrentTags.Split(observed.Torrent.Tags).Contains(PausedTag, StringComparer.Ordinal))
+                        throw new IOException("Free-space marker removal has not been observed.");
+                    verified = observed;
+                }
+                current.Torrent.Tags = string.Join(",", TorrentTags.Split(verified.Torrent.Tags).Where(tag => tag != PausedTag));
             }
             item.Torrent.Tags = current.Torrent.Tags;
         }
@@ -1076,19 +1115,50 @@ public class FreeSpaceService(
         else await SetClientTagAsync(item, paused, ct);
     }
 
-    private static async Task SetClientTagAsync(FreeSpaceTorrent item, bool paused, CancellationToken ct)
+    private async Task SetClientTagAsync(FreeSpaceTorrent item, bool paused, CancellationToken ct, Action? prepare = null)
     {
+        var torrent = item.Torrent;
+        // Capture identity before tag discovery/creation and any managed assignment receipt admission.
+        var expected = item with
+        {
+            Torrent = new TorrentInfo
+            {
+                Hash = torrent.Hash,
+                AddedOn = torrent.AddedOn,
+                EndpointBinding = torrent.EndpointBinding,
+                Category = torrent.Category,
+                SavePath = torrent.SavePath,
+                ContentPath = torrent.ContentPath
+            }
+        };
         if (paused)
         {
             var existingTags = await item.Client.GetTagsAsync(ct);
             if (!existingTags.Contains(PausedTag, StringComparer.OrdinalIgnoreCase) && !await item.Client.CreateTagsAsync([PausedTag], ct))
                 throw new IOException("Torrent client rejected free-space tag creation.");
         }
-        var accepted = paused ? await item.Client.AddTagsAsync([item.Torrent.Hash], [PausedTag], ct)
-            : await item.Client.RemoveTagsAsync([item.Torrent.Hash], TorrentTags.ForRemoval(item.Torrent.Tags, PausedTag), ct);
-        if (!accepted) throw new IOException("Torrent client rejected free-space marker update.");
-        var tags = TorrentTags.Split(item.Torrent.Tags).Where(t => !TorrentTags.Equivalent(t, PausedTag)).ToList();
+        FreeSpaceTorrent? verified = null;
+        async Task<bool> CanDispatchAsync()
+        {
+            if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                || !ReferenceEquals(registry.GetClient(item.InstanceName), item.Client)
+                || await ReadCurrentAsync(expected, ct) is not { } current
+                || !config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                || !ReferenceEquals(registry.GetClient(item.InstanceName), item.Client)) return false;
+            if (paused && (!TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(current.Torrent.State)
+                || TorrentTags.Has(current.Torrent.Tags, PausedTag))) return false;
+            verified = current;
+            prepare?.Invoke();
+            return true;
+        }
+
+        var accepted = item.Client is RegisteredTorrentClient registered
+            ? await registered.UpdateVerifiedTagAsync(torrent.Hash, PausedTag, paused, CanDispatchAsync, ct)
+            : await CanDispatchAsync() && (paused ? await item.Client.AddTagsAsync([torrent.Hash], [PausedTag], ct)
+                : await item.Client.RemoveTagsAsync([torrent.Hash], TorrentTags.ForRemoval(verified!.Torrent.Tags, PausedTag), ct));
+        if (!accepted) throw new IOException("Torrent client rejected or superseded free-space marker update.");
+        var tags = TorrentTags.Split(verified!.Torrent.Tags).Where(t => !TorrentTags.Equivalent(t, PausedTag)).ToList();
         if (paused) tags.Add(PausedTag);
-        item.Torrent.Tags = string.Join(",", tags);
+        torrent.Tags = string.Join(",", tags);
     }
 }

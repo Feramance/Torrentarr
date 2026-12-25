@@ -86,9 +86,9 @@ Upstream may ship `repair_database_targeted.py`. Torrentarr does not port that s
 
 ## Database locking (`db_lock.py`)
 
-qBitrr uses a cross-process file lock around SQLite access because Arr workers are separate OS processes. Torrentarr runs workers **in-process** (`ArrWorkerManager`, `QBitCategoryWorkerManager`) with WAL mode, scoped `DbContext` instances, and `SaveChangesWithRetryAsync` for transient lock errors. Coordinated recovery after persistent errors is handled by `DatabaseRestartCoordinator` + `DatabaseRestartWatchdogService`.
+qBitrr uses a cross-process file lock around SQLite access because Arr workers are separate OS processes. Torrentarr runs per-Arr workers in separate OS processes supervised by `WorkerProcessSupervisor`, and qBittorrent-only categories in the Host via `QBitCategoryWorkerManager`, with WAL mode, scoped `DbContext` instances, and `SaveChangesWithRetryAsync` for transient lock errors. Coordinated recovery after persistent errors is handled by `DatabaseRestartCoordinator` + `DatabaseRestartWatchdogService`.
 
-**Matrix:** `db_lock.py` = intentional-divergence (equivalent outcomes via WAL + in-process isolation + retry/restart). Tests: [`DatabaseRetryExtensions`](https://github.com/Feramance/Torrentarr/blob/master/src/Torrentarr.Infrastructure/Database/DatabaseRetryExtensions.cs), worker integration tests.
+**Matrix:** `db_lock.py` = intentional-divergence (equivalent outcomes via WAL + scoped contexts + retry/restart). Tests: [`DatabaseRetryExtensions`](https://github.com/Feramance/Torrentarr/blob/master/src/Torrentarr.Infrastructure/Database/DatabaseRetryExtensions.cs), worker integration tests.
 
 ---
 

@@ -41,6 +41,7 @@ function formatBytes(bytes: number): string {
 }
 
 function formatTime(seconds: number): string {
+  if (seconds < 0) return "Unknown";
   const totalSeconds = Math.round(seconds);
   if (totalSeconds === 0) return "0s";
 

@@ -471,7 +471,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                             inspectionCt.ThrowIfCancellationRequested();
                             _trackerFetchAttempts[key] = (sweep, torrent.AddedOn);
                             fetchedAt = Clock.GetUtcNow();
-                            if (!torrent.IsPrivate.HasValue) torrent.IsPrivate = (await client.GetTorrentPropertiesAsync(torrent.Hash, inspectionCt))?.IsPrivate;
+                            await TrackerObservation.RefreshPropertiesAsync(client, torrent, inspectionCt, readPrivacy: true, readSeedingTime: fresh);
                             trackers = await client.GetTorrentTrackersAsync(torrent.Hash, inspectionCt)
                                 ?? throw new IOException("Tracker observation returned no inventory.");
                             freshTrackers = true;

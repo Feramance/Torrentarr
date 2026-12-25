@@ -457,7 +457,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
             }
 
             if (command?.Persisted == true && intent is TorrentRemovalIntent.SeedingLimit or TorrentRemovalIntent.OrdinaryRetirement
-                && !allowUnconfirmedImport && !trackPostImportQueue && expected.IsPrivate == true && expected.AmountLeft == 0
+                && !allowUnconfirmedImport && !trackPostImportQueue && expected.IsPrivate == true && expected.ObservedAmountLeft == 0
                 && TrackerProtectionEvaluator.IsActivelySeeding(expected, DateTimeOffset.UtcNow)
                 && item.Files.Count == 1 && localFiles.Count == 1 && skippedFiles.Count == 0)
             {

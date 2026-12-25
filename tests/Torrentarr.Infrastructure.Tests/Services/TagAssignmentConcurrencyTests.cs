@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Moq;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
@@ -114,6 +115,128 @@ public class TagAssignmentConcurrencyTests
 
         Assert.False(await TagAssignmentCommands.ApplyAsync(db, scope, client.Object, ["one"], ["torrentarr-custom"], true, default));
         Assert.True(await TagAssignmentCommands.ApplyAsync(db, scope, client.Object, ["one"], ["torrentarr-custom"], true, default));
+    }
+
+    [Fact]
+    public async Task MaintenanceTagRefusalAfterAliasReadAndAdmissionRetiresUnsentReceipt()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var client = new Mock<ITorrentClient>();
+        var aliasesRead = false;
+        client.Setup(c => c.GetTagsAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            aliasesRead = true;
+            return ["qBitrr-custom", "torrentarr-custom"];
+        });
+        client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var scope = TagAssignmentCommands.Scope("endpoint");
+
+        Assert.False(await TagAssignmentCommands.ApplyAsync(db, scope, client.Object, ["one"], ["torrentarr-custom"], false, default, () =>
+        {
+            Assert.True(aliasesRead);
+            var receipt = Newtonsoft.Json.JsonConvert.DeserializeObject<TagAssignmentCommands.Receipt>(db.MaintenanceState.AsNoTracking().Single().Data);
+            Assert.Equal("dispatching", receipt!.Stage);
+            return Task.FromResult(false);
+        }));
+        client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        var retired = Newtonsoft.Json.JsonConvert.DeserializeObject<TagAssignmentCommands.Receipt>(db.MaintenanceState.AsNoTracking().Single().Data);
+        Assert.Equal("not-dispatched", retired!.Stage);
+        Assert.True(await TagAssignmentCommands.ApplyAsync(db, scope, client.Object, ["one"], ["torrentarr-custom"], false, default, () => Task.FromResult(true)));
+        client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task CancellationAfterTagPreparationIsKnownUnsent()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        using var cts = new CancellationTokenSource();
+        var client = new Mock<ITorrentClient>();
+        await Assert.ThrowsAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>(() =>
+            TagAssignmentCommands.ApplyAsync(db, TagAssignmentCommands.Scope("endpoint"), client.Object, ["one"],
+                [TorrentTags.FreeSpacePaused], true, cts.Token, () =>
+                {
+                    cts.Cancel();
+                    return Task.FromResult(true);
+                }));
+        client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        var receipt = Newtonsoft.Json.JsonConvert.DeserializeObject<TagAssignmentCommands.Receipt>(db.MaintenanceState.AsNoTracking().Single().Data);
+        Assert.Equal("not-dispatched", receipt!.Stage);
+    }
+
+    [Fact]
+    public async Task RegisteredExactMarkerRollbackRevalidatesTargetAndPreservesLegacyAlias()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("fixture", "fake"));
+        var marker = TorrentTags.FreeSpacePaused;
+        const string legacy = "qBitrr-free_space_paused";
+        var assigned = new HashSet<string>(StringComparer.Ordinal) { marker, legacy };
+        var addedOn = 2L;
+        client.Setup(c => c.GetTorrentAsync("one", It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            new TorrentInfo { Hash = "one", AddedOn = addedOn, Tags = string.Join(",", assigned) });
+        client.Setup(c => c.GetTagsAsync(It.IsAny<CancellationToken>())).ReturnsAsync([marker, legacy]);
+        client.Setup(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((List<string> _, List<string> tags, CancellationToken _) =>
+            {
+                assigned.ExceptWith(tags);
+                return true;
+            });
+        using var registered = new RegisteredTorrentClient(client.Object, scopes: services.GetRequiredService<IServiceScopeFactory>());
+        async Task<bool> IsExpectedTarget() => (await registered.GetTorrentAsync("one"))?.AddedOn == 1;
+
+        Assert.False(await registered.UpdateVerifiedTagAsync("one", marker, false, IsExpectedTarget, default, exactRemoval: true));
+        client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        Assert.Equal(2, assigned.Count);
+        addedOn = 1;
+        Assert.True(await registered.UpdateVerifiedTagAsync("one", marker, false, IsExpectedTarget, default, exactRemoval: true));
+        Assert.DoesNotContain(marker, assigned);
+        Assert.Contains(legacy, assigned);
+        client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.Is<List<string>>(tags => tags.SequenceEqual(new[] { marker })),
+            It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.GetTagsAsync(It.IsAny<CancellationToken>()), Times.Never);
+        var receipt = Newtonsoft.Json.JsonConvert.DeserializeObject<TagAssignmentCommands.Receipt>(db.MaintenanceState.AsNoTracking().Single().Data);
+        Assert.Equal(marker, receipt!.ExactRemoval);
+
+        // Normal logical cleanup still removes both spellings when explicitly requested.
+        assigned.Add(marker);
+        Assert.True(await registered.RemoveTagsAsync(["one"], [marker]));
+        Assert.Empty(assigned);
+    }
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task UncertainExactRemovalUsesExactAssignmentRatherThanLogicalAlias(bool canonicalStillPresent, bool nextAdmitted)
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var client = new Mock<ITorrentClient>();
+        var marker = TorrentTags.FreeSpacePaused;
+        var scope = TagAssignmentCommands.Scope("endpoint");
+        var first = await TagAssignmentCommands.TryDispatchAsync(db, scope, client.Object, "one", marker, "remove", default,
+            exactRemoval: marker);
+        Assert.NotNull(first);
+        MaintenancePersistence.Write(db, first.Key, first.Receipt with { Stage = "uncertain", RecordedAt = DateTime.UtcNow.AddMinutes(-2).Ticks });
+        client.Setup(c => c.GetTorrentAsync("one", It.IsAny<CancellationToken>())).ReturnsAsync(new TorrentInfo
+        {
+            Hash = "one",
+            Tags = canonicalStillPresent ? marker + ",qBitrr-free_space_paused" : "qBitrr-free_space_paused"
+        });
+        var next = await TagAssignmentCommands.TryDispatchAsync(db, scope, client.Object, "one", marker, "add", default);
+        Assert.Equal(nextAdmitted, next != null);
     }
 
     [Fact]

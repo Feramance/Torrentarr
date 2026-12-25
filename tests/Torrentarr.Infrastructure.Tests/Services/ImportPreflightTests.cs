@@ -1506,7 +1506,9 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         (await service.TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
         if (policy == "shared-owned-priority")
         {
-            (await SharedFileFilterPriorities.ReconcileAsync(_db, _client.Object, _torrent, arr.Torrent, _files, [_files[1]], default))
+            _client.Setup(client => client.SetFilePriorityAsync(_torrent.Hash, It.IsAny<int[]>(), 0, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            (await SharedFileFilterPriorities.ReconcileAsync(_db, _client.Object, _torrent, _files, [_files[1]], () => true,
+                _ => Task.FromResult(true), default))
                 .Should().BeTrue();
             _files[1].Priority = 0;
         }

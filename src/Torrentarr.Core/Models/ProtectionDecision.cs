@@ -62,7 +62,11 @@ public static class TrackerProtectionEvaluator
         ProtectionObservation observation, DateTimeOffset now, bool healthy, TimeSpan? maximumGap = null, bool checkingRequirements = false, double maximumDownloadPercent = 0)
     {
         if (!EvidenceMatches(observation, torrent))
-            observation = new() { MaximumDownloadPercent = observation.AddedOn == torrent.AddedOn ? observation.MaximumDownloadPercent : 0 };
+            observation = new()
+            {
+                MaximumDownloadPercent = observation.AddedOn == torrent.AddedOn
+                ? Math.Max(observation.MaximumDownloadPercent, observation.CompletionOn > 0 && observation.CompletionOn <= now.ToUnixTimeSeconds() ? 100 : 0) : 0
+            };
         var threshold = policy.DownloadThresholdPercent;
         var completionMode = policy.CompletionMode;
         var minimumRatio = policy.MinimumRatio;
@@ -95,11 +99,12 @@ public static class TrackerProtectionEvaluator
             || !double.IsFinite(torrent.Progress) || torrent.Progress < 0 || torrent.Progress > 1)
             return result;
         var percent = Math.Max(torrent.Progress * 100, Math.Max(observation.MaximumDownloadPercent, maximumDownloadPercent));
+        if (HasObservedCompletion(torrent, now)) percent = 100;
         // Compare fractions to avoid rounding an exact threshold (for example 29%) below itself.
         var hasObligation = Math.Max(torrent.Progress, Math.Max(observation.MaximumDownloadPercent, maximumDownloadPercent) / 100) >= threshold / 100;
-        var partial = torrent.Progress < 1;
+        var partial = torrent.Progress < 1 || torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase);
         // Crossing the threshold once creates an obligation even if a later recheck lowers progress.
-        hasObligation |= observation.SeedSeconds > 0 || observation.CompletionOn > 0;
+        hasObligation |= observation.SeedSeconds > 0 || observation.CompletionOn > 0 || torrent.CompletionOn > 0;
         var ratioMet = minimumRatio > 0 && policy.AllowClientRatioClearance && double.IsFinite(torrent.Ratio) && torrent.Ratio >= minimumRatio;
         var seedMet = !partial && required > 0 && observation.SeedSeconds >= required;
         var meets = !hasObligation || !partial && (completionMode switch
@@ -171,27 +176,36 @@ public static class TrackerProtectionEvaluator
     public static void Observe(ProtectionObservation observation, TorrentInfo torrent, bool healthy, DateTimeOffset now,
         TimeSpan maximumGap)
     {
+        var unknownSameIncarnation = torrent.SeedingTime < 0 && observation.AddedOn == torrent.AddedOn
+            && observation.CompletionOn == torrent.CompletionOn;
         if (!EvidenceMatches(observation, torrent))
         {
-            observation.SeedSeconds = 0;
+            // Missing native evidence breaks continuity, but is not proof of a counter reset.
+            if (!unknownSameIncarnation) observation.SeedSeconds = 0;
             observation.EligibleSince = null;
             observation.HealthySeeding = false;
             observation.LastObserved = null;
         }
         if (observation.AddedOn != torrent.AddedOn) observation.MaximumDownloadPercent = 0;
+        else if (observation.CompletionOn > 0 && observation.CompletionOn <= now.ToUnixTimeSeconds()) observation.MaximumDownloadPercent = 100;
         observation.AddedOn = torrent.AddedOn;
         var seeding = healthy && IsActivelySeeding(torrent, now);
         var continuous = seeding && observation.HealthySeeding && observation.LastObserved is { } last
             && now >= last && now - last <= maximumGap;
         if (continuous)
             observation.SeedSeconds += Math.Min((now - observation.LastObserved!.Value).TotalSeconds, torrent.SeedingTime - observation.ClientSeedSeconds);
-        if (double.IsFinite(torrent.Progress)) observation.MaximumDownloadPercent = Math.Max(observation.MaximumDownloadPercent, torrent.Progress * 100);
+        if (HasObservedCompletion(torrent, now)) observation.MaximumDownloadPercent = 100;
+        else if (double.IsFinite(torrent.Progress)) observation.MaximumDownloadPercent = Math.Max(observation.MaximumDownloadPercent, torrent.Progress * 100);
         observation.CompletionOn = torrent.CompletionOn;
-        observation.ClientSeedSeconds = torrent.SeedingTime;
+        if (!unknownSameIncarnation) observation.ClientSeedSeconds = Math.Max(0, torrent.SeedingTime);
         if (!healthy) observation.EligibleSince = null;
         observation.HealthySeeding = seeding;
         observation.LastObserved = now;
     }
+
+    public static bool HasObservedCompletion(TorrentInfo torrent, DateTimeOffset now)
+        => torrent.AddedOn > 0 && torrent.AddedOn <= now.ToUnixTimeSeconds()
+            && torrent.CompletionOn > 0 && torrent.CompletionOn <= now.ToUnixTimeSeconds();
 
     public static bool IsActivelySeeding(TorrentInfo torrent, DateTimeOffset now)
         => torrent.SeedingTime >= 0 && torrent.Progress >= 1

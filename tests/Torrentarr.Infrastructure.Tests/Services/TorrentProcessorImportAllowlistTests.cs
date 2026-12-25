@@ -40,6 +40,118 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         userDisabled.Priority.Should().Be(0);
     }
 
+    [Theory]
+    [InlineData("rebound")]
+    [InlineData("legacy")]
+    [InlineData("same")]
+    public async Task PriorityReceipt_CannotRestoreFromAnUnrelatedEndpoint(string scenario)
+    {
+        var torrent = Torrent("/downloads/Movie");
+        torrent.EndpointBinding = scenario == "legacy" ? null : "first";
+        var file = TorrentFile(1, "Movie/sample.txt");
+        var client = new FileClient([TorrentFile(0, "Movie/movie.mkv"), file]);
+        Ready(await ApplyAsync(CreateProcessor(), torrent, Config(false), client, false)).Should().BeTrue();
+        file.Priority = 0;
+        var replacement = Torrent("/downloads/Movie");
+        replacement.EndpointBinding = scenario == "same" ? torrent.EndpointBinding : "replacement";
+        client.CurrentTorrent = replacement;
+        var config = Config(false);
+        config.Torrent.FileExtensionAllowlist = [];
+        Ready(await ApplyAsync(CreateProcessor(), replacement, config, client, false)).Should().BeTrue();
+        client.PriorityCalls.Should().Be(scenario == "same" ? 2 : 1);
+    }
+
+    [Theory]
+    [InlineData("readded")]
+    [InlineData("ignored")]
+    [InlineData("rebound")]
+    [InlineData("file")]
+    [InlineData("hnr")]
+    [InlineData("late-ignored")]
+    [InlineData("late-file")]
+    [InlineData("late-priority")]
+    [InlineData("late-hnr")]
+    [InlineData("same")]
+    public async Task PriorityMutation_RequiresFreshTargetFilesAndProtection(string scenario)
+    {
+        var torrent = Torrent("/downloads/Movie");
+        torrent.EndpointBinding = "current";
+        var fresh = Torrent("/downloads/Movie");
+        fresh.EndpointBinding = scenario == "rebound" ? "replacement" : "current";
+        if (scenario == "readded") fresh.AddedOn++;
+        if (scenario == "ignored") fresh.Tags = TorrentInfo.ManualIgnoreTag;
+        var files = new List<TorrentFile> { TorrentFile(0, "Movie/movie.mkv"), TorrentFile(1, "Movie/sample.txt") };
+        var late = Torrent("/downloads/Movie");
+        late.EndpointBinding = fresh.EndpointBinding;
+        late.Tags = TorrentInfo.ManualIgnoreTag;
+        var latePriority = TorrentFile(1, "Movie/sample.txt");
+        latePriority.Priority = 0;
+        var client = new FileClient(files)
+        {
+            CurrentTorrent = fresh,
+            LatestFiles = scenario == "file"
+                ? [TorrentFile(0, "Movie/movie.mkv"), TorrentFile(1, "Movie/different.txt")] : files,
+            FinalTorrent = scenario == "late-ignored" ? late : null,
+            FinalFiles = scenario == "late-file"
+                ? [TorrentFile(0, "Movie/movie.mkv"), TorrentFile(1, "Movie/different.txt")]
+                : scenario == "late-priority" ? [files[0], latePriority] : null
+        };
+        var observations = 0;
+        var seeding = new Mock<ISeedingService>();
+        seeding.Setup(s => s.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                observations++;
+                return (scenario != "hnr" || observations == 1)
+                    && (scenario != "late-hnr" || observations < 3);
+            });
+        Ready(await ApplyAsync(CreateProcessor(seeding.Object), torrent, Config(false), client, false)).Should().Be(scenario == "same");
+        client.PriorityCalls.Should().Be(scenario == "same" ? 1 : 0);
+        SharedFileFilterPriorities.Read(_db, torrent).Entries.Count.Should().Be(scenario == "same" ? 1 : 0);
+    }
+
+    [Theory]
+    [InlineData("ignored")]
+    [InlineData("size")]
+    public async Task PrioritiesStayUntouchedWhenRestorationEvidenceChanges(string scenario)
+    {
+        var torrent = Torrent("/downloads/Movie");
+        torrent.EndpointBinding = "current";
+        var excluded = TorrentFile(1, "Movie/sample.txt");
+        var client = new FileClient([TorrentFile(0, "Movie/movie.mkv"), excluded]);
+        var processor = CreateProcessor();
+        Ready(await ApplyAsync(processor, torrent, Config(false), client, false)).Should().BeTrue();
+        excluded.Priority = 0;
+        if (scenario == "size") excluded.Size++;
+        var fresh = Torrent("/downloads/Movie");
+        fresh.EndpointBinding = torrent.EndpointBinding;
+        if (scenario == "ignored") fresh.Tags = TorrentInfo.ManualIgnoreTag;
+        client.CurrentTorrent = fresh;
+        var updated = Config(false);
+        updated.Torrent.FileExtensionAllowlist = [];
+        var result = await ApplyAsync(processor, torrent, updated, client, false);
+        Ready(result).Should().Be(scenario == "size");
+        client.PriorityCalls.Should().Be(1);
+        SharedFileFilterPriorities.Read(_db, torrent).Entries.Count.Should().Be(scenario == "ignored" ? 1 : 0);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task FilePriorityDispatch_OnlyKnownUnsentRemovesTheReceipt(bool knownUnsent)
+    {
+        var torrent = Torrent("/downloads/Movie");
+        torrent.EndpointBinding = "current";
+        var client = new FileClient([TorrentFile(0, "Movie/movie.mkv"), TorrentFile(1, "Movie/sample.txt")])
+        {
+            PriorityException = knownUnsent ? new Torrentarr.Infrastructure.Http.MutationNotDispatchedException("configuration changed")
+                : new IOException("lost response")
+        };
+        Ready(await ApplyAsync(CreateProcessor(), torrent, Config(false), client, false)).Should().BeFalse();
+        client.PriorityCalls.Should().Be(1);
+        SharedFileFilterPriorities.Read(_db, torrent).Entries.Count.Should().Be(knownUnsent ? 0 : 1);
+    }
+
     private readonly SqliteConnection _connection;
     private readonly TorrentarrDbContext _db;
 
@@ -66,10 +178,12 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
             PriorityResult = false
         };
 
-        var result = await ApplyAsync(CreateProcessor(), Torrent("/downloads/Movie"), Config(autoDelete: false), client, completed: false);
+        var torrent = Torrent("/downloads/Movie");
+        var result = await ApplyAsync(CreateProcessor(), torrent, Config(autoDelete: false), client, completed: false);
 
         Ready(result).Should().BeFalse();
         client.PriorityCalls.Should().Be(1);
+        SharedFileFilterPriorities.Read(_db, torrent).Entries.Should().BeEmpty("a definitive rejection cannot create priority ownership");
     }
 
     [Fact]
@@ -718,6 +832,7 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         QBittorrentClient client,
         bool completed)
     {
+        if (client is FileClient fixture) fixture.CurrentTorrent ??= torrent;
         var method = typeof(TorrentProcessor).GetMethod("ApplyFileFilterAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
         var task = (Task)method.Invoke(processor, [torrent, config, client, completed, CancellationToken.None, null])!;
         await task;
@@ -733,11 +848,17 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         public Exception? PriorityException { get; init; }
         public int PriorityCalls { get; private set; }
         public List<TorrentFile>? LatestFiles { get; init; }
-        public TorrentInfo? CurrentTorrent { get; init; }
+        public List<TorrentFile>? FinalFiles { get; init; }
+        public TorrentInfo? CurrentTorrent { get; set; }
+        public TorrentInfo? FinalTorrent { get; init; }
         private int _fileReads;
+        private int _torrentReads;
 
         public override Task<List<TorrentFile>> GetTorrentFilesAsync(string hash, CancellationToken ct = default) =>
-            Task.FromResult(_fileReads++ > 0 && LatestFiles != null ? LatestFiles : files);
+            Task.FromResult(++_fileReads >= 3 && FinalFiles != null ? FinalFiles : _fileReads > 1 && LatestFiles != null ? LatestFiles : files);
+
+        public override Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default) =>
+            Task.FromResult(++_torrentReads > 1 && FinalTorrent != null ? FinalTorrent : CurrentTorrent);
 
         public override Task<List<TorrentInfo>> GetTorrentsAsync(string? category = null, string? sort = null,
             CancellationToken cancellationToken = default) =>

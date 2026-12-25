@@ -753,11 +753,13 @@ If qBittorrent is behind a reverse proxy (like Nginx or Traefik):
 
 ```toml
 [qBit]
-Host = "qbit.mydomain.com"  # Full domain
-Port = 443                   # Reverse proxy port
+Host = "https://qbit.mydomain.com"  # Final WebUI endpoint, including scheme
+Port = 443                          # Reverse proxy port
 UserName = "admin"
 Password = "password"
 ```
+
+Torrentarr does not follow qBittorrent HTTP redirects. Configure the final WebUI endpoint (including the correct HTTP or HTTPS scheme) rather than an address which redirects. This prevents a state-changing request or authentication data from being replayed at another endpoint. After an explicit session refusal, credentials can be renewed, but a mutation is not resent until the next fresh evaluation.
 
 **Nginx example:**
 
