@@ -25,9 +25,9 @@ public static class QbitOverviewBuilder
             .ToList();
 
         var arrCategories = cfg.ArrInstances.Values
-            .Select(a => a.Category)
-            .Where(c => !string.IsNullOrWhiteSpace(c))
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            .Select(a => CategoryPathHelper.NormalizeCategory(a.Category))
+            .Where(c => c.Length != 0)
+            .ToHashSet(StringComparer.Ordinal);
 
         var categories = new List<object>();
         var summaries = new List<object>();
@@ -74,14 +74,14 @@ public static class QbitOverviewBuilder
                 }
             }
 
-            var monitored = MonitoredCategories(qbit, arrCategories);
+            var monitored = TorrentClientApiBuilder.MonitoredCategories(qbit, arrCategories);
 
             var matched = new Dictionary<string, TorrentInfo>(StringComparer.OrdinalIgnoreCase);
             var matching = new Dictionary<string, TorrentInfo>(StringComparer.OrdinalIgnoreCase);
-            var byOwner = torrents.ToLookup(t => CategoryOwnershipHelper.ResolveOwningCategory(cfg, t.Category, instanceName) ?? "", StringComparer.OrdinalIgnoreCase);
+            var byOwner = torrents.ToLookup(t => CategoryOwnershipHelper.ResolveOwningCategory(cfg, t.Category, instanceName) ?? "", StringComparer.Ordinal);
             foreach (var catName in monitored.OrderBy(c => c, StringComparer.OrdinalIgnoreCase))
             {
-                var inCat = byOwner[CategoryPathHelper.NormalizeCategory(catName)].ToList();
+                var inCat = byOwner[catName].ToList();
                 foreach (var torrent in inCat) matched.TryAdd(torrent.Hash, torrent);
                 var arrName = cfg.ArrInstances.FirstOrDefault(a => CategoryPathHelper.CategoryEquals(a.Value.Category, catName)).Key;
                 var matchesCategory = CategoryMatches(query, catName, instanceName, arrName);
@@ -130,9 +130,9 @@ public static class QbitOverviewBuilder
         if (entry.Value is not { Disabled: false } config || string.IsNullOrEmpty(config.Host) || config.Host == "CHANGE_ME")
             return null;
 
-        var monitored = MonitoredCategories(config, cfg.ArrInstances.Values.Select(arr => arr.Category));
-        var categoryName = monitored.FirstOrDefault(name => CategoryPathHelper.CategoryEquals(name, category));
-        if (categoryName is null) return null;
+        var monitored = TorrentClientApiBuilder.MonitoredCategories(config, cfg.ArrInstances.Values.Select(arr => arr.Category));
+        var categoryName = CategoryPathHelper.NormalizeCategory(category);
+        if (!monitored.Contains(categoryName)) return null;
 
         var client = registry.GetClient(entry.Key);
         var snapshot = client is null
@@ -143,8 +143,8 @@ public static class QbitOverviewBuilder
         var query = (search ?? "").Trim();
         var matchesCategory = CategoryMatches(query, categoryName, entry.Key, arrName);
         var matches = snapshot.Torrents
-            .Where(torrent => CategoryPathHelper.CategoryEquals(
-                CategoryOwnershipHelper.ResolveOwningCategory(cfg, torrent.Category, entry.Key), categoryName)
+            .Where(torrent => string.Equals(
+                CategoryOwnershipHelper.ResolveOwningCategory(cfg, torrent.Category, entry.Key), categoryName, StringComparison.Ordinal)
                 && (matchesCategory || TorrentMatches(query, torrent)))
             .OrderBy(torrent => torrent.Name, StringComparer.OrdinalIgnoreCase)
             .ThenBy(torrent => torrent.Hash, StringComparer.OrdinalIgnoreCase)
@@ -158,13 +158,6 @@ public static class QbitOverviewBuilder
             pageSize,
             observation = new { snapshot.ObservedAt, snapshot.Error, snapshot.ScanIntervalSeconds }
         };
-    }
-
-    private static HashSet<string> MonitoredCategories(TorrentClientInstanceConfig client, IEnumerable<string> arrCategories)
-    {
-        var monitored = new HashSet<string>(client.ManagedCategories, StringComparer.OrdinalIgnoreCase);
-        monitored.UnionWith(arrCategories.Where(category => !string.IsNullOrWhiteSpace(category)));
-        return monitored;
     }
 
     private static bool CategoryMatches(string query, string category, string instance, string? arrName) =>

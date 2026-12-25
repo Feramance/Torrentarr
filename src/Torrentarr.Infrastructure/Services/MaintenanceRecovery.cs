@@ -259,7 +259,7 @@ public static class MaintenanceRecovery
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         if (torrent.AddedOn > now || now - torrent.AddedOn < config.Settings.IgnoreTorrentsYoungerThan) return false;
         if (kind == "ExplicitRecheck")
-            return torrent.Category.Equals(config.Settings.RecheckCategory, StringComparison.OrdinalIgnoreCase);
+            return CategoryPathHelper.MatchesSpecialCategory(torrent.Category, config.Settings.RecheckCategory);
         if (!Enum.TryParse<MaintenanceOperation>(kind, out var operation)
             || !MaintenanceRequirements.Enabled(operation, settings.Maintenance)
             || !MaintenanceCoordinator.IsCategoryAndTagInScope(torrent, settings, config, operation)
@@ -450,8 +450,11 @@ public static class MaintenanceRecovery
 
     public static void ObserveExplicitExits(TorrentarrDbContext db, string client, IReadOnlyList<TorrentInfo> torrents, string recheckCategory, ITorrentClient? connection = null)
     {
+        // Disabling the category is not evidence that an outstanding recheck has exited.
+        var target = CategoryPathHelper.SpecialCategoryTarget(recheckCategory);
+        if (target.Length == 0) return;
         var prefix = client.ToUpperInvariant() + "|";
-        var active = torrents.Where(t => t.Category.Equals(recheckCategory, StringComparison.OrdinalIgnoreCase)).Select(t => t.Hash.ToUpperInvariant()).ToHashSet();
+        var observed = torrents.ToLookup(t => t.Hash, StringComparer.OrdinalIgnoreCase);
         var endpoint = (connection as RegisteredTorrentClient)?.EndpointBinding ?? torrents.FirstOrDefault()?.EndpointBinding;
         var suffix = endpoint == null ? "|recovery:ExplicitRecheck" : "|endpoint:" + endpoint + "|recovery:ExplicitRecheck";
         var records = db.MaintenanceState.Where(s => s.Key.StartsWith(prefix) && s.Key.EndsWith("|recovery:ExplicitRecheck")).ToList();
@@ -460,7 +463,10 @@ public static class MaintenanceRecovery
             var legacy = group.FirstOrDefault(s => s.Key == prefix + group.Key + "|recovery:ExplicitRecheck");
             var current = group.FirstOrDefault(s => s.Key == prefix + group.Key + suffix);
             if (legacy == null && current == null) continue;
-            if (!active.Contains(group.Key))
+            var candidates = observed[group.Key].ToArray();
+            if (candidates.Length > 1 || candidates is [{ HasObservedCategory: false }]) continue;
+            var torrent = candidates.SingleOrDefault();
+            if (torrent == null || !CategoryPathHelper.MatchesSpecialCategory(torrent.Category, target))
             {
                 if (endpoint == null || legacy == null)
                 {
@@ -473,7 +479,6 @@ public static class MaintenanceRecovery
                 }
                 continue;
             }
-            var torrent = torrents.First(t => t.Hash.Equals(group.Key, StringComparison.OrdinalIgnoreCase));
             if (torrent.IsAutomationExcluded()) continue;
             torrent.ClientInstanceId = client;
             // Keep completed evidence until category exit, without holding an active recheck claim.

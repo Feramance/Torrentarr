@@ -40,21 +40,26 @@ public class ProcessStateManager
 {
     private readonly ConcurrentDictionary<string, ArrProcessState> _states =
         new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, ArrProcessState> _categoryStates = new(StringComparer.Ordinal);
+
+    // qbit- identifies a native category worker, whose suffix is case-sensitive.
+    private ConcurrentDictionary<string, ArrProcessState> StatesFor(string name) =>
+        name.StartsWith("qbit-", StringComparison.Ordinal) ? _categoryStates : _states;
 
     public void Initialize(string instanceName, ArrProcessState state) =>
-        _states[instanceName] = state;
+        StatesFor(instanceName)[instanceName] = state;
 
     public void Update(string instanceName, Action<ArrProcessState> update)
     {
-        if (_states.TryGetValue(instanceName, out var state))
+        if (StatesFor(instanceName).TryGetValue(instanceName, out var state))
             update(state);
     }
 
     public ArrProcessState? GetState(string instanceName) =>
-        _states.TryGetValue(instanceName, out var s) ? s : null;
+        StatesFor(instanceName).TryGetValue(instanceName, out var s) ? s : null;
 
     internal void RemoveIfCurrent(ArrProcessState state) =>
-        _states.TryRemove(new KeyValuePair<string, ArrProcessState>(state.Name, state));
+        StatesFor(state.Name).TryRemove(new KeyValuePair<string, ArrProcessState>(state.Name, state));
 
-    public ICollection<ArrProcessState> GetAll() => _states.Values;
+    public ICollection<ArrProcessState> GetAll() => _states.Values.Concat(_categoryStates.Values).ToArray();
 }

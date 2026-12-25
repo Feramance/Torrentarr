@@ -21,7 +21,9 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     private readonly ILogger<WorkerProcessSupervisor> _logger;
     private readonly IConfigReloader? _reloader;
     private readonly IServiceScopeFactory? _scopes;
+    private readonly QBitCategoryWorkerManager? _categoryWorkers;
     private readonly Dictionary<Process, long> _processRevisions = new();
+    private readonly Dictionary<Process, string> _processCategories = new();
     private readonly Dictionary<string, Process> _processes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, List<DateTime>> _restartTimes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, CancellationTokenSource> _pendingRetries = new(StringComparer.OrdinalIgnoreCase);
@@ -42,17 +44,18 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     private readonly Dictionary<string, long> _attemptedLaunchRevisions = new(StringComparer.OrdinalIgnoreCase);
 
     public WorkerProcessSupervisor(TorrentarrConfig config, ILogger<WorkerProcessSupervisor> logger,
-        IConfigReloader? reloader = null, IServiceScopeFactory? scopes = null)
-        : this(config, logger, name => ResolveWorkerStartInfo(name), reloader, scopes) { }
+        IConfigReloader? reloader = null, IServiceScopeFactory? scopes = null, QBitCategoryWorkerManager? categoryWorkers = null)
+        : this(config, logger, name => ResolveWorkerStartInfo(name), reloader, scopes, categoryWorkers) { }
 
     internal WorkerProcessSupervisor(TorrentarrConfig config, ILogger<WorkerProcessSupervisor> logger,
         Func<string, ProcessStartInfo> startInfo, IConfigReloader? reloader = null,
-        IServiceScopeFactory? scopes = null)
+        IServiceScopeFactory? scopes = null, QBitCategoryWorkerManager? categoryWorkers = null)
     {
         _config = config;
         _logger = logger;
         _reloader = reloader;
         _scopes = scopes;
+        _categoryWorkers = categoryWorkers;
         _startInfo = startInfo;
     }
 
@@ -206,6 +209,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         }
         _processes.Remove(name);
         _processRevisions.Remove(process);
+        _processCategories.Remove(process);
         _statusFiles.Remove(name);
         ConfirmExit(name, process, DateTime.UtcNow.Ticks);
         process.Dispose();
@@ -288,7 +292,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
     }
 
     private readonly Dictionary<string, string> _statusFiles = new(StringComparer.OrdinalIgnoreCase);
-    public async Task ReconcileConfigurationAsync(CancellationToken ct = default)
+    public async Task<bool> ReconcileConfigurationAsync(CancellationToken ct = default)
     {
         await _lifecycle.WaitAsync(ct);
         try
@@ -323,11 +327,13 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
             lock (_gate)
                 foreach (var name in _attemptedLaunchRevisions.Keys.Where(n => !_config.GetLatestArrInstances().ContainsKey(n)).ToArray())
                     _attemptedLaunchRevisions.Remove(name);
+            var handoffsReady = true;
             foreach (var name in _config.GetLatestArrInstances().Keys.ToArray())
             {
                 ct.ThrowIfCancellationRequested();
-                StartWorker(name, onlyUnattempted: true);
+                if (!StartWorker(name, onlyUnattempted: true)) handoffsReady = false;
             }
+            return handoffsReady;
         }
         finally { _lifecycle.Release(); }
     }
@@ -339,15 +345,19 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         {
             string[] removed;
             lock (_gate) removed = _processes.Keys.Concat(_pendingRetries.Keys)
-                .Where(n => !_config.GetLatestArrInstances().TryGetValue(n, out var desired) || !IsEligible(desired))
+                .Where(n => !_config.GetLatestArrInstances().TryGetValue(n, out var desired) || !IsEligible(desired)
+                    || CategoryChanged(n, desired))
                 .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
             foreach (var name in removed)
             {
                 ct.ThrowIfCancellationRequested();
                 var stillConfigured = _config.GetLatestArrInstances().TryGetValue(name, out var desired);
-                if (stillConfigured && IsEligible(desired!)) continue;
                 Process? process;
-                lock (_gate) _processes.TryGetValue(name, out process);
+                lock (_gate)
+                {
+                    if (stillConfigured && IsEligible(desired!) && !CategoryChanged(name, desired!)) continue;
+                    _processes.TryGetValue(name, out process);
+                }
                 // Preserve the rename-ack window for a deleted name until revision reconciliation
                 // has examined rename history. A disabled worker, however, must stop immediately.
                 if (process == null || stillConfigured || ownsLifecycle
@@ -357,6 +367,36 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         }
         finally { if (!ownsLifecycle) _lifecycle.Release(); }
     }
+
+    // Called with _gate held. Keep the launch category until the process has exited,
+    // even if the worker has loaded a newer configuration or renamed its instance.
+    private bool CategoryChanged(string name, ArrInstanceConfig desired) => _processes.TryGetValue(name, out var process)
+        && (!_processCategories.TryGetValue(process, out var category) || !CategoryPathHelper.CategoryEquals(category, desired.Category));
+
+    internal bool HasActiveCategory(string category)
+    {
+        lock (_gate) return HasActiveCategoryLocked(category);
+    }
+
+    private bool HasActiveCategoryLocked(string category, string? exceptInstance = null)
+    {
+        var normalized = CategoryPathHelper.NormalizeCategory(category);
+        if (normalized.Length == 0) return false;
+        foreach (var (name, process) in _processes)
+        {
+            if (string.Equals(name, exceptInstance, StringComparison.OrdinalIgnoreCase)) continue;
+            if (_processCategories.TryGetValue(process, out var launched)
+                && !CategoryPathHelper.CategoryEquals(launched, normalized)
+                && !CategoryPathHelper.IsSubcategoryOf(launched, normalized)
+                && !CategoryPathHelper.IsSubcategoryOf(normalized, launched)) continue;
+            try { if (!process.HasExited) return true; }
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { return true; }
+        }
+        return false;
+    }
+
+    private bool CategoryLaunchBlocked(string instanceName, string category) =>
+        HasActiveCategoryLocked(category, instanceName) || _categoryWorkers?.HasActiveCategory(category) == true;
 
     public IReadOnlyList<PendingOperationalIssue> GetPendingIssues()
     {
@@ -475,15 +515,17 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
         }
     }
 
-    private void StartWorker(string instanceName, bool onlyUnattempted = false)
+    // False means a prior category owner still holds the handoff; retry without marking a launch attempt.
+    private bool StartWorker(string instanceName, bool onlyUnattempted = false)
     {
         lock (_gate)
         {
-            if (_stopping || !_config.GetLatestArrInstances().TryGetValue(instanceName, out var config) || !IsEligible(config)) return;
+            if (_stopping || !_config.GetLatestArrInstances().TryGetValue(instanceName, out var config) || !IsEligible(config)) return true;
+            if (CategoryLaunchBlocked(instanceName, config.Category)) return false;
             if (onlyUnattempted && (_attemptedLaunchRevisions.GetValueOrDefault(instanceName, -1) == _config.LatestRevision
-                || _pendingRetries.ContainsKey(instanceName))) return;
+                || _pendingRetries.ContainsKey(instanceName))) return true;
+            if (_processes.TryGetValue(instanceName, out var existing) && !RemoveExitedWorker(instanceName, existing)) return true;
             _attemptedLaunchRevisions[instanceName] = _config.LatestRevision;
-            if (_processes.TryGetValue(instanceName, out var existing) && !RemoveExitedWorker(instanceName, existing)) return;
             Process? process = null;
             try
             {
@@ -504,15 +546,24 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 if (_stopping || !_config.GetLatestArrInstances().TryGetValue(instanceName, out var latest) || !IsEligible(latest))
                 {
                     _statusFiles.Remove(instanceName);
-                    return;
+                    return true;
+                }
+                if (CategoryLaunchBlocked(instanceName, latest.Category))
+                {
+                    _statusFiles.Remove(instanceName);
+                    _attemptedLaunchRevisions.Remove(instanceName);
+                    return false;
                 }
                 var launchRevision = _config.LatestRevision;
+                var launchCategory = CategoryPathHelper.NormalizeCategory(latest.Category);
+                startInfo.Environment[WorkerHeartbeat.LaunchCategoryVariable] = launchCategory;
                 _attemptedLaunchRevisions[instanceName] = launchRevision;
                 process = Process.Start(startInfo) ?? throw new InvalidOperationException("Process.Start returned no process");
                 var child = process;
                 _dispatchOwners[process] = dispatchOwner;
                 _processes[instanceName] = process;
                 _processRevisions[process] = launchRevision;
+                _processCategories[process] = launchCategory;
                 process.Exited += (_, _) =>
                 {
                     var exitedAt = DateTime.UtcNow.Ticks;
@@ -538,6 +589,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 _logger.LogError("Unable to start worker for {Instance}: {Error}", instanceName, _lastFailures[instanceName].Error);
                 if (!_processes.ContainsKey(instanceName)) ScheduleRetry(instanceName);
             }
+            return true;
         }
     }
 
@@ -599,6 +651,7 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
                 if (!_processes.TryGetValue(name, out var current) || !ReferenceEquals(current, process)) return;
                 _processes.Remove(name);
                 _processRevisions.Remove(process);
+                _processCategories.Remove(process);
                 _statusFiles.Remove(name);
                 try
                 {

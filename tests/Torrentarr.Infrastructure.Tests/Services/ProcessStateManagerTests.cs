@@ -65,6 +65,25 @@ public class ProcessStateManagerTests
     }
 
     [Fact]
+    public void NativeCategoryStatesPreserveDistinctCaseWithoutChangingHostLookup()
+    {
+        var mgr = CreateManager();
+        var lower = new ArrProcessState { Name = "qbit-movies", Category = "movies", Kind = "category" };
+        var upper = new ArrProcessState { Name = "qbit-Movies", Category = "Movies", Kind = "category" };
+        mgr.Initialize(lower.Name, lower);
+        mgr.Initialize(upper.Name, upper);
+        mgr.Initialize("Failed", new ArrProcessState { Name = "Failed", Kind = "category" });
+        mgr.Update(lower.Name, state => state.Alive = true);
+        mgr.GetState(lower.Name)!.Alive.Should().BeTrue();
+        mgr.GetState(upper.Name)!.Alive.Should().BeFalse();
+        mgr.GetAll().Should().HaveCount(3);
+        mgr.RemoveIfCurrent(lower);
+        mgr.GetState(lower.Name).Should().BeNull();
+        mgr.GetState(upper.Name).Should().BeSameAs(upper);
+        mgr.GetState("failed").Should().NotBeNull();
+    }
+
+    [Fact]
     public async Task ConcurrentUpdates_DoNotThrowOrCorrupt()
     {
         var mgr = CreateManager();

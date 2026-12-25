@@ -333,6 +333,54 @@ it("lists every client together by name with the same controls and shared settin
   }
 });
 
+it("keeps the saved configuration section locked across navigation until the request completes", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const current = {
+    ...structuredClone(configWithInstances),
+    Settings: {
+      ...configWithInstances.Settings,
+      ConsoleLevel: "INFO",
+      AutoUpdateCron: "0 3 * * 0",
+      AutoUpdateChannel: "latest",
+    },
+  };
+  const post = vi.fn(async () => {
+    await gate;
+    current.Settings.FailedCategory = "failed-updated";
+    return HttpResponse.json(okUpdateResponse);
+  });
+  server.use(
+    http.get("/web/config", () => HttpResponse.json(current)),
+    http.post("/web/config", post),
+  );
+  renderConfig();
+  const field = await screen.findByLabelText("Failed Category");
+  fireEvent.change(field, { target: { value: "failed-updated" } });
+  try {
+    await userEvent.click(
+      screen.getByRole("button", { name: "Save", exact: true }),
+    );
+    await waitFor(() => expect(post).toHaveBeenCalled());
+    expect(field).toBeDisabled();
+    await openSection("Interface & Access");
+    const port = await screen.findByLabelText("WebUI Port");
+    expect(port).toBeEnabled();
+    fireEvent.change(port, { target: { value: "7000" } });
+    await openSection("General");
+    expect(await screen.findByLabelText("Failed Category")).toBeDisabled();
+  } finally {
+    release();
+  }
+  await waitFor(() =>
+    expect(screen.getByLabelText("Failed Category")).toBeEnabled(),
+  );
+  await openSection("Interface & Access");
+  expect(await screen.findByLabelText("WebUI Port")).toHaveValue("7000");
+});
+
 // ── delete button rendering ───────────────────────────────────────────────────
 
 describe("ConfigView – delete button rendering", () => {
@@ -900,10 +948,15 @@ describe("ConfigView – section persistence", () => {
       },
     };
     let saved: { changes: Record<string, unknown> } | null = null;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     server.use(
       http.get("/web/config", () => HttpResponse.json(stored)),
       http.post("/web/config", async ({ request }) => {
         saved = (await request.json()) as { changes: Record<string, unknown> };
+        await gate;
         stored = {
           ...stored,
           qBit: { ...stored.qBit, Host: String(saved.changes["qBit.Host"]) },
@@ -935,15 +988,25 @@ describe("ConfigView – section persistence", () => {
     });
     await user.clear(host);
     await user.type(host, "seedbox.local");
-    await user.click(
-      within(
-        screen.getByRole("dialog", {
-          name: /^Configure /,
+    try {
+      await user.click(
+        within(
+          screen.getByRole("dialog", {
+            name: /^Configure /,
+          }),
+        ).getByRole("button", {
+          name: /^Save$/,
         }),
-      ).getByRole("button", {
-        name: /^Save$/,
-      }),
-    );
+      );
+      await waitFor(() => expect(saved).not.toBeNull());
+      expect(host).toBeDisabled();
+      expect(host.closest("fieldset")).toHaveAttribute("inert");
+      expect(
+        screen.getByRole("button", { name: "Open Shared Settings" }),
+      ).toBeDisabled();
+    } finally {
+      release();
+    }
     await screen.findByText("Configuration saved");
     await waitFor(() => {
       expect(
@@ -2282,6 +2345,11 @@ it("shows a loading error in the Settings workspace and retries", async () => {
 
 it("edits tracker scopes with the keyboard and saves only the chosen scope", async () => {
   let savedRules: unknown = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let posted = false;
   const user = userEvent.setup();
   server.use(
     http.get("/web/config", () =>
@@ -2296,6 +2364,8 @@ it("edits tracker scopes with the keyboard and saves only the chosen scope", asy
       const body = (await request.json()) as {
         changes: Record<string, unknown>;
       };
+      posted = true;
+      await gate;
       savedRules = body.changes.Trackers;
       return HttpResponse.json(okUpdateResponse);
     }),
@@ -2348,7 +2418,16 @@ it("edits tracker scopes with the keyboard and saves only the chosen scope", asy
     screen.getByRole("option", { name: "Seeding time only" }),
   ).toBeVisible();
   await user.click(screen.getByRole("option", { name: "Ratio only" }));
-  await user.click(tracker.getByRole("button", { name: "Save" }));
+  try {
+    await user.click(tracker.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(posted).toBe(true));
+    expect(tracker.getByRole("textbox", { name: "URI" })).toBeDisabled();
+    expect(
+      tracker.getByRole("button", { name: "Edit assignments" }),
+    ).toBeDisabled();
+  } finally {
+    release();
+  }
   await waitFor(() =>
     expect(savedRules).toEqual([
       expect.objectContaining({

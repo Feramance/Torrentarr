@@ -32,6 +32,15 @@ public sealed class RemovalPolicyValidationTests
     }
 
     [Fact]
+    public void ValidatesTheLiteralNativeCategoryOverrideRatherThanItsCanonicalAlias()
+    {
+        var config = Config(3, 2, -1);
+        config.TorrentClients["fixture"].CategorySeeding.Categories.Add(new() { Name = "FAILED /Child", RemoveTorrent = 2 });
+        RemovalPolicyValidation.Find(config).Should().ContainSingle().Which.Should().Be(new RemovalPolicyValidation.Contradiction(
+            "fixture", "FAILED /Child", "", "Time-only removal requires a positive MaxSeedingTime."));
+    }
+
+    [Fact]
     public void ValidatesCategoryArrAndTrackerPoliciesInRuntimePrecedence()
     {
         var config = Config(3, 2, -1);

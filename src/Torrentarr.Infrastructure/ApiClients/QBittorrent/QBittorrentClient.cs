@@ -562,7 +562,10 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             return response;
         }
-        return (await ReadTorrentInventoryAsync(await ReadAsync(), cancellationToken, ReadAsync, verifiedVersion)).Torrents;
+        var inventory = (await ReadTorrentInventoryAsync(await ReadAsync(), cancellationToken, ReadAsync, verifiedVersion)).Torrents;
+        if (!CategoryOwnershipHelper.InventoryMatchesCategoryScope(category, inventory))
+            throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "category inventory", "malformed-response"));
+        return inventory;
     }
 
     public virtual Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)

@@ -312,7 +312,7 @@ public partial class ArrImportService
                 throw new IOException("The saved queue action predates verified payload paths or has an uncertain blocklist result.");
             if (!_config.ArrInstances.TryGetValue(action.Arr, out var arr) || action.Server != ArrActivityTracking.ServerKey(arr)
                 || !CategoryPathHelper.CategoryEquals(arr.Category, action.Category)
-                || !CategoryPathHelper.CategoryEquals(torrent.Category, action.TorrentCategory)
+                || !torrent.HasObservedCategory || torrent.Category != action.TorrentCategory
                 || action.RequireClientRoute && (!arr.Managed || arr.SearchOnly))
                 throw new IOException("The Arr instance or category changed after queue verification.");
             var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
@@ -727,7 +727,7 @@ public partial class ArrImportService
         var library = await rows.SingleOrDefaultAsync(ct);
         if (library != null && (library.Imported || library.AutoDeletePendingAddedOn != null
             || library.TorrentAddedOn != torrent.AddedOn || library.ArrInstance != section
-            || !CategoryPathHelper.CategoryEquals(library.Category, torrent.Category)
+            || library.ClientCategory != torrent.Category
             || library.ImportSubmittedAt is { } submitted && (submitted < torrent.AddedOn || submitted >= plan.CheckedAt)))
             return false;
 

@@ -1740,8 +1740,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     internal static bool IsOperationScope(TorrentInfo torrent, MaintenanceConfig cfg, MaintenanceOperation operation)
     {
         var policy = MaintenancePolicies.Get(cfg, operation);
-        return policy == null || ((policy.IncludedCategories.Count == 0 || policy.IncludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase))
-            && !policy.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
+        return policy == null || ((policy.IncludedCategories.Count == 0 || policy.IncludedCategories.Contains(torrent.Category, StringComparer.Ordinal))
+            && !policy.ExcludedCategories.Contains(torrent.Category, StringComparer.Ordinal)
             && TorrentTags.MatchAny(torrent.Tags, policy.ExcludedTags) == null);
     }
 
@@ -1754,16 +1754,16 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
 
     internal static bool IsCategoryAndTagInScope(TorrentInfo torrent, TorrentClientInstanceConfig cfg, TorrentarrConfig config, MaintenanceOperation? operation = null)
     {
-        if (cfg.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)) return false;
+        if (cfg.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.Ordinal)) return false;
         if (torrent.IsAutomationExcluded() || TorrentTags.MatchAny(torrent.Tags, cfg.Maintenance.ExcludedTags) != null) return false;
         var scope = operation.HasValue ? MaintenancePolicies.Get(cfg.Maintenance, operation.Value)?.Scope : null;
         return (scope is null or "inherit" ? cfg.Maintenance.Scope : scope).ToLowerInvariant() switch
         {
             "all" => true,
-            "explicit" => cfg.Maintenance.ExplicitCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase),
-            _ => CategoryPathHelper.MatchesConfigured(torrent.Category, cfg.ManagedCategories, cfg.MatchSubcategories) != null
+            "explicit" => cfg.Maintenance.ExplicitCategories.Contains(torrent.Category, StringComparer.Ordinal),
+            _ => CategoryPathHelper.MatchesObserved(torrent.Category, cfg.ManagedCategories, cfg.MatchSubcategories) != null
                 || config.ArrInstances.Values.Any(a =>
-                    CategoryPathHelper.MatchesConfigured(torrent.Category, [a.Category], cfg.MatchSubcategories) != null)
+                    CategoryPathHelper.MatchesObserved(torrent.Category, [a.Category], cfg.MatchSubcategories) != null)
         };
     }
 

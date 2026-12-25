@@ -72,6 +72,7 @@ public class QBitCategoryWorkerManagerTests
         var retired = new ArrProcessState { Name = "qbit-old", Kind = "category", Category = "old", Alive = false, SeedingCount = 8 };
         state.Initialize(retired.Name, retired);
         state.Initialize("host", new ArrProcessState { Name = "host", Kind = "host", Alive = true });
+        state.Initialize("Failed", new ArrProcessState { Name = "Failed", Kind = "category", Category = "failed", Alive = true });
         using var services = new ServiceCollection().BuildServiceProvider();
         var connectivity = new Mock<IConnectivityService>();
         connectivity.Setup(c => c.IsConnectedAsync(It.IsAny<CancellationToken>())).Returns(async (CancellationToken ct) =>
@@ -86,6 +87,7 @@ public class QBitCategoryWorkerManagerTests
             await manager.SyncWorkersWithConfigAsync();
             state.GetState("qbit-old").Should().BeNull();
             state.GetState("host")!.Alive.Should().BeTrue();
+            state.GetState("Failed")!.Alive.Should().BeTrue();
             config.QBitInstances["qBit"] = new() { ManagedCategories = ["old"] };
             await manager.SyncWorkersWithConfigAsync();
             state.GetState("qbit-old").Should().NotBeNull().And.NotBeSameAs(retired);

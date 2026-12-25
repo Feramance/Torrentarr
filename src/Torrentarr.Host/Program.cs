@@ -1723,7 +1723,8 @@ class ProcessOrchestratorService : BackgroundService
     private readonly IConfigReloader? _reloader;
     private readonly SemaphoreSlim _configurationChanged = new(0, 1);
     private long _automationRevision;
-    private readonly Dictionary<string, (int Failed, int Recheck)> _specialCategoryCounts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (int? Failed, int? Recheck)> _specialCategoryCounts = new(StringComparer.OrdinalIgnoreCase);
+    private (string Failed, string Recheck) _specialCategoryTargets = ("", "");
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
     public ProcessOrchestratorService(
@@ -1765,6 +1766,39 @@ class ProcessOrchestratorService : BackgroundService
         _qbitConfigured = _config.GetAllTorrentClients().Values.Any(q =>
             !q.Disabled && q.Host != "CHANGE_ME" &&
             (q.AuthMode == "api-key" || (q.UserName != "CHANGE_ME" && q.Password != "CHANGE_ME")));
+        RefreshSpecialCategoryTargets();
+    }
+
+    private void RefreshSpecialCategoryTargets()
+    {
+        var failedCategory = CategoryPathHelper.SpecialCategoryTarget(_config.Settings.FailedCategory);
+        var recheckCategory = CategoryPathHelper.SpecialCategoryTarget(_config.Settings.RecheckCategory);
+        var failedTargetChanged = _specialCategoryTargets.Failed != failedCategory;
+        var recheckTargetChanged = _specialCategoryTargets.Recheck != recheckCategory;
+        if (!failedTargetChanged && !recheckTargetChanged) return;
+        foreach (var id in _specialCategoryCounts.Keys.ToArray())
+        {
+            var old = _specialCategoryCounts[id];
+            _specialCategoryCounts[id] = (failedTargetChanged ? null : old.Failed,
+                recheckTargetChanged ? null : old.Recheck);
+        }
+        _specialCategoryTargets = (failedCategory, recheckCategory);
+
+        // Config changes take effect even if no torrent client is currently connected.
+        void Invalidate(string name, string target)
+        {
+            _stateManager.Update(name, state =>
+            {
+                state.Category = target;
+                state.CategoryCount = target.Length == 0 ? 0 : null;
+                state.MonitoredCategoryCount = target.Length == 0 ? 0 : 1;
+                state.HandledLastPass = null;
+                state.ObservedAt = null;
+                state.ObservationError = target.Length == 0 ? null : "Waiting for a fresh observation of the configured category.";
+            });
+        }
+        if (failedTargetChanged) Invalidate("Failed", failedCategory);
+        if (recheckTargetChanged) Invalidate("Recheck", recheckCategory);
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -1804,18 +1838,20 @@ class ProcessOrchestratorService : BackgroundService
                 _stateManager.Initialize("Recheck", new ArrProcessState
                 {
                     Name = "Recheck",
-                    Category = "Recheck",
+                    Category = _specialCategoryTargets.Recheck,
                     Kind = "category",
                     Alive = false,
-                    CategoryCount = null
+                    CategoryCount = _specialCategoryTargets.Recheck.Length == 0 ? 0 : null,
+                    MonitoredCategoryCount = _specialCategoryTargets.Recheck.Length == 0 ? 0 : 1
                 });
                 _stateManager.Initialize("Failed", new ArrProcessState
                 {
                     Name = "Failed",
-                    Category = "Failed",
+                    Category = _specialCategoryTargets.Failed,
                     Kind = "category",
                     Alive = false,
-                    CategoryCount = null
+                    CategoryCount = _specialCategoryTargets.Failed.Length == 0 ? 0 : null,
+                    MonitoredCategoryCount = _specialCategoryTargets.Failed.Length == 0 ? 0 : 1
                 });
             }
 
@@ -1899,6 +1935,8 @@ class ProcessOrchestratorService : BackgroundService
     {
         using var processing = ConfigMutationGuard.EnterProcessing();
         var configured = _config.GetAllTorrentClients();
+        RefreshSpecialCategoryTargets();
+        var (failedCategory, recheckCategory) = _specialCategoryTargets;
         var failedHandled = 0;
         var recheckHandled = 0;
         var complete = true;
@@ -1912,9 +1950,9 @@ class ProcessOrchestratorService : BackgroundService
                 var recoveryDb = recoveryScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
                 var allTorrents = await ReadObservedInventoryAsync(recoveryScope.ServiceProvider, instanceName, null,
                     () => client.GetTorrentsAsync(cancellationToken: cancellationToken), cancellationToken);
-                MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, _config.Settings.RecheckCategory, client);
-                var failedTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && t.Category.Equals(_config.Settings.FailedCategory, StringComparison.OrdinalIgnoreCase)).ToList();
-                var recheckTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && t.Category.Equals(_config.Settings.RecheckCategory, StringComparison.OrdinalIgnoreCase)).ToList();
+                MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, recheckCategory, client);
+                var failedTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && CategoryPathHelper.MatchesSpecialCategory(t.Category, failedCategory)).ToList();
+                var recheckTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && CategoryPathHelper.MatchesSpecialCategory(t.Category, recheckCategory)).ToList();
                 _specialCategoryCounts[instanceName] = (failedTorrents.Count, recheckTorrents.Count);
                 foreach (var torrent in failedTorrents)
                 {
@@ -1970,16 +2008,22 @@ class ProcessOrchestratorService : BackgroundService
         }
         _stateManager.Update("Failed", s =>
         {
-            s.CategoryCount = _specialCategoryCounts.Values.Sum(counts => counts.Failed);
-            s.MonitoredCategoryCount = string.IsNullOrWhiteSpace(_config.Settings.FailedCategory) ? 0 : 1;
+            s.Category = failedCategory;
+            s.CategoryCount = failedCategory.Length == 0 ? 0
+                : _specialCategoryCounts.Values.Any(counts => counts.Failed.HasValue)
+                    ? _specialCategoryCounts.Values.Sum(counts => counts.Failed.GetValueOrDefault()) : null;
+            s.MonitoredCategoryCount = failedCategory.Length == 0 ? 0 : 1;
             s.Alive = true;
             s.ObservationError = complete ? null : "Some clients could not be inspected; retaining the last completed pass.";
             if (complete) { s.HandledLastPass = failedHandled; s.ObservedAt = DateTimeOffset.UtcNow; }
         });
         _stateManager.Update("Recheck", s =>
         {
-            s.CategoryCount = _specialCategoryCounts.Values.Sum(counts => counts.Recheck);
-            s.MonitoredCategoryCount = string.IsNullOrWhiteSpace(_config.Settings.RecheckCategory) ? 0 : 1;
+            s.Category = recheckCategory;
+            s.CategoryCount = recheckCategory.Length == 0 ? 0
+                : _specialCategoryCounts.Values.Any(counts => counts.Recheck.HasValue)
+                    ? _specialCategoryCounts.Values.Sum(counts => counts.Recheck.GetValueOrDefault()) : null;
+            s.MonitoredCategoryCount = recheckCategory.Length == 0 ? 0 : 1;
             s.Alive = true;
             s.ObservationError = complete ? null : "Some clients could not be inspected; retaining the last completed pass.";
             if (complete) { s.HandledLastPass = recheckHandled; s.ObservedAt = DateTimeOffset.UtcNow; }
@@ -2005,14 +2049,21 @@ class ProcessOrchestratorService : BackgroundService
     {
         foreach (var (instanceName, client) in _qbitManager.GetAllClients().Where(pair => clientIds.Contains(pair.Key)))
         {
+            if (_config.GetTorrentClient(instanceName) is not { Disabled: false }) continue;
+            List<TorrentInfo>? fullInventory = null;
             foreach (var category in managedCategories)
             {
+                if (CategoryOwnershipHelper.ResolveOwningCategory(_config, category, instanceName) != category) continue;
                 List<TorrentInfo> torrents;
                 try
                 {
                     using var inventoryScope = _scopeFactory.CreateScope();
-                    torrents = await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, category,
-                        () => client.GetTorrentsAsync(category, cancellationToken: cancellationToken), cancellationToken);
+                    if (CategoryOwnershipHelper.PrefixMatchAllowedForOwner(_config, category, instanceName))
+                        torrents = fullInventory ??= await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, null,
+                            () => client.GetTorrentsAsync(cancellationToken: cancellationToken), cancellationToken);
+                    else
+                        torrents = await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, category,
+                            () => client.GetTorrentsAsync(category, cancellationToken: cancellationToken), cancellationToken);
                 }
                 catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -2024,9 +2075,21 @@ class ProcessOrchestratorService : BackgroundService
                 {
                     foreach (var t in torrents)
                     {
-                        if (t.IsAutomationExcluded()) continue;
+                        if (t.IsAutomationExcluded()
+                            || CategoryOwnershipHelper.ResolveOwningCategory(_config, t.Category, instanceName) != category) continue;
                         t.QBitInstanceName = instanceName;
-                        await seeding.ApplyTrackerActionsForTorrentAsync(t, cancellationToken);
+                        TorrentInfo? current;
+                        try
+                        {
+                            current = await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, client, t, cancellationToken);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
+                        {
+                            _logger.LogDebug(ex, "[{Instance}] Pre-sort sync: target verification incomplete", instanceName);
+                            continue;
+                        }
+                        if (current != null && CategoryOwnershipHelper.ResolveOwningCategory(_config, current.Category, instanceName) == category)
+                            await seeding.ApplyTrackerActionsForTorrentAsync(current, cancellationToken);
                     }
                 }
                 if (seeding is SeedingService trackedSeeding)
@@ -2081,6 +2144,19 @@ class ProcessOrchestratorService : BackgroundService
         }
     }
 
+    private bool IsManagedTrackerPolicyTarget(TorrentInfo torrent, string instanceName, HashSet<string> managedCategories)
+        => !torrent.IsAutomationExcluded() && _config.GetTorrentClient(instanceName) is { Disabled: false }
+            && CategoryOwnershipHelper.ResolveOwningCategory(_config, torrent.Category, instanceName) is { } owner
+            && managedCategories.Contains(owner, StringComparer.Ordinal);
+
+    private static int? SelectedTrackerSortPriority(TorrentInfo torrent, IEnumerable<TrackerConfig> rules, List<TorrentTracker> announces)
+    {
+        var tags = torrent.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return rules.Where(rule => rule.SortTorrents && (SeedingService.MatchesTracker(rule, announces)
+            || rule.AddTags.Any(tag => tags.Contains(tag.Trim())))).Select(rule => (int?)rule.Priority).Max();
+    }
+
     /// <summary>
     /// qBitrr <c>Arr._sort_torrents_by_tracker_priority</c> when <c>categories</c> is set (TorrentPolicyManager).
     /// </summary>
@@ -2106,7 +2182,7 @@ class ProcessOrchestratorService : BackgroundService
                     }, cancellationToken);
 
                 torrentList = torrentList
-                    .Where(t => !t.IsAutomationExcluded() && !string.IsNullOrEmpty(t.Category) && managedCategories.Contains(t.Category))
+                    .Where(t => IsManagedTrackerPolicyTarget(t, instanceName, managedCategories))
                     .ToList();
                 foreach (var t in torrentList)
                     t.QBitInstanceName = instanceName;
@@ -2118,11 +2194,8 @@ class ProcessOrchestratorService : BackgroundService
                     if (rules.Count == 0) continue;
                     var announces = await ReadTrackersForSortAsync(client, torrent.Hash, cancellationToken);
                     if (announces == null) continue;
-                    var tags = torrent.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                        .ToHashSet(StringComparer.OrdinalIgnoreCase);
-                    var priorities = rules.Where(rule => SeedingService.MatchesTracker(rule, announces) ||
-                        rule.AddTags.Any(tag => tags.Contains(tag.Trim()))).Select(rule => rule.Priority).ToList();
-                    if (priorities.Count != 0) sortPriorities[torrent.Hash] = priorities.Max();
+                    if (SelectedTrackerSortPriority(torrent, rules, announces) is { } priority)
+                        sortPriorities[torrent.Hash] = priority;
                 }
                 torrentList = torrentList.Where(torrent => sortPriorities.ContainsKey(torrent.Hash)).ToList();
                 if (torrentList.Count <= 1) continue;
@@ -2172,7 +2245,28 @@ class ProcessOrchestratorService : BackgroundService
                 {
                     var queueTorrents = sortedTorrents.Where(t => queueMembership.GetValueOrDefault(t.Hash) == queueIsSeeding).ToList();
                     foreach (var torrent in queueTorrents.AsEnumerable().Reverse())
-                        await client.SetTopPriorityAsync(torrent.Hash, cancellationToken);
+                    {
+                        using var verification = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                        verification.CancelAfter(TimeSpan.FromSeconds(5));
+                        TorrentInfo? current;
+                        List<TorrentTracker>? announces;
+                        try
+                        {
+                            announces = await ReadTrackersForSortAsync(client, torrent.Hash, verification.Token);
+                            if (announces == null) continue;
+                            current = await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, client, torrent, verification.Token);
+                            verification.Token.ThrowIfCancellationRequested();
+                        }
+                        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+                        {
+                            _logger.LogDebug(ex, "[{Instance}] SortTorrents: target verification incomplete", instanceName);
+                            continue;
+                        }
+                        if (current == null || !IsManagedTrackerPolicyTarget(current, instanceName, managedCategories)
+                            || TorrentPolicyHelper.IsQueueSeedingForSort(current.State) != queueIsSeeding
+                            || SelectedTrackerSortPriority(current, TrackerRules.ForTorrent(_config, current), announces) != sortPriorities[torrent.Hash]) continue;
+                        await client.SetTopPriorityAsync(current.Hash, cancellationToken);
+                    }
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }

@@ -138,7 +138,8 @@ internal static class PersistedTorrentTimers
             return null;
         var client = torrent.ClientInstanceId.ToUpperInvariant();
         var hash = torrent.Hash.ToUpperInvariant();
-        var category = CategoryPathHelper.NormalizeCategory(torrent.Category);
+        // Native category paths are exact identity; configured path normalization loses significant whitespace.
+        var category = torrent.Category;
         var observationId = Guid.NewGuid();
         ObservationsInFlight[observationId] = new(PendingAdditionalStallReset.DatabaseIdentity(db), client, hash,
             torrent.AddedOn, kind, category, observedAt);
@@ -291,7 +292,7 @@ internal static class PersistedTorrentTimers
             var storageHolds = new Dictionary<(string Hash, long AddedOn), bool>();
             bool ScopeInterrupted(TorrentTimer row, TorrentInfo item)
             {
-                if (item.HasObservedCategory && row.Category != CategoryPathHelper.NormalizeCategory(item.Category)) return true;
+                if (item.HasObservedCategory && row.Category != item.Category) return true;
                 var key = (row.Hash, row.AddedOn);
                 if (!storageHolds.TryGetValue(key, out var held))
                     storageHolds[key] = held = FreeSpacePauseGuard.IsOwnedOrMarked(db, clientId, item);

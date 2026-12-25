@@ -960,6 +960,69 @@ public sealed class TorrentProcessorTests : IDisposable
         await act.Should().ThrowAsync<TorrentProcessingUnavailableException>();
     }
 
+    [Theory]
+    [InlineData("Other", false)]
+    [InlineData("movies", false)]
+    [InlineData("Movies/Child", true)]
+    [InlineData("Movies", true)]
+    public async Task FilteredInventoryNeverProcessesForeignOwnerAndWithholdsInvalidClient(string secondCategory, bool validResponse)
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.Tagless = true;
+        config.TorrentClients["bad"] = new() { Host = "fixture-bad" };
+        config.TorrentClients["good"] = new() { Host = "fixture-good" };
+        config.ArrInstances["Radarr"] = new() { Category = "Movies" };
+        config.ArrInstances["Other"] = new() { Category = "Other" };
+        var old = new TorrentInfo
+        {
+            Hash = "foreign",
+            Category = "Movies",
+            ClientInstanceId = "bad",
+            AddedOn = 1,
+            State = "metaDL",
+            ObservedAtUnixSeconds = 100,
+            AmountLeft = 0
+        };
+        Assert.Equal(160, DownloadStallTracker.ObserveDeadline(_db, config.GetTorrentClient("bad"), old, 100, 0, 60, additional: true));
+        var input = new TorrentInfo { Hash = "target", Category = "Movies", ClientInstanceId = "bad", State = "checkingUP", AddedOn = 1 };
+        var foreign = new TorrentInfo
+        {
+            Hash = old.Hash,
+            Category = secondCategory,
+            ClientInstanceId = "bad",
+            AddedOn = 2,
+            State = "checkingUP"
+        };
+        var good = new TorrentInfo { Hash = "healthy", Category = "Movies", ClientInstanceId = "good", State = "checkingUP", AddedOn = 1 };
+        var badClient = new Mock<ITorrentClient>();
+        badClient.Setup(c => c.GetTorrentsAsync("Movies", null, It.IsAny<CancellationToken>())).ReturnsAsync([input, foreign]);
+        var goodClient = new Mock<ITorrentClient>();
+        goodClient.Setup(c => c.GetTorrentsAsync("Movies", null, It.IsAny<CancellationToken>())).ReturnsAsync([good]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["bad"] = badClient.Object, ["good"] = goodClient.Object });
+        registry.Setup(r => r.GetClient("bad")).Returns(badClient.Object);
+        registry.Setup(r => r.GetClient("good")).Returns(goodClient.Object);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new());
+
+        if (validResponse) await processor.ProcessTorrentsAsync("Movies");
+        else
+            await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("Movies")).Should().ThrowAsync<AggregateException>();
+
+        var expected = !validResponse ? new[] { "healthy" } : secondCategory == "Movies"
+            ? new[] { "target", "foreign", "healthy" } : new[] { "target", "healthy" };
+        (await _db.TorrentLibrary.Select(t => t.Hash).ToListAsync()).Should().BeEquivalentTo(expected);
+        if (!validResponse)
+        {
+            Assert.Equal(160, _db.TorrentTimers.AsNoTracking().Single(t => t.Hash == "FOREIGN" && t.AddedOn == 1
+                && t.Kind == PersistedTorrentTimers.MetadataObservation).ExpiresAtUtc);
+            badClient.Verify(c => c.GetTorrentsAsync(null, It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+        }
+        badClient.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+        badClient.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
+        badClient.Verify(c => c.SetFilePriorityAsync(It.IsAny<string>(), It.IsAny<int[]>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     [Fact]
     public async Task PartialClientOutage_ProcessesHealthyInventoryWithoutReportingOverallSuccess()
     {
@@ -1124,6 +1187,7 @@ public sealed class TorrentProcessorTests : IDisposable
         var config = new TorrentarrConfig(); config.Settings.Tagless = true;
         config.TorrentClients[name] = new() { AutoResume = enabled, Host = "fixture", ManagedCategories = [category] };
         if (allocated) config.TorrentClients[name].FreeSpace.Add(new() { Enabled = true });
+        var addedOn = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds();
         TorrentInfo Row(string endpoint) => new()
         {
             Hash = "manual",
@@ -1131,7 +1195,7 @@ public sealed class TorrentProcessorTests : IDisposable
             ClientInstanceId = name,
             Category = category,
             State = "pausedDL",
-            AddedOn = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds(),
+            AddedOn = addedOn,
             Progress = 0.5,
             AmountLeft = 100,
             Tags = tags,

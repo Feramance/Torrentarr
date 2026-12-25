@@ -72,13 +72,19 @@ public static class TorrentClientApiBuilder
             };
         });
 
+    internal static HashSet<string> MonitoredCategories(TorrentClientInstanceConfig client, IEnumerable<string> arrCategories)
+        => client.ManagedCategories.Concat(arrCategories)
+            .Select(CategoryPathHelper.NormalizeCategory)
+            .Where(category => category.Length != 0)
+            .ToHashSet(StringComparer.Ordinal);
+
     public static async Task<List<object>> CategoriesAsync(TorrentarrConfig config, ITorrentClientRegistry registry, bool extendedPolicy = false, CancellationToken ct = default, TorrentStatisticsSnapshots? snapshots = null)
     {
         var categories = new List<object>();
         Exception? failure = null;
         var inspected = 0;
-        var arrCategories = config.ArrInstances.Values.Select(a => a.Category)
-            .Where(c => !string.IsNullOrWhiteSpace(c)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var arrCategories = config.ArrInstances.Values.Select(a => CategoryPathHelper.NormalizeCategory(a.Category))
+            .Where(c => c.Length != 0).ToHashSet(StringComparer.Ordinal);
         foreach (var (id, cfg) in config.GetAllTorrentClients())
         {
             if (cfg.Disabled || string.IsNullOrWhiteSpace(cfg.Host) || cfg.Host == "CHANGE_ME") continue;
@@ -103,10 +109,10 @@ public static class TorrentClientApiBuilder
             { failure = new TimeoutException("Torrent-client category inspection timed out."); continue; }
             catch (Exception ex) when (ex is not OperationCanceledException)
             { failure = ex; continue; }
-            var byOwner = torrents.ToLookup(t => CategoryOwnershipHelper.ResolveOwningCategory(config, t.Category, id) ?? "", StringComparer.OrdinalIgnoreCase);
-            foreach (var category in cfg.ManagedCategories.Union(arrCategories, StringComparer.OrdinalIgnoreCase))
+            var byOwner = torrents.ToLookup(t => CategoryOwnershipHelper.ResolveOwningCategory(config, t.Category, id) ?? "", StringComparer.Ordinal);
+            foreach (var category in MonitoredCategories(cfg, arrCategories))
             {
-                var inCategory = byOwner[CategoryPathHelper.NormalizeCategory(category)].ToList();
+                var inCategory = byOwner[category].ToList();
                 var seeding = inCategory.Where(t => t.IsSeeding).ToList();
                 var row = new Dictionary<string, object?>
                 {

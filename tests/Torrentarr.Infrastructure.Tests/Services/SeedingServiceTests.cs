@@ -49,7 +49,7 @@ public class SeedingServiceTests
         var timeout = new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent trackers", "timeout"));
         client.Setup(c => c.GetTorrentTrackersAsync("first", It.IsAny<CancellationToken>())).ThrowsAsync(timeout);
         using var pass = workerPass ? new QBittorrentClient.TrackerReadPass() : null;
-        var torrent = new TorrentInfo { QBitInstanceName = "client", Hash = "first", Progress = 0.5 };
+        var torrent = new TorrentInfo { QBitInstanceName = "client", Hash = "first", Category = "movies", Progress = 0.5 };
         if (workerPass)
             (await FluentActions.Awaiting(() => service.ApplyTrackerActionsForTorrentAsync(torrent)).Should().ThrowAsync<HttpRequestException>())
                 .Which.Should().BeSameAs(timeout);
@@ -66,7 +66,7 @@ public class SeedingServiceTests
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var config = new TorrentarrConfig();
-        config.TorrentClients["client"] = new() { CategorySeeding = new() { DownloadRateLimitPerTorrent = 123 } };
+        config.TorrentClients["client"] = new() { ManagedCategories = ["movies"], CategorySeeding = new() { DownloadRateLimitPerTorrent = 123 } };
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         var timeout = new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent trackers", "timeout"));
@@ -75,7 +75,7 @@ public class SeedingServiceTests
         registry.Setup(r => r.GetClient("client")).Returns(client.Object);
         var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
 
-        var torrent = new TorrentInfo { ClientInstanceId = "client", Hash = "fixture", IsPrivate = true };
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Hash = "fixture", Category = "movies", IsPrivate = true };
         (await FluentActions.Awaiting(() => service.ApplySeedingLimitsAsync(torrent)).Should().ThrowAsync<HttpRequestException>())
             .Which.Should().BeSameAs(timeout);
         client.Verify(c => c.SetDownloadLimitAsync("fixture", It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never());
@@ -124,6 +124,7 @@ public class SeedingServiceTests
         config.Settings.Tagless = true;
         config.TorrentClients["client"] = new()
         {
+            ManagedCategories = ["movies"],
             Trackers = [new() { Uri = "tracker.example", SuperSeedMode = false }]
         };
         var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
@@ -184,6 +185,7 @@ public class SeedingServiceTests
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new()
         {
+            ManagedCategories = ["movies"],
             Trackers = [new() { Uri = "https://tracker.example/announce", AddTags = ["QBITRR-IGNORED, tracker-tag", "torrentarr-recovery-hold"] }]
         };
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
@@ -198,7 +200,7 @@ public class SeedingServiceTests
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
         var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
         (await service.EnsureAllTrackerTagsExistAsync()).Should().BeTrue();
-        var torrent = new TorrentInfo { ClientInstanceId = "client", Hash = "hash", AddedOn = 1 };
+        var torrent = new TorrentInfo { Category = "movies", ClientInstanceId = "client", Hash = "hash", AddedOn = 1 };
         client.Setup(c => c.GetTorrentAsync("hash", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         await service.ApplyTrackerActionsForTorrentAsync(torrent);
         client.Verify(c => c.CreateTagsAsync(It.Is<List<string>>(tags => tags.Count == 1 && tags[0] == "tracker-tag"), It.IsAny<CancellationToken>()), Times.Once);
@@ -211,11 +213,12 @@ public class SeedingServiceTests
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new()
         {
+            ManagedCategories = ["movies"],
             Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "and", AllowClientRatioClearance = true, MinimumRatio = 99 }, Uri = "tracker.example", RemoveIfExists = true,
              }]
         };
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var torrent = new TorrentInfo { ClientInstanceId = "client", Hash = "hash", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, IsPrivate = true };
+        var torrent = new TorrentInfo { Category = "movies", ClientInstanceId = "client", Hash = "hash", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, IsPrivate = true };
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
@@ -238,6 +241,7 @@ public class SeedingServiceTests
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new()
         {
+            ManagedCategories = ["movies"],
             Trackers = [new() { Uri = "tracker.example", SuperSeedMode = !desired },
             new() { Uri = "tracker.example", Priority = 1, SuperSeedMode = desired }]
         };
@@ -248,7 +252,7 @@ public class SeedingServiceTests
         client.Setup(c => c.SetSuperSeedingAsync("hash", desired, It.IsAny<CancellationToken>())).ReturnsAsync(true);
         var registry = new Mock<ITorrentClientRegistry>(); registry.Setup(r => r.GetClient("client")).Returns(client.Object);
         var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
-        var torrent = new TorrentInfo { Hash = "hash", ClientInstanceId = "client", SuperSeeding = observed, AddedOn = 1 };
+        var torrent = new TorrentInfo { Category = "movies", Hash = "hash", ClientInstanceId = "client", SuperSeeding = observed, AddedOn = 1 };
         client.Setup(c => c.GetTorrentAsync("hash", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
         await service.ApplyTrackerActionsForTorrentAsync(torrent);
         await service.ApplyTrackerActionsForTorrentAsync(torrent);
@@ -522,6 +526,176 @@ public class SeedingServiceTests
 
         SeedingService.ApplyCategoryOverride(baseConfig, "tv/4k", matchSubcategories: false)
             .MaxUploadRatio.Should().Be(3.0);
+    }
+
+    [Theory]
+    [InlineData("tv /4k", true, 48)]
+    [InlineData("tv/ 4k", true, 24)]
+    [InlineData("tv/ 4k", false, 48)]
+    [InlineData("tv/4k", true, 1)]
+    [InlineData("tv/4k", false, 1)]
+    public void CategoryProtectionOverrideUsesNativeRawCategoryRatherThanWeakeningOtherCategories(string nativeCategory, bool matchSubcategories, double expectedHours)
+    {
+        var defaults = new CategorySeedingConfig
+        {
+            Protection = new() { Enabled = true, CompletionMode = "time", MinimumSeedHours = 48 },
+            Categories =
+            [
+                new() { Name = "tv", Protection = new() { MinimumSeedHours = 24 } },
+                new() { Name = " tv // 4k ", Protection = new() { MinimumSeedHours = 1 } }
+            ]
+        };
+        var effective = SeedingService.ApplyCategoryOverride(defaults, nativeCategory, matchSubcategories);
+        effective.Protection!.MinimumSeedHours.Should().Be(expectedHours);
+    }
+
+    [Fact]
+    public void ConfigValidationStillChecksCanonicalizedConfiguredCategoryOverrides()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new()
+        {
+            CategorySeeding = new() { Categories = [new() { Name = " tv // 4k ", RemoveTorrent = 0 }] }
+        };
+        ConfigValidationHelper.ValidateProtection(config).Should().Contain("invalid removal mode");
+    }
+
+    [Theory]
+    [InlineData("FAILED /Child", false, 48)]
+    [InlineData("FAILED /Child", true, 48)]
+    [InlineData("FAILED /Child/leaf", true, 48)]
+    [InlineData("FAILED /Child/leaf", false, 1)]
+    [InlineData("FAILED/Child", false, 1)]
+    [InlineData("FAILED/Child/leaf", true, 1)]
+    public void ExplicitRawCategoryOverridesDoNotInheritThroughNormalizedAliases(string category, bool descendants, int hours)
+    {
+        var policy = new CategorySeedingConfig
+        {
+            Protection = new() { Enabled = false, MinimumSeedHours = 1 },
+            Categories = [new() { Name = "FAILED /Child", Protection = new() { Enabled = true, MinimumSeedHours = 48 } }]
+        };
+        var effective = SeedingService.ApplyCategoryOverride(policy, category, descendants);
+        effective.Protection!.MinimumSeedHours.Should().Be(hours);
+        effective.Protection.Enabled.Should().Be(hours == 48);
+    }
+
+    [Theory]
+    [InlineData("FAILED /Child", false, false, false, false)]
+    [InlineData("FAILED/Child", false, false, false, true)]
+    [InlineData("FAILED/Child/leaf", true, false, false, true)]
+    [InlineData("FAILED/Child", false, true, false, true)]
+    [InlineData("FAILED/Child", false, false, true, false)]
+    [InlineData("unrelated", true, false, false, false)]
+    public void AmbiguousRawCategoryProtectionNeverPermitsUnverifiedRemoval(string category, bool descendants,
+        bool lostRegistration, bool explicitCanonical, bool ambiguous)
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.FailedCategory = "FAILED /Child";
+        config.TorrentClients["client"] = new()
+        {
+            MatchSubcategories = descendants,
+            CategorySeeding = new()
+            {
+                RemoveTorrent = 1,
+                Protection = new() { Enabled = false },
+                Categories = [new() { Name = "FAILED /Child", Protection = new() { Enabled = true, CompletionMode = "time", MinimumSeedHours = 48 } }]
+            }
+        };
+        if (explicitCanonical)
+            config.TorrentClients["client"].CategorySeeding.Categories.Add(new() { Name = "FAILED/Child", Protection = new() { Enabled = false } });
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Category = category,
+            Hash = "fixture",
+            AddedOn = 1,
+            Progress = 1,
+            AmountLeft = 0,
+            IsPrivate = false,
+            Ratio = 0,
+            SeedingTime = 0,
+            RatioLimit = 1,
+            SeedingTimeLimit = 60
+        };
+        var service = CreateService(config);
+        var trackers = new List<TorrentTracker>
+        {
+            new() { Url = "https://tracker.example/announce", Status = lostRegistration ? 4 : 2,
+                Msg = lostRegistration ? "torrent not registered" : "" }
+        };
+        var decisions = service.GetProtectionDecisions(torrent, trackers);
+        if (ambiguous)
+        {
+            decisions.Should().Contain(d => d.State == "unknown" && d.UnknownReason == "invalid-protection-evidence"
+                && d.Reason.Contains("category", StringComparison.OrdinalIgnoreCase) && d.NativeStopLimitRisk);
+            service.HasConfiguredProtection(torrent).Should().BeTrue();
+            service.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
+            if (lostRegistration) decisions.Should().Contain(d => d.TrackerRegistrationRejected);
+        }
+        else if (category == "FAILED /Child")
+            service.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
+        else
+            service.HnrAllowsDelete(torrent, trackers).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("protective-canonical")]
+    [InlineData("veto-only")]
+    [InlineData("conflicting-runtime")]
+    public void AmbiguousCategoryAliasesHoldEvenWithoutAnInheritedProtectionPolicy(string scenario)
+    {
+        var config = new TorrentarrConfig();
+        var policy = new CategorySeedingConfig { RemoveTorrent = 1, MaxUploadRatio = 1 };
+        config.TorrentClients["client"] = new() { CategorySeeding = policy, MatchSubcategories = true };
+        var native = "movies/ child";
+        if (scenario == "protective-canonical")
+            policy.Categories = [new() { Name = "movies/child", Protection = new() { Enabled = true, MinimumSeedHours = 48 } },
+                new() { Name = "movies", Protection = new() { Enabled = false } }];
+        else if (scenario == "veto-only")
+            policy.Categories = [new() { Name = "movies/child", RemoveTorrent = -1 }];
+        else
+            policy.Categories = [new() { Name = native, Protection = new() { Enabled = false } },
+                new() { Name = native, Protection = new() { Enabled = true, MinimumSeedHours = 48 } }];
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Category = native,
+            Hash = "fixture",
+            AddedOn = 1,
+            Progress = 1,
+            AmountLeft = 0,
+            IsPrivate = false,
+            Ratio = 2,
+            SeedingTime = 0,
+            RatioLimit = 1,
+            SeedingTimeLimit = 60
+        };
+        var service = CreateService(config);
+        var trackers = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 2 } };
+        service.GetProtectionDecisions(torrent, trackers).Should().Contain(d => d.State == "unknown"
+            && d.UnknownReason == "invalid-protection-evidence");
+        service.HasConfiguredProtection(torrent).Should().BeTrue();
+        service.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("duplicate-raw")]
+    [InlineData("duplicate-legacy")]
+    [InlineData("invalid-raw")]
+    public void CategoryProtectionValidationUsesRawAndLegacyOverrideIdentity(string scenario)
+    {
+        var config = new TorrentarrConfig();
+        var policy = new CategorySeedingConfig
+        {
+            Categories = [new() { Name = "FAILED /Child", Protection = new() { Enabled = true } }]
+        };
+        config.TorrentClients["client"] = new() { CategorySeeding = policy };
+        if (scenario == "duplicate-raw") policy.Categories.Add(new() { Name = "FAILED /Child", Protection = new() { Enabled = false } });
+        else if (scenario == "duplicate-legacy")
+            policy.Categories.AddRange([new() { Name = "FAILED // Child" }, new() { Name = "FAILED/Child" }]);
+        else policy.Categories[0].RemoveTorrent = 0;
+        var error = ConfigValidationHelper.ValidateProtection(config);
+        error.Should().Contain(scenario == "invalid-raw" ? "invalid removal mode" : "duplicate");
     }
 
     [Fact]

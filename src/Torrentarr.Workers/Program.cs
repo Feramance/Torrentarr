@@ -178,7 +178,12 @@ try
     builder.Services.AddSingleton<IConfigReloader>(sp => sp.GetRequiredService<ConfigReloader>());
     builder.Services.AddHostedService(sp => sp.GetRequiredService<ConfigReloader>());
     builder.Services.AddSingleton(runtimeMetrics);
-    builder.Services.AddSingleton(new WorkerContext { InstanceName = instanceName, StartingRevision = startingRevision });
+    builder.Services.AddSingleton(new WorkerContext
+    {
+        InstanceName = instanceName,
+        StartingRevision = startingRevision,
+        LaunchCategory = Environment.GetEnvironmentVariable(WorkerHeartbeat.LaunchCategoryVariable)
+    });
 
     // Add database context - use same dbPath as defined at startup
     builder.Services.AddDbContext<TorrentarrDbContext>(options =>
@@ -305,6 +310,7 @@ class WorkerContext
     private readonly AsyncLocal<string?> _operationName = new();
     public IConfigReloader? Reloader { get; set; }
     public long StartingRevision { get; init; }
+    public string? LaunchCategory { get; init; }
     public string InstanceName { get => _operationName.Value ?? Reloader?.ResolveInstanceName(_name, StartingRevision) ?? _name; set => _name = value; }
     public IDisposable BeginOperation()
     {
@@ -334,6 +340,8 @@ class ArrWorkerService : BackgroundService
     private readonly IConfigReloader? _reloader;
     private long _initializedRevision;
     private readonly WorkerContext _context;
+    private readonly string _launchCategory;
+    private bool MatchesLaunchCategory => CategoryPathHelper.CategoryEquals(_launchCategory, _instanceConfig.Category);
     private readonly IServiceProvider _serviceProvider;
     private readonly QBittorrentConnectionManager _qbitManager;
     private readonly IConnectivityService _connectivityService;
@@ -373,6 +381,7 @@ class ArrWorkerService : BackgroundService
         _config = config;
         _reloader = serviceProvider.GetService<IConfigReloader>();
         _context = context;
+        _launchCategory = CategoryPathHelper.NormalizeCategory(context.LaunchCategory ?? instanceConfig.Category);
         _context.Reloader = _reloader;
         _serviceProvider = serviceProvider;
         _qbitManager = qbitManager;
@@ -391,8 +400,12 @@ class ArrWorkerService : BackgroundService
         initialization.CancelAfter(WorkerLoopProgress.CycleTimeout);
         try
         {
+            using var configuration = _config.BeginOperation(_context.InstanceName);
+            using var identity = _context.BeginOperation();
+            if (!MatchesLaunchCategory) throw new ConfigurationBusyException("Waiting for category handoff.");
             if (!_instanceConfig.SearchOnly)
                 await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), initialization.Token);
+            RequireCurrentConfiguration();
             await InitializeAsync(initialization.Token);
             _initialized = true;
         }
@@ -478,6 +491,11 @@ class ArrWorkerService : BackgroundService
             if (!_instanceConfig.Managed || string.IsNullOrWhiteSpace(_instanceConfig.URI) || _instanceConfig.URI == "CHANGE_ME")
             {
                 await SleepLoopAsync("Torrent", "Disabled", TimeSpan.FromSeconds(2), cancellationToken);
+                continue;
+            }
+            if (!MatchesLaunchCategory)
+            {
+                await SleepLoopAsync("Torrent", "Waiting for category handoff", TimeSpan.FromSeconds(2), cancellationToken);
                 continue;
             }
             var intervals = TorrentScanSchedule.Intervals(_config);
@@ -611,6 +629,11 @@ class ArrWorkerService : BackgroundService
                 await SleepLoopAsync("Search", "Disabled", TimeSpan.FromSeconds(2), cancellationToken);
                 continue;
             }
+            if (!MatchesLaunchCategory)
+            {
+                await SleepLoopAsync("Search", "Waiting for category handoff", TimeSpan.FromSeconds(2), cancellationToken);
+                continue;
+            }
             var cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var outcome = "cancelled";
             _logger.LogInformation("Search cycle started for {Instance}; configurationRevision={Revision}", _context.InstanceName, _config.Revision);
@@ -690,7 +713,7 @@ class ArrWorkerService : BackgroundService
     private void RequireCurrentConfiguration()
     {
         // A rename may have completed while this cycle was awaiting connectivity.
-        if (_reloader != null && (!_reloader.ReloadConfig() || !_config.IsOperationCurrent()))
+        if ((_reloader != null && !_reloader.ReloadConfig()) || !_config.IsOperationCurrent() || !MatchesLaunchCategory)
             throw new ConfigurationBusyException("Configuration changed before processing started.");
     }
 

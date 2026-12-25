@@ -25,10 +25,10 @@ internal static class RemovalPolicyValidation
         foreach (var (id, client) in config.GetAllTorrentClients())
         {
             if (client.Disabled) continue;
-            var categories = client.ManagedCategories
-                .Concat(client.CategorySeeding.Categories.Select(category => category.Name))
-                .Concat(arrs.Select(arr => arr.Category))
-                .Select(CategoryPathHelper.NormalizeCategory).Prepend("").Distinct(StringComparer.Ordinal);
+            var categories = client.ManagedCategories.Concat(arrs.Select(arr => arr.Category))
+                .Select(CategoryPathHelper.NormalizeCategory)
+                .Concat(client.CategorySeeding.Categories.Select(category => CategoryPathHelper.SeedingOverrideCategory(category.Name)))
+                .Prepend("").Distinct(StringComparer.Ordinal);
             foreach (var category in categories)
             {
                 var torrent = new TorrentInfo { ClientInstanceId = id, Category = category };

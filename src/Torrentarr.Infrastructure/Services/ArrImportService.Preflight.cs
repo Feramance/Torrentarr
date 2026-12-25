@@ -1164,7 +1164,7 @@ public partial class ArrImportService
     private static bool ImportSourceMatches(TorrentInfo expected, TorrentInfo? torrent, bool requireComplete) =>
         torrent != null && HashMatches(torrent.Hash, expected.Hash) && torrent.AddedOn == expected.AddedOn && !torrent.IsAutomationExcluded()
         && string.Equals(torrent.EndpointBinding, expected.EndpointBinding, StringComparison.Ordinal)
-        && CategoryPathHelper.CategoryEquals(torrent.Category, expected.Category)
+        && expected.HasObservedCategory && torrent.HasObservedCategory && torrent.Category == expected.Category
         && ClientPathKey(torrent.SavePath) == ClientPathKey(expected.SavePath)
         && ClientPathKey(torrent.ContentPath) == ClientPathKey(expected.ContentPath)
         && (!requireComplete || torrent.Progress >= 1 && torrent.ObservedAmountLeft == 0

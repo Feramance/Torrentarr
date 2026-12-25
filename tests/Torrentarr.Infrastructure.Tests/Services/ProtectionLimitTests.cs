@@ -936,6 +936,7 @@ public sealed class ProtectionLimitTests
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new()
         {
+            ManagedCategories = ["movies"],
             Trackers = [new() { Uri = "tracker.example", Protection = new() { MinimumSeedHours = 48 } }]
         };
         var (service, client, _) = Create(config);
@@ -943,6 +944,7 @@ public sealed class ProtectionLimitTests
         {
             ClientInstanceId = "client",
             Hash = "hash",
+            Category = "movies",
             AddedOn = 1,
             Progress = 1,
             IsPrivate = true,
@@ -968,6 +970,7 @@ public sealed class ProtectionLimitTests
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new()
         {
+            ManagedCategories = ["movies"],
             CategorySeeding = { Protection = new() { Enabled = categoryProtection, CompletionMode = "and", AllowClientRatioClearance = true, MinimumRatio = 1 }, }
         };
         var (service, client, db) = Create(config);
@@ -976,6 +979,7 @@ public sealed class ProtectionLimitTests
         {
             ClientInstanceId = "client",
             Hash = "hash",
+            Category = "movies",
             AddedOn = 1,
             Progress = 1,
             Ratio = 2,

@@ -6,6 +6,24 @@ namespace Torrentarr.Core.Tests.Configuration;
 public sealed class FailedTorrentRoutingTests
 {
     [Fact]
+    public void SpecialParkingSubtreeRemainsExcludedWithoutInventingCaseOrWhitespaceAliases()
+    {
+        var config = new TorrentarrConfig();
+        config.QBitInstances["one"] = new() { MatchSubcategories = true };
+        config.Settings.FailedCategory = "FAILED";
+        var arr = new ArrInstanceConfig { Category = "movies" };
+        config.ArrInstances["Radarr"] = arr;
+
+        Assert.NotNull(FailedTorrentRouting.DestinationError(config, arr, "one", "FAILED/archive"));
+        Assert.Null(FailedTorrentRouting.DestinationError(config, arr, "one", "failed/archive"));
+        config.Settings.FailedCategory = "FAILED /Child";
+        Assert.Null(FailedTorrentRouting.DestinationError(config, arr, "one", "FAILED/Child/archive"));
+        config.Settings.FailedCategory = "FAILED";
+        config.QBitInstances["one"].MatchSubcategories = false;
+        Assert.Null(FailedTorrentRouting.DestinationError(config, arr, "one", "FAILED/archive"));
+    }
+
+    [Fact]
     public void MoveRequiresIndependentDestinationsForEveryInScopeClient()
     {
         var config = new TorrentarrConfig();

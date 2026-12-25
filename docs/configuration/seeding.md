@@ -187,7 +187,11 @@ These are per-client CategorySeeding defaults, with Arr SeedingMode and tracker
 ordinary limit overrides where configured. CategorySeeding.Categories can narrow a
 category-specific override; matching subcategories requires MatchSubcategories.
 Unset values inherit; an explicit negative sentinel preserves the documented disable
-semantics. Category names remain case-sensitive identities.
+semantics. Category override names are case-sensitive native identities, including
+spaces inside a path segment. A distinct spelling cannot inherit another category's
+override. If a legacy normalized alias could carry a protection or Never Remove
+rule and no exact rule resolves the ambiguity, automatic removal is held until the
+category spelling is made explicit.
 
 ### DownloadRateLimitPerTorrent
 

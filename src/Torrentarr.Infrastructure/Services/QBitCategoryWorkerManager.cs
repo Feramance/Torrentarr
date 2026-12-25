@@ -22,7 +22,7 @@ public class QBitCategoryWorkerManager : BackgroundService
     private readonly Torrentarr.Core.Interfaces.ITorrentClientRegistry? _registry;
 
     private readonly ConcurrentDictionary<string, (Task Task, CancellationTokenSource Cts)> _workers =
-        new(StringComparer.OrdinalIgnoreCase);
+        new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
     private readonly HashSet<Task> _deferredStops = [];
 
@@ -85,6 +85,45 @@ public class QBitCategoryWorkerManager : BackgroundService
 
     public Task SyncWorkersWithConfigAsync() => WithLifecycleAsync(SyncWorkersWithConfigCoreAsync);
 
+    internal Task RetireObsoleteCategoriesAsync() => WithLifecycleAsync(async () =>
+    {
+        using var configuration = _config.BeginOperation();
+        if (_config.IsOperationCurrent()) await RetireObsoleteCategoriesCoreAsync();
+    });
+
+    private async Task RetireObsoleteCategoriesCoreAsync()
+    {
+        foreach (var category in _workers.Keys.ToList())
+        {
+            if (!_config.IsOperationCurrent()) return;
+            if (!IsQBitOnlyCategory(category)) await StopCategoryAsync(category);
+        }
+    }
+
+    internal bool HasActiveCategory(string category) => _workers.Any(pair => !pair.Value.Task.IsCompleted
+        && (CategoryPathHelper.CategoryEquals(pair.Key, category) || CategoryPathHelper.IsSubcategoryOf(pair.Key, category)
+            || CategoryPathHelper.IsSubcategoryOf(category, pair.Key)));
+
+    internal bool HasPendingCategoryHandoffs()
+    {
+        if (_appStopping.IsCancellationRequested) return false;
+        var desired = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(_config);
+        return _workers.Any(pair => !pair.Value.Task.IsCompleted && !desired.Contains(pair.Key, StringComparer.Ordinal))
+            || desired.Any(category => !_workers.TryGetValue(category, out var worker) || worker.Task.IsCompleted || HasActiveArrOwner(category));
+    }
+
+    private bool IsQBitOnlyCategory(string category) => CategoryOwnershipHelper.GetQBitOnlyManagedCategories(_config)
+        .Contains(category, StringComparer.Ordinal);
+
+    private bool OwnsCurrentCategory(string category) => _config.IsOperationCurrent()
+        && IsQBitOnlyCategory(category) && !HasActiveArrOwner(category);
+
+    private bool HasActiveArrOwner(string category)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        return scope.ServiceProvider.GetService<WorkerProcessSupervisor>()?.HasActiveCategory(category) == true;
+    }
+
     private async Task WithLifecycleAsync(Func<Task> action)
     {
         await _lifecycle.WaitAsync();
@@ -98,21 +137,22 @@ public class QBitCategoryWorkerManager : BackgroundService
         if (!_config.IsOperationCurrent() || _appStopping.IsCancellationRequested) return;
         foreach (var (category, worker) in _workers.ToArray())
             RemoveCompletedWorker(category, worker);
-        var desired = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(_config).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var desired = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(_config).ToHashSet(StringComparer.Ordinal);
 
+        await RetireObsoleteCategoriesCoreAsync();
+        if (!_config.IsOperationCurrent()) return;
         foreach (var category in desired) StartCategoryWorker(category);
-        foreach (var category in _workers.Keys.ToList())
-            if (!desired.Contains(category)) await StopCategoryAsync(category);
         if (!_config.IsOperationCurrent()) return;
         foreach (var state in _stateManager.GetAll())
-            if (state.Kind == "category" && !desired.Contains(state.Category) && !_workers.ContainsKey(state.Category))
+            if (state.Kind == "category" && state.Name.StartsWith("qbit-", StringComparison.Ordinal)
+                && !desired.Contains(state.Category) && !_workers.ContainsKey(state.Category))
                 _stateManager.RemoveIfCurrent(state);
     }
 
     private void ReconcileCategory(string category)
     {
         if (_appStopping.IsCancellationRequested) return;
-        if (CategoryOwnershipHelper.GetQBitOnlyManagedCategories(_config).Contains(category, StringComparer.OrdinalIgnoreCase))
+        if (IsQBitOnlyCategory(category))
             StartCategoryWorker(category);
         else if (_stateManager.GetState($"qbit-{category}") is { Kind: "category" } state)
             _stateManager.RemoveIfCurrent(state);
@@ -120,7 +160,8 @@ public class QBitCategoryWorkerManager : BackgroundService
 
     private void StartCategoryWorker(string category)
     {
-        if (_appStopping.IsCancellationRequested || _workers.ContainsKey(category)) return;
+        if (_appStopping.IsCancellationRequested || _workers.ContainsKey(category) || !_config.IsOperationCurrent()
+            || !IsQBitOnlyCategory(category) || HasActiveArrOwner(category)) return;
         var stateName = $"qbit-{category}";
         if (_stateManager.GetState(stateName) == null)
             _stateManager.Initialize(stateName, new ArrProcessState
@@ -132,10 +173,13 @@ public class QBitCategoryWorkerManager : BackgroundService
                 Alive = false
             });
         var cts = CancellationTokenSource.CreateLinkedTokenSource(_appStopping);
+        // Register before the worker can admit work so the Arr launcher can see its ownership.
+        var registered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         Task task;
         using (ExecutionContext.SuppressFlow())
-            task = Task.Run(() => RunCategoryLoopAsync(category, stateName, cts.Token), CancellationToken.None);
+            task = Task.Run(async () => { await registered.Task; await RunCategoryLoopAsync(category, stateName, cts.Token); }, CancellationToken.None);
         _workers[category] = (task, cts);
+        registered.SetResult();
     }
 
     private bool RemoveCompletedWorker(string category, (Task Task, CancellationTokenSource Cts) worker)
@@ -215,12 +259,22 @@ public class QBitCategoryWorkerManager : BackgroundService
             while (!ct.IsCancellationRequested)
             {
                 using var configuration = _config.BeginAutomationOperation();
+                if (!IsQBitOnlyCategory(category)) break;
+                if (HasActiveArrOwner(category))
+                {
+                    _stateManager.Update(stateName, s => s.Status = "Waiting for category handoff...");
+                    await WaitAsync(TimeSpan.FromSeconds(5), ct);
+                    continue;
+                }
                 using var cycle = _config.BeginCycle(ct);
                 var intervals = TorrentScanSchedule.Intervals(_config);
                 var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 try
                 {
-                    if (!await _connectivityService.IsConnectedAsync(cycle.Token))
+                    var connected = await _connectivityService.IsConnectedAsync(cycle.Token);
+                    if (!OwnsCurrentCategory(category)) continue;
+                    cycle.Token.ThrowIfCancellationRequested();
+                    if (!connected)
                     {
                         _stateManager.Update(stateName, s => s.Status = "Waiting for connectivity...");
                         await WaitAsync(TimeSpan.FromSeconds(_config.Settings.NoInternetSleepTimer), ct);
@@ -228,14 +282,20 @@ public class QBitCategoryWorkerManager : BackgroundService
                     }
 
                     using var processing = ConfigMutationGuard.EnterProcessing();
+                    if (!OwnsCurrentCategory(category)) continue;
+                    cycle.Token.ThrowIfCancellationRequested();
                     if (initializedRevision != _config.GetComponentRevision(string.Empty))
                     {
                         using var initScope = _scopeFactory.CreateScope();
                         var ensure = initScope.ServiceProvider.GetRequiredService<QBitCategoryEnsureService>();
                         await ensure.EnsureCategoryOnAllInstancesAsync(category, cycle.Token);
+                        if (!OwnsCurrentCategory(category)) continue;
+                        cycle.Token.ThrowIfCancellationRequested();
                         await EnsureTrackerTagsAsync(initScope, cycle.Token);
                         initializedRevision = _config.GetComponentRevision(string.Empty);
                     }
+                    if (!OwnsCurrentCategory(category)) continue;
+                    cycle.Token.ThrowIfCancellationRequested();
                     _stateManager.Update(stateName, s => s.Status = "Processing torrents...");
                     using var scope = _scopeFactory.CreateScope();
                     var processor = scope.ServiceProvider.GetRequiredService<ITorrentProcessor>();

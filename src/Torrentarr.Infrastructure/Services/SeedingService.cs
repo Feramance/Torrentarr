@@ -336,7 +336,7 @@ public class SeedingService : ISeedingService
         bool exactRemovalCandidate = false)
         => ReadMutationTargetAsync(_config, _qbitManager, client, expected, ct, exactRemovalCandidate);
 
-    internal static async Task<TorrentInfo?> ReadMutationTargetAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
+    public static async Task<TorrentInfo?> ReadMutationTargetAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
         ITorrentClient client, TorrentInfo expected, CancellationToken ct, bool exactRemovalCandidate = false)
     {
         bool Current() => config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
@@ -493,6 +493,17 @@ public class SeedingService : ISeedingService
                 Reason = "The tracker reports that the torrent registration no longer exists. Its protection and seeding overrides do not apply."
             };
         }).ToList();
+        if (HasAmbiguousCategoryProtection(torrent))
+            decisions.Add(new ProtectionDecision
+            {
+                ClientInstanceId = torrent.ClientInstanceId,
+                TorrentHash = torrent.Hash,
+                TorrentName = torrent.Name,
+                State = "unknown",
+                UnknownReason = "invalid-protection-evidence",
+                Reason = "The native category has an ambiguous configured seeding protection override. Verify its exact category spelling before allowing removal.",
+                NativeStopLimitRisk = !NativeLimitsUnlimited(torrent)
+            });
         if (!observe && lostHosts.Count > 0 && torrentTrackers.Count == 0) return decisions;
         // All configured obligations apply, including different policies for the same tracker.
         var obligations = TrackerRules.ForTorrent(_config, torrent).ToList();
@@ -1319,18 +1330,48 @@ public class SeedingService : ISeedingService
     /// </summary>
     public static string ExtractTrackerHost(string url) => TrackerRules.Host(url);
 
+    private bool ClientOwnsCategory(string category, string clientId)
+        => category.Length > 0 && _config.GetTorrentClient(clientId) is { Disabled: false }
+            && CategoryOwnershipHelper.ResolveOwningCategory(_config, category, clientId) == category;
+
+    private bool OwnsTorrentForCategory(TorrentInfo torrent, string category, string clientId)
+        => ClientOwnsCategory(category, clientId)
+            && CategoryOwnershipHelper.ResolveOwningCategory(_config, torrent.Category, clientId) == category;
+
+    private bool CanAutomateManagedTorrent(TorrentInfo torrent)
+        => _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
+            && _config.GetTorrentClient(torrent.ClientInstanceId) is { Disabled: false }
+            && CategoryOwnershipHelper.ResolveOwningCategory(_config, torrent.Category, torrent.ClientInstanceId) != null;
+
+    private List<KeyValuePair<string, ITorrentClient>> ConnectedOwners(string category, IReadOnlySet<string>? clientIds)
+        => _qbitManager.GetAllClients().Where(pair => (clientIds == null || clientIds.Contains(pair.Key))
+            && ClientOwnsCategory(category, pair.Key)).ToList();
+
+    private bool HasConfiguredOwner(string category, IReadOnlySet<string>? clientIds)
+        => _config.GetAllTorrentClients().Any(pair => (clientIds == null || clientIds.Contains(pair.Key))
+            && ClientOwnsCategory(category, pair.Key));
+
+    private async Task<List<TorrentInfo>> ReadOwnerInventoryAsync(string instanceName, ITorrentClient client, string owner, CancellationToken ct)
+    {
+        if (!ClientOwnsCategory(owner, instanceName)) return [];
+        // Native category filtering varies across qBit versions: fetch all when our own prefix policy allows descendants,
+        // and always resolve every returned native category to its actual per-client owner.
+        var includeSubcategories = CategoryOwnershipHelper.PrefixMatchAllowedForOwner(_config, owner, instanceName);
+        var torrents = await ReadInventoryAsync(instanceName, client, includeSubcategories ? null : owner, ct);
+        return torrents.Where(t => OwnsTorrentForCategory(t, owner, instanceName)).ToList();
+    }
+
     public Task<RemovalResult> RemoveCompletedTorrentsAsync(string category, CancellationToken cancellationToken = default)
         => RemoveCompletedTorrentsAsync(category, null, cancellationToken);
 
     public async Task<RemovalResult> RemoveCompletedTorrentsAsync(string category, IReadOnlySet<string>? clientIds, CancellationToken cancellationToken = default)
     {
         var result = new RemovalResult();
-
-        var allClients = _qbitManager.GetAllClients().Where(pair => clientIds == null || clientIds.Contains(pair.Key))
-            .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+        category = CategoryPathHelper.NormalizeCategory(category);
+        var allClients = ConnectedOwners(category, clientIds);
         if (allClients.Count == 0)
         {
-            result.Errors.Add("No qBittorrent clients available");
+            if (HasConfiguredOwner(category, clientIds)) result.Errors.Add("No qBittorrent category owners available");
             return result;
         }
 
@@ -1342,14 +1383,9 @@ public class SeedingService : ISeedingService
         foreach (var (instanceName, client) in allClients)
         {
             List<TorrentInfo> torrents;
-            var includeSubcategories = allowUnconfirmedImport
-                && CategoryOwnershipHelper.PrefixMatchAllowedForOwner(_config, category, instanceName);
             try
             {
-                torrents = await ReadInventoryAsync(instanceName, client, includeSubcategories ? null : category, cancellationToken);
-                if (includeSubcategories)
-                    torrents = torrents.Where(t => CategoryPathHelper.CategoryEquals(
-                        CategoryOwnershipHelper.ResolveOwningCategory(_config, t.Category, instanceName), category)).ToList();
+                torrents = await ReadOwnerInventoryAsync(instanceName, client, category, cancellationToken);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -1375,7 +1411,8 @@ public class SeedingService : ISeedingService
 
         foreach (var (instanceName, client, torrent) in completedByInstance)
         {
-            if (torrent.IsAutomationExcluded())
+            if (torrent.IsAutomationExcluded() || !OwnsTorrentForCategory(torrent, category, instanceName)
+                || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
             {
                 result.TorrentsProtected++;
                 continue;
@@ -1405,6 +1442,7 @@ public class SeedingService : ISeedingService
                 var intent = RetirementGuard.Intent(_config, torrent);
                 if (entry?.Imported != true && entry?.AutoDeletePendingAddedOn == null
                     && allowUnconfirmedImport && arr != null
+                    && OwnsTorrentForCategory(torrent, category, instanceName)
                     && CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, torrent)
                     && torrent.Progress == 1 && torrent.ObservedAmountLeft == 0
                     && torrent.CompletionOn > 0 && torrent.ObservedAtUnixSeconds - torrent.CompletionOn >= 60
@@ -1428,6 +1466,7 @@ public class SeedingService : ISeedingService
                 if (current != null) current.ClientInstanceId = instanceName;
                 var sameCandidate = imported && torrent.Progress == 1 && torrent.ObservedAmountLeft == 0
                     && current != null && current.ObservedAmountLeft == 0
+                    && OwnsTorrentForCategory(current, category, instanceName)
                     && !current.IsAutomationExcluded() && SameRemovalCandidate(torrent, current);
                 if (sameCandidate && await TorrentLibraryIdentity.BoundRows(_dbContext, current!, _config).AsNoTracking()
                         .AnyAsync(row => row.Imported && row.AutoDeletePendingAddedOn == null, cancellationToken)
@@ -1481,14 +1520,18 @@ public class SeedingService : ISeedingService
     public async Task UpdateSeedingTagsAsync(string category, IReadOnlySet<string>? clientIds, CancellationToken cancellationToken = default)
     {
         var failures = new List<Exception>();
-        foreach (var (instanceName, client) in _qbitManager.GetAllClients().Where(pair => clientIds == null || clientIds.Contains(pair.Key)))
+        category = CategoryPathHelper.NormalizeCategory(category);
+        var clients = ConnectedOwners(category, clientIds);
+        if (clients.Count == 0 && HasConfiguredOwner(category, clientIds))
+            failures.Add(new IOException("No qBittorrent category owners available"));
+        foreach (var (instanceName, client) in clients)
         {
-            if (!_config.Settings.Tagless)
-                try { await EnsureTagsExistAsync(client, cancellationToken); }
-                catch (Exception ex) when (ex is not OperationCanceledException) { failures.Add(ex); }
             try
             {
-                var torrents = await ReadInventoryAsync(instanceName, client, category, cancellationToken);
+                var torrents = await ReadOwnerInventoryAsync(instanceName, client, category, cancellationToken);
+                if (torrents.Count > 0 && !_config.Settings.Tagless)
+                    try { await EnsureTagsExistAsync(client, instanceName, category, cancellationToken); }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { failures.Add(ex); }
                 var skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                 async Task RecordFailureAsync(TorrentInfo torrent, string operation, Exception error)
@@ -1526,6 +1569,7 @@ public class SeedingService : ISeedingService
                 foreach (var torrent in completedTorrents)
                 {
                     if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
+                    if (!OwnsTorrentForCategory(torrent, category, instanceName)) continue;
                     try
                     {
                         await UpdateSingleTorrentSeedingTagAsync(client, torrent, cancellationToken);
@@ -1543,7 +1587,7 @@ public class SeedingService : ISeedingService
                     foreach (var torrent in torrents.Where(t => !t.IsAutomationExcluded()))
                     {
                         if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
-                        if (skip.Contains(torrent.Hash)) continue;
+                        if (skip.Contains(torrent.Hash) || !OwnsTorrentForCategory(torrent, category, instanceName)) continue;
                         try
                         {
                             await ApplyTrackerActionsAsync(client, torrent, cancellationToken);
@@ -1552,7 +1596,7 @@ public class SeedingService : ISeedingService
                         {
                             await RecordFailureAsync(torrent, "tracker actions", ex);
                         }
-                        if (skip.Contains(torrent.Hash)) continue;
+                        if (skip.Contains(torrent.Hash) || !OwnsTorrentForCategory(torrent, category, instanceName)) continue;
                         try
                         {
                             await ProcessTrackerMessagesAsync(client, torrent, cancellationToken);
@@ -1573,8 +1617,12 @@ public class SeedingService : ISeedingService
         if (failures.Count > 0) throw new AggregateException("Some seeding maintenance could not be completed.", failures);
     }
 
+    private bool HasAmbiguousCategoryProtection(TorrentInfo torrent)
+        => _config.GetTorrentClient(torrent.ClientInstanceId) is { } client
+            && CategoryPathHelper.HasAmbiguousSeedingProtection(client.CategorySeeding, torrent.Category, client.MatchSubcategories);
+
     internal bool HasConfiguredProtection(TorrentInfo torrent) =>
-        TrackerRules.ForTorrent(_config, torrent)
+        HasAmbiguousCategoryProtection(torrent) || TrackerRules.ForTorrent(_config, torrent)
             .Any(t => t.Protection?.Resolve().Enabled == true) || GetSeedingConfig(torrent).Protection?.Resolve().Enabled == true;
 
     internal Task ReconcileProtectionLimitsAsync(TorrentInfo torrent, IReadOnlyList<TorrentTracker> trackers, CancellationToken ct) =>
@@ -1764,7 +1812,7 @@ public class SeedingService : ISeedingService
     /// </summary>
     public async Task ApplySeedingLimitsAsync(TorrentInfo torrent, CancellationToken cancellationToken = default)
     {
-        if (torrent.IsAutomationExcluded()) return;
+        if (torrent.IsAutomationExcluded() || !CanAutomateManagedTorrent(torrent)) return;
         var client = GetClient(torrent);
         if (client == null || !client.Capabilities.PerTorrentLimits) return;
 
@@ -1832,13 +1880,13 @@ public class SeedingService : ISeedingService
         ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
     {
         var current = await ReadMutationTargetAsync(client, torrent, ct);
-        if (current == null || current.Progress < 1 || HasTag(current, FreeSpacePausedTag)) return null;
+        if (current == null || !CanAutomateManagedTorrent(current) || current.Progress < 1 || HasTag(current, FreeSpacePausedTag)) return null;
         await TrackerObservation.RefreshPropertiesAsync(client, current, ct, readSeedingTime: true);
         IReadOnlyList<TorrentTracker> announces = _config.Settings.TrackerRules is { Count: > 0 }
             ? await ReadTrackerEvidenceAsync(client, current, ct) : [];
         var observedSeedingTime = current.SeedingTime;
         current = await ReadMutationTargetAsync(client, current, ct);
-        if (current == null || current.Progress < 1 || HasTag(current, FreeSpacePausedTag)) return null;
+        if (current == null || !CanAutomateManagedTorrent(current) || current.Progress < 1 || HasTag(current, FreeSpacePausedTag)) return null;
         if (current.SeedingTime < 0) current.SeedingTime = observedSeedingTime;
         var stats = GetSeedingStats(current, announces);
         return (current, stats.MeetsTimeRequirement && stats.MeetsRatioRequirement);
@@ -1904,7 +1952,7 @@ public class SeedingService : ISeedingService
 
     private static bool HasQbitTag(TorrentInfo torrent, string tag) => TorrentTags.Has(torrent.Tags, tag);
 
-    private async Task EnsureTagsExistAsync(ITorrentClient client, CancellationToken cancellationToken)
+    private async Task EnsureTagsExistAsync(ITorrentClient client, string instanceName, string owner, CancellationToken cancellationToken)
     {
         if (!client.Capabilities.Tags) return;
         try
@@ -1915,7 +1963,8 @@ public class SeedingService : ISeedingService
             if (!existingTags.Contains(AllowedSeedingTag, StringComparer.OrdinalIgnoreCase))
                 tagsToCreate.Add(AllowedSeedingTag);
 
-            if (tagsToCreate.Count > 0)
+            if (tagsToCreate.Count > 0 && _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
+                && ClientOwnsCategory(owner, instanceName) && ReferenceEquals(_qbitManager.GetClient(instanceName), client))
             {
                 if (!await client.CreateTagsAsync(tagsToCreate, cancellationToken)) throw new IOException("Torrent client rejected tag creation.");
                 _logger.LogInformation("Created tags: {Tags}", string.Join(", ", tagsToCreate));
@@ -1970,7 +2019,7 @@ public class SeedingService : ISeedingService
     /// </summary>
     public async Task ApplyTrackerActionsForTorrentAsync(TorrentInfo torrent, CancellationToken cancellationToken = default)
     {
-        if (torrent.IsAutomationExcluded()) return;
+        if (torrent.IsAutomationExcluded() || !CanAutomateManagedTorrent(torrent)) return;
         var client = _qbitManager.GetClient(torrent.QBitInstanceName);
         if (client == null) return;
 

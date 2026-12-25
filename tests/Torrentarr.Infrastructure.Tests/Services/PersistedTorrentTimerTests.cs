@@ -503,6 +503,63 @@ public sealed class PersistedTorrentTimerTests
         Assert.All(db.TorrentTimers.AsNoTracking(), t => Assert.Equal(0, t.StartedAtUtc));
     }
 
+    [Theory]
+    [InlineData("movies/child", "movies /child", true)]
+    [InlineData("movies /child", "movies/child", true)]
+    [InlineData("movies/child", "movies/child", false)]
+    public async Task RawNativeCategoryChangeReestablishesOnlyAffectedSyntheticTimer(string original, string current, bool changed)
+    {
+        using var fixture = new Fixture();
+        var torrent = Item();
+        torrent.Category = original;
+        var sibling = Item();
+        sibling.ClientInstanceId = "other";
+        using (var db = fixture.Open())
+        {
+            Assert.NotNull(PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.Upload, "fixture", 100, 100, 60));
+            Assert.NotNull(PersistedTorrentTimers.Observe(db, sibling, PersistedTorrentTimers.Upload, "fixture", 100, 100, 60));
+        }
+        using var reopened = fixture.Open();
+        // A category-filtered omission is not proof of removal, even when the requested category is a similar native path.
+        await PersistedTorrentTimers.ForgetMissingAsync(reopened, torrent.ClientInstanceId, current, [], 170, default);
+        Assert.Equal(100, reopened.TorrentTimers.AsNoTracking().Single(t => t.Client == "ONE").StartedAtUtc);
+        torrent.Category = current;
+        await PersistedTorrentTimers.ForgetMissingAsync(reopened, torrent.ClientInstanceId, null, [torrent], 180, default);
+        Assert.Equal(changed ? 0 : 100, reopened.TorrentTimers.AsNoTracking().Single(t => t.Client == "ONE").StartedAtUtc);
+        var observed = PersistedTorrentTimers.Observe(reopened, torrent, PersistedTorrentTimers.Upload, "fixture", 181, 181, 60);
+        Assert.NotNull(observed);
+        Assert.Equal(current, observed.Category);
+        Assert.Equal(changed ? 181 : 100, observed.StartedAtUtc);
+        Assert.Equal(changed ? 241 : 160, observed.ExpiresAtUtc);
+        Assert.Equal(100, reopened.TorrentTimers.AsNoTracking().Single(t => t.Client == "OTHER").StartedAtUtc);
+    }
+
+    [Fact]
+    public void SyntheticDownloadFallbackRestartsForRawCategoryChangeButNativeTimestampTakesPriority()
+    {
+        using var fixture = new Fixture();
+        using var db = fixture.Open();
+        var torrent = Item();
+        torrent.Category = "movies/child";
+        torrent.State = "stalledDL";
+        torrent.Progress = .5;
+        torrent.Downloaded = 50;
+        torrent.AmountLeft = 50;
+        torrent.DownloadSpeed = 0;
+        torrent.SavePath = "/downloads";
+        torrent.ContentPath = "/downloads/example";
+        torrent.ObservedAtUnixSeconds = 100;
+        Assert.Equal(160, DownloadStallTracker.ObserveDeadline(db, null, torrent, 100, 0, 60, additional: false));
+        torrent.Category = "movies /child";
+        torrent.LastActivity = 80;
+        torrent.ObservedAtUnixSeconds = 200;
+        Assert.Equal(140, DownloadStallTracker.ObserveDeadline(db, null, torrent, 200, 0, 60, additional: false));
+        Assert.Equal(0, db.TorrentTimers.AsNoTracking().Single(t => t.Kind == PersistedTorrentTimers.DownloadBaseObservation).StartedAtUtc);
+        torrent.LastActivity = 0;
+        torrent.ObservedAtUnixSeconds = 201;
+        Assert.Equal(261, DownloadStallTracker.ObserveDeadline(db, null, torrent, 201, 0, 60, additional: false));
+    }
+
     [Fact]
     public async Task NativeSeedingTimeTakesPriorityWithoutWaivingHnr()
     {
@@ -975,7 +1032,7 @@ public sealed class PersistedTorrentTimerTests
         using var db = fixture.Open();
         var config = new TorrentarrConfig();
         config.Settings.Tagless = true;
-        config.TorrentClients["one"] = new() { Host = "fixture" };
+        config.TorrentClients["one"] = new() { Host = "fixture", ManagedCategories = ["tv"] };
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         var registry = new Mock<ITorrentClientRegistry>();
@@ -1013,6 +1070,7 @@ public sealed class PersistedTorrentTimerTests
 
     [Theory]
     [InlineData("success")]
+    [InlineData("mismatched")]
     [InlineData("timeout")]
     [InlineData("shutdown")]
     public async Task InventoryObservationSeparatesCategoryScopeAndClientFailure(string operation)
@@ -1038,10 +1096,20 @@ public sealed class PersistedTorrentTimerTests
         using var cancellation = new CancellationTokenSource();
         var read = client.Setup(c => c.GetTorrentsAsync("tv", null, It.IsAny<CancellationToken>()));
         if (operation == "success") read.ReturnsAsync([]);
+        else if (operation == "mismatched")
+        {
+            // Wrong-scope row looks like a replacement incarnation of the previously observed torrent.
+            var wrong = Item();
+            wrong.AddedOn = firstTorrent.AddedOn + 1;
+            wrong.Category = "movies";
+            read.ReturnsAsync([wrong]);
+        }
         else read.ThrowsAsync(new OperationCanceledException("synthetic interruption"));
         if (operation == "shutdown") cancellation.Cancel();
         if (operation == "success")
             await AutomationInventoryObservation.ReadAsync(db, new TorrentarrConfig(), "one", client.Object, "tv", clock, cancellation.Token, NullLogger.Instance);
+        else if (operation == "mismatched")
+            await Assert.ThrowsAsync<IOException>(() => AutomationInventoryObservation.ReadAsync(db, new TorrentarrConfig(), "one", client.Object, "tv", clock, cancellation.Token, NullLogger.Instance));
         else
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => AutomationInventoryObservation.ReadAsync(db, new TorrentarrConfig(), "one", client.Object, "tv", clock, cancellation.Token, NullLogger.Instance));
         var rows = db.TorrentTimers.AsNoTracking().ToList();

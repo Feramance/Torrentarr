@@ -230,6 +230,7 @@ public sealed class ReauditRegressionTests
     [InlineData("delay-not-met-after-resume", false)]
     [InlineData("fresh-stall-after-resume", true)]
     [InlineData("removed", true)]
+    [InlineData("native-category-changed-before-removal", false)]
     [InlineData("before-dispatch", false)]
     [InlineData("after-dispatch", true)]
     [InlineData("readded-after-dispatch", false)]
@@ -274,6 +275,11 @@ public sealed class ReauditRegressionTests
             LastActivity = 100,
             ObservedAtUnixSeconds = 3700
         };
+        if (scenario == "native-category-changed-before-removal")
+        {
+            cfg.TorrentClients["owner"].MatchSubcategories = true;
+            torrent.Category = "media/child";
+        }
         TorrentInfo? current = torrent;
         var owner = new Mock<ITorrentClient>();
         owner.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(() => current);
@@ -362,7 +368,8 @@ public sealed class ReauditRegressionTests
             };
 
         if (scenario == "tagged-after-prepare") torrent.Tags = TorrentTags.FreeSpacePaused;
-        if (scenario is "removed" or "before-dispatch" or "after-dispatch" or "row-changed" or "cross-mount-changed") current = null;
+        if (scenario == "native-category-changed-before-removal") torrent.Category = "media /child";
+        if (scenario is "removed" or "native-category-changed-before-removal" or "before-dispatch" or "after-dispatch" or "row-changed" or "cross-mount-changed") current = null;
         if (scenario == "readded-after-dispatch")
             current = new TorrentInfo { Hash = torrent.Hash, Category = torrent.Category, AddedOn = 99, ContentPath = torrent.ContentPath };
         await using var db = new TorrentarrDbContext(options);
@@ -393,7 +400,7 @@ public sealed class ReauditRegressionTests
         if (scenario is "before-dispatch" or "after-dispatch" or "readded-after-dispatch" or "row-changed" or "cross-mount-changed")
             await imports.ReconcileImportRescuesAsync("media");
         else
-            await imports.ProcessStalledBlocklistAsync(torrent, "media", removed: scenario == "removed");
+            await imports.ProcessStalledBlocklistAsync(torrent, "media", removed: scenario is "removed" or "native-category-changed-before-removal");
 
         stub.Deletes.Should().Be(shouldBlocklist ? 1 : 0);
         if (scenario is "tagged-after-prepare" or "tagless-after-prepare" or "storage-claim-past-stall-delay"

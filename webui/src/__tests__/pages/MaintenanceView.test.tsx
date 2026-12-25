@@ -13,7 +13,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { set } from "lodash-es";
+import { get, set } from "lodash-es";
 import { MaintenanceView } from "../../pages/MaintenanceView";
 import * as api from "../../api/client";
 import type {
@@ -636,6 +636,48 @@ it("displays specific orphan-scan blockers from preview diagnostics", async () =
     await screen.findByText(/Maintenance.PathMappings has no entries/),
   ).toBeVisible();
   expect(api.applyMaintenance).not.toHaveBeenCalled();
+});
+
+it("locks the maintenance editor while a save is in flight", async () => {
+  const gate = deferred<void>();
+  vi.mocked(api.updateConfig).mockImplementationOnce(async ({ changes }) => {
+    await gate.promise;
+    for (const [path, value] of Object.entries(changes))
+      set(document, path, value);
+    return {
+      configReloaded: true,
+      reloadType: "hot",
+      affectedInstances: [],
+    } as Awaited<ReturnType<typeof api.updateConfig>>;
+  });
+  const view = show();
+  await loaded();
+  openTool("Error recovery");
+  await chooseRecycle();
+  try {
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.updateConfig).toHaveBeenCalled());
+    expect(screen.getByLabelText(/Outcome after failed repair/)).toBeDisabled();
+    expect(
+      screen.getByLabelText(/Outcome after failed repair/).closest("fieldset"),
+    ).toHaveAttribute("inert");
+    view.rerender(maintenanceTree({ requestedClient: { id: "two" } }));
+    expect(screen.getByLabelText("Torrent client")).toHaveValue("one");
+  } finally {
+    gate.resolve();
+  }
+  await waitFor(() =>
+    expect(screen.getByLabelText(/Outcome after failed repair/)).toBeEnabled(),
+  );
+  await waitFor(() =>
+    expect(screen.getByLabelText("Torrent client")).toHaveValue("two"),
+  );
+  expect(
+    screen.getByText("keep", { selector: "div[class*=singleValue]" }),
+  ).toBeVisible();
+  expect(
+    get(document, "TorrentClient.one.Maintenance.ErrorRecovery.Outcome"),
+  ).toBe("recycle");
 });
 
 it("saves only changed maintenance paths and never executes on save", async () => {

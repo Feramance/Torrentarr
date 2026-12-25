@@ -190,8 +190,12 @@ public static class ConfigValidationHelper
             var defaults = client.CategorySeeding;
             if (defaults.RemoveTorrent is not (null or -1 or 1 or 2 or 3 or 4)) return $"Torrent client '{id}': invalid removal mode.";
             if (TrackerProtectionValidation.Validate(defaults.Protection) is { } error) return $"Torrent client '{id}': {error}";
-            var categories = defaults.Categories.Select(category => category.Name)
-                .Concat(config.ArrInstances.Values.Select(arr => arr.Category)).Prepend("").Distinct();
+            var overrideCategories = defaults.Categories.Select(category => CategoryPathHelper.SeedingOverrideCategory(category.Name)).ToArray();
+            if (overrideCategories.Where(category => category.Length > 0).GroupBy(category => category, StringComparer.Ordinal).Any(group => group.Skip(1).Any()))
+                return $"Torrent client '{id}': duplicate category seeding overrides.";
+            var categories = overrideCategories
+                .Concat(config.ArrInstances.Values.Select(arr => CategoryPathHelper.NormalizeCategory(arr.Category)))
+                .Prepend("").Distinct(StringComparer.Ordinal);
             foreach (var category in categories)
             {
                 var categoryOverride = CategoryPathHelper.FindSeedingOverride(defaults, category, client.MatchSubcategories);

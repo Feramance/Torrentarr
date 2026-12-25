@@ -182,7 +182,19 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
 
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
-  const [savingSection, setSavingSection] = useState<string | null>(null);
+  const savingSectionsRef = useRef(new Set<string>());
+  const [savingSections, setSavingSections] = useState<ReadonlySet<string>>(
+    new Set(),
+  );
+  const beginSaving = useCallback((keys: string[]) => {
+    if (keys.some((key) => savingSectionsRef.current.has(key))) return null;
+    keys.forEach((key) => savingSectionsRef.current.add(key));
+    setSavingSections(new Set(savingSectionsRef.current));
+    return () => {
+      keys.forEach((key) => savingSectionsRef.current.delete(key));
+      setSavingSections(new Set(savingSectionsRef.current));
+    };
+  }, []);
   const [renameStatus, setRenameStatus] = useState<"queued" | "running" | null>(
     null,
   );
@@ -273,7 +285,13 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
 
   const handleFieldChange = useCallback(
     (path: string[], def: FieldDefinition, raw: unknown) => {
-      if (!formState) return;
+      if (
+        !formState ||
+        savingSectionsRef.current.has(
+          path[0] === "TorrentClient" ? path.slice(0, 2).join(".") : path[0],
+        )
+      )
+        return;
       const parsed = parseFieldValue(def, raw);
       if (
         path.join(".") === "WebUI.AuthDisabled" &&
@@ -285,9 +303,11 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       }
 
       setFormState(
-        produce(formState, (draft) => {
-          setValue(draft, path, parsed);
-        }),
+        (previous) =>
+          previous &&
+          produce(previous, (draft) => {
+            setValue(draft, path, parsed);
+          }),
       );
     },
     [formState],
@@ -418,7 +438,6 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
   const [saveError, setSaveError] = useState("");
   const [saveNotice, setSaveNotice] = useState("");
   const [saveWarning, setSaveWarning] = useState("");
-  const [clientSaving, setClientSaving] = useState(false);
   const [activeArrKey, setActiveArrKey] = useState<string | null>(null);
   const [activeQbitKey, setActiveQbitKey] = useState<string | null>(null);
   const isSettingsOpen = section === "general";
@@ -728,6 +747,11 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     (oldName: string, rawNewName: string) => {
       if (!formState) return;
       const newName = rawNewName.trim();
+      if (
+        savingSectionsRef.current.has(oldName) ||
+        savingSectionsRef.current.has(newName)
+      )
+        return "Wait for the configuration save to finish.";
       if (!newName || newName === oldName) {
         return;
       }
@@ -765,6 +789,11 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     (oldName: string, rawNewName: string) => {
       if (!formState) return;
       const newName = rawNewName.trim();
+      if (
+        savingSectionsRef.current.has(oldName) ||
+        savingSectionsRef.current.has(newName)
+      )
+        return "Wait for the configuration save to finish.";
       if (!newName || newName === oldName) {
         return;
       }
@@ -968,7 +997,16 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       if (!draftState) return false;
       setSaveError("");
       setSaveWarning("");
-      setSavingSection(sectionKey);
+      const release = beginSaving([
+        sectionKey,
+        ...[...pendingRenames]
+          .filter(
+            ([oldName, newName]) =>
+              oldName === sectionKey || newName === sectionKey,
+          )
+          .flat(),
+      ]);
+      if (!release) return false;
       try {
         const validationErrors = validateSectionsForSave(
           draftState,
@@ -1002,7 +1040,10 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         if (validationErrors.length) {
           setSaveError(formatValidationErrors(validationErrors));
           if (onValidationError) onValidationError(validationErrors[0]);
-          else focusFirstValidationError(validationErrors);
+          else
+            window.requestAnimationFrame(() =>
+              focusFirstValidationError(validationErrors),
+            );
           return false;
         }
 
@@ -1071,7 +1112,10 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
           setSaveError(error.message);
           if (onValidationError && apiErrors.length)
             onValidationError(apiErrors[0]);
-          else focusFirstValidationError(apiErrors);
+          else
+            window.requestAnimationFrame(() =>
+              focusFirstValidationError(apiErrors),
+            );
           return false;
         }
         setSaveError(
@@ -1086,7 +1130,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
           pendingRenames.has(sectionKey)
         )
           setRenameStatus(null);
-        setSavingSection((active) => (active === sectionKey ? null : active));
+        release();
       }
     },
     [
@@ -1095,6 +1139,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       pendingRenames,
       applyConfigSaveResult,
       recordRestartRequirements,
+      beginSaving,
     ],
   );
 
@@ -1103,8 +1148,9 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     remove = false,
     keepProtectionOff = false,
   ): Promise<boolean> => {
-    if (!formState || clientSaving) return false;
-    setClientSaving(true);
+    if (!formState) return false;
+    const release = beginSaving([`TorrentClient.${name}`]);
+    if (!release) return false;
     setSaveError("");
     setSaveWarning("");
     const path = ["TorrentClient", name];
@@ -1135,7 +1181,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         }
         if (errors.length) {
           setSaveError(formatValidationErrors(errors));
-          focusFirstValidationError(errors);
+          window.requestAnimationFrame(() => focusFirstValidationError(errors));
           return false;
         }
       }
@@ -1159,8 +1205,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
         });
       setOriginalConfig(merge);
       setFormState(merge);
-      setActiveClient(null);
-      setDeleteClient(null);
+      setActiveClient((current) => (current === name ? null : current));
+      setDeleteClient((current) => (current === name ? null : current));
       setSaveWarning(result?.warning ?? "");
       setSaveNotice(
         remove
@@ -1184,7 +1230,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
       );
       return false;
     } finally {
-      setClientSaving(false);
+      release();
     }
   };
   const addClient = (type: string) => {
@@ -1210,6 +1256,10 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
   };
 
   const cancelInstanceEdit = (key: string, modernClient = false) => {
+    if (
+      savingSectionsRef.current.has(modernClient ? `TorrentClient.${key}` : key)
+    )
+      return;
     const diskKey = modernClient
       ? key
       : resolveSectionDiskKey(key, pendingRenames);
@@ -1461,7 +1511,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                 })
               }
               saveError={saveError}
-              saving={savingSection === "Trackers"}
+              saving={savingSections.has("Trackers")}
               onOpen={() => setSaveError("")}
             />
           )}
@@ -1744,6 +1794,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                       basePath={[]}
                       onChange={handleFieldChange}
                       onSave={() => saveSection("Settings")}
+                      saving={savingSections.has("Settings")}
                       saveDisabled={settingsSaveGate.saveDisabled}
                       saveBlockedReason={settingsSaveGate.saveBlockedReason}
                       validationErrors={settingsSaveGate.validationErrors}
@@ -1759,6 +1810,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                       basePath={[]}
                       onChange={handleFieldChange}
                       onSave={() => saveSection("WebUI")}
+                      saving={savingSections.has("WebUI")}
                       showLiveSettings={true}
                       saveDisabled={webSaveGate.saveDisabled}
                       saveBlockedReason={webSaveGate.saveBlockedReason}
@@ -1775,6 +1827,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                       basePath={[]}
                       onChange={handleFieldChange}
                       onSave={() => saveSection("WebUI")}
+                      saving={savingSections.has("WebUI")}
                       onSetPassword={() => setSetPasswordOpen(true)}
                       saveDisabled={webSaveGate.saveDisabled}
                       saveBlockedReason={webSaveGate.saveBlockedReason}
@@ -1828,7 +1881,12 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
               state={(formState[activeArrKey] as ConfigDocument) ?? null}
               onChange={handleFieldChange}
               onRename={handleRenameSection}
-              onClose={() => setActiveArrKey(null)}
+              onClose={() =>
+                setActiveArrKey((current) =>
+                  current === activeArrKey ? null : current,
+                )
+              }
+              saving={savingSections.has(activeArrKey)}
               onCancel={() => cancelInstanceEdit(activeArrKey)}
               saveError={saveError}
               onSave={() => saveSection(activeArrKey)}
@@ -1859,7 +1917,12 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
               state={(formState[activeQbitKey] as ConfigDocument) ?? null}
               onChange={handleFieldChange}
               onRename={handleRenameQbitSection}
-              onClose={() => setActiveQbitKey(null)}
+              onClose={() =>
+                setActiveQbitKey((current) =>
+                  current === activeQbitKey ? null : current,
+                )
+              }
+              saving={savingSections.has(activeQbitKey)}
               onCancel={() => cancelInstanceEdit(activeQbitKey)}
               saveError={saveError}
               onSave={(keepProtectionOff) =>
@@ -1898,7 +1961,11 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
               }
               onRename={() => {}}
               overlapWarnings={categoryOverlapWarnings}
-              onClose={() => setActiveClient(null)}
+              onClose={() =>
+                setActiveClient((current) =>
+                  current === activeClient ? null : current,
+                )
+              }
               onCancel={() => cancelInstanceEdit(activeClient, true)}
               saveError={saveError}
               onSave={(keepProtectionOff) =>
@@ -1908,7 +1975,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                 setDeleteClient(activeClient);
                 setActiveClient(null);
               }}
-              saveDisabled={clientSaving}
+              saving={savingSections.has(`TorrentClient.${activeClient}`)}
             />
           ) : null}
         </ConfigFieldSearch.Provider>

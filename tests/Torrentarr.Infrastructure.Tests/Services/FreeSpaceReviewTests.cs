@@ -857,6 +857,30 @@ public sealed class FreeSpaceReviewTests : IDisposable
         client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), lowSpace ? Times.Never() : Times.Once());
     }
 
+    [Fact]
+    public async Task FreeSpaceResumesOnlyExactOwnedClientCategory()
+    {
+        TorrentInfo Target(string hash, string category) => new()
+        {
+            Hash = hash,
+            Category = category,
+            AddedOn = 1,
+            State = "pausedDL",
+            AmountLeft = 1,
+            Tags = ""
+        };
+        var owned = Target("owned", "Movies"); var wrongCase = Target("wrong-case", "movies");
+        var otherClient = Target("foreign", "Movies");
+        var one = Client("one", true, owned, wrongCase); var two = Client("two", true, otherClient);
+        _config.TorrentClients["one"].ManagedCategories = ["Movies"];
+        _config.TorrentClients["two"].ManagedCategories = ["other"];
+        var result = await Service().ProcessAsync(new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "Movies" });
+        result.Resumed.Should().Be(1);
+        one.Verify(c => c.ResumeTorrentAsync(owned.Hash, It.IsAny<CancellationToken>()), Times.Once());
+        one.Verify(c => c.ResumeTorrentAsync(wrongCase.Hash, It.IsAny<CancellationToken>()), Times.Never());
+        two.Verify(c => c.ResumeTorrentAsync(otherClient.Hash, It.IsAny<CancellationToken>()), Times.Never());
+    }
+
     [Theory]
     [InlineData("native-risk", false)]
     [InlineData("cooldown", false)]

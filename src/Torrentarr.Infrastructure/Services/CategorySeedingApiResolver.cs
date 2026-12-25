@@ -24,7 +24,7 @@ public static class CategorySeedingApiResolver
         IEnumerable<TorrentInfo> torrents,
         string configuredCategory,
         bool matchSubcategories) => torrents
-            .Where(torrent => CategoryPathHelper.MatchesConfigured(
+            .Where(torrent => CategoryPathHelper.MatchesObserved(
                 torrent.Category,
                 new[] { configuredCategory },
                 prefix: matchSubcategories) == CategoryPathHelper.NormalizeCategory(configuredCategory))
@@ -62,7 +62,7 @@ public static class CategorySeedingApiResolver
             .Distinct(StringComparer.Ordinal)
             .ToList();
         if (actualCategories.Count == 0)
-            actualCategories.Add(configuredCategory);
+            actualCategories.Add(CategoryPathHelper.NormalizeCategory(configuredCategory));
 
         CategorySeedingApiPolicy Resolve(string category)
         {

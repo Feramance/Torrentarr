@@ -26,6 +26,37 @@ public sealed class QBittorrentCompatibilityTests
     private static string Torrent(string hash, string protectedFields = "\"category\":\"\",\"tags\":\"\",\"super_seeding\":false")
         => $"{{\"hash\":\"{hash}\",{protectedFields},{ActionFields}}}";
 
+    [Theory]
+    [InlineData("v4.1.0", "Movies", true)]
+    [InlineData("v4.1.0", "Other", false)]
+    [InlineData("v4.1.0", "Movies/4K", true)]
+    [InlineData("v5.3.1", "Movies", true)]
+    [InlineData("v5.3.1", "Movies/4K", true)]
+    [InlineData("v5.3.1", "movies", false)]
+    [InlineData("v5.3.1", "MoviesExtra", false)]
+    [InlineData("v5.3.1", "", false)]
+    public async Task CategoryInventoryRejectsTheEntireResponseOutsideNativeSubtree(string version, string secondCategory, bool valid)
+    {
+        string Row(string hash, string category) => Torrent(hash,
+            $"\"category\":\"{category}\",\"tags\":\"\",\"super_seeding\":false");
+        await using var server = new QBitServer(version)
+        {
+            Inventory = $"[{Row(Hash, "Movies")},{Row(OtherHash, secondCategory)}]"
+        };
+        var legacy = version == "v4.1.0";
+        if (legacy) server.Inventory = server.Inventory!.Replace(",\"seeding_time\":1", "");
+        using var client = server.Client();
+        if (valid)
+            (await client.GetTorrentsAsync("Movies")).Select(t => t.Category).Should().Equal("Movies", secondCategory);
+        else
+            (await FluentActions.Awaiting(() => client.GetTorrentsAsync("Movies")).Should().ThrowAsync<HttpRequestException>())
+                .Which.Should().BeAssignableTo<IFailureDiagnostic>().Which.Diagnosis.Cause.Should().Be("malformed-response");
+        server.Requests.Select(r => r.Path).Should().Equal(legacy
+            ? ["/api/v2/torrents/info", "/api/v2/app/version", "/api/v2/torrents/info"]
+            : ["/api/v2/torrents/info"]);
+        server.Requests.Where(r => r.Path == "/api/v2/torrents/info").Should().OnlyContain(r => r.Query == "?category=Movies");
+    }
+
     private const string UnlimitedPreferences = """
         {"max_ratio_enabled":false,"max_ratio":-1,"max_seeding_time_enabled":false,"max_seeding_time":-1,
          "max_inactive_seeding_time_enabled":false,"max_inactive_seeding_time":-1,"max_ratio_act":3,"share_limits_mode":"MatchAny"}

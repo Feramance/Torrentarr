@@ -97,6 +97,56 @@ public sealed class RetirementGuardTests
         Assert.False(await Allowed(1550, restarted));
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RawCategoryChangeRestartsContinuousRetirementProof(bool inventory, bool changed)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        await using var db = new TorrentarrDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var config = Config(0, 60);
+        var item = new TorrentInfo { Hash = "hash", Category = "movies/child", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200, ObservedAtUnixSeconds = 1000 };
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1000, default));
+        item.ObservedAtUnixSeconds = 1060;
+        Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1060, default));
+        item.Category = changed ? "movies /child" : "movies/child";
+        item.ObservedAtUnixSeconds = 1061;
+        if (inventory)
+            await RetirementGuard.ForgetAsync(db, config, "qBit", null, [item], 1061, default);
+        item.ObservedAtUnixSeconds = 1062;
+        Assert.Equal(!changed, (await RetirementGuard.EvaluateAsync(db, config, item, 1062, default)).Count == 0);
+        var row = db.RetirementUploads.AsNoTracking().Single();
+        Assert.Equal(changed ? 1062 : 1000, row.Since);
+        Assert.Equal(item.Category, row.Category);
+    }
+
+    [Fact]
+    public async Task MissingCategoryIsNotAnObservedEmptyCategoryForRetirement()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        await using var db = new TorrentarrDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var config = Config(0, 60);
+        var item = new TorrentInfo { Hash = "hash", Category = "", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200, ObservedAtUnixSeconds = 1000 };
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1000, default));
+        item.ObservedAtUnixSeconds = 1060;
+        Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1060, default));
+        var omitted = new TorrentInfo { Hash = item.Hash, AddedOn = item.AddedOn, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200, ObservedAtUnixSeconds = 1061 };
+        Assert.False(omitted.HasObservedCategory);
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, omitted, 1061, default));
+        item.ObservedAtUnixSeconds = 1062;
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1062, default));
+        item.ObservedAtUnixSeconds = 1122;
+        Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1122, default));
+    }
+
     [Fact]
     public async Task FilteredInventoryPreservesUnknownButFencesPositiveActivity()
     {

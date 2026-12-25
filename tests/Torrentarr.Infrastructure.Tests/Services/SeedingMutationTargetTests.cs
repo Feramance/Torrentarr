@@ -47,6 +47,7 @@ public class SeedingMutationTargetTests
         };
         config.TorrentClients["client"] = new()
         {
+            ManagedCategories = ["movies"],
             Trackers = [rule],
             CategorySeeding = new()
             {

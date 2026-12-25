@@ -1,3 +1,4 @@
+import { normalizeCategory } from "../config/categoryPaths";
 import { EmptyState } from "../components/EmptyState";
 import {
   LoadingState,
@@ -653,21 +654,20 @@ export function ProcessesView({ active }: ProcessesViewProps): JSX.Element {
         arr?.category ||
         items.find((item) => item.kind === "worker" || item.kind === "torrent")
           ?.category;
+      const configuredCategory = normalizeCategory(category);
       const matchingClients = [
         ...new Set(
           qbitCategories
-            .filter(
-              (cat) => cat.category.toLowerCase() === category?.toLowerCase(),
-            )
+            .filter((cat) => cat.category === configuredCategory)
             .map((cat) => cat.instance),
         ),
       ];
       const openTorrents =
-        arr && category
+        arr && configuredCategory
           ? () =>
               requestNavigateTab({
                 tab: "qbittorrent",
-                qbitCategory: category,
+                qbitCategory: configuredCategory,
                 qbitInstance:
                   matchingClients.length === 1 ? matchingClients[0] : undefined,
               })

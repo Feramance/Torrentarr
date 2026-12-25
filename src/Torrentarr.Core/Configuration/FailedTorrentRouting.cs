@@ -23,13 +23,17 @@ public static class FailedTorrentRouting
         if (string.IsNullOrEmpty(normalized) || normalized != category || category.Any(char.IsControl))
             return "Select a valid existing category.";
         if (CategoryPathHelper.CategoryEquals(arr.Category, category)
-            || CategoryPathHelper.CategoryEquals(config.Settings.FailedCategory, category)
-            || CategoryPathHelper.CategoryEquals(config.Settings.RecheckCategory, category))
+            || CategoryPathHelper.MatchesSpecialCategory(category, config.Settings.FailedCategory)
+            || CategoryPathHelper.MatchesSpecialCategory(category, config.Settings.RecheckCategory))
             return "The destination cannot be the source or a special processing category.";
-        var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, category, client);
-        if (owner != null && (CategoryPathHelper.CategoryEquals(owner, config.Settings.FailedCategory)
-            || CategoryPathHelper.CategoryEquals(owner, config.Settings.RecheckCategory)))
+        bool InSpecialSubtree(string configured)
+            => CategoryPathHelper.SpecialCategoryTarget(configured) is { Length: > 0 } target
+                && category.StartsWith(target + CategoryPathHelper.Separator, StringComparison.Ordinal);
+        // Keep parking destinations independent even though special commands act on the exact native category only.
+        if (CategoryOwnershipHelper.QBitMatchSubcategories(config, client)
+            && (InSpecialSubtree(config.Settings.FailedCategory) || InSpecialSubtree(config.Settings.RecheckCategory)))
             return "The destination cannot belong to a special processing category.";
+        var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, category, client);
         if (owner != null && CategoryOwnershipHelper.FindArrSectionForCategory(config, owner) != null)
             return "The destination cannot be managed by an Arr integration.";
         return null;

@@ -11,6 +11,47 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public class QbitOverviewBuilderTests
 {
+    [Fact]
+    public async Task CaseDistinctNativeCategoriesHaveSeparateCountsOwnersAndPages()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["one"] = new() { Host = "fixture", ManagedCategories = [" movies ", "movies"] };
+        config.ArrInstances["Radarr"] = new() { Category = "Movies" };
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Hash = "upper", Name = "upper", Category = "Movies", Size = 10 },
+                new() { Hash = "lower", Name = "lower", Category = "movies", Size = 20 },
+                new() { Hash = "unmanaged", Name = "unmanaged", Category = " movies ", Size = 100 }]);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("one")).Returns(client.Object);
+        var snapshots = new TorrentStatisticsSnapshots();
+        var overview = JObject.FromObject(await QbitOverviewBuilder.BuildAsync(config, registry.Object, "ONE", snapshots: snapshots));
+        var categories = (JArray)overview["categories"]!;
+        categories.Count.Should().Be(2);
+        overview["summaries"]!.Single()["torrentCount"]!.Value<int>().Should().Be(2);
+        foreach (var (category, owner, hash, size) in new[]
+        {
+            ("Movies", "arr", "upper", 10L), ("movies", "qbit", "lower", 20L)
+        })
+        {
+            var row = categories.Single(c => c["category"]!.Value<string>() == category);
+            row["torrentCount"]!.Value<int>().Should().Be(1);
+            row["managedBy"]!.Value<string>().Should().Be(owner);
+            ((string?)row["arrName"]).Should().Be(owner == "arr" ? "Radarr" : null);
+            row["totalSize"]!.Value<long>().Should().Be(size);
+            row["torrents"]!.Single()["hash"]!.Value<string>().Should().Be(hash);
+            var page = JObject.FromObject((await QbitOverviewBuilder.BuildTorrentPageAsync(config, registry.Object,
+                snapshots, "ONE", category, 0, 25, null, CancellationToken.None))!);
+            page["total"]!.Value<int>().Should().Be(1);
+            page["torrents"]!.Single()["hash"]!.Value<string>().Should().Be(hash);
+        }
+        var apiCategories = JArray.FromObject(await TorrentClientApiBuilder.CategoriesAsync(config, registry.Object));
+        apiCategories.Count.Should().Be(2);
+        apiCategories.Single(c => c["category"]!.Value<string>() == "Movies")["managedBy"]!.Value<string>().Should().Be("arr");
+        apiCategories.Single(c => c["category"]!.Value<string>() == "movies")["managedBy"]!.Value<string>().Should().Be("qbit");
+        apiCategories.Select(c => c["torrentCount"]!.Value<int>()).Should().OnlyContain(count => count == 1);
+    }
+
     [Theory]
     [InlineData(60, 60)]
     [InlineData(-1, -1)]

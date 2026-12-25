@@ -280,7 +280,7 @@ public partial class ArrImportService : IArrImportService
         bool MatchesOwner(TorrentInfo? current) => current != null && current.AddedOn == expected.AddedOn
             && current.Hash.Equals(expected.Hash, StringComparison.OrdinalIgnoreCase)
             && current.EndpointBinding == expected.EndpointBinding && !current.IsAutomationExcluded()
-            && CategoryPathHelper.CategoryEquals(current.Category, expected.Category)
+            && expected.HasObservedCategory && current.HasObservedCategory && current.Category == expected.Category
             && ClientPathKey(current.ContentPath) == ClientPathKey(expected.ContentPath)
             && ClientPathKey(current.SavePath) == ClientPathKey(expected.SavePath);
     }

@@ -48,7 +48,7 @@ public sealed class DownloadStallTracker
             {
                 var fallbackEvidence = PersistedTorrentTimers.Evidence(client, torrent, (false, true), (torrent.Downloaded, torrent.ObservedDownloaded.HasValue), (torrent.AmountLeft, torrent.ObservedAmountLeft.HasValue), (0L, true), (resumedAt, true));
                 if (reference > previous.StartedAtUtc || CanObserveBaseFallback(torrent)
-                    && (PersistedTorrentTimers.HasPositiveEvidenceChange(previous.Evidence, fallbackEvidence) || previous.Category != CategoryPathHelper.NormalizeCategory(torrent.Category)))
+                    && (PersistedTorrentTimers.HasPositiveEvidenceChange(previous.Evidence, fallbackEvidence) || previous.Category != torrent.Category))
                     PersistedTorrentTimers.Forget(db, torrent, observedAt, PersistedTorrentTimers.DownloadBaseObservation);
                 else if (CanObserveBaseFallback(torrent))
                     PersistedTorrentTimers.Observe(db, torrent, PersistedTorrentTimers.DownloadBaseObservation, fallbackEvidence,
@@ -120,7 +120,7 @@ public sealed class DownloadStallTracker
         var present = torrents.Select(t => t.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in _observations)
             if (entry.Key.Client == normalized && !present.Contains(entry.Key.Hash)
-                && (category == null || CategoryPathHelper.CategoryEquals(entry.Value.Category, category)))
+                && (category == null || entry.Value.Category == category))
                 _observations.TryRemove(entry);
     }
 

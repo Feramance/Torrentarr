@@ -319,7 +319,7 @@ public class FreeSpaceService(
         bool InManagedCategory(FreeSpaceTorrent item)
         {
             var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, item.Torrent.Category, item.InstanceName);
-            return !item.Torrent.IsAutomationExcluded() && (owner != null && managedCategories.Contains(owner)
+            return !item.Torrent.IsAutomationExcluded() && (owner != null && managedCategories.Contains(owner, StringComparer.Ordinal)
                 || string.IsNullOrEmpty(item.Torrent.Category) && managedCategories.Contains(""));
         }
         bool IsOwnedObservedPause(FreeSpaceTorrent item)

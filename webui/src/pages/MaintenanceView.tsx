@@ -43,7 +43,7 @@ import {
   maintenanceToolForPath,
 } from "../config/maintenanceOperations";
 import { useInterval } from "../hooks/useInterval";
-import { FieldGroup } from "./config/configFieldComponents";
+import { ConfigFieldsLock, FieldGroup } from "./config/configFieldComponents";
 import { SettingsCardStatus } from "./config/ConfigOverviewCard";
 import { configureConfigFields, getClientFields } from "./config/configFields";
 import { maintenanceSharedGroups } from "./config/configGroups";
@@ -100,6 +100,7 @@ export function MaintenanceView({
   const [errors, setErrors] = useState<ValidationError[]>([]);
   const validationFocus = useRef<ValidationError | undefined>(undefined);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [error, setError] = useState("");
   const [loadError, setLoadError] = useState("");
   const [reload, setReload] = useState(0);
@@ -142,6 +143,7 @@ export function MaintenanceView({
     return Object.hasOwn(config, id) ? [id] : ["TorrentClient", id];
   }
   function selectClient(id: string, source = config) {
+    if (busyRef.current) return;
     if (
       dirtyRef.current &&
       !window.confirm(
@@ -256,17 +258,15 @@ export function MaintenanceView({
   }, [active, cancelRefresh, refresh, reload]);
   useEffect(() => {
     pendingClient.current = requestedClient?.id;
-    if (
-      loaded &&
-      requestedClient &&
-      get(config, clientPath(requestedClient.id))
-    ) {
-      pendingClient.current = undefined;
-      if (requestedClient.id !== clientId) selectClient(requestedClient.id);
-    }
-    // The requested identity changes only on explicit navigation.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestedClient]);
+  useEffect(() => {
+    const id = pendingClient.current;
+    if (busy || !loaded || !id || !get(config, clientPath(id))) return;
+    pendingClient.current = undefined;
+    if (id !== clientId) selectClient(id);
+    // The pending identity changes only on explicit navigation or deferred completion.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestedClient, busy, loaded]);
   useEffect(() => {
     const beforeUnload = (event: BeforeUnloadEvent) => {
       if (dirtyRef.current) {
@@ -284,7 +284,9 @@ export function MaintenanceView({
     active ? (status?.running || busy ? 1000 : 10000) : null,
   );
   const act = async (work: () => Promise<void>) => {
+    if (busyRef.current) return;
     cancelRefresh();
+    busyRef.current = true;
     setBusy(true);
     setError("");
     setNotice("");
@@ -294,6 +296,7 @@ export function MaintenanceView({
     } catch (e) {
       setError(String(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -314,6 +317,7 @@ export function MaintenanceView({
     }
   }, [active, section, errors]);
   const save = async () => {
+    if (busyRef.current) return;
     const path = clientPath(clientId);
     const validation: ValidationError[] = [];
     validateFieldGroup(validation, fields, draft, path, {
@@ -327,6 +331,7 @@ export function MaintenanceView({
     }
     cancelRefresh();
     settingsRequest.current?.abort();
+    busyRef.current = true;
     setBusy(true);
     setError("");
     setNotice("");
@@ -369,10 +374,12 @@ export function MaintenanceView({
         revealErrors(validationErrorsFromApi(e.validationErrors));
       setError(e instanceof Error ? e.message : String(e));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
   const edit = (path: string[], field: FieldDefinition, value: unknown) => {
+    if (busyRef.current) return;
     setDraft((previous) => {
       const next = structuredClone(previous);
       setValue(next, path, parseFieldValue(field, value));
@@ -384,15 +391,17 @@ export function MaintenanceView({
   };
   const renderFields = (selected: FieldDefinition[], title: string | null) =>
     selected.length ? (
-      <FieldGroup
-        title={title}
-        fields={selected}
-        state={draft}
-        basePath={[]}
-        sectionKey={clientPath(clientId).join(".")}
-        onChange={edit}
-        validationErrors={errors}
-      />
+      <ConfigFieldsLock disabled={busy}>
+        <FieldGroup
+          title={title}
+          fields={selected}
+          state={draft}
+          basePath={[]}
+          sectionKey={clientPath(clientId).join(".")}
+          onChange={edit}
+          validationErrors={errors}
+        />
+      </ConfigFieldsLock>
     ) : null;
   const shared = fields.filter(
     (field) => !maintenanceToolForPath(field.path ?? []),

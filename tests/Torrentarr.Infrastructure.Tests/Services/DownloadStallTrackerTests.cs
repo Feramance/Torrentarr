@@ -18,6 +18,18 @@ public sealed class DownloadStallTrackerTests
     }
 
     [Fact]
+    public void SimilarNativeCategoryOmissionDoesNotForgetAnotherCategory()
+    {
+        var tracker = new DownloadStallTracker();
+        var torrent = new TorrentInfo { Hash = "payload", AddedOn = 10, State = "stalledDL", Category = "movies /child" };
+        tracker.Observe(torrent, true, 100, 60, 1);
+        tracker.ForgetMissing(torrent.ClientInstanceId, "movies/child", []);
+        Assert.Equal(30, tracker.Observe(torrent, true, 130, 60, 1).Seconds);
+        tracker.ForgetMissing(torrent.ClientInstanceId, null, []);
+        Assert.Equal(0, tracker.Observe(torrent, true, 160, 60, 1).Seconds);
+    }
+
+    [Fact]
     public void MetadataTransitionClearsTheWindowAndSustainedMetadataReachesItsThreshold()
     {
         var tracker = new DownloadStallTracker();

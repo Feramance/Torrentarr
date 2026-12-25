@@ -48,8 +48,6 @@ public partial class TorrentProcessor : ITorrentProcessor
     private bool _registrationTriggerCleared;
     private bool _torrentRemoved;
 
-    private readonly HashSet<string> _specialCategories;
-
     public TorrentProcessor(
         ILogger<TorrentProcessor> logger,
         ITorrentClientRegistry qbitManager,
@@ -81,12 +79,6 @@ public partial class TorrentProcessor : ITorrentProcessor
         _safeDeletion = safeDeletion;
         _issues = issues;
         _sharedFilters = sharedFilters;
-
-        _specialCategories = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            config.Settings.FailedCategory,
-            config.Settings.RecheckCategory
-        };
     }
 
     private async Task<bool> MayPauseAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
@@ -278,6 +270,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             var torrents = await client.GetTorrentsAsync(category, cancellationToken: ct)
                 ?? throw new IOException("Client inventory returned no evidence.");
+            if (!CategoryOwnershipHelper.InventoryMatchesCategoryScope(category, torrents))
+                throw new IOException("Client inventory returned entries outside the requested category.");
             var observedAt = _clock.GetUtcNow().ToUnixTimeSeconds();
             foreach (var torrent in torrents)
             {
@@ -308,7 +302,8 @@ public partial class TorrentProcessor : ITorrentProcessor
 
         cancellationToken.ThrowIfCancellationRequested();
         // Skip special categories - they are handled globally by the Host orchestrator
-        if (_specialCategories.Contains(category))
+        if (CategoryPathHelper.MatchesSpecialCategory(category, _config.Settings.FailedCategory)
+            || CategoryPathHelper.MatchesSpecialCategory(category, _config.Settings.RecheckCategory))
         {
             _logger.LogInformation("Skipping special category {Category} - handled by Host orchestrator", category);
             return;
@@ -880,8 +875,8 @@ public partial class TorrentProcessor : ITorrentProcessor
             || prior?.ClientEndpointBinding != null && !TorrentLibraryIdentity.Matches(prior, torrent, _config))
             InvalidateLibraryCaches(torrent);
         var state = ParseTorrentState(torrent.State);
-        var arrCfg = _config.ArrInstances.Values.FirstOrDefault(a =>
-            CategoryPathHelper.CategoryEquals(a.Category, category));
+        var arrCfg = CategoryOwnershipHelper.FindArrSectionForCategory(_config, category) is { } arrSection
+            ? _config.ArrInstances[arrSection] : null;
         var stalledSettings = ResolveStalledSettings(_config, torrent, arrCfg);
         _logger.LogTrace("Torrent policy inputs for {Hash}: parsedState={ParsedState}; effectiveIgnoreYoungerThan={IgnoreAge}s; effectiveStalledDelay={StalledDelay}min; ArrConfigured={ArrConfigured}; importedTag={Imported}; ignoredTag={Ignored}; freeSpacePaused={FreeSpacePaused}",
             torrent.Hash, state, stalledSettings.IgnoreTorrentsYoungerThan, stalledSettings.StalledDelay, arrCfg != null,
@@ -968,7 +963,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         if (_seedingService != null)
         {
             if (!(TorrentPolicyHelper.PolicyManagerOwnsTrackerSync(_config)
-                  && TorrentPolicyHelper.IsMonitoredPolicyCategory(_config, torrent.Category)))
+                  && TorrentPolicyHelper.IsMonitoredPolicyCategory(_config, torrent.Category, torrent.ClientInstanceId)))
                 await _seedingService.ApplyTrackerActionsForTorrentAsync(torrent, ct);
             await _seedingService.ApplySeedingLimitsAsync(torrent, ct);
         }
@@ -1243,14 +1238,14 @@ public partial class TorrentProcessor : ITorrentProcessor
         }
         // Branch 3: Failed category → delete (qBitrr line 6110-6112)
         // Failed-category requests still require clearance at the final removal boundary.
-        else if (torrent.Category.Equals(_config.Settings.FailedCategory, StringComparison.OrdinalIgnoreCase))
+        else if (CategoryPathHelper.MatchesSpecialCategory(torrent.Category, _config.Settings.FailedCategory))
         {
             _logger.LogWarning("Removal requested for manually failed torrent: [{Name}] | Hash[{Hash}]", torrent.Name, torrent.Hash);
             if (await DeleteTorrentFromClientAsync(client, torrent, deleteFiles: true, ct))
                 stats.Failed++;
         }
         // Branch 4: Recheck category → recheck (qBitrr line 6113-6115)
-        else if (torrent.Category.Equals(_config.Settings.RecheckCategory, StringComparison.OrdinalIgnoreCase))
+        else if (CategoryPathHelper.MatchesSpecialCategory(torrent.Category, _config.Settings.RecheckCategory))
         {
             _logger.LogInformation("Re-checking manually set torrent: [{Name}] | Hash[{Hash}]", torrent.Name, torrent.Hash);
             if (client.Capabilities.Recheck && await MayPauseAsync(client, torrent, ct))
@@ -1949,8 +1944,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         var owner = CategoryOwnershipHelper.ResolveOwningCategory(config, torrent.Category, torrent.ClientInstanceId);
         var client = config.GetTorrentClient(torrent.ClientInstanceId);
         return owner != null && client is { Disabled: false } && !torrent.IsAutomationExcluded()
-            && !CategoryPathHelper.CategoryEquals(owner, config.Settings.FailedCategory)
-            && !CategoryPathHelper.CategoryEquals(owner, config.Settings.RecheckCategory)
+            && !CategoryPathHelper.MatchesSpecialCategory(owner, config.Settings.FailedCategory)
+            && !CategoryPathHelper.MatchesSpecialCategory(owner, config.Settings.RecheckCategory)
             && !config.ArrInstances.Values.Any(a => CategoryPathHelper.CategoryEquals(a.Category, owner)
                 && (!a.Managed || a.SearchOnly))
             && !client.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)

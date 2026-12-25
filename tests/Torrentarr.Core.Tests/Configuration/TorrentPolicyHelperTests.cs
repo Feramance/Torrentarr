@@ -171,6 +171,29 @@ public class TorrentPolicyHelperTests
     }
 
     [Fact]
+    public void GlobalPolicyCachePreservesCaseDistinctNativeCategories()
+    {
+        var cfg = new TorrentarrConfig();
+        cfg.TorrentClients["one"] = new() { ManagedCategories = ["Movies"] };
+        cfg.TorrentClients["two"] = new() { ManagedCategories = ["movies"] };
+        TorrentPolicyHelper.GetAllMonitoredPolicyCategories(cfg).Should().BeEquivalentTo(["Movies", "movies"]);
+    }
+
+    [Theory]
+    [InlineData("one", "Movies", true)]
+    [InlineData("one", "Movies/child", true)]
+    [InlineData("one", "movies", false)]
+    [InlineData("two", "Movies", false)]
+    [InlineData("two", "other", true)]
+    public void WorkerTrackerSyncDedupUsesSameScopedOwnerAsHost(string client, string category, bool hostOwns)
+    {
+        var cfg = new TorrentarrConfig();
+        cfg.TorrentClients["one"] = new() { ManagedCategories = ["Movies"], MatchSubcategories = true };
+        cfg.TorrentClients["two"] = new() { ManagedCategories = ["other"] };
+        TorrentPolicyHelper.IsMonitoredPolicyCategory(cfg, category, client).Should().Be(hostOwns);
+    }
+
+    [Fact]
     public void GetAllMonitoredPolicyCategories_ReusesCachedSetPerConfigInstance()
     {
         var cfg = new TorrentarrConfig();

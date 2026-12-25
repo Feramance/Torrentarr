@@ -638,7 +638,7 @@ it.each(["worker", "torrent"])(
         HttpResponse.json({
           ready: true,
           arrs: [{ name: "Sonarr-one", type: "sonarr", category: "tv" }],
-          qbitInstances: { one: { alive: false } },
+          qbitInstances: { one: { alive: false }, two: { alive: false } },
         }),
       ),
       http.get("/web/qbit/categories", () =>
@@ -649,6 +649,14 @@ it.each(["worker", "torrent"])(
               instance: "one",
               category: "tv",
               managedBy: "arr",
+              torrentCount: 2,
+              seedingCount: 0,
+              totalSize: 0,
+            },
+            {
+              instance: "two",
+              category: "TV",
+              managedBy: "qbit",
               torrentCount: 2,
               seedingCount: 0,
               totalSize: 0,

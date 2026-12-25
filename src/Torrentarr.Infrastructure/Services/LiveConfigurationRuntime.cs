@@ -13,7 +13,7 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
     ITorrentClientRegistry clients, IServiceProvider services, LoggingLevelSwitch levelSwitch,
     ILogger<LiveConfigurationRuntime> logger) : BackgroundService
 {
-    private sealed class ClientActivationException(string message) : IOException(message) { }
+    private sealed class RuntimeActivationException(string message) : IOException(message) { }
 
     public static LogEventLevel ParseLevel(string? value) => value?.Trim().ToUpperInvariant() switch
     {
@@ -59,15 +59,19 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                         services.GetService<TorrentStatisticsSnapshots>()?.Reconcile(config);
                         var desired = config.GetAllTorrentClients();
                         var expected = desired.Values.Count(client => !client.Disabled && client.Host != "CHANGE_ME");
-                        // Independent worker/category lifecycle work must not wait for client network probes.
-                        if (services.GetService<WorkerProcessSupervisor>() is { } workers)
-                            await workers.ReconcileConfigurationAsync(cycle.Token);
-                        var desiredCategories = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(config).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                        if (services.GetService<QBitCategoryWorkerManager>() is { } categories
-                            && (managedCategories == null || !managedCategories.SetEquals(desiredCategories)))
+                        // Retire old owners before starting either kind of replacement.
+                        var categories = services.GetService<QBitCategoryWorkerManager>();
+                        if (categories != null) await categories.RetireObsoleteCategoriesAsync();
+                        var arrHandoffsReady = services.GetService<WorkerProcessSupervisor>() is not { } workers
+                            || await workers.ReconcileConfigurationAsync(cycle.Token);
+                        var desiredCategories = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(config).ToHashSet(StringComparer.Ordinal);
+                        var categoryHandoffPending = false;
+                        if (categories != null && (managedCategories == null || !managedCategories.SetEquals(desiredCategories)
+                            || categories.HasPendingCategoryHandoffs()))
                         {
                             await categories.SyncWorkersWithConfigAsync();
-                            managedCategories = desiredCategories;
+                            categoryHandoffPending = categories.HasPendingCategoryHandoffs();
+                            if (!categoryHandoffPending) managedCategories = desiredCategories;
                         }
                         var connected = clients is QBittorrentConnectionManager manager
                             ? await manager.ReconcileConfigurationAsync(desired, cycle.Token)
@@ -80,8 +84,10 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                             var failures = (clients as QBittorrentConnectionManager)?.GetConnectionErrors();
                             var detail = string.Join("; ", unavailable.Select(id =>
                                 $"{id}: {(failures != null && failures.TryGetValue(id, out var error) ? error : "client not connected")}"));
-                            throw new ClientActivationException($"Configuration revision {revision}: {expected - connected} of {expected} enabled torrent clients unavailable. {detail}");
+                            throw new RuntimeActivationException($"Configuration revision {revision}: {expected - connected} of {expected} enabled torrent clients unavailable. {detail}");
                         }
+                        if (!arrHandoffsReady || categoryHandoffPending)
+                            throw new RuntimeActivationException($"Configuration revision {revision}: waiting for a previous category worker to exit before enabling its replacement; retrying automatically.");
                         reloader.Acknowledge("runtime", revision);
                         applied = revision;
                         lastFailure = null;
@@ -98,7 +104,7 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                                 revision, ex.GetType().Name);
                             lastFailure = failure;
                         }
-                        reloader.Acknowledge("runtime", revision, ex is ClientActivationException
+                        reloader.Acknowledge("runtime", revision, ex is RuntimeActivationException
                             ? ex.Message
                             : $"Configuration revision {revision}: runtime update failed ({ex.GetType().Name}). Inspect server logs.");
                         if (changed.IsCancellationRequested) continue;

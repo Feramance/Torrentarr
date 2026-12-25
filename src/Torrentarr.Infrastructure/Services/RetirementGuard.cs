@@ -62,7 +62,7 @@ internal static class RetirementGuard
     }
 
     private static bool PositiveActivity(TorrentInfo t) => t.UploadSpeed > 0 || t.AmountLeft > 0 || t.Progress is > 0 and < 1;
-    private static bool IdleEvidence(TorrentInfo t) => t.Progress == 1 && t.ObservedAmountLeft == 0
+    private static bool IdleEvidence(TorrentInfo t) => t.HasObservedCategory && t.Progress == 1 && t.ObservedAmountLeft == 0
         && t.ReportedUploadSpeed == 0 && t.ObservedUploaded is >= 0;
 
     internal static (int Seeders, int Inactivity) Thresholds(TorrentarrConfig config, TorrentInfo torrent)
@@ -154,7 +154,7 @@ internal static class RetirementGuard
         if (hash.Length == 0) return null;
         var identity = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         { client.Host, client.Port, client.Type, torrent.CompletionOn, torrent.ContentPath, torrent.Size })));
-        var category = CategoryPathHelper.NormalizeCategory(torrent.Category);
+        var category = torrent.Category;
         // This optional guard requires continuous *fresh* evidence, unlike persisted idle timers.
         // An explicitly incomplete sample restarts retirement proof and cannot authorize removal.
         var uploaded = torrent.ObservedUploaded!.Value;
@@ -229,7 +229,7 @@ internal static class RetirementGuard
         {
             if (interrupted.Contains(row.Hash)) continue;
             var changed = present[row.Hash].Any(t => (t.AddedOn > 0 && t.AddedOn != row.AddedOn)
-                || t.HasObservedCategory && CategoryPathHelper.NormalizeCategory(t.Category) != row.Category
+                || t.HasObservedCategory && t.Category != row.Category
                 || t.ObservedUploaded is >= 0 && row.Uploaded >= 0 && t.Uploaded != row.Uploaded);
             if (!changed && (category != null || present.Contains(row.Hash))) continue;
             // Retention already prunes old retirement rows; leave negative watermarks durable.

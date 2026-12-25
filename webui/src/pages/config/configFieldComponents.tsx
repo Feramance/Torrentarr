@@ -49,6 +49,26 @@ import {
   type ValidationError,
 } from "./configTypes";
 
+// Keep the editor mounted while its saved snapshot is being committed. Native
+// disabled handles form controls; inert also covers custom interactive widgets.
+export function ConfigFieldsLock({
+  disabled,
+  children,
+}: {
+  disabled: boolean;
+  children: React.ReactNode;
+}) {
+  return (
+    <fieldset
+      className="config-fields-lock"
+      disabled={disabled}
+      inert={disabled}
+    >
+      {children}
+    </fieldset>
+  );
+}
+
 type RejectionOption = { value: string; label: string };
 
 function BlocklistCheckboxOption(props: OptionProps<RejectionOption, true>) {

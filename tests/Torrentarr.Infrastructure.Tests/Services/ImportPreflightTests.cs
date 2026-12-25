@@ -323,6 +323,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
 
     [Theory]
     [InlineData("rejected", true)]
+    [InlineData("prefix-category-rejected", true)]
     [InlineData("rejected-replacement", true)]
     [InlineData("stale-submission", true)]
     [InlineData("selected-id", true)]
@@ -351,6 +352,11 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     [InlineData("config-publication", false)]
     public async Task ConfiguredQueueRejectionReconcilesOnlyTerminalImportClaims(string scenario, bool released)
     {
+        if (scenario == "prefix-category-rejected")
+        {
+            _config.TorrentClients["fixture"].MatchSubcategories = true;
+            _torrent.Category = "media/child";
+        }
         _torrent.EndpointBinding = new string('A', 64);
         var candidate = AddEpisode("episode.mkv", [1], 1000, scenario == "multi-message" ? 900 : 1100);
         const string customRejection = "A custom; exact rejection";
@@ -532,7 +538,7 @@ public sealed class ImportPreflightTests : IAsyncDisposable
             File.WriteAllText(Path.Combine(_root, "Pack", "episode.mkv"), "changed after reconciliation");
             (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, CancellationToken.None,
                 configuredQueueRejection: true, originalCategory: "media")).Should().BeFalse();
-            _torrent.Category = "media";
+            _torrent.Category = scenario == "prefix-category-rejected" ? "media/child" : "media";
             (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, CancellationToken.None,
                 configuredQueueRejection: true)).Should().BeFalse();
         }
@@ -1701,6 +1707,51 @@ public sealed class ImportPreflightTests : IAsyncDisposable
         row["data"]!["droppedPath"] = _torrent.ContentPath;
         _history = [row];
         (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("media/child", true)]
+    [InlineData("media /child", false)]
+    public async Task HistoryOnlyRechecksExactNativeCategoryAfterSiblingAwait(string observedCategory, bool confirmed)
+    {
+        _config.ArrInstances["Arr"].Category = _torrent.Category = "media/child";
+        AddEpisode("first.mkv", [1], 1000);
+        _queueClear = true;
+        var history = ImportEvent(1, "first.mkv");
+        history["data"]!["droppedPath"] = "/downloads/Pack/first.mkv";
+        _history = [history];
+        _config.TorrentClients["sibling"] = new() { Host = "sibling" };
+        var sibling = new Mock<ITorrentClient>();
+        var replacement = JObject.FromObject(_torrent).ToObject<TorrentInfo>()!;
+        replacement.Category = observedCategory;
+        sibling.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>()))
+            .Callback(() => _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(replacement))
+            .ReturnsAsync((TorrentInfo?)null);
+        _registry.Setup(registry => registry.GetClient("sibling")).Returns(sibling.Object);
+        (await Service().IsImportedAsync(_torrent, "media/child", DateTimeOffset.UnixEpoch)).Should().Be(confirmed);
+    }
+
+    [Theory]
+    [InlineData("media/child", true)]
+    [InlineData("media /child", false)]
+    public async Task ConfirmedImportRequiresExactNativeCategoryAfterFileInventory(string observedCategory, bool confirmed)
+    {
+        _config.ArrInstances["Arr"].Category = _torrent.Category = "media/child";
+        AddEpisode("episode.mkv", [1], 1000);
+        (await Service().TriggerImportAsync(_torrent, "media/child")).Success.Should().BeTrue();
+        _history = [ImportEvent(1, "episode.mkv")];
+        _queueClear = true;
+        Advance(61);
+        (await Service().TryRescueImportAsync(_torrent, "media/child")).Should().Be(ImportRescueOutcome.Confirmed);
+        var observed = JObject.FromObject(_torrent).ToObject<TorrentInfo>()!;
+        observed.Category = observedCategory;
+        var readInventory = false;
+        _client.Setup(client => client.GetTorrentFilesAsync("download", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => { readInventory = true; return _files; });
+        _client.Setup(client => client.GetTorrentAsync("download", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => readInventory ? observed : _torrent);
+        (await ArrImportService.ConfirmedImportStillAllowsRemovalAsync(_db, _client.Object, _config, _torrent, default)).Should().Be(confirmed);
+        _posts.Should().ContainSingle();
     }
 
     [Fact]

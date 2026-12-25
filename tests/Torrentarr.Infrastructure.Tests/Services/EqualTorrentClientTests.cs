@@ -97,8 +97,8 @@ public class EqualTorrentClientTests
         if (failure == "super-seed-rejected") first.Setup(c => c.SetSuperSeedingAsync("bad", true, It.IsAny<CancellationToken>())).ReturnsAsync(false);
         var registry = Registry(("one", first), ("two", healthy));
         var config = new TorrentarrConfig();
-        config.TorrentClients["one"] = new() { Host = "fixture", Trackers = [new() { Uri = "https://tracker.example/announce", AddTags = ["tracker-tag"], AddTrackerIfMissing = failure == "tracker-add-rejected", SuperSeedMode = failure == "super-seed-rejected" ? true : null }] };
-        config.TorrentClients["two"] = new() { Host = "fixture" };
+        config.TorrentClients["one"] = new() { ManagedCategories = ["movies"], Host = "fixture", Trackers = [new() { Uri = "https://tracker.example/announce", AddTags = ["tracker-tag"], AddTrackerIfMissing = failure == "tracker-add-rejected", SuperSeedMode = failure == "super-seed-rejected" ? true : null }] };
+        config.TorrentClients["two"] = new() { ManagedCategories = ["movies"], Host = "fixture" };
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var seeding = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
         await FluentActions.Awaiting(() => seeding.UpdateSeedingTagsAsync("movies")).Should().ThrowAsync<AggregateException>();
@@ -205,8 +205,8 @@ public class EqualTorrentClientTests
         var registry = Registry(("two", second), ("one", first));
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var config = new TorrentarrConfig();
-        config.TorrentClients["one"] = new() { Host = "fixture" };
-        config.TorrentClients["two"] = new() { Host = "fixture" };
+        config.TorrentClients["one"] = new() { ManagedCategories = ["movies"], Host = "fixture" };
+        config.TorrentClients["two"] = new() { ManagedCategories = ["movies"], Host = "fixture" };
         var seeding = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
         if (offline) await FluentActions.Awaiting(() => seeding.UpdateSeedingTagsAsync("movies")).Should().ThrowAsync<AggregateException>();
         else await seeding.UpdateSeedingTagsAsync("movies");
@@ -230,7 +230,7 @@ public class EqualTorrentClientTests
         var registry = Registry(("named", client));
         var config = new TorrentarrConfig();
         config.Settings.Tagless = tagless;
-        config.TorrentClients["named"] = new() { Host = "fixture" };
+        config.TorrentClients["named"] = new() { ManagedCategories = ["movies"], Host = "fixture" };
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
         await db.Database.OpenConnectionAsync();
         await db.Database.EnsureCreatedAsync();

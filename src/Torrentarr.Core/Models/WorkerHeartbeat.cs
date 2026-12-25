@@ -16,6 +16,7 @@ public sealed record WorkerLoopProgress(string Phase, DateTimeOffset StartedAt, 
 public sealed record WorkerHeartbeat
 {
     public const string LaunchOwnerVariable = "TORRENTARR_INTERNAL_WORKER_DISPATCH_OWNER";
+    public const string LaunchCategoryVariable = "TORRENTARR_INTERNAL_WORKER_CATEGORY";
     public static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     public IReadOnlyList<Torrentarr.Core.Services.PendingOperationalIssue> PendingIssues { get; init; } = [];
     public int Version { get; init; } = 2;

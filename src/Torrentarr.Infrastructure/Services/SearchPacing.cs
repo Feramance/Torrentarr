@@ -62,7 +62,8 @@ internal static class SearchPacing
         if (string.IsNullOrWhiteSpace(arr.Category)) return null;
         var scoped = config.GetAllTorrentClients()
             .Where(pair => !pair.Value.Disabled && !string.IsNullOrWhiteSpace(pair.Value.Host) && pair.Value.Host != "CHANGE_ME"
-                && CategoryPathHelper.CategoryEquals(arr.Category, CategoryOwnershipHelper.ResolveOwningCategory(config, arr.Category, pair.Key)))
+                && CategoryPathHelper.CategoryEquals(arr.Category, CategoryOwnershipHelper.ResolveOwningCategory(
+                    config, CategoryPathHelper.NormalizeCategory(arr.Category), pair.Key)))
             .Select(pair => (pair.Key, Client: registry?.GetClient(pair.Key))).ToArray();
         if (scoped.Length == 0 || scoped.Any(pair => pair.Client == null)) return null;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
