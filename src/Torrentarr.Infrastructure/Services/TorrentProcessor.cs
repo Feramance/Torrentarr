@@ -197,7 +197,7 @@ public partial class TorrentProcessor : ITorrentProcessor
 
     private async Task<List<TorrentInfo>> ReadObservedInventoryAsync(string clientId, ITorrentClient client, CancellationToken ct, bool authoritative = false)
     {
-        try { return await AutomationInventoryObservation.ReadAsync(_dbContext, clientId, client, null, _clock, ct, _logger, _issues, authoritative); }
+        try { return await AutomationInventoryObservation.ReadAsync(_dbContext, _config, clientId, client, null, _clock, ct, _logger, _issues, authoritative); }
         catch (Exception) when (!ct.IsCancellationRequested)
         {
             _downloadStalls?.InvalidateClient(clientId);
@@ -251,9 +251,8 @@ public partial class TorrentProcessor : ITorrentProcessor
                 if (StalledUploadTracker.DefinitelyInterruptsUpload(torrent, torrent.State))
                     _stalledUploads?.ForgetDisconnected(id, torrent.Hash);
             }
-            await RetirementGuard.ForgetAsync(_dbContext, _config, id, category, torrents, observedAt, ct);
             _downloadStalls?.ForgetMissing(id, category, torrents);
-            await PersistedTorrentTimers.ForgetMissingAsync(_dbContext, id, category, torrents, observedAt, ct, _logger, _issues);
+            await AutomationInventoryObservation.ObserveAsync(_dbContext, _config, id, category, torrents, observedAt, ct, _logger, _issues);
             observedClients.Add(id);
             return torrents;
         }

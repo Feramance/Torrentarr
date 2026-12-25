@@ -46,12 +46,7 @@ public class AutoUpdateBackgroundService : BackgroundService
                 _logger.LogInformation("AutoUpdateBackgroundService: Cron matched at {Time}, checking for update", now);
                 try
                 {
-                    await _updateService.CheckForUpdateAsync(forceRefresh: true, stoppingToken);
-                    if (_updateService.CanAutomaticallyApplyAvailableUpdate() && !_updateService.ApplyState.InProgress)
-                    {
-                        _logger.LogInformation("AutoUpdateBackgroundService: Update available — applying");
-                        await _updateService.ApplyUpdateAsync(_lifetime, stoppingToken);
-                    }
+                    await CheckScheduledUpdateAsync(stoppingToken);
                 }
                 catch (Exception ex)
                 {
@@ -63,6 +58,26 @@ public class AutoUpdateBackgroundService : BackgroundService
             if (_reloader != null) await _reloader.WaitForChangeAsync(_config.Revision, TimeSpan.FromSeconds(60 - DateTime.UtcNow.Second), stoppingToken);
             else await Task.Delay(TimeSpan.FromMinutes(1), stoppingToken);
         }
+    }
+
+    internal async Task<bool> CheckScheduledUpdateAsync(CancellationToken stoppingToken)
+    {
+        using var configuration = _config.BeginOperation();
+        await _updateService.CheckForUpdateAsync(forceRefresh: true, stoppingToken);
+        if (!_config.IsOperationCurrent() || !_config.Settings.AutoUpdateEnabled) return false;
+        try
+        {
+            using var admission = ConfigMutationGuard.EnterActionAdmission(stoppingToken);
+            if (!_config.IsOperationCurrent()) return false;
+            if (_updateService.CanAutomaticallyApplyAvailableUpdate() && !_updateService.ApplyState.InProgress)
+            {
+                _logger.LogInformation("AutoUpdateBackgroundService: Update available — applying");
+                // The apply claim and dispatch are synchronous; never hold admission through a download.
+                await _updateService.ApplyUpdateAsync(_lifetime, stoppingToken);
+            }
+            return true;
+        }
+        catch (ConfigurationBusyException) { return false; }
     }
 
     /// <summary>

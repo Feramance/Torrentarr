@@ -1175,6 +1175,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
     [Theory]
     [InlineData("disconnected")]
     [InlineData("failed")]
+    [InlineData("malformed")]
     [InlineData("empty")]
     [InlineData("shutdown")]
     public async Task FullStorageInventory_FencesOnlyAuthoritativeClientObservations(string outcome)
@@ -1203,6 +1204,8 @@ public sealed class FreeSpaceReviewTests : IDisposable
         if (outcome == "disconnected") _clients.Remove("one");
         else if (outcome == "failed") affected.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new IOException("fixture read failure"));
+        else if (outcome == "malformed") affected.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TorrentInfo()]);
         else if (outcome == "shutdown") ct.Cancel();
         var categories = new HashSet<string> { "movies" };
         if (outcome == "shutdown")
@@ -1521,8 +1524,10 @@ public sealed class FreeSpaceReviewTests : IDisposable
         first.Verify(c => c.PauseTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
-    [Fact]
-    public async Task FailedClientMonitoringAnotherDisk_DoesNotBlockHealthyResume()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedClientMonitoringAnotherDisk_DoesNotBlockHealthyResume(bool malformed)
     {
         var active = new TorrentInfo { Hash = "active", State = "downloading", Category = "movies", AmountLeft = 80 };
         var paused = new TorrentInfo { Hash = "paused", State = "pausedDL", Category = "movies", Tags = "qBitrr-free_space_paused", AmountLeft = 50 };
@@ -1531,7 +1536,9 @@ public sealed class FreeSpaceReviewTests : IDisposable
         var other = Path.Combine(Path.GetTempPath(), "other-disk");
         _config.TorrentClients["one"].FreeSpace[0].Path = other;
         SetLimit("10");
-        failed.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(new HttpRequestException());
+        var inventory = failed.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()));
+        if (malformed) inventory.ReturnsAsync([new TorrentInfo()]);
+        else inventory.ThrowsAsync(new HttpRequestException());
         var service = new SharedDiskService(_config, _registry.Object, _db, other);
         (await service.ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(1);
         healthy.Verify(c => c.ResumeTorrentAsync("paused", It.IsAny<CancellationToken>()), Times.Once);

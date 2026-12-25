@@ -4,6 +4,12 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Torrentarr.Infrastructure.Services;
 using Microsoft.Extensions.DependencyInjection;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
@@ -108,6 +114,211 @@ public class ConfigurationEventPolicyTransitionTests
     [InlineData(true, false)]
     [InlineData(false, true)]
     [InlineData(true, true)]
+    public async Task TokenPolicyRevokesOnlyAffectedStreams(bool standalone, bool queryOnly)
+    {
+        await using var host = standalone ? null : new TorrentarrWebApplicationFactory();
+        await using var web = standalone ? new StandaloneRadarrEndpointTests.StandaloneFactory() : null;
+        var options = new WebApplicationFactoryClientOptions { AllowAutoRedirect = false };
+        using var browser = standalone ? web!.CreateClient(options) : host!.CreateClient(options);
+        using var bearer = standalone ? web!.CreateClient(options) : host!.CreateClient(options);
+        using var query = standalone ? web!.CreateClient(options) : host!.CreateClient(options);
+        var services = standalone ? web!.Services : host!.Services;
+        var config = services.GetRequiredService<TorrentarrConfig>();
+        var reloader = services.GetRequiredService<IConfigReloader>();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var oldToken = config.WebUI.Token;
+        bearer.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", oldToken);
+        var credentials = new { username = "fixture", password = "fixture-password" };
+        (await bearer.PostAsJsonAsync("/web/auth/set-password", credentials, ct)).EnsureSuccessStatusCode();
+        (await browser.PostAsJsonAsync("/web/login", credentials, ct)).EnsureSuccessStatusCode();
+        const string eventsPath = "/web/config/events";
+        using var bearerResponse = await bearer.GetAsync(eventsPath, HttpCompletionOption.ResponseHeadersRead, ct);
+        using var queryResponse = await query.GetAsync(eventsPath + "?token=" + Uri.EscapeDataString(oldToken), HttpCompletionOption.ResponseHeadersRead, ct);
+        using var browserResponse = await browser.GetAsync(eventsPath, HttpCompletionOption.ResponseHeadersRead, ct);
+        bearerResponse.EnsureSuccessStatusCode();
+        queryResponse.EnsureSuccessStatusCode();
+        browserResponse.EnsureSuccessStatusCode();
+        using var bearerEvents = new StreamReader(await bearerResponse.Content.ReadAsStreamAsync(ct));
+        using var queryEvents = new StreamReader(await queryResponse.Content.ReadAsStreamAsync(ct));
+        using var browserEvents = new StreamReader(await browserResponse.Content.ReadAsStreamAsync(ct));
+        foreach (var reader in new[] { bearerEvents, queryEvents, browserEvents })
+        {
+            (await reader.ReadLineAsync(ct)).Should().StartWith("data: ");
+            (await reader.ReadLineAsync(ct)).Should().BeEmpty();
+        }
+        using var rotation = await bearer.PostAsJsonAsync("/api/config",
+            new
+            {
+                changes = queryOnly
+                ? new Dictionary<string, object> { ["WebUI.AllowInsecureTokenQuery"] = false }
+                : new Dictionary<string, object> { ["WebUI.Token"] = "fixture-rotated-token" }
+            }, ct);
+        rotation.EnsureSuccessStatusCode();
+        reloader.Acknowledge("rotation-stream-test", reloader.Revision);
+        if (queryOnly)
+        {
+            string? bearerEvent;
+            do { bearerEvent = await bearerEvents.ReadLineAsync(ct); }
+            while (bearerEvent != null && !bearerEvent.Contains("rotation-stream-test"));
+            bearerEvent.Should().Contain("rotation-stream-test");
+        }
+        else (await bearerEvents.ReadLineAsync(ct)).Should().BeNull();
+        (await queryEvents.ReadLineAsync(ct)).Should().BeNull();
+        string? browserEvent;
+        do { browserEvent = await browserEvents.ReadLineAsync(ct); }
+        while (browserEvent != null && !browserEvent.Contains("rotation-stream-test"));
+        browserEvent.Should().Contain("rotation-stream-test");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LoginCannotStampOldPasswordProofWithNewCredentials(bool standalone)
+    {
+        await using var host = standalone ? null : new TorrentarrWebApplicationFactory();
+        await using var web = standalone ? new StandaloneRadarrEndpointTests.StandaloneFactory() : null;
+        using var hasher = new PausedPasswordHasher();
+        void Configure(IWebHostBuilder builder) => builder.ConfigureServices(services =>
+        {
+            services.RemoveAll<IPasswordHasher>();
+            services.AddSingleton<IPasswordHasher>(hasher);
+        });
+        await using var configuredHost = host?.WithWebHostBuilder(Configure);
+        await using var configuredWeb = web?.WithWebHostBuilder(Configure);
+        var options = new WebApplicationFactoryClientOptions { AllowAutoRedirect = false };
+        using var setupClient = standalone ? configuredWeb!.CreateClient(options) : configuredHost!.CreateClient(options);
+        using var loginClient = standalone ? configuredWeb!.CreateClient(options) : configuredHost!.CreateClient(options);
+        var services = standalone ? configuredWeb!.Services : configuredHost!.Services;
+        var config = services.GetRequiredService<TorrentarrConfig>();
+        var reloader = services.GetRequiredService<IConfigReloader>();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        setupClient.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", config.WebUI.Token);
+        var credentials = new { username = "fixture", password = "old-fixture-password" };
+        using var setup = await setupClient.PostAsJsonAsync("/web/auth/set-password", credentials, ct);
+        setup.EnsureSuccessStatusCode();
+        var pendingLogin = Task.Run(() => loginClient.PostAsJsonAsync("/web/login", credentials, ct), ct);
+        try
+        {
+            await hasher.Started.Task.WaitAsync(ct);
+            var candidate = new ConfigurationLoader(reloader.ConfigPath).Load(persistMigrations: false);
+            candidate.WebUI.PasswordHash = hasher.HashPassword("new-fixture-password");
+            reloader.Apply(candidate).Should().BeTrue();
+        }
+        finally { hasher.Release.Set(); }
+        using var rejected = await pendingLogin;
+        (await loginClient.GetFromJsonAsync<JsonElement>("/web/session", ct)).GetProperty("authenticated").GetBoolean().Should().BeFalse();
+        rejected.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+        using var accepted = await loginClient.PostAsJsonAsync("/web/login", new { username = "fixture", password = "new-fixture-password" }, ct);
+        accepted.EnsureSuccessStatusCode();
+        (await loginClient.GetFromJsonAsync<JsonElement>("/web/session", ct)).GetProperty("authenticated").GetBoolean().Should().BeTrue();
+    }
+
+    private sealed class PausedPasswordHasher : IPasswordHasher, IDisposable
+    {
+        private readonly BCryptPasswordHasher _inner = new();
+        public TaskCompletionSource Started { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ManualResetEventSlim Release { get; } = new();
+        public string HashPassword(string password) => _inner.HashPassword(password);
+        public bool VerifyPassword(string password, string hash)
+        {
+            if (password == "old-fixture-password")
+            {
+                Started.TrySetResult();
+                if (!Release.Wait(TimeSpan.FromSeconds(15))) throw new TimeoutException("Fixture login was not released.");
+            }
+            return _inner.VerifyPassword(password, hash);
+        }
+        public void Dispose() => Release.Dispose();
+    }
+
+    [Fact]
+    public async Task ConfigWriteRechecksRevocationAfterWaitingForPublication()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "auth-publication-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var config = new TorrentarrConfig { WebUI = new() { Token = "old-token" } };
+            var admitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var writes = 0;
+            var builder = WebApplication.CreateBuilder();
+            builder.WebHost.UseTestServer();
+            builder.Services.AddSingleton(config);
+            builder.Services.AddWebUIAuthentication(config, root);
+            await using var app = builder.Build();
+            app.UseAuthentication();
+            app.UseWebUIAccessControl();
+            app.Use(async (context, next) =>
+            {
+                admitted.TrySetResult();
+                await release.Task.WaitAsync(context.RequestAborted);
+                await next(context);
+            });
+            app.UseConfigPublication(Path.Combine(root, "config.toml"));
+            app.MapPost("/api/config", () => { Interlocked.Increment(ref writes); return Results.Ok(); });
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await app.StartAsync(timeout.Token);
+            using var client = app.GetTestClient();
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "old-token");
+            var pending = client.PostAsJsonAsync("/api/config", new { }, timeout.Token);
+            try
+            {
+                await admitted.Task.WaitAsync(timeout.Token);
+                config.WebUI = new WebUIConfig { Token = "new-token" };
+            }
+            finally { release.TrySetResult(); }
+            using var rejected = await pending;
+            rejected.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
+            writes.Should().Be(0);
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", "new-token");
+            using var accepted = await client.PostAsJsonAsync("/api/config", new { }, timeout.Token);
+            accepted.EnsureSuccessStatusCode();
+            writes.Should().Be(1);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OrdinaryPasswordResetRevokesExistingStatisticsCookieStream(bool standalone)
+    {
+        await using var host = standalone ? null : new TorrentarrWebApplicationFactory();
+        await using var web = standalone ? new StandaloneRadarrEndpointTests.StandaloneFactory() : null;
+        var options = new WebApplicationFactoryClientOptions { AllowAutoRedirect = false };
+        using var browser = standalone ? web!.CreateClient(options) : host!.CreateClient(options);
+        using var bearer = standalone ? web!.CreateClient(options) : host!.CreateClient(options);
+        var services = standalone ? web!.Services : host!.Services;
+        var config = services.GetRequiredService<TorrentarrConfig>();
+        bearer.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", config.WebUI.Token);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var ct = timeout.Token;
+        var credentials = new { username = "fixture", password = "fixture-old-password" };
+        using var setup = await bearer.PostAsJsonAsync("/web/auth/set-password", credentials, ct);
+        setup.EnsureSuccessStatusCode();
+        using var login = await browser.PostAsJsonAsync("/web/login", credentials, ct);
+        login.EnsureSuccessStatusCode();
+        var session = await browser.GetFromJsonAsync<JsonElement>("/web/session", ct);
+        browser.DefaultRequestHeaders.Add("X-CSRF-Token", session.GetProperty("csrfToken").GetString());
+        using var response = await browser.GetAsync("/web/stats/events", HttpCompletionOption.ResponseHeadersRead, ct);
+        using var events = new StreamReader(await response.Content.ReadAsStreamAsync(ct));
+        (await events.ReadLineAsync(ct)).Should().StartWith("data: ");
+        (await events.ReadLineAsync(ct)).Should().BeEmpty();
+        using var reset = await browser.PostAsJsonAsync("/web/auth/set-password", new { username = "fixture", password = "fixture-new-password" }, ct);
+        reset.EnsureSuccessStatusCode();
+        services.GetRequiredService<StatisticsEvents>().Publish();
+        (await events.ReadLineAsync(ct)).Should().BeNull();
+        (await browser.GetFromJsonAsync<JsonElement>("/web/session", ct)).GetProperty("authenticated").GetBoolean().Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
     public async Task EnablingAuthenticationClosesAnonymousStreamsAndPreservesBearerAccess(bool standalone, bool passwordSetup)
     {
         await using var host = standalone ? null : new TorrentarrWebApplicationFactory();
@@ -153,8 +364,11 @@ public class ConfigurationEventPolicyTransitionTests
         }
 
         (await anonymousEvents.ReadLineAsync(timeout.Token)).Should().BeNull();
-        (await bearerEvents.ReadLineAsync(timeout.Token)).Should()
-            .Contain(passwordSetup ? "auth-transition-test" : "\"theme\":\"Dark\"");
+        var expected = passwordSetup ? "auth-transition-test" : "\"theme\":\"Dark\"";
+        string? bearerEvent;
+        do { bearerEvent = await bearerEvents.ReadLineAsync(timeout.Token); }
+        while (bearerEvent != null && !bearerEvent.Contains(expected));
+        bearerEvent.Should().Contain(expected);
         using var rejected = await anonymous.GetAsync(eventsPath, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         rejected.StatusCode.Should().Be(HttpStatusCode.Unauthorized);
         (await bearer.GetAsync("/api/config/status", timeout.Token)).StatusCode.Should().Be(HttpStatusCode.OK);

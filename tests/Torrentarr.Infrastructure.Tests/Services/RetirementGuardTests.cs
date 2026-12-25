@@ -70,10 +70,11 @@ public sealed class RetirementGuardTests
         Assert.True(await Allowed(1305, restarted)); // A category-filtered omission is not proof of absence.
         await RetirementGuard.ForgetAsync(restarted, config, "qBit", null, [], 1305, default);
         Assert.False(await Allowed(1305, restarted));
-        Assert.True(await Allowed(1365, restarted));
+        Assert.False(await Allowed(1306, restarted));
+        Assert.True(await Allowed(1366, restarted));
         item.AddedOn = 1300;
-        Assert.False(await Allowed(1366, restarted));
-        Assert.True(await Allowed(1426, restarted));
+        Assert.False(await Allowed(1367, restarted));
+        Assert.True(await Allowed(1427, restarted));
         config.QBitInstances["qBit"].Host = "other-client";
         Assert.False(await Allowed(1427, restarted));
         Assert.True(await Allowed(1487, restarted));
@@ -118,7 +119,7 @@ public sealed class RetirementGuardTests
         await RetirementGuard.ForgetAsync(db, config, "qBit", null, [], 1059, default);
         Assert.Equal(1000, db.RetirementUploads.AsNoTracking().Single().Since);
         await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [unknown], 1060, default);
-        Assert.Empty(db.RetirementUploads);
+        Assert.Equal(-1, db.RetirementUploads.AsNoTracking().Single().Uploaded);
         item.ObservedAtUnixSeconds = 1061;
         Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1061, default));
     }
@@ -158,6 +159,37 @@ public sealed class RetirementGuardTests
         Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1062, default));
         item.ObservedAtUnixSeconds = 1122;
         Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1122, default));
+    }
+
+    [Theory]
+    [InlineData("direct")]
+    [InlineData("inventory")]
+    [InlineData("inventory-first")]
+    public async Task PositiveUploadObservationNeverCountsTowardIdleRetirement(string path)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options);
+        await db.Database.EnsureCreatedAsync();
+        var config = Config(0, 60);
+        var item = new TorrentInfo { Hash = "hash", Category = "movies", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200, ObservedAtUnixSeconds = 1000 };
+        if (path != "inventory-first")
+            Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1000, default));
+        item.UploadSpeed = 1;
+        item.ObservedAtUnixSeconds = 1030;
+        if (path == "direct") Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1030, default));
+        else await AutomationInventoryObservation.ObserveAsync(db, config, "qBit", null, [item], 1030, default, NullLogger.Instance);
+        item.UploadSpeed = 0;
+        item.ObservedAtUnixSeconds = 1029;
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1030, default));
+        item.ObservedAtUnixSeconds = 1030;
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1030, default));
+        item.ObservedAtUnixSeconds = 1060;
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1060, default));
+        item.ObservedAtUnixSeconds = 1090;
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1090, default));
+        item.ObservedAtUnixSeconds = 1120;
+        Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1120, default));
     }
 
     [Fact]

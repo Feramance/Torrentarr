@@ -1,4 +1,8 @@
 using FluentAssertions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Hosting;
+using Torrentarr.Core.Configuration;
+using Newtonsoft.Json.Linq;
 using Torrentarr.Host;
 using Xunit;
 
@@ -10,6 +14,40 @@ namespace Torrentarr.Host.Tests;
 /// </summary>
 public class AutoUpdateBackgroundServiceTests
 {
+    [Theory]
+    [InlineData("disabled")]
+    [InlineData("channel")]
+    [InlineData("unchanged")]
+    public async Task ScheduledCheckAdmitsOnlyItsCurrentConfiguration(string change)
+    {
+        var config = new TorrentarrConfig();
+        config.Settings.AutoUpdateEnabled = true;
+        config.Settings.AutoUpdateChannel = "latest";
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<JObject?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var updater = new UpdateService(NullLogger<UpdateService>.Instance, config)
+        {
+            ReleaseFetcher = (_, _, _) => { started.TrySetResult(); return release.Task; }
+        };
+        var service = new AutoUpdateBackgroundService(NullLogger<AutoUpdateBackgroundService>.Instance, config, updater, Moq.Mock.Of<IHostApplicationLifetime>());
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var check = service.CheckScheduledUpdateAsync(timeout.Token);
+        try
+        {
+            await started.Task.WaitAsync(timeout.Token);
+            if (change != "unchanged")
+            {
+                var replacement = new TorrentarrConfig();
+                replacement.Settings.AutoUpdateEnabled = change != "disabled";
+                replacement.Settings.AutoUpdateChannel = change == "channel" ? "stable" : "latest";
+                config.Apply(replacement, config.Revision + 1);
+            }
+        }
+        finally { release.TrySetResult(new JObject { ["tag_name"] = "v100.0.0" }); }
+        (await check.WaitAsync(timeout.Token)).Should().Be(change == "unchanged");
+        updater.ApplyState.InProgress.Should().BeFalse(); // Source tests never replace binaries.
+    }
+
     // Reference date: Wednesday 2026-02-25 03:00 UTC
     private static readonly DateTime Wednesday3am = new(2026, 2, 25, 3, 0, 0, DateTimeKind.Utc);
 

@@ -393,7 +393,7 @@ public sealed class TorrentAutomationService(TorrentarrConfig config, ITorrentCl
                     ?? throw new IOException("Client inventory returned no evidence.");
                 var observedAt = Clock.GetUtcNow().ToUnixTimeSeconds();
                 foreach (var torrent in torrents) torrent.ObservedAtUnixSeconds = observedAt;
-                await AutomationInventoryObservation.ObserveAsync(db, id, null, torrents, observedAt, inspectionCt, _logger, issues);
+                await AutomationInventoryObservation.ObserveAsync(db, _config, id, null, torrents, observedAt, inspectionCt, _logger, issues);
                 _lastInventory[id] = new(inspectionStarted, _config.Revision, client, torrents.DistinctBy(t => t.Hash, StringComparer.OrdinalIgnoreCase)
                     .ToDictionary(t => t.Hash, t => new InventoryEntry(t.Hash, t.AddedOn, t.Name, t.Category, t.State, t.Tags, t.EndpointBinding, t.Progress, t.ObservedAmountLeft), StringComparer.OrdinalIgnoreCase));
                 var excluded = torrents.Where(t => t.IsAutomationExcluded()).Select(t => t.Hash).ToHashSet(StringComparer.OrdinalIgnoreCase);

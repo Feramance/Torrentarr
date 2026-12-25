@@ -58,6 +58,12 @@ public static class ConfigMutationMiddleware
             if (!IsWrite(context)) { await next(context); return; }
             await ConfigMutationGuard.RunPublicationAsync(path, async () =>
             {
+                if (!context.HasCurrentWebUIStreamPolicy())
+                {
+                    context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                    await context.Response.WriteAsJsonAsync(new { error = "Unauthorized" });
+                    return false;
+                }
                 await next(context);
                 return true;
             }, context.RequestAborted);

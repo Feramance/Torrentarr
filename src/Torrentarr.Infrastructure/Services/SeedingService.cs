@@ -321,7 +321,7 @@ public class SeedingService : ISeedingService
 
     private async Task<List<TorrentInfo>> ReadInventoryAsync(string clientId, ITorrentClient client, string? category, CancellationToken ct, bool authoritative = true)
     {
-        try { return await AutomationInventoryObservation.ReadAsync(_dbContext, clientId, client, category, _clock, ct, _logger, _issues, authoritative); }
+        try { return await AutomationInventoryObservation.ReadAsync(_dbContext, _config, clientId, client, category, _clock, ct, _logger, _issues, authoritative); }
         catch (Exception) when (!ct.IsCancellationRequested)
         {
             _stalledUploads.ForgetDisconnected(clientId);
@@ -1212,7 +1212,6 @@ public class SeedingService : ISeedingService
                 continue;
             }
             var observedAt = _clock.GetUtcNow().ToUnixTimeSeconds();
-            await RetirementGuard.ForgetAsync(_dbContext, _config, instanceName, category, torrents, observedAt, cancellationToken);
             foreach (var t in torrents)
             {
                 if (t.State.Contains("up", StringComparison.OrdinalIgnoreCase) ||

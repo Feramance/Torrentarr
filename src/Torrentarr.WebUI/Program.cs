@@ -8,8 +8,6 @@ using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Endpoints;
 using Torrentarr.Infrastructure.Services;
-using Microsoft.AspNetCore.Authentication;
-using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.OpenApi;
@@ -17,7 +15,6 @@ using Serilog;
 using Serilog.Core;
 using Serilog.Events;
 using System.Reflection;
-using System.Security.Claims;
 using System.Security.Cryptography;
 
 // Data directory: aligned with resolved config path (see ConfigurationLoader.GetDataDirectoryPath)
@@ -360,7 +357,7 @@ app.MapGet("/health", () => Results.Ok(new
 
 app.MapWebUIAuthentication();
 
-app.MapPost("/web/login", async (HttpContext ctx, TorrentarrConfig cfg, IPasswordHasher hasher) =>
+app.MapPost("/web/login", async (HttpContext ctx, IPasswordHasher hasher) =>
 {
     var ip = ctx.Connection.RemoteIpAddress?.ToString();
     if (ip != null && !LoginRateLimiter.TryAcquire(ip))
@@ -369,24 +366,7 @@ app.MapPost("/web/login", async (HttpContext ctx, TorrentarrConfig cfg, IPasswor
     var body = await ctx.Request.ReadFromJsonAsync<LoginRequest>();
     if (body == null || string.IsNullOrWhiteSpace(body.Username) || string.IsNullOrWhiteSpace(body.Password))
         return Results.BadRequest(new { error = "Username and password required" });
-    if (!cfg.WebUI.LocalAuthEnabled)
-        return Results.Json(new { error = "Local login not configured" }, statusCode: 400);
-    if (string.IsNullOrEmpty(cfg.WebUI.PasswordHash))
-        return Results.Json(new { error = "Password not set", code = "SETUP_REQUIRED" }, statusCode: 403);
-    // Always run bcrypt verification to avoid timing leak (username enumeration)
-    var passwordValid = hasher.VerifyPassword(body.Password, cfg.WebUI.PasswordHash);
-    var usernameMatch = string.Equals(body.Username.Trim(), cfg.WebUI.Username?.Trim(), StringComparison.Ordinal);
-    if (!usernameMatch || !passwordValid)
-        return Results.Json(new { error = "Unauthorized" }, statusCode: 401);
-    var identity = new ClaimsIdentity(CookieAuthenticationDefaults.AuthenticationScheme);
-    identity.AddClaim(new Claim(ClaimTypes.Name, body.Username.Trim()));
-    var principal = new ClaimsPrincipal(identity);
-    await ctx.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme, principal, new AuthenticationProperties
-    {
-        IsPersistent = true,
-        ExpiresUtc = DateTimeOffset.UtcNow.AddDays(7)
-    });
-    return Results.Ok(new { success = true });
+    return await WebUIAuthentication.SignInLocalAsync(ctx, body.Username, body.Password, hasher);
 });
 
 app.MapPost("/web/auth/set-password", async (HttpContext ctx, TorrentarrConfig cfg, ConfigurationLoader loader, IPasswordHasher hasher) =>
@@ -411,33 +391,7 @@ app.MapPost("/web/auth/set-password", async (HttpContext ctx, TorrentarrConfig c
         }, statusCode: 403);
     }
 
-    // Capture current values so we can revert if SaveConfig fails
-    var prevUsername = cfg.WebUI.Username;
-    var prevPasswordHash = cfg.WebUI.PasswordHash;
-    var prevAuthDisabled = cfg.WebUI.AuthDisabled;
-    var prevLocalAuthEnabled = cfg.WebUI.LocalAuthEnabled;
-
-    cfg.WebUI.Username = body.Username.Trim();
-    cfg.WebUI.PasswordHash = hasher.HashPassword(body.Password);
-    // Always enable local auth after setting a password, regardless of previous mode
-    if (cfg.WebUI.AuthDisabled)
-        cfg.WebUI.AuthDisabled = false;
-    cfg.WebUI.LocalAuthEnabled = true;
-    try
-    {
-        loader.SaveConfig(cfg);
-    }
-    catch
-    {
-        // Revert in-memory config so it stays in sync with persisted file
-        cfg.WebUI.Username = prevUsername;
-        cfg.WebUI.PasswordHash = prevPasswordHash;
-        cfg.WebUI.AuthDisabled = prevAuthDisabled;
-        cfg.WebUI.LocalAuthEnabled = prevLocalAuthEnabled;
-        return Results.Json(new { error = "Failed to save configuration" }, statusCode: 500);
-    }
-    if (prevAuthDisabled) ctx.RequestServices.RefreshWebUIAuthentication();
-    return Results.Ok(new { success = true });
+    return WebUIAuthentication.SaveLocalPassword(ctx, cfg, loader, body.Username, body.Password, hasher);
 });
 
 app.MapPost("/web/loglevel", (LogLevelRequest req, LoggingLevelSwitch ls) =>

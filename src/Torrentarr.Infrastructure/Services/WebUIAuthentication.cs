@@ -59,8 +59,6 @@ public static class WebUIAuthentication
                 {
                     if (context.Properties.Items.ContainsKey(OidcStamp))
                         context.CookieOptions.Secure = true;
-                    else
-                        context.Properties.Items[LocalStamp] = oidcPolicy.CurrentLocal().Stamp;
                     var expires = context.Properties.ExpiresUtc ?? DateTimeOffset.UtcNow + options.ExpireTimeSpan;
                     context.Properties.ExpiresUtc = expires;
                     context.Properties.Items[SessionId] = sessions.Create(expires);
@@ -194,6 +192,7 @@ public static class WebUIAuthentication
     {
         services.GetRequiredService<OidcPolicy>().Current();
         services.GetRequiredService<OidcPolicy>().CurrentLocal();
+        services.GetRequiredService<OidcPolicy>().CurrentBearer();
         services.GetRequiredService<IOptionsMonitorCache<OpenIdConnectOptions>>().Clear();
         services.GetRequiredService<IOptionsMonitorCache<CookieAuthenticationOptions>>().Clear();
     }
@@ -223,7 +222,9 @@ public static class WebUIAuthentication
         var policy = context.RequestServices.GetRequiredService<OidcPolicy>();
         policy.Current();
         policy.CurrentLocal();
-        return !authorization.PolicyRevoked.IsCancellationRequested && !authorization.SessionRevoked.IsCancellationRequested;
+        policy.CurrentBearer();
+        return !authorization.PolicyRevoked.IsCancellationRequested && !authorization.SessionRevoked.IsCancellationRequested
+            && (authorization.ExpiresUtc == null || authorization.ExpiresUtc > DateTimeOffset.UtcNow);
     }
 
     private static bool AllowsOpenAccess(HttpContext context, WebUIConfig web) =>
@@ -238,11 +239,15 @@ public static class WebUIAuthentication
         var api = path.StartsWith("/api", StringComparison.OrdinalIgnoreCase);
         var openAccess = AllowsOpenAccess(context, web);
         var bearer = WebUIAuthHelpers.GetBearerToken(request);
-        var token = request.Headers.ContainsKey("Authorization") ? bearer : WebUIAuthHelpers.TryGetQueryToken(request, web);
-
-        if (MatchesToken(token, web))
+        var headerToken = request.Headers.ContainsKey("Authorization");
+        var token = headerToken ? bearer : WebUIAuthHelpers.TryGetQueryToken(request, web);
+        var bearerPolicy = context.RequestServices.GetService<OidcPolicy>()?.CurrentBearer();
+        if (bearerPolicy is { } current && MatchesToken(token, current.Settings)
+            && (headerToken || current.Settings.AllowsInsecureTokenQuery)
+            && !current.Revoked.IsCancellationRequested && (headerToken || !current.QueryRevoked.IsCancellationRequested))
         {
-            context.Features.Set<WebUIStreamAuthorization>(null);
+            context.Features.Set(new WebUIStreamAuthorization(current.Revoked,
+                SessionRevoked: headerToken ? default : current.QueryRevoked));
             context.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "api")], "Bearer"));
             await next(context);
             return;
@@ -363,6 +368,70 @@ public static class WebUIAuthentication
         });
     }
 
+    public static async Task<IResult> SignInLocalAsync(HttpContext context, string username, string password, IPasswordHasher hasher)
+    {
+        var policy = context.RequestServices.GetRequiredService<OidcPolicy>();
+        var verified = policy.CurrentLocal();
+        if (!verified.Settings.LocalAuthEnabled)
+            return Results.Json(new { error = "Local login not configured" }, statusCode: 400);
+        if (string.IsNullOrEmpty(verified.Settings.PasswordHash))
+            return Results.Json(new { error = "Password not set", code = "SETUP_REQUIRED" }, statusCode: 403);
+
+        // Always verify the password, even if the username differs.
+        var passwordValid = hasher.VerifyPassword(password, verified.Settings.PasswordHash);
+        var usernameMatch = string.Equals(username.Trim(), verified.Settings.Username?.Trim(), StringComparison.Ordinal);
+        if (!usernameMatch || !passwordValid || verified.Stamp != policy.CurrentLocal().Stamp)
+            return Results.Json(new { error = "Unauthorized" }, statusCode: 401);
+
+        var principal = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, username.Trim())], CookieScheme));
+        var properties = new AuthenticationProperties { IsPersistent = true, ExpiresUtc = DateTimeOffset.UtcNow.AddDays(7) };
+        // Never relabel a password proof with credentials published while it was being verified.
+        properties.Items[LocalStamp] = verified.Stamp;
+        await context.SignInAsync(CookieScheme, principal, properties);
+        return Results.Ok(new { success = true });
+    }
+
+    public static IResult SaveLocalPassword(HttpContext context, TorrentarrConfig config, ConfigurationLoader loader,
+        string username, string password, IPasswordHasher hasher)
+    {
+        try
+        {
+            var updated = new TorrentarrConfig
+            {
+                Settings = config.Settings,
+                QBitInstances = config.QBitInstances,
+                TorrentClients = config.TorrentClients,
+                ArrInstances = config.ArrInstances,
+                Trackers = config.Trackers,
+                WebUI = JsonSerializer.Deserialize<WebUIConfig>(JsonSerializer.Serialize(config.LatestWebUI))!
+            };
+            updated.WebUI.Username = username.Trim();
+            updated.WebUI.PasswordHash = hasher.HashPassword(password);
+            updated.WebUI.AuthDisabled = false;
+            updated.WebUI.LocalAuthEnabled = true;
+            var reloader = context.RequestServices.GetRequiredService<IConfigReloader>();
+            var validation = reloader.Validate(updated);
+            if (!validation.Ok) return Results.BadRequest(new { error = validation.Error });
+            loader.SaveConfig(updated);
+            // Publish only persisted credentials; never modify a password proof's previous snapshot.
+            if (!reloader.Apply(updated))
+            {
+                // The password is durable even if the worker snapshot could not be published yet.
+                config.WebUI = updated.WebUI;
+                context.RequestServices.RefreshWebUIAuthentication();
+                return Results.Json(new { error = "Password saved but configuration publication failed" }, statusCode: 503);
+            }
+            context.RequestServices.RefreshWebUIAuthentication();
+            return Results.Ok(new { success = true });
+        }
+        catch (Exception ex)
+        {
+            context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(WebUIAuthentication))
+                .LogError(ex, "Failed to save configuration after password change");
+            return Results.Json(new { error = "Failed to save configuration" }, statusCode: 500);
+        }
+    }
+
     public static async Task<bool> IsPasswordChangeAuthorizedAsync(HttpContext context, TorrentarrConfig config, string? setupToken)
     {
         var bearer = WebUIAuthHelpers.GetBearerToken(context.Request);
@@ -451,11 +520,12 @@ public static class WebUIAuthentication
         private string _localStamp = Guid.NewGuid().ToString("N");
         private CancellationTokenSource _localRevoked = new();
 
-        public (string Stamp, CancellationToken Revoked) CurrentLocal()
+        public (string Stamp, CancellationToken Revoked, WebUIConfig Settings) CurrentLocal()
         {
             lock (_gate)
             {
-                var stamp = LocalSettingsStamp(config.LatestWebUI);
+                var web = config.LatestWebUI;
+                var stamp = LocalSettingsStamp(web);
                 if (stamp != _localFingerprint)
                 {
                     var previous = _localRevoked;
@@ -464,7 +534,35 @@ public static class WebUIAuthentication
                     _localRevoked = new();
                     previous.Cancel();
                 }
-                return (_localStamp, _localRevoked.Token);
+                return (_localStamp, _localRevoked.Token, web);
+            }
+        }
+
+        private string _bearerToken = config.LatestWebUI.Token;
+        private bool _queryAllowed = config.LatestWebUI.AllowsInsecureTokenQuery;
+        private CancellationTokenSource _bearerRevoked = new();
+        private CancellationTokenSource _queryRevoked = new();
+
+        public (WebUIConfig Settings, CancellationToken Revoked, CancellationToken QueryRevoked) CurrentBearer()
+        {
+            lock (_gate)
+            {
+                var web = config.LatestWebUI;
+                if (web.Token != _bearerToken)
+                {
+                    var previous = _bearerRevoked;
+                    _bearerToken = web.Token;
+                    _bearerRevoked = new();
+                    previous.Cancel();
+                }
+                if (web.AllowsInsecureTokenQuery != _queryAllowed)
+                {
+                    var previous = _queryRevoked;
+                    _queryAllowed = web.AllowsInsecureTokenQuery;
+                    _queryRevoked = new();
+                    previous.Cancel();
+                }
+                return (web, _bearerRevoked.Token, _queryRevoked.Token);
             }
         }
 

@@ -22,6 +22,15 @@ public sealed class QBittorrentInventoryResponseTests
         Request(status, body, "targeted", async action =>
             await FluentActions.Awaiting(action).Should().ThrowAsync<HttpRequestException>());
 
+    [Theory]
+    [InlineData("[{}]")]
+    [InlineData("[null]")]
+    [InlineData("[{\"hash\":null}]")]
+    [InlineData("[{\"hash\":\"abc\"}]")]
+    public Task FullInventoryRejectsUnidentifiableEntries(string body) =>
+        Request(200, body, "torrents", async action =>
+            await FluentActions.Awaiting(action).Should().ThrowAsync<HttpRequestException>());
+
     [Fact]
     public Task TargetedInventoryAcceptsAnExplicitEmptyArray() =>
         Request(200, "[]", "targeted", async action => await action());

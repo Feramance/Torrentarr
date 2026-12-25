@@ -104,7 +104,7 @@ public sealed class SafeDeletionService : ISafeDeletionService
         var db = scope?.ServiceProvider.GetService<TorrentarrDbContext>();
         return db == null
             ? await client.GetTorrentsAsync(cancellationToken: ct)
-            : await AutomationInventoryObservation.ReadAsync(db, instanceId, client, null, TimeProvider.System, ct, _logger,
+            : await AutomationInventoryObservation.ReadAsync(db, _config, instanceId, client, null, TimeProvider.System, ct, _logger,
                 scope!.ServiceProvider.GetService<IOperationalIssueReporter>(), authoritative: false);
     }
 

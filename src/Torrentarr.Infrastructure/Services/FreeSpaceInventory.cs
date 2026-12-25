@@ -59,6 +59,9 @@ public sealed class FreeSpaceInventory
             {
                 torrents = await client.GetTorrentsAsync(cancellationToken: timeout.Token)
                     ?? throw new IOException("Torrent inventory was not returned.");
+                if (torrents.Any(t => t == null || string.IsNullOrWhiteSpace(t.Hash))
+                    || torrents.Select(t => t.Hash).Distinct(StringComparer.OrdinalIgnoreCase).Count() != torrents.Count)
+                    throw new IOException("Torrent inventory contains unidentifiable or duplicate entries.");
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
@@ -69,7 +72,7 @@ public sealed class FreeSpaceInventory
                 continue;
             }
             if (db != null)
-                await AutomationInventoryObservation.ObserveAsync(db, id, null, torrents, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct, logger);
+                await AutomationInventoryObservation.ObserveAsync(db, config, id, null, torrents, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), ct, logger);
             foreach (var torrent in torrents) torrent.QBitInstanceName = id;
             result.Torrents.AddRange(torrents.Select(t => new FreeSpaceTorrent(id, client, t, observedAt)));
             result.ObservedClients[id] = observedAt;

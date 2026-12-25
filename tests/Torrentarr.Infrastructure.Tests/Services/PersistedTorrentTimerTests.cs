@@ -1013,9 +1013,9 @@ public sealed class PersistedTorrentTimerTests
         else read.ThrowsAsync(new OperationCanceledException("synthetic interruption"));
         if (operation == "shutdown") cancellation.Cancel();
         if (operation == "success")
-            await AutomationInventoryObservation.ReadAsync(db, "one", client.Object, "tv", clock, cancellation.Token, NullLogger.Instance);
+            await AutomationInventoryObservation.ReadAsync(db, new TorrentarrConfig(), "one", client.Object, "tv", clock, cancellation.Token, NullLogger.Instance);
         else
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => AutomationInventoryObservation.ReadAsync(db, "one", client.Object, "tv", clock, cancellation.Token, NullLogger.Instance));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => AutomationInventoryObservation.ReadAsync(db, new TorrentarrConfig(), "one", client.Object, "tv", clock, cancellation.Token, NullLogger.Instance));
         var rows = db.TorrentTimers.AsNoTracking().ToList();
         Assert.All(rows, row =>
         {

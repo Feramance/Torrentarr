@@ -285,7 +285,11 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var response = await ExecuteAuthenticatedAsync(request, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
 
-        return ReadInventoryList<TorrentInfo>(response);
+        var inventory = ReadInventoryList<TorrentInfo>(response);
+        if (inventory.Any(t => t?.Hash is not { Length: 40 or 64 } hash || !hash.All(Uri.IsHexDigit))
+            || inventory.Select(t => t.Hash).Distinct(StringComparer.OrdinalIgnoreCase).Count() != inventory.Count)
+            throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "inventory", "malformed-response"));
+        return inventory;
     }
 
     public virtual async Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
