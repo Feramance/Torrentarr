@@ -12,6 +12,128 @@ namespace Torrentarr.Infrastructure.Tests.ApiClients;
 
 public sealed class QBittorrentCompatibilityTests
 {
+    private const string Hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    private const string OtherHash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    private static string Torrent(string hash, string protectedFields = "\"category\":\"\",\"tags\":\"\",\"super_seeding\":false")
+        => $"{{\"hash\":\"{hash}\",{protectedFields}}}";
+
+    [Theory]
+    [InlineData("v4.1.1")]
+    [InlineData("v5.3.1")]
+    public async Task ValidProtectionFieldsArePreservedWithoutVersionProbe(string version)
+    {
+        var entry = Torrent(Hash, "\"category\":\"movies\",\"tags\":\"torrentarr-ignored\",\"super_seeding\":true");
+        await using var server = new QBitServer(version) { Inventory = $"[{entry}]" };
+        using var client = server.Client();
+        var full = (await client.GetTorrentsAsync()).Should().ContainSingle().Which;
+        var target = await client.GetTorrentAsync(Hash);
+        foreach (var torrent in new[] { full, target! })
+        {
+            torrent.Category.Should().Be("movies");
+            torrent.IsAutomationExcluded().Should().BeTrue();
+            torrent.SuperSeeding.Should().BeTrue();
+        }
+        server.Requests.Select(r => r.Query).Should().Equal("", "?hashes=" + Hash);
+    }
+
+    [Theory]
+    [InlineData("\"tags\":\"\",\"super_seeding\":false")]
+    [InlineData("\"category\":null,\"tags\":\"\",\"super_seeding\":false")]
+    [InlineData("\"category\":42,\"tags\":\"\",\"super_seeding\":false")]
+    [InlineData("\"category\":\"\",\"super_seeding\":false")]
+    [InlineData("\"category\":\"\",\"tags\":null,\"super_seeding\":false")]
+    [InlineData("\"category\":\"\",\"tags\":[],\"super_seeding\":false")]
+    [InlineData("\"category\":\"\",\"tags\":\"\"")]
+    [InlineData("\"category\":\"\",\"tags\":\"\",\"super_seeding\":null")]
+    [InlineData("\"category\":\"\",\"tags\":\"\",\"super_seeding\":\"false\"")]
+    [InlineData("\"category\":\"\",\"tags\":\"\",\"super_seeding\":false,\"private\":\"false\"")]
+    [InlineData("\"category\":\"\",\"tags\":\"torrentarr-ignored\",\"tags\":\"\",\"super_seeding\":false")]
+    [InlineData("\"category\":\"\",\"tags\":\"torrentarr-ignored\",\"Tags\":\"\",\"super_seeding\":false")]
+    [InlineData("\"category\":\"\",\"tags\":\"\",\"super_seeding\":false,\"Private\":false")]
+    public async Task MissingNullOrMalformedProtectionFlagsRejectWholeResponse(string fields)
+    {
+        await using var server = new QBitServer("v5.3.1") { Inventory = $"[{Torrent(Hash, fields)}]" };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetTorrentsAsync()).Should().ThrowAsync<HttpRequestException>();
+        await FluentActions.Awaiting(() => client.GetTorrentAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+        server.Requests.Should().OnlyContain(r => r.Path.EndsWith("/info"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Legacy410SelectsOnlyExactHashFromCompleteInventory(bool present)
+    {
+        var inventory = present ? $"[{Torrent(OtherHash)},{Torrent(Hash)}]" : $"[{Torrent(OtherHash)}]";
+        await using var server = new QBitServer("v4.1.0") { Inventory = inventory };
+        using var client = server.Client();
+        var result = await client.GetTorrentAsync(Hash);
+        if (present) result!.Hash.Should().Be(Hash);
+        else result.Should().BeNull();
+        server.Requests.Select(r => r.Path + r.Query).Should().Equal("/api/v2/torrents/info?hashes=" + Hash, "/api/v2/app/version", "/api/v2/torrents/info");
+    }
+
+    [Theory]
+    [InlineData("v4.1.1")]
+    [InlineData("v5.3.1")]
+    [InlineData("unverified")]
+    public async Task ModernOrUnknownVersionCannotUseUnfilteredTargetedResponse(string version)
+    {
+        await using var server = new QBitServer(version) { Inventory = $"[{Torrent(OtherHash)},{Torrent(Hash)}]" };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetTorrentAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Fact]
+    public async Task Legacy410CannotTreatMalformedInventoryAsAbsence()
+    {
+        await using var server = new QBitServer("v4.1.0") { Inventory = $"[{Torrent(OtherHash)},{{}}]" };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetTorrentAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Fact]
+    public async Task Legacy410RequiresFreshValidInventory()
+    {
+        await using var server = new QBitServer("v4.1.0")
+        {
+            Inventory = $"[{Torrent(OtherHash)},{Torrent(Hash)}]",
+            FullInventory = $"[{Torrent(OtherHash)},{{}}]"
+        };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetTorrentAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+        server.Requests.Count.Should().Be(3);
+    }
+
+    [Fact]
+    public async Task DuplicateHashInventoryIsNeverTrusted()
+    {
+        await using var server = new QBitServer("v4.1.0") { Inventory = $"[{Torrent(Hash)},{Torrent(Hash.ToUpperInvariant())}]" };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetTorrentsAsync()).Should().ThrowAsync<HttpRequestException>();
+        await FluentActions.Awaiting(() => client.GetTorrentAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Theory]
+    [InlineData("{\"private\":null,\"is_private\":false,\"has_metadata\":false}", null)]
+    [InlineData("{\"is_private\":false,\"private\":true}", true)]
+    [InlineData("{\"private\":false,\"is_private\":true}", false)]
+    [InlineData("{\"private\":false,\"has_metadata\":false}", null)]
+    [InlineData("{\"private\":\"false\",\"is_private\":false,\"has_metadata\":true}", null)]
+    [InlineData("{\"is_private\":false,\"piece_size\":262144,\"pieces_num\":10}", false)]
+    [InlineData("{\"is_private\":true,\"piece_size\":262144,\"pieces_num\":10}", true)]
+    [InlineData("{\"is_private\":false,\"piece_size\":-1,\"pieces_num\":-1}", null)]
+    [InlineData("{\"is_private\":false}", null)]
+    [InlineData("{\"is_private\":false,\"has_metadata\":false,\"piece_size\":262144,\"pieces_num\":10}", null)]
+    [InlineData("{\"is_private\":false,\"has_metadata\":true}", false)]
+    public async Task PropertyPrivacyRequiresKnownMetadataAndCanonicalFieldTakesPriority(string body, bool? expected)
+    {
+        await using var server = new QBitServer("v5.3.1") { Properties = body };
+        using var client = server.Client();
+        var properties = await ((Torrentarr.Core.Interfaces.ITorrentClient)client).GetTorrentPropertiesAsync(Hash);
+        properties!.IsPrivate.Should().Be(expected);
+    }
+
     public static IEnumerable<object[]> Versions()
     {
         foreach (var version in new[] { "v4.1.0", "4.3.9", "v4.5.5", "v4.6.0", "v5.0.0", "v5.1.0", "v5.2.0", "v5.3.0", "v5.3.0rc1", "v5.3.0-beta1" })
@@ -24,26 +146,26 @@ public sealed class QBittorrentCompatibilityTests
     {
         await using var server = new QBitServer(version);
         using var client = server.Client();
-        (await client.PauseTorrentsAsync(["abc", "def"])).Should().BeTrue();
-        (await client.ResumeTorrentAsync("abc")).Should().BeTrue();
-        (await (explicitInactive ? client.SetShareLimitsAsync("abc", -1, -1, -1) : client.SetShareLimitsAsync("abc", -1, -1))).Should().BeTrue();
+        (await client.PauseTorrentsAsync([Hash, OtherHash])).Should().BeTrue();
+        (await client.ResumeTorrentAsync(Hash)).Should().BeTrue();
+        (await (explicitInactive ? client.SetShareLimitsAsync(Hash, -1, -1, -1) : client.SetShareLimitsAsync(Hash, -1, -1))).Should().BeTrue();
         var modern = version.Contains("5.3");
         var actionSupported = modern || version.Contains("5.2");
         var inactiveSupported = version.Contains("4.6") || version.TrimStart('v').StartsWith("5.");
         var requests = server.Requests.ToArray();
         requests.Count(r => r.Path == "/api/v2/app/version").Should().Be(1);
         requests[1].Path.Should().Be(version.TrimStart('v').StartsWith("5.") ? "/api/v2/torrents/stop" : "/api/v2/torrents/pause");
-        requests[1].Form["hashes"].Should().Be("abc|def");
+        requests[1].Form["hashes"].Should().Be(Hash + "|" + OtherHash);
         requests[2].Path.Should().Be(version.TrimStart('v').StartsWith("5.") ? "/api/v2/torrents/start" : "/api/v2/torrents/resume");
         var form = requests.Last().Form;
-        var expected = new Dictionary<string, string> { ["hashes"] = "abc", ["ratioLimit"] = "-1", ["seedingTimeLimit"] = "-1" };
+        var expected = new Dictionary<string, string> { ["hashes"] = Hash, ["ratioLimit"] = "-1", ["seedingTimeLimit"] = "-1" };
         if (inactiveSupported) expected["inactiveSeedingTimeLimit"] = explicitInactive ? "-1" : "45";
         if (actionSupported) expected["shareLimitAction"] = "RemoveWithContent";
         if (modern) expected["shareLimitsMode"] = "MatchAll";
         form.Should().BeEquivalentTo(expected);
         var reads = requests.Where(r => r.Path == "/api/v2/torrents/info").ToList();
         reads.Count.Should().Be(actionSupported || (inactiveSupported && !explicitInactive) ? 1 : 0);
-        reads.Should().OnlyContain(r => r.Query == "?hashes=abc");
+        reads.Should().OnlyContain(r => r.Query == "?hashes=" + Hash);
     }
 
     [Fact]
@@ -53,7 +175,7 @@ public sealed class QBittorrentCompatibilityTests
         await using var newServer = new QBitServer("v5.3.0");
         using var oldClient = oldServer.Client();
         using var newClient = newServer.Client();
-        await Task.WhenAll(oldClient.PauseTorrentAsync("abc"), newClient.PauseTorrentAsync("abc"));
+        await Task.WhenAll(oldClient.PauseTorrentAsync(Hash), newClient.PauseTorrentAsync(Hash));
         oldServer.Requests.Last().Path.Should().EndWith("/pause");
         newServer.Requests.Last().Path.Should().EndWith("/stop");
     }
@@ -64,15 +186,15 @@ public sealed class QBittorrentCompatibilityTests
         await using var server = new QBitServer("v4.5.5");
         using var client = server.Client();
         var clock = new ManualClock(); client.Clock = clock;
-        await client.PauseTorrentAsync("abc");
+        await client.PauseTorrentAsync(Hash);
         server.Version = "v5.3.0";
         clock.Now += TimeSpan.FromMinutes(29);
-        await client.PauseTorrentAsync("abc");
+        await client.PauseTorrentAsync(Hash);
         server.Requests.Last().Path.Should().EndWith("/pause");
         clock.Now += TimeSpan.FromMinutes(1);
-        (await client.SetShareLimitsAsync("abc", -1, -1)).Should().BeTrue();
+        (await client.SetShareLimitsAsync(Hash, -1, -1)).Should().BeTrue();
         server.Requests.Last().Form["shareLimitsMode"].Should().Be("MatchAll");
-        await client.ResumeTorrentAsync("abc");
+        await client.ResumeTorrentAsync(Hash);
         server.Requests.Last().Path.Should().EndWith("/start");
         server.Requests.Count(r => r.Path.EndsWith("/version")).Should().Be(2);
     }
@@ -83,19 +205,19 @@ public sealed class QBittorrentCompatibilityTests
         await using var server = new QBitServer("v5.3.0");
         using var client = server.Client();
         var clock = new ManualClock(); client.Clock = clock;
-        (await client.SetShareLimitsAsync("abc", -1, -1)).Should().BeTrue();
+        (await client.SetShareLimitsAsync(Hash, -1, -1)).Should().BeTrue();
         server.VersionStatus = 400;
         clock.Now += TimeSpan.FromMinutes(31);
-        (await client.SetShareLimitsAsync("abc", -1, -1)).Should().BeTrue();
+        (await client.SetShareLimitsAsync(Hash, -1, -1)).Should().BeTrue();
         server.Requests.Last().Form["shareLimitsMode"].Should().Be("MatchAll");
         clock.Now += TimeSpan.FromMinutes(29);
         var writes = server.Requests.Count(r => r.Path.EndsWith("/setShareLimits"));
-        (await client.SetShareLimitsAsync("abc", -1, -1)).Should().BeFalse();
+        (await client.SetShareLimitsAsync(Hash, -1, -1)).Should().BeFalse();
         server.Requests.Count(r => r.Path.EndsWith("/setShareLimits")).Should().Be(writes);
-        await client.ResumeTorrentAsync("abc");
+        await client.ResumeTorrentAsync(Hash);
         server.Requests.Last().Path.Should().EndWith("/resume");
         server.VersionStatus = 200;
-        await client.ResumeTorrentAsync("abc");
+        await client.ResumeTorrentAsync(Hash);
         server.Requests.Last().Path.Should().EndWith("/start");
         server.Requests.Count(r => r.Path.EndsWith("/version")).Should().Be(5);
     }
@@ -113,9 +235,9 @@ public sealed class QBittorrentCompatibilityTests
     {
         await using var server = new QBitServer(version) { VersionStatus = status };
         using var client = server.Client();
-        (await client.PauseTorrentAsync("abc")).Should().BeTrue();
-        (await client.SetShareLimitsAsync("abc", 2, 60)).Should().BeFalse();
-        (await client.SetShareLimitsAsync("abc", 2, 60, -1)).Should().BeFalse();
+        (await client.PauseTorrentAsync(Hash)).Should().BeTrue();
+        (await client.SetShareLimitsAsync(Hash, 2, 60)).Should().BeFalse();
+        (await client.SetShareLimitsAsync(Hash, 2, 60, -1)).Should().BeFalse();
         server.Requests.ElementAt(1).Path.Should().EndWith("/pause");
         server.Requests.Should().NotContain(r => r.Path.EndsWith("/setShareLimits"));
     }
@@ -125,28 +247,28 @@ public sealed class QBittorrentCompatibilityTests
     {
         await using var server = new QBitServer("v5.3.0") { VersionStatus = 400 };
         using var client = server.Client();
-        await client.PauseTorrentAsync("abc");
+        await client.PauseTorrentAsync(Hash);
         server.Requests.Last().Path.Should().EndWith("/pause");
         server.VersionStatus = 200;
-        await client.PauseTorrentAsync("abc");
+        await client.PauseTorrentAsync(Hash);
         server.Requests.Last().Path.Should().EndWith("/stop");
-        await client.ResumeTorrentAsync("abc");
+        await client.ResumeTorrentAsync(Hash);
         server.Requests.Count(r => r.Path.EndsWith("/version")).Should().Be(2);
     }
 
     [Theory]
     [InlineData("v5.2.0", "[]")]
-    [InlineData("v5.2.0", "[{\"hash\":\"abc\",\"inactive_seeding_time_limit\":45}]")]
-    [InlineData("v5.2.0", "[{\"hash\":\"abc\",\"share_limit_action\":\"Stop\"}]")]
+    [InlineData("v5.2.0", "[{\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"category\":\"\",\"tags\":\"\",\"super_seeding\":false,\"inactive_seeding_time_limit\":45}]")]
+    [InlineData("v5.2.0", "[{\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"category\":\"\",\"tags\":\"\",\"super_seeding\":false,\"share_limit_action\":\"Stop\"}]")]
     [InlineData("v5.3.0", "[]")]
-    [InlineData("v5.3.0", "[{\"hash\":\"abc\",\"inactive_seeding_time_limit\":45}]")]
-    [InlineData("v5.3.0", "[{\"hash\":\"abc\",\"inactive_seeding_time_limit\":45,\"share_limit_action\":\"Stop\"}]")]
-    [InlineData("v5.3.0", "[{\"hash\":\"other\",\"inactive_seeding_time_limit\":45,\"share_limit_action\":\"Stop\",\"share_limits_mode\":\"Default\"}]")]
+    [InlineData("v5.3.0", "[{\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"category\":\"\",\"tags\":\"\",\"super_seeding\":false,\"inactive_seeding_time_limit\":45}]")]
+    [InlineData("v5.3.0", "[{\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"category\":\"\",\"tags\":\"\",\"super_seeding\":false,\"inactive_seeding_time_limit\":45,\"share_limit_action\":\"Stop\"}]")]
+    [InlineData("v5.3.0", "[{\"hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"category\":\"\",\"tags\":\"\",\"super_seeding\":false,\"inactive_seeding_time_limit\":45,\"share_limit_action\":\"Stop\",\"share_limits_mode\":\"Default\"}]")]
     public async Task MissingRequiredSettings_DoesNotMutate(string version, string inventory)
     {
         await using var server = new QBitServer(version) { Inventory = inventory };
         using var client = server.Client();
-        (await client.SetShareLimitsAsync("abc", -1, -1)).Should().BeFalse();
+        (await client.SetShareLimitsAsync(Hash, -1, -1)).Should().BeFalse();
         server.Requests.Should().NotContain(r => r.Path.EndsWith("/setShareLimits"));
     }
 
@@ -157,7 +279,7 @@ public sealed class QBittorrentCompatibilityTests
     {
         await using var server = new QBitServer("v5.3.0") { InventoryStatus = status, Inventory = inventory };
         using var client = server.Client();
-        (await client.SetShareLimitsAsync("abc", -1, -1)).Should().BeFalse();
+        (await client.SetShareLimitsAsync(Hash, -1, -1)).Should().BeFalse();
         server.Requests.Should().NotContain(r => r.Path.EndsWith("/setShareLimits"));
     }
 
@@ -171,9 +293,9 @@ public sealed class QBittorrentCompatibilityTests
         using var client = server.Client();
         var accepted = operation switch
         {
-            "pause" => await client.PauseTorrentAsync("abc"),
-            "resume" => await client.ResumeTorrentAsync("abc"),
-            _ => await client.SetShareLimitsAsync("abc", -1, -1, -1)
+            "pause" => await client.PauseTorrentAsync(Hash),
+            "resume" => await client.ResumeTorrentAsync(Hash),
+            _ => await client.SetShareLimitsAsync(Hash, -1, -1, -1)
         };
         accepted.Should().BeTrue();
         server.Requests.Count(r => r.Path.EndsWith("/login")).Should().Be(1);
@@ -193,9 +315,9 @@ public sealed class QBittorrentCompatibilityTests
         using var client = server.Client();
         var accepted = operation switch
         {
-            "pause" => await client.PauseTorrentAsync("abc"),
-            "resume" => await client.ResumeTorrentAsync("abc"),
-            _ => await client.SetShareLimitsAsync("abc", -1, -1, -1)
+            "pause" => await client.PauseTorrentAsync(Hash),
+            "resume" => await client.ResumeTorrentAsync(Hash),
+            _ => await client.SetShareLimitsAsync(Hash, -1, -1, -1)
         };
         accepted.Should().BeFalse();
     }
@@ -206,15 +328,15 @@ public sealed class QBittorrentCompatibilityTests
         await using var server = new QBitServer("v5.3.0");
         using var client = server.Client();
         using var canceled = new CancellationTokenSource(); canceled.Cancel();
-        await FluentActions.Awaiting(() => client.PauseTorrentAsync("abc", canceled.Token)).Should().ThrowAsync<OperationCanceledException>();
-        await FluentActions.Awaiting(() => client.SetShareLimitsAsync("abc", -1, -1, canceled.Token)).Should().ThrowAsync<OperationCanceledException>();
+        await FluentActions.Awaiting(() => client.PauseTorrentAsync(Hash, canceled.Token)).Should().ThrowAsync<OperationCanceledException>();
+        await FluentActions.Awaiting(() => client.SetShareLimitsAsync(Hash, -1, -1, canceled.Token)).Should().ThrowAsync<OperationCanceledException>();
         server.Requests.Should().BeEmpty();
     }
 
     [Fact]
     public void OldInventory_LeavesNewFieldsAbsentAndOutOfPublicJson()
     {
-        var torrent = JsonConvert.DeserializeObject<TorrentInfo>("{\"hash\":\"abc\"}")!;
+        var torrent = JsonConvert.DeserializeObject<TorrentInfo>("{\"hash\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}")!;
         torrent.InactiveSeedingTimeLimit.Should().BeNull();
         torrent.ShareLimitAction.Should().BeNull();
         torrent.ShareLimitsMode.Should().BeNull();
@@ -237,6 +359,8 @@ public sealed class QBittorrentCompatibilityTests
         public int MutationStatus { get; init; } = 200;
         public bool ExpireMutation { get; set; }
         public string? Inventory { get; init; }
+        public string? FullInventory { get; init; }
+        public string? Properties { get; init; }
 
         private string[] RequiredShareLimitParameters => Version.StartsWith("v5.3", StringComparison.Ordinal)
             ? ["hashes", "ratioLimit", "seedingTimeLimit", "inactiveSeedingTimeLimit", "shareLimitAction", "shareLimitsMode"]
@@ -248,7 +372,7 @@ public sealed class QBittorrentCompatibilityTests
 
         private string DefaultInventory()
         {
-            var torrent = new Dictionary<string, object> { ["hash"] = "abc" };
+            var torrent = new Dictionary<string, object> { ["hash"] = Hash, ["category"] = "", ["tags"] = "", ["super_seeding"] = false };
             if (RequiredShareLimitParameters.Contains("inactiveSeedingTimeLimit")) torrent["inactive_seeding_time_limit"] = 45;
             if (RequiredShareLimitParameters.Contains("shareLimitAction")) torrent["share_limit_action"] = "RemoveWithContent";
             if (RequiredShareLimitParameters.Contains("shareLimitsMode")) torrent["share_limits_mode"] = "MatchAll";
@@ -275,7 +399,8 @@ public sealed class QBittorrentCompatibilityTests
                         Requests.Enqueue(new(path, context.Request.Url.Query, form, context.Request.Headers["Cookie"] ?? ""));
                         var content = "";
                         if (path.EndsWith("/version")) { context.Response.StatusCode = VersionStatus; content = Version; }
-                        else if (path.EndsWith("/info")) { context.Response.StatusCode = InventoryStatus; content = Inventory ?? DefaultInventory(); }
+                        else if (path.EndsWith("/info")) { context.Response.StatusCode = InventoryStatus; content = (context.Request.Url.Query.Length == 0 ? FullInventory : null) ?? Inventory ?? DefaultInventory(); }
+                        else if (path.EndsWith("/properties")) { context.Response.StatusCode = 200; content = Properties ?? "{}"; }
                         else if (path.EndsWith("/login"))
                         {
                             context.Response.StatusCode = 204;

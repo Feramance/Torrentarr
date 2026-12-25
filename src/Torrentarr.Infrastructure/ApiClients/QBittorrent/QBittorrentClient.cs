@@ -2,6 +2,7 @@ using Torrentarr.Core.Models;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using RestSharp;
 using Torrentarr.Infrastructure.Http;
 using Torrentarr.Core.Services;
@@ -133,6 +134,44 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         {
             return JsonConvert.DeserializeObject<List<T>>(response.Content ?? "")
                 ?? throw new JsonSerializationException("Missing inventory array.");
+        }
+        catch (JsonException)
+        {
+            throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "inventory", "malformed-response"));
+        }
+    }
+
+    private static JToken ReadStrictJson(string? content)
+    {
+        using var reader = new JsonTextReader(new StringReader(content ?? "")) { DateParseHandling = DateParseHandling.None };
+        var json = JToken.Load(reader, new JsonLoadSettings { DuplicatePropertyNameHandling = DuplicatePropertyNameHandling.Error });
+        if (reader.Read()) throw new JsonSerializationException("Unexpected trailing response content.");
+        return json;
+    }
+
+    private static bool HasAmbiguousFields(JObject row) => row.Properties().Select(p => p.Name)
+        .Distinct(StringComparer.OrdinalIgnoreCase).Count() != row.Count;
+
+    private static List<TorrentInfo> ReadTorrentInventory(RestResponse response)
+    {
+        if (!response.IsSuccessful)
+            throw new DependencyHttpException(ResponseFailure.Diagnose(response, "qBittorrent", "inventory")!, response.ErrorException);
+        try
+        {
+            // Every stock 4.1+ inventory row includes these protection fields, even when empty or false.
+            // Do not turn missing fields or coerced JSON values into permission to operate on a torrent.
+            if (ReadStrictJson(response.Content) is not JArray rows || rows.Any(row => row is not JObject item
+                || HasAmbiguousFields(item) || item["hash"]?.Type != JTokenType.String
+                || item["category"]?.Type != JTokenType.String || item["tags"]?.Type != JTokenType.String
+                || item["super_seeding"]?.Type != JTokenType.Boolean
+                || item.Property("private", StringComparison.OrdinalIgnoreCase) is { } privacy
+                    && (privacy.Name != "private" || privacy.Value.Type is not (JTokenType.Boolean or JTokenType.Null))))
+                throw new JsonSerializationException("Missing or invalid torrent protection evidence.");
+            var inventory = rows.ToObject<List<TorrentInfo>>()!;
+            if (inventory.Any(t => t.Hash is not { Length: 40 or 64 } hash || !hash.All(Uri.IsHexDigit))
+                || inventory.Select(t => t.Hash).Distinct(StringComparer.OrdinalIgnoreCase).Count() != inventory.Count)
+                throw new JsonSerializationException("Invalid or duplicated torrent identity.");
+            return inventory;
         }
         catch (JsonException)
         {
@@ -285,11 +324,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var response = await ExecuteAuthenticatedAsync(request, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var inventory = ReadInventoryList<TorrentInfo>(response);
-        if (inventory.Any(t => t?.Hash is not { Length: 40 or 64 } hash || !hash.All(Uri.IsHexDigit))
-            || inventory.Select(t => t.Hash).Distinct(StringComparer.OrdinalIgnoreCase).Count() != inventory.Count)
-            throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "inventory", "malformed-response"));
-        return inventory;
+        return ReadTorrentInventory(response);
     }
 
     public virtual async Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
@@ -300,10 +335,15 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         AddAuthCookie(request);
         var response = await ExecuteAuthenticatedAsync(request, ct);
         ct.ThrowIfCancellationRequested();
-        var inventory = ReadInventoryList<TorrentInfo>(response);
+        var inventory = ReadTorrentInventory(response);
         if (inventory.Count == 0) return null;
-        if (inventory.Count == 1 && string.Equals(inventory[0]?.Hash, hash, StringComparison.OrdinalIgnoreCase))
+        if (inventory.Count == 1 && string.Equals(inventory[0].Hash, hash, StringComparison.OrdinalIgnoreCase))
             return inventory[0];
+        // 4.1.0 ignores the hashes filter; 4.1.1 introduced it. Verify the exact version
+        // only on a mismatched response and obtain a fresh, explicitly unfiltered inventory.
+        var version = (await GetVersionAsync(ct)).Trim();
+        if (version.Equals("v4.1.0", StringComparison.OrdinalIgnoreCase) || version == "4.1.0")
+            return (await GetTorrentsAsync(cancellationToken: ct)).SingleOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
         throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent by hash", "malformed-response"));
     }
 
@@ -565,7 +605,35 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
         if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
         {
-            return JsonConvert.DeserializeObject<TorrentProperties>(response.Content);
+            try
+            {
+                if (ReadStrictJson(response.Content) is not JObject json || HasAmbiguousFields(json))
+                    throw new JsonSerializationException("Invalid torrent properties.");
+                // Do not mistake a differently cased canonical field for legacy absence.
+                foreach (var field in new[] { "private", "is_private", "has_metadata", "piece_size", "pieces_num" })
+                    if (json.Property(field, StringComparison.OrdinalIgnoreCase) is { } property && property.Name != field)
+                        throw new JsonSerializationException("Invalid torrent privacy property casing.");
+                // Canonical privacy can be explicitly null; never replace it with a deprecated
+                // false default. On legacy servers piece metadata proves that is_private is known.
+                var metadata = json["has_metadata"];
+                var metadataKnown = metadata != null
+                    ? metadata.Type == JTokenType.Boolean && metadata.Value<bool>()
+                    : json["piece_size"] is { Type: JTokenType.Integer } pieceSize && pieceSize.Value<long>() > 0
+                        && json["pieces_num"] is { Type: JTokenType.Integer } pieces && pieces.Value<long>() >= 0;
+                var canonical = json.Property("private");
+                var privacy = canonical != null ? canonical.Value : json["is_private"];
+                bool? isPrivate = privacy?.Type == JTokenType.Boolean
+                    && (canonical != null ? metadata == null || metadataKnown : metadataKnown)
+                    ? privacy.Value<bool>() : null;
+                json.Remove("is_private");
+                var properties = json.ToObject<TorrentProperties>()!;
+                properties.IsPrivate = isPrivate;
+                return properties;
+            }
+            catch (Exception ex) when (ex is JsonException or OverflowException)
+            {
+                throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent properties", "malformed-response"));
+            }
         }
 
         return null;
@@ -615,15 +683,9 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         TorrentInfo? current = null;
         if (supportsAction || (version >= new Version(4, 6) && !inactive.HasValue))
         {
-            var inventory = new RestRequest("/api/v2/torrents/info", Method.Get);
-            AddAuthCookie(inventory);
-            inventory.AddQueryParameter("hashes", hash);
             try
             {
-                var response = await ExecuteAuthenticatedAsync(inventory, ct);
-                ct.ThrowIfCancellationRequested();
-                current = ReadInventoryList<TorrentInfo>(response)
-                    .SingleOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+                current = await GetTorrentAsync(hash, ct);
             }
             catch (HttpRequestException ex)
             {
