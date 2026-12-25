@@ -11,6 +11,7 @@ using Xunit;
 
 namespace Torrentarr.Infrastructure.Tests.Services;
 
+[Collection(nameof(ConfigReloaderTests))]
 public class ArrThumbnailServiceTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), $"thumb-test-{Guid.NewGuid():N}");

@@ -6,6 +6,7 @@ using Xunit;
 
 namespace Torrentarr.Infrastructure.Tests.Services;
 
+[Collection(nameof(ConfigReloaderTests))]
 public class WebUIAuthHelpersTests
 {
     [Fact]
