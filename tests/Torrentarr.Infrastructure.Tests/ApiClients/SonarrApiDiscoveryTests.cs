@@ -81,12 +81,13 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
     [InlineData("radarr", "v3", "downloadFolderImported")]
     [InlineData("sonarr", "v5", "downloadFolderImported")]
     [InlineData("lidarr", "v1", "downloadImported")]
-    [InlineData("readarr", "v1", "downloadImported")]
+    [InlineData("readarr", "v1", "bookFileImported")]
     public async Task ImportConfirmationRequiresCurrentHistoryAndCompleteQueue(string type, string version, string eventType)
     {
         _version = version;
         var config = new TorrentarrConfig();
         config.ArrInstances[type] = new() { Category = "media", Type = type, URI = _url, APIKey = _key };
+        if (type == "readarr") config.ArrInstances[type].Torrent.FileExtensionAllowlist = [".epub"];
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
         var added = DateTimeOffset.Parse("2026-11-04T12:00:00Z", System.Globalization.CultureInfo.InvariantCulture);
@@ -97,20 +98,25 @@ public sealed class SonarrApiDiscoveryTests : IDisposable
             ClientInstanceId = "qBit",
             AddedOn = added.ToUnixTimeSeconds(),
             Category = "media",
-            ContentPath = "/downloads/current"
+            ContentPath = type == "readarr" ? "/downloads/current.epub" : "/downloads/current",
+            SavePath = "/downloads"
         };
         var client = new Moq.Mock<ITorrentClient>();
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        if (type == "readarr") client.Setup(c => c.GetTorrentFilesAsync(torrent.Hash, Moq.It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new TorrentFileRecord { Name = "current.epub", Progress = 1, Priority = 1 }]);
         var registry = new Moq.Mock<ITorrentClientRegistry>();
         registry.Setup(r => r.GetClient("qBit")).Returns(client.Object);
         var service = new ArrImportService(NullLogger<ArrImportService>.Instance, config, registry.Object, db);
-        _historyJson = JsonConvert.SerializeObject(new[] { new { id = 99, downloadId = "HASH", eventType, date = added.AddSeconds(1), data = new { droppedPath = torrent.ContentPath } } });
+        _historyJson = JsonConvert.SerializeObject(new[] { new { id = 99, downloadId = "HASH", eventType, bookId = 12, date = added.AddSeconds(1), data = new { droppedPath = torrent.ContentPath } } });
 
         _queuePage = page => page == 1
             ? """{"page":1,"pageSize":1,"totalRecords":2,"records":[{"id":1,"downloadId":"OTHER"}]}"""
             : """{"page":2,"pageSize":1,"totalRecords":2,"records":[{"id":2,"downloadId":"HASH"}]}""";
         (await service.IsImportedAsync(torrent, "media", added)).Should().BeFalse();
         _requests.Should().Contain(request => request.Path.Contains("page=2"));
+        var expectedHistoryEventType = type == "lidarr" ? 8 : 3;
+        _requests.Should().Contain(request => request.Path.Contains("/history/since?") && request.Path.Contains($"eventType={expectedHistoryEventType}"));
 
         _queuePage = page => page == 1
             ? """{"page":1,"pageSize":1,"totalRecords":2,"records":[{"id":1,"downloadId":"OTHER"}]}"""

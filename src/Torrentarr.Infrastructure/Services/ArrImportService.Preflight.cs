@@ -1138,7 +1138,7 @@ public partial class ArrImportService
         using var client = ArrImportClient.Create(arr);
         var history = await ArrActivityCollector.ReadAsync(arr,
             $"history/since?date={Uri.EscapeDataString(DateTimeOffset.FromUnixTimeSeconds(since).ToString("O"))}"
-            + $"&eventType={(receipt.Type is "lidarr" or "readarr" ? 8 : 3)}", token);
+            + $"&eventType={ArrActivityCollector.ImportHistoryEventType(receipt.Type)}", token);
         var paths = receipt.Files.SelectMany(file => new[] { file.OwnedPath, ClientPathKey(file.Path), file.MappedHistorySource?.DroppedPath }
             .Where(path => !string.IsNullOrEmpty(path)).Distinct(StringComparer.Ordinal));
         var entries = history.OfType<JObject>().ToArray();
@@ -1245,7 +1245,7 @@ public partial class ArrImportService
             }
             var pending = receipt.Files.Where(file => file.State == "pending").ToArray();
             var since = DateTimeOffset.FromUnixTimeSeconds(pending.Min(file => file.SubmittedAt)).ToString("O");
-            var history = await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={(receipt.Type is "lidarr" or "readarr" ? 8 : 3)}", token) as JArray
+            var history = await client.ReadImportAsync($"history/since?date={Uri.EscapeDataString(since)}&eventType={ArrActivityCollector.ImportHistoryEventType(receipt.Type)}", token) as JArray
                 ?? throw new IOException("Invalid import history.");
             var commands = await client.ReadImportAsync("command", token) as JArray ?? throw new IOException("Invalid import command evidence.");
             var provenMoves = new HashSet<ImportPlanFile>();
@@ -1358,11 +1358,12 @@ public partial class ArrImportService
         return true;
     }
 
-    private static bool ConfirmsImportFile(JObject item, ArrActivityOperation operation, ImportPlanFile file, int id)
+    internal static bool ConfirmsImportFile(JObject item, ArrActivityOperation operation, ImportPlanFile file, int id)
     {
         if (!ArrActivityCollector.PositiveImport(item, operation)) return false;
         var dropped = item["data"]?["droppedPath"]?.Value<string>();
-        if (!string.IsNullOrWhiteSpace(dropped) && ClientPathKey(dropped) != ClientPathKey(file.Path)) return false;
+        if (operation.Type == "readarr" && string.IsNullOrWhiteSpace(dropped)
+            || !string.IsNullOrWhiteSpace(dropped) && ClientPathKey(dropped) != ClientPathKey(file.Path)) return false;
         return MatchesImportMedia(item, operation.Type, file, id);
     }
 

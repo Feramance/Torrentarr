@@ -137,14 +137,71 @@ public sealed class ArrActivityTests : IDisposable
     [InlineData("radarr", "downloadFolderImported", true)]
     [InlineData("sonarr", "downloadFolderImported", true)]
     [InlineData("lidarr", "downloadImported", true)]
-    [InlineData("readarr", "downloadImported", true)]
+    [InlineData("readarr", "downloadImported", false)]
+    [InlineData("readarr", "8", false)]
+    [InlineData("readarr", "bookFileImported", true)]
+    [InlineData("readarr", "3", true)]
     [InlineData("lidarr", "trackFileImported", false)]
     [InlineData("readarr", "bookImportIncomplete", false)]
     public void Imports_UseTypeSpecificBatchEvidence(string type, string eventType, bool expected)
     {
         var operation = Operation(1, "import", "HASH"); operation.Type = type;
-        var evidence = new JObject { ["id"] = 2, ["downloadId"] = "HASH", ["eventType"] = eventType, ["date"] = Now.ToString("O") };
+        var evidence = new JObject
+        {
+            ["id"] = 2,
+            ["downloadId"] = "HASH",
+            ["eventType"] = eventType,
+            ["date"] = Now.ToString("O"),
+            ["bookId"] = 12,
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/book.epub" }
+        };
         ArrActivityCollector.PositiveImport(evidence, operation).Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task ReadarrActivityRequiresConfirmedPlanAndEachCommandFileHistory()
+    {
+        await using var db = Db();
+        var operation = Operation(1, "import", "HASH");
+        operation.Type = "readarr"; operation.ClientInstance = "client";
+        db.Add(operation); await db.SaveChangesAsync();
+        var commands = JArray.Parse("[{\"id\":1,\"status\":\"completed\"}]");
+        var files = new List<ImportPlanFile>
+        {
+            new() { CommandId = 1, SubmittedAt = operation.SubmittedAt, Path = "/downloads/first.m4b", MediaIds = [12], State = "confirmed" },
+            new() { CommandId = 1, SubmittedAt = operation.SubmittedAt, Path = "/downloads/second.m4b", MediaIds = [12], State = "pending" }
+        };
+        var plan = new ImportPlanReceipt
+        {
+            Type = "readarr",
+            Server = operation.Server,
+            Instance = operation.Instance,
+            Client = "client",
+            Hash = "hash",
+            AddedOn = operation.SubmittedAt - 100,
+            State = "pending",
+            Files = files
+        };
+        JObject Event(int id, string path) => new()
+        {
+            ["id"] = id,
+            ["downloadId"] = "HASH",
+            ["eventType"] = "bookFileImported",
+            ["date"] = Now.ToString("O"),
+            ["bookId"] = 12,
+            ["data"] = new JObject { ["droppedPath"] = path }
+        };
+        var history = new JArray(Event(2, files[0].Path));
+        await ArrActivityCollector.ReconcileAsync(db, [operation], commands, history, Now, importPlans: [plan]);
+        operation.Outcome.Should().Be("pending");
+        files[1].State = "confirmed"; plan.State = "confirmed";
+        await ArrActivityCollector.ReconcileAsync(db, [operation], commands, history, Now, importPlans: [plan]);
+        operation.Outcome.Should().Be("pending", "one book file does not prove a two-file command");
+        history.Add(Event(3, files[1].Path));
+        await ArrActivityCollector.ReconcileAsync(db, [operation], commands, history, Now);
+        operation.Outcome.Should().Be("pending", "the receipt must also prove the submission");
+        await ArrActivityCollector.ReconcileAsync(db, [operation], commands, history, Now, importPlans: [plan]);
+        operation.Outcome.Should().Be("completed");
     }
 
     [Fact]

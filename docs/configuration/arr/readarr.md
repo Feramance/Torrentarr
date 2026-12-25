@@ -69,6 +69,12 @@ WebUI save must keep audiobook extensions; do not replace a Readarr allowlist wi
 
 ---
 
+## Import confirmation
+
+Readarr's entity history reports successful book files as `bookFileImported` (event type `3`), not a whole-download success event. Torrentarr requires the matching download ID, book ID and source path; every selected file in a multi-file download must be confirmed before the payload is considered imported. Current torrent identity, import-queue and removal safety checks still apply.
+
+---
+
 ## Search
 
 `SearchByYear` is enabled for Readarr (unlike Lidarr). Missing-book search, quality upgrades, and custom-format unmet search follow the same `[….EntrySearch]` keys as other Arr types.

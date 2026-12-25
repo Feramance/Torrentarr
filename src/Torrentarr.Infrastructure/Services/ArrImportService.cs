@@ -111,7 +111,7 @@ public partial class ArrImportService : IArrImportService
                 DownloadId = torrent.Hash,
                 SubmittedAt = Math.Max(torrent.AddedOn, historySince.ToUnixTimeSeconds())
             };
-            var eventType = type is "lidarr" or "readarr" ? 8 : 3;
+            var eventType = ArrActivityCollector.ImportHistoryEventType(type);
             var since = DateTimeOffset.FromUnixTimeSeconds(evidence.SubmittedAt);
             var history = await ArrActivityCollector.ReadAsync(arr,
                 $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", cancellationToken);
@@ -188,8 +188,8 @@ public partial class ArrImportService : IArrImportService
 
         var mapper = new PathMappingService();
         string? Mapped(string path) => QueuePayloadPath(mapper.Resolve(path, settings.Maintenance.PathMappings).LocalPath);
-        if (dropped.Contains(root) || Mapped(torrent.ContentPath) is { } mappedRoot && dropped.Contains(mappedRoot))
-            return true; // Keep exact, attributable content-root evidence compatible.
+        if (type != "readarr" && (dropped.Contains(root) || Mapped(torrent.ContentPath) is { } mappedRoot && dropped.Contains(mappedRoot)))
+            return true; // Keep exact, attributable content-root evidence compatible for download-level history.
 
         if (QueuePayloadPath(torrent.SavePath) is not { } save || _qbitManager.GetClient(torrent.ClientInstanceId) is not { } client)
             return false;
@@ -211,7 +211,7 @@ public partial class ArrImportService : IArrImportService
             if (!IsSelectedImportMedia(file, name, arr.Torrent, type, filters)) continue;
             var raw = save.TrimEnd('/') + "/" + name;
             if (QueuePayloadPath(raw) is not { } owned || !owned.StartsWith(root + "/", StringComparison.Ordinal)
-                || file.Progress != 1 || !seen.Add(owned))
+                && (type != "readarr" || owned != root) || file.Progress != 1 || !seen.Add(owned))
                 return false;
             var mapped = Mapped(raw);
             if (mapped != null && mapped != owned && !seen.Add(mapped)) return false;

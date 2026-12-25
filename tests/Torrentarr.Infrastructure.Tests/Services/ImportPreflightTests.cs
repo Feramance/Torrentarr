@@ -1137,6 +1137,69 @@ public sealed class ImportPreflightTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task ReadarrUnscopedHistoryRequiresEverySelectedBookFile()
+    {
+        _config.ArrInstances["Arr"].Type = "readarr";
+        AddEpisode("first.m4b", [1], 1000);
+        AddEpisode("second.m4b", [1], 1000);
+        _queueClear = true;
+        JObject BookHistory(string path) => new()
+        {
+            ["id"] = 1001,
+            ["downloadId"] = "download",
+            ["bookId"] = 1,
+            ["eventType"] = "bookFileImported",
+            ["date"] = _clock.Now.ToString("O"),
+            ["data"] = new JObject { ["droppedPath"] = path }
+        };
+        _history = [BookHistory(_torrent.ContentPath)];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse("an entity import is not a content-root receipt");
+        _history = [BookHistory("/downloads/Pack/first.m4b")];
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        var second = BookHistory("/downloads/Pack/second.m4b"); second["id"] = 1002;
+        _history.Add(second);
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("bookFileImported", true, false)]
+    [InlineData("3", true, false)]
+    [InlineData("downloadImported", false, false)]
+    [InlineData("8", false, false)]
+    [InlineData("bookFileImported", false, true)]
+    public async Task ReadarrImportHistoryConfirmsOnlyExactBookFile(string eventType, bool confirmsFirst, bool missingPath)
+    {
+        _config.ArrInstances["Arr"].Type = "readarr";
+        foreach (var name in new[] { "first.m4b", "second.m4b" })
+        {
+            var candidate = AddEpisode(name, [1], 1000);
+            candidate.Remove("series"); candidate.Remove("episodes");
+            candidate["author"] = new JObject { ["id"] = 10 };
+            candidate["book"] = new JObject { ["id"] = 1 };
+            candidate["foreignEditionId"] = "edition";
+        }
+        _resources["author/10"] = new JObject { ["id"] = 10, ["qualityProfileId"] = 1 };
+        _resources["book/1"] = new JObject { ["id"] = 1, ["authorId"] = 10, ["statistics"] = new JObject { ["bookFileCount"] = 0 } };
+        _resources["bookfile?bookId=1"] = new JArray();
+        (await Service().TriggerImportAsync(_torrent, "media")).Success.Should().BeTrue();
+        (_posts.Single()["files"] as JArray).Should().HaveCount(2);
+        var evidence = ImportEvent(1, "first.m4b");
+        evidence.Remove("episodeId"); evidence["bookId"] = 1; evidence["eventType"] = eventType;
+        if (missingPath) evidence["data"] = new JObject();
+        _history = [evidence]; _queueClear = true; Advance(61);
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Pending);
+        Receipt().Files.Single(file => file.Path.EndsWith("first.m4b")).State.Should().Be(confirmsFirst ? "confirmed" : "pending");
+        Receipt().Files.Single(file => file.Path.EndsWith("second.m4b")).State.Should().Be("pending");
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeFalse();
+        var first = ImportEvent(1, "first.m4b"); first.Remove("episodeId"); first["bookId"] = 1; first["eventType"] = "bookFileImported";
+        var second = ImportEvent(1, "second.m4b"); second.Remove("episodeId"); second["bookId"] = 1; second["eventType"] = "bookFileImported"; second["id"] = 1002;
+        _history = [first, second]; Advance(61);
+        (await Service().TryRescueImportAsync(_torrent, "media")).Should().Be(ImportRescueOutcome.Confirmed);
+        (await Service().IsImportedAsync(_torrent, "media", DateTimeOffset.UnixEpoch)).Should().BeTrue();
+        _posts.Should().ContainSingle();
+    }
+
+    [Fact]
     public async Task CorruptReceiptProtectsPayloadAndCannotBeOverwritten()
     {
         MaintenancePersistence.Write(_db, ImportPlanReceipt.Key(_torrent), new { State = "pending", Server = (string?)null });

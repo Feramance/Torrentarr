@@ -89,10 +89,9 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                     if (eligible.Any(o => o.Kind == "import"))
                     {
                         var since = DateTimeOffset.FromUnixTimeSeconds(eligible.Where(o => o.Kind == "import").Min(o => o.SubmittedAt));
-                        var eventType = settings.Type is "lidarr" or "readarr" ? 8 : 3;
+                        var eventType = ImportHistoryEventType(settings.Type);
                         history = await read(settings, $"history/since?date={Uri.EscapeDataString(since.ToString("O"))}&eventType={eventType}", timeout.Token);
                     }
-                    await ReconcileAsync(db, eligible, commands, history, now, ct);
                     var server = ArrActivityTracking.ServerKey(settings);
                     var planRows = await db.MaintenanceState.FromSqlInterpolated($"""
                         SELECT Key, Data FROM torrentarr_maintenance_state
@@ -107,6 +106,7 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
                         catch (Exception ex) when (ex is Newtonsoft.Json.JsonException or InvalidDataException)
                         { logger.LogDebug("Import history receipt is unavailable for {Instance}", name); }
                     }
+                    await ReconcileAsync(db, eligible, commands, history, now, ct, importPlans);
                     var historyIds = historyPending.Where(e => e.CommandId.HasValue).Select(e => e.CommandId!.Value).Distinct().ToList();
                     var historyOperations = await db.ArrActivityOperations.Where(o => o.Instance == name && o.Server == server
                         && o.Type == settings.Type && historyIds.Contains(o.CommandId)).ToListAsync(ct);
@@ -337,7 +337,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
     }
 
     internal static async Task ReconcileAsync(TorrentarrDbContext db, List<ArrActivityOperation> pending,
-        JArray commands, JArray history, DateTimeOffset now, CancellationToken ct = default)
+        JArray commands, JArray history, DateTimeOffset now, CancellationToken ct = default,
+        IReadOnlyList<ImportPlanReceipt>? importPlans = null)
     {
         var importInstances = pending.Where(o => o.Kind == "import").Select(o => o.Instance).Distinct().ToList();
         var importServers = pending.Where(o => o.Kind == "import").Select(o => o.Server).Distinct().ToList();
@@ -361,6 +362,8 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
             {
                 if (confirmedImports.Any(o => o.Instance == operation.Instance && o.Server == operation.Server && o.Type == operation.Type && o.DownloadId == operation.DownloadId
                     && o.ConfirmedAt >= operation.SubmittedAt)) { operation.Outcome = "duplicate"; continue; }
+                // Readarr publishes per-file history, not a whole-download success event.
+                if (operation.Type == "readarr" && !ReadarrCommandConfirmed(operation, importPlans, history)) continue;
                 var evidence = history.FirstOrDefault(h => PositiveImport(h, operation)
                     && !claimed.Contains((operation.Instance, operation.Server, operation.Type, "history:" + h["id"]!.Value<string>())));
                 if (evidence == null) continue;
@@ -373,14 +376,34 @@ public sealed class ArrActivityCollector(IServiceScopeFactory scopes, IServicePr
         }
     }
 
+    private static bool ReadarrCommandConfirmed(ArrActivityOperation operation, IReadOnlyList<ImportPlanReceipt>? plans, JArray history)
+    {
+        var matching = (plans ?? []).Where(plan => plan.State == "confirmed" && plan.Type == operation.Type
+            && plan.Server == operation.Server && plan.Instance == operation.Instance
+            && plan.Hash.Equals(operation.DownloadId, StringComparison.OrdinalIgnoreCase)
+            && plan.Client.Equals(operation.ClientInstance, StringComparison.OrdinalIgnoreCase)
+            && plan.AddedOn <= operation.SubmittedAt).Take(2).ToArray();
+        if (matching.Length != 1) return false;
+        var files = matching[0].Files.Where(file => file.CommandId == operation.CommandId).ToArray();
+        return files.Length > 0 && files.All(file => file.State == "confirmed" && file.MediaIds.Length > 0
+            && file.SubmittedAt <= operation.SubmittedAt && operation.SubmittedAt - file.SubmittedAt <= 60
+            && file.HistoryNotBefore <= operation.SubmittedAt
+            && file.MediaIds.All(id => history.OfType<JObject>().Any(item =>
+                ArrImportService.ConfirmsImportFile(item, operation, file, id))));
+    }
+
+    internal static int ImportHistoryEventType(string type) => type.Equals("lidarr", StringComparison.OrdinalIgnoreCase) ? 8 : 3;
+
     internal static bool PositiveImport(JToken history, ArrActivityOperation operation)
     {
         var type = history["eventType"]?.Value<string>();
-        var expected = operation.Type is "lidarr" or "readarr" ? "downloadImported" : "downloadFolderImported";
-        var numeric = operation.Type is "lidarr" or "readarr" ? "8" : "3";
+        var expected = operation.Type switch { "lidarr" => "downloadImported", "readarr" => "bookFileImported", _ => "downloadFolderImported" };
+        var numeric = ImportHistoryEventType(operation.Type).ToString(System.Globalization.CultureInfo.InvariantCulture);
         return history["id"] != null && !string.IsNullOrEmpty(operation.DownloadId)
             && string.Equals(history["downloadId"]?.Value<string>(), operation.DownloadId, StringComparison.OrdinalIgnoreCase)
             && (string.Equals(type, expected, StringComparison.OrdinalIgnoreCase) || type == numeric)
+            && (operation.Type != "readarr" || history["bookId"]?.Value<int?>() is > 0
+                && !string.IsNullOrWhiteSpace(history["data"]?["droppedPath"]?.Value<string>()))
             && EvidenceTimestamp(history["date"]) is var date && date >= 0 && date >= operation.SubmittedAt;
     }
 }
