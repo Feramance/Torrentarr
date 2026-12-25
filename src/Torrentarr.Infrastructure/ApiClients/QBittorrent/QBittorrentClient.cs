@@ -152,6 +152,122 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     private static bool HasAmbiguousFields(JObject row) => row.Properties().Select(p => p.Name)
         .Distinct(StringComparer.OrdinalIgnoreCase).Count() != row.Count;
 
+    private static JObject[] ReadStrictInventoryRows(RestResponse response)
+    {
+        if (!response.IsSuccessful)
+            throw new DependencyHttpException(ResponseFailure.Diagnose(response, "qBittorrent", "inventory")!, response.ErrorException);
+        if (ReadStrictJson(response.Content) is not JArray rows ||
+            rows.Any(row => row is not JObject item || HasAmbiguousFields(item)))
+            throw new JsonSerializationException("Invalid inventory rows.");
+        return rows.Cast<JObject>().ToArray();
+    }
+
+    private static bool IsIntegerInRange(JToken? token, long min, long max) =>
+        token is JValue { Type: JTokenType.Integer, Value: long number } && number >= min && number <= max;
+
+    private async Task<bool> IsVerifiedLegacyVersionAsync(Version min, Version max, CancellationToken ct)
+    {
+        // Legacy wire layouts require a fresh exact version, not the cached mutation compatibility version.
+        var text = (await GetVersionAsync(ct)).Trim();
+        ct.ThrowIfCancellationRequested();
+        if (text.StartsWith('v') || text.StartsWith('V')) text = text[1..];
+        return Version.TryParse(text, out var version) && version >= min && version <= max
+            && version.Build >= 0 && version.Revision < 0;
+    }
+
+    private static bool IsPseudoTracker(JObject row) =>
+        row["url"]?.Value<string>() is "** [DHT] **" or "** [PeX] **" or "** [LSD] **";
+
+    private async Task<List<TorrentTracker>> ReadTrackerInventoryAsync(RestResponse response, CancellationToken ct)
+    {
+        try
+        {
+            var rows = ReadStrictInventoryRows(response);
+            if (rows.Any(row => row["url"]?.Type != JTokenType.String
+                || string.IsNullOrWhiteSpace(row["url"]!.Value<string>()) || row["msg"]?.Type != JTokenType.String
+                || !IsPseudoTracker(row) && (!Uri.TryCreate(row["url"]!.Value<string>(), UriKind.Absolute, out var url)
+                    || string.IsNullOrEmpty(url.Host))))
+                throw new JsonSerializationException("Invalid tracker identity or message evidence.");
+
+            // 4.1.0–4.1.4 emits only real trackers, no tier and translated status strings.
+            // Retain the identity and message but never promote a localized status to healthy or terminal.
+            if (rows.Length > 0 && rows.All(row => !IsPseudoTracker(row)
+                && row["status"]?.Type == JTokenType.String
+                && row.Property("tier", StringComparison.OrdinalIgnoreCase) == null))
+            {
+                if (!await IsVerifiedLegacyVersionAsync(new Version(4, 1, 0), new Version(4, 1, 4), ct))
+                    throw new JsonSerializationException("Unverified legacy tracker layout.");
+                foreach (var row in rows) { row["tier"] = 0; row["status"] = -1; }
+            }
+            else
+            {
+                foreach (var row in rows)
+                {
+                    if (IsPseudoTracker(row))
+                    {
+                        if (!(IsIntegerInRange(row["status"], 0, 0) || IsIntegerInRange(row["status"], 2, 2))
+                            || !(IsIntegerInRange(row["tier"], -1, -1) || row["tier"]?.Type == JTokenType.String && row["tier"]!.Value<string>() == ""))
+                            throw new JsonSerializationException("Invalid pseudo-tracker status or tier evidence.");
+                    }
+                    else if (!IsIntegerInRange(row["status"], 1, 6) || !IsIntegerInRange(row["tier"], 0, int.MaxValue))
+                        throw new JsonSerializationException("Invalid tracker status or tier evidence.");
+                }
+
+                var pseudo = rows.Where(IsPseudoTracker).ToArray();
+                if (pseudo.Any(row => row["tier"]!.Type == JTokenType.String))
+                {
+                    if (pseudo.Any(row => row["tier"]!.Type != JTokenType.String)
+                        || !await IsVerifiedLegacyVersionAsync(new Version(4, 1, 5), new Version(4, 3, 9), ct))
+                        throw new JsonSerializationException("Unverified legacy pseudo-tracker layout.");
+                    foreach (var row in pseudo) row["tier"] = -1;
+                }
+            }
+
+            var trackers = rows.Select(row => row.ToObject<TorrentTracker>()!).ToList();
+            // The same announce URL can be present in different native tiers; conflicting evidence is ambiguous.
+            if (trackers.GroupBy(tracker => tracker.Url, StringComparer.Ordinal).Any(group =>
+                group.Select(tracker => (tracker.Status, tracker.Msg)).Distinct().Skip(1).Any()))
+                throw new JsonSerializationException("Conflicting tracker evidence.");
+            return trackers;
+        }
+        catch (Exception ex) when (ex is JsonException or OverflowException or InvalidCastException)
+        {
+            throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent trackers", "malformed-response"));
+        }
+    }
+
+    private async Task<List<TorrentFile>> ReadFileInventoryAsync(RestResponse response, CancellationToken ct)
+    {
+        try
+        {
+            var rows = ReadStrictInventoryRows(response);
+            if (rows.Any(row => row["name"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace(row["name"]!.Value<string>())
+                || !IsIntegerInRange(row["size"], 0, long.MaxValue) || !IsIntegerInRange(row["priority"], 0, 7)
+                || row["progress"]?.Type is not (JTokenType.Integer or JTokenType.Float)
+                || row["progress"]!.Value<double>() is not (>= 0 and <= 1)
+                || row.Property("is_seed", StringComparison.OrdinalIgnoreCase) is { } seed
+                    && (seed.Name != "is_seed" || seed.Value.Type != JTokenType.Boolean)))
+                throw new JsonSerializationException("Invalid file evidence.");
+
+            // 4.1.0–4.3.4 returns the unfiltered file array in native index order without the index field.
+            if (rows.Length > 0 && rows.All(row => row.Property("index", StringComparison.OrdinalIgnoreCase) == null))
+            {
+                if (!await IsVerifiedLegacyVersionAsync(new Version(4, 1, 0), new Version(4, 3, 4), ct))
+                    throw new JsonSerializationException("Unverified legacy file layout.");
+                for (var index = 0; index < rows.Length; index++) rows[index]["index"] = index;
+            }
+            else if (rows.Any(row => !IsIntegerInRange(row["index"], 0, rows.Length - 1))
+                || rows.Select(row => row["index"]!.Value<int>()).Distinct().Count() != rows.Length)
+                throw new JsonSerializationException("Invalid or duplicated file indices.");
+
+            return rows.Select(row => row.ToObject<TorrentFile>()!).ToList();
+        }
+        catch (Exception ex) when (ex is JsonException or OverflowException or InvalidCastException)
+        {
+            throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent files", "malformed-response"));
+        }
+    }
+
     private static List<TorrentInfo> ReadTorrentInventory(RestResponse response)
     {
         if (!response.IsSuccessful)
@@ -569,7 +685,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         {
             var response = await ExecuteAuthenticatedAsync(request, linked.Token);
             linked.Token.ThrowIfCancellationRequested();
-            return ReadInventoryList<TorrentTracker>(response);
+            return await ReadTrackerInventoryAsync(response, linked.Token);
         }
         catch (Exception ex) when (ex is OperationCanceledException ||
             ex is MutationNotDispatchedException && linked.IsCancellationRequested)
@@ -825,7 +941,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         var response = await ExecuteAuthenticatedAsync(request, ct);
         ct.ThrowIfCancellationRequested();
 
-        return ReadInventoryList<TorrentFile>(response);
+        return await ReadFileInventoryAsync(response, ct);
     }
 
     /// <summary>

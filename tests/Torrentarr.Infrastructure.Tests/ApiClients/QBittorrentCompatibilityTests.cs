@@ -134,6 +134,229 @@ public sealed class QBittorrentCompatibilityTests
         properties!.IsPrivate.Should().Be(expected);
     }
 
+    private const string FileFields = "\"name\":\"media/file.mkv\",\"size\":123,\"progress\":0.5,\"priority\":7";
+    private const string TrackerFields = "\"url\":\"https://tracker.example/announce\",\"status\":2,\"tier\":0,\"msg\":\"\"";
+
+    [Fact]
+    public async Task ModernFilesUseExplicitIndicesWithoutVersionProbe()
+    {
+        await using var server = new QBitServer("v5.3.1")
+        {
+            Files = "[{\"index\":1," + FileFields + "},{\"index\":0," + FileFields + "}]"
+        };
+        using var client = server.Client();
+        var rows = await client.GetTorrentFilesAsync(Hash);
+        rows.Select(f => f.Index).Should().Equal(1, 0);
+        rows.Should().OnlyContain(f => f.Name == "media/file.mkv" && f.Size == 123 && f.Progress == 0.5 && f.Priority == 7);
+        server.Requests.Select(r => r.Path).Should().Equal("/api/v2/torrents/files");
+    }
+
+    [Theory]
+    [InlineData("v4.1.0")]
+    [InlineData("4.3.4")]
+    public async Task OldUnfilteredFilesUseVerifiedArrayOrder(string version)
+    {
+        await using var server = new QBitServer(version)
+        {
+            Files = "[{" + FileFields + "},{\"name\":\"next.mkv\",\"size\":321,\"progress\":1,\"priority\":1}]"
+        };
+        using var client = server.Client();
+        var rows = await client.GetTorrentFilesAsync(Hash);
+        rows.Select(f => f.Index).Should().Equal(0, 1);
+        rows.Select(f => f.Name).Should().Equal("media/file.mkv", "next.mkv");
+        server.Requests.Select(r => r.Path).Should().Equal("/api/v2/torrents/files", "/api/v2/app/version");
+    }
+
+    [Theory]
+    [InlineData("v4.3.5")]
+    [InlineData("v5.3.1")]
+    [InlineData("unknown")]
+    public async Task UnverifiedMissingFileIndicesCannotBecomeZero(string version)
+    {
+        await using var server = new QBitServer(version) { Files = "[{" + FileFields + "}]" };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetTorrentFilesAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Theory]
+    [InlineData("[{\"index\":0,\"size\":1,\"progress\":1,\"priority\":1}]")]
+    [InlineData("[{\"index\":0,\"name\":null,\"size\":1,\"progress\":1,\"priority\":1}]")]
+    [InlineData("[{\"index\":0,\"name\":2,\"size\":1,\"progress\":1,\"priority\":1}]")]
+    [InlineData("[{\"index\":0,\"name\":\"a\",\"progress\":1,\"priority\":1}]")]
+    [InlineData("[{\"index\":0,\"name\":\"a\",\"size\":\"1\",\"progress\":1,\"priority\":1}]")]
+    [InlineData("[{\"index\":0,\"name\":\"a\",\"size\":-1,\"progress\":1,\"priority\":1}]")]
+    [InlineData("[{\"index\":0,\"name\":\"a\",\"size\":1,\"priority\":1}]")]
+    [InlineData("[{\"index\":0,\"name\":\"a\",\"size\":1,\"progress\":\"1\",\"priority\":1}]")]
+    [InlineData("[{\"index\":0,\"name\":\"a\",\"size\":1,\"progress\":1.1,\"priority\":1}]")]
+    [InlineData("[{\"index\":0,\"name\":\"a\",\"size\":1,\"progress\":1}]")]
+    [InlineData("[{\"index\":0,\"name\":\"a\",\"size\":1,\"progress\":1,\"priority\":\"0\"}]")]
+    [InlineData("[{\"index\":0,\"name\":\"a\",\"size\":1,\"progress\":1,\"priority\":8}]")]
+    [InlineData("[{\"index\":null,\"name\":\"a\",\"size\":1,\"progress\":1,\"priority\":1}]")]
+    [InlineData("[{\"index\":\"0\",\"name\":\"a\",\"size\":1,\"progress\":1,\"priority\":1}]")]
+    [InlineData("[{\"index\":-1,\"name\":\"a\",\"size\":1,\"progress\":1,\"priority\":1}]")]
+    [InlineData("[{\"index\":1,\"name\":\"a\",\"size\":1,\"progress\":1,\"priority\":1}]")]
+    [InlineData("[{\"index\":0,\"name\":\"a\",\"size\":1,\"progress\":1,\"priority\":1,\"Priority\":0}]")]
+    [InlineData("[{\"index\":0,\"name\":\"a\",\"size\":1,\"progress\":1,\"priority\":1,\"is_seed\":\"true\"}]")]
+    public async Task MalformedFileEvidenceIsRejected(string files)
+    {
+        await using var server = new QBitServer("v5.3.1") { Files = files };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetTorrentFilesAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+        server.Requests.Select(r => r.Path).Should().Equal("/api/v2/torrents/files");
+    }
+
+    [Theory]
+    [InlineData("v4.3.4", "\"index\":0,")]
+    [InlineData("v5.3.1", "\"index\":0,")]
+    [InlineData("v4.3.4", "")]
+    [InlineData("v5.3.1", "\"index\":2,")]
+    public async Task FileIndicesCannotBeDuplicateMixedOrGapped(string version, string index)
+    {
+        await using var server = new QBitServer(version)
+        {
+            Files = "[{\"index\":0," + FileFields + "},{" + index + FileFields + "}]"
+        };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetTorrentFilesAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Theory]
+    [InlineData("v4.1.5", "\"\"", true)]
+    [InlineData("v4.3.9", "\"\"", true)]
+    [InlineData("v4.4.0", "-1", false)]
+    [InlineData("v5.3.1", "-1", false)]
+    public async Task StockPseudoTrackersRemainDistinctFromRealTrackers(string version, string tier, bool probe)
+    {
+        await using var server = new QBitServer(version)
+        {
+            Trackers = "[{\"url\":\"** [DHT] **\",\"status\":2,\"tier\":" + tier + ",\"msg\":\"\"},{" + TrackerFields + "}]"
+        };
+        using var client = server.Client();
+        var trackers = await client.GetTorrentTrackersAsync(Hash);
+        trackers.Select(t => t.Tier).Should().Equal(-1, 0);
+        trackers[1].Status.Should().Be(2);
+        trackers[1].Msg.Should().BeEmpty();
+        server.Requests.Select(r => r.Path).Should().Equal(probe
+            ? ["/api/v2/torrents/trackers", "/api/v2/app/version"] : ["/api/v2/torrents/trackers"]);
+    }
+
+    [Theory]
+    [InlineData("v4.1.0", "Working")]
+    [InlineData("4.1.4", "En cours")]
+    public async Task OldLocalizedTrackerStatusRemainsUnknown(string version, string localizedStatus)
+    {
+        await using var server = new QBitServer(version)
+        {
+            Trackers = "[{\"url\":\"https://tracker.example/announce\",\"status\":\"" + localizedStatus + "\",\"msg\":\"unchanged\"}]"
+        };
+        using var client = server.Client();
+        var tracker = (await client.GetTorrentTrackersAsync(Hash)).Should().ContainSingle().Which;
+        tracker.Status.Should().Be(-1);
+        tracker.Tier.Should().Be(0);
+        tracker.Msg.Should().Be("unchanged");
+        tracker.Url.Should().Be("https://tracker.example/announce");
+        server.Requests.Select(r => r.Path).Should().Equal("/api/v2/torrents/trackers", "/api/v2/app/version");
+    }
+
+    [Theory]
+    [InlineData("{\"url\":\"https://tracker.example/announce\",\"status\":2,\"tier\":0}")]
+    [InlineData("{\"url\":\"https://tracker.example/announce\",\"status\":2,\"tier\":0,\"msg\":null}")]
+    [InlineData("{\"url\":\"https://tracker.example/announce\",\"status\":2,\"tier\":0,\"msg\":42}")]
+    [InlineData("{\"url\":\"https://tracker.example/announce\",\"tier\":0,\"msg\":\"\"}")]
+    [InlineData("{\"url\":\"https://tracker.example/announce\",\"status\":\"2\",\"tier\":0,\"msg\":\"\"}")]
+    [InlineData("{\"url\":\"https://tracker.example/announce\",\"status\":2,\"msg\":\"\"}")]
+    [InlineData("{\"url\":\"https://tracker.example/announce\",\"status\":2,\"tier\":\"0\",\"msg\":\"\"}")]
+    [InlineData("{\"url\":\"https://tracker.example/announce\",\"status\":2,\"tier\":-1,\"msg\":\"\"}")]
+    [InlineData("{\"url\":\"https://tracker.example/announce\",\"status\":2,\"tier\":\"\",\"msg\":\"\"}")]
+    [InlineData("{\"url\":\"** [DHT] **\",\"status\":2,\"tier\":0,\"msg\":\"\"}")]
+    [InlineData("{\"status\":2,\"tier\":0,\"msg\":\"\"}")]
+    [InlineData("{\"url\":null,\"status\":2,\"tier\":0,\"msg\":\"\"}")]
+    [InlineData("{\"url\":\"https://tracker.example/announce\",\"status\":2,\"tier\":0,\"msg\":\"error\",\"Msg\":\"\"}")]
+    public async Task MalformedRealTrackerCannotProvideHealthyEvidence(string row)
+    {
+        await using var server = new QBitServer("v5.3.1") { Trackers = "[" + row + "]" };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetTorrentTrackersAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+        server.Requests.Select(r => r.Path).Should().Equal("/api/v2/torrents/trackers");
+    }
+
+    [Theory]
+    [InlineData("v4.1.5")]
+    [InlineData("v5.3.1")]
+    [InlineData("unknown")]
+    public async Task OldLocalizedStatusRequiresFreshVerifiedVersion(string version)
+    {
+        await using var server = new QBitServer(version)
+        {
+            Trackers = "[{\"url\":\"https://tracker.example/announce\",\"status\":\"Working\",\"msg\":\"\"}]"
+        };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetTorrentTrackersAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Fact]
+    public async Task TrackerShapesCannotBeMixedOrInventLegacyPseudoStatus()
+    {
+        await using var server = new QBitServer("v4.1.0")
+        {
+            Trackers = "[{\"url\":\"https://legacy.example/announce\",\"status\":\"Working\",\"msg\":\"\"},{" + TrackerFields + "}]"
+        };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetTorrentTrackersAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Fact]
+    public async Task ModernVersionCannotTreatEmptyPseudoTierAsLegacy()
+    {
+        await using var server = new QBitServer("v4.4.0")
+        {
+            Trackers = "[{\"url\":\"** [DHT] **\",\"status\":2,\"tier\":\"\",\"msg\":\"\"}]"
+        };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetTorrentTrackersAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Fact]
+    public async Task CachedMutationVersionCannotAuthorizeLegacyInventoryInference()
+    {
+        await using var server = new QBitServer("v4.1.0")
+        {
+            Files = "[{" + FileFields + "}]",
+            Trackers = "[{\"url\":\"https://tracker.example/announce\",\"status\":\"Working\",\"msg\":\"\"}]"
+        };
+        using var client = server.Client();
+        (await client.PauseTorrentAsync(Hash)).Should().BeTrue();
+        server.VersionStatus = 400;
+        await FluentActions.Awaiting(() => client.GetTorrentFilesAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+        await FluentActions.Awaiting(() => client.GetTorrentTrackersAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+        server.Requests.Count(r => r.Path.EndsWith("/version")).Should().Be(3);
+    }
+
+    [Fact]
+    public async Task DuplicateTrackerIdentityCannotProvideConflictingEvidence()
+    {
+        await using var server = new QBitServer("v5.3.1")
+        {
+            Trackers = "[{" + TrackerFields + "},{\"url\":\"https://tracker.example/announce\",\"status\":5,\"tier\":0,\"msg\":\"error\"}]"
+        };
+        using var client = server.Client();
+        await FluentActions.Awaiting(() => client.GetTorrentTrackersAsync(Hash)).Should().ThrowAsync<HttpRequestException>();
+    }
+
+    [Fact]
+    public async Task RepeatedNativeTrackerTiersWithConsistentEvidenceRemainUsable()
+    {
+        await using var server = new QBitServer("v5.3.1")
+        {
+            Trackers = "[{" + TrackerFields + "},{\"url\":\"https://tracker.example/announce\",\"status\":2,\"tier\":1,\"msg\":\"\"}]"
+        };
+        using var client = server.Client();
+        var rows = await client.GetTorrentTrackersAsync(Hash);
+        rows.Select(t => t.Tier).Should().Equal(0, 1);
+        rows.Should().OnlyContain(t => t.Status == 2 && t.Msg == "");
+        server.Requests.Select(r => r.Path).Should().Equal("/api/v2/torrents/trackers");
+    }
+
     public static IEnumerable<object[]> Versions()
     {
         foreach (var version in new[] { "v4.1.0", "4.3.9", "v4.5.5", "v4.6.0", "v5.0.0", "v5.1.0", "v5.2.0", "v5.3.0", "v5.3.0rc1", "v5.3.0-beta1" })
@@ -361,6 +584,8 @@ public sealed class QBittorrentCompatibilityTests
         public string? Inventory { get; init; }
         public string? FullInventory { get; init; }
         public string? Properties { get; init; }
+        public string? Files { get; init; }
+        public string? Trackers { get; init; }
 
         private string[] RequiredShareLimitParameters => Version.StartsWith("v5.3", StringComparison.Ordinal)
             ? ["hashes", "ratioLimit", "seedingTimeLimit", "inactiveSeedingTimeLimit", "shareLimitAction", "shareLimitsMode"]
@@ -400,6 +625,8 @@ public sealed class QBittorrentCompatibilityTests
                         var content = "";
                         if (path.EndsWith("/version")) { context.Response.StatusCode = VersionStatus; content = Version; }
                         else if (path.EndsWith("/info")) { context.Response.StatusCode = InventoryStatus; content = (context.Request.Url.Query.Length == 0 ? FullInventory : null) ?? Inventory ?? DefaultInventory(); }
+                        else if (path.EndsWith("/files")) { context.Response.StatusCode = 200; content = Files ?? "[]"; }
+                        else if (path.EndsWith("/trackers")) { context.Response.StatusCode = 200; content = Trackers ?? "[]"; }
                         else if (path.EndsWith("/properties")) { context.Response.StatusCode = 200; content = Properties ?? "{}"; }
                         else if (path.EndsWith("/login"))
                         {

@@ -2,6 +2,8 @@
 
 Torrentarr connects to qBittorrent's Web UI to monitor and manage torrents. This page covers all qBittorrent-related settings and how to configure the connection.
 
+qBittorrent 4.1.0–4.1.4 reports tracker status as localized text rather than a machine-readable value. Torrentarr preserves tracker obligations when that status cannot be verified; upgrade to 4.1.5 or later for machine-readable tracker health evidence.
+
 ---
 
 ## Basic Connection Settings
