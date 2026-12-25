@@ -22,7 +22,6 @@ public class MediaValidationService : IMediaValidationService
     private readonly IOperationalIssueReporter? _issues;
     private readonly string _ffprobePath;
     private readonly string _ffprobeVersionPath;
-    private readonly HashSet<string> _probedFiles = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _mediaExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm",
@@ -73,13 +72,6 @@ public class MediaValidationService : IMediaValidationService
             return result;
         }
 
-        if (_probedFiles.Contains(filePath))
-        {
-            result.IsValid = true;
-            _logger.LogTrace("File already probed: {File}", filePath);
-            return result;
-        }
-
         if (filePath.EndsWith(".!qB", StringComparison.OrdinalIgnoreCase))
         {
             result.IsValid = false;
@@ -127,7 +119,6 @@ public class MediaValidationService : IMediaValidationService
 
             if (_issues != null) await _issues.ResolveAsync(ProbeIssue, cancellationToken);
             if (_issues != null) await _issues.ResolveAsync(FileIssue(filePath), cancellationToken);
-            _probedFiles.Add(filePath);
             _logger.LogTrace("Validated media file: {File} (Format: {Format}, Duration: {Duration})",
                 filePath, result.Format, result.Duration);
         }
@@ -290,22 +281,7 @@ public class MediaValidationService : IMediaValidationService
             _logger.LogInformation("Downloading ffprobe from: {Url}", downloadUrl);
             await DownloadAndExtractAsync(downloadUrl, cancellationToken);
 
-            await File.WriteAllTextAsync(_ffprobeVersionPath,
-                JsonSerializer.Serialize(new { version = latestVersion.Version }), cancellationToken);
-
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            {
-                try
-                {
-                    File.SetUnixFileMode(_ffprobePath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                        UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Failed to set ffprobe permissions");
-                }
-            }
+            ConfigMutationGuard.WriteAtomic(_ffprobeVersionPath, JsonSerializer.Serialize(new { version = latestVersion.Version }));
 
             if (_issues != null) await _issues.ResolveAsync(UpdateIssue, cancellationToken);
             _logger.LogInformation("FFprobe updated to version {Version}", latestVersion.Version);
@@ -422,24 +398,69 @@ public class MediaValidationService : IMediaValidationService
         var zipData = await client.GetByteArrayAsync(url, cancellationToken);
 
         var tempPath = Path.Combine(Path.GetTempPath(), $"ffprobe-{Guid.NewGuid()}.zip");
-        await File.WriteAllBytesAsync(tempPath, zipData, cancellationToken);
-
         try
         {
+            await File.WriteAllBytesAsync(tempPath, zipData, cancellationToken);
             using var archive = ZipFile.OpenRead(tempPath);
-            var ffprobeEntry = archive.Entries.FirstOrDefault(e =>
-                e.Name.StartsWith("ffprobe", StringComparison.OrdinalIgnoreCase));
+            await InstallProbeArchiveAsync(archive, _ffprobePath, VerifyProbeAsync, cancellationToken);
+        }
+        finally { File.Delete(tempPath); }
+    }
 
-            if (ffprobeEntry != null)
+    internal static async Task InstallProbeArchiveAsync(ZipArchive archive, string destination,
+        Func<string, CancellationToken, Task> verify, CancellationToken ct)
+    {
+        var name = Path.GetFileName(destination);
+        var entries = archive.Entries.Where(entry => entry.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        if (entries is not [var binary] || binary.Length == 0)
+            throw new InvalidDataException("The update must contain exactly one non-empty ffprobe executable.");
+
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        var stage = Path.Combine(Path.GetDirectoryName(destination)!, $".ffprobe-{Guid.NewGuid():N}{Path.GetExtension(destination)}");
+        try
+        {
+            await using (var source = binary.Open())
+            await using (var target = new FileStream(stage, FileMode.CreateNew, FileAccess.Write))
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(_ffprobePath)!);
-                ffprobeEntry.ExtractToFile(_ffprobePath, overwrite: true);
+                await source.CopyToAsync(target, ct);
+                if (target.Length != binary.Length)
+                    throw new InvalidDataException("The staged ffprobe copy is incomplete.");
             }
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(stage, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
+                    | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+            await verify(stage, ct);
+            ct.ThrowIfCancellationRequested();
+            File.Move(stage, destination, overwrite: true);
+        }
+        finally { File.Delete(stage); }
+    }
+
+    internal static async Task VerifyProbeAsync(string stage, CancellationToken ct)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        limit.CancelAfter(TimeSpan.FromSeconds(5));
+        using var process = Process.Start(new ProcessStartInfo(stage)
+        {
+            ArgumentList = { "-version" },
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            CreateNoWindow = true
+        }) ?? throw new IOException("Unable to start the staged ffprobe.");
+        try
+        {
+            var line = await process.StandardOutput.ReadLineAsync(limit.Token);
+            await process.WaitForExitAsync(limit.Token);
+            if (process.ExitCode != 0 || line?.StartsWith("ffprobe version ", StringComparison.Ordinal) != true)
+                throw new IOException("The staged ffprobe did not pass its version check.");
         }
         finally
         {
-            if (File.Exists(tempPath))
-                File.Delete(tempPath);
+            if (!process.HasExited)
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { }
+            }
         }
     }
 

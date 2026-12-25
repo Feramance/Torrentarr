@@ -140,7 +140,7 @@ The numeric **major** of this field follows Torrentarr’s release policy: **one
 
 ### HistoryRetentionDays
 
-`HistoryRetentionDays = 30` keeps worker action history for 30 days by default. Set a positive number of days in General settings or `[Settings]`; changes apply during the next hourly cleanup. History survives restarts and starts collecting after upgrade. The History page, immediately below Logs, filters worker actions and observed item additions, updates, and deletions by worker and action type.
+`HistoryRetentionDays = 30` keeps worker action history for 30 days by default. Set a positive number of days in General settings or `[Settings]`; changes apply during the next hourly cleanup. Submitted commands are retained until their outcomes can be reconciled or the seven-day evidence window expires; terminal outcomes are retained from completion or expiry. History survives restarts and starts collecting after upgrade. The History page, immediately below Logs, filters worker actions and observed item additions, updates, and deletions by worker and action type.
 
 ### ConsoleLevel
 
@@ -179,16 +179,16 @@ Logging = true
 
 Enable or disable logging to files. When enabled, logs are written to:
 
-- Native: `~/logs/` or `%USERPROFILE%\logs\`
+- Native: the resolved configuration data directory's `logs/` subdirectory
 - Docker: `/config/logs/`
 
 **Log files created:**
 
-- `Main.log` - Torrentarr main process
-- `WebUI.log` - Web interface
-- `Radarr-<name>.log` - Per Radarr instance
-- `Sonarr-<name>.log` - Per Sonarr instance
-- `Lidarr-<name>.log` - Per Lidarr instance
+- `all-YYYYMMDD.log` - Combined events
+- `torrentarr-YYYYMMDD.log` - Host and embedded WebUI
+- `webui-YYYYMMDD.log` - Standalone WebUI
+- `worker-<safe-name>-YYYYMMDD.log` - Per-worker stream
+- `freespace-YYYYMMDD.log` - Free-space decisions
 
 **Recommendation:** Keep enabled for troubleshooting.
 
@@ -205,6 +205,7 @@ Host = "localhost"
 Port = 8080
 DownloadPath = "/downloads"
 TorrentScanIntervalSeconds = 30
+AutoResume = true
 FreeSpace = [
   { Path = "/data/downloads", Enabled = true, Limit = "50G" },
   { Path = "/data/archive", Enabled = false, Limit = "100G" }
@@ -229,11 +230,13 @@ Use this example instead of the mapping above when both paths match. For Docker,
 
 New clients have no monitors. New monitor rows start disabled with a `10G` limit. Limits accept nonnegative bytes or K/M/G/T suffixes (powers of 1024); use `Enabled = false` to disable a row. Duplicate paths are rejected, while temporarily unavailable paths may still be saved.
 
+`AutoResume` defaults to `true` for each torrent client and takes effect immediately on configuration changes and startup. Eligible manual pauses can resume; disabling it preserves paused torrents. Ignored torrents and storage, identity and tracker protection holds always take precedence. Free-space monitoring is configured separately. An explicit legacy `Settings.AutoPauseResume` value is carried into this setting during migration.
+
 `TorrentScanIntervalSeconds` accepts only 5, 15, 30, 60, 90, or 120 seconds; new clients default to 30. Arr and qBit-only torrent processing, tracker sorting, failed/recheck handling, and routine protection inspections follow this per-client interval. Free space checks use the shortest interval among clients sharing each filesystem. Independent filesystems keep separate deadlines. Scans run immediately at startup; configuration changes and client reconnections can wake processing early. Each loop runs sequentially and skips missed ticks; slow operations and error backoff can delay scans. Fresh safety checks and manual actions may run between scans.
 
-Exactly one host-owned `FreeSpaceManager` reads the client inventories and allocates space per shared filesystem. Clients and paths on the same storage share one budget and the largest enabled reserve. Remaining active unmanaged downloads consume that budget too. Managed downloads are evaluated globally oldest first by added date, reserving each torrent's remaining bytes once, and only downloads that do not fit are paused. User-paused torrents remain paused.
+Exactly one host-owned `FreeSpaceManager` reads the client inventories and allocates space per shared filesystem. Clients and paths on the same storage share one budget and the largest enabled reserve. Remaining active unmanaged downloads consume that budget too. Managed downloads are evaluated globally oldest first by added date, reserving each torrent's remaining bytes once, and only downloads that do not fit are paused.
 
-Unavailable enabled paths pause affected managed downloads and withhold resumes; healthy independent storage continues. If an enabled client’s torrent inventory is unavailable, all resumes are withheld because its download locations are unknown. Unresolved active download paths also withhold resumes across monitored storage. Unmatched paths are logged and left alone. Disabling/removing a monitor does not automatically resume torrents paused by it. Changes apply on the next processing cycle.
+Unavailable enabled paths pause affected managed downloads and withhold resumes; healthy independent storage continues. Unavailable clients do not count toward committed downloads and are re-evaluated after reconnecting. The configured reserve stays in effect. Unresolved active download paths on reachable clients still withhold resumes. An enabled monitor can resume suitable manually paused incomplete torrents; use the ignored tag to keep an individual torrent paused. Disabling or removing a monitor stops its automatic pauses and resumes. Previously submitted actions still reconcile against fresh client observations, including downloads that complete between scans; disabling monitoring does not submit a new resume. Changes apply on the next processing cycle.
 
 #### Migration to 6.20.3
 
@@ -262,14 +265,10 @@ NoInternetSleepTimer = 15
 **Type:** Integer (seconds)
 **Default:** `15`
 
-How long to wait when internet connection is lost before checking again.
-
-**Process:**
-
-1. Torrentarr pings `PingURLS` to check connectivity
-2. If all pings fail, internet is considered down
-3. Torrentarr sleeps for `NoInternetSleepTimer` seconds
-4. Checks again
+How long normal processing waits before retrying a failed connectivity check.
+A reachable qBittorrent API can satisfy the gate; otherwise Torrentarr probes
+`PingURLS`. Failed probes do not prove an internet outage. Search-only Arr
+workers are not delayed by this gate.
 
 **Recommendation:** `15` for quick recovery, `60` for slower connections.
 
@@ -448,7 +447,9 @@ PingURLS = ["one.one.one.one", "dns.google.com"]
 **Type:** Array of strings
 **Default:** `["one.one.one.one", "dns.google.com"]`
 
-Hostnames to ping for internet connectivity checks.
+Hosts to probe for the connectivity gate used by normal processing.
+Search-only Arr workers use their configured Arr and search dependencies directly:
+an unreachable probe target does not stop local catalog polling or searches.
 
 **Requirements:**
 
@@ -521,7 +522,7 @@ When `true`:
 - Torrentarr checks for updates on schedule (see `AutoUpdateCron`)
 - Downloads and installs latest version
 - Restarts automatically
-- Logs update in `Main.log`
+- Logs update in `torrentarr-YYYYMMDD.log`
 
 **Supported installation methods:**
 

@@ -37,6 +37,34 @@ public class SearchYearCursorTests
         cursor.CurrentYear("Radarr", cfg, years).Should().Be(2010);
     }
 
+    [Theory]
+    [InlineData("reverse", 2020)]
+    [InlineData("endpoint", 2010)]
+    [InlineData("toggle", 2010)]
+    [InlineData("credentials", 2015)]
+    [InlineData("unrelated-delay", 2015)]
+    public void CursorRestartsOnlyWhenSearchScopeChanges(string change, int expected)
+    {
+        var cursor = new SearchYearCursor();
+        var cfg = new ArrInstanceConfig { Type = "radarr", URI = "http://first.test", Search = new SearchConfig { SearchByYear = true } };
+        int[] years = [2010, 2015, 2020];
+        cursor.CurrentYear("Arr", cfg, years).Should().Be(2010);
+        cursor.Advance("Arr").Should().BeTrue();
+        switch (change)
+        {
+            case "reverse": cfg.Search.SearchInReverse = true; break;
+            case "endpoint": cfg.URI = "http://second.test"; break;
+            case "toggle":
+                cfg.Search.SearchByYear = false;
+                cursor.ObserveScope("Arr", cfg);
+                cfg.Search.SearchByYear = true;
+                break;
+            case "credentials": cfg.APIKey = "rotated"; break;
+            case "unrelated-delay": cfg.Search.SearchRequestsEvery = 86400; break;
+        }
+        cursor.CurrentYear("Arr", cfg, years).Should().Be(expected);
+    }
+
     [Fact]
     public void OrderYears_SearchInReverse_IsDescending()
     {

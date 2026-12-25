@@ -1,5 +1,7 @@
 # Frequently Asked Questions
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](troubleshooting/debug-logging.md).
+
 ## General Questions
 
 ### What is Torrentarr?
@@ -317,8 +319,7 @@ See the [Development Guide](development/index.md) for:
 
 ### Where can I request features?
 
-- [GitHub Issues](https://github.com/Feramance/Torrentarr/issues) for bugs
-- [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions) for feature ideas
+- [GitHub Issues](https://github.com/Feramance/Torrentarr/issues) for bugs and feature ideas
 
 ### How do I backup my Torrentarr configuration?
 
@@ -330,7 +331,7 @@ Backup these files/folders:
 ~/config/torrentarr.db        # Database
 
 # Optional
-~/config/logs/            # Log files (if needed)
+$LOG_DIR                 # Resolved data directory/logs (if needed)
 ```
 
 **Docker backup:**
@@ -479,7 +480,7 @@ Yes, extensive search customization:
 [Radarr-Movies.Search]
 SearchMissing = true              # Auto-search missing
 SearchByYear = true               # Order by release year
-SearchInReverse = false           # Newest first
+SearchInReverse = true            # Newest first
 SearchLimit = 10                  # Max concurrent
 SearchRequestsEvery = 300         # Check every 5 min
 DoUpgradeSearch = true            # Search for upgrades
@@ -711,7 +712,7 @@ sudo systemctl start torrentarr         # Systemd
 # View logs
 docker logs -f torrentarr               # Docker
 journalctl -u torrentarr -f             # Systemd
-tail -f ~/config/logs/Main.log      # Native
+tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log      # Native
 
 # Access WebUI
 http://localhost:6969/ui
@@ -737,7 +738,7 @@ Category = "radarr-movies"
 
 - **Config**: `~/config/config.toml` or `/config/config.toml`
 - **Database**: `~/config/torrentarr.db` or `/config/torrentarr.db`
-- **Logs**: `~/config/logs/` or `/config/logs/`
+- **Logs**: the resolved configuration data directory’s `logs/` subdirectory (normally `/config/logs/` in Docker)
 - **WebUI**: `http://localhost:6969/ui`
 
 ---
@@ -776,7 +777,6 @@ Category = "radarr-movies"
 
 ## Need More Help?
 
-- 💬 **Community Support**: [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions)
 - 🐛 **Bug Reports**: [GitHub Issues](https://github.com/Feramance/Torrentarr/issues)
 - 📚 **Documentation**: You're reading it!
 - 🚀 **Quick Start**: [5-minute setup guide](getting-started/quickstart.md)

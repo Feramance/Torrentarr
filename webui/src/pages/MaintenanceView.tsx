@@ -4,12 +4,20 @@ import type { MaintenanceSection } from "../config/settingsSections";
 import { BreakdownBar } from "../components/Statistics";
 import { CopyButton } from "../components/CopyButton";
 import { requestNavigateTab } from "../utils/navigateTab";
-import { useCallback, useEffect, useRef, useState, type JSX } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type JSX,
+} from "react";
 import equal from "fast-deep-equal";
 import { get, set } from "lodash-es";
 import {
   ConfigApiError,
   applyMaintenance,
+  cancelMaintenanceRun,
   getConfig,
   getConfigSchema,
   updateConfig,
@@ -38,6 +46,7 @@ import { useInterval } from "../hooks/useInterval";
 import { FieldGroup } from "./config/configFieldComponents";
 import { SettingsCardStatus } from "./config/ConfigOverviewCard";
 import { configureConfigFields, getClientFields } from "./config/configFields";
+import { maintenanceSharedGroups } from "./config/configGroups";
 import {
   buildSectionChanges,
   focusFirstValidationError,
@@ -359,7 +368,11 @@ export function MaintenanceView({
   const selectedHistory = history.filter((run) =>
     run.clientInstanceIds.includes(clientId),
   );
-  const running = status?.running || false;
+  const currentRuns =
+    status?.currentRuns ?? (status?.currentRun ? [status.currentRun] : []);
+  const clientRunning = currentRuns.some((run) =>
+    run.clientInstanceIds.includes(clientId),
+  );
   const ready =
     !!plan &&
     !expired &&
@@ -398,7 +411,9 @@ export function MaintenanceView({
             <>
               <button
                 className="btn primary"
-                disabled={!loaded || !clientId || !dirty || busy || running}
+                disabled={
+                  !loaded || !clientId || !dirty || busy || clientRunning
+                }
                 onClick={() => void save()}
               >
                 Save
@@ -447,7 +462,7 @@ export function MaintenanceView({
           <p role="status">
             {application.error ??
               (application.state === "pending"
-                ? "Configuration saved; waiting for active operations to finish"
+                ? "Configuration saved; synchronising configuration with workers"
                 : "Configuration could not be applied completely")}
             {Object.entries(application.components ?? {})
               .filter(([, component]) => component.error)
@@ -484,30 +499,11 @@ export function MaintenanceView({
                   saved schedule, including after restart. Saving enables future
                   scheduled runs and never executes a tool immediately.
                 </p>
-                {renderFields(
-                  shared.filter((field) =>
-                    ["Enabled", "Scope", "PathMappings"].includes(
-                      field.path?.[1] ?? "",
-                    ),
-                  ),
-                  "Shared configuration",
-                )}
-                {renderFields(
-                  shared.filter((field) => field.path?.[1] === "RecycleBin"),
-                  "Recycle bin",
-                )}
-                {renderFields(
-                  shared.filter(
-                    (field) =>
-                      ![
-                        "Enabled",
-                        "Scope",
-                        "PathMappings",
-                        "RecycleBin",
-                      ].includes(field.path?.[1] ?? ""),
-                  ),
-                  "Advanced",
-                )}
+                {maintenanceSharedGroups(shared).map((group) => (
+                  <Fragment key={group.title}>
+                    {renderFields(group.fields, group.title)}
+                  </Fragment>
+                ))}
               </div>
             )}
             {maintenanceCategories
@@ -571,10 +567,7 @@ export function MaintenanceView({
                             result.operation === tool.operation,
                         );
                       const latest = selectedHistory.find(includesTool);
-                      const toolRunning =
-                        running &&
-                        status?.currentRun &&
-                        includesTool(status.currentRun);
+                      const toolRunning = currentRuns.some(includesTool);
                       return (
                         <section
                           className="config-section manage-tool"
@@ -661,7 +654,7 @@ export function MaintenanceView({
                                 disabled={
                                   dirty ||
                                   busy ||
-                                  running ||
+                                  toolRunning ||
                                   !operationStatus?.enabled
                                 }
                                 onClick={() => preview(tool.operation)}
@@ -673,7 +666,7 @@ export function MaintenanceView({
                                   "automatic" && (
                                   <button
                                     className="btn"
-                                    disabled={dirty || busy || running}
+                                    disabled={dirty || busy || toolRunning}
                                     onClick={() =>
                                       void act(async () => {
                                         const result =
@@ -700,23 +693,23 @@ export function MaintenanceView({
               ))}
           </>
         )}
-        {running && (
-          <p role="status">
-            Run in progress: {status?.currentRun?.applied ?? 0} applied,{" "}
-            {status?.currentRun?.failed ?? 0} failed. An action already sent may
-            finish after cancellation.{" "}
+        {currentRuns.map((run) => (
+          <p role="status" key={run.runId}>
+            Run in progress ({run.clientInstanceIds.join(", ")}): {run.applied}{" "}
+            applied, {run.failed} failed. An action already sent may finish
+            after cancellation.{" "}
             <button
               className="btn"
               onClick={() =>
-                void act(async () => {
-                  await maintenanceCommand("cancel");
-                })
+                void cancelMaintenanceRun(run.runId)
+                  .then(refresh)
+                  .catch((e) => setError(String(e)))
               }
             >
               Cancel run
             </button>
           </p>
-        )}
+        ))}
         {previewSection === section && (
           <section className="config-section">
             <h2 className="config-section__heading">
@@ -839,7 +832,7 @@ export function MaintenanceView({
               )}
               <button
                 className="btn primary"
-                disabled={!ready || busy || running}
+                disabled={!ready || busy || clientRunning}
                 onClick={() =>
                   void act(async () => {
                     const reviewed = plan!;

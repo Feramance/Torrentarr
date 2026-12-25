@@ -6,6 +6,8 @@ Tools are grouped under **Recovery**, **Organization**, and **Storage**. Tool se
 
 Save settings before checking a tool. Saving does not run it. **Manual** applies a reviewed preview once. **Automatic** runs on the saved schedule and stays enabled after restart; no restart is required. Saving Automatic enables future scheduled runs and never executes a tool immediately. The schedule is shown beside Automatic, in UTC; blank inherits the shared client schedule. Manual hides the schedule without discarding it. Schedules use UTC; displayed times use your browser timezone.
 
+Scheduled maintenance evaluates the current UTC minute only. It does not replay schedules missed while Torrentarr was offline. Up to two clients can run scheduled maintenance independently at once. The running Host gives priority to the client least recently admitted. A due client already running or over that limit is recorded as skipped in **Recent Runs**, not queued for replay. Conflicting file changes still use the same ownership checks and may be skipped and reported as a partial run; no conflicting file action is queued.
+
 ```toml
 [TorrentClient.seedbox]
 Type = 'qbittorrent'
@@ -50,11 +52,17 @@ See [workflow and safety](../features/torrent-maintenance.md), [all controls](ma
 
 ## Recycling and native deletion
 
-`Maintenance.RecycleBin.Enabled` is opt-in and defaults to `false`. Existing explicit values are preserved. When false, automatic torrent removal and maintenance cleanup send the authorized deletion to the torrent client, including content deletion when requested. No local path mappings or global ownership inventory are required for native deletion. The client controls content handling; Torrentarr does not protect shared files across clients on this path.
+`Maintenance.RecycleBin.Enabled` is opt-in and defaults to `false`. Existing explicit values are preserved. When false, automatic torrent removal and maintenance cleanup send the authorized deletion to the torrent client, including content deletion when requested. Ordinary native deletion does not require local path mappings or a global ownership inventory; the client controls content handling. Registration-loss cleanup and removal before import confirmation still require their separate path and ownership checks.
 
-When true, cleanup moves eligible files to recycling and retains ownership, shared-file and rollback checks. A recycling failure never falls back to permanent deletion. Maintenance previews label permanent deletion separately, and configuration changes require a new preview. Orphan-file cleanup follows the same recycling setting: it recycles when enabled and permanently deletes individual orphan files when disabled. Both orphan modes require complete global ownership inspection, explicit local path mappings, and configured scan roots. Files of every extension are eligible, including orphaned `.parts` files. Active qBittorrent `.!qB` files and hash-associated `.parts` files are protected. Empty folders and subfolders are removed after eligible contents are cleaned up; scan/mapping roots, protected paths and nonempty folders remain intact. Recycle retention requires an enabled recycle bin.
+When Torrentarr cannot verify storage ownership for cleanup that requires it, the Issues page groups mapping problems by client and points to the required client and Torrentarr paths. It rechecks active holds automatically. Even if both paths use the same name, configure the mapping explicitly and verify that the intended storage is mounted inside Torrentarr.
+
+The separate registration-cleanup operation removes only the torrent record. It requires verified mapped paths so Torrentarr can reserve the retained payload against later orphan cleanup. If the payload cannot be reserved, the record stays in the client. A failed recycle operation does not silently switch to this record-only operation.
+
+When true, cleanup moves eligible files to recycling and retains ownership, shared-file and rollback checks. A recycling failure never falls back to permanent deletion. Maintenance previews label permanent deletion separately, and configuration changes require a new preview. Orphan-file cleanup follows the same recycling setting: it recycles when enabled and permanently deletes individual orphan files when disabled. Both orphan modes require complete global ownership inspection, explicit local path mappings, and scan roots that exactly match a mapping's Torrentarr path. Files of every extension are eligible, including orphaned `.parts` files. Active qBittorrent `.!qB` files and hash-associated `.parts` files are protected. Torrent recycling leaves empty source folders in place. The orphan scan can remove reviewed empty folders and subfolders after eligible contents are cleaned up; scan/mapping roots, protected paths and nonempty folders remain intact. Recycle retention requires an enabled recycle bin.
 
 Issue details show the affected subject's evidence and next action. HTTP request summaries include method, route template, status, duration and request ID: successful requests are DEBUG, 4xx WARNING and 5xx ERROR. Caller cancellations are recorded at DEBUG with status 499; unavailable upstream services return 503 and upstream timeouts return 504. URLs, credentials and tracker passkeys are redacted from diagnostic evidence.
+
+Protected single-file recycling that removes the torrent record first requires the recycle destination to be on the same mount as the source. If the mounts differ, Torrentarr defers without removing the torrent record or moving the payload; it does not fall back to staging the payload first. On the supported path, Torrentarr checks all mapped clients again before moving the payload. This is a snapshot, not an atomic lock across clients and storage. Avoid adding or remapping torrents that share the payload while recycling runs. If an external client adds an owner after the final inventory, the payload may already have moved to recycling; inspect its ownership and restore it from the recycle bin before resuming the affected torrent.
 
 Rechecks deferred by an active recovery claim or safety limit are recorded as skipped with a reason, rather than as client failures. Missing unselected or incomplete torrent files retain ownership protection without generating missing-file warnings. Successfully checked orphan prerequisites clear their old alerts even when another selected operation is blocked.
 
@@ -69,7 +77,7 @@ library-entry budget is under **Advanced**.
 Enable `Maintenance.Hardlinks.CountLinksInsideRoot` to distinguish a library link
 from copies linked only inside download or cross-seed folders. List local library
 and ignored roots explicitly. Each root must match a `Maintenance.PathMappings`
-local root. Configure the corresponding client path even when library files are
+local root exactly. Configure a separate mapping for a nested ignored folder, and include the corresponding client path even when library files are
 outside the torrent download mappings.
 
 ```toml
@@ -114,6 +122,14 @@ Complete coverage without a library link can propose the missing-hardlink tag.
 A verified library link can remove only a tag recorded as applied by Torrentarr,
 when `RemoveClearedTag` is enabled. Incomplete coverage preserves tags and shows
 the reason in maintenance diagnostics. This tool performs tag changes only.
+
+Before enabling automatic tagging, verify that each path mapping points to the
+same underlying files the torrent client sees. A valid path and identical file
+contents alone do not prove that the configured bind mount points to the right source.
+
+On macOS, orphan cleanup protects paths that differ from a torrent's mapped path only
+in case or Unicode spelling. Case-sensitive volumes can therefore retain a separate
+file with an ambiguous name rather than risk removing a torrent's file.
 
 ## Automatic tracker recovery
 

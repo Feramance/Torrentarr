@@ -10,6 +10,9 @@ internal sealed record SonarrSearchPlan(
 
 internal static class SonarrSearchScope
 {
+    internal const string FileMetadataUnavailable = "FileMetadataUnavailable";
+    private static bool UnverifiedInstalled(EpisodeFilesModel episode) => episode.HasFile && episode.Reason == FileMetadataUnavailable;
+
     internal static List<SearchCandidate> Candidates(IEnumerable<EpisodeFilesModel> episodes, SearchConfig config,
         DateTime now, bool upgradesOnly = false, ILogger? logger = null)
     {
@@ -27,6 +30,7 @@ internal static class SonarrSearchScope
                 continue;
             }
 
+            if (UnverifiedInstalled(episode)) continue;
             string? reason = null;
             if (config.DoUpgradeSearch)
             {
@@ -92,10 +96,13 @@ internal static class SonarrSearchScope
         var seasonPopulation = population.GroupBy(e => (e.ArrSeriesId, e.SeasonNumber)).ToDictionary(g => g.Key, g => g.ToList());
         var seasonNeeds = population.Where(e => needs.ContainsKey(e.ArrId)).GroupBy(e => (e.ArrSeriesId, e.SeasonNumber))
             .ToDictionary(g => g.Key, g => g.Select(e => needs[e.ArrId]).ToList());
+        var unverifiedSeries = inventory.Where(UnverifiedInstalled).Select(e => e.ArrSeriesId).ToHashSet();
+        var unverifiedSeasons = inventory.Where(UnverifiedInstalled).Select(e => (e.ArrSeriesId, e.SeasonNumber)).ToHashSet();
 
         foreach (var candidate in requested.DistinctBy(c => c.ArrId))
         {
             if (coveredIds.Contains(candidate.ArrId)) continue;
+            if (candidate.Reason != "Retry" && byId.TryGetValue(candidate.ArrId, out var saved) && UnverifiedInstalled(saved)) continue;
             if (candidate.SeasonNumber == 0 && (!candidate.SeriesId.HasValue || !specialsAllowed.Contains(candidate.SeriesId.Value))) continue;
             // A previous pass may already have covered this episode as part of a broader search.
             if (mode == "smart" && byId.ContainsKey(candidate.ArrId) && !needs.ContainsKey(candidate.ArrId)) continue;
@@ -104,7 +111,7 @@ internal static class SonarrSearchScope
             var total = 1;
             var eligible = 1;
             var knownMonitored = byId.TryGetValue(candidate.ArrId, out var known) && known.Monitored == true;
-            if (candidate.SeriesId is > 0 && mode == "series" && knownMonitored && populationIds.Contains(candidate.ArrId))
+            if (candidate.SeriesId is > 0 && mode == "series" && !unverifiedSeries.Contains(candidate.SeriesId.Value) && knownMonitored && populationIds.Contains(candidate.ArrId))
             {
                 command = "SeriesSearch";
                 covered = needs.Values.Where(c => c.SeriesId == candidate.SeriesId && populationIds.Contains(c.ArrId))
@@ -113,7 +120,7 @@ internal static class SonarrSearchScope
                 total = seriesPopulation.GetValueOrDefault(candidate.SeriesId.Value, []).Count;
             }
             else if (mode == "season" && candidate.SeriesId is > 0 && candidate.SeasonNumber.HasValue &&
-                (config.Unmonitored || candidate.SeasonNumber != 0) && knownMonitored && populationIds.Contains(candidate.ArrId))
+                !unverifiedSeasons.Contains((candidate.SeriesId.Value, candidate.SeasonNumber.Value)) && (config.Unmonitored || candidate.SeasonNumber != 0) && knownMonitored && populationIds.Contains(candidate.ArrId))
             {
                 command = "SeasonSearch";
                 var seasonKey = (candidate.SeriesId.Value, candidate.SeasonNumber.Value);
@@ -128,7 +135,7 @@ internal static class SonarrSearchScope
                 var allSeriesNeeds = seriesNeeds.GetValueOrDefault(candidate.SeriesId.Value, []);
                 total = seriesPopulation.GetValueOrDefault(candidate.SeriesId.Value, []).Count;
                 eligible = allSeriesNeeds.Count;
-                if (eligible >= 2 && eligible * 2 > total)
+                if (eligible >= 2 && eligible * 2 > total && !unverifiedSeries.Contains(candidate.SeriesId.Value))
                 {
                     command = "SeriesSearch";
                     covered = allSeriesNeeds;
@@ -139,7 +146,7 @@ internal static class SonarrSearchScope
                     var allSeasonNeeds = seasonNeeds.GetValueOrDefault(seasonKey, []);
                     total = seasonPopulation.GetValueOrDefault(seasonKey, []).Count;
                     eligible = allSeasonNeeds.Count;
-                    if (eligible >= 2 && eligible * 2 > total && (config.Unmonitored || candidate.SeasonNumber != 0))
+                    if (eligible >= 2 && eligible * 2 > total && !unverifiedSeasons.Contains(seasonKey) && (config.Unmonitored || candidate.SeasonNumber != 0))
                     {
                         command = "SeasonSearch";
                         covered = allSeasonNeeds;

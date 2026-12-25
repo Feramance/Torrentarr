@@ -11,10 +11,10 @@ public partial class LidarrClient : IArrActivityClient
     private readonly RestClient _client;
     private readonly string _apiKey;
 
-    public LidarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false)
+    public LidarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false, bool followRedirects = true)
     {
         _apiKey = apiKey;
-        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify));
+        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify, followRedirects: followRedirects));
     }
 
     /// <summary>
@@ -108,7 +108,10 @@ public partial class LidarrClient : IArrActivityClient
     /// <summary>
     /// Trigger album search
     /// </summary>
-    public async Task<bool> SearchAlbumAsync(List<int> albumIds, CancellationToken ct = default)
+    public async Task<bool> SearchAlbumAsync(List<int> albumIds, CancellationToken ct = default) =>
+        (await SubmitAlbumSearchAsync(albumIds, ct)).IsSuccessful;
+
+    internal Task<RestResponse> SubmitAlbumSearchAsync(List<int> albumIds, CancellationToken ct = default)
     {
         var request = new RestRequest("/api/v1/command", Method.Post);
         AddApiKeyHeader(request);
@@ -121,8 +124,7 @@ public partial class LidarrClient : IArrActivityClient
 
         request.AddJsonBody(command);
 
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
+        return ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
     }
 
     /// <summary>
@@ -149,8 +151,10 @@ public partial class LidarrClient : IArrActivityClient
     /// Update an artist's quality profile (§1.2 UseTempForMissing), preserving unmapped fields
     /// via a raw JSON round-trip.
     /// </summary>
-    public Task<bool> UpdateArtistQualityProfileAsync(int artistId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null) =>
-        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/artist/{artistId}", qualityProfileId, ct, expectedProfileId);
+    public Task<bool> UpdateArtistQualityProfileAsync(int artistId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null,
+        bool singleSubmission = false, string? expectedMedia = null) =>
+        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/artist/{artistId}", qualityProfileId, ct, expectedProfileId, singleSubmission || expectedMedia != null, matchesMedia: expectedMedia == null ? null : resource => resource.Value<int?>("id") == artistId
+            && resource.Value<string>("foreignArtistId") == expectedMedia);
 
     /// <summary>
     /// Get wanted/missing albums
@@ -353,18 +357,15 @@ public partial class LidarrClient : IArrActivityClient
     /// Get quality profiles
     /// </summary>
     public async Task<List<QualityProfile>> GetQualityProfilesAsync(CancellationToken ct = default)
+        => (await ReadQualityProfileInventoryAsync(ct)).Profiles;
+
+    internal async Task<ArrQualityProfileInventory> ReadQualityProfileInventoryAsync(CancellationToken ct)
     {
         var request = new RestRequest("/api/v1/qualityprofile", Method.Get);
         AddApiKeyHeader(request);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-
-        if (response.IsSuccessful && !string.IsNullOrEmpty(response.Content))
-        {
-            return JsonConvert.DeserializeObject<List<QualityProfile>>(response.Content) ?? new List<QualityProfile>();
-        }
-
-        return new List<QualityProfile>();
+        return ArrQualityProfileInventory.Read(response);
     }
 
     public async Task<List<TrackFile>> GetTrackFilesByAlbumAsync(int albumId, CancellationToken ct = default)
@@ -381,6 +382,18 @@ public partial class LidarrClient : IArrActivityClient
         }
 
         return new List<TrackFile>();
+    }
+
+    internal async Task<List<TrackFile>> ReadTrackFilesByArtistAsync(int artistId, CancellationToken ct)
+    {
+        var request = new RestRequest("/api/v1/trackfile", Method.Get);
+        AddApiKeyHeader(request);
+        request.AddQueryParameter("artistId", artistId.ToString());
+
+        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
+        ArrClientResponse.EnsureSuccess(response, "GET /api/v1/trackfile");
+        return JsonConvert.DeserializeObject<List<TrackFile>>(response.Content ?? "")
+            ?? throw new IOException("Lidarr did not return an artist file inventory.");
     }
 
     /// <summary>§6.7: Trigger a full library rescan (RescanArtist command)</summary>
@@ -461,6 +474,9 @@ public class LidarrAlbum
     [JsonProperty("artistId")]
     public int ArtistId { get; set; }
 
+    [JsonProperty("artist")]
+    public LidarrArtist? Artist { get; set; }
+
     [JsonProperty("monitored")]
     public bool Monitored { get; set; }
 
@@ -480,7 +496,7 @@ public class LidarrAlbum
 public class AlbumStatistics
 {
     [JsonProperty("trackFileCount")]
-    public int TrackFileCount { get; set; }
+    public int? TrackFileCount { get; set; }
 
     [JsonProperty("trackCount")]
     public int TrackCount { get; set; }
@@ -492,7 +508,7 @@ public class AlbumStatistics
     public long SizeOnDisk { get; set; }
 
     [JsonProperty("percentOfTracks")]
-    public double PercentOfTracks { get; set; }
+    public double? PercentOfTracks { get; set; }
 }
 
 public class WantedAlbumResponse
@@ -556,6 +572,9 @@ public class LidarrQueueItem
 
     [JsonProperty("outputPath")]
     public string? OutputPath { get; set; }
+
+    [JsonProperty("downloadClient")]
+    public string? DownloadClient { get; set; }
 }
 
 /// <summary>

@@ -32,6 +32,17 @@ public class ArrCatalogIdentityTests
     }
 
     [Fact]
+    public void ExactSectionTakesPrecedenceOverAnotherInstancesCategory()
+    {
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Radarr-B"] = new() { Category = "Radarr-A" };
+        config.ArrInstances["Radarr-A"] = new() { Category = "movies" };
+        ArrCatalogIdentity.QueryKeys(config, "Radarr-A").Should().BeEquivalentTo("Radarr-A", "movies");
+        ArrCatalogIdentity.QueryKeys(config, "Radarr-B").Should().Equal("Radarr-B");
+        ArrCatalogIdentity.QueryKeys(config, "movies").Should().BeEquivalentTo("Radarr-A", "movies");
+    }
+
+    [Fact]
     public void QueryKeys_FallsBackToSlugWhenUnknown()
     {
         var config = new TorrentarrConfig();

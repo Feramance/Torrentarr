@@ -8,6 +8,8 @@ Sonarr v3, v4, and v5 are supported. Torrentarr discovers each instance's API au
 
 The v5 integration handles multi-episode queue entries, updated queue-removal parameters, and episode-file inclusion. Existing configuration and database formats remain unchanged. Discovery failures stop the operation rather than guessing an API version.
 
+Sonarr v3 provides installed-file quality information but does not support custom formats. Missing and quality-based searches remain available; custom-format settings require a compatible Sonarr version. Torrentarr accepts supported older and newer file metadata responses, holding decisions that require evidence the server cannot provide. An HTTP 500 from Sonarr itself cannot be repaired by changing the client API format: check Sonarr's logs and use a Sonarr version compatible with its database. Avoid downgrading an instance with a database already written by a newer version.
+
 ---
 
 ## Quick Start
@@ -47,10 +49,11 @@ RssSyncTimer = 1
 RefreshDownloadsTimer = 1
 
 # Error messages to automatically blacklist
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing episode file(s)",
-  "Not a preferred word upgrade for existing episode file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:episode-quality",
+  "arr-rule:custom-format-upgrade",
+  "arr-rule:sample-indeterminate"
 ]
 ```
 
@@ -185,10 +188,11 @@ Tells Sonarr to update its download queue, ensuring it stays in sync with qBitto
 ### Arr Error Codes to Blacklist
 
 ```toml
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing episode file(s)",
-  "Not a preferred word upgrade for existing episode file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:episode-quality",
+  "arr-rule:custom-format-upgrade",
+  "arr-rule:sample-indeterminate"
 ]
 ```
 
@@ -201,10 +205,12 @@ When Sonarr encounters these error messages during import, Torrentarr will:
 
 **Common error codes to add:**
 
-- `"Not an upgrade for existing episode file(s)"` – Prevents re-downloading lower quality
-- `"Unable to determine if file is a sample"` – Blocks sample/fake files
-- `"Not a preferred word upgrade for existing episode file(s)"` – Enforces preferred words
+- `"arr-rule:episode-quality"` – Prevents re-downloading lower quality
+- `"arr-rule:sample-indeterminate"` – Blocks sample/fake files
+- `"arr-rule:custom-format-upgrade"` – Rejects imports that are not a custom-format upgrade
 - `"This file is a Proper and ReEncodes are not configured as preferred"` – Blocks re-encodes
+
+Select messages using the checkbox dropdown. See [Arr rejection rules](blocklist-rules.md) for rule IDs, supported wording, exact legacy matching and safety checks.
 
 **Disable error handling:**
 
@@ -237,7 +243,7 @@ SearchLimit = 5
 # Order searches by episode air year
 SearchByYear = true
 
-# Reverse search order (true = oldest first, false = newest first)
+# Search year order (false = oldest first, true = newest first)
 SearchInReverse = false
 
 # Delay between searches in seconds
@@ -430,7 +436,7 @@ ApprovedOnly = true
 ```
 
 !!! warning "Overseerr vs. Ombi"
-    If both `SearchOverseerrRequests` and `SearchOmbiRequests` are enabled, **Ombi will be ignored**. Choose one or the other.
+    When both `SearchOverseerrRequests` and `SearchOmbiRequests` are enabled, Torrentarr combines the verified requests from both providers.
 
 ---
 
@@ -567,9 +573,10 @@ ReSearch = true
 ImportMode = "Auto"
 RssSyncTimer = 1
 RefreshDownloadsTimer = 1
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing episode file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:episode-quality",
+  "arr-rule:sample-indeterminate"
 ]
 
 [Sonarr-TV.EntrySearch]
@@ -637,7 +644,8 @@ ReSearch = true
 ImportMode = "Copy"  # Copy to preserve seeding for anime trackers
 RssSyncTimer = 1
 RefreshDownloadsTimer = 1
-ArrErrorCodesToBlocklist = ["Not an upgrade for existing episode file(s)"]
+ArrBlocklistSelectionsVersion = 1
+ArrErrorCodesToBlocklist = ["arr-rule:episode-quality"]
 
 [Sonarr-Anime.EntrySearch]
 SearchMissing = true
@@ -689,7 +697,7 @@ RemoveTorrent = 4  # Remove only when both ratio AND time met
 2. ✅ Check `Managed = true` in config
 3. ✅ Ensure Sonarr's qBittorrent download client is tagging torrents
 4. ✅ Enable debug logging: `ConsoleLevel = "DEBUG"` in `[Settings]`
-5. ✅ Check category-specific log: `~/logs/Sonarr-TV.log`
+5. ✅ Check category-specific log: `logs/worker-Sonarr-TV-YYYYMMDD.log`
 
 ---
 

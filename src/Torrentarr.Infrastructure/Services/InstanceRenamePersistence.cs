@@ -13,7 +13,10 @@ namespace Torrentarr.Infrastructure.Services;
 
 public static class InstanceRenamePersistence
 {
-    internal sealed record StateMove(string Table, string Column, string Source, string Destination, List<long> Rows);
+    private const string OtherArrSearchPattern = OtherArrSearchReceipt.Prefix + "*";
+    private const string RadarrSearchSuffix = "|radarr-search";
+
+    internal sealed record StateMove(string Table, string Column, string Source, string Destination, List<long> Rows, string? ReceiptScope = null);
     internal sealed record DirectoryMove(string Source, string Destination);
     internal sealed record Journal(string OldDigest, string NewDigest, List<StateMove> State, List<DirectoryMove> Directories, string? DatabasePath = null);
     private static readonly (string Table, string Column)[] ArrStateColumns =
@@ -68,6 +71,10 @@ public static class InstanceRenamePersistence
             ? ConfigMutationGuard.EnterMutation(path) : ConfigMutationGuard.EnterPublication(path);
         Validate(current, updated, renames);
         if (renames == null || !renames.HasValues) { loader.SaveConfig(updated, path); publish?.Invoke(); return; }
+        // Persist pending client interruption evidence under the old identity before moving timer rows.
+        foreach (var rename in renames.Properties().Where(p => current.GetTorrentClient(p.Name) != null))
+            if (!await PendingAdditionalStallReset.FlushAsync(db, rename.Name, ct, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance, null))
+                throw new ConfigurationBusyException("A client stall interruption is awaiting reconciliation; retry the rename.");
         var connection = db.Database.GetDbConnection();
         var close = connection.State != ConnectionState.Open;
         if (close) await connection.OpenAsync(ct);
@@ -91,19 +98,90 @@ public static class InstanceRenamePersistence
                     state.Add(new(table, column, rename.Name, destination,
                         await RowsAsync(connection, transaction, table, column, rename.Name, ct)));
                 }
+                if (client == null)
+                {
+                    var originalArr = current.ArrInstances[rename.Name];
+                    var renamedArr = updated.ArrInstances[destination];
+                    if (!string.IsNullOrWhiteSpace(originalArr.URI)
+                        && string.Equals(originalArr.Type, renamedArr.Type, StringComparison.OrdinalIgnoreCase)
+                        && ArrActivityTracking.ServerKey(originalArr) == ArrActivityTracking.ServerKey(renamedArr))
+                    {
+                        if (await TableExistsAsync(connection, transaction, "torrentarr_arr_samples", ct))
+                        {
+                            if ((await RowsAsync(connection, transaction, "torrentarr_arr_samples", "Instance", destination, ct)).Count != 0)
+                                throw new ArgumentException("Activity history already exists for the renamed integration.");
+                            state.Add(new("torrentarr_arr_samples", "Instance", rename.Name, destination,
+                                await RowsAsync(connection, transaction, "torrentarr_arr_samples", "Instance", rename.Name, ct)));
+                        }
+                        if (await TableExistsAsync(connection, transaction, "torrentarr_worker_history", ct))
+                            state.Add(new("torrentarr_worker_history", "ReconciliationInstance", rename.Name, destination,
+                                await HistoryReconciliationRowsAsync(connection, transaction, rename.Name, ArrActivityTracking.ServerKey(originalArr), originalArr.Type, ct)));
+                    }
+                }
                 if (client == null && await TableExistsAsync(connection, transaction, "torrentarr_maintenance_state", ct))
                 {
                     if ((await StateRowsAsync(connection, transaction, destination, ct, "search-rest:")).Count > 0)
                         throw new ArgumentException("Search rest state already exists for the renamed integration.");
                     state.Add(new("torrentarr_maintenance_state", "Key", rename.Name, destination,
                         await StateRowsAsync(connection, transaction, rename.Name, ct, "search-rest:")));
+                    if ((await StateRowsAsync(connection, transaction, destination, ct, RequestProviderEvidence.Kind)).Count > 0)
+                        throw new ArgumentException("Request evidence already exists for the renamed integration.");
+                    state.Add(new("torrentarr_maintenance_state", "Key", rename.Name, destination,
+                        await StateRowsAsync(connection, transaction, rename.Name, ct, RequestProviderEvidence.Kind)));
                     state.Add(new("torrentarr_maintenance_state", "ImportPlanInstance", rename.Name, destination,
-                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "|import-plan", "$.Instance", ct)));
+                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "*|import-plan", "$.Instance", ct)));
                     state.Add(new("torrentarr_maintenance_state", "StalledQueueInstance", rename.Name, destination,
-                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "|stalled-queue", "$.Arr", ct)));
+                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, "*|stalled-queue*", "$.Arr", ct)));
+                    // The receipt key binds the original endpoint; only its section owner changes.
+                    state.Add(new("torrentarr_maintenance_state", "OtherArrSearchInstance", rename.Name, destination,
+                        await ReceiptInstanceRowsAsync(connection, transaction, rename.Name, OtherArrSearchPattern, "$.Instance", ct, acceptedOnly: true)));
+                    var sourceArr = current.ArrInstances[rename.Name];
+                    var destinationArr = updated.ArrInstances[destination];
+                    if (sourceArr.Type.Equals(destinationArr.Type, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(sourceArr.URI)
+                        && RadarrSearchReceipt.CanonicalEndpoint(sourceArr.URI) == RadarrSearchReceipt.CanonicalEndpoint(destinationArr.URI))
+                    {
+                        foreach (var command in OtherArrSearchReceipt.CommandsForType(sourceArr.Type))
+                        {
+                            var scope = $"{OtherArrSearchReceipt.Prefix}{OtherArrSearchReceipt.EndpointHash(sourceArr)}|{command}|";
+                            state.Add(new("torrentarr_maintenance_state", "OtherArrPredispatchInstance", rename.Name, destination,
+                                await PredispatchOtherArrRowsAsync(connection, transaction, rename.Name, scope, ct), scope));
+                        }
+                    }
+                    if (sourceArr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
+                        && destinationArr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(sourceArr.URI))
+                    {
+                        var endpoint = RadarrSearchReceipt.CanonicalEndpoint(sourceArr.URI);
+                        if (endpoint == RadarrSearchReceipt.CanonicalEndpoint(destinationArr.URI))
+                        {
+                            var endpointHash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(endpoint)));
+                            var scope = $"V2-{endpointHash}:";
+                            state.Add(new("torrentarr_maintenance_state", "Key", rename.Name, destination,
+                                await StateRowsAsync(connection, transaction, rename.Name, ct, receiptScope: scope), scope));
+                        }
+                    }
                 }
                 if (client != null)
                 {
+                    var renamedClient = updated.GetTorrentClient(destination)!;
+                    var sameEndpoint = client.Host == renamedClient.Host && client.Port == renamedClient.Port && client.Type == renamedClient.Type;
+                    if (sameEndpoint && await TableExistsAsync(connection, transaction, "torrentarr_transfer_samples", ct))
+                    {
+                        if ((await RowsAsync(connection, transaction, "torrentarr_transfer_samples", "ClientInstance", destination, ct)).Count != 0)
+                            throw new ArgumentException("Transfer history already exists for the renamed client.");
+                        state.Add(new("torrentarr_transfer_samples", "ClientInstance", rename.Name, destination,
+                            await RowsAsync(connection, transaction, "torrentarr_transfer_samples", "ClientInstance", rename.Name, ct)));
+                    }
+                    if (await TableExistsAsync(connection, transaction, "torrentarr_timers", ct))
+                    {
+                        var sourceKey = rename.Name.ToUpperInvariant();
+                        var destinationKey = destination.ToUpperInvariant();
+                        if ((await RowsAsync(connection, transaction, "torrentarr_timers", "Client", destinationKey, ct)).Count != 0)
+                            throw new ArgumentException("Timer state already exists for the renamed client.");
+                        // Timers are evidence from the original endpoint, not merely the section name.
+                        if (sameEndpoint)
+                            state.Add(new("torrentarr_timers", "Client", sourceKey, destinationKey,
+                                await RowsAsync(connection, transaction, "torrentarr_timers", "Client", sourceKey, ct)));
+                    }
                     if (await TableExistsAsync(connection, transaction, "torrentarr_maintenance_state", ct))
                     {
                         if ((await StateRowsAsync(connection, transaction, destination, ct)).Count > 0)
@@ -219,6 +297,22 @@ public static class InstanceRenamePersistence
         return Convert.ToInt64(await command.ExecuteScalarAsync(ct)) != 0;
     }
 
+    private static async Task<List<long>> HistoryReconciliationRowsAsync(DbConnection connection, DbTransaction transaction,
+        string instance, string server, string arrType, CancellationToken ct)
+    {
+        await using var command = connection.CreateCommand(); command.Transaction = transaction;
+        command.CommandText = """
+            SELECT rowid FROM torrentarr_worker_history
+            WHERE COALESCE(ReconciliationInstance, Instance) = $instance COLLATE NOCASE
+              AND Server = $server AND ArrType = $arrType AND Outcome = 'submitted' AND CommandId IS NOT NULL
+            """;
+        Add(command, "$instance", instance); Add(command, "$server", server); Add(command, "$arrType", arrType);
+        var rows = new List<long>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) rows.Add(reader.GetInt64(0));
+        return rows;
+    }
+
     private static async Task<List<long>> RowsAsync(DbConnection connection, DbTransaction transaction,
         string table, string column, string instance, CancellationToken ct)
     {
@@ -231,11 +325,15 @@ public static class InstanceRenamePersistence
         return rows;
     }
 
-    private static async Task<List<long>> StateRowsAsync(DbConnection connection, DbTransaction transaction, string client, CancellationToken ct, string? kind = null)
+    private static async Task<List<long>> StateRowsAsync(DbConnection connection, DbTransaction transaction, string client, CancellationToken ct, string? kind = null, string? receiptScope = null)
     {
         await using var command = connection.CreateCommand(); command.Transaction = transaction;
-        command.CommandText = "SELECT rowid FROM torrentarr_maintenance_state WHERE substr(Key,1,length($prefix))=$prefix";
-        Add(command, "$prefix", client.ToUpperInvariant() + "|" + (kind == null ? "" : "|" + kind));
+        command.CommandText = """
+            SELECT rowid FROM torrentarr_maintenance_state WHERE substr(Key,1,length($prefix))=$prefix
+                AND ($suffix IS NULL OR substr(Key,-length($suffix))=$suffix)
+            """;
+        Add(command, "$prefix", client.ToUpperInvariant() + "|" + (receiptScope ?? (kind == null ? "" : "|" + kind)));
+        Add(command, "$suffix", receiptScope != null ? RadarrSearchSuffix : (object)DBNull.Value);
         var rows = new List<long>();
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct)) rows.Add(reader.GetInt64(0));
@@ -243,14 +341,18 @@ public static class InstanceRenamePersistence
     }
 
     private static async Task<List<long>> ReceiptInstanceRowsAsync(DbConnection connection, DbTransaction transaction, string instance,
-        string suffix, string field, CancellationToken ct)
+        string pattern, string field, CancellationToken ct, bool acceptedOnly = false)
     {
         await using var command = connection.CreateCommand(); command.Transaction = transaction;
         command.CommandText = """
-            SELECT rowid FROM torrentarr_maintenance_state WHERE substr(Key, -length($suffix)) = $suffix
-                AND CASE WHEN json_valid(Data) THEN json_extract(Data, $field) END = $instance COLLATE NOCASE
+            SELECT rowid FROM torrentarr_maintenance_state WHERE Key GLOB $pattern
+                AND CASE WHEN json_valid(Data) THEN
+                    json_extract(Data, $field) = $instance COLLATE NOCASE
+                    AND (NOT $acceptedOnly OR (json_type(Data, '$.AcceptedId') = 'integer' AND json_extract(Data, '$.AcceptedId') > 0))
+                END
             """;
-        Add(command, "$suffix", suffix);
+        Add(command, "$pattern", pattern);
+        Add(command, "$acceptedOnly", acceptedOnly);
         Add(command, "$field", field);
         Add(command, "$instance", instance);
         var rows = new List<long>();
@@ -259,23 +361,69 @@ public static class InstanceRenamePersistence
         return rows;
     }
 
+    private static async Task<List<long>> PredispatchOtherArrRowsAsync(DbConnection connection, DbTransaction transaction,
+        string instance, string scope, CancellationToken ct)
+    {
+        await using var command = connection.CreateCommand(); command.Transaction = transaction;
+        command.CommandText = "SELECT rowid, Key, Data FROM torrentarr_maintenance_state WHERE substr(Key,1,length($scope))=$scope";
+        Add(command, "$scope", scope);
+        var rows = new List<long>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            if (OtherArrSearchReceipt.IsPredispatchForInstance(reader.GetString(1), reader.GetString(2), instance, scope)) rows.Add(reader.GetInt64(0));
+        return rows;
+    }
+
     private static async Task ApplyStateAsync(DbConnection connection, DbTransaction transaction, Journal journal, CancellationToken ct)
     {
         foreach (var move in journal.State)
         {
-            if (move.Table == "torrentarr_maintenance_state" && move.Column is "ImportPlanInstance" or "StalledQueueInstance")
+            if (move.Table == "torrentarr_maintenance_state" && move.Column == "OtherArrPredispatchInstance")
             {
-                var (suffix, field) = move.Column == "ImportPlanInstance" ? ("|import-plan", "$.Instance") : ("|stalled-queue", "$.Arr");
+                foreach (var row in move.Rows)
+                {
+                    await using var read = connection.CreateCommand(); read.Transaction = transaction;
+                    read.CommandText = "SELECT Key, Data FROM torrentarr_maintenance_state WHERE rowid=$row";
+                    Add(read, "$row", row);
+                    string key; string data;
+                    await using (var reader = await read.ExecuteReaderAsync(ct))
+                    {
+                        if (!await reader.ReadAsync(ct)) throw new InvalidOperationException("Saved Arr search disappeared during rename recovery.");
+                        key = reader.GetString(0); data = reader.GetString(1);
+                    }
+                    if (move.ReceiptScope == null || (!OtherArrSearchReceipt.IsPredispatchForInstance(key, data, move.Source, move.ReceiptScope)
+                        && !OtherArrSearchReceipt.IsPredispatchForInstance(key, data, move.Destination, move.ReceiptScope)))
+                        throw new InvalidOperationException("Saved Arr predispatch proof changed during rename recovery.");
+                    await using var update = connection.CreateCommand(); update.Transaction = transaction;
+                    update.CommandText = "UPDATE torrentarr_maintenance_state SET Data=json_set(Data, '$.Instance', $destination) WHERE rowid=$row AND Key=$key AND Data=$data";
+                    Add(update, "$destination", move.Destination); Add(update, "$row", row); Add(update, "$key", key); Add(update, "$data", data);
+                    if (await update.ExecuteNonQueryAsync(ct) != 1)
+                        throw new InvalidOperationException("Saved Arr predispatch proof changed during rename recovery.");
+                }
+                continue;
+            }
+            if (move.Table == "torrentarr_maintenance_state" && move.Column is "ImportPlanInstance" or "StalledQueueInstance" or "OtherArrSearchInstance")
+            {
+                var (pattern, field, acceptedOnly) = move.Column switch
+                {
+                    "ImportPlanInstance" => ("*|import-plan", "$.Instance", false),
+                    "StalledQueueInstance" => ("*|stalled-queue*", "$.Arr", false),
+                    _ => (OtherArrSearchPattern, "$.Instance", true)
+                };
                 foreach (var row in move.Rows)
                 {
                     await using var command = connection.CreateCommand(); command.Transaction = transaction;
                     command.CommandText = """
                         UPDATE torrentarr_maintenance_state SET Data=json_set(Data, $field, $destination)
-                        WHERE rowid=$row AND substr(Key, -length($suffix)) = $suffix
-                            AND json_extract(Data, $field) COLLATE NOCASE IN ($source, $destination)
+                        WHERE rowid=$row AND Key GLOB $pattern
+                            AND CASE WHEN json_valid(Data) THEN
+                                json_extract(Data, $field) COLLATE NOCASE IN ($source, $destination)
+                                AND (NOT $acceptedOnly OR (json_type(Data, '$.AcceptedId') = 'integer' AND json_extract(Data, '$.AcceptedId') > 0))
+                            END
                         """;
                     Add(command, "$source", move.Source); Add(command, "$destination", move.Destination);
-                    Add(command, "$suffix", suffix); Add(command, "$field", field); Add(command, "$row", row);
+                    Add(command, "$pattern", pattern); Add(command, "$acceptedOnly", acceptedOnly);
+                    Add(command, "$field", field); Add(command, "$row", row);
                     if (await command.ExecuteNonQueryAsync(ct) != 1)
                         throw new InvalidOperationException("Saved Arr action owner changed during rename recovery.");
                 }
@@ -294,16 +442,18 @@ public static class InstanceRenamePersistence
                         if (!await reader.ReadAsync(ct)) throw new InvalidOperationException("Automation state disappeared during rename.");
                         key = reader.GetString(0); json = reader.GetString(1);
                     }
-                    var oldPrefix = move.Source.ToUpperInvariant() + "|";
-                    var newPrefix = move.Destination.ToUpperInvariant() + "|";
+                    var oldPrefix = move.Source.ToUpperInvariant() + "|" + move.ReceiptScope;
+                    var newPrefix = move.Destination.ToUpperInvariant() + "|" + move.ReceiptScope;
+                    if (move.ReceiptScope != null && !key.EndsWith(RadarrSearchSuffix, StringComparison.Ordinal))
+                        throw new InvalidOperationException("Saved Radarr search changed during rename recovery.");
                     if (key.StartsWith(newPrefix, StringComparison.Ordinal)) continue;
                     if (!key.StartsWith(oldPrefix, StringComparison.Ordinal)) throw new InvalidOperationException("Automation owner changed during rename.");
                     var newKey = newPrefix + key[oldPrefix.Length..];
-                    if (JToken.Parse(json) is JObject data)
+                    if (move.ReceiptScope == null && JToken.Parse(json) is JObject data)
                     {
                         if (data.ContainsKey("ClientInstanceId")) data["ClientInstanceId"] = move.Destination;
                         foreach (var directory in journal.Directories)
-                            foreach (var field in new[] { "Source", "Destination" })
+                            foreach (var field in new[] { "Source", "Destination", "StorageRoot" })
                             {
                                 var path = data[field]?.Value<string>();
                                 if (path != null && StorageConfigMigration.Contains(directory.Source, path))
@@ -314,7 +464,7 @@ public static class InstanceRenamePersistence
                             newKey = RecycleLedger.Key(move.Destination, data["Destination"]!.Value<string>()!);
                             data["Key"] = newKey;
                         }
-                        if (key.EndsWith("|import-plan", StringComparison.Ordinal) || key.EndsWith("|stalled-queue", StringComparison.Ordinal))
+                        if (key.EndsWith("|import-plan", StringComparison.Ordinal) || (key.EndsWith("|stalled-queue", StringComparison.Ordinal) || key.Contains("|stalled-queue:", StringComparison.Ordinal)))
                             data["Client"] = move.Destination;
                         json = data.ToString(Newtonsoft.Json.Formatting.None);
                     }
@@ -325,9 +475,27 @@ public static class InstanceRenamePersistence
                 }
                 continue;
             }
+            if (move.Table == "torrentarr_worker_history" && move.Column == "ReconciliationInstance")
+            {
+                foreach (var row in move.Rows)
+                {
+                    await using var command = connection.CreateCommand(); command.Transaction = transaction;
+                    command.CommandText = """
+                        UPDATE torrentarr_worker_history SET ReconciliationInstance = $destination
+                        WHERE rowid = $row AND (COALESCE(ReconciliationInstance, Instance) = $source COLLATE NOCASE
+                            OR ReconciliationInstance = $destination COLLATE NOCASE)
+                        """;
+                    Add(command, "$source", move.Source); Add(command, "$destination", move.Destination); Add(command, "$row", row);
+                    if (await command.ExecuteNonQueryAsync(ct) != 1)
+                        throw new InvalidOperationException("Stored history changed during rename recovery.");
+                }
+                continue;
+            }
             if (!(ArrStateColumns.Contains((move.Table, move.Column))
                 || move.Column == "qbitinstance" && move.Table == "torrentlibrary"
-                || move.Column == "ClientInstance" && move.Table == "torrentarr_operational_issues"))
+                || move.Column == "Instance" && move.Table == "torrentarr_arr_samples"
+                || move.Column == "Client" && move.Table == "torrentarr_timers"
+                || move.Column == "ClientInstance" && move.Table is "torrentarr_operational_issues" or "torrentarr_transfer_samples"))
                 throw new InvalidOperationException("Invalid rename recovery table.");
             foreach (var row in move.Rows)
             {

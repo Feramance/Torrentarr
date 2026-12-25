@@ -38,6 +38,30 @@ public class SchemaParityTests
     }
 
     [Fact]
+    public void RepairHistoryMigrationPreservesExistingIssueAndIsIdempotent()
+    {
+        using var connection = new SqliteConnection("Data Source=:memory:");
+        connection.Open();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite(connection).Options);
+        db.Database.EnsureCreated();
+        db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_operational_repair_attempts");
+        var now = DateTime.UtcNow;
+        var issue = new Torrentarr.Infrastructure.Database.Models.OperationalIssue
+        { Code = "maintenance.preview.missing-file", FirstObserved = now, LastObserved = now };
+        db.OperationalIssues.Add(issue);
+        db.SaveChanges();
+
+        ManualSqliteMigrations.Apply(db);
+        db.OperationalRepairAttempts.Add(new() { IssueId = issue.Id, StartedAt = now, FinishedAt = now, Outcome = "blocked" });
+        db.SaveChanges();
+        ManualSqliteMigrations.Apply(db);
+
+        db.OperationalIssues.AsNoTracking().Single().Id.Should().Be(issue.Id);
+        db.OperationalRepairAttempts.AsNoTracking().Single().Outcome.Should().Be("blocked");
+    }
+
+    [Fact]
     public void SqliteModel_CreatesExpectedQBitrrCompatibleTables()
     {
         var connection = new SqliteConnection("Data Source=:memory:");
@@ -68,7 +92,7 @@ public class SchemaParityTests
         {
             "albumfilesmodel", "albumqueuemodel", "artistfilesmodel", "authorfilesmodel", "bookfilesmodel", "bookqueuemodel",
             "episodefilesmodel", "episodequeuemodel",
-            "filesqueued", "moviequeuemodel", "moviesfilesmodel", "searchactivity", "seriesfilesmodel", "torrentarr_arr_operations", "torrentarr_arr_samples", "torrentarr_issue_alert_events", "torrentarr_maintenance_state", "torrentarr_operational_issues", "torrentarr_retirement_upload", "torrentarr_search_decisions", "torrentarr_sonarr_search_retries", "torrentarr_transfer_samples", "torrentarr_worker_history", "torrentlibrary",
+            "filesqueued", "moviequeuemodel", "moviesfilesmodel", "searchactivity", "seriesfilesmodel", "torrentarr_arr_operations", "torrentarr_arr_samples", "torrentarr_issue_alert_events", "torrentarr_maintenance_state", "torrentarr_operational_issues", "torrentarr_operational_repair_attempts", "torrentarr_retirement_upload", "torrentarr_search_decisions", "torrentarr_sonarr_search_retries", "torrentarr_timers", "torrentarr_transfer_samples", "torrentarr_worker_history", "torrentlibrary",
             "trackfilesmodel"
         };
         tableNames.Should().Equal(expected);

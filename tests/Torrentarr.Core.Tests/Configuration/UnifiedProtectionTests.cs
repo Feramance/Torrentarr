@@ -13,19 +13,17 @@ public class UnifiedProtectionTests
     private static readonly DateTimeOffset Now = DateTimeOffset.UnixEpoch.AddDays(10);
 
     [Theory]
-    [InlineData("custom", "time")]
-    [InlineData("custom", "ratio")]
-    [InlineData("custom", "and")]
-    [InlineData("custom", "or")]
-    [InlineData("onlyencodes", "or")]
-    [InlineData("torrentleech-power", "or")]
-    public void EveryPolicyPreservesIncompleteDownloadsAtThreshold(string preset, string mode)
+    [InlineData("time")]
+    [InlineData("ratio")]
+    [InlineData("and")]
+    [InlineData("or")]
+    public void EveryCompletionModePreservesIncompleteDownloadsAtThreshold(string mode)
     {
         foreach (var progress in new[] { .1, .10001, .5, .99999 })
         {
             var torrent = new TorrentInfo { AddedOn = 1, Progress = progress, Ratio = 100, SeedingTime = 9999999 };
             var observation = new ProtectionObservation { AddedOn = 1, ClientSeedSeconds = 9999999, SeedSeconds = 9999999 };
-            var policy = new TrackerProtectionConfig { Policy = preset, CompletionMode = mode, AllowClientRatioClearance = true };
+            var policy = new TrackerProtectionConfig { CompletionMode = mode, AllowClientRatioClearance = true };
             TrackerProtectionEvaluator.Evaluate(torrent, policy, observation, Now, true).State.Should().Be("protected");
         }
     }
@@ -58,6 +56,30 @@ public class UnifiedProtectionTests
         var decision = TrackerProtectionEvaluator.Evaluate(torrent, policy, new() { AddedOn = 1 }, Now, true, maximumDownloadPercent: maximum);
         decision.State.Should().Be("unknown");
         decision.UnknownReason.Should().Be("invalid-protection-evidence");
+    }
+
+    [Fact]
+    public void NamedProtectionMigrationKeepsStricterExplicitRequirementsAndExistingCustomRules()
+    {
+        var table = TomlSerializer.Deserialize<TomlTable>("""
+            [qBit.CategorySeeding.Protection]
+            Policy = "onlyencodes"
+            MinimumSeedHours = 72.0
+            DownloadThresholdPercent = 5.0
+            [[Trackers]]
+            URI = "example.invalid"
+            Protection = { Policy = "custom", MinimumSeedHours = 44.0 }
+            """)!;
+        UnifiedProtectionMigration.Migrate(table, oldSchema: false).Should().BeTrue();
+        var migrated = (TomlTable)((TomlTable)((TomlTable)table["qBit"])["CategorySeeding"])["Protection"];
+        migrated["MinimumSeedHours"].Should().Be(72.0);
+        migrated["DownloadThresholdPercent"].Should().Be(5.0);
+        migrated["FulfillmentHours"].Should().Be(168.0);
+        migrated["RequireActiveSeedingDuringGrace"].Should().Be(true);
+        var custom = (TomlTable)((TomlTableArray)table["Trackers"])[0]["Protection"];
+        custom["MinimumSeedHours"].Should().Be(44.0);
+        custom.ContainsKey("RequireActiveSeedingDuringGrace").Should().BeFalse();
+        UnifiedProtectionMigration.Migrate(table, oldSchema: false).Should().BeFalse();
     }
 
     [Fact]
@@ -143,7 +165,7 @@ public class UnifiedProtectionTests
             [[Trackers]]
             HitAndRunMode = 'disabled'
             MinSeedingTimeDays = 1
-            Protection = { Policy = 'onlyencodes', MinimumSeedHours = 48.0, AdditionalSeedHours = 6.0 }
+            Protection = { CompletionMode = 'time', MinimumSeedHours = 48.0, AdditionalSeedHours = 6.0 }
             """)!;
         UnifiedProtectionMigration.Migrate(table);
         var policy = (TomlTable)((TomlTableArray)table["Trackers"])[0]["Protection"];

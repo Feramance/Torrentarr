@@ -348,12 +348,14 @@ Torrentarr's Arr views offer:
 |-----------|------|-------------|
 | `page` | `int` | Page number (0-indexed) |
 | `page_size` | `int` | Albums per page (default: 50) |
-| `q` | `string` | Search query (artist/album) |
+| `q` | `string` | Case-insensitive literal search query (artist/album) |
 | `monitored` | `bool` | Filter by monitored status |
 | `has_file` | `bool` | Filter by file availability |
 | `quality_met` | `bool` | Filter by quality cutoff |
 | `is_request` | `bool` | Filter by request status |
-| `flat_mode` | `bool` | Flat track view (default: false) |
+| `flat_mode` | `bool` | Flat track view (default: false); album filters also scope the returned tracks |
+
+The `total` is the filtered row count for the selected mode. Catalog-wide counts remain unfiltered; available and missing counts refer to monitored items.
 
 **Response**:
 ```json

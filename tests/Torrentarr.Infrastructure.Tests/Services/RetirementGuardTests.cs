@@ -45,7 +45,7 @@ public sealed class RetirementGuardTests
         await using var db = new TorrentarrDbContext(options);
         await db.Database.EnsureCreatedAsync();
         var config = Config(2, 60);
-        var item = new TorrentInfo { Hash = "hash", Category = "movies", AddedOn = 1, Progress = 1, Uploaded = 200, CompletePeers = 2 };
+        var item = new TorrentInfo { Hash = "hash", Category = "movies", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200, CompletePeers = 2 };
         async Task<bool> Allowed(long seen, TorrentarrDbContext dbContext)
         {
             item.ObservedAtUnixSeconds = seen;
@@ -66,7 +66,9 @@ public sealed class RetirementGuardTests
         Assert.True(await Allowed(1183, restarted));
         Assert.False(await Allowed(1244, restarted));
         Assert.True(await Allowed(1304, restarted));
-        await RetirementGuard.ForgetAsync(restarted, config, "qBit", "movies", [], default);
+        await RetirementGuard.ForgetAsync(restarted, config, "qBit", "movies", [], 1305, default);
+        Assert.True(await Allowed(1305, restarted)); // A category-filtered omission is not proof of absence.
+        await RetirementGuard.ForgetAsync(restarted, config, "qBit", null, [], 1305, default);
         Assert.False(await Allowed(1305, restarted));
         Assert.True(await Allowed(1365, restarted));
         item.AddedOn = 1300;
@@ -81,6 +83,8 @@ public sealed class RetirementGuardTests
             Category = item.Category,
             AddedOn = item.AddedOn,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             CompletePeers = 2,
             ObservedAtUnixSeconds = 1488
         };
@@ -90,6 +94,70 @@ public sealed class RetirementGuardTests
         Assert.True(await Allowed(1549, restarted));
         item.UploadSpeed = 1;
         Assert.False(await Allowed(1550, restarted));
+    }
+
+    [Fact]
+    public async Task FilteredInventoryPreservesUnknownButFencesPositiveActivity()
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        await using var db = new TorrentarrDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var config = Config(0, 60);
+        var item = new TorrentInfo { Hash = "hash", Category = "movies", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Uploaded = 200 };
+        item.ObservedAtUnixSeconds = 1000;
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1000, default));
+        item.ObservedAtUnixSeconds = 1060;
+        Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1060, default));
+        var unknown = new TorrentInfo { Hash = item.Hash, AddedOn = item.AddedOn };
+        await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [unknown], 1060, default);
+        Assert.Equal(1000, db.RetirementUploads.AsNoTracking().Single().Since);
+        unknown.UploadSpeed = 1;
+        await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [unknown], 1059, default);
+        await RetirementGuard.ForgetAsync(db, config, "qBit", null, [], 1059, default);
+        Assert.Equal(1000, db.RetirementUploads.AsNoTracking().Single().Since);
+        await RetirementGuard.ForgetAsync(db, config, "qBit", "movies", [unknown], 1060, default);
+        Assert.Empty(db.RetirementUploads);
+        item.ObservedAtUnixSeconds = 1061;
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1061, default));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MissingIdleMetricRestartsSeparateRetirementContinuity(bool missingSpeed)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection).Options;
+        await using var db = new TorrentarrDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var config = Config(0, 60);
+        var item = new TorrentInfo { Hash = "hash", Category = "movies", AddedOn = 1, Progress = 1, Uploaded = 200, AmountLeft = 0, UploadSpeed = 0 };
+        item.ObservedAtUnixSeconds = 1000;
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1000, default));
+        item.ObservedAtUnixSeconds = 1060;
+        Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1060, default));
+        var partial = new TorrentInfo
+        {
+            Hash = item.Hash,
+            Category = item.Category,
+            AddedOn = item.AddedOn,
+            Progress = 1,
+            Uploaded = item.Uploaded,
+            ObservedAtUnixSeconds = 1061
+        };
+        if (missingSpeed) partial.AmountLeft = 0;
+        else partial.UploadSpeed = 0;
+        Assert.Contains(await RetirementGuard.EvaluateAsync(db, config, partial, 1061, default),
+            blocker => blocker.Code == "retirement.upload-inactivity");
+        var row = db.RetirementUploads.AsNoTracking().Single();
+        Assert.Equal((1061L, 1061L, -1L), (row.Since, row.Seen, row.Uploaded));
+        item.ObservedAtUnixSeconds = 1062;
+        Assert.NotEmpty(await RetirementGuard.EvaluateAsync(db, config, item, 1062, default));
+        item.ObservedAtUnixSeconds = 1122;
+        Assert.Empty(await RetirementGuard.EvaluateAsync(db, config, item, 1122, default));
     }
 
     [Fact]
@@ -103,6 +171,8 @@ public sealed class RetirementGuardTests
             AddedOn = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds(),
             Category = "movies",
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             Ratio = 2,
             State = "uploading",
             IsPrivate = false,

@@ -112,6 +112,7 @@ public sealed class StorageMigrationTests : IDisposable
         config.Settings.ConfigVersion.Should().Be(ConfigurationLoader.ExpectedConfigVersion);
         config.QBitInstances["qBit"].DownloadPath.Should().Be(root);
         var monitor = config.QBitInstances["qBit"].FreeSpace.Single();
+        config.QBitInstances["qBit"].AutoResume.Should().Be(auto);
         monitor.Path.Should().Be(root); monitor.Enabled.Should().Be(enabled);
         if (limit != "-1") monitor.Limit.Should().Be(limit);
         File.ReadAllText(_file + ".bak").Should().Be(original);
@@ -120,6 +121,52 @@ public sealed class StorageMigrationTests : IDisposable
         new ConfigurationLoader(_file).Load();
         File.ReadAllText(_file).Should().Be(migrated);
         File.ReadAllText(_file + ".bak").Should().Be(original);
+    }
+
+    [Fact]
+    public void AutoResumeDefaultsOnAndRemainsIndependentOfFreeSpaceAcrossRoundTrip()
+    {
+        var config = Load($"""
+            [Settings]
+            ConfigVersion = "{ConfigurationLoader.ExpectedConfigVersion}"
+            [qBit]
+            Host = "localhost"
+            FreeSpace = []
+            [TorrentClient.named]
+            Type = "qbittorrent"
+            Host = "localhost"
+            AutoResume = false
+            FreeSpace = []
+            """);
+        config.QBitInstances["qBit"].AutoResume.Should().BeTrue();
+        config.TorrentClients["named"].AutoResume.Should().BeFalse();
+        var loader = new ConfigurationLoader(_file);
+        loader.SaveConfig(config);
+        var reloaded = loader.Load();
+        reloaded.QBitInstances["qBit"].AutoResume.Should().BeTrue();
+        reloaded.TorrentClients["named"].AutoResume.Should().BeFalse();
+        reloaded.QBitInstances["qBit"].FreeSpace.Should().BeEmpty();
+        reloaded.TorrentClients["named"].FreeSpace.Should().BeEmpty();
+    }
+
+    [Fact]
+    public void ExplicitLegacyAutoResumePolicySurvivesExistingMonitorAndNewClientOverride()
+    {
+        var config = Load($"""
+            [Settings]
+            ConfigVersion = "6.18.0"
+            AutoPauseResume = false
+            [qBit]
+            Host = "localhost"
+            FreeSpace = []
+            [TorrentClient.named]
+            Type = "qbittorrent"
+            Host = "localhost"
+            AutoResume = true
+            FreeSpace = []
+            """);
+        config.QBitInstances["qBit"].AutoResume.Should().BeFalse();
+        config.TorrentClients["named"].AutoResume.Should().BeTrue();
     }
 
     [Fact]

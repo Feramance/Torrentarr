@@ -868,5 +868,5 @@ LiveArr = false
 
 ## External Resources
 
-- [SQLite Performance Tuning](https://www.sqlite.org/performance.html) - Official SQLite docs
-- [Docker Resource Limits](https://docs.docker.com/config/containers/resource_constraints/) - Docker documentation
+- [SQLite Performance Tuning](https://www.sqlite.org/queryplanner.html) - Official SQLite docs
+- [Docker Resource Limits](https://docs.docker.com/engine/containers/resource_constraints/) - Docker documentation

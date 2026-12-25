@@ -14,6 +14,7 @@ import { ConfigFieldSearch } from "./config/ConfigFieldSearch";
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -100,7 +101,7 @@ import {
   shouldRefreshMetaAfterSave,
 } from "./config/configSaveResult";
 
-import type { useTagMigration } from "../components/TagMigrationPrompt";
+import type { useTagMigration } from "../hooks/useTagMigration";
 
 interface ConfigViewProps {
   section?: ConfigSection;
@@ -437,7 +438,8 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
   const editorRef = useRef<HTMLDivElement>(null);
   const editorTrigger = useRef<HTMLElement | null>(null);
   const [editorRequest, setEditorRequest] = useState(0);
-  useEffect(() => {
+  // Focus the linked field after the popup sets its initial focus, before paint.
+  useLayoutEffect(() => {
     const editor = editorRef.current;
     const requested = destinationFocus.current;
     if (!editorRequest || !editor || !requested) return;
@@ -1322,7 +1324,7 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
     <p role="status" className="settings-notice">
       {application.error ??
         (application.state === "pending"
-          ? "Configuration saved; waiting for active operations to finish"
+          ? "Configuration saved; synchronising configuration with workers"
           : "Some configuration changes could not be applied")}
       {Object.entries(application.components)
         .filter(([, value]) => value.error)
@@ -1510,12 +1512,14 @@ export function ConfigView(props?: ConfigViewProps): JSX.Element {
                           (originalConfig?.TorrentClient ??
                             {}) as ConfigDocument,
                         ).some((key) => key.toLowerCase() === id);
+                      const observed = Object.entries(
+                        clientStatuses ?? {},
+                      ).find(([key]) => key.toLowerCase() === id)?.[1];
                       const online =
-                        original && original.Disabled !== true && !shadowed
-                          ? Object.entries(clientStatuses ?? {}).find(
-                              ([key]) => key.toLowerCase() === id,
-                            )?.[1].alive
-                          : undefined;
+                        observed?.health === "unknown" ||
+                        observed?.health === "unconfigured"
+                          ? undefined
+                          : observed?.alive;
                       const liveLabel = !original
                         ? "Pending save"
                         : shadowed

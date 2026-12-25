@@ -30,6 +30,10 @@ public class SearchResult
     public List<SearchCandidate>? RetryCandidates { get; set; }
     [System.Text.Json.Serialization.JsonIgnore]
     public bool OnlyRetryResolutionFailed { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool CandidateRejected { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int HeldSubmissions { get; set; }
     public List<string> Errors { get; set; } = new();
     public DateTime SearchTime { get; set; } = DateTime.UtcNow;
 

@@ -636,7 +636,7 @@ RemoveTorrent = -1                 # Removal policy (see below)
 | `DownloadRateLimitPerTorrent` | `-1` | KB/s | Per-torrent download speed limit. `-1` disables the limit. |
 | `UploadRateLimitPerTorrent` | `-1` | KB/s | Per-torrent upload speed limit. `-1` disables the limit. |
 | `MaxUploadRatio` | `-1` | ratio | Maximum share ratio before removal action. `-1` disables. |
-| `MaxSeedingTime` | `-1` | seconds | Maximum seeding duration before removal action. `-1` disables. Met when qBittorrent `seeding_time` reaches this value, **or** when Torrentarr has observed a stalled upload (`stalledUP`) for this long. The stalled clock is not `last_activity`; queue/pause time does not count, and a restart resets the window. HnR still uses actual `seeding_time` and can block deletion. |
+| `MaxSeedingTime` | `-1` | seconds | Maximum seeding duration before removal action. `-1` disables. Met when qBittorrent `seeding_time` reaches this value, **or** when Torrentarr has observed a stalled upload (`stalledUP`) for this long. Client-reported seeding time is evaluated first. The stalled clock is not `last_activity`; it persists across Torrentarr restarts and unavailable reads. A positively observed interruption or confirmed absence resets it; queue/pause time does not count. HnR still uses actual `seeding_time` and can block deletion. |
 | `RemoveTorrent` | `-1` | mode | When to remove the torrent (see table below). |
 
 ### RemoveTorrent Modes
@@ -721,7 +721,7 @@ The **qBittorrent** tab in the WebUI displays all managed categories with live s
 - **Configured seeding limits** (max ratio, max time, removal mode)
 - **Managed By** indicator showing whether each category is managed by qBit or an Arr instance
 
-Categories refresh automatically — every 1 second when "Live Arr" is enabled, or every 30 seconds otherwise.
+Categories refresh automatically at the selected torrent client’s configured `TorrentScanIntervalSeconds` (30 seconds by default). The aggregate view uses the shortest observed client interval while each client retains its own snapshot cadence. This is independent of the "Live Arr" setting.
 
 !!! warning "Category Conflicts"
     `ManagedCategories` cannot overlap with categories used by Arr instances. The WebUI configuration editor validates this automatically.

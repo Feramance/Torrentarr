@@ -1,125 +1,139 @@
 # Release Process
 
-Torrentarr releases are prepared and published by **Create a Release** in
-`.github/workflows/release.yml`. Version bumps and changelog updates reach
-`master` through classification-gated pull requests using the built-in GitHub token.
+Torrentarr releases are driven by **Create a Release**. Every release is tied
+to an immutable master commit and must pass the full **CI gate** and
+classification checks before publishing.
 
 ## Starting a release
 
-Run **Actions → Create a Release → Run workflow**, selecting `patch`, `minor`,
-`major`, or `build` (default: `patch`). Preparation always checks out `master`.
+Run **Actions → Create a Release → Run workflow** on master and select
+`patch`, `minor`, `major` or `build`. The optional source SHA must match the
+dispatch revision. A push to master with a commit message beginning with
+`[patch]`, `[minor]`, `[major]` or `[build]` also requests a release.
+Pushing a tag does not initiate a release.
 
-Alternatively, push a commit to `master` whose message starts with `[patch]`,
-`[minor]`, `[major]`, or `[build]`. Other pushes do not prepare a release.
-Pushing a tag alone does not trigger this workflow.
+The release workflow owns all version fields and generated configuration schema
+artifacts. Torrentarr's major version is one ahead of qBitrr's. Versions use
+`MAJOR.MINOR.PATCH-BUILD`; patch, minor and major increments reset the build
+segment to 1. Build releases increment that segment only.
 
-The workflow uses `.bumpversion.cfg` to update the release version in
-`Directory.Build.props`, Dockerfile, and documentation, and the numeric config
-version in the config models and example. It also synchronizes assembly and file
-versions. Do not manually bump these fields or create a tag before running it.
+## Credentials and protected branches
 
-Torrentarr keeps its major version one ahead of qBitrr's; minor and patch versions
-are independent. Confirm that policy before selecting a major bump. Versions use
-`MAJOR.MINOR.PATCH-BUILD`; patch/minor/major bumps reset the build segment to 1,
-while a build release increments it.
+Configure the repository-scoped fine-grained `PAT` secret with read and write
+access to Actions, Contents and Pull requests. Metadata read access is automatic.
+Release and weekly automation use this token to push branches, create and merge
+PRs, and dispatch normal CI. Check and classification verification uses the
+built-in GitHub token with read permissions. Fine-grained PATs do not expose
+Checks permissions. The built-in token also handles dependency submission,
+release publication, package publishing and Pages deployment.
 
-For local Docker development, run `bash scripts/build-compose.sh` from the
-repository root. It uses the same version helper as PR and nightly image builds,
-which appends the first 12 characters of the checked-out commit to the version.
+Keep `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` configured for the production
+Docker Hub repository. A rehearsal repository requires its own separate PAT,
+Docker Hub credentials and `DOCKERHUB_IMAGE` repository variable (namespace/repository).
+Place production automation secrets in the `release-automation` environment and
+registry credentials in `release-publish`, restricting both to master. Never point a
+rehearsal at the production image.
 
-## Credentials and branch rules
+Require both `CI gate` and `automation/classification` through branch protection
+and keep the branch up to date. The merge policy requires the same checks.
+In **Settings → Actions → Policies**, allow `pull_request_target` and
+`workflow_dispatch` for `.github/workflows/classify-prs.yml`. The classifier
+uses the trusted master revision supplied by GitHub.
+Enable administrator enforcement, conversation resolution, read-only default
+workflow permissions, full-SHA action references and secret push protection
+after verifying the new workflows in an isolated rehearsal.
 
-Enable **Allow GitHub Actions to create and approve pull requests** in the
-repository's Actions settings. The workflow uses `github.token` with contents,
-pull-request, actions, and package write permissions; no PAT or GPG secrets are
-required. Keep `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` configured for Docker Hub.
+## Validation
 
-Release PRs explicitly dispatch the classifier because built-in-token pushes do
-not trigger ordinary PR workflows. Both PRs must pass required checks before
-merging. Conflicts, rejected pushes, and merge timeouts stop the release.
-Branch protection remains unchanged; the workflow never force-pushes `master`
-or bypasses commit hooks.
+Every PR runs the five native Linux x64/ARM64, Windows x64, macOS x64/ARM64
+builds, non-live tests, standalone runtime and packaged backup/restore checks.
+Frontend lint/tests/build, Docker permissions on both native architectures,
+workflow and classifier tests, config schema generation, pinned OpenAPI parity,
+documentation build and internal links, and CodeQL analysis of C#,
+JavaScript/TypeScript, Python and workflows are required. External documentation
+link checking is advisory. Documentation-only pull requests run the same
+required validation matrix. Intel macOS uses complementary test filters on
+parallel native runners, covering the entire non-live suite.
+
+PR and nightly images are promoted only after applicable validation. Candidate
+images are assembled from the individual tested native images and are pulled
+and smoke-tested using their registry digests.
 
 ## Release stages
 
-1. Bump version fields, open a release PR, dispatch classification, and wait for its merge.
-2. Capture the merged PR commit's full SHA and create a GitHub release draft targeting that commit.
-3. Build the WebUI, standalone Host and Worker binaries, and Docker images from
-   that exact SHA. Run the Linux standalone smoke check and upload binaries.
-4. Generate changelog notes through the captured revision, rebase the changelog
-   branch onto current `master`, and merge its PR after classification succeeds.
-5. Read the committed changelog and publish the draft only after binaries,
-   Docker images, and changelog jobs succeed.
+1. Confirm that the exact master source SHA passed the CI gate. If validation
+   is missing, dispatch it and wait. A moved master or failed gate stops the
+   release request.
+2. Generate the version bump, synchronize the config schema, create the
+   request's version PR and wait for its full CI and classification. Capture
+   the merged commit as the immutable distribution revision.
+3. Create or recover a GitHub release draft targeting that commit.
+4. Build and test standalone packages for all five target platforms. Upload
+   the ten Host/Worker binaries, `SHA256SUMS`, a `RELEASE.json` source-revision
+   manifest and build attestations; download
+   the uploaded assets and verify their checksums.
+5. Build native Docker candidates, test their digests on both architectures
+   and verify image revision and version metadata.
+6. Generate and merge the complete changelog PR through the same required CI
+   and classification checks.
+7. Promote verified version-specific Docker tags in both registries, publish
+   the GitHub release with its committed notes, then promote channel tags.
+8. Deploy documentation when the successful release workflow completes.
 
-Release runs are serialized. A failure can leave a bumped version, draft release,
-or already-pushed Docker images; inspect the failed run before retrying.
-The release workflow does not run the full unit-test suites: verify the regular
-build checks before releasing.
+The release stays in draft status until the assets, changelog and versioned
+images are verified. Version and changelog PRs use the release run ID rather
+than the attempt number. If a release fails, rerun the original workflow
+(or its failed jobs) to resume that request and inspect its existing draft,
+PRs and candidates. Starting another release before an unpublished version
+bump has been recovered is rejected. An older rerun cannot move current
+channel tags backwards.
 
 ## Distribution
 
-Docker images are published to Docker Hub and GHCR for `linux/amd64` and
-`linux/arm64`:
-
 | Tag | Updated by |
 | --- | --- |
-| `latest` | Every release |
-| `stable` | Patch, minor, and major releases |
-| `vX.Y.Z-N` and `X.Y.Z-N` | That exact release |
-| `nightly` | The separate nightly workflow |
+| `latest` | Every published release |
+| `stable` | Patch, minor and major releases |
+| `vX.Y.Z-N` and `X.Y.Z-N` | The verified immutable release image |
+| `nightly` | A validated master revision |
+| `pr-N` | Validated same-repository PR preview |
 
-GitHub Releases contain standalone Host and Worker binaries for Linux x64/ARM64,
-Windows x64, and macOS x64/ARM64. Torrentarr does not publish to PyPI.
+Images are published to Docker Hub and GHCR for `linux/amd64` and
+`linux/arm64`. Standalone releases contain matching Host and Worker binaries
+for Linux x64/ARM64, Windows x64 and macOS x64/ARM64. Install the matching pair.
+Use `sha256sum -c SHA256SUMS` on downloaded release assets, or verify the
+GitHub build attestation.
 
-The weekly workflow runs Monday at 06:00 UTC and can also be dispatched manually.
-It merges eligible green Dependabot PRs and dispatches a build release when the
-most recently published release (including prereleases, excluding drafts) is more
-than seven days old and the unreleased range passes its dependency/automation
-checks. The latest **Build and Test** run for the exact refreshed `master` commit
-must also succeed, including all platform builds, frontend and non-live .NET tests,
-and other workflow checks. Pending CI is polled every 30 seconds for up to 30
-minutes; missing, failed, cancelled, or timed-out CI skips release dispatch.
-If `master` moves before dispatch, the release is skipped.
-Changelog-only changes and ineligible ranges are successful skips.
-Dependabot merging continues regardless of release age. Manual runs must select
-`dispatch_build_release=true` to request a release and obey the same age and CI gates.
-If there is no published release, the weekly workflow skips release dispatch;
-use **Create a Release** to create the initial release.
+## Weekly build releases
+
+The weekly workflow runs Monday at 06:00 UTC. It automatically merges eligible,
+non-major dependency PRs only after the full required CI and a fresh
+classification contract pass. It refuses to merge unrelated or truncated
+change sets and verifies the unchanged PR head.
+
+Build-release requests require that the newest published release be more than
+seven days old and the unreleased range contain eligible dependency or
+automation changes. The workflow waits for CI on the exact refreshed master
+commit, dispatches validation if missing, and passes the verified SHA into the
+release workflow. A manual run must opt in with `dispatch_build_release=true`.
 
 ## Release checklist
 
-Before releasing:
-
-- Run `dotnet test --filter "Category!=Live"` and `npx vitest run` in `webui/`.
-- Confirm required build checks pass and no critical issues remain.
-- Update documentation and regenerate OpenAPI when API routes change.
-- Confirm Actions can create PRs and Docker Hub credentials are configured.
-
-After releasing:
-
-- Verify the GitHub release, notes, and binary downloads.
-- Pull the exact Docker version and check its reported version.
-- Verify documentation deployment and monitor reported issues.
-
-For a hotfix, merge the tested fix into `master` and dispatch a patch release.
-Users can roll back by downloading an earlier release or selecting its exact
-Docker tag; do not overwrite published version tags.
+- Confirm the full CI gate and classification are successful.
+- Confirm the exact source revision and release type.
+- Confirm the repository-scoped PAT and Docker Hub credentials are current.
+- Verify the draft's binary checksums and both Docker version tags.
+- Confirm GitHub release notes, channel tags and documentation are published.
+- For a failed release, rerun the same request and verify its recorded state.
 
 ## Regenerating the OpenAPI spec
 
-The documentation site embeds an interactive Swagger UI that loads the API spec from `docs/assets/openapi.json`. When you add or change WebUI API endpoints, regenerate this file so the published docs stay in sync:
+The documentation embeds Swagger UI using `docs/assets/openapi.json`.
 
-1. **From qBitrr baseline (recommended for parity):** `python3 scripts/generate-openapi-from-qbitrr.py` — merges qBitrr latest `master` OpenAPI with Torrentarr extension paths by default, then edit any new route details as needed. Set `QBITRR_OPENAPI_REF` if you need to pin a specific upstream ref.
-2. **From running Host (Swashbuckle export):** from the repository root, set the export environment variable and run the export test:
-   - **Windows (PowerShell):** `$env:TORRENTARR_EXPORT_OPENAPI='1'; dotnet test tests/Torrentarr.Host.Tests --filter "FullyQualifiedName~ExportOpenApiSpec"`
-   - **Linux/macOS:** `TORRENTARR_EXPORT_OPENAPI=1 dotnet test tests/Torrentarr.Host.Tests --filter "FullyQualifiedName~ExportOpenApiSpec"`
-3. Run `bash scripts/check-openapi-drift.sh` to verify all qBitrr paths are covered.
-4. Commit the updated `docs/assets/openapi.json` if it changed.
+1. Regenerate it with `python3 scripts/generate-openapi-from-qbitrr.py`.
+2. Run `bash scripts/check-openapi-drift.sh` to verify qBitrr parity.
+3. Commit any changed specification with the route changes.
 
-Include this step in your release checklist when you have modified API routes.
-
-## Related Documentation
-
-- [Contributing](https://github.com/Feramance/Torrentarr/blob/master/CONTRIBUTING.md) - Contribution guidelines
-- [Development Guide](index.md) - Development setup
-- [GitHub Actions Workflows](https://github.com/Feramance/Torrentarr/tree/master/.github/workflows) - CI/CD configuration
+The regular parity gate compares a pinned upstream release. The upstream
+master drift workflow reports upstream differences separately from download
+or comparison failures.

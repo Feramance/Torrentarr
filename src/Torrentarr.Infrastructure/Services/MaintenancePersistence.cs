@@ -30,6 +30,24 @@ internal static class MaintenancePersistence
         }
         db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {json}) ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data");
     }
+    // Finalize a claim even if its deciding configuration or caller's request is gone.
+    // The exact receipt is the compare-and-swap value; never overwrite newer evidence.
+    internal static async Task<bool> FinishClaimAsync(TorrentarrDbContext db, string key, string claim, string? next)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        return (next == null
+            ? await db.Database.ExecuteSqlInterpolatedAsync(
+                $"DELETE FROM torrentarr_maintenance_state WHERE Key={key} AND Data={claim}", deadline.Token)
+            : await db.Database.ExecuteSqlInterpolatedAsync(
+                $"UPDATE torrentarr_maintenance_state SET Data={next} WHERE Key={key} AND Data={claim}", deadline.Token)) == 1;
+    }
+
+    internal static async Task RemoveAcceptedSearchReceiptAsync(TorrentarrDbContext db, string key, string expected)
+    {
+        if (!await FinishClaimAsync(db, key, expected, null))
+            throw new IOException("Accepted search receipt changed before progress was saved.");
+    }
+
     public static async Task DeleteAsync(TorrentarrDbContext db, string key, CancellationToken ct)
     {
         if (!db.Database.IsRelational())
@@ -136,6 +154,10 @@ internal sealed class PauseOwnership
 {
     public bool Owned { get; set; }
     public long AddedOn { get; set; }
+    public string? EndpointBinding { get; set; }
+
+    internal bool Matches(TorrentInfo torrent) => AddedOn == torrent.AddedOn
+        && string.Equals(EndpointBinding, torrent.EndpointBinding, StringComparison.Ordinal);
     public bool PauseObserved { get; set; }
     public long ResumedAt { get; set; }
 }

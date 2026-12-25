@@ -93,21 +93,30 @@ public class ConnectivityService : IConnectivityService
             var failed = new List<string>();
             foreach (var host in pingUrls)
             {
-                if (await _probeAsync(host, cancellationToken))
+                try
                 {
-                    _logger.LogTrace("Probe successful to {Host} - connectivity confirmed", host);
-                    await SetStateAsync(true, cancellationToken);
-                    return true;
+                    if (await _probeAsync(host, cancellationToken))
+                    {
+                        _logger.LogTrace("Probe successful to {Host} - connectivity confirmed", host);
+                        await SetStateAsync(true, cancellationToken);
+                        return true;
+                    }
                 }
-
+                catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                {
+                    _logger.LogTrace(ex, "Connectivity probe failed for {Host}", DiagnosticText.Safe(host));
+                }
+                cancellationToken.ThrowIfCancellationRequested();
                 failed.Add(host);
                 _logger.LogTrace("Probe failed to {Host}", host);
             }
 
-            await SetStateAsync(false, cancellationToken, $"qBittorrent version probes failed; HTTP/TCP probe targets: {string.Join(", ", failed.Select(DiagnosticText.Safe))}; no successful response.");
-            _logger.LogWarning(
-                "Configured connectivity checks failed (qBittorrent API unreachable; failed host probes: {Hosts}); internet outage is unconfirmed",
-                failed.Count == 0 ? "(no PingURLS configured)" : string.Join(", ", failed));
+            var evidence = $"Torrent client version probes failed; HTTP/TCP probe targets: {string.Join(", ", failed.Select(DiagnosticText.Safe))}; no successful response.";
+            var changed = IsConnected || FailureReason != evidence;
+            await SetStateAsync(false, cancellationToken, evidence);
+            _logger.Log(changed ? LogLevel.Warning : LogLevel.Debug,
+                "Configured connectivity checks failed (torrent client API unreachable; failed host probes: {Hosts}); internet outage is unconfirmed",
+                failed.Count == 0 ? "(no PingURLS configured)" : string.Join(", ", failed.Select(DiagnosticText.Safe)));
             return false;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -120,20 +129,44 @@ public class ConnectivityService : IConnectivityService
 
     public async Task<bool> IsQBittorrentReachableAsync(CancellationToken cancellationToken = default)
     {
-        foreach (var (id, client) in _qbitManager.GetAllClients())
+        cancellationToken.ThrowIfCancellationRequested();
+        using var probes = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        probes.CancelAfter(TimeSpan.FromSeconds(5));
+        // One unreachable client must not delay a healthy sibling's eligibility until its timeout.
+        var pending = _qbitManager.GetAllClients().Select(pair => ProbeClientAsync(pair.Key, pair.Value, probes.Token)).ToList();
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
+            while (pending.Count > 0)
             {
-                var version = await client.GetVersionAsync(cancellationToken);
-                if (!string.IsNullOrEmpty(version)) return true;
+                var completed = await Task.WhenAny(pending).WaitAsync(probes.Token);
+                pending.Remove(completed);
+                if (await completed) return true;
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogTrace(ex, "Torrent client {Instance} not reachable", id);
-            }
+            return false;
         }
-        return false;
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return false;
+        }
+        finally
+        {
+            await probes.CancelAsync();
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
+    private async Task<bool> ProbeClientAsync(string id, ITorrentClient client, CancellationToken ct)
+    {
+        try
+        {
+            return !string.IsNullOrWhiteSpace(await client.GetVersionAsync(ct));
+        }
+        catch (Exception ex)
+        {
+            if (!ct.IsCancellationRequested)
+                _logger.LogTrace(ex, "Torrent client {Instance} not reachable", id);
+            return false;
+        }
     }
 
     internal IReadOnlyList<string> GetPingUrls()

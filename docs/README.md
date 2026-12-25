@@ -189,4 +189,3 @@ The documentation will be reviewed and automatically deployed once merged.
 ## Questions?
 
 - Open an issue: https://github.com/Feramance/Torrentarr/issues
-- Start a discussion: https://github.com/Feramance/Torrentarr/discussions

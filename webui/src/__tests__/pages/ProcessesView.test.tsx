@@ -259,10 +259,11 @@ describe("ProcessesView – qBit category chips", () => {
           ...emptyStatus,
           qbitInstances: {
             qBit: {
-              alive: true,
+              alive: false,
+              health: "unknown",
               host: "localhost",
               port: 8080,
-              version: "5.0",
+              version: null,
             },
           },
         }),
@@ -281,6 +282,11 @@ describe("ProcessesView – qBit category chips", () => {
     await screen.findByText("autobrr");
     expect(screen.getAllByText("autobrr")).toHaveLength(1);
     expect(screen.getByText("seed")).toBeInTheDocument();
+    expect(
+      screen
+        .getByRole("button", { name: /autobrr/ })
+        .querySelector('[aria-label="Status unavailable"]'),
+    ).not.toBeNull();
     expect(screen.queryByText("qbit-autobrr")).not.toBeInTheDocument();
     expect(screen.queryByText("qbit-seed")).not.toBeInTheDocument();
     expect(screen.getByText("Recheck")).toBeInTheDocument();

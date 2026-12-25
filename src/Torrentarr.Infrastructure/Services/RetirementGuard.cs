@@ -64,8 +64,11 @@ internal static class RetirementGuard
         { client.Host, client.Port, client.Type, torrent.CompletionOn, torrent.ContentPath, torrent.Size })));
         var category = CategoryPathHelper.NormalizeCategory(torrent.Category);
         var seen = torrent.ObservedAtUnixSeconds;
-        var uploaded = torrent.ObservedUploaded ?? -1;
-        var currentlyUploading = torrent.UploadSpeed > 0;
+        // This optional guard requires continuous *fresh* evidence, unlike persisted idle timers.
+        // An explicitly incomplete sample restarts retirement proof and cannot authorize removal.
+        var observed = torrent.Progress == 1 && torrent.ObservedAmountLeft == 0 && torrent.ReportedUploadSpeed is >= 0;
+        var uploaded = observed ? torrent.ObservedUploaded ?? -1 : -1;
+        var currentlyUploading = !observed || torrent.UploadSpeed > 0;
         var addedOn = torrent.AddedOn;
         await db.Database.ExecuteSqlInterpolatedAsync($"""
             INSERT INTO torrentarr_retirement_upload (Client, Hash, Identity, Category, AddedOn, Uploaded, Seen, Since)
@@ -75,7 +78,7 @@ internal static class RetirementGuard
                     AND AddedOn = excluded.AddedOn AND Uploaded >= 0 AND Uploaded = excluded.Uploaded
                     AND excluded.Seen - Seen <= {maxGap} AND NOT {currentlyUploading} THEN Since ELSE excluded.Seen END,
                 Identity = excluded.Identity, Category = excluded.Category, AddedOn = excluded.AddedOn, Uploaded = excluded.Uploaded, Seen = excluded.Seen
-            WHERE excluded.Seen >= Seen
+            WHERE excluded.Seen > Seen OR (excluded.Seen = Seen AND (Uploaded >= 0 OR excluded.Uploaded < 0))
             """, ct);
         var row = await db.RetirementUploads.AsNoTracking().SingleOrDefaultAsync(o => o.Client == id && o.Hash == hash, ct);
         return row != null && row.Seen == seen && row.Identity == identity && row.Category == category
@@ -83,25 +86,25 @@ internal static class RetirementGuard
     }
 
     internal static async Task ForgetAsync(TorrentarrDbContext db, TorrentarrConfig config, string clientId,
-        string? category, IReadOnlyList<TorrentInfo>? inventory, CancellationToken ct)
+        string? category, IReadOnlyList<TorrentInfo> inventory, long observedAt, CancellationToken ct)
     {
         if (!db.Database.IsSqlite()) return;
         var policy = config.GetTorrentClient(clientId)?.CategorySeeding;
         if (policy == null || policy.MinimumUploadInactivitySeconds <= 0 && !policy.Categories.Any(c => c.MinimumUploadInactivitySeconds > 0))
             return;
         var id = clientId.ToUpperInvariant();
-        var query = db.RetirementUploads.Where(o => o.Client == id);
-        if (inventory != null)
+        if (inventory.Any(t => string.IsNullOrWhiteSpace(t.Hash))) return;
+        var present = inventory.ToLookup(t => t.Hash.ToUpperInvariant());
+        foreach (var row in await db.RetirementUploads.AsNoTracking().Where(o => o.Client == id && o.Seen <= observedAt).ToListAsync(ct))
         {
-            if (category != null)
-            {
-                var normalized = CategoryPathHelper.NormalizeCategory(category);
-                query = query.Where(o => o.Category == normalized);
-            }
-            var hashes = inventory.Where(t => t.Progress >= 1 && t.AmountLeft == 0)
-                .Select(t => t.Hash.ToUpperInvariant()).ToArray();
-            query = query.Where(o => !hashes.Contains(o.Hash));
+            // A filtered omission is not proof of absence. A returned positive activity/state change is evidence.
+            var changed = present[row.Hash].Any(t => t.AddedOn > 0 && (t.AddedOn != row.AddedOn
+                || t.HasObservedCategory && CategoryPathHelper.NormalizeCategory(t.Category) != row.Category
+                || t.UploadSpeed > 0 || t.AmountLeft > 0 || t.Progress is > 0 and < 1
+                || t.ObservedUploaded is >= 0 && row.Uploaded >= 0 && t.Uploaded != row.Uploaded));
+            if (!changed && (category != null || present.Contains(row.Hash))) continue;
+            await db.RetirementUploads.Where(o => o.Client == id && o.Hash == row.Hash && o.AddedOn == row.AddedOn
+                && o.Seen == row.Seen).ExecuteDeleteAsync(ct);
         }
-        await query.ExecuteDeleteAsync(ct);
     }
 }

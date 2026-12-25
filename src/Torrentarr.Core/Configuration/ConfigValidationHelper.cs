@@ -6,8 +6,17 @@ namespace Torrentarr.Core.Configuration;
 /// <summary>Config validation helpers (qBitrr category_paths.py overlap parity).</summary>
 public static class ConfigValidationHelper
 {
+    internal static string? DuplicateArrCategoryError(TorrentarrConfig config)
+    {
+        var duplicate = config.ArrInstances
+            .GroupBy(pair => CategoryPathHelper.NormalizeCategory(pair.Value.Category), StringComparer.OrdinalIgnoreCase)
+            .FirstOrDefault(group => group.Key.Length > 0 && group.Skip(1).Any());
+        return duplicate == null ? null : $"The same Arr category '{duplicate.Key}' is assigned to multiple instances: {string.Join(", ", duplicate.Select(pair => pair.Key))}.";
+    }
+
     public static (bool Ok, string? Error) ValidateArrCategoryPaths(TorrentarrConfig config)
     {
+        if (DuplicateArrCategoryError(config) is { } duplicate) return (false, duplicate);
         var categories = config.ArrInstances.Values
             .Select(a => a.Category)
             .Where(c => !string.IsNullOrWhiteSpace(c))
@@ -89,10 +98,18 @@ public static class ConfigValidationHelper
             "AllowInsecureExposure must be true when AuthDisabled is true and Host is 0.0.0.0 or ::");
     }
 
-    public static (bool Ok, string? Error) ValidateTorrentClients(TorrentarrConfig config)
+    internal static string? DuplicateTorrentClientIdError(TorrentarrConfig config)
     {
         var duplicate = config.QBitInstances.Keys.Intersect(config.TorrentClients.Keys, StringComparer.OrdinalIgnoreCase).FirstOrDefault();
-        if (duplicate != null) return (false, $"Torrent client instance '{duplicate}' is declared in both legacy and canonical sections.");
+        if (duplicate != null) return $"Torrent client instance '{duplicate}' is declared in both legacy and canonical sections.";
+        var sameSection = config.QBitInstances.Keys.Concat(config.TorrentClients.Keys)
+            .GroupBy(id => id, StringComparer.OrdinalIgnoreCase).FirstOrDefault(group => group.Skip(1).Any());
+        return sameSection == null ? null : $"Torrent client instance '{sameSection.Key}' is declared more than once (IDs are case-insensitive).";
+    }
+
+    public static (bool Ok, string? Error) ValidateTorrentClients(TorrentarrConfig config)
+    {
+        if (DuplicateTorrentClientIdError(config) is { } duplicate) return (false, duplicate);
         foreach (var (id, client) in config.GetAllTorrentClients())
         {
             if (client.CategorySeeding.MinimumReportedSeeders < 0 || client.CategorySeeding.MinimumUploadInactivitySeconds < 0
@@ -172,7 +189,7 @@ public static class ConfigValidationHelper
                 foreach (var rule in TrackerRules.ForTorrent(config, new TorrentInfo { ClientInstanceId = id, Category = category }))
                 {
                     var resolved = ProtectionOverrideConfig.Merge(inherited, rule.Protection);
-                    if (TrackerProtectionValidation.ValidateResolved(resolved?.Resolve()) is { } ruleError) return $"Tracker '{rule.Name ?? rule.Uri}' on '{id}', category '{category}': {ruleError}";
+                    if (TrackerProtectionValidation.ValidateResolved(resolved?.Resolve()) is { } ruleError) return $"Tracker '{rule.Name ?? TrackerRules.Host(rule.Uri)}' on '{id}', category '{category}': {ruleError}";
                 }
             }
         }
@@ -231,6 +248,9 @@ public static class ConfigValidationHelper
             || arr.Torrent.SharedFileFilters.Any(name => !shared.Any(item => item.Name == name))))
             return (false, "Arr shared file filter references must name a configured list.");
 
+        foreach (var (name, arr) in config.ArrInstances)
+            if (arr.ArrErrorCodesToBlocklist == null || arr.ArrErrorCodesToBlocklist.Any(value => value == null))
+                return (false, $"Integration '{name}': Arr error codes to blocklist must contain only strings.");
         foreach (var (name, arr) in config.ArrInstances)
             if (FailedTorrentRouting.Validate(config, arr) is { } routeError)
                 return (false, $"Integration '{name}': {routeError}");

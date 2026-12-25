@@ -37,6 +37,34 @@ class OpenApiDriftTests(unittest.TestCase):
         self.assertTrue(schemas["TorrentFileInventoryItem"]["properties"]["expectedLocalPath"]["nullable"])
         self.assertTrue(schemas["MaintenanceInspectionStatus"]["properties"]["lastError"]["nullable"])
 
+    def test_checked_in_contract_documents_active_runs_and_targeted_cancellation(self):
+        contract = json.loads((SCRIPT.parents[1] / "docs/assets/openapi.json").read_text())
+        props = contract["components"]["schemas"]["MaintenanceStatus"]["properties"]
+        self.assertIn("currentRun", props)
+        self.assertEqual(props["currentRuns"], {
+            "type": "array", "items": {"$ref": "#/components/schemas/MaintenanceRunSummary"}})
+        for prefix in ("/web", "/api"):
+            self.assertIn("202", contract["paths"][prefix + "/maintenance/cancel"]["post"]["responses"])
+            cancel = contract["paths"][prefix + "/maintenance/cancel/{runId}"]["post"]
+            self.assertEqual(cancel["parameters"], [
+                {"name": "runId", "in": "path", "required": True, "schema": {"type": "string"}}])
+            self.assertEqual(set(cancel["responses"]), {"202", "401", "404"})
+            self.assertEqual(cancel.get("security"), [{"bearerAuth": []}] if prefix == "/api" else None)
+
+    def test_maintenance_generation_omits_internal_properties(self):
+        generated = {"paths": {}}
+        module.apply_maintenance(generated)
+        schemas = generated["components"]["schemas"]
+        diagnostic = schemas["MaintenanceDiagnostic"]["properties"]
+        self.assertNotIn("torrentHashes", diagnostic)
+        self.assertIn("affectedTorrents", diagnostic)
+        self.assertIn("examples", diagnostic)
+        self.assertNotIn("inspectionCursors", schemas["MaintenancePlan"]["properties"])
+        self.assertNotIn("reviewedOrphanIdentity", schemas["MaintenanceAction"]["properties"])
+        self.assertNotIn("expectedMissing", schemas["TorrentFileInventoryItem"]["properties"])
+        self.assertIn("expectedLocalPath", schemas["TorrentFileInventoryItem"]["properties"])
+        self.assertEqual(module.maintenance_drift(json.loads((SCRIPT.parents[1] / "docs/assets/openapi.json").read_text())), [])
+
     def test_maintenance_generation_detects_missing_inspection_evidence(self):
         generated = {"paths": {}}
         module.apply_maintenance(generated)

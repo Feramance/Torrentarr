@@ -10,19 +10,35 @@ permissions:
 
 jobs:
   audit:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-    - uses: actions/checkout@v7
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        persist-credentials: false
     - name: Compare OpenAPI with qBitrr master
-      continue-on-error: true
       env:
         QBITRR_OPENAPI_REF: master
       run: |
-        set -o pipefail
+        set +e
         bash scripts/check-openapi-drift.sh docs/assets/openapi.json 2>&1 | tee qbitrr-master-drift.txt
+        result=${PIPESTATUS[0]}
+        set -e
+        case "$result" in
+          0) echo "Upstream parity: no drift" >> "$GITHUB_STEP_SUMMARY" ;;
+          1)
+            if grep -q '^OpenAPI parity failed with ' qbitrr-master-drift.txt; then
+              echo "Upstream parity: differences found; see report" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Upstream parity: comparison failed" >> "$GITHUB_STEP_SUMMARY"
+              exit 1
+            fi
+            ;;
+          *) echo "Upstream parity: comparison failed" >> "$GITHUB_STEP_SUMMARY"; exit "$result" ;;
+        esac
     - name: Upload drift report
       if: always()
-      uses: actions/upload-artifact@v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: qbitrr-master-drift
         path: qbitrr-master-drift.txt

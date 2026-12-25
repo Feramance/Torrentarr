@@ -41,18 +41,26 @@ public interface ISafeDeletionService
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Intent-aware removal is unsupported by this deletion service."));
     Task<SafeDeletionResult> RemoveObservedTorrentAsync(TorrentInfo expected, TorrentRemovalIntent intent, CancellationToken ct = default)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Observed removal is unsupported by this deletion service."));
+    Task<SafeDeletionResult> RemoveRejectedAllowlistTorrentAsync(TorrentInfo expected, Func<CancellationToken, Task<bool?>> verify,
+        CancellationToken ct = default)
+        => Task.FromResult(new SafeDeletionResult(false, true, 0, "Allowlist-aware removal is unsupported by this deletion service."));
+    Task<SafeDeletionResult> RemoveConfiguredQueueRejectionAsync(TorrentInfo expected, Func<CancellationToken, Task<bool>> verify,
+        CancellationToken ct = default)
+        => Task.FromResult(new SafeDeletionResult(false, true, 0, "Journaled Arr queue rejection removal is unsupported."));
+    Task<SafeDeletionResult> RemoveSlowTorrentAsync(TorrentInfo expected, int maxEta, CancellationToken ct = default, bool respectAlternateSpeedLimits = false)
+        => Task.FromResult(new SafeDeletionResult(false, true, 0, "Slow-download removal is unsupported by this deletion service."));
     Task<SafeDeletionResult> RemoveUnimportedTorrentAsync(TorrentInfo expected, TorrentRemovalIntent intent, CancellationToken ct = default)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Removal before import confirmation is unsupported by this deletion service."));
     Task<SafeDeletionResult> RemoveMaintenanceTorrentAsync(string clientInstanceId, string hash, bool removeContent, TorrentInventory inventory, CancellationToken ct = default);
     Task<SafeDeletionResult> RemoveUnregisteredTorrentAsync(string clientInstanceId, string hash, TorrentInventory inventory, string trackerKey, CancellationToken ct = default)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Registration cleanup is unsupported by this deletion service."));
-    Task<SafeDeletionResult> QuarantineFileAsync(string clientInstanceId, string localPath, CancellationToken ct = default);
-    Task<SafeDeletionResult> DeleteOrphanFileAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default);
-    Task<SafeDeletionResult> DeleteEmptyOrphanDirectoryAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default);
+    Task<SafeDeletionResult> QuarantineFileAsync(string clientInstanceId, string localPath, CancellationToken ct = default, string? reviewedIdentity = null);
+    Task<SafeDeletionResult> DeleteOrphanFileAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default, string? reviewedIdentity = null);
+    Task<SafeDeletionResult> DeleteEmptyOrphanDirectoryAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default, string? reviewedIdentity = null);
     IReadOnlyList<string> GetRecoveryPaths() => [];
     IReadOnlyList<RecycleEntry> InspectRecycleEntries(string clientInstanceId) => [];
     IReadOnlyList<RecycleFileSnapshot> InspectRecycleFiles(RecycleEntry entry) => [];
-    Task<long> PurgeRecycleEntryAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files, CancellationToken ct = default) => throw new NotSupportedException();
+    Task<long> PurgeRecycleEntryAsync(string clientInstanceId, string key, IReadOnlyList<RecycleFileSnapshot> files, CancellationToken ct = default, Action<long>? fileDeleted = null) => throw new NotSupportedException();
     void RegisterLegacyRecycleEntry(string clientInstanceId, string path) => throw new NotSupportedException();
 }
 
@@ -69,6 +77,7 @@ public interface IMaintenanceCoordinator
     Task<MaintenanceRunSummary> ApplyOnceAsync(string planId, CancellationToken ct = default);
     Task<MaintenanceRunSummary> RunAsync(IEnumerable<string>? instanceIds = null, string trigger = "manual", CancellationToken ct = default, IEnumerable<MaintenanceOperation>? operations = null);
     void Cancel();
+    bool Cancel(string runId) => false;
     IReadOnlyList<MaintenanceRunSummary> GetHistory(int limit = 50);
 }
 

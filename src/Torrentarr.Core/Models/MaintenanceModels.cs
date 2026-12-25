@@ -38,6 +38,11 @@ public enum MaintenanceActionKind
 
 public sealed class MaintenanceAction
 {
+    [Newtonsoft.Json.JsonIgnore]
+    [JsonIgnore]
+    public string? ReviewedOrphanIdentity { get; init; }
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public IReadOnlyList<RecycleFileSnapshot> ReviewedRecycleFiles { get; init; } = [];
     public string Id { get; init; } = Guid.NewGuid().ToString("N");
     public MaintenanceActionKind Kind { get; init; }
     public MaintenanceOperation Operation { get; set; }
@@ -132,6 +137,7 @@ public sealed class MaintenanceStatus
     public List<MaintenanceInspectionStatus> Inspections { get; init; } = new();
     public bool Running { get; init; }
     public MaintenanceRunSummary? CurrentRun { get; init; }
+    public List<MaintenanceRunSummary> CurrentRuns { get; init; } = new();
     public MaintenanceRunSummary? LastRun { get; init; }
     public Dictionary<string, bool> Armed { get; init; } = new();
     public Dictionary<string, List<MaintenanceOperation>> ArmedOperations { get; init; } = new();
@@ -259,6 +265,7 @@ public sealed class MaintenanceRecoveryStatus
     public string Stage { get; init; } = "";
     public string Reason { get; init; } = "";
     public int Attempts { get; init; }
+    public bool RequiresAttention { get; init; } = true;
     public DateTimeOffset? FailureSince { get; init; }
 }
 
@@ -283,7 +290,10 @@ public sealed class TorrentAutomationStatus
 public sealed record ProtectionIssueSummary(string ClientInstanceId, string Code, string Subject, string Title, int AffectedTorrents);
 
 public sealed record RecycleEntry(string Key, string ClientInstanceId, string Source, string Destination,
-    DateTimeOffset RecycledAt, string State, string? TorrentHash = null);
+    DateTimeOffset RecycledAt, string State, string? TorrentHash = null)
+{
+    public string? StorageRoot { get; init; }
+}
 
 public sealed class CleanupClientStatus
 {
@@ -293,7 +303,11 @@ public sealed class CleanupClientStatus
     public List<string> Notices { get; init; } = [];
 }
 
-public sealed record RecycleFileSnapshot(string Path, long Bytes, long LastWriteTicks);
+public sealed record RecycleFileSnapshot(string Path, long Bytes, long LastWriteTicks)
+{
+    [Newtonsoft.Json.JsonIgnore, JsonIgnore]
+    public string? ReviewedIdentity { get; init; }
+}
 
 public sealed record TorrentAutomationIssue(string ClientInstanceId, string TorrentHash, string TorrentName, string Reason, long AddedOn)
 {

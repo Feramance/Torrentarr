@@ -83,7 +83,7 @@ public sealed class StalledUploadTrackerTests
         var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
         var tracker = new StalledUploadTracker(time);
         var gap = TimeSpan.FromSeconds(60);
-        var torrent = new TorrentInfo { Hash = "idle", Progress = 1, AddedOn = 1, State = "uploading", NumSeeds = 0, NumLeechs = 0, Uploaded = 1 };
+        var torrent = new TorrentInfo { Hash = "idle", Progress = 1, AmountLeft = 0, UploadSpeed = 0, AddedOn = 1, State = "uploading", NumSeeds = 0, NumLeechs = 0, Uploaded = 1 };
         List<TorrentTracker> trackers = [new() { Status = 4 }];
         tracker.ObserveDisconnected(torrent, trackers, gap).Should().Be(TimeSpan.Zero);
         time.Advance(TimeSpan.FromSeconds(30));

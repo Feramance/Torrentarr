@@ -13,6 +13,7 @@ using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.ApiClients.Arr;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
 
@@ -41,11 +42,20 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     private JArray _commandInventory = [new JObject { ["id"] = 100, ["name"] = "ManualImport", ["status"] = "completed" }];
     private int _movieFileId;
     private int? _installedScore = 1730;
+    private JObject? _fileMediaInfo;
+    private bool? _installedCutoff;
+    private bool? _embeddedCutoff;
+    private int? _fileMovieId = 10;
+    private int? _embeddedMovieId;
+    private string _serverVersion = "4.0.20.3014";
     private bool _batchUnsupported;
     private bool _emptyMovieCatalog;
     private int _movieCatalogStatus = 200;
     private int _queueReads;
     private int _previewReads;
+    private string? _caseSensitivePreviewId;
+    private bool _refreshNormalizesDownloadId;
+    private readonly ConcurrentQueue<string?> _previewIds = new();
     private bool _replaceBeforeImportConfirmation;
     private readonly ConcurrentQueue<int[]> _fileBatches = new();
     private int _commandStatus = 201;
@@ -154,6 +164,73 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task RadarrMovieMetadataUsesVerifiedFileWithLegacyOrStreamMediaInfo(bool streamMetadata, bool batchUnsupported)
+    {
+        _serverVersion = streamMetadata ? "7.1.2.11103" : "6.4.4.10685";
+        _fileMediaInfo = streamMetadata
+            ? JObject.Parse("""{"resolution":"1920x1080","audioStreams":[{"codec":"AAC","language":"eng"}],"subtitleStreams":[{"language":"eng"}]}""")
+            : JObject.Parse("""{"resolution":"1920x1080","audioCodec":"AAC","audioLanguages":"eng","subtitles":"eng"}""");
+        _batchUnsupported = batchUnsupported;
+        _movieFileId = 6755;
+        _installedCutoff = true;
+        _embeddedCutoff = false;
+        using var client = new RadarrClient(_config.ArrInstances["Radarr-Movies"].URI, "fixture-secret");
+        (await client.GetSystemInfoAsync()).Version.Should().Be(_serverVersion);
+
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, new DatabaseRestartCoordinator());
+        await sync.SyncAsync("Radarr-Movies");
+        var movie = await _db.Movies.AsNoTracking().SingleAsync();
+        movie.MovieFileId.Should().Be(6755);
+        movie.QualityMet.Should().BeFalse("the scoped installed file supersedes the embedded cutoff");
+        movie.CustomFormatScore.Should().Be(1730);
+        movie.CustomFormatNames.Should().Equal("HDR");
+        _fileBatches.Should().ContainSingle().Which.Should().Equal(6755);
+    }
+
+    [Fact]
+    public async Task RadarrMovieMetadataDoesNotUseContradictoryParents()
+    {
+        _movieFileId = 6755;
+        _installedCutoff = _embeddedCutoff = true;
+        _fileMovieId = 11;
+        _embeddedMovieId = 12;
+        var issues = new Mock<IOperationalIssueReporter>();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, _config, _db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+        await sync.SyncAsync("Radarr-Movies");
+        var movie = await _db.Movies.AsNoTracking().SingleAsync();
+        movie.MovieFileId.Should().Be(6755);
+        movie.QualityMet.Should().BeFalse("unattributed metadata cannot prove the cutoff is met");
+        movie.CustomFormatScore.Should().BeNull();
+        movie.CustomFormatNames.Should().BeNull();
+        movie.Reason.Should().Be(ArrSyncService.MovieFileMetadataUnavailable);
+        issues.Verify(i => i.ReportAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.movie-file-metadata"), It.IsAny<CancellationToken>()), Times.Once());
+        var arr = _config.ArrInstances["Radarr-Movies"];
+        arr.Search.SearchMissing = true;
+        await _db.Movies.ExecuteUpdateAsync(query => query.SetProperty(row => row.Monitored, true));
+        var executor = new Mock<ISearchExecutor>(MockBehavior.Strict);
+        executor.Setup(item => item.ExecuteSearchesAsync("Radarr-Movies",
+            It.Is<IEnumerable<SearchCandidate>>(items => !items.Any()), It.IsAny<CancellationToken>())).ReturnsAsync(new SearchResult());
+        var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, _db, _config, executor.Object, sync);
+        await media.SearchMissingMediaAsync("movies");
+        arr.Search.DoUpgradeSearch = true;
+        await media.SearchQualityUpgradesAsync("movies");
+        (await media.GetCustomFormatUnmetMediaAsync("movies")).UnmetMedia.Should().BeEmpty();
+
+        _fileMovieId = null; // Earlier/partial compatible resources may omit the parent while the movie links the exact file ID.
+        _installedCutoff = true;
+        await sync.SyncAsync("Radarr-Movies");
+        movie = await _db.Movies.AsNoTracking().SingleAsync();
+        movie.QualityMet.Should().BeFalse();
+        movie.CustomFormatScore.Should().Be(1730);
+        movie.Reason.Should().NotBe(ArrSyncService.MovieFileMetadataUnavailable);
+        issues.Verify(i => i.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(r => r.Code == "arr.sync.movie-file-metadata"), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once());
+    }
+
+    [Theory]
     [InlineData(200, false)]
     [InlineData(200, true)]
     [InlineData(403, false)]
@@ -184,7 +261,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
             await FluentActions.Awaiting(() => sync.SyncAsync(instance)).Should().ThrowAsync<ArrApiException>();
 
         var resolved = _issues.Invocations.Where(i => i.Method.Name == nameof(IOperationalIssueReporter.ResolveVerifiedAsync))
-            .Select(i => (OperationalIssueReport)i.Arguments[0]!).ToList();
+            .Select(i => (OperationalIssueReport)i.Arguments[0]!).Where(report => report.SubjectType == "profile").ToList();
         if (catalogStatus == 200 && !emptyCatalog)
         {
             resolved.Select(r => r.SubjectId).Should().BeEquivalentTo(["11", "12"]);
@@ -257,6 +334,72 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         _preview[0]!["customFormatScore"] = incoming;
         await Service().TriggerImportAsync(_torrent, "movies");
         _commands.Count.Should().Be(allowed ? 1 : 0);
+    }
+
+    [Theory]
+    [InlineData("radarr", false)]
+    [InlineData("sonarr", false)]
+    [InlineData("radarr", true)]
+    public async Task ImportUsesCaseSensitiveDownloadIdForBothPreviews(string type, bool hasQueueEvidence)
+    {
+        _torrent.Hash = new string('a', 40);
+        var arrId = _torrent.Hash.ToUpperInvariant();
+        _caseSensitivePreviewId = arrId;
+        _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _torrent);
+        _client.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _files);
+        if (hasQueueEvidence) _queue[0]!["downloadId"] = arrId;
+        else _queue = [];
+        _preview[0]!["downloadId"] = arrId;
+        _preview[0]!["customFormatScore"] = 750;
+
+        _config.ArrInstances["Radarr-Movies"].Type = type;
+        if (type == "sonarr")
+        {
+            _preview[0]!["series"] = new JObject { ["id"] = 10 };
+            _preview[0]!["episodes"] = new JArray(new JObject { ["id"] = 11 });
+        }
+
+        var result = await Service().TriggerImportAsync(_torrent, "movies");
+
+        result.Success.Should().BeTrue(result.Message);
+        _previewIds.Should().Equal(hasQueueEvidence ? [arrId, arrId] : [_torrent.Hash, arrId, arrId]);
+        _commands.Single()["files"]![0]!["downloadId"]!.Value<string>().Should().Be(arrId);
+    }
+
+    [Fact]
+    public async Task RadarrRescueUsesTheExactDownloadIdFromTheMatchingQueueRecord()
+    {
+        var arrId = _torrent.Hash.ToUpperInvariant();
+        _caseSensitivePreviewId = arrId;
+        _queue[0]!["downloadId"] = arrId;
+        _preview[0]!["downloadId"] = arrId;
+
+        (await Service().TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+
+        _previewIds.Should().Equal(arrId);
+        _commands.Single()["files"]![0]!["downloadId"]!.Value<string>().Should().Be(arrId);
+    }
+
+    [Fact]
+    public async Task RadarrRescueDoesNotSubmitStaleDownloadIdSpelling()
+    {
+        _torrent.Hash = new string('a', 40);
+        var arrId = _torrent.Hash.ToUpperInvariant();
+        _caseSensitivePreviewId = arrId;
+        _refreshNormalizesDownloadId = true;
+        _queue[0]!["downloadId"] = arrId;
+        _preview[0]!["downloadId"] = arrId;
+        _config.ArrInstances["Radarr-Movies"].Search.ForceMinimumCustomFormat = false;
+        _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _torrent);
+        _client.Setup(client => client.GetTorrentFilesAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _files);
+
+        var service = Service();
+        var stale = await service.TryRescueImportAsync(_torrent, "movies");
+        _commands.Should().BeEmpty();
+        stale.Should().Be(ImportRescueOutcome.NotApplicable);
+
+        (await service.TryRescueImportAsync(_torrent, "movies")).Should().Be(ImportRescueOutcome.Pending);
+        _commands.Single()["files"]![0]!["downloadId"]!.Value<string>().Should().Be(_torrent.Hash);
     }
 
     [Fact]
@@ -352,14 +495,19 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         if (imported) _history = [new JObject { ["id"] = 99, ["movieId"] = 10, ["downloadId"] = _torrent.Hash,
             ["eventType"] = "downloadFolderImported", ["date"] = _clock.Now.ToString("O") }];
         if (activeCommand) _commandInventory[0]!["status"] = "started";
-        _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(() => readded ? [new TorrentInfo { Hash = _torrent.Hash, AddedOn = 2 }] : []);
         _config.ArrInstances["Radarr-Movies"].Torrent.RescueBlockedImports = false;
 
         AddArrSharingServer();
         await service.ReconcileImportRescuesAsync("other");
         HasPendingReceipt(_db).Should().BeTrue();
+        var components = ConfigurationDependencies.Calculate(Newtonsoft.Json.JsonConvert.SerializeObject(_config), 1);
+        _config.Apply(_config, 1, components);
+        using var operation = _config.BeginOperation("Radarr-Movies");
+        _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Callback(() => _config.Apply(_config, 2, components))
+            .ReturnsAsync(() => readded ? [new TorrentInfo { Hash = _torrent.Hash, AddedOn = 2 }] : []);
         await service.ReconcileImportRescuesAsync("movies");
+        _config.LatestRevision.Should().Be(2);
 
         _db.ChangeTracker.Clear();
         var confirmed = imported && !activeCommand && !readded;
@@ -594,6 +742,23 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ManagedStoragePauseDefersParkingWithoutReportingAnIssue(bool tagged)
+    {
+        EnableParking();
+        _torrent.State = "stoppedDL";
+        if (tagged) _torrent.Tags = TorrentTags.FreeSpacePaused;
+        else MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(_torrent), new PauseOwnership { Owned = true, AddedOn = _torrent.AddedOn });
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+        _torrent.Category.Should().Be("movies");
+        _queueDeletes.Should().BeEmpty();
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        _issues.Verify(reporter => reporter.ReportAsync(It.Is<OperationalIssueReport>(report => report.Code == "torrent.failed-category"),
+            It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ParkingPreservesCategoryWhileHnrIsUnmetOrClearanceChanges(bool changes)
@@ -611,11 +776,41 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     }
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ParkingRetriesOnlyWhenTheCategoryCommandNeverDispatched(bool notDispatched)
+    {
+        EnableParking();
+        _client.Setup(client => client.SetCategoryAsync(It.IsAny<List<string>>(), "parked", It.IsAny<CancellationToken>()))
+            .ThrowsAsync(notDispatched ? new MutationNotDispatchedException("Fixture configuration changed") : new IOException("Fixture response lost"));
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+        _torrent.Category.Should().Be("movies");
+        _queueDeletes.Should().BeEmpty();
+
+        using var restartedDb = OpenDb();
+        _client.Invocations.Clear();
+        EnableParking();
+        await Service(restartedDb).ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), "parked", It.IsAny<CancellationToken>()),
+            notDispatched ? Times.Once() : Times.Never());
+        _torrent.Category.Should().Be(notDispatched ? "parked" : "movies");
+        _queueDeletes.Should().HaveCount(notDispatched ? 1 : 0);
+        File.ReadAllText(Path.Combine(_directory, "Movie", "video.mkv")).Should().Be("data");
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task ParkingRetainsPayloadAndResumesOnlyTheQueueStepAfterRestart(bool blocklist)
     {
         EnableParking();
+        _queue[0]!["downloadClient"] = "Client alias not mapped by Torrentarr";
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist, replace: true);
+        _torrent.Category.Should().Be("movies");
+        _queueDeletes.Should().BeEmpty();
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        // A missing name permits exact-path attribution; a contradictory name does not.
+        _queue[0]!["downloadClient"] = null;
         _queueDeleteStatus = 403;
         await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist, replace: true);
         _torrent.Category.Should().Be("parked");
@@ -645,6 +840,29 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         else
             (await restartedDb.SonarrSearchRetries.CountAsync()).Should().Be(0);
         FailedTorrentReceipt.BlocksRemoval(restartedDb, _torrent).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData(false, 1, 1)]
+    [InlineData(true, 0, 0)]
+    public async Task ParkingSonarrBlocklistsOneDownloadWithMultipleEpisodeRows(bool otherPath, int deletes, int retries)
+    {
+        EnableParking();
+        _config.ArrInstances["Radarr-Movies"].Type = "sonarr";
+        _queue[0]!["seriesId"] = 10;
+        _queue[0]!["episodeId"] = 42;
+        var sibling = _queue[0]!.DeepClone();
+        sibling["id"] = 8;
+        sibling["episodeId"] = 43;
+        if (otherPath) sibling["outputPath"] = "/another-client/Movie";
+        _queue.Add(sibling);
+
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+
+        _torrent.Category.Should().Be(otherPath ? "movies" : "parked");
+        _queueDeletes.Should().HaveCount(deletes);
+        (await _db.SonarrSearchRetries.CountAsync()).Should().Be(retries);
+        _client.Verify(client => client.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Theory]
@@ -764,7 +982,12 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                 switch (context.Request.Url!.AbsolutePath)
                 {
                     case "/api/v3/queue":
-                        Interlocked.Increment(ref _queueReads);
+                        if (Interlocked.Increment(ref _queueReads) == 2 && _refreshNormalizesDownloadId)
+                        {
+                            _caseSensitivePreviewId = _torrent.Hash;
+                            _queue[0]!["downloadId"] = _torrent.Hash;
+                            _preview[0]!["downloadId"] = _torrent.Hash;
+                        }
                         response = new JObject { ["page"] = 1, ["pageSize"] = 100, ["totalRecords"] = _queue.Count, ["records"] = _queue.DeepClone() }; break;
                     case "/api/v3/queue/7" when context.Request.HttpMethod == "DELETE":
                         _queueDeletes.Enqueue((context.Request.QueryString["removeFromClient"],
@@ -776,6 +999,18 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                     case "/api/v3/movie":
                         context.Response.StatusCode = _movieCatalogStatus;
                         response = _emptyMovieCatalog ? new JArray() : new JArray(MovieEvidence());
+                        break;
+                    case "/api":
+                        response = new JObject { ["current"] = "v3" };
+                        break;
+                    case "/api/v3/system/status":
+                        response = new JObject { ["version"] = _serverVersion };
+                        break;
+                    case "/api/v3/series/10":
+                        response = new JObject { ["id"] = 10, ["qualityProfileId"] = 2 };
+                        break;
+                    case "/api/v3/episode/11":
+                        response = new JObject { ["id"] = 11, ["seriesId"] = 10, ["episodeFileId"] = 0, ["hasFile"] = false };
                         break;
                     case "/api/v3/movie/10":
                         response = MovieEvidence();
@@ -799,7 +1034,10 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                             _movieFileId = 6756;
                             _installedScore = 1000;
                         }
-                        response = _preview.DeepClone();
+                        var downloadId = context.Request.QueryString["downloadId"];
+                        _previewIds.Enqueue(downloadId);
+                        response = _caseSensitivePreviewId != null && _caseSensitivePreviewId != downloadId
+                            ? new JArray() : _preview.DeepClone();
                         break;
                     case "/api/v3/history/since": response = _history.DeepClone(); break;
                     case "/api/v3/command" when context.Request.HttpMethod == "GET": response = _commandInventory.DeepClone(); break;
@@ -827,13 +1065,20 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         ["qualityProfileId"] = 2,
         ["movieFileId"] = _movieFileId,
         ["hasFile"] = _movieFileId > 0,
-        ["movieFile"] = new JObject { ["id"] = _movieFileId }
+        ["movieFile"] = new JObject
+        {
+            ["id"] = _movieFileId,
+            ["movieId"] = _embeddedMovieId,
+            ["qualityCutoffNotMet"] = _embeddedCutoff
+        }
     };
 
     private JObject MovieFileEvidence() => new()
     {
         ["id"] = _movieFileId,
-        ["movieId"] = 10,
+        ["movieId"] = _fileMovieId,
+        ["qualityCutoffNotMet"] = _installedCutoff,
+        ["mediaInfo"] = _fileMediaInfo?.DeepClone(),
         ["customFormatScore"] = _installedScore,
         ["customFormats"] = _installedScore.HasValue
             ? new JArray(new JObject { ["id"] = 8, ["name"] = "HDR" }) : null

@@ -166,7 +166,7 @@ public partial class ArrImportService
                 profile = await ReadFormatProfileAsync(read, series);
                 foreach (var episodeId in row.Targets)
                 {
-                    var episode = await ReadFormatResourceAsync(read, "episode", episodeId);
+                    var episode = await ReadSonarrEpisodeEvidenceAsync(read, id, episodeId);
                     if (episode["seriesId"]?.Value<int?>() != id) return null;
                     await AddLiveFileScoreAsync(read, "episode", episode, profile, installed);
                 }
@@ -186,7 +186,7 @@ public partial class ArrImportService
                 if (book["authorId"]?.Value<int?>() is not > 0) return null;
                 profile = await ReadFormatProfileAsync(read, await ReadFormatResourceAsync(read, "author", book["authorId"]!.Value<int>()));
                 installed = await ReadFormatFileListAsync(read, "bookfile", "bookId", id, profile);
-                if (installed.Count == 0 && book["hasFile"]?.Value<bool?>() == true) return null;
+                if (ReadarrBookInventoryIncomplete(book, installed.Count)) return null;
                 break;
             default:
                 return null;
@@ -232,9 +232,15 @@ public partial class ArrImportService
     private static async Task<List<int?>> ReadFormatFileListAsync(Func<string, Task<JToken>> read, string kind, string target, int id, JObject? profile)
     {
         var files = await read($"{kind}?{target}={id}") as JArray ?? throw new IOException("Invalid installed file inventory.");
-        if (files.Any(file => file is not JObject || file["id"]?.Value<int?>() is not > 0
-            || file[target]?.Value<int?>() is int owner && owner != id))
-            throw new IOException("Arr did not confirm the installed file inventory.");
+        ValidateInstalledFileInventory(files, target, id);
         return files.Select(file => CustomFormatScore(file, profile)).ToList();
+    }
+
+    private static void ValidateInstalledFileInventory(JArray files, string target, int id)
+    {
+        var ids = new HashSet<int>();
+        if (files.Any(file => file is not JObject || file["id"]?.Value<int?>() is not (> 0 and var fileId)
+            || !ids.Add(fileId) || file[target]?.Value<int?>() is int owner && owner != id))
+            throw new IOException("Arr did not confirm the installed file inventory.");
     }
 }

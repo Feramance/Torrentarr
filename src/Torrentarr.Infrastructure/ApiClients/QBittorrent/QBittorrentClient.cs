@@ -1,10 +1,12 @@
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Newtonsoft.Json;
 using RestSharp;
 using Torrentarr.Infrastructure.Http;
 using Torrentarr.Core.Services;
 using System.Net;
+using System.Collections.Concurrent;
 
 namespace Torrentarr.Infrastructure.ApiClients.QBittorrent;
 
@@ -32,7 +34,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     public string? LastConnectionFailure { get; private set; }
     public TorrentClientConnectionFailureKind LastConnectionFailureKind { get; private set; }
 
-    /// <summary>Set when <see cref="LoginAsync"/> returns false; includes HTTP status and cookie names.</summary>
+    /// <summary>Set when <see cref="LoginAsync"/> returns false; excludes response bodies and cookie values.</summary>
     public string? LastLoginFailure { get; private set; }
 
     public QBittorrentClient(string host, int port, string username, string password, bool skipTlsVerify = false, string instanceId = "qBit", string? apiKey = null)
@@ -67,7 +69,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         using var scope = Serilog.Context.LogContext.PushProperty("ClientInstance", Identity.InstanceId);
         return recordHistory
             ? await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
-                () => HttpRetryHelper.ExecuteQBitAsync(_client, request, ct), Identity.InstanceId)
+                () => HttpRetryHelper.ExecuteQBitAsync(_client, request, ct), Identity.InstanceId, ct)
             : await HttpRetryHelper.ExecuteQBitAsync(_client, request, ct);
     }
 
@@ -115,14 +117,12 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     private async Task<bool> ExecuteMutationAsync(RestRequest request, string? hash, CancellationToken ct)
     {
         var response = await ExecuteAuthenticatedAsync(request, ct);
-        ct.ThrowIfCancellationRequested();
-        if (!response.IsSuccessful)
-        {
-            var diagnosis = ResponseFailure.Diagnose(response, "qBittorrent", request.Resource)!;
-            Serilog.Log.Warning("qBittorrent [{Instance}] {Operation} unsuccessful for {Hash}: {Summary}; cause={Cause}; HTTP {Status}, {ResponseStatus}",
-                Identity.InstanceId, request.Resource, hash, diagnosis.Summary, diagnosis.Cause, (int)response.StatusCode, response.ResponseStatus);
-        }
-        return response.IsSuccessful;
+        if (response.IsSuccessful) return true;
+        ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
+        var diagnosis = ResponseFailure.Diagnose(response, "qBittorrent", request.Resource)!;
+        Serilog.Log.Warning("qBittorrent [{Instance}] {Operation} unsuccessful for {Hash}: {Summary}; cause={Cause}; HTTP {Status}, {ResponseStatus}",
+            Identity.InstanceId, request.Resource, hash, diagnosis.Summary, diagnosis.Cause, (int)response.StatusCode, response.ResponseStatus);
+        return false;
     }
 
     private static List<T> ReadInventoryList<T>(RestResponse response)
@@ -180,11 +180,10 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             return true;
         }
 
-        var cookieNames = cookies.Count == 0 ? "(none)" : string.Join(", ", cookies.Select(c => c.Name));
-        var body = string.IsNullOrWhiteSpace(response.Content) ? "(empty)" : TruncateForLog(response.Content.Trim());
-        LastLoginFailure =
-            $"HTTP {(int)response.StatusCode} {response.StatusCode}; body={body}; cookies=[{cookieNames}]; {failureReason}";
-        LastConnectionFailureKind = string.Equals(response.Content?.Trim(), "Fails.", StringComparison.OrdinalIgnoreCase)
+        LastLoginFailure = $"HTTP {(int)response.StatusCode} {response.StatusCode}; {failureReason}";
+        LastConnectionFailureKind = response.StatusCode == HttpStatusCode.Unauthorized
+            || (response.StatusCode == HttpStatusCode.OK
+                && string.Equals(response.Content?.Trim(), "Fails.", StringComparison.OrdinalIgnoreCase))
             ? TorrentClientConnectionFailureKind.AuthenticationRejected
             : TorrentClientConnectionFailureKind.Transient;
         var transport = response.ErrorException == null ? response.ResponseStatus.ToString() : DiagnosticText.Error(response.ErrorException);
@@ -248,9 +247,6 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         return cookies;
     }
 
-    private static string TruncateForLog(string value, int max = 80)
-        => value.Length <= max ? value : value[..max] + "…";
-
     /// <summary>
     /// Get application version
     /// </summary>
@@ -300,7 +296,11 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         AddAuthCookie(request);
         var response = await ExecuteAuthenticatedAsync(request, ct);
         ct.ThrowIfCancellationRequested();
-        return ReadInventoryList<TorrentInfo>(response).SingleOrDefault(torrent => torrent.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
+        var inventory = ReadInventoryList<TorrentInfo>(response);
+        if (inventory.Count == 0) return null;
+        if (inventory.Count == 1 && string.Equals(inventory[0]?.Hash, hash, StringComparison.OrdinalIgnoreCase))
+            return inventory[0];
+        throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent by hash", "malformed-response"));
     }
 
     /// <summary>
@@ -332,16 +332,21 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         request.AddParameter("hashes", string.Join("|", hashes));
         request.AddParameter("deleteFiles", deleteFiles.ToString().ToLower());
 
-        // A retry could hide whether an earlier delete reached the server.
+        return await ExecuteConfirmedMutationOnceAsync(request, "removal", ct);
+    }
+
+    private async Task<bool> ExecuteConfirmedMutationOnceAsync(RestRequest request, string operation, CancellationToken ct)
+    {
+        // A retry could hide whether an earlier mutation reached the server.
         using var scope = Serilog.Context.LogContext.PushProperty("ClientInstance", Identity.InstanceId);
         var response = await Torrentarr.Infrastructure.Services.WorkerHistory.ExecuteAsync(request,
             () => HttpRetryHelper.ExecuteQBitOnceAsync(_client, request, ct), Identity.InstanceId, ct);
         if (response.IsSuccessful) return true;
-        ct.ThrowIfCancellationRequested();
+        ConfigMutationGuard.DispatchedActionToken(ct).ThrowIfCancellationRequested();
         if ((int)response.StatusCode is >= 400 and < 500
-            && response.StatusCode is not System.Net.HttpStatusCode.RequestTimeout and not System.Net.HttpStatusCode.TooManyRequests)
+            && response.StatusCode is not HttpStatusCode.RequestTimeout and not HttpStatusCode.TooManyRequests)
             return false;
-        throw new HttpRequestException($"Remote removal outcome is uncertain (HTTP {(int)response.StatusCode}).",
+        throw new HttpRequestException($"Remote {operation} outcome is uncertain (HTTP {(int)response.StatusCode}).",
             response.ErrorException, response.StatusCode);
     }
 
@@ -483,20 +488,65 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         return ReadInventoryList<string>(response);
     }
 
+    private static readonly AsyncLocal<TrackerReadPass?> CurrentTrackerReadPass = new();
+
+    internal sealed class TrackerReadPass : IDisposable
+    {
+        private readonly TrackerReadPass? _previous = CurrentTrackerReadPass.Value;
+        private readonly ConcurrentDictionary<string, byte> _timedOutClients = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, byte> _reportedTimeouts = new(StringComparer.OrdinalIgnoreCase);
+
+        internal TrackerReadPass() => CurrentTrackerReadPass.Value = this;
+
+        internal bool IsDeferred(string clientId) => _timedOutClients.ContainsKey(clientId);
+        internal void Defer(string clientId) => _timedOutClients.TryAdd(clientId, 0);
+        internal bool TryReportTimeout(string clientId) => _reportedTimeouts.TryAdd(clientId, 0);
+
+        public void Dispose() => CurrentTrackerReadPass.Value = _previous;
+    }
+
     /// <summary>
-    /// Get torrent trackers
+    /// Get torrent trackers using one budget across retries and any session renewal.
     /// </summary>
     public async Task<List<TorrentTracker>> GetTorrentTrackersAsync(string hash, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+        var pass = CurrentTrackerReadPass.Value;
+        if (pass?.IsDeferred(Identity.InstanceId) == true)
+            throw TrackerReadTimeout("deferred after an earlier tracker deadline in this scan");
+
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20), Clock);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
         var request = new RestRequest("api/v2/torrents/trackers", Method.Get);
         AddAuthCookie(request);
         request.AddQueryParameter("hash", hash);
 
-        var response = await ExecuteAuthenticatedAsync(request, ct);
-        ct.ThrowIfCancellationRequested();
-
-        return ReadInventoryList<TorrentTracker>(response);
+        try
+        {
+            var response = await ExecuteAuthenticatedAsync(request, linked.Token);
+            linked.Token.ThrowIfCancellationRequested();
+            return ReadInventoryList<TorrentTracker>(response);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException ||
+            ex is MutationNotDispatchedException && linked.IsCancellationRequested)
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!deadline.IsCancellationRequested) throw;
+            pass?.Defer(Identity.InstanceId);
+            throw TrackerReadTimeout("tracker read deadline expired");
+        }
     }
+
+    internal static bool IsTrackerReadTimeout(Exception error, bool duringPassOnly = false) =>
+        (!duringPassOnly || CurrentTrackerReadPass.Value != null) &&
+        error is IFailureDiagnostic { Diagnosis: { Operation: "read torrent trackers", Cause: "timeout" } };
+
+    // Processing and its follow-on maintenance share one failure result for this pass.
+    internal static bool IsRepeatTrackerReadTimeout(string clientId, Exception error) =>
+        CurrentTrackerReadPass.Value is { } pass && IsTrackerReadTimeout(error) && !pass.TryReportTimeout(clientId);
+
+    private static DependencyHttpException TrackerReadTimeout(string transport) =>
+        new(FailureDiagnostics.Create("qBittorrent", "read torrent trackers", "timeout", transport: transport));
 
     /// <summary>
     /// Get torrent properties
@@ -535,8 +585,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
         request.AddParameter("hashes", string.Join("|", hashes));
 
-        var response = await ExecuteAsync(request, ct);
-        return response.IsSuccessful;
+        return await ExecuteConfirmedMutationOnceAsync(request, "recheck", ct);
     }
 
     /// <summary>

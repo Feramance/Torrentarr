@@ -11,9 +11,12 @@ public class ImportPathTracker : IImportPathTracker
     private static string Instance(string id) => id.ToUpperInvariant();
     private static string PathKey(string path) => OperatingSystem.IsWindows() ? path.ToUpperInvariant() : path;
 
-    public bool IsPathAlreadyScanned(string instanceId, string normalizedPath)
+    public bool IsPathAlreadyScanned(string instanceId, string normalizedPath) =>
+        GetScannedHash(instanceId, normalizedPath) != null;
+
+    public string? GetScannedHash(string instanceId, string normalizedPath)
     {
-        lock (_gate) return !string.IsNullOrEmpty(normalizedPath) && _scanned.ContainsKey((Instance(instanceId), PathKey(normalizedPath)));
+        lock (_gate) return string.IsNullOrEmpty(normalizedPath) ? null : _scanned.GetValueOrDefault((Instance(instanceId), PathKey(normalizedPath)));
     }
 
     public void InvalidateTorrent(string instanceId, string hash)
@@ -51,28 +54,9 @@ public class ImportPathTracker : IImportPathTracker
         }
     }
 
-    public void RemoveEmptyPathsUnder(string completedFolderRoot)
+    public void PruneMissingPathsUnder(string root)
     {
-        if (string.IsNullOrWhiteSpace(completedFolderRoot) || !Directory.Exists(completedFolderRoot)) return;
-        foreach (var path in Directory.EnumerateDirectories(completedFolderRoot, "*", SearchOption.AllDirectories).OrderByDescending(p => p.Length))
-        {
-            try
-            {
-                if (Directory.Exists(path) && !Directory.EnumerateFileSystemEntries(path).Any()) Directory.Delete(path);
-            }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-        }
-        Prune(completedFolderRoot);
-    }
-
-    public void ClearIfFolderEmpty(string completedFolderRoot)
-    {
-        if (!string.IsNullOrWhiteSpace(completedFolderRoot)) Prune(completedFolderRoot);
-    }
-
-    private void Prune(string root)
-    {
+        if (string.IsNullOrWhiteSpace(root)) return;
         var prefix = PathKey(Path.TrimEndingDirectorySeparator(root)) + Path.DirectorySeparatorChar;
         lock (_gate)
         {

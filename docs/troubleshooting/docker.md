@@ -339,7 +339,7 @@ docker logs -f torrentarr
 1. **Config error:** Fix config.toml syntax
 2. **Missing dependencies:** Use official image (not custom builds)
 3. **Out of memory:** Increase Docker memory limit
-4. **Database corruption:** Delete `/config/torrentarr.db` (will rebuild)
+4. **Database corruption:** Stop the Host, all Workers and any standalone WebUI using the data directory. Preserve the database, sidecars and recovery journals, then follow [offline recovery](database.md#2-database-corruption). Do not delete the active database.
 
 ---
 

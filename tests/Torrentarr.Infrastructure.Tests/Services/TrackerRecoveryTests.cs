@@ -37,7 +37,7 @@ public sealed class TrackerRecoveryTests : IDisposable
         _client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         _client.Setup(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         _client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync([_torrent]);
-        _client.Setup(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _client.Setup(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>())).ReturnsAsync(true);
     }
     private Task<bool> Recover(DateTimeOffset now, bool budget = true, CancellationToken ct = default) =>
         TrackerRecovery.RecoverAsync(_db, _config, _settings, _client.Object, _torrent, _trackers, _decisions, now, budget, ct);
@@ -64,6 +64,7 @@ public sealed class TrackerRecoveryTests : IDisposable
     [Theory]
     [InlineData("torrent has been deleted")]
     [InlineData("torrent does not exist")]
+    [InlineData("InfoHash not found.")]
     [InlineData("unregistered torrent")]
     [InlineData("Invalid passkey")]
     [InlineData("You already have 3 peers on this torrent")]
@@ -73,6 +74,52 @@ public sealed class TrackerRecoveryTests : IDisposable
         _trackers[0].Msg = message;
         (await Recover(DateTimeOffset.UtcNow)).Should().BeFalse();
         _client.Verify(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Theory]
+    [InlineData(4, "Torrent has been deleted.", true)]
+    [InlineData(5, "unregistered torrent", true)]
+    [InlineData(5, "This torrent does not exist.", true)]
+    [InlineData(5, "Torrent not registered with this tracker", true)]
+    [InlineData(2, "This torrent does not exist.", false)]
+    [InlineData(5, "Torrent not registered with this tracker: invalid passkey", false)]
+    [InlineData(6, "InfoHash not found.", true)]
+    [InlineData(2, "Torrent has been deleted.", false)]
+    [InlineData(4, "Torrent has not been deleted.", false)]
+    [InlineData(4, "unregistered torrent passkey is invalid", false)]
+    [InlineData(4, "account banned", false)]
+    [InlineData(4, "Timed out", false)]
+    public void RegistrationLossRequiresDefinitiveTorrentSpecificFailure(int status, string message, bool expected)
+    {
+        TrackerRecovery.TorrentRegistrationLost(status, message).Should().Be(expected);
+    }
+
+    [Fact]
+    public void OnlyFullyRejectedRealTrackerHostsAreExempt()
+    {
+        TorrentTracker lost = new() { Url = "https://first.example/announce", Tier = 0, Status = 4, Msg = "Torrent has been deleted." };
+        TorrentTracker sibling = new() { Url = "https://first.example/backup", Tier = 1, Status = 1 };
+        TorrentTracker other = new() { Url = "https://second.example/announce", Tier = 2, Status = 2 };
+        TorrentTracker pseudo = new() { Url = "DHT", Tier = -1, Status = 0 };
+        TrackerRecovery.AllRegistrationsLost([pseudo]).Should().BeFalse();
+        TrackerRecovery.AllRegistrationsLost([lost, pseudo]).Should().BeTrue();
+        TrackerRecovery.AllRegistrationsLost([lost, sibling]).Should().BeFalse();
+        TrackerRecovery.WithoutLostRegistrations([lost, sibling, other]).Should().HaveCount(3);
+        TrackerRecovery.WithoutLostRegistrations([lost, other, pseudo]).Should().Equal(other, pseudo);
+    }
+
+    [Theory]
+    [InlineData("InfoHash not found.")]
+    [InlineData("Info hash not found")]
+    public void MissingInfoHashUsesTheConfiguredTorrentNotFoundPolicy(string message)
+    {
+        var tracker = _trackers[0];
+        tracker.Msg = message;
+        TrackerRecovery.Diagnose(message).Cause.Should().Be("registration");
+        MaintenanceRecovery.MatchesUnregistered(tracker, new()).Should().BeTrue();
+        MaintenanceRecovery.MatchesUnregistered(tracker, new() { Messages = ["torrent has been deleted"] }).Should().BeFalse();
+        tracker.Status = 2;
+        MaintenanceRecovery.MatchesUnregistered(tracker, new()).Should().BeFalse();
     }
 
     [Theory]
@@ -180,16 +227,16 @@ public sealed class TrackerRecoveryTests : IDisposable
     {
         _torrent.State = "pausedUP";
         await Recover(DateTimeOffset.UtcNow);
-        _client.Verify(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>()), Times.Never());
+        _client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>()), Times.Never());
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", "hash", "routine-pause"), new PauseOwnership { Owned = true, AddedOn = 1 });
         _decisions[0].NativeStopLimitRisk = true;
         await Recover(DateTimeOffset.UtcNow);
         _decisions[0].NativeStopLimitRisk = false; _torrent.Tags = "qBitrr-free_space_paused";
         await Recover(DateTimeOffset.UtcNow);
-        _client.Verify(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>()), Times.Never());
+        _client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>()), Times.Never());
         _torrent.Tags = "";
         await Recover(DateTimeOffset.UtcNow);
-        _client.Verify(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>()), Times.Once());
+        _client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>()), Times.Once());
         _decisions[0].State.Should().Be("unknown");
     }
 
@@ -202,7 +249,7 @@ public sealed class TrackerRecoveryTests : IDisposable
         MaintenancePersistence.Read<PauseOwnership>(_db, key).Owned.Should().BeFalse();
         _torrent.State = "pausedUP";
         await Recover(DateTimeOffset.UtcNow);
-        _client.Verify(c => c.ResumeTorrentAsync("hash", It.IsAny<CancellationToken>()), Times.Never());
+        _client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>()), Times.Never());
     }
 
     [Fact]

@@ -11,10 +11,32 @@ public sealed class SearchYearCursor
 {
     private readonly ConcurrentDictionary<string, CursorState> _states = new(StringComparer.OrdinalIgnoreCase);
 
-    private sealed class CursorState
+    private readonly record struct YearScope(string Endpoint, string Type, string Category, bool Enabled, bool Reverse,
+        bool Unmonitored, bool Specials, bool Missing, bool Upgrade, bool Quality, bool Format);
+
+    private sealed class CursorState(YearScope scope)
     {
+        public YearScope Scope { get; } = scope;
         public List<int> Years { get; set; } = [];
         public int Index { get; set; }
+    }
+
+    /// <summary>Reset only when the endpoint or effective year-search policy changes.</summary>
+    public bool ObserveScope(string instanceName, ArrInstanceConfig config)
+    {
+        var search = config.Search;
+        var scope = new YearScope(config.URI.TrimEnd('/'), config.Type.ToUpperInvariant(),
+            CategoryPathHelper.NormalizeCategory(config.Category).ToUpperInvariant(), ShouldFilter(config), search.SearchInReverse,
+            search.Unmonitored, search.AlsoSearchSpecials, search.SearchMissing, search.DoUpgradeSearch,
+            search.QualityUnmetSearch, search.CustomFormatUnmetSearch);
+        if (_states.TryGetValue(instanceName, out var state) && state.Scope == scope) return false;
+        _states[instanceName] = new(scope);
+        // Filter changes may restart the cursor, but must not consume the completed-loop
+        // marker while search is disabled. Only owner, year mode or year order changes
+        // require restarting the worker's completed-loop state.
+        return state == null || state.Scope.Endpoint != scope.Endpoint || state.Scope.Type != scope.Type
+            || state.Scope.Category != scope.Category || state.Scope.Enabled != scope.Enabled
+            || scope.Enabled && state.Scope.Reverse != scope.Reverse;
     }
 
     /// <summary>
@@ -22,11 +44,12 @@ public sealed class SearchYearCursor
     /// </summary>
     public int? CurrentYear(string instanceName, ArrInstanceConfig arrConfig, IReadOnlyList<int> years)
     {
+        ObserveScope(instanceName, arrConfig);
         if (!ShouldFilter(arrConfig) || years.Count == 0)
             return null;
 
         var ordered = OrderYears(years, arrConfig.Search.SearchInReverse);
-        var state = _states.GetOrAdd(instanceName, _ => new CursorState());
+        if (!_states.TryGetValue(instanceName, out var state)) return ordered[0];
 
         if (!state.Years.SequenceEqual(ordered))
         {

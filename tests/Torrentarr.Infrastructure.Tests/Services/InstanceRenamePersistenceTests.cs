@@ -2,9 +2,12 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Interfaces;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Services;
@@ -103,6 +106,35 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task ClientRenameMovesTransferHistoryOnlyForSameEndpoint(bool changeEndpoint, bool interruptPublication)
+    {
+        if (changeEndpoint) _after.QBitInstances["qBit-after"].Host = "replacement";
+        _db.TransferSamples.AddRange(
+            new TransferSample { ClientInstance = "qBit-before", EndpointBinding = TransferHistoryApi.EndpointBinding(_before.GetTorrentClient("qBit-before")!), Minute = 60, DownloadRate = 10, UploadRate = 20 },
+            new TransferSample { ClientInstance = "other", Minute = 60, DownloadRate = 30, UploadRate = 40 });
+        await _db.SaveChangesAsync();
+        if (interruptPublication)
+        {
+            Func<Task> save = () => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db,
+                publish: () => throw new IOException("publication interrupted"));
+            await save.Should().ThrowAsync<IOException>();
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+        }
+        else await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+        var rows = await _db.TransferSamples.AsNoTracking().ToListAsync();
+        var moved = rows.Single(row => row.ClientInstance != "other");
+        moved.ClientInstance.Should().Be(changeEndpoint ? "qBit-before" : "qBit-after");
+        moved.Minute.Should().Be(60);
+        moved.EndpointBinding.Should().Be(TransferHistoryApi.EndpointBinding(_before.GetTorrentClient("qBit-before")!));
+        moved.DownloadRate.Should().Be(10);
+        moved.UploadRate.Should().Be(20);
+        rows.Single(row => row.ClientInstance == "other").DownloadRate.Should().Be(30);
+    }
+
     [Fact]
     public async Task RenamePreservesRecoveryProtectionAndRecycleEvidence()
     {
@@ -113,7 +145,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         var newPath = Path.Combine(recycle, "qBit-after", "media");
         Directory.CreateDirectory(Path.GetDirectoryName(oldPath)!); File.WriteAllText(oldPath, "keep");
         var key = RecycleLedger.Key("qBit-before", oldPath);
-        MaintenancePersistence.Write(_db, key, new RecycleEntry(key, "qBit-before", "/downloads/media", oldPath, DateTimeOffset.UtcNow, "needs-recovery", "abc"));
+        MaintenancePersistence.Write(_db, key, new RecycleEntry(key, "qBit-before", "/downloads/media", oldPath, DateTimeOffset.UtcNow, "needs-recovery", "abc") { StorageRoot = Path.GetDirectoryName(oldPath) });
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "recovery:ErrorRecovery"), new RecoveryIncident { AddedOn = 1, Attempts = 1, Stage = "unconfirmed" });
         MaintenancePersistence.Write(_db, MaintenancePersistence.Key("qBit-before", "abc", "protection:tracker:policy"), new ProtectionObservation { AddedOn = 1, SeedSeconds = 123 });
         var preserved = new[] { "/downloads/media" };
@@ -124,6 +156,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
             .Values<string>().Should().Equal(preserved);
         var entry = Newtonsoft.Json.JsonConvert.DeserializeObject<RecycleEntry>(_db.MaintenanceState.AsNoTracking().Single(row => row.Key == RecycleLedger.Key("qBit-after", newPath)).Data)!;
         entry.ClientInstanceId.Should().Be("qBit-after"); entry.Destination.Should().Be(newPath); entry.State.Should().Be("needs-recovery");
+        entry.StorageRoot.Should().Be(Path.GetDirectoryName(newPath));
         File.ReadAllText(newPath).Should().Be("keep"); File.Exists(oldPath).Should().BeFalse();
         var recovery = MaintenancePersistence.Read<RecoveryIncident>(_db, MaintenancePersistence.Key("qBit-after", "abc", "recovery:ErrorRecovery"));
         recovery.Attempts.Should().Be(1); recovery.Stage.Should().Be("unconfirmed");
@@ -162,6 +195,37 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         renamedRetries.Select(retry => retry.ActionId).Should().BeEquivalentTo(new[] { "", "first", "second" });
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ArrRenameRetainsActivityAndReconcilesPendingHistoryWithoutRelabelingOriginalLog(bool replacement)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var minute = now.ToUnixTimeSeconds() / 60;
+        var old = new ArrInstanceConfig { Type = "radarr", URI = "http://fixture", Managed = true };
+        var target = new ArrInstanceConfig { Type = "radarr", URI = replacement ? "http://replacement" : old.URI, Managed = true };
+        _before.ArrInstances["Radarr-before"] = old;
+        _after.ArrInstances["Radarr-after"] = target;
+        var renames = new JObject { ["Radarr-before"] = "Radarr-after" };
+        var server = ArrActivityTracking.ServerKey(old);
+        _db.ArrActivitySamples.Add(new() { Instance = "Radarr-before", Server = server, Type = "radarr", Minute = minute - 1, QueueDepth = 3 });
+        _db.WorkerHistory.Add(new() { Instance = "Radarr-before", Timestamp = now.AddMinutes(-5), Outcome = "submitted", Type = "search", Server = server, ArrType = old.Type, CommandId = 42 });
+        _db.ArrActivityOperations.Add(new() { Instance = "Radarr-before", Type = "radarr", Kind = "search", Server = server, CommandId = 42, SubmittedAt = now.AddMinutes(-5).ToUnixTimeSeconds() });
+        await _db.SaveChangesAsync();
+        await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+        var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite($"Data Source={DbPath};Pooling=False"));
+        using var provider = services.BuildServiceProvider();
+        var collector = new ArrActivityCollector(provider.GetRequiredService<IServiceScopeFactory>(), provider, _after, NullLogger<ArrActivityCollector>.Instance);
+        await collector.CollectAsync(now, new Dictionary<string, ProcessStatus>(), (_, _, _) => Task.FromResult(JArray.Parse("""[{"id":42,"status":"completed","result":"successful"}]""")));
+        var previous = await _db.ArrActivitySamples.AsNoTracking().SingleAsync(s => s.Minute == minute - 1);
+        previous.Instance.Should().Be(replacement ? "Radarr-before" : "Radarr-after");
+        previous.Server.Should().Be(server);
+        var history = await _db.WorkerHistory.AsNoTracking().SingleAsync();
+        history.Instance.Should().Be("Radarr-before");
+        history.Outcome.Should().Be(replacement ? "submitted" : "completed");
+        history.LogStream.Should().Contain("Radarr-before");
+    }
+
     [Fact]
     public async Task ArrRename_MigratesPendingCommandReceipts()
     {
@@ -177,6 +241,218 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
 
         (await _db.ArrActivityOperations.AsNoTracking().OrderBy(operation => operation.CommandId).Select(operation => operation.Instance).ToListAsync())
             .Should().Equal("Radarr-after", "other");
+    }
+
+    [Theory]
+    [InlineData("lidarr", false)]
+    [InlineData("lidarr", true)]
+    [InlineData("readarr", false)]
+    [InlineData("readarr", true)]
+    public async Task ArrRename_RecoversAcceptedSearchWithoutReplay(string type, bool interruptPublication)
+    {
+        var prefix = type == "lidarr" ? "Lidarr" : "Readarr";
+        var command = type == "lidarr" ? "AlbumSearch" : "BookSearch";
+        var oldName = prefix + "-before";
+        var newName = prefix + "-after";
+        var config = new ArrInstanceConfig { Type = type, URI = "http://arr.example.test/subpath" };
+        _before.ArrInstances[oldName] = config;
+        _after.ArrInstances[newName] = config;
+        var endpoint = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(RadarrSearchReceipt.CanonicalEndpoint(config.URI))));
+        var key = $"OTHER-ARR-SEARCH|{endpoint}|{command}|42";
+        var accepted = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 42, AcceptedId: 7, SubmittedAt: 1234);
+        var acceptedJson = JObject.Parse(JsonSerializer.Serialize(accepted));
+        acceptedJson["AdditionalEvidence"] = "untouched";
+        MaintenancePersistence.Write(_db, key, acceptedJson);
+
+        var uncertain = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 43, SubmittedAt: 1234);
+        var uncertainKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|43";
+        MaintenancePersistence.Write(_db, uncertainKey, uncertain);
+        var unrelatedKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|44";
+        var unrelated = accepted with { MediaId = 44, Instance = prefix + "-other" };
+        MaintenancePersistence.Write(_db, unrelatedKey, unrelated);
+        var abandoned = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 45, Owner: "exited");
+        var abandonedKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|45";
+        MaintenancePersistence.Write(_db, abandonedKey, abandoned);
+        var timed = abandoned with { Id = Guid.NewGuid(), MediaId = 46, SubmittedAt = 1234 };
+        var timedKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|46";
+        MaintenancePersistence.Write(_db, timedKey, timed);
+        var foreign = abandoned with { Id = Guid.NewGuid(), MediaId = 47 };
+        var foreignKey = $"OTHER-ARR-SEARCH|{new string('F', 64)}|{command}|47";
+        MaintenancePersistence.Write(_db, foreignKey, foreign);
+        var alias = abandoned with { Id = Guid.NewGuid(), Instance = prefix + "-other", MediaId = 48 };
+        var aliasKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|48";
+        MaintenancePersistence.Write(_db, aliasKey, alias);
+        var malformedKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|49";
+        MaintenancePersistence.Write(_db, malformedKey, new { Id = Guid.NewGuid(), Instance = oldName, Command = command, MediaId = 49, Owner = "exited", SubmittedAt = (long?)null, ReplacementAction = (string?)null });
+        var malformed = (await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == malformedKey)).Data;
+        var worker = Guid.NewGuid().ToString("N");
+        using var workerLease = TorrentCommandProcessOwner.OpenLease(_root, worker);
+        var workerKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|50";
+        var pendingWorker = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 50, Owner: worker);
+        MaintenancePersistence.Write(_db, workerKey, pendingWorker);
+        using var active = new SearchPredispatchOwnership.ActiveClaim();
+        var activeKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|51";
+        var pendingActive = new OtherArrSearchReceipt.Hold(active.Id, oldName, command, 51, Owner: SearchPredispatchOwnership.CurrentOwner);
+        MaintenancePersistence.Write(_db, activeKey, pendingActive);
+        var ownerlessKey = $"OTHER-ARR-SEARCH|{endpoint}|{command}|52";
+        var ownerless = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, command, 52);
+        MaintenancePersistence.Write(_db, ownerlessKey, ownerless);
+
+        var renames = new JObject { [oldName] = newName };
+        if (interruptPublication)
+        {
+            Func<Task> save = () => InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db,
+                publish: () => throw new IOException("snapshot unavailable"));
+            await save.Should().ThrowAsync<IOException>();
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+        }
+        else await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+
+        var storedJson = MaintenancePersistence.Read<JObject>(_db, key);
+        acceptedJson["Instance"] = newName;
+        JToken.DeepEquals(storedJson, acceptedJson).Should().BeTrue();
+        async Task<OtherArrSearchReceipt.Hold?> ReadHold(string receiptKey) =>
+            JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>(await _db.MaintenanceState.AsNoTracking()
+                .Where(row => row.Key == receiptKey).Select(row => row.Data).SingleAsync());
+        (await ReadHold(uncertainKey)).Should().Be(uncertain);
+        (await ReadHold(unrelatedKey)).Should().Be(unrelated);
+        (await ReadHold(abandonedKey)).Should().Be(abandoned with { Instance = newName });
+        (await ReadHold(timedKey)).Should().Be(timed);
+        (await ReadHold(foreignKey)).Should().Be(foreign);
+        (await ReadHold(aliasKey)).Should().Be(alias);
+        (await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == malformedKey)).Data.Should().Be(malformed);
+
+        (await ReadHold(workerKey)).Should().Be(pendingWorker with { Instance = newName });
+        (await ReadHold(activeKey)).Should().Be(pendingActive with { Instance = newName });
+        (await ReadHold(ownerlessKey)).Should().Be(ownerless with { Instance = newName });
+        foreach (var id in new[] { 50, 51, 52 })
+        {
+            Func<Task> held = () => OtherArrSearchReceipt.SubmitAsync(_db, newName, config, command, id,
+                () => throw new InvalidOperationException("Unproven owner cannot post."), default);
+            await held.Should().ThrowAsync<OtherArrSearchHeldException>();
+        }
+        workerLease.Dispose();
+        (await TorrentCommandProcessOwner.RecoverExitedFromDataDirectoryAsync(_db, _root, default)).Should().Be(1);
+        (await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(_db, ConfigPath, _root)).Should().Be(1);
+        var recoveredPosts = 0;
+        foreach (var id in new[] { 50, 52 })
+        {
+            (await OtherArrSearchReceipt.SubmitAsync(_db, newName, config, command, id, () =>
+            {
+                recoveredPosts++;
+                return Task.FromResult(new RestSharp.RestResponse { IsSuccessStatusCode = true, StatusCode = System.Net.HttpStatusCode.OK, ResponseStatus = RestSharp.ResponseStatus.Completed, Content = """{"id":124}""" });
+            }, default)).Should().BeTrue();
+            (await OtherArrSearchReceipt.SubmitAsync(_db, newName, config, command, id,
+                () => throw new InvalidOperationException("Accepted work must not be sent again."), default)).Should().BeTrue();
+        }
+        recoveredPosts.Should().Be(2);
+        (await ReadHold(activeKey)).Should().Be(pendingActive with { Instance = newName });
+
+        var resumed = await OtherArrSearchReceipt.SubmitAsync(_db, newName, config, command, 42,
+            () => throw new InvalidOperationException("Accepted work must not be sent again."), default);
+        resumed.Should().BeTrue();
+        var posts = 0;
+        (await OtherArrSearchReceipt.SubmitAsync(_db, newName, config, command, 45, () =>
+        {
+            posts++;
+            return Task.FromResult(new RestSharp.RestResponse { IsSuccessStatusCode = true, StatusCode = System.Net.HttpStatusCode.OK, ResponseStatus = RestSharp.ResponseStatus.Completed, Content = """{"id":123}""" });
+        }, default)).Should().BeTrue();
+        posts.Should().Be(1);
+        (await ReadHold(abandonedKey))!.Id.Should().NotBe(abandoned.Id);
+    }
+
+    [Fact]
+    public async Task OtherArrRenameDoesNotMovePredispatchProofAcrossDifferentEndpoints()
+    {
+        const string oldName = "Lidarr-before", newName = "Lidarr-after";
+        var original = new ArrInstanceConfig { Type = "lidarr", URI = "http://first.example.test" };
+        _before.ArrInstances[oldName] = original;
+        _after.ArrInstances[newName] = new() { Type = "lidarr", URI = "http://second.example.test" };
+        var key = $"{OtherArrSearchReceipt.Prefix}{OtherArrSearchReceipt.EndpointHash(original)}|AlbumSearch|8";
+        var receipt = new OtherArrSearchReceipt.Hold(Guid.NewGuid(), oldName, "AlbumSearch", 8, Owner: "exited");
+        MaintenancePersistence.Write(_db, key, receipt);
+        await InstanceRenamePersistence.SaveAsync(_before, _after, new JObject { [oldName] = newName }, _loader, _db);
+        var after = JsonSerializer.Deserialize<OtherArrSearchReceipt.Hold>((await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data);
+        after.Should().Be(receipt);
+    }
+
+    [Theory]
+    [InlineData("same endpoint")]
+    [InlineData("restart")]
+    [InlineData("different endpoint")]
+    [InlineData("collision")]
+    public async Task RadarrRenamePreservesEndpointAndCommandEvidence(string scenario)
+    {
+        const string oldName = "Radarr-before", newName = "Radarr-after", foreignName = "Radarr-other";
+        using var listener = LoopbackHttpListener.Start(out var port);
+        var config = new ArrInstanceConfig { Type = "radarr", URI = $"http://127.0.0.1:{port}/path" };
+        _before.ArrInstances[oldName] = config;
+        _after.ArrInstances[newName] = new()
+        {
+            Type = "radarr",
+            URI = scenario == "different endpoint" ? $"http://127.0.0.1:{port}/different" : config.URI + "/"
+        };
+        var endpoint = Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(RadarrSearchReceipt.CanonicalEndpoint(config.URI))));
+        string Key(string instance, int id, string hash) => MaintenancePersistence.Key(instance, $"V2-{hash}:{id}", "radarr-search");
+        var oldKey = Key(oldName, 42, endpoint);
+        var newKey = Key(newName, 42, endpoint);
+        var unknownOld = Key(oldName, 43, endpoint);
+        var unknownNew = Key(newName, 43, endpoint);
+        var otherEndpoint = Key(oldName, 42, new string('A', 64));
+        var unrelated = Key(foreignName, 42, endpoint);
+        var unverifiedLegacy = MaintenancePersistence.Key(oldName, "old-unverified-hash:45", "radarr-search");
+        const string replacement = "replacement-observation";
+        var accepted = new { Marker = $"Torrentarr/{Guid.NewGuid():N}", AcceptedId = 7, SubmittedAt = 1234, ReplacementAction = replacement };
+        MaintenancePersistence.Write(_db, oldKey, accepted);
+        MaintenancePersistence.Write(_db, unknownOld, new { Marker = $"Torrentarr/{Guid.NewGuid():N}" });
+        MaintenancePersistence.Write(_db, otherEndpoint, accepted);
+        MaintenancePersistence.Write(_db, unrelated, accepted);
+        MaintenancePersistence.Write(_db, unverifiedLegacy, accepted);
+        if (scenario == "collision") MaintenancePersistence.Write(_db, newKey, new { Marker = $"Torrentarr/{Guid.NewGuid():N}", AcceptedId = 999 });
+        var before = await _db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
+
+        var renames = new JObject { [oldName] = newName };
+        if (scenario == "collision")
+        {
+            var originalToml = File.ReadAllText(ConfigPath);
+            Func<Task> save = () => InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+            await save.Should().ThrowAsync<Microsoft.Data.Sqlite.SqliteException>();
+            File.ReadAllText(ConfigPath).Should().Be(originalToml);
+            File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
+        }
+        else if (scenario == "restart")
+        {
+            Func<Task> save = () => InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db,
+                publish: () => throw new IOException("snapshot unavailable"));
+            await save.Should().ThrowAsync<IOException>();
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+            await InstanceRenamePersistence.RecoverAsync(ConfigPath, DbPath);
+        }
+        else await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+
+        var after = await _db.MaintenanceState.AsNoTracking().ToDictionaryAsync(row => row.Key, row => row.Data);
+        if (scenario is "collision" or "different endpoint")
+        {
+            after.Should().BeEquivalentTo(before);
+            return;
+        }
+
+        after.Should().NotContainKey(oldKey).And.NotContainKey(unknownOld);
+        after[newKey].Should().Be(before[oldKey]);
+        after[unknownNew].Should().Be(before[unknownOld]);
+        after[otherEndpoint].Should().Be(before[otherEndpoint]);
+        after[unrelated].Should().Be(before[unrelated]);
+        after[unverifiedLegacy].Should().Be(before[unverifiedLegacy]);
+        (await RadarrSearchReceipt.ListOfflineAsync(_db)).Should().ContainSingle()
+            .Which.Should().Match<RadarrSearchReceipt.Hold>(hold => hold.Instance == newName.ToUpperInvariant() && hold.MovieId == 43);
+
+        using var recovery = new SonarrSearchHolds.RetryCompletion(replacement);
+        var client = new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(config.URI, "fixture");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        var request = listener.GetContextAsync();
+        (await RadarrSearchReceipt.SubmitAsync(_db, newName, config, client, 42, timeout.Token)).Should().BeTrue();
+        request.IsCompleted.Should().BeFalse("locally recorded acceptance needs no network request or POST");
     }
 
     [Fact]
@@ -195,8 +471,17 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         await _db.SaveChangesAsync();
         var key = MaintenancePersistence.Key("qBit-before", "abc", "import-plan");
         MaintenancePersistence.Write(_db, key, new ImportPlanReceipt { Instance = "Radarr-before", Server = "original-server" });
+        var requestEvidence = new RequestProviderEvidence("policy", false,
+            new RequestProviderEvidence.Source("ombi", [new(123)]), null);
+        MaintenancePersistence.Write(_db, RequestProviderEvidence.Key("Radarr-before"), requestEvidence);
         var renames = new JObject { ["Radarr-before"] = "Radarr-after" };
         await InstanceRenamePersistence.SaveAsync(_before, _after, renames, _loader, _db);
+        var oldRequestKey = RequestProviderEvidence.Key("Radarr-before");
+        var newRequestKey = RequestProviderEvidence.Key("Radarr-after");
+        (await _db.MaintenanceState.AnyAsync(row => row.Key == oldRequestKey)).Should().BeFalse();
+        var migrated = await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == newRequestKey);
+        JsonSerializer.Deserialize<RequestProviderEvidence>(migrated.Data)!.Ombi!.Items.Should().ContainSingle()
+            .Which.Id.Should().Be(123);
         var plan = MaintenancePersistence.Read<ImportPlanReceipt>(_db, key);
         plan.Instance.Should().Be("Radarr-after");
         plan.Server.Should().Be("original-server");
@@ -227,6 +512,95 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
             .Should().ThrowAsync<ArgumentException>();
         File.ReadAllText(ConfigPath).Should().Be(original);
         (await _db.TorrentLibrary.SingleAsync(t => t.Id == 1)).QbitInstance.Should().Be("qBit-before");
+    }
+
+    [Theory]
+    [InlineData(false, "QBIT-AFTER")]
+    [InlineData(true, "QBIT-BEFORE")]
+    public async Task TimerStateMovesOnlyOnSameEndpointRenames(bool changedEndpoint, string expectedOwner)
+    {
+        if (changedEndpoint) _after.QBitInstances["qBit-after"].Host = "different";
+        _db.TorrentTimers.Add(new()
+        {
+            Client = "QBIT-BEFORE",
+            Hash = "ABC",
+            AddedOn = 1,
+            Kind = "upload",
+            ObservedAtUtc = 100,
+            StartedAtUtc = 100,
+            ExpiresAtUtc = 200,
+            Evidence = "fixture"
+        });
+        _db.TorrentTimers.Add(new()
+        {
+            Client = "OTHER",
+            Hash = "ABC",
+            AddedOn = 1,
+            Kind = "upload",
+            ObservedAtUtc = 120,
+            StartedAtUtc = 120,
+            ExpiresAtUtc = 300,
+            Evidence = "other"
+        });
+        await _db.SaveChangesAsync();
+
+        await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+
+        var timer = await _db.TorrentTimers.AsNoTracking().SingleAsync(t => t.Evidence == "fixture");
+        (timer.Client, timer.StartedAtUtc, timer.ExpiresAtUtc).Should().Be((expectedOwner, 100L, 200L));
+        (await _db.TorrentTimers.AsNoTracking().SingleAsync(t => t.Client == "OTHER")).ExpiresAtUtc.Should().Be(300);
+    }
+
+    [Fact]
+    public async Task Rename_ReconcilesPendingInterruptionBeforeMovingAdditionalTimer()
+    {
+        var torrent = new TorrentInfo { ClientInstanceId = "qBit-before", Hash = "abc", Category = "movies", AddedOn = 1 };
+        Assert.NotNull(PersistedTorrentTimers.Observe(_db, torrent, PersistedTorrentTimers.MetadataObservation, "fixture", 100, 100, 60));
+        PendingAdditionalStallReset.Record(_db, torrent.ClientInstanceId, 120, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+        Assert.Single(Directory.GetFiles(_root, "*.pending", SearchOption.AllDirectories));
+        await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+        var timer = await _db.TorrentTimers.AsNoTracking().SingleAsync();
+        (timer.Client, timer.StartedAtUtc, timer.ExpiresAtUtc, timer.ObservedAtUtc)
+            .Should().Be(("QBIT-AFTER", 0L, 0L, 120L));
+        Assert.Empty(Directory.GetFiles(_root, "*.pending", SearchOption.AllDirectories));
+        torrent.ClientInstanceId = "qBit-after";
+        Assert.Null(PersistedTorrentTimers.Observe(_db, torrent, PersistedTorrentTimers.MetadataObservation, "fixture", 119, 100, 60));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TimerRenameCollisionOrWriteFailureLeavesTheOriginalConfigAndTimers(bool collision)
+    {
+        var original = File.ReadAllText(ConfigPath);
+        _db.TorrentTimers.Add(new()
+        {
+            Client = "QBIT-BEFORE",
+            Hash = "ABC",
+            AddedOn = 1,
+            Kind = "upload",
+            ObservedAtUtc = 100,
+            StartedAtUtc = 100,
+            ExpiresAtUtc = 200,
+            Evidence = "fixture"
+        });
+        if (collision)
+            _db.TorrentTimers.Add(new() { Client = "QBIT-AFTER", Hash = "ABC", AddedOn = 1, Kind = "upload" });
+        else
+            await _db.Database.ExecuteSqlRawAsync("""
+                CREATE TRIGGER reject_timer_move BEFORE UPDATE ON torrentarr_timers
+                BEGIN SELECT RAISE(ABORT, 'fixture timer move failure'); END;
+                """);
+        await _db.SaveChangesAsync();
+
+        Func<Task> rename = () => InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
+        if (collision) await rename.Should().ThrowAsync<ArgumentException>();
+        else await rename.Should().ThrowAsync<Microsoft.Data.Sqlite.SqliteException>();
+
+        File.ReadAllText(ConfigPath).Should().Be(original);
+        File.Exists(ConfigPath + ".rename.json").Should().BeFalse();
+        (await _db.TorrentLibrary.AsNoTracking().SingleAsync(t => t.Id == 1)).QbitInstance.Should().Be("qBit-before");
+        (await _db.TorrentTimers.AsNoTracking().SingleAsync(t => t.Evidence == "fixture")).Client.Should().Be("QBIT-BEFORE");
     }
 
     [Fact]

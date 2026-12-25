@@ -34,7 +34,7 @@ public sealed class OverseerrRequestFetcher
     public sealed class Result
     {
         public HashSet<int> TmdbIds { get; } = new();
-        public HashSet<int> TvdbIds { get; } = new();
+        public HashSet<(int TvdbId, int Season)> TvSeasons { get; } = new();
     }
 
     public async Task<Result> FetchAsync(OverseerrConfig overseerr, string mediaType, CancellationToken ct)
@@ -106,10 +106,22 @@ public sealed class OverseerrRequestFetcher
 
                 if (mediaType == "movie")
                     result.TmdbIds.Add(tmdbId.Value);
-                else if (tvdbId is > 0)
-                    result.TvdbIds.Add(tvdbId.Value);
-                else if (details.TvdbId is > 0)
-                    result.TvdbIds.Add(details.TvdbId.Value);
+                else if ((tvdbId is > 0 ? tvdbId : details.TvdbId) is int seriesId && seriesId > 0)
+                {
+                    if (entry["seasons"] is not JArray seasons)
+                        throw new JsonException("TV request lacks an authoritative season list.");
+                    foreach (var season in seasons)
+                    {
+                        if (season is not JObject || season["seasonNumber"] is not { Type: JTokenType.Integer } number
+                            || number.Value<int>() < 0)
+                            throw new JsonException("TV request contains an invalid season number.");
+                        var seasonStatus = season["status"]?.ToObject<int?>();
+                        if (seasonStatus.HasValue && seasonStatus != ApprovedRequest
+                            && (overseerr.ApprovedOnly || seasonStatus != PendingRequest))
+                            continue;
+                        result.TvSeasons.Add((seriesId, number.Value<int>()));
+                    }
+                }
             }
 
             if (!hasMore)
@@ -148,15 +160,17 @@ public sealed class OverseerrRequestFetcher
             var dateString = mediaType == "movie"
                 ? json["releaseDate"]?.ToObject<string>()
                 : json["firstAirDate"]?.ToObject<string>();
-            if (string.IsNullOrWhiteSpace(dateString) || dateString.Length < 10)
-                dateString = now.ToString("yyyy-MM-dd");
-            var date = DateTime.Parse(dateString[..10], System.Globalization.CultureInfo.InvariantCulture,
-                System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal);
+            // Missing or incomplete dates permit this fetch but are not evidence of release.
+            var date = now;
+            var hasReleaseDate = dateString is { Length: >= 10 } && DateTime.TryParseExact(dateString[..10], "yyyy-MM-dd",
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal, out date);
+            if (!hasReleaseDate) date = now;
             var externalIds = json["externalIds"] as JObject;
             var tvdbId = externalIds?["tvdbId"]?.ToObject<int?>()
                 ?? json["tvdbId"]?.ToObject<int?>();
             var details = (date, tvdbId);
-            if (date <= now)
+            if (hasReleaseDate && date <= now)
                 ReleaseDateCache[cacheKey] = details;
             return details;
         }

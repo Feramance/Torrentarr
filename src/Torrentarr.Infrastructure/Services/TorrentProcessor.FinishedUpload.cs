@@ -15,9 +15,18 @@ public partial class TorrentProcessor
     private async Task<TorrentInfo?> ReadPausedUploadAsync(ITorrentClient client, TorrentInfo observed, CancellationToken ct)
     {
         var current = await client.GetTorrentAsync(observed.Hash, ct);
-        if (current == null || current.AddedOn <= 0 || !SeedingService.SameRemovalCandidate(observed, current)
-            || !IsFinishedPausedUpload(current) || current.IsAutomationExcluded())
+        if (current == null || current.AddedOn <= 0 || !current.HasObservedCategory
+            || observed.HasObservedTags && !current.HasObservedTags || observed.HasObservedSuperSeeding && !current.HasObservedSuperSeeding
+            || !SeedingService.SameRemovalCandidate(observed, current)
+            || !IsFinishedPausedUpload(current) || !StalledUploadTracker.HasVerifiedIdlePayload(current)
+            || current.IsAutomationExcluded())
+        {
+            if (current == null || current.AddedOn > 0 && (current.AddedOn != observed.AddedOn
+                || current.HasObservedCategory && current.Category != observed.Category
+                || StalledUploadTracker.DefinitelyInterruptsUpload(current, current.State)))
+                await TrackerObservation.ResetInterruptedUploadAsync(_dbContext, observed, _clock.GetUtcNow().ToUnixTimeSeconds(), ct, _logger, _issues);
             return null;
+        }
 
         current.ClientInstanceId = observed.ClientInstanceId;
         return current;
@@ -27,9 +36,9 @@ public partial class TorrentProcessor
         bool removalDue, CancellationToken ct)
     {
         var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
-        if (_seedingService == null || settings is not { Disabled: false } || ResolveOwner(torrent) == null
+        if (_seedingService == null || settings is not { Disabled: false, AutoResume: true } || ResolveOwner(torrent) == null
             || settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase)
-            || _config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
+            || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
             return;
 
         var current = await ReadPausedUploadAsync(client, torrent, ct);
@@ -40,9 +49,8 @@ public partial class TorrentProcessor
 
         try
         {
-            current.IsPrivate ??= (await client.GetTorrentPropertiesAsync(current.Hash, ct))?.IsPrivate;
-            var trackers = await client.GetTorrentTrackersAsync(current.Hash, ct);
-            var limitsMet = _seedingService.FinishedUploadLimitsMet(current, trackers);
+            var trackers = await TrackerObservation.ReadAsync(client, current, ct, readPrivacy: true);
+            var limitsMet = await PersistedTorrentTimers.RetryAsync(_dbContext, current, () => _seedingService.FinishedUploadLimitsMet(current, trackers), ct, _logger, _issues);
             if (!limitsMet.HasValue || TrackerRecovery.ResumeCooldownActive(_dbContext, current.ClientInstanceId, trackers, _clock.GetUtcNow()))
                 return;
 
@@ -63,18 +71,16 @@ public partial class TorrentProcessor
             return;
         }
 
+        var observedAt = DateTime.UtcNow.Ticks;
         var beforeResume = await ReadPausedUploadAsync(client, current, ct);
         if (beforeResume == null || beforeResume.Tags != current.Tags || beforeResume.Ratio != current.Ratio
             || beforeResume.SeedingTime != current.SeedingTime || NativeLimits(beforeResume) != NativeLimits(current)
             || HasTag(beforeResume, FreeSpacePausedTag) || FreeSpaceService.OwnsStoragePause(beforeResume, beforeResume.ClientInstanceId, _dbContext)
-            || _config.Revision != _config.LatestRevision || ConfigMutationGuard.IsRenamePending())
+            || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
             return;
 
-        if (LogActionResult(current, "resume finished upload", await client.ResumeTorrentsAsync([current.Hash], ct)))
-        {
-            MaintenancePersistence.Write(_dbContext, MaintenancePersistence.Key(current.ClientInstanceId, current.Hash, "routine-pause"), new PauseOwnership());
+        if (await SetRoutineRunningAsync(client, beforeResume, true, observedAt, "resume finished upload", ct))
             _cache.AddToIgnoreCache(current.ClientInstanceId, current.Hash, TimeSpan.FromSeconds(Math.Max(0, ignoreYoungerThan)));
-        }
     }
 
     private static NativeShareLimits NativeLimits(TorrentInfo torrent) => new(

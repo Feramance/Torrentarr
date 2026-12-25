@@ -2,6 +2,9 @@
 
 This guide covers how to configure Readarr instances in Torrentarr for book (and audiobook) library management. Readarr is **author → book** only — there is no track layer like Lidarr.
 
+
+See [Arr rejection rules](blocklist-rules.md) for checkbox choices, migration and safety checks.
+
 ---
 
 ## Quick Start
@@ -19,9 +22,9 @@ ReSearch = true
 ImportMode = "Auto"
 RssSyncTimer = 1
 RefreshDownloadsTimer = 1
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing book file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:book-upgrade"
 ]
 
 [Readarr-Books.Torrent]
@@ -63,6 +66,12 @@ New Readarr instances default to ebook + audiobook extensions (including `.m4b`,
 Ebook and comic files (`.epub`, `.pdf`, `.cbz`, …) skip ffprobe so they are not marked invalid.
 
 WebUI save must keep audiobook extensions; do not replace a Readarr allowlist with the video defaults.
+
+---
+
+## Import confirmation
+
+Readarr's entity history reports successful book files as `bookFileImported` (event type `3`), not a whole-download success event. Torrentarr requires the matching download ID, book ID and source path; every selected file in a multi-file download must be confirmed before the payload is considered imported. Current torrent identity, import-queue and removal safety checks still apply.
 
 ---
 

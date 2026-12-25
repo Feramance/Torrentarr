@@ -29,6 +29,14 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
     {
         long applied = -1;
         long loggingApplied = -1;
+        HashSet<string>? managedCategories = null;
+        void UpdateLogging(object? sender, ConfigReloadedEventArgs args)
+        {
+            if (!args.Success) return;
+            levelSwitch.MinimumLevel = ParseLevel(config.GetLatestConsoleLevel());
+            Interlocked.Exchange(ref loggingApplied, args.Revision);
+        }
+        reloader.ConfigReloaded += UpdateLogging;
         (long Revision, string ErrorType, string Message)? lastFailure = null;
         try
         {
@@ -37,21 +45,34 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                 var revision = reloader.Revision;
                 if (revision != applied)
                 {
+                    var changed = config.GetConfigurationChangedToken();
                     try
                     {
                         using var operation = config.BeginOperation();
-                        if (loggingApplied != revision)
+                        using var cycle = config.BeginCycle(stoppingToken);
+                        changed = cycle.ConfigurationChanged;
+                        if (Interlocked.Read(ref loggingApplied) != revision)
                         {
                             levelSwitch.MinimumLevel = ParseLevel(config.Settings.ConsoleLevel);
-                            loggingApplied = revision;
+                            Interlocked.Exchange(ref loggingApplied, revision);
                         }
+                        services.GetService<TorrentStatisticsSnapshots>()?.Reconcile(config);
                         var desired = config.GetAllTorrentClients();
-                        var connected = await clients.ReconcileAsync(desired, ct: stoppingToken);
                         var expected = desired.Values.Count(client => !client.Disabled && client.Host != "CHANGE_ME");
+                        // Independent worker/category lifecycle work must not wait for client network probes.
                         if (services.GetService<WorkerProcessSupervisor>() is { } workers)
-                            await workers.ReconcileConfigurationAsync(stoppingToken);
-                        if (services.GetService<QBitCategoryWorkerManager>() is { } categories)
+                            await workers.ReconcileConfigurationAsync(cycle.Token);
+                        var desiredCategories = CategoryOwnershipHelper.GetQBitOnlyManagedCategories(config).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        if (services.GetService<QBitCategoryWorkerManager>() is { } categories
+                            && (managedCategories == null || !managedCategories.SetEquals(desiredCategories)))
+                        {
                             await categories.SyncWorkersWithConfigAsync();
+                            managedCategories = desiredCategories;
+                        }
+                        var connected = clients is QBittorrentConnectionManager manager
+                            ? await manager.ReconcileConfigurationAsync(desired, cycle.Token)
+                            : await clients.ReconcileAsync(desired, ct: cycle.Token);
+                        cycle.Token.ThrowIfCancellationRequested();
                         if (connected < expected)
                         {
                             var unavailable = desired.Where(pair => !pair.Value.Disabled && pair.Value.Host != "CHANGE_ME"
@@ -65,6 +86,8 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                         applied = revision;
                         lastFailure = null;
                     }
+                    catch (OperationCanceledException) when (changed.IsCancellationRequested && !stoppingToken.IsCancellationRequested)
+                    { continue; }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
                         var failure = (Revision: revision, ErrorType: ex.GetType().Name, Message: ex.Message);
@@ -78,7 +101,10 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
                         reloader.Acknowledge("runtime", revision, ex is ClientActivationException
                             ? ex.Message
                             : $"Configuration revision {revision}: runtime update failed ({ex.GetType().Name}). Inspect server logs.");
-                        await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+                        if (changed.IsCancellationRequested) continue;
+                        using var retry = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken, changed);
+                        try { await Task.Delay(TimeSpan.FromSeconds(5), retry.Token); }
+                        catch (OperationCanceledException) when (changed.IsCancellationRequested && !stoppingToken.IsCancellationRequested) { }
                         continue;
                     }
                 }
@@ -86,5 +112,6 @@ public sealed class LiveConfigurationRuntime(TorrentarrConfig config, IConfigRel
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        finally { reloader.ConfigReloaded -= UpdateLogging; }
     }
 }

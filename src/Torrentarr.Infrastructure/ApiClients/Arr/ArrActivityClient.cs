@@ -12,7 +12,7 @@ internal static class ArrActivityResponse
     internal static async Task<JArray> ReadAsync(RestClient client, RestRequest request, CancellationToken ct)
     {
         var response = await ArrClientResponse.ExecuteAsync(client, request, ct);
-        ArrClientResponse.EnsureSuccess(response, "GET activity evidence");
+        ArrClientResponse.EnsureSuccess(response, "GET activity evidence " + request.Resource.Split('?', '#')[0]);
         return JArray.Parse(response.Content ?? throw new IOException("Missing activity evidence"));
     }
 }

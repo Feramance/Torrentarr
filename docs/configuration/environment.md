@@ -86,6 +86,7 @@ For compatibility with qBitrr-style deployments, equivalent `QBITRR_*` aliases a
 - `TORRENTARR_QBIT_PORT`
 - `TORRENTARR_QBIT_USERNAME`
 - `TORRENTARR_QBIT_PASSWORD`
+- `TORRENTARR_QBIT_AUTO_RESUME` — override the literal client's automatic resume policy. For a named canonical torrent client, use `TORRENTARR_CLIENT_<ID>_AUTO_RESUME` (the ID is uppercased, punctuation replaced with underscores).
 
 When both `TORRENTARR_*` and `QBITRR_*` variants are present for the same key, `TORRENTARR_*` takes precedence.
 

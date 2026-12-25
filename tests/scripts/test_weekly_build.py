@@ -98,115 +98,71 @@ def ci_run(run_id=1, status='completed', conclusion='success', sha=SHA,
 
 
 class BuildTestGateTests(unittest.TestCase):
-    def run_step(self, responses, dispatch=False, remote_sha=SHA, api_failure=False):
-        name = 'Dispatch build release' if dispatch else 'Wait for passing Build and Test'
-        step = WORKFLOW.read_text().split(f'    - name: {name}\n', 1)[1]
-        script = textwrap.dedent(step.split('      run: |\n', 1)[1].split('\n    - name:', 1)[0])
-        script = script.replace('${{ steps.build_tests.outputs.sha }}', SHA)
-        script = script.replace('${{ github.repository }}', 'Feramance/Torrentarr')
+    def run_gate(self, runs, gate="", remote_sha=SHA, api_failure=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            commands = {
-                'gh': '''#!/usr/bin/env python3
-import json, os, pathlib, sys
-root = pathlib.Path(os.environ['MOCK_ROOT'])
-with (root / 'calls').open('a') as stream:
-    stream.write(json.dumps(sys.argv[1:]) + '\\n')
-if os.environ['API_FAILURE'] == 'true':
+            gh = root / "gh"
+            gh.write_text(r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+root = Path(os.environ["MOCK_ROOT"])
+args = sys.argv[1:]
+with (root / "calls").open("a") as stream:
+    stream.write(json.dumps(args) + "\n")
+if os.environ["API_FAILURE"] == "true":
     sys.exit(1)
-if sys.argv[1:3] == ['workflow', 'run']:
-    sys.exit(0)
-assert sys.argv[1:3] == ['run', 'list']
-assert sys.argv[sys.argv.index('--workflow') + 1] == 'build.yml'
-assert sys.argv[sys.argv.index('--branch') + 1] == 'master'
-assert sys.argv[sys.argv.index('--commit') + 1] == 'a' * 40
-count = len((root / 'calls').read_text().splitlines()) - 1
-responses = json.loads(os.environ['RESPONSES'])
-print(json.dumps(responses[min(count, len(responses)-1)]))
-''',
-                'git': '''#!/bin/bash
-case "$1" in
-  rev-parse) echo "$SHA" ;;
-  ls-remote) printf '%s\\trefs/heads/master\\n' "$REMOTE_SHA" ;;
-  *) exit 1 ;;
-esac
-''',
-                'sleep': '''#!/bin/bash
-[[ "$1" == 30 ]] || exit 1
-echo sleep >> "$MOCK_ROOT/sleeps"
-''',
-            }
-            for name, body in commands.items():
-                executable = root / name
-                executable.write_text(body)
-                executable.chmod(0o755)
-            output = root / 'output'
-            env = dict(os.environ, PATH=f'{root}:{os.environ["PATH"]}',
-                       MOCK_ROOT=str(root), GITHUB_OUTPUT=str(output),
-                       GITHUB_REPOSITORY='Feramance/Torrentarr', SHA=SHA,
-                       REMOTE_SHA=remote_sha, RESPONSES=json.dumps(responses),
-                       API_FAILURE=str(api_failure).lower())
-            result = subprocess.run(['bash', '-c', script], env=env, capture_output=True, text=True)
-            calls = (root / 'calls').read_text() if (root / 'calls').exists() else ''
-            sleeps = len((root / 'sleeps').read_text().splitlines()) if (root / 'sleeps').exists() else 0
-            return result, output.read_text() if output.exists() else '', calls, sleeps
+if args[0] == "api":
+    print(os.environ["REMOTE_SHA"])
+elif args[:2] == ["run", "list"]:
+    assert args[args.index("--commit") + 1] == "a" * 40
+    print(os.environ["RUNS"])
+elif args[:2] == ["run", "view"]:
+    print(json.dumps({"jobs": [{"name": "CI gate", "conclusion": os.environ["GATE"]}]}))
+elif args[:2] == ["workflow", "run"]:
+    pass
+else:
+    sys.exit(2)
+""")
+            gh.chmod(0o755)
+            sleep = root / "sleep"
+            sleep.write_text("#!/bin/sh\nexit 0\n")
+            sleep.chmod(0o755)
+            env = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", MOCK_ROOT=str(root),
+                       GITHUB_REPOSITORY="Feramance/Torrentarr", REMOTE_SHA=remote_sha,
+                       RUNS=json.dumps(runs), GATE=gate, API_FAILURE=str(api_failure).lower(),
+                       CI_WAIT_ATTEMPTS="2", CI_WAIT_SECONDS="0")
+            process = subprocess.run(["bash", str(WORKFLOW.parents[2] / "scripts/wait-ci-gate.sh"), SHA],
+                                     env=env, capture_output=True, text=True)
+            return process, (root / "calls").read_text()
 
     def test_matching_success_passes(self):
-        for event in ['push', 'schedule', 'workflow_dispatch']:
-            result, output, _, sleeps = self.run_step([[ci_run(event=event)]])
-            self.assertEqual(result.returncode, 0)
-            self.assertIn('passed=true\n', output)
-            self.assertIn(f'sha={SHA}\n', output)
-            self.assertEqual(sleeps, 0)
+        for event in ("push", "schedule", "workflow_dispatch"):
+            result, _ = self.run_gate([ci_run(event=event, status="completed")], "success")
+            self.assertEqual(result.returncode, 0, result.stderr)
 
-    def test_pending_waits_until_success(self):
-        result, output, _, sleeps = self.run_step([
-            [ci_run(status='queued', conclusion='')],
-            [ci_run(status='in_progress', conclusion='')], [ci_run()]])
-        self.assertEqual(result.returncode, 0)
-        self.assertIn('passed=true\n', output)
-        self.assertEqual(sleeps, 2)
+    def test_failed_cancelled_or_missing_gate_blocks_release(self):
+        for result in ("failure", "cancelled", "skipped", ""):
+            process, _ = self.run_gate([ci_run()], result)
+            self.assertNotEqual(process.returncode, 0)
 
-    def test_failed_cancelled_missing_and_wrong_runs_skip(self):
-        for runs in [[], [ci_run(conclusion='failure')], [ci_run(conclusion='cancelled')],
-                     [ci_run(sha='b'*40)], [ci_run(event='pull_request')],
-                     [ci_run(branch='develop')]]:
-            with self.subTest(runs=runs):
-                result, output, _, sleeps = self.run_step([runs])
-                self.assertEqual(result.returncode, 0)
-                self.assertIn('passed=false\n', output)
-                self.assertNotIn('passed=true', output)
-                self.assertEqual(sleeps, 0)
+    def test_missing_ci_dispatches_once_and_times_out(self):
+        process, calls = self.run_gate([])
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(calls.count('"workflow", "run"'), 1)
+        self.assertIn("validate_only=true", calls)
 
-    def test_latest_run_wins_over_older_success(self):
-        result, output, _, _ = self.run_step([[ci_run(), ci_run(run_id=2, conclusion='failure')]])
-        self.assertEqual(result.returncode, 0)
-        self.assertIn('passed=false\n', output)
+    def test_stale_master_and_api_failure_block_release(self):
+        for kwargs in ({"remote_sha": "b" * 40}, {"api_failure": True}):
+            process, calls = self.run_gate([], **kwargs)
+            self.assertNotEqual(process.returncode, 0)
+            self.assertNotIn('"workflow", "run"', calls)
 
-    def test_timeout_skips_after_thirty_minutes(self):
-        result, output, calls, sleeps = self.run_step([[ci_run(status='in_progress', conclusion='')]])
-        self.assertEqual(result.returncode, 0)
-        self.assertIn('passed=false\n', output)
-        self.assertEqual(sleeps, 60)
-        self.assertEqual(len(calls.splitlines()), 61)
-        self.assertIn('30 minutes', result.stdout)
-
-    def test_api_failure_blocks_release(self):
-        result, output, _, _ = self.run_step([[]], api_failure=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertNotIn('passed=true', output)
-
-    def test_dispatch_requires_unchanged_master(self):
-        for remote_sha, expected in [(SHA, True), ('b'*40, False), ('', False)]:
-            result, _, calls, _ = self.run_step([[]], dispatch=True, remote_sha=remote_sha)
-            self.assertEqual(result.returncode, 0)
-            self.assertEqual('workflow' in calls, expected)
-
-    def test_workflow_wires_ci_gate_and_regression_tests(self):
+    def test_workflow_binds_release_dispatch_to_verified_sha(self):
         workflow = WORKFLOW.read_text()
-        self.assertIn("if: steps.should_release.outputs.release == 'true' && steps.build_tests.outputs.passed == 'true'", workflow)
-        build = (WORKFLOW.parent / 'build.yml').read_text()
-        self.assertIn("python3 -m unittest discover -s tests/scripts -p 'test_*.py'", build)
+        self.assertIn('scripts/wait-ci-gate.sh "$sha"', workflow)
+        self.assertIn('-f "source_sha=$current_sha"', workflow)
+        self.assertIn('scripts/pr-ci-ready.sh "$number" "$head_sha"', workflow)
+        self.assertNotIn('secrets.PAT || secrets.GITHUB_TOKEN', workflow)
 
 
 if __name__ == '__main__':

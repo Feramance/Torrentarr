@@ -59,10 +59,10 @@ public sealed class SharedStorageTests : IDisposable
         Dictionary<string, FreeSpaceService.StorageSpace> disks) : FreeSpaceService(NullLogger<FreeSpaceService>.Instance, config, registry, db)
     {
         protected override string IdentifyStorage(string path) => disks.TryGetValue(path, out var space) ? space.Identity : throw new IOException("offline");
-        public int Samples { get; private set; }
+        public List<string> SampledPaths { get; } = [];
         protected override StorageSpace ReadSpace(string path)
         {
-            Samples++;
+            SampledPaths.Add(path);
             return disks.TryGetValue(path, out var space) ? space : throw new IOException("offline");
         }
     }
@@ -70,15 +70,20 @@ public sealed class SharedStorageTests : IDisposable
         .ProcessAsync(new HashSet<string> { "movies" });
 
     [Theory]
-    [InlineData(40, 0)]
-    [InlineData(60, 1)]
-    public async Task TwoClientsShareOneBudget_WithoutDoubleReservation(long bytes, int pauses)
+    [InlineData(40, 0, false)]
+    [InlineData(40, 0, true)]
+    [InlineData(60, 1, false)]
+    [InlineData(60, 1, true)]
+    public async Task TwoClientsShareOneBudget_WithoutDoubleReservation(long bytes, int pauses, bool sameMonitorPath)
     {
         var first = Client("one", "shared", bytes);
         var second = Client("two", "shared", bytes);
+        if (sameMonitorPath) _config.TorrentClients["two"].FreeSpace[0].Path = Root("one");
         var service = new FixtureService(_config, _registry.Object, _db, _disks);
         (await service.ProcessAsync(new HashSet<string> { "movies" })).Paused.Should().Be(pauses);
-        service.Samples.Should().Be(1);
+        // Capacity reports are path-specific even when the paths share an allocation budget.
+        var expectedSamples = sameMonitorPath ? new[] { Root("one") } : new[] { Root("one"), Root("two") };
+        service.SampledPaths.Should().BeEquivalentTo(expectedSamples);
         first.Verify(c => c.PauseTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
         second.Verify(c => c.PauseTorrentAsync("two", It.IsAny<CancellationToken>()), Times.Exactly(pauses));
         foreach (var client in new[] { first, second })
@@ -99,6 +104,12 @@ public sealed class SharedStorageTests : IDisposable
         var service = new FixtureService(_config, _registry.Object, _db, _disks);
         var categories = new HashSet<string> { "movies" };
         (await service.ProcessScheduledAsync(categories, schedule)).Paused.Should().Be(2);
+        // A new incarnation can be paused at the next due pass. An acknowledged but
+        // unobserved pause of the same download should not be sent again every scan.
+        var firstTorrent = (await first.Object.GetTorrentsAsync()).Single();
+        var secondTorrent = (await second.Object.GetTorrentsAsync()).Single();
+        firstTorrent.AddedOn += 10;
+        secondTorrent.AddedOn += 10;
         clock.Now += TimeSpan.FromSeconds(60);
         (await service.ProcessScheduledAsync(categories, schedule)).Paused.Should().Be(shared ? 2 : 1);
         clock.Now += TimeSpan.FromSeconds(30);
@@ -159,15 +170,16 @@ public sealed class SharedStorageTests : IDisposable
     }
 
     [Fact]
-    public async Task FailedInventoryWithUnknownDownloadLocationsWithholdsAllResumes()
+    public async Task FailedInventoryDoesNotBlockReachableClientsOnSharedOrIndependentStorage()
     {
         var failed = Client("one", "disk-a", 1);
         failed.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ThrowsAsync(new IOException());
         var same = Client("two", "disk-a", 1, state: "pausedDL");
         var independent = Client("three", "disk-b", 1, state: "pausedDL");
-        (await Process()).Resumed.Should().Be(0);
-        same.Verify(c => c.ResumeTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
-        independent.Verify(c => c.ResumeTorrentAsync("three", It.IsAny<CancellationToken>()), Times.Never);
+        (await Process()).Resumed.Should().Be(2);
+        failed.Verify(c => c.ResumeTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        same.Verify(c => c.ResumeTorrentAsync("two", It.IsAny<CancellationToken>()), Times.Once);
+        independent.Verify(c => c.ResumeTorrentAsync("three", It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]

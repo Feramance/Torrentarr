@@ -15,12 +15,21 @@ import { resetUrlBaseCacheForTests } from "../../api/urlBase";
 // Initialize lazy routes only after this suite has registered its mocks.
 vi.hoisted(() => vi.resetModules());
 
-const metaWithSetup = {
-  current_version: "6.12.3",
+const sessionWithSetup = {
+  authenticated: false,
+  cookieAuthenticated: false,
+  csrfToken: null,
   auth_required: true,
   local_auth_enabled: true,
   oidc_enabled: false,
   setup_required: true,
+  url_base: "",
+};
+const authDisabledSession = {
+  ...sessionWithSetup,
+  auth_required: false,
+  local_auth_enabled: false,
+  setup_required: false,
 };
 
 vi.mock("react", async (original) => {
@@ -49,8 +58,8 @@ vi.mock("../../api/client", async (importOriginal) => {
       arrs: [],
       qbitInstances: {},
     })),
-    getMeta: vi.fn(async () => metaWithSetup),
-    getSession: vi.fn(async () => false),
+    getMeta: vi.fn(async () => ({ current_version: "6.14.5" })),
+    getAuthSession: vi.fn(async () => sessionWithSetup),
     setCookieSessionMode: vi.fn(),
     login: vi.fn(),
     setPassword: vi.fn(async () => ({ success: true })),
@@ -127,7 +136,7 @@ vi.mock("../../pages/ConfigView", () => ({
 import {
   AuthError,
   getMeta,
-  getSession,
+  getAuthSession,
   login,
   setPassword,
 } from "../../api/client";
@@ -140,8 +149,8 @@ beforeAll(async () => {
 });
 afterEach(() => {
   resetUrlBaseCacheForTests();
-  vi.mocked(getMeta).mockResolvedValue(metaWithSetup);
-  vi.mocked(getSession).mockResolvedValue(false);
+  vi.mocked(getMeta).mockClear();
+  vi.mocked(getAuthSession).mockResolvedValue(sessionWithSetup);
   vi.mocked(login).mockReset();
   vi.mocked(setPassword).mockResolvedValue({ success: true });
 });
@@ -153,13 +162,7 @@ describe("App tab lifecycle", () => {
       replace: vi.fn(),
       reload: vi.fn(),
     } as unknown as Location);
-    vi.mocked(getMeta).mockResolvedValue({
-      current_version: "6.14.5",
-      auth_required: false,
-      local_auth_enabled: false,
-      oidc_enabled: false,
-      setup_required: false,
-    });
+    vi.mocked(getAuthSession).mockResolvedValue(authDisabledSession);
     const user = userEvent.setup();
 
     render(<App />);
@@ -181,13 +184,7 @@ describe("App tab lifecycle", () => {
       replace: vi.fn(),
       reload: vi.fn(),
     } as unknown as Location);
-    vi.mocked(getMeta).mockResolvedValue({
-      current_version: "6.14.5",
-      auth_required: false,
-      local_auth_enabled: false,
-      oidc_enabled: false,
-      setup_required: false,
-    });
+    vi.mocked(getAuthSession).mockResolvedValue(authDisabledSession);
     const user = userEvent.setup();
 
     render(<App />);
@@ -210,13 +207,7 @@ describe("App tab lifecycle", () => {
       replace: vi.fn(),
       reload: vi.fn(),
     } as unknown as Location);
-    vi.mocked(getMeta).mockResolvedValue({
-      current_version: "6.14.5",
-      auth_required: false,
-      local_auth_enabled: false,
-      oidc_enabled: false,
-      setup_required: false,
-    });
+    vi.mocked(getAuthSession).mockResolvedValue(authDisabledSession);
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     const user = userEvent.setup();
 
@@ -291,6 +282,7 @@ describe("App login setup flow", () => {
     render(<App />);
 
     expect(await screen.findByLabelText(/setup token/i)).toBeInTheDocument();
+    expect(getMeta).not.toHaveBeenCalled();
     expect(screen.getByText(/TORRENTARR_SETUP_TOKEN/)).toBeVisible();
     expect(
       screen.getByText(/create your username and password/i),
@@ -339,8 +331,8 @@ describe("App login setup flow", () => {
   });
 
   it("switches to setup form when login returns SETUP_REQUIRED", async () => {
-    vi.mocked(getMeta).mockResolvedValue({
-      ...metaWithSetup,
+    vi.mocked(getAuthSession).mockResolvedValue({
+      ...sessionWithSetup,
       setup_required: false,
     });
     vi.mocked(login).mockRejectedValue(

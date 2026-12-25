@@ -50,10 +50,8 @@ import QbitIcon from "./icons/qbittorrent.svg";
 import ConfigIcon from "./icons/gear.svg";
 import logoUrl from "./icons/logov2-clean.svg";
 import { ShellDialog } from "./components/ShellDialog";
-import {
-  TagMigrationPrompt,
-  useTagMigration,
-} from "./components/TagMigrationPrompt";
+import { TagMigrationPrompt } from "./components/TagMigrationPrompt";
+import { useTagMigration } from "./hooks/useTagMigration";
 import {
   NAVIGATE_TAB_EVENT,
   type NavigateTabDetail,
@@ -1620,6 +1618,7 @@ function AppShell({
             installationType={meta.installation_type}
             updateChannel={meta.update_channel}
             autoUpdateSupported={meta.auto_update_supported}
+            autoUpdateError={meta.auto_update_error}
             binaryDownloadUrl={meta.binary_download_url}
             binaryDownloadName={meta.binary_download_name}
             binaryDownloadSize={meta.binary_download_size}

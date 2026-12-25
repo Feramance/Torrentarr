@@ -17,7 +17,7 @@ public sealed record TagMigrationRequest(List<TagMigrationClient> Clients);
 
 public static class TorrentTagMigrationEndpoints
 {
-    public static void MapTorrentTagMigrationEndpoints(this WebApplication app, string prefix, bool standalone = false)
+    public static void MapTorrentTagMigrationEndpoints(this WebApplication app, string prefix)
     {
         var route = prefix + "/torrent-tag-migration";
         app.MapGet(route, async (TorrentarrConfig config, ITorrentClientRegistry registry, BackgroundOperation<List<TagMigrationResult>> jobs, CancellationToken ct) =>
@@ -33,7 +33,8 @@ public static class TorrentTagMigrationEndpoints
                 if (!client.Capabilities.Tags) continue;
                 try
                 {
-                    var tags = (await client.GetTagsAsync(ct)).Where(TorrentTags.IsLegacy).Order(StringComparer.Ordinal).ToList();
+                    var tags = (await client.GetTorrentsAsync(cancellationToken: ct)).SelectMany(t => TorrentTags.Split(t.Tags))
+                        .Where(TorrentTags.IsLegacy).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToList();
                     if (tags.Count > 0) clients.Add(new(id, tags));
                 }
                 catch (Exception) when (!ct.IsCancellationRequested) { unavailable.Add(id); }
@@ -60,13 +61,6 @@ public static class TorrentTagMigrationEndpoints
                 .Select(client => new TagMigrationClient(client.ClientId, client.LegacyTags.Order(StringComparer.Ordinal).ToList())));
             var job = jobs.Submit(key, async ct =>
             {
-                if (standalone)
-                    await ConfigMutationGuard.RunPublicationAsync(loader.ConfigPath, () =>
-                    {
-                        try { HostConfigOwnership.RequireStandaloneOwnership(loader.ConfigPath); }
-                        catch (ConfigurationBusyException ex) { throw new BackgroundOperationException(ex.Message); }
-                        return Task.FromResult(true);
-                    }, ct);
                 var results = new List<TagMigrationResult>();
                 var logger = loggerFactory.CreateLogger("TorrentTagMigration");
                 foreach (var candidate in request.Clients)

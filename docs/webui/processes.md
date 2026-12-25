@@ -51,7 +51,9 @@ free-space reserve and allocates the oldest eligible torrents first. Space above
 the reserve alone does not guarantee that another download fits. Shared disks
 have one budget across clients, and unmanaged active downloads consume that budget.
 
-Only Torrentarr-owned pauses are resumed. Missing client inventories, unmatched
-active download paths, unavailable storage, and failed protective actions can
-withhold resumes. The card reports these reasons instead of implying that every
-paused torrent can safely resume.
+The free-space allocator can resume eligible incomplete torrents, including
+manually paused torrents when automatic resume is enabled and no ignored tag is
+present. Unreachable clients are excluded from the current allocation and
+rechecked on reconnect. An unresolved active path on a reachable client,
+unavailable storage, or a failed protective action can still withhold resumes.
+The card reports the reason. See [disk-space management](../features/disk-space.md).

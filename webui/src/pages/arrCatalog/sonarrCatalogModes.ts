@@ -42,3 +42,21 @@ export function filterSeriesEntryByReason(
   if (!Object.keys(next).length) return null;
   return { ...entry, seasons: next };
 }
+
+/** Search parents and the episodes remaining after active episode filters. */
+export function seriesEntryMatchesSearch(
+  entry: SonarrSeriesEntry,
+  search: string,
+): boolean {
+  const q = search.trim().toLowerCase();
+  if (!q) return true;
+  const title = (entry.series?.["title"] as string | undefined) || "";
+  return (
+    title.toLowerCase().includes(q) ||
+    Object.values(entry.seasons ?? {}).some((season) =>
+      (season.episodes ?? []).some((ep) =>
+        (ep.title || "").toLowerCase().includes(q),
+      ),
+    )
+  );
+}

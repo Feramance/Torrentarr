@@ -12,14 +12,22 @@ The initial view loads the last **2,000 lines**. The line count explicitly means
 that bound does not truncate the file on disk.
 
 - **Load older logs** prepends an earlier window, subject to the viewer limit.
+  If a byte window contains only part of an oversized record, keep loading older
+  logs to reach records before it.
 - **Live** receives new entries using a server event stream, with delta polling as
-  a fallback. It pauses when the page is inactive.
-- **Follow** controls scrolling independently of Live.
-- Level buttons and the viewer's find control filter/search the loaded window.
+  a fallback. It pauses when the page is inactive or you load earlier lines.
+  Scrolling up stops automatic scrolling, and **Jump to latest** returns to the tail.
+- Level buttons apply to the loaded window, new events, and **Search file** results.
+  The viewer's find control searches the visible loaded window.
 - **Search file** searches on the server; include rotated files for older entries
-  from the selected date. Search results are bounded and indicate truncation.
+  from the selected date. Search results are bounded and indicate truncation. Selecting a
+  result uses its byte position, including in Unicode logs. If a log was replaced,
+  run the search again. Search scans at most 80 MiB and skips records longer
+  than 64 KiB with a truncation notice; downloads keep the original text.
 - **Download** returns the complete selected file, including entries outside the
-  loaded window. Download individual rotated files for previous days.
+  loaded window. Download individual rotated files for previous days. Live updates skip individual records
+  larger than the read window and continue with later records. The skipped text
+  remains in the downloaded file.
 
 Multiline exception causes and appended operation/cycle/client/torrent context are
 preserved. A request accepted by Arr is a submission result; check later observation
@@ -46,7 +54,11 @@ changes belong in the configuration editor. See [Debug logging](../troubleshooti
 
 Use **INFO** for normal operation and enable TRACE temporarily for investigations. Repeated per-item skips and database details require DEBUG/TRACE; cycle summaries and actionable failures remain available at INFO.
 
-Files append on restart and rotate daily or when they reach **128 MiB**. Each stream retains at most **eight files**, with a **seven-day age limit**; whichever limit is reached first applies. Size rotation uses numbered suffixes, and individual events remain intact. Existing oversized files age out through normal retention. Aggregate and per-service streams are retained, and sanitized file-sink diagnostics are written to stderr.
+Files append on restart and rotate daily or when they reach **128 MiB**. Each stream retains at most **eight files**, with a **seven-day age limit**; whichever limit is reached first applies. While file logging is enabled, the Host or standalone WebUI also checks for expired idle streams hourly on log activity. The selector labels retained files by stream, date and rotation number. A new
+size rotation is followed when viewing the latest file of that stream in Live
+mode. Selecting an older file keeps it pinned. Plain legacy log files and
+numbered archives remain readable under their original names. Individual events
+remain intact. Existing oversized files age out through normal retention. Aggregate and per-service streams are retained, and sanitized file-sink diagnostics are written to stderr.
 
 ## API
 
@@ -58,7 +70,7 @@ Host exposes these routes under both `/web` and `/api`; standalone WebUI uses
 | `GET /web/logs` | Available files and metadata |
 | `GET /web/logs/{name}` | Bounded tail/history or byte delta |
 | `GET /web/logs/{name}/stream` | Live events and rotation notifications |
-| `GET /web/logs/{name}/search` | Bounded server search. With rotation enabled, `include_dates=1` searches other retained dates in the same daily stream as well. |
+| `GET /web/logs/{name}/search` | Bounded server search. Use comma-separated `levels` to apply severity filters. With rotation enabled, `include_dates=1` searches other retained dates in the same daily stream as well. |
 | `GET /web/logs/{name}/download` | Complete file download |
 | `POST /web/loglevel` | Runtime verbosity |
 

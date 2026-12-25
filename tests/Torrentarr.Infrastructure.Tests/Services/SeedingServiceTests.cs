@@ -7,7 +7,9 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Models;
+using Torrentarr.Infrastructure.ApiClients.QBittorrent;
 using Torrentarr.Infrastructure.Database;
+using Torrentarr.Infrastructure.Http;
 using Torrentarr.Infrastructure.Services;
 using Xunit;
 
@@ -36,6 +38,47 @@ public class SeedingServiceTests
         registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns(client.Object);
         return new SeedingService(NullLogger<SeedingService>.Instance, dbContext, config ?? new TorrentarrConfig(), registry.Object, stalled);
 
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TrackerActionsNeverMutateOnTimeoutAndWorkerReportsTheFailure(bool workerPass)
+    {
+        var (service, client) = SetupTrackerInventoryRace();
+        var timeout = new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent trackers", "timeout"));
+        client.Setup(c => c.GetTorrentTrackersAsync("first", It.IsAny<CancellationToken>())).ThrowsAsync(timeout);
+        using var pass = workerPass ? new QBittorrentClient.TrackerReadPass() : null;
+        var torrent = new TorrentInfo { QBitInstanceName = "client", Hash = "first", Progress = 0.5 };
+        if (workerPass)
+            (await FluentActions.Awaiting(() => service.ApplyTrackerActionsForTorrentAsync(torrent)).Should().ThrowAsync<HttpRequestException>())
+                .Which.Should().BeSameAs(timeout);
+        else
+            await service.ApplyTrackerActionsForTorrentAsync(torrent);
+
+        client.Verify(c => c.GetTorrentTrackersAsync("first", It.IsAny<CancellationToken>()), Times.Exactly(workerPass ? 1 : 2));
+        client.Verify(c => c.SetSuperSeedingAsync(It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Fact]
+    public async Task TrackerDeadlineDoesNotFallBackToGenericSeedingLimits()
+    {
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new() { CategorySeeding = new() { DownloadRateLimitPerTorrent = 123 } };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        var timeout = new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent trackers", "timeout"));
+        client.Setup(c => c.GetTorrentTrackersAsync("fixture", It.IsAny<CancellationToken>())).ThrowsAsync(timeout);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        var service = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
+
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Hash = "fixture", IsPrivate = true };
+        (await FluentActions.Awaiting(() => service.ApplySeedingLimitsAsync(torrent)).Should().ThrowAsync<HttpRequestException>())
+            .Which.Should().BeSameAs(timeout);
+        client.Verify(c => c.SetDownloadLimitAsync("fixture", It.IsAny<long>(), It.IsAny<CancellationToken>()), Times.Never());
     }
 
     [Fact]
@@ -96,6 +139,7 @@ public class SeedingServiceTests
         client.Setup(c => c.GetTorrentTrackersAsync("second", It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
         var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
         registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
         return (new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object), client);
     }
@@ -117,7 +161,7 @@ public class SeedingServiceTests
         };
         var service = CreateService(config);
         var announce = new List<TorrentTracker> { new() { Url = "https://tracker.example/announce", Status = 2 } };
-        var torrent = new TorrentInfo { ClientInstanceId = "one", Category = "movies", Progress = 1, IsPrivate = false };
+        var torrent = new TorrentInfo { ClientInstanceId = "one", Category = "movies", Progress = 1, AmountLeft = 0, UploadSpeed = 0, IsPrivate = false };
         (await service.GetTrackerConfigAsync(torrent))!.Name.Should().Be("override");
         service.GetProtectionDecisions(torrent, announce).Should().Contain(d => d.State == "protected");
 
@@ -169,7 +213,7 @@ public class SeedingServiceTests
              }]
         };
         using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
-        var torrent = new TorrentInfo { ClientInstanceId = "client", Hash = "hash", AddedOn = 1, Progress = 1, IsPrivate = true };
+        var torrent = new TorrentInfo { ClientInstanceId = "client", Hash = "hash", AddedOn = 1, Progress = 1, AmountLeft = 0, UploadSpeed = 0, IsPrivate = true };
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([torrent]);
@@ -230,6 +274,8 @@ public class SeedingServiceTests
             State = "uploading",
             AddedOn = 1,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             Ratio = 0.5,
             SeedingTime = 100,
             IsPrivate = true
@@ -250,6 +296,8 @@ public class SeedingServiceTests
             State = "uploading",
             AddedOn = 1,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             IsPrivate = false,
             RatioLimit = -1,
             SeedingTimeLimit = -1
@@ -356,6 +404,8 @@ public class SeedingServiceTests
             AddedOn = DateTimeOffset.UtcNow.AddDays(-1).ToUnixTimeSeconds(),
             IsPrivate = true,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             SeedingTime = 90000,
             RatioLimit = -1,
             SeedingTimeLimit = -1
@@ -396,6 +446,20 @@ public class SeedingServiceTests
         decision.Allowed.Should().BeFalse();
         decision.Blockers.Should().Contain(b => b.Code == code);
         decision.IsExpectedPolicyDeferral().Should().Be(expected, "the blockers were {0}", decision.Reason);
+    }
+
+    [Theory]
+    [InlineData("hnr.protected", true)]
+    [InlineData("hnr.unknown", true)]
+    [InlineData("allowlist.files-unavailable", false)]
+    [InlineData(null, false)]
+    public void AllowlistHnrContextIsExpectedOnlyWithActualProtectionEvidence(string? protection, bool expected)
+    {
+        List<RemovalBlocker> blockers = [new("allowlist.hnr", "No allowed files remain", "Wait for protection clearance")];
+        if (protection != null) blockers.Add(new(protection, "Protection evidence", "Recheck"));
+        var decision = new RemovalDecision(blockers);
+        decision.IsExpectedPolicyDeferral().Should().Be(expected);
+        decision.Allowed.Should().BeFalse();
     }
 
     [Fact]
@@ -598,6 +662,8 @@ public class SeedingServiceTests
             IsPrivate = false,
             Name = "Test Torrent",
             Progress = progress,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             Ratio = ratio,
             SeedingTime = seedingTimeSec,
             State = "uploading",
@@ -874,7 +940,7 @@ public class SeedingServiceTests
         config.QBitInstances["qBit"].CategorySeeding.RemoveTorrent = mode;
         config.QBitInstances["qBit"].CategorySeeding.MaxUploadRatio = 1;
         var time = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
-        var torrent = StalledTorrent(seedingTime: 3600);
+        var torrent = StalledTorrent(seedingTime: 0);
         torrent.State = "uploading";
         torrent.Ratio = ratio;
         torrent.NumSeeds = torrent.NumLeechs = 0;
@@ -888,10 +954,172 @@ public class SeedingServiceTests
     }
 
     [Theory]
-    [InlineData("torrent has been deleted")]
-    [InlineData("your account has been banned")]
-    [InlineData("Timed out")]
-    public async Task DisconnectedUploadNeverOverridesHnrAtFinalRemoval(string message)
+    [InlineData(2, 0, true, true)]
+    [InlineData(3, 0, true, true)]
+    [InlineData(4, 0, true, true)]
+    [InlineData(4, 0, false, true)]
+    [InlineData(4, 2, true, true)]
+    [InlineData(1, 0, true, true)]
+    [InlineData(2, 0, false, true)]
+    [InlineData(-1, 0, false, false)]
+    public async Task DefinitiveRegistrationLossWaivesOnlyRatioAndTimeWhenRemovalIsEnabled(int mode, double ratio, bool exceedsTime, bool allowed)
+    {
+        const int timeLimit = 1209600;
+        var config = TimeOnlySeedingConfig(timeLimit);
+        config.Settings.CategorySeedingRules = [new() { Category = "movies", MinimumRatio = 50, MinimumSeedingTime = 50000 }];
+        var policy = config.QBitInstances["qBit"].CategorySeeding;
+        policy.RemoveTorrent = mode;
+        policy.MaxUploadRatio = 1;
+        policy.Protection = new() { Enabled = true, MinimumSeedHours = 20000 };
+        var now = new ManualTimeProvider(DateTimeOffset.UnixEpoch);
+        var torrent = StalledTorrent(seedingTime: exceedsTime ? 1612257 : 100);
+        torrent.Category = "movies";
+        torrent.IsPrivate = true;
+        torrent.Ratio = ratio;
+        torrent.NumSeeds = torrent.NumLeechs = 0;
+        torrent.Uploaded = 0;
+        var trackers = new List<TorrentTracker>
+        {
+            new() { Tier = -1, Status = 0, Url = "** [DHT] **" },
+            new() { Tier = -1, Status = 0, Url = "** [PeX] **" },
+            new() { Tier = -1, Status = 0, Url = "** [LSD] **" },
+            new() { Tier = 0, Status = 5, Url = "https://tracker.example/announce", Msg = "This torrent does not exist." }
+        };
+        var service = CreateService(config, new StalledUploadTracker(now), observed: torrent, trackerResponses: trackers);
+        (await service.SeedingLimitsMetAsync(torrent)).Should().Be(allowed);
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().Be(allowed);
+        var result = await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit);
+        result.Allowed.Should().Be(allowed, result.Reason);
+        service.IdleSeedingLimitAt(torrent, trackers, now.GetUtcNow()).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("active-peer")]
+    [InlineData("uploading")]
+    [InlineData("missing-peer-count")]
+    [InlineData("other-tracker")]
+    [InlineData("temporary-failure")]
+    public async Task RegistrationLossDoesNotWaiveRatioWhenSeedingMayStillBePossible(string reason)
+    {
+        var config = TimeOnlySeedingConfig(1209600);
+        var policy = config.QBitInstances["qBit"].CategorySeeding;
+        policy.RemoveTorrent = 1;
+        policy.MaxUploadRatio = 1;
+        var torrent = StalledTorrent(seedingTime: 0);
+        torrent.IsPrivate = true;
+        torrent.NumSeeds = 0;
+        if (reason != "missing-peer-count") torrent.NumLeechs = reason == "active-peer" ? 1 : 0;
+        torrent.UploadSpeed = reason == "uploading" ? 1 : 0;
+        torrent.Uploaded = 0;
+        var trackers = new List<TorrentTracker>
+        {
+            new() { Tier = 0, Status = 5, Url = "https://tracker.example/announce",
+                Msg = reason == "temporary-failure" ? "Timed out" : "Torrent has been deleted." }
+        };
+        if (reason == "other-tracker") trackers.Add(new() { Tier = 1, Status = 2, Url = "https://other.example/announce" });
+        var service = CreateService(config, observed: torrent, trackerResponses: trackers);
+        (await service.SeedingLimitsMetAsync(torrent)).Should().BeFalse();
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
+        (await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit)).Allowed.Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData("pausedUP", 2, null, true)]
+    [InlineData("queuedUP", 4, null, true)]
+    [InlineData("stoppedUP", 1, null, true)]
+    [InlineData("stalledUP", null, null, false)]
+    [InlineData("forcedUP", 2, "torrent.protected-state", false)]
+    [InlineData("stalledUP", 2, "torrent.protected-tag", false)]
+    [InlineData("stalledUP", 2, "torrent.free-space-paused", false)]
+    public async Task DefinitiveLossStillRequiresEnabledRemovalAndRespectsCompletedStateSafeguards(
+        string state, int? mode, string? blocker, bool allowed)
+    {
+        var config = TimeOnlySeedingConfig(1209600);
+        var policy = config.QBitInstances["qBit"].CategorySeeding;
+        policy.RemoveTorrent = mode;
+        policy.MaxUploadRatio = 2;
+        var torrent = StalledTorrent(seedingTime: 0);
+        torrent.IsPrivate = true;
+        torrent.State = state;
+        torrent.Ratio = 0;
+        torrent.NumSeeds = torrent.NumLeechs = 0;
+        torrent.Uploaded = 0;
+        if (blocker == "torrent.protected-tag") torrent.Tags = TorrentInfo.ManualIgnoreTag;
+        if (blocker == "torrent.free-space-paused") torrent.Tags = TorrentTags.FreeSpacePaused;
+        var trackers = new List<TorrentTracker> { new() { Tier = 0, Status = 5, Url = "https://tracker.example/announce", Msg = "Torrent not found." } };
+        var service = CreateService(config, observed: torrent, trackerResponses: trackers);
+        var decision = await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit);
+        decision.Allowed.Should().Be(allowed, decision.Reason);
+        if (blocker != null) decision.Blockers.Should().Contain(b => b.Code == blocker);
+        else if (mode == null) decision.Blockers.Should().Contain(b => b.Code == "seeding.removal-disabled");
+    }
+
+    [Fact]
+    public async Task DefinitiveLossDoesNotWaiveExplicitMinimumReportedSeeders()
+    {
+        var config = TimeOnlySeedingConfig(1209600);
+        config.QBitInstances["qBit"].CategorySeeding.MinimumReportedSeeders = 1;
+        var torrent = StalledTorrent(seedingTime: 0);
+        torrent.IsPrivate = true;
+        torrent.NumSeeds = torrent.NumLeechs = 0;
+        torrent.CompletePeers = -1;
+        torrent.Uploaded = 0;
+        var service = CreateService(config, observed: torrent,
+            trackerResponses: [new() { Tier = 0, Status = 5, Url = "https://tracker.example/announce", Msg = "Torrent not found." }]);
+        var decision = await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.OrdinaryRetirement);
+        decision.Allowed.Should().BeFalse();
+        decision.Blockers.Should().Contain(b => b.Code == "retirement.seeders");
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task ConfirmedRegistrationLossOnlyWaivesThatTrackerAndReinstatesOnRecovery(bool secondLost, bool allEligible)
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new()
+        {
+            Trackers = [new() { Uri = "first.example", Priority = 10, Protection = new() { MinimumSeedHours = 48 } },
+                new() { Uri = "second.example", Priority = 1, Protection = new() { MinimumSeedHours = 48 } }]
+        };
+        var torrent = new TorrentInfo
+        {
+            Hash = "fixture",
+            ClientInstanceId = "client",
+            Category = "movies",
+            IsPrivate = true,
+            Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
+            AddedOn = 1,
+            Ratio = 0,
+            SeedingTime = 0
+        };
+        var first = new TorrentTracker { Url = "https://first.example/announce", Status = 4, Msg = "Torrent has been deleted." };
+        var second = new TorrentTracker
+        {
+            Url = "https://second.example/announce",
+            Status = secondLost ? 4 : 2,
+            Msg = secondLost ? "Torrent has been deleted." : ""
+        };
+        var trackers = new List<TorrentTracker> { first, second };
+        var service = CreateService(config, trackerResponses: trackers);
+        var decisions = service.GetProtectionDecisions(torrent, trackers);
+        decisions.Single(d => d.Tracker == "first.example").State.Should().Be("eligible");
+        service.HnrAllowsDelete(torrent, trackers).Should().Be(allEligible);
+        var selected = await service.GetTrackerConfigAsync(torrent);
+        if (secondLost) selected.Should().BeNull();
+        else selected!.Uri.Should().Be("second.example");
+        first.Status = 2; first.Msg = "";
+        service.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
+        (await service.GetTrackerConfigAsync(torrent))!.Uri.Should().Be("first.example");
+    }
+
+    [Theory]
+    [InlineData("torrent has been deleted", true)]
+    [InlineData("your account has been banned", false)]
+    [InlineData("Timed out", false)]
+    public async Task DisconnectedUploadRequiresRemainingHnrAtFinalRemoval(string message, bool registrationLost)
     {
         var config = TimeOnlySeedingConfig(60);
         config.QBitInstances["qBit"].CategorySeeding.Protection = new() { Enabled = true };
@@ -902,12 +1130,12 @@ public class SeedingServiceTests
         var service = CreateService(config, new StalledUploadTracker(time),
             trackerResponses: [new() { Status = 4, Msg = message, Url = "https://tracker.example/announce" }]);
 
-        (await service.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().Be(registrationLost);
         time.Advance(TimeSpan.FromSeconds(60));
         (await service.SeedingLimitsMetAsync(torrent)).Should().BeTrue();
-        (await service.ShouldRemoveTorrentAsync(torrent)).Should().BeFalse();
+        (await service.ShouldRemoveTorrentAsync(torrent)).Should().Be(registrationLost);
         (await service.EvaluateRemovalAsync(torrent, TorrentRemovalIntent.SeedingLimit)).Blockers
-            .Should().Contain(b => b.Code.StartsWith("hnr.", StringComparison.Ordinal));
+            .Any(b => b.Code.StartsWith("hnr.", StringComparison.Ordinal)).Should().Be(!registrationLost);
     }
 
     [Fact]
@@ -954,6 +1182,7 @@ public class SeedingServiceTests
     {
         var torrent = MakeTorrent(1.0, 0, seedingTime);
         torrent.State = "stalledUP";
+        torrent.Uploaded = 0;
         torrent.QBitInstanceName = "qBit";
         torrent.Hash = "stalled-hash";
         return torrent;
@@ -1021,6 +1250,8 @@ public class SeedingServiceTests
             Hash = "hash",
             IsPrivate = true,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             Ratio = 0,
             SeedingTime = 0
         };
@@ -1042,6 +1273,8 @@ public class SeedingServiceTests
             Hash = "hash",
             IsPrivate = true,
             Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
             Ratio = 0,
             SeedingTime = 0
         };
@@ -1058,7 +1291,7 @@ public class SeedingServiceTests
     public void PrivateTorrentWithOnlySyntheticTrackers_HasNoTrackerReported()
     {
         var svc = CreateService();
-        var torrent = new TorrentInfo { IsPrivate = true, Progress = 1 };
+        var torrent = new TorrentInfo { IsPrivate = true, Progress = 1, AmountLeft = 0, UploadSpeed = 0 };
         List<TorrentTracker> trackers = [new() { Url = "** [DHT] **", Tier = -1 }];
         svc.GetProtectionDecisions(torrent, trackers).Should().ContainSingle()
             .Which.UnknownReason.Should().Be("no-tracker-reported");
@@ -1074,7 +1307,7 @@ public class SeedingServiceTests
             Trackers = [new() { Protection = new() { Enabled = true, CompletionMode = "ratio", AllowClientRatioClearance = true, MinimumRatio = 1 }, Uri = "tracker.example", }]
         };
         var svc = CreateService(config);
-        var torrent = new TorrentInfo { ClientInstanceId = "client", IsPrivate = true, Progress = 1, Ratio = 2 };
+        var torrent = new TorrentInfo { ClientInstanceId = "client", IsPrivate = true, Progress = 1, AmountLeft = 0, UploadSpeed = 0, Ratio = 2 };
         List<TorrentTracker> trackers =
         [
             new() { Url = "https://announce.tracker.example/path", Status = 1 },

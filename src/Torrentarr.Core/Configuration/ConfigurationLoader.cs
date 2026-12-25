@@ -1,5 +1,7 @@
 using Tomlyn;
 using Tomlyn.Model;
+using Tomlyn.Parsing;
+using Tomlyn.Syntax;
 
 namespace Torrentarr.Core.Configuration;
 
@@ -105,6 +107,7 @@ public class ConfigurationLoader
 
         var tomlContent = File.ReadAllText(_configPath);
         var tomlTable = TomlSerializer.Deserialize<TomlTable>(tomlContent)!;
+        RestoreInterleavedTrackerRows(tomlContent, tomlTable);
 
         if (!persistMigrations && !tomlTable.ContainsKey("Settings"))
             throw new FormatException("Live configuration requires a Settings section.");
@@ -169,18 +172,19 @@ public class ConfigurationLoader
         // remain first-class and are deliberately not rewritten into this form on save.
         if (tomlTable.TryGetValue("TorrentClient", out var clientObj) && clientObj is TomlTable clientTable)
         {
-            config.TorrentClients = new Dictionary<string, TorrentClientInstanceConfig>(StringComparer.OrdinalIgnoreCase);
             foreach (var (id, value) in clientTable)
             {
                 if (value is not TomlTable instanceTable) continue;
-                if (config.QBitInstances.Keys.Any(existing => existing.Equals(id, StringComparison.OrdinalIgnoreCase)))
-                    throw new InvalidDataException($"Torrent client instance '{id}' is declared in both legacy and canonical sections.");
                 var instance = TomlSerializer.Deserialize<TorrentClientInstanceConfig>(
                     TomlSerializer.Serialize(instanceTable)) ?? new TorrentClientInstanceConfig();
                 instance.LegacySection = false;
                 config.TorrentClients[id] = instance;
             }
         }
+
+        if (ConfigValidationHelper.DuplicateTorrentClientIdError(config) is { } duplicateClientId)
+            throw new InvalidDataException(duplicateClientId);
+        config.TorrentClients = new(config.TorrentClients, StringComparer.OrdinalIgnoreCase);
 
         // Parse WebUI section
         if (tomlTable.TryGetValue("WebUI", out var webuiObj) && webuiObj is TomlTable webuiTable)
@@ -190,6 +194,8 @@ public class ConfigurationLoader
 
         // Parse Arr instances (Radarr-*, Sonarr-*, Lidarr-*, Readarr-*)
         config.ArrInstances = ParseArrInstances(tomlTable);
+        if (ConfigValidationHelper.DuplicateArrCategoryError(config) is { } duplicateCategory)
+            throw new InvalidDataException(duplicateCategory);
 
         if (tomlTable.TryGetValue("Trackers", out var trackerRows))
             config.Trackers = ReadTrackerRows(trackerRows).Select(ParseScopedTracker).ToList();
@@ -270,6 +276,7 @@ public class ConfigurationLoader
         if (config.QBitInstances.TryGetValue("qBit", out var qbit))
         {
             ApplyEnvBool("TORRENTARR_QBIT_DISABLED", "QBITRR_QBIT_DISABLED", v => qbit.Disabled = v);
+            ApplyEnvBool("TORRENTARR_QBIT_AUTO_RESUME", null, v => qbit.AutoResume = v);
             ApplyEnvString("TORRENTARR_QBIT_HOST", "QBITRR_QBIT_HOST", v => qbit.Host = v);
             ApplyEnvInt("TORRENTARR_QBIT_PORT", "QBITRR_QBIT_PORT", v => qbit.Port = v);
             ApplyEnvString("TORRENTARR_QBIT_USERNAME", "QBITRR_QBIT_USERNAME", v => qbit.UserName = v);
@@ -283,6 +290,7 @@ public class ConfigurationLoader
             var prefix = "TORRENTARR_CLIENT_" + string.Concat(id.Select(c => char.IsLetterOrDigit(c) ? char.ToUpperInvariant(c) : '_')) + "_";
             ApplyEnvString(prefix + "TYPE", null, v => client.Type = v);
             ApplyEnvBool(prefix + "DISABLED", null, v => client.Disabled = v);
+            ApplyEnvBool(prefix + "AUTO_RESUME", null, v => client.AutoResume = v);
             ApplyEnvString(prefix + "HOST", null, v => client.Host = v);
             ApplyEnvInt(prefix + "PORT", null, v => client.Port = v);
             ApplyEnvString(prefix + "USERNAME", null, v => client.UserName = v);
@@ -418,6 +426,9 @@ public class ConfigurationLoader
         if (MigrateReadarrEbookAllowlist(root))
             changed = true;
 
+        if (ArrBlocklistRules.Migrate(root))
+            changed = true;
+
         if (MaintenanceSimplificationMigration.Migrate(root)) changed = true;
         if (StorageConfigMigration.Migrate(root)) changed = true;
         if (TrackerRecoveryMigration.Migrate(root)) changed = true;
@@ -448,6 +459,57 @@ public class ConfigurationLoader
         }
 
         return changed;
+    }
+
+    private static void RestoreInterleavedTrackerRows(string content, TomlTable root)
+    {
+        static string Key(BareKeyOrStringValueSyntax? key) => key switch
+        {
+            BareKeySyntax bare => bare.Key?.Text ?? "",
+            StringValueSyntax quoted => quoted.Value ?? "",
+            _ => ""
+        };
+
+        // Tomlyn 2.10.1 drops preceding array entries when the next block follows another
+        // table. Reparse only affected tracker arrays, with their subtables in source order.
+        var tables = SyntaxParser.ParseStrict(content).Tables.Select(table => (Table: table, Path: new[]
+        {
+            Key(table.Name?.Key)
+        }.Concat(table.Name?.DotKeys?.Select(part => Key(part.Key)) ?? []).ToArray())).ToArray();
+        var arrays = tables.Where(entry => entry.Table is TableArraySyntax && entry.Path switch
+        {
+            ["Trackers"] => true,
+            [var client, "Trackers"] => client == "qBit" || client.StartsWith("qBit-", StringComparison.OrdinalIgnoreCase),
+            ["TorrentClient", _, "Trackers"] => true,
+            [var arr, "Torrent", "Trackers"] => ArrSectionHelper.IsArrSection(arr),
+            _ => false
+        }).GroupBy(entry => (entry.Path[0], entry.Path.ElementAtOrDefault(1), entry.Path.ElementAtOrDefault(2)));
+
+        static TomlTable Parent(TomlTable document, string[] path)
+        {
+            foreach (var segment in path[..^1])
+            {
+                if (!document.TryGetValue(segment, out var item) || item is not TomlTable child)
+                    throw new InvalidDataException("Could not read all tracker rules; configuration was not changed.");
+                document = child;
+            }
+            return document;
+        }
+
+        foreach (var array in arrays)
+        {
+            var path = array.First().Path;
+            var parent = Parent(root, path);
+            var expected = array.Count();
+            if (parent.TryGetValue("Trackers", out var current) && current is TomlTableArray rows && rows.Count == expected)
+                continue;
+
+            var source = string.Join("\n", tables.Where(entry => entry.Path.AsSpan().StartsWith(path)).Select(entry => entry.Table));
+            var parsed = Parent(TomlSerializer.Deserialize<TomlTable>(source)!, path);
+            if (!parsed.TryGetValue("Trackers", out var value) || value is not TomlTableArray recovered || recovered.Count != expected)
+                throw new InvalidDataException("Could not read all tracker rules; configuration was not changed.");
+            parent["Trackers"] = recovered;
+        }
     }
 
     private static bool MigrateTrackerScopes(TomlTable root)
@@ -1313,6 +1375,8 @@ public class ConfigurationLoader
     private QBitConfig ParseQBit(TomlTable table)
     {
         var qbit = new QBitConfig();
+        if (table.TryGetValue("AutoResume", out var autoResume))
+            qbit.AutoResume = Convert.ToBoolean(autoResume);
         if (table.TryGetValue("TrackerRecoveryEnabled", out var recoveryEnabled))
             qbit.TrackerRecoveryEnabled = Convert.ToBoolean(recoveryEnabled);
         if (table.TryGetValue("TorrentScanIntervalSeconds", out var scanInterval))
@@ -2126,6 +2190,8 @@ public class ConfigurationLoader
 
     public string SerializeConfig(TorrentarrConfig config)
     {
+        if (ConfigValidationHelper.DuplicateTorrentClientIdError(config) is { } duplicateClientId)
+            throw new InvalidDataException(duplicateClientId);
         var toml = GenerateTomlContent(config);
         TomlSerializer.Deserialize<TomlTable>(toml);
         return toml;
@@ -2243,6 +2309,7 @@ public class ConfigurationLoader
             if (!string.IsNullOrEmpty(qbit.APIKey)) sb.AppendLine($"APIKey = \"{EscapeTomlString(qbit.APIKey)}\"");
             sb.AppendLine($"SkipTLSVerify = {qbit.SkipTLSVerify.ToString().ToLower()}");
             sb.AppendLine($"TrackerRecoveryEnabled = {qbit.TrackerRecoveryEnabled.ToString().ToLowerInvariant()}");
+            sb.AppendLine($"AutoResume = {qbit.AutoResume.ToString().ToLowerInvariant()}");
             sb.AppendLine($"TorrentScanIntervalSeconds = {qbit.TorrentScanIntervalSeconds}");
             if (!string.IsNullOrEmpty(qbit.DownloadPath))
                 sb.AppendLine($"DownloadPath = \"{EscapeTomlString(qbit.DownloadPath)}\"");
@@ -2311,6 +2378,10 @@ public class ConfigurationLoader
                 sb.AppendLine($"importMode = \"{EscapeTomlString(instance.ImportMode)}\"");
             sb.AppendLine($"RssSyncTimer = {instance.RssSyncTimer}");
             sb.AppendLine($"RefreshDownloadsTimer = {instance.RefreshDownloadsTimer}");
+            sb.AppendLine($"{ArrBlocklistRules.FormatKey} = 1");
+            if (instance.ArrErrorCodesToBlocklist.Count == 0
+                && ArrBlocklistRules.RecommendedUpgradeRule(ArrSectionHelper.ArrTypeFromSectionName(kvp.Key)) is { } upgradeRule)
+                sb.AppendLine($"# Optional ArrErrorCodesToBlocklist entry: \"{upgradeRule}\"");
             sb.AppendLine($"ArrErrorCodesToBlocklist = [{string.Join(", ", instance.ArrErrorCodesToBlocklist.Select(e => $"\"{EscapeTomlString(e)}\""))}]");
             sb.AppendLine();
 

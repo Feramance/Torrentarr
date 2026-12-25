@@ -134,7 +134,7 @@ public class LiveConfigurationRuntimeTests
     public async Task Runtime_ReconcilesCategoryWorkersBeforeAcknowledgingEachRevision()
     {
         var config = new TorrentarrConfig();
-        config.TorrentClients["one"] = new() { ManagedCategories = ["old"] };
+        config.TorrentClients["one"] = new() { Type = "fake", Host = "fixture", ManagedCategories = ["old"] };
         var states = new ProcessStateManager();
         using var scopes = new ServiceCollection().BuildServiceProvider();
         var connectivity = new Mock<IConnectivityService>();
@@ -160,9 +160,14 @@ public class LiveConfigurationRuntimeTests
             if (applied == 1) { workers.Should().ContainKey("old"); first.SetResult(); }
             else { workers.Should().ContainKey("new").And.NotContainKey("old"); second.SetResult(); }
         });
-        var clients = new Mock<ITorrentClientRegistry>();
-        clients.Setup(c => c.ReconcileAsync(It.IsAny<IEnumerable<KeyValuePair<string, TorrentClientInstanceConfig>>>(), true, It.IsAny<CancellationToken>())).ReturnsAsync(0);
-        using var runtime = new LiveConfigurationRuntime(config, reloader.Object, clients.Object, services,
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.LoginAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        client.Setup(c => c.GetVersionAsync(It.IsAny<CancellationToken>())).ReturnsAsync("5.2");
+        var factory = new Mock<ITorrentClientFactory>();
+        factory.SetupGet(f => f.Type).Returns("fake");
+        factory.Setup(f => f.Create(It.IsAny<string>(), It.IsAny<TorrentClientInstanceConfig>())).Returns(client.Object);
+        using var clients = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance, [factory.Object], config);
+        using var runtime = new LiveConfigurationRuntime(config, reloader.Object, clients, services,
             new LoggingLevelSwitch(), NullLogger<LiveConfigurationRuntime>.Instance);
         try
         {
@@ -171,6 +176,7 @@ public class LiveConfigurationRuntimeTests
             config.TorrentClients["one"].ManagedCategories = ["new"];
             Volatile.Write(ref revision, 2);
             await second.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            client.Verify(c => c.GetVersionAsync(It.IsAny<CancellationToken>()), Times.Once(), "category edits do not probe unrelated connections");
         }
         finally { await runtime.StopAsync(default); await manager.SuspendAsync(); }
     }

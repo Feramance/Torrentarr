@@ -156,19 +156,17 @@ class LabelProvisioningTests(unittest.TestCase):
         self.assertEqual(
             api.calls,
             [
-                (
-                    "PUT",
-                    "/issues/42/labels",
-                    {
-                        "labels": [
-                            "automation/classification:ready",
-                            "automation/type:docs",
-                            "bug",
-                        ]
-                    },
-                )
+                ("DELETE", "/issues/42/labels/automation%2Fclassification%3Apending", None),
+                ("DELETE", "/issues/42/labels/automation%2Ftype%3Aambiguous", None),
+                ("DELETE", "/issues/42/labels/automation%2Ftype%3Aci", None),
+                ("POST", "/issues/42/labels", {"labels": ["automation/classification:ready", "automation/type:docs"]}),
             ],
         )
+        api.calls.clear()
+        classifier.update_classification_labels(
+            api, 42, ["bug", "automation/classification:ready", "automation/type:docs"], "docs", True
+        )
+        self.assertEqual(api.calls, [])
 
     def test_concurrent_create_converges_to_patch(self) -> None:
         class RacingAPI:
@@ -440,11 +438,15 @@ class PullRequestTests(unittest.TestCase):
 
             def request(self, method: str, path: str, payload=None):
                 if (method, path) == ("GET", "/pulls/10"):
-                    return pull("change")
+                    value = pull("change")
+                    value["head"]["sha"] = "a" * 40
+                    return value
                 if (method, path) == ("POST", "/check-runs"):
                     return {"id": 123}
                 if (method, path) == ("GET", "/git/ref/heads/master"):
                     return {"object": {"sha": "b" * 40}}
+                if method == "GET" and "/check-runs?" in path:
+                    return {"check_runs": []}
                 raise AssertionError((method, path, payload))
 
             def pages(self, path: str) -> list:
@@ -467,9 +469,9 @@ class WorkflowSecurityTests(unittest.TestCase):
             Path(__file__).parents[2] / "workflows" / "classify-prs.yml"
         ).read_text()
         self.assertIn("pull_request_target:", workflow)
-        self.assertIn("github.event.pull_request.base.sha || github.sha", workflow)
-        self.assertNotIn("github.event.pull_request.head.sha", workflow)
-        self.assertNotIn("github.event.pull_request.head.ref", workflow)
+        self.assertIn("if: github.ref == 'refs/heads/master'", workflow)
+        self.assertNotIn("ref:", workflow)
+        self.assertNotIn("repository:", workflow)
         self.assertIn("persist-credentials: false", workflow)
 
     def test_material_issue_comments_trigger_reclassification(self) -> None:
@@ -480,18 +482,13 @@ class WorkflowSecurityTests(unittest.TestCase):
         self.assertIn("!github.event.issue.pull_request", workflow)
         self.assertIn("github.event.comment.user.type != 'Bot'", workflow)
 
-    def test_merge_policy_scopes_codeql_matrix_by_category(self) -> None:
+    def test_merge_policy_requires_full_ci_gate_for_every_category(self) -> None:
         policy = json.loads(
             (Path(__file__).parents[2] / "automation" / "merge-policy.json").read_text()
         )
-        global_patterns = {item["pattern"] for item in policy["required_patterns"]}
-        self.assertNotIn(r"^Analyze \(.*\)$", global_patterns)
-        category_patterns = policy["category_required_patterns"]
-        self.assertNotIn("package_update", category_patterns)
-        for category in {"ambiguous", "bug_fix", "ci", "feature", "other", "refactor"}:
-            self.assertIn(
-                r"^Analyze \(.*\)$", {item["pattern"] for item in category_patterns[category]}
-            )
+        self.assertEqual({item["name"] for item in policy["required"]}, {"CI gate", "automation/classification"})
+        self.assertEqual(policy["category_required"], {})
+        self.assertEqual(policy["category_required_patterns"], {})
 
 
 if __name__ == "__main__":

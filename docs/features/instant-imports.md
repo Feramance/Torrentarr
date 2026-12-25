@@ -1,5 +1,7 @@
 ﻿# Instant Imports
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 Torrentarr's instant import feature triggers media imports in your Arr instances immediately upon download completion, eliminating the wait for periodic scans.
 
 ---
@@ -154,6 +156,7 @@ Instant imports are **automatic** when Torrentarr manages an Arr instance. No sp
 ```toml
 [Radarr-Movies]
 # Enable Torrentarr management
+
 Managed = true
 
 # Connection details
@@ -592,13 +595,13 @@ Monitor imports in log files:
 
 ```bash
 # Main log
-tail -f ~/logs/Main.log
+tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log
 
 # Specific Arr instance
-tail -f ~/logs/Radarr-Movies.log
+tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
 
 # Filter for import events
-grep -i "import" ~/logs/Radarr-Movies.log
+grep -i "import" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
 ```
 
 **Example log output:**
@@ -643,7 +646,7 @@ grep -i "import" ~/logs/Radarr-Movies.log
 
 4. **Review logs:**
    ```bash
-   grep -i "import\|complete" ~/logs/Radarr-Movies.log
+   grep -i "import\|complete" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 
 ---
@@ -940,7 +943,7 @@ ImportMode = "Auto"
 Watch logs for the first few days to ensure imports work correctly:
 
 ```bash
-tail -f ~/logs/Main.log ~/logs/Radarr-Movies.log ~/logs/Sonarr-TV.log
+tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log "$LOG_DIR"/worker-Sonarr-TV-$(date +%Y%m%d)*.log
 ```
 
 ---

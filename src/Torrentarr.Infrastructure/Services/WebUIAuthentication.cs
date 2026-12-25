@@ -12,6 +12,7 @@ using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using Microsoft.IdentityModel.Protocols.OpenIdConnect;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Services;
 
@@ -225,12 +226,17 @@ public static class WebUIAuthentication
         return !authorization.PolicyRevoked.IsCancellationRequested && !authorization.SessionRevoked.IsCancellationRequested;
     }
 
+    private static bool AllowsOpenAccess(HttpContext context, WebUIConfig web) =>
+        context.Features.Get<LiveWebConfiguration>()?.AllowsOpenAccess(web,
+            context.Connection.LocalIpAddress, context.Connection.LocalPort) ?? web.AuthDisabled;
+
     public static void UseWebUIAccessControl(this IApplicationBuilder app) => app.Use(async (context, next) =>
     {
         var web = context.RequestServices.GetRequiredService<TorrentarrConfig>().WebUI;
         var request = context.Request;
         var path = request.Path.Value ?? "";
         var api = path.StartsWith("/api", StringComparison.OrdinalIgnoreCase);
+        var openAccess = AllowsOpenAccess(context, web);
         var bearer = WebUIAuthHelpers.GetBearerToken(request);
         var token = request.Headers.ContainsKey("Authorization") ? bearer : WebUIAuthHelpers.TryGetQueryToken(request, web);
 
@@ -246,7 +252,7 @@ public static class WebUIAuthentication
         {
             var authenticated = context.User.Identity?.IsAuthenticated == true;
             var logout = request.Path.Equals("/web/logout", StringComparison.OrdinalIgnoreCase);
-            if (authenticated && (!web.AuthDisabled || logout)
+            if (authenticated && (!openAccess || logout)
                 && !HttpMethods.IsGet(request.Method) && !HttpMethods.IsHead(request.Method)
                 && !HttpMethods.IsOptions(request.Method)
                 && !request.Path.Equals("/web/auth/set-password", StringComparison.OrdinalIgnoreCase)
@@ -258,7 +264,7 @@ public static class WebUIAuthentication
             }
 
             var admitted = authenticated || WebUIAuthHelpers.IsPublicPath(path, request.Method);
-            if (!admitted && web.AuthDisabled)
+            if (!admitted && openAccess)
             {
                 var policyRevoked = context.RequestServices.GetRequiredService<OidcPolicy>().GetOpenAccessToken();
                 if (!policyRevoked.IsCancellationRequested)
@@ -287,13 +293,25 @@ public static class WebUIAuthentication
 
     public static void MapWebUIAuthentication(this IEndpointRouteBuilder app)
     {
-        app.MapGet("/web/session", (HttpContext context, IAntiforgery antiforgery) =>
+        app.MapGet("/web/session", (HttpContext context, IAntiforgery antiforgery, TorrentarrConfig config) =>
         {
             var authenticated = context.User.Identity?.IsAuthenticated == true;
-            var csrfToken = authenticated && context.User.Identity?.AuthenticationType != "Bearer"
-                ? antiforgery.GetAndStoreTokens(context).RequestToken : null;
+            var cookieAuthenticated = authenticated && context.User.Identity?.AuthenticationType != "Bearer";
+            var csrfToken = cookieAuthenticated ? antiforgery.GetAndStoreTokens(context).RequestToken : null;
+            var web = config.WebUI;
+            var authenticationRequired = !AllowsOpenAccess(context, web);
             context.Response.Headers.CacheControl = "no-store";
-            return Results.Ok(new { authenticated, csrfToken });
+            return Results.Ok(new
+            {
+                authenticated,
+                cookieAuthenticated,
+                csrfToken,
+                auth_required = authenticationRequired,
+                local_auth_enabled = web.LocalAuthEnabled,
+                oidc_enabled = web.OIDCEnabled,
+                setup_required = authenticationRequired && web.LocalAuthEnabled && string.IsNullOrEmpty(web.PasswordHash),
+                url_base = UrlBaseHelper.NormalizeUrlBase(web.UrlBase)
+            });
         });
 
         app.MapGet("/web/token", ApiTokenResponse);
@@ -313,7 +331,7 @@ public static class WebUIAuthentication
             return Results.Redirect(UrlBaseHelper.WithUrlBase(UrlBaseHelper.NormalizeUrlBase(config.WebUI.UrlBase), "/login"));
         });
 
-        app.MapGet("/web/auth/oidc/challenge", (HttpContext context) =>
+        app.MapGet("/web/auth/oidc/challenge", async Task<IResult> (HttpContext context) =>
         {
             var generation = context.RequestServices.GetRequiredService<OidcPolicy>().Current();
             var web = generation.Settings;
@@ -327,7 +345,21 @@ public static class WebUIAuthentication
                 return Results.BadRequest(new { error = "OIDC requires a local URL base" });
             var properties = new AuthenticationProperties { RedirectUri = pathBase.ToUriComponent() + "/ui" };
             properties.Items[OidcStamp] = generation.Id;
-            return Results.Challenge(properties, [OidcScheme]);
+            try
+            {
+                await context.ChallengeAsync(OidcScheme, properties);
+                return Results.Empty;
+            }
+            catch (Exception exception) when (!context.Response.HasStarted
+                && !context.RequestAborted.IsCancellationRequested
+                && exception is InvalidOperationException or HttpRequestException or TaskCanceledException or OpenIdConnectProtocolException)
+            {
+                context.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger(nameof(WebUIAuthentication))
+                    .LogWarning("OIDC sign-in challenge failed ({FailureType}); check provider connectivity, TLS and client configuration.",
+                        exception.GetType().Name);
+                return Results.Problem("The OIDC sign-in provider is unavailable.",
+                    statusCode: StatusCodes.Status503ServiceUnavailable);
+            }
         });
     }
 

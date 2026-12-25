@@ -99,6 +99,46 @@ public sealed class TorrentClientMaintenanceTests
     }
 
     [Theory]
+    [InlineData("[qBit-Seed]\nDisabled = true\n[qBit-seed]\nDisabled = true\n")]
+    [InlineData("[TorrentClient.Seed]\nDisabled = true\n[TorrentClient.seed]\nDisabled = true\n")]
+    public void CaseOnlyDuplicateClientIds_AreRejectedWithoutPersistingMigration(string sections)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"torrentarr-{Guid.NewGuid():N}.toml");
+        try
+        {
+            var original = "[Settings]\nConfigVersion = '6.14.6'\n" + sections;
+            File.WriteAllText(path, original);
+            var action = () => new ConfigurationLoader(path).Load();
+            action.Should().Throw<InvalidDataException>().WithMessage("*declared more than once*");
+            File.ReadAllText(path).Should().Be(original);
+            File.Exists(path + ".bak").Should().BeFalse();
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CaseOnlyDuplicateClientIds_AreRejectedBeforeSerializingOrPublishing(bool legacy)
+    {
+        var config = new TorrentarrConfig();
+        if (legacy)
+        {
+            config.QBitInstances["qBit-Seed"] = new();
+            config.QBitInstances["qBit-seed"] = new();
+        }
+        else
+        {
+            config.TorrentClients["Seed"] = new();
+            config.TorrentClients["seed"] = new();
+        }
+
+        ConfigValidationHelper.ValidateTorrentClients(config).Error.Should().Contain("declared more than once");
+        var action = () => new ConfigurationLoader("unused.toml").SerializeConfig(config);
+        action.Should().Throw<InvalidDataException>().WithMessage("*declared more than once*");
+    }
+
+    [Theory]
     [InlineData("*/15 * * * *", "2026-09-29T12:30:00Z", true)]
     [InlineData("*/15 * * * *", "2026-09-29T12:31:00Z", false)]
     public void CronSchedule_SupportsSteps(string expression, string instant, bool expected)

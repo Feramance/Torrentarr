@@ -23,6 +23,8 @@ import ReactMarkdown from "react-markdown";
 import { get } from "lodash-es";
 import {
   testArrConnection,
+  getArrRejectionRules,
+  type ArrRejectionRulesResponse,
   sendIssueAlertTest,
   setPassword as apiSetPassword,
   type TestConnectionResponse,
@@ -215,6 +217,59 @@ export function ArrInstanceModal({
   }>();
   const result = test?.connection === connection ? test.result : undefined;
   const testing = result === null;
+  const [rejectionRules, setRejectionRules] = useState<{
+    connection: typeof connection;
+    result: ArrRejectionRulesResponse | null;
+  }>();
+  const currentRules =
+    rejectionRules?.connection === connection
+      ? rejectionRules.result
+      : undefined;
+  // Separate from the normal connection test/save gate. Unknown versions never display a guessed catalogue.
+  useEffect(() => {
+    if (!uri?.trim() || !apiKey?.trim() || !arrType) return;
+    const controller = new AbortController();
+    const request = {
+      arrType,
+      uri,
+      skipTlsVerify,
+      ...(apiKey.trim() === REDACTED_PLACEHOLDER
+        ? { instanceKey: diskKey }
+        : { apiKey }),
+    };
+    let next: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      setRejectionRules({ connection, result: null });
+      try {
+        const response = await getArrRejectionRules(request, controller.signal);
+        if (!controller.signal.aborted)
+          setRejectionRules({ connection, result: response });
+      } catch {
+        if (!controller.signal.aborted)
+          setRejectionRules({
+            connection,
+            result: { version: null, options: [] },
+          });
+      } finally {
+        if (!controller.signal.aborted) next = setTimeout(refresh, 30000);
+      }
+    }
+    next = setTimeout(refresh, 300);
+    return () => {
+      controller.abort();
+      clearTimeout(next);
+    };
+  }, [connection, uri, apiKey, arrType, skipTlsVerify, diskKey]);
+  const versionedGeneralFields = generalFields.map((field) =>
+    field.ruleOptions === undefined
+      ? field
+      : {
+          ...field,
+          ruleOptions: currentRules?.options ?? [],
+          ruleVersion: uri && apiKey ? currentRules?.version : null,
+          ruleStatus: currentRules?.message,
+        },
+  );
   const tempProfilesEnabled =
     get(state, ["EntrySearch", "UseTempForMissing"]) === true;
 
@@ -323,7 +378,7 @@ export function ArrInstanceModal({
             {fieldSearch}
             <ArrTorrentSummary state={state} />
             <CategoryOverlapAlert messages={overlapWarnings} />
-            {arrGeneralGroups(generalFields).map((group) => (
+            {arrGeneralGroups(versionedGeneralFields).map((group) => (
               <FieldGroup
                 key={group.title}
                 title={group.title}

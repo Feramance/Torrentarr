@@ -14,6 +14,8 @@ namespace Torrentarr.Infrastructure.Services;
 /// </summary>
 public class DatabaseHealthService : IDatabaseHealthService
 {
+    private static readonly string[] SqliteCompanionSuffixes = ["-wal", "-shm", "-journal"];
+
     private readonly ILogger<DatabaseHealthService> _logger;
     private readonly TorrentarrDbContext _dbContext;
     private readonly string _dbPath;
@@ -177,11 +179,12 @@ public class DatabaseHealthService : IDatabaseHealthService
         string? temporary = null;
         try
         {
-            if (!File.Exists(sourcePath)) throw new FileNotFoundException("Database file not found.", sourcePath);
-            var destination = Path.GetFullPath(destinationPath);
-            if (File.Exists(destination) && string.Equals(ResolvePath(new FileInfo(sourcePath)),
-                ResolvePath(new FileInfo(destination)), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                throw new IOException("Backup destination resolves to the source database.");
+            var sourceFile = new FileInfo(sourcePath);
+            if (!sourceFile.Exists) throw new FileNotFoundException("Database file not found.", sourcePath);
+            var destinationFile = new FileInfo(destinationPath);
+            var destination = destinationFile.FullName;
+            VerifyDestination(sourceFile.FullName, destination);
+            RejectDestinationWithCompanions(destination);
             Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
             temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
             var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
@@ -197,12 +200,33 @@ public class DatabaseHealthService : IDatabaseHealthService
                 await backup.OpenAsync(ct);
                 source.BackupDatabase(backup);
                 await using var check = backup.CreateCommand();
+                // SQLite-only snapshots cannot include an interruption receipt created alongside the live
+                // database. Conservatively restart only observational continuity in the unpublished copy.
+                check.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='torrentarr_timers'";
+                if (await check.ExecuteScalarAsync(ct) != null)
+                {
+                    check.CommandText = """
+                        UPDATE torrentarr_timers SET StartedAtUtc=0, ExpiresAtUtc=0, Evidence='',
+                            ObservedAtUtc=MAX(ObservedAtUtc, $backupTime)
+                        WHERE Kind IN ($metadata, $download, $baseObservation, $upload, $legacyUpload)
+                        """;
+                    check.Parameters.AddWithValue("$backupTime", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+                    check.Parameters.AddWithValue("$metadata", PersistedTorrentTimers.MetadataObservation);
+                    check.Parameters.AddWithValue("$download", PersistedTorrentTimers.DownloadObservation);
+                    check.Parameters.AddWithValue("$baseObservation", PersistedTorrentTimers.DownloadBaseObservation);
+                    check.Parameters.AddWithValue("$upload", PersistedTorrentTimers.Upload);
+                    check.Parameters.AddWithValue("$legacyUpload", PersistedTorrentTimers.LegacyUpload);
+                    await check.ExecuteNonQueryAsync(ct);
+                    check.Parameters.Clear();
+                }
                 check.CommandText = "PRAGMA quick_check";
                 if (!string.Equals((await check.ExecuteScalarAsync(ct))?.ToString(), "ok", StringComparison.OrdinalIgnoreCase))
                     throw new IOException("Database backup failed integrity quick_check.");
             }
 
             ct.ThrowIfCancellationRequested();
+            VerifyDestination(sourceFile.FullName, destination);
+            RejectDestinationWithCompanions(destination);
             File.Move(temporary, destination, overwrite: true);
             logger.LogInformation("Database backup complete: {Destination}", destination);
             return true;
@@ -217,12 +241,78 @@ public class DatabaseHealthService : IDatabaseHealthService
             if (temporary != null && File.Exists(temporary)) File.Delete(temporary);
         }
 
+        static void RejectDestinationWithCompanions(string destination)
+        {
+            if (SqliteCompanionSuffixes.Any(suffix => File.Exists(destination + suffix)))
+                throw new IOException("Backup destination has SQLite companion files. Close its database or select a different path.");
+        }
+
+        static void VerifyDestination(string source, string destination)
+        {
+            if (IsLiveDatabasePath(source, destination))
+                throw new IOException("Backup destination resolves to the source database or one of its SQLite companion files.");
+        }
+
+        static bool IsLiveDatabasePath(string source, string destination)
+        {
+            var resolvedSource = ResolvePath(new FileInfo(source));
+            var resolvedDestination = ResolvePath(new FileInfo(destination));
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            static IEnumerable<string> ProtectedPaths(string path) => SqliteCompanionSuffixes.Select(suffix => path + suffix).Prepend(path);
+            if (ProtectedPaths(source).Any(path => destination.Equals(path, comparison))
+                || ProtectedPaths(resolvedSource).Any(path => resolvedDestination.Equals(path, comparison))) return true;
+            if (!RecycleFileIdentity.IsSupported) return false;
+
+            if (File.Exists(resolvedDestination))
+            {
+                var destinationId = RecycleFileIdentity.ReadBackupIdentity(resolvedDestination, directory: false);
+                if (ProtectedPaths(source).Concat(ProtectedPaths(resolvedSource)).Distinct()
+                    .Where(File.Exists).Any(path => destinationId == RecycleFileIdentity.ReadBackupIdentity(
+                        ResolvePath(new FileInfo(path)), directory: false))) return true;
+            }
+
+            var sourceDirectory = Path.GetDirectoryName(resolvedSource)!;
+            var destinationDirectory = Path.GetDirectoryName(resolvedDestination)!;
+            var sourceName = Path.GetFileName(resolvedSource);
+            var name = Path.GetFileName(resolvedDestination);
+            var mac = OperatingSystem.IsMacOS();
+            var comparableSource = mac ? sourceName.Normalize() : sourceName;
+            var comparableDestination = mac ? name.Normalize() : name;
+            var suffix = SqliteCompanionSuffixes.Prepend("").FirstOrDefault(candidate => comparableDestination.Equals(
+                comparableSource + candidate, mac ? StringComparison.OrdinalIgnoreCase : comparison));
+            if (suffix == null || !Directory.Exists(destinationDirectory)) return false;
+            if (!sourceDirectory.Equals(destinationDirectory, comparison)
+                && RecycleFileIdentity.ReadBackupIdentity(sourceDirectory, directory: true)
+                    != RecycleFileIdentity.ReadBackupIdentity(destinationDirectory, directory: true)) return false;
+
+            if (!mac || name == sourceName + suffix) return true;
+
+            // Check the requested basename on disk. A companion may not have
+            // been created yet, but its source already exposes name aliases.
+            bool ResolvesToSource(string candidate)
+            {
+                var alternatePath = Path.Combine(sourceDirectory, candidate);
+                return File.Exists(alternatePath)
+                    && RecycleFileIdentity.ReadBackupIdentity(alternatePath, directory: false)
+                        == RecycleFileIdentity.ReadBackupIdentity(resolvedSource, directory: false);
+            }
+            var stem = name[..(name.Length - suffix.Length)];
+            if (stem != sourceName && !ResolvesToSource(stem)) return false;
+            if (name.EndsWith(suffix, StringComparison.Ordinal)) return true;
+            // A differently cased suffix also needs case-folding on this volume.
+            var alternate = sourceName.ToUpperInvariant();
+            if (alternate == sourceName) alternate = sourceName.ToLowerInvariant();
+            return alternate == sourceName || ResolvesToSource(alternate);
+        }
+
         static string ResolvePath(FileSystemInfo item)
         {
-            if (item.ResolveLinkTarget(returnFinalTarget: true) is { } target)
-                return ResolvePath(target);
             var parent = item is DirectoryInfo directory ? directory.Parent : ((FileInfo)item).Directory;
-            return parent == null ? item.FullName : Path.Combine(ResolvePath(parent), item.Name);
+            if (parent == null) return item.FullName;
+            if (item.Exists && (item.Attributes & FileAttributes.ReparsePoint) != 0
+                && item.ResolveLinkTarget(returnFinalTarget: true) is { } target)
+                return ResolvePath(target);
+            return Path.Combine(ResolvePath(parent), item.Name);
         }
     }
 

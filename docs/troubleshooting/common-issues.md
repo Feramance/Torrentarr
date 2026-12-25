@@ -1,5 +1,7 @@
 # Common Issues & Solutions
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](debug-logging.md).
+
 This page covers the most frequently encountered issues with Torrentarr and their solutions.
 
 ---
@@ -277,7 +279,7 @@ The #1 reason Torrentarr doesn't process torrents is **mismatched categories**.
 
 4. **Check logs for stall detection:**
    ```bash
-   tail -f ~/logs/Radarr-Movies.log | grep -i stall
+   tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i stall
    ```
 
 ---
@@ -302,7 +304,7 @@ The #1 reason Torrentarr doesn't process torrents is **mismatched categories**.
 
 2. **Check search loop startup in logs:**
    ```bash
-   grep "Search loop starting\|Search loop initialized" ~/logs/Radarr-Movies.log
+   grep "Search loop starting\|Search loop initialized" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 
    You should see:
@@ -313,7 +315,7 @@ The #1 reason Torrentarr doesn't process torrents is **mismatched categories**.
 
 3. **If search loop crashes or exits unexpectedly:**
    ```bash
-   grep "Search loop crashed\|Search loop terminated" ~/logs/Radarr-Movies.log
+   grep "Search loop crashed\|Search loop terminated" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 
    If you see "Search loop crashed", check the full traceback above that line.
@@ -339,6 +341,88 @@ The #1 reason Torrentarr doesn't process torrents is **mismatched categories**.
 7. **Check indexer connectivity:**
    - In Arr instance: **System** → **Status**
    - Ensure indexers are enabled and reachable
+
+---
+
+### Radarr search holds
+
+Different Torrentarr sections on one Radarr endpoint can still read their
+catalogs, but only one can submit searches and change profiles. Torrentarr
+uses the first managed search-enabled section by name (or the first managed
+section if all are processing-only). Resolve old profile recovery and search
+holds with their owning section managed on its own before transferring
+control. An old section's matching unresolved receipt can hold the movie
+under its replacement as well; do not delete the database to bypass it.
+
+A current-format search claim recorded before dispatch can recover automatically once
+Torrentarr has proved its preparation stopped. During startup, ownerless claims require
+an exclusive configuration barrier and no unresolved prior process owner markers. If
+changing configuration paths from a build predating process markers, first stop every
+old Host and Worker. Torrentarr rechecks the exact endpoint, item, replacement scope
+and other holds before preparing again. Older receipts or any claim
+whose dispatch might have started remain held. Because Radarr command history is finite,
+missing history does not prove that no command ran, and never authorizes an automatic retry.
+
+1. Stop every Host and Worker using that data directory. Then list unconfirmed
+   holds with `Torrentarr.Host --radarr-search-holds`.
+2. Check Radarr command history for the listed instance and movie. Leave the hold in
+   place if acceptance is unclear and a duplicate search would be undesirable.
+3. Only to deliberately allow a future automatic retry, run
+   `Torrentarr.Host --radarr-search-holds --release HOLD_ID` in the same data directory
+   and restart the Host. This removes one hold without sending a command.
+
+Confirmed command receipts cannot be released by this command; Torrentarr reconciles those
+as normal search progress. Releasing a hold does not cancel any command on Radarr.
+If an older receipt cannot be matched after editing the server URL, restore the original
+URL until that receipt is reconciled. Older receipts stored only a hash of the URL.
+
+### Lidarr and Readarr search holds
+
+Lidarr album and Readarr author/book searches are sent once. A lost or unreadable
+acknowledgement leaves a durable hold for that endpoint and command scope. A confirmed
+command ID is recovered as normal search progress without resending the command. A
+verified current-format claim recorded before dispatch can recover automatically only
+after its preparation is known to have stopped. The same startup ownership barriers as
+Radarr apply. A verified predispatch receipt can follow an explicit section rename on
+the same endpoint and Arr family while retaining its owner; dispatch still requires
+proof that preparation stopped. Ambiguous or possibly dispatched search evidence
+remains with its original section.
+
+1. Stop every Host and Worker using the data directory. List unconfirmed holds with
+   `Torrentarr.Host --other-arr-search-holds`.
+2. Verify the listed command and media ID in the owning Arr. Missing command history is
+   not proof the search never ran. Leave the hold if the result is still uncertain.
+3. Only to deliberately allow a future retry, run
+   `Torrentarr.Host --other-arr-search-holds --release HOLD_ID` in the same data directory
+   and restart the Host. Releasing is not a cancellation and sends no search.
+
+### Sonarr search holds
+
+If Sonarr might have accepted a search but Torrentarr cannot confirm it, Torrentarr keeps a
+search hold across restarts. A held series, season, or episode scope suppresses an overlapping
+automatic search. Separate non-overlapping plans can run on a later pass. Matching episode
+IDs in Sonarr history do not establish which process submitted the command. A series or season
+search covering more than 10,000 candidates uses a compact hold and, while unresolved, blocks
+all new automatic searches on that endpoint rather than risking a missed overlap.
+
+After a confirmed rejection, a Worker can retry a failed hold cleanup before its next search
+admission. If it exits before storing the cleanup, the hold remains and requires offline review.
+
+1. Stop the Host and **all** its Workers. With the same data directory, list holds with
+   `Torrentarr.Host --sonarr-search-holds`.
+2. Check Sonarr command history and wait for any active command covering that scope.
+3. Only if you deliberately want to permit an automatic retry, run
+   `Torrentarr.Host --sonarr-search-holds --release HOLD_ID` against the same data directory.
+   This releases just that hold and sends no command. Restart the Host to resume ordinary
+   scheduling.
+
+If acceptance is unknown and a duplicate search would be undesirable, leave the hold in
+place. The recovery command does not cancel a command already accepted by Sonarr.
+
+Holds are scoped to the unchanged, normalized Sonarr URL. Review existing holds before changing
+an endpoint URL or migrating servers; Torrentarr cannot know that two different URLs lead to the
+same server. If 64 unresolved searches accumulate for an endpoint, new automatic searches for that
+endpoint stop until the holds are reviewed.
 
 ---
 
@@ -453,7 +537,7 @@ DownloadPath = "/downloads"
    - Torrentarr triggers instant imports automatically
    - Check logs for import triggers:
      ```bash
-     tail -f ~/logs/Main.log | grep -i import
+     tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log | grep -i import
      ```
 
 5. **Manual import test in Arr:**
@@ -736,7 +820,7 @@ Limit = '10G'
    docker logs torrentarr
 
    # Native
-   tail -f ~/logs/Main.log
+   tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log
    ```
 
 ---
@@ -755,7 +839,7 @@ Limit = '10G'
 
 2. **Check log directory:**
    - **Docker:** `/config/logs/`
-   - **Native:** `~/logs/`
+   - **Native:** the resolved configuration data directory’s `logs/` subdirectory
    - Verify directory exists and is writable
 
 3. **Check permissions:**
@@ -794,9 +878,9 @@ If your issue isn't covered here:
 ```
 
 2. **Collect relevant logs:**
-   - `Main.log` – Core Torrentarr operations
-   - `Radarr-Movies.log` – Arr-specific processing
-   - `WebUI.log` – WebUI-related issues
+   - `torrentarr-YYYYMMDD.log` – Core Torrentarr operations
+   - `worker-Radarr-Movies-YYYYMMDD.log` – Arr-specific processing
+   - `webui-YYYYMMDD.log` – WebUI-related issues
 
 3. **Check FAQ:** [Frequently Asked Questions](../faq.md)
 

@@ -77,8 +77,7 @@ export function syncRowsSnapshot<T extends Hashable>(
 ): RowsSyncResult<T> {
   const { getKey, hashFields } = options;
 
-  // Reuse the existing detectChanges() implementation so the diff semantics stay the same
-  // as the legacy useDataSync hook (added/updated/removed buckets).
+  // Reuse shared change detection for added/updated/removed row buckets.
   const detectInput = {
     byId: prev.rowsById as Map<string, T>,
     byHash: prev.rowHashesById,

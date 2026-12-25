@@ -140,20 +140,20 @@ Key config sections: `[Settings]`, `[WebUI]`, `[qBit]`, `[qBit.CategorySeeding]`
 
 **Cross-instance free space:** `FreeSpaceService` iterates ALL configured qBit instances, gathers torrents from all clients, sorts them globally by `AddedOn` date, and processes the oldest first. `DownloadPath` is checked per-instance for space.
 
-**Config version:** `Settings.ConfigVersion` / `ConfigurationLoader.ExpectedConfigVersion` is the **Torrentarr** schema id and always equals the release version (`ReleaseConfigVersion` in `ConfigurationLoader.cs`, currently `7.0.0`). Only the release workflow (`.bumpversion.cfg`) bumps it — never hand-edit version fields, per-migration schema cutoffs, `config.example.toml`, or generated schema defaults. It follows the **+1 major vs qBitrr** release policy (see **What This Project Is** above), not qBitrr’s raw package version. Notable fields: `HitAndRunMode` is a **string** (`"and"` / `"or"` / `"disabled"`) — not a boolean. Seeding configuration (`HitAndRunMode`, `MinSeedRatio`, `MinSeedingTimeDays`, etc.) lives in `[qBit.CategorySeeding]` per qBit instance — not in `[WebUI]`. `Settings.AutoUpdateChannel` is `"latest"` / `"stable"` / `"nightly"`. Arr sections include `[Readarr-*]`.
+**Config version:** `Settings.ConfigVersion` / `ConfigurationLoader.ExpectedConfigVersion` is the **Torrentarr** schema id and always equals the release version (`ReleaseConfigVersion` in `ConfigurationLoader.cs`). Only the release workflow (`.bumpversion.cfg`) bumps it — never hand-edit version fields, per-migration schema cutoffs, `config.example.toml`, or generated schema defaults. It follows the **+1 major vs qBitrr** release policy (see **What This Project Is** above), not qBitrr’s raw package version. Notable fields: `HitAndRunMode` is a **string** (`"and"` / `"or"` / `"disabled"`) — not a boolean. Seeding configuration (`HitAndRunMode`, `MinSeedRatio`, `MinSeedingTimeDays`, etc.) lives in `[qBit.CategorySeeding]` per qBit instance — not in `[WebUI]`. `Settings.AutoUpdateChannel` is `"latest"` / `"stable"` / `"nightly"`. Arr sections include `[Readarr-*]`.
 
 **TOML serialization rule:** Arrays that may contain regex or file extension patterns (e.g., `FileExtensionAllowlist`) must use single-quoted TOML literal strings (`'\.mkv'`) to avoid invalid escape sequences — Tomlyn enforces strict TOML and rejects `\.` in double-quoted strings.
 
 ## Tests
 
-Three test projects under `tests/`, plus frontend tests in `webui/src/__tests__/`. ~597 total tests (~483 .NET, 114 frontend).
+Three test projects under `tests/`, plus frontend tests in `webui/src/__tests__/`.
 
-| Project | Tests | Coverage |
-| --- | --- | --- |
-| `tests/Torrentarr.Core.Tests` | 53 | Config parsing, model defaults — pure unit, no mocks |
-| `tests/Torrentarr.Infrastructure.Tests` | 306 | Services (unit + mocked), API clients (live, gated) |
-| `tests/Torrentarr.Host.Tests` | 124 | API endpoint integration tests via `WebApplicationFactory<Program>`; `MatchesCron` unit tests |
-| `webui/src/__tests__/` | 114 | API client deserialization, page rendering, components (Vitest + MSW) |
+| Project | Coverage |
+| --- | --- |
+| `tests/Torrentarr.Core.Tests` | Config parsing, model defaults — pure unit, no mocks |
+| `tests/Torrentarr.Infrastructure.Tests` | Services (unit + mocked), API clients (live, gated) |
+| `tests/Torrentarr.Host.Tests` | API endpoint integration tests via `WebApplicationFactory<Program>`; `MatchesCron` unit tests |
+| `webui/src/__tests__/` | API client deserialization, page rendering, components (Vitest + MSW) |
 
 **Host test isolation:** `TorrentarrWebApplicationFactory` writes a minimal `TestConfigToml` to a temp file and sets `TORRENTARR_CONFIG` in its constructor (before `Program.cs` runs) so tests never touch the user's real config. Background workers are removed from DI; the in-memory SQLite connection is kept alive for the factory lifetime.
 
@@ -165,13 +165,13 @@ Three test projects under `tests/`, plus frontend tests in `webui/src/__tests__/
 
 - **.NET 10.0** / **C# 12+** — async throughout, nullable reference types enabled
 - **ASP.NET Core** — REST API, Kestrel, static file serving for React SPA
-- **Entity Framework Core 9** + **SQLite** — WAL mode
-- **RestSharp 112** — HTTP client for qBittorrent and Arr API calls
+- **Entity Framework Core** + **SQLite** — WAL mode
+- **RestSharp** — HTTP client for qBittorrent and Arr API calls
 - **Tomlyn** — TOML config parsing (strict — no invalid escapes in double-quoted strings)
 - **Serilog** — structured logging (console + rolling file sinks)
 - **Polly** — retry/circuit-breaker policies on external API calls
 - **FFMpegCore** — ffprobe wrapper for media validation
-- **React 18** + **React Router 6** + **TypeScript** — frontend SPA in `webui/` (Vite, not CRA)
+- **React** + **TypeScript** — frontend SPA in `webui/` (Vite, not CRA)
 - **Vitest** + **MSW** — frontend test runner and fetch mocking
 - **xUnit** + **Moq** + **FluentAssertions** — .NET test stack
 

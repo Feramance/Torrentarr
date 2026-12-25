@@ -12,7 +12,7 @@ import React, {
   type JSX,
 } from "react";
 import ReactMarkdown from "react-markdown";
-import Select from "react-select";
+import Select, { components, type OptionProps } from "react-select";
 import type { ConfigDocument } from "../../api/types";
 import {
   DURATION_UNITS,
@@ -48,6 +48,114 @@ import {
   type FieldDefinition,
   type ValidationError,
 } from "./configTypes";
+
+type RejectionOption = { value: string; label: string };
+
+function BlocklistCheckboxOption(props: OptionProps<RejectionOption, true>) {
+  return (
+    <components.Option {...props}>
+      <span aria-hidden="true" style={{ marginInlineEnd: "0.5em" }}>
+        {props.isSelected ? "☑" : "☐"}
+      </span>
+      {props.label}
+    </components.Option>
+  );
+}
+
+export function ArrBlocklistSelect({
+  id,
+  label,
+  invalid,
+  choices,
+  version,
+  status,
+  value,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  invalid: boolean;
+  choices: { id: string; label: string }[];
+  version?: string | null;
+  status?: string | null;
+  value: string[];
+  onChange: (selection: string[]) => void;
+}): JSX.Element {
+  const { theme } = useWebUI();
+  const selectStyles = useMemo(
+    () => getSelectStyles(isDarkTheme(theme)),
+    [theme],
+  );
+  // The backend verifies the exact Arr release. Never expose the cross-version catalogue or old literal wording.
+  const options = version
+    ? choices.map(({ id, label }) => ({ value: id, label }))
+    : [];
+  const known = new Set(options.map(({ value }) => value));
+  const unavailable = value.filter((entry) => !known.has(entry));
+  const selected = options.filter((option) => value.includes(option.value));
+  return (
+    <>
+      <Select<RejectionOption, true>
+        isMulti
+        isSearchable
+        isDisabled={!options.length}
+        inputId={id}
+        aria-label={label}
+        aria-invalid={invalid || undefined}
+        options={options}
+        value={selected}
+        components={{ Option: BlocklistCheckboxOption }}
+        closeMenuOnSelect={false}
+        blurInputOnSelect={false}
+        hideSelectedOptions={false}
+        onChange={(selection) => {
+          const chosen = selection.map(({ value }) => value);
+          onChange([
+            ...value.filter(
+              (entry) => !known.has(entry) || chosen.includes(entry),
+            ),
+            ...chosen.filter((entry) => !value.includes(entry)),
+          ]);
+        }}
+        placeholder={
+          options.length
+            ? "Choose rejection messages"
+            : "No verified rejection choices"
+        }
+        styles={selectStyles}
+      />
+      <div className="field-description" role="status">
+        {options.length
+          ? `Verified rejection wording for Arr ${version}`
+          : status ||
+            (version === undefined
+              ? "Verifying Arr version…"
+              : version
+                ? `No verified rejection wording for Arr ${version}.`
+                : "Arr version unavailable.")}
+      </div>
+      {unavailable.length > 0 && (
+        <div className="field-description">
+          {unavailable.length} saved{" "}
+          {unavailable.length === 1 ? "selection is" : "selections are"} not
+          verified for this version and remain configured. They are not shown as
+          choices.
+          {options.length > 0 && (
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() =>
+                onChange(value.filter((entry) => known.has(entry)))
+              }
+            >
+              Clear unavailable selections
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
 
 function FieldErrorText({
   message,
@@ -631,8 +739,14 @@ export function FieldGroup({
 
     if (
       field.type === "checkbox" &&
-      pathSegments.includes("Operations") &&
-      pathSegments.at(-1) === "Enabled"
+      ((pathSegments.includes("Operations") &&
+        pathSegments.at(-1) === "Enabled") ||
+        (pathSegments.includes("Protection") &&
+          [
+            "Enabled",
+            "AllowClientRatioClearance",
+            "RequireActiveSeedingDuringGrace",
+          ].includes(pathSegments.at(-1) ?? "")))
     ) {
       return (
         <label key={key} className={fieldClassName} data-field-path={dataPath}>
@@ -653,7 +767,7 @@ export function FieldGroup({
               )
             }
           >
-            <option value="inherit">Use existing operation settings</option>
+            <option value="inherit">Inherit saved settings</option>
             <option value="enabled">Enabled</option>
             <option value="disabled">Disabled</option>
           </select>
@@ -672,10 +786,6 @@ export function FieldGroup({
           <label title={tooltip}>
             <input
               type="checkbox"
-              disabled={
-                pathSegments.join(".") ===
-                  "Maintenance.Hardlinks.CountLinksInsideRoot" && !rawValue
-              }
               checked={Boolean(formatted)}
               onChange={(event) => onChange(path, field, event.target.checked)}
               aria-invalid={errorMessage ? true : undefined}
@@ -873,7 +983,18 @@ export function FieldGroup({
           <label htmlFor={dataPath} title={tooltip}>
             {field.label}
           </label>
-          {field.options?.length ? (
+          {field.ruleOptions ? (
+            <ArrBlocklistSelect
+              id={dataPath}
+              label={field.label}
+              invalid={Boolean(errorMessage)}
+              choices={field.ruleOptions}
+              version={field.ruleVersion}
+              status={field.ruleStatus}
+              value={tags}
+              onChange={(newTags) => onChange(path, field, newTags)}
+            />
+          ) : field.options?.length ? (
             <Select
               isMulti
               inputId={dataPath}

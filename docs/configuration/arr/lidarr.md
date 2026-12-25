@@ -2,6 +2,9 @@
 
 This guide covers how to configure Lidarr instances in Torrentarr for music library management, automated searching, and quality upgrades.
 
+
+See [Arr rejection rules](blocklist-rules.md) for checkbox choices, migration and safety checks.
+
 ---
 
 ## Quick Start
@@ -41,10 +44,9 @@ RssSyncTimer = 1
 RefreshDownloadsTimer = 1
 
 # Error messages to automatically blacklist
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing track file(s)",
-  "Not a preferred word upgrade for existing track file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:track-upgrade"
 ]
 ```
 
@@ -179,10 +181,9 @@ Tells Lidarr to update its download queue, ensuring it stays in sync with qBitto
 ### Arr Error Codes to Blacklist
 
 ```toml
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing track file(s)",
-  "Not a preferred word upgrade for existing track file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:track-upgrade"
 ]
 ```
 
@@ -195,9 +196,7 @@ When Lidarr encounters these error messages during import, Torrentarr will:
 
 **Common error codes to add:**
 
-- `"Not an upgrade for existing track file(s)"` – Prevents re-downloading lower quality
-- `"Unable to determine if file is a sample"` – Blocks sample/fake files
-- `"Not a preferred word upgrade for existing track file(s)"` – Enforces preferred words
+- `"arr-rule:track-upgrade"` – Prevents re-downloading lower quality
 
 **Disable error handling:**
 
@@ -218,7 +217,7 @@ Torrentarr can automatically search for missing albums and quality upgrades. Con
 # Enable automated search for missing albums
 SearchMissing = true
 
-# Reverse search order (true = oldest first, false = newest first)
+# Search year order (false = oldest first, true = newest first)
 SearchInReverse = false
 
 # Delay between searches in seconds
@@ -487,9 +486,9 @@ ReSearch = true
 ImportMode = "Copy"  # Preserve seeding
 RssSyncTimer = 5
 RefreshDownloadsTimer = 5
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing track file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:track-upgrade"
 ]
 
 [Lidarr-Music.Search]
@@ -622,7 +621,7 @@ AddTags = ["RED", "private", "lossless"]
 2. ✅ Check `Managed = true` in config
 3. ✅ Ensure Lidarr's qBittorrent download client is tagging torrents
 4. ✅ Enable debug logging: `ConsoleLevel = "DEBUG"` in `[Settings]`
-5. ✅ Check category-specific log: `~/logs/Lidarr-Music.log`
+5. ✅ Check category-specific log: `logs/worker-Lidarr-Music-YYYYMMDD.log`
 
 ---
 

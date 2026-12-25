@@ -1,5 +1,6 @@
 using Newtonsoft.Json.Linq;
 using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
 using Torrentarr.Core.Services;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Infrastructure.ApiClients.Arr;
@@ -32,6 +33,8 @@ public class ArrSyncService
     private readonly ISafeDeletionService? _deletion;
     private readonly IOperationalIssueReporter? _issues;
     private readonly IArrImportService? _imports;
+    private readonly LidarrProfileTransitions? _lidarrTransitions;
+    private readonly QualityProfileSwitcherService? _profileSwitcher;
 
     public ArrSyncService(ILogger<ArrSyncService> logger, TorrentarrConfig config,
         TorrentarrDbContext db, DatabaseRestartCoordinator restartCoordinator)
@@ -42,7 +45,8 @@ public class ArrSyncService
         TorrentarrConfig config,
         TorrentarrDbContext db,
         DatabaseRestartCoordinator restartCoordinator,
-        ITorrentClientRegistry? torrents, ISafeDeletionService? deletion, IOperationalIssueReporter? issues = null, IArrImportService? imports = null)
+        ITorrentClientRegistry? torrents, ISafeDeletionService? deletion, IOperationalIssueReporter? issues = null, IArrImportService? imports = null,
+        LidarrProfileTransitions? lidarrTransitions = null, QualityProfileSwitcherService? profileSwitcher = null)
     {
         _logger = logger;
         _config = config;
@@ -52,6 +56,8 @@ public class ArrSyncService
         _deletion = deletion;
         _issues = issues;
         _imports = imports;
+        _lidarrTransitions = lidarrTransitions;
+        _profileSwitcher = profileSwitcher;
     }
 
     public async Task SyncAsync(string instanceName, CancellationToken ct = default)
@@ -80,7 +86,11 @@ public class ArrSyncService
 
         try
         {
-            if (_imports != null)
+            // Startup and revision-driven catalog sync invalidate obsolete evidence even
+            // when the next search dispatch (and provider poll) is not due.
+            await MarkRequestsAsync(instanceName, requestHttp: null, ct, poll: false);
+            if (_imports != null) await _imports.ReconcilePreparedQueueAttributionAsync(instanceName, ct);
+            if (!arrConfig.SearchOnly && _imports != null)
             {
                 await _imports.ReconcileImportRescuesAsync(arrConfig.Category, ct);
                 await _imports.ReconcileFailedTorrentMovesAsync(arrConfig.Category, ct);
@@ -88,23 +98,25 @@ public class ArrSyncService
             var catalog = new SearchCatalogState(ArrActivityTracking.ServerKey(arrConfig), arrConfig.Category,
                 DateTimeOffset.UtcNow.ToUnixTimeSeconds(), false, Guid.NewGuid().ToString("N"));
             if (_db.Database.IsSqlite()) MaintenancePersistence.Write(_db, SearchCatalogState.ObservationKey(instanceName), catalog);
+            var catalogRevision = _config.GetComponentRevision(instanceName);
+            IReadOnlyList<QualityProfile>? verifiedProfiles;
             switch (arrConfig.Type.ToLowerInvariant())
             {
                 case "radarr":
                     _logger.LogTrace("[{Instance}] Routing to Radarr sync handler", instanceName);
-                    await SyncRadarrAsync(instanceName, arrConfig, ct);
+                    verifiedProfiles = await SyncRadarrAsync(instanceName, arrConfig, ct);
                     break;
                 case "sonarr":
                     _logger.LogTrace("[{Instance}] Routing to Sonarr sync handler", instanceName);
-                    await SyncSonarrAsync(instanceName, arrConfig, ct);
+                    verifiedProfiles = await SyncSonarrAsync(instanceName, arrConfig, ct);
                     break;
                 case "lidarr":
                     _logger.LogTrace("[{Instance}] Routing to Lidarr sync handler", instanceName);
-                    await SyncLidarrAsync(instanceName, arrConfig, ct);
+                    verifiedProfiles = await SyncLidarrAsync(instanceName, arrConfig, ct);
                     break;
                 case "readarr":
                     _logger.LogTrace("[{Instance}] Routing to Readarr sync handler", instanceName);
-                    await SyncReadarrAsync(instanceName, arrConfig, ct);
+                    verifiedProfiles = await SyncReadarrAsync(instanceName, arrConfig, ct);
                     break;
                 default:
                     _logger.LogWarning("[{Instance}] ArrSyncService: unknown type {Type} for {Name}", instanceName, arrConfig.Type, instanceName);
@@ -121,6 +133,12 @@ public class ArrSyncService
                         .WithEvidence("Sync finished with incomplete dependency observations; existing sync policy was applied.") with
                     { Impact = "Synchronization finished with incomplete dependency evidence; inspect the affected operation before treating the catalog as current." }, ct);
                 else await _issues.ResolveAsync(SyncIssue(instanceName, "catalog"), ct);
+            }
+            if (_profileSwitcher != null && verifiedProfiles != null && failureObservation.Failure == null
+                && _config.IsOperationCurrent() && _config.GetLatestComponentRevision(instanceName) == catalogRevision)
+            {
+                ct.ThrowIfCancellationRequested();
+                await _profileSwitcher.RetryStuckProfilesAsync(instanceName, arrConfig, verifiedProfiles, ct);
             }
             _logger.LogInformation("[{Instance}] Sync completed for {Name}; elapsed={ElapsedMs:F1}ms", instanceName, instanceName, System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
         }
@@ -148,8 +166,19 @@ public class ArrSyncService
     /// Sync download queue data from Arr APIs into queue tables.
     /// Stores both Arr queue info and matches with qBittorrent torrent data.
     /// </summary>
-    public async Task SyncQueueAsync(string instanceName, CancellationToken ct = default)
+    public async Task SyncQueueForTorrentCycleAsync(string instance, IReadOnlySet<string>? dueClients, CancellationToken ct)
     {
+        if (!_config.ArrInstances.TryGetValue(instance, out var arr) || arr.SearchOnly
+            || arr.ArrErrorCodesToBlocklist.Count == 0 || dueClients?.Count == 0) return;
+        using var budget = _config.BeginCycle(ct, TimeSpan.FromSeconds(15));
+        try { await SyncQueueAsync(instance, budget.Token, dueClients); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        { _logger.LogDebug("Arr queue scan deferred for {Instance}; continuing the torrent cycle.", instance); }
+    }
+
+    public async Task SyncQueueAsync(string instanceName, CancellationToken ct = default, IReadOnlySet<string>? dueClients = null)
+    {
+        using var configuration = _config.BeginOperation();
         using var failureObservation = FailureObservation.Begin();
         using var logScope = _logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instanceName });
         if (!_config.ArrInstances.TryGetValue(instanceName, out var arrConfig))
@@ -158,7 +187,8 @@ public class ArrSyncService
             return;
         }
 
-        if (string.IsNullOrEmpty(arrConfig.URI) || arrConfig.URI == "CHANGE_ME")
+        if (!arrConfig.Managed || arrConfig.SearchOnly || string.IsNullOrEmpty(arrConfig.URI) || arrConfig.URI == "CHANGE_ME"
+            || !_config.IsOperationCurrent())
         {
             _logger.LogInformation("Queue sync skipped for {Instance}: URI is not configured", instanceName);
             return;
@@ -171,16 +201,16 @@ public class ArrSyncService
             switch (arrConfig.Type.ToLowerInvariant())
             {
                 case "radarr":
-                    await SyncRadarrQueueAsync(instanceName, arrConfig, ct);
+                    await SyncRadarrQueueAsync(instanceName, arrConfig, ct, dueClients);
                     break;
                 case "sonarr":
-                    await SyncSonarrQueueAsync(instanceName, arrConfig, ct);
+                    await SyncSonarrQueueAsync(instanceName, arrConfig, ct, dueClients);
                     break;
                 case "lidarr":
-                    await SyncLidarrQueueAsync(instanceName, arrConfig, ct);
+                    await SyncLidarrQueueAsync(instanceName, arrConfig, ct, dueClients);
                     break;
                 case "readarr":
-                    await SyncReadarrQueueAsync(instanceName, arrConfig, ct);
+                    await SyncReadarrQueueAsync(instanceName, arrConfig, ct, dueClients);
                     break;
                 default:
                     _logger.LogWarning("Queue sync skipped for {Instance}: unsupported type {Type}", instanceName, arrConfig.Type);
@@ -206,6 +236,49 @@ public class ArrSyncService
 
     private static OperationalIssueReport SyncIssue(string instance, string kind) => new("arr.sync." + kind, "system", "Arr " + kind + " synchronization failed",
         "The last confirmed queue or catalog state is retained.", "Check Arr connectivity and application logs; incomplete queues are never used to prune records.", ArrInstance: instance);
+
+    private async Task<bool> ObserveProfileMappingsAsync(string instance, ArrInstanceConfig config,
+        ArrQualityProfileInventory inventory, DateTime observedAt, CancellationToken ct)
+    {
+        if (!inventory.Verified || !_config.IsOperationCurrent()
+            || !ReferenceEquals(config, _config.ArrInstances.GetValueOrDefault(instance)))
+            return false;
+
+        ct.ThrowIfCancellationRequested();
+        var mappings = config.Search.QualityProfileMappings;
+        var names = inventory.Profiles.Select(profile => profile.Name).ToHashSet(mappings.Comparer);
+        var temporaryNames = names.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var missingMain = mappings.Keys.Where(name => !names.Contains(name)).ToArray();
+        var missingTemp = mappings.Values.Distinct(StringComparer.OrdinalIgnoreCase)
+            .Where(name => !temporaryNames.Contains(name)).ToArray();
+        var valid = missingMain.Length == 0 && missingTemp.Length == 0;
+        if (_issues != null)
+        {
+            var issue = new OperationalIssueReport("arr.profile.configuration", "system",
+                "Configured quality profiles are missing in Arr",
+                "Temporary profile switching and recovery are held for the affected mappings.",
+                "Update the Arr instance's Quality Profile Mappings to match profiles that exist in Arr.",
+                ArrInstance: instance, Target: "config");
+            if (valid)
+            {
+                // Valid inventories should only resolve an actual outstanding report, not enqueue recovery on every healthy scan.
+                if ((_issues.Pending?.Any(p => !p.Resolved && p.Report.Code == issue.Code
+                        && string.Equals(p.Report.ArrInstance, instance, StringComparison.OrdinalIgnoreCase)) == true)
+                    || await _db.OperationalIssues.AsNoTracking().AnyAsync(i => i.Code == issue.Code
+                        && i.ArrInstance == instance && i.ResolvedAt == null, ct))
+                    await _issues.ResolveVerifiedAsync(issue, observedAt,
+                        "All configured names match the verified Arr quality profile inventory", ct);
+            }
+            else
+                await _issues.ReportAsync(issue.WithEvidence(
+                    $"Missing main profiles: {Describe(missingMain)}. Missing temporary profiles: {Describe(missingTemp)}."), ct);
+        }
+
+        return valid;
+
+        static string Describe(string[] missing) => missing.Length == 0 ? "none"
+            : string.Join(", ", missing.Select(name => $"'{DiagnosticText.Safe(name)}'"));
+    }
 
     internal static List<string>? GetCustomFormatNames(IEnumerable<List<CustomFormat>?> fileFormats)
     {
@@ -235,20 +308,25 @@ public class ArrSyncService
             : null;
     }
 
+    internal const string MovieFileMetadataUnavailable = "FileMetadataUnavailable";
+
     private static int InstalledMovieFileId(RadarrMovie movie) => !movie.HasFile ? 0
         : movie.MovieFileId > 0 ? movie.MovieFileId : movie.MovieFile?.Id ?? 0;
+
+    private static bool MatchesInstalledMovieFile(MovieFile? file, RadarrMovie movie, int fileId) =>
+        file?.Id == fileId && (file.MovieId is null or 0 || file.MovieId == movie.Id);
 
     internal static MovieFile? ResolveInstalledMovieFile(RadarrMovie movie, int fileId, IReadOnlyDictionary<int, MovieFile> installedFiles)
     {
         if (!movie.HasFile || fileId <= 0) return null;
         var file = installedFiles.GetValueOrDefault(fileId);
-        if (file?.Id == fileId && (file.MovieId == 0 || file.MovieId == movie.Id)) return file;
-        return movie.MovieFile?.Id == fileId ? movie.MovieFile : null;
+        if (MatchesInstalledMovieFile(file, movie, fileId)) return file;
+        return MatchesInstalledMovieFile(movie.MovieFile, movie, fileId) ? movie.MovieFile : null;
     }
 
     // ── Radarr ──────────────────────────────────────────────────────────────
 
-    private async Task SyncRadarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task<IReadOnlyList<QualityProfile>?> SyncRadarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
         var client = new RadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
@@ -269,8 +347,10 @@ public class ArrSyncService
             installedFiles = [];
         }
 
-        var profiles = await client.GetQualityProfilesAsync(ct);
-        var profileDict = profiles.ToDictionary(p => p.Id);
+        var profileObservedAt = DateTime.UtcNow;
+        var inventory = await client.ReadQualityProfileInventoryAsync(ct);
+        var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
+        var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
 
         var dbMovies = await _db.Movies
             .Where(m => m.ArrInstance == instanceName)
@@ -279,6 +359,7 @@ public class ArrSyncService
         var apiTmdbIds = new HashSet<int>();
         var added = 0;
         var updated = 0;
+        var unverifiedInstalledMovies = 0;
 
         foreach (var movie in movies)
         {
@@ -290,15 +371,22 @@ public class ArrSyncService
             var file = ResolveInstalledMovieFile(movie, fileId, installedFiles);
             var cfScore = file?.CustomFormatScore;
             var formatNames = GetCustomFormatNames([file?.CustomFormats]);
-            var qualityMet = !movie.HasFile || !(movie.MovieFile?.QualityCutoffNotMet ?? false);
-            var customFormatMet = !movie.HasFile || !(cfScore < minCfScore);
+            var embedded = fileId > 0 && MatchesInstalledMovieFile(movie.MovieFile, movie, fileId) ? movie.MovieFile : null;
+            var cutoffNotMet = file?.QualityCutoffNotMet ?? embedded?.QualityCutoffNotMet;
+            var metadataUnavailable = movie.HasFile && (!cutoffNotMet.HasValue || !cfScore.HasValue);
+            if (metadataUnavailable) unverifiedInstalledMovies++;
+            var qualityMet = !movie.HasFile || cutoffNotMet == false;
+            var customFormatMet = !movie.HasFile || cfScore.HasValue && !(cfScore < minCfScore);
             var isAvailable = MinimumAvailabilityCheck(movie.MinimumAvailability, movie.InCinemas, movie.DigitalRelease, movie.PhysicalRelease, movie.Year, movie.Title, _logger);
-            var reason = DetermineReasonWithAvailability(movie.HasFile, qualityMet, customFormatMet, isAvailable, searchConfig);
-            var searched = DetermineSearched(movie.HasFile, qualityMet, customFormatMet, searchConfig);
+            var reason = metadataUnavailable ? MovieFileMetadataUnavailable
+                : DetermineReasonWithAvailability(movie.HasFile, qualityMet, customFormatMet, isAvailable, searchConfig);
+            var searched = metadataUnavailable || DetermineSearched(movie.HasFile, qualityMet, customFormatMet, searchConfig);
 
             if (dbMovies.TryGetValue(movie.TmdbId, out var existing))
             {
-                var unchanged = (existing.HasFile, existing.Monitored, existing.QualityProfileId, existing.QualityMet, existing.CustomFormatMet, existing.Reason)
+                var sameRecord = existing.ArrId == movie.Id;
+                if (!sameRecord && movie.Id > 0) ArchiveOrphanedProfile(existing, instanceName, "radarr");
+                var unchanged = sameRecord && (existing.HasFile, existing.Monitored, existing.QualityProfileId, existing.QualityMet, existing.CustomFormatMet, existing.Reason)
                     == (movie.HasFile, movie.Monitored, (int?)movie.QualityProfileId, qualityMet, customFormatMet, reason);
                 existing.Title = movie.Title;
                 existing.Monitored = movie.Monitored;
@@ -355,13 +443,27 @@ public class ArrSyncService
         var toDelete = dbMovies.Values.Where(m => !apiTmdbIds.Contains(m.TmdbId)).ToList();
         var suspectCatalog = ShouldSkipDestructiveDelete(movies.Count, dbMovies.Count, instanceName, "movies");
         if (toDelete.Count > 0 && !suspectCatalog)
+        {
+            ArchiveOrphanedProfiles(toDelete, instanceName, "radarr");
             _db.Movies.RemoveRange(toDelete);
+        }
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        if (_issues != null && _config.IsOperationCurrent())
+        {
+            var issue = new OperationalIssueReport("arr.sync.movie-file-metadata", "system", "Radarr installed-file information unavailable",
+                "Upgrades for movies with unverified installed-file information are held.",
+                "Check Radarr's movie-file API/database errors. Torrentarr will recheck automatically.", ArrInstance: instanceName, Severity: "warning");
+            if (unverifiedInstalledMovies > 0)
+                await _issues.ReportAsync(issue.WithEvidence($"Installed movies awaiting verified file metadata: {unverifiedInstalledMovies}."), ct);
+            else if (!suspectCatalog)
+                await _issues.ResolveVerifiedAsync(issue, catalogStartedAt, "All current installed movie metadata verified.", ct);
+        }
         if (!suspectCatalog && _issues != null)
             await ReconcileMissingMovieProfileIssuesAsync(instanceName, movies, catalogStartedAt, ct);
         _logger.LogInformation("[{Instance}] ArrSyncService: Radarr {Name} synced {Count} movies - Added: {Added}, Existing checked: {Updated}, Removal candidates: {Deleted}", instanceName, instanceName, movies.Count, added, updated, toDelete.Count);
         _logger.LogInformation("[{Instance}] Finished updating database for Radarr instance {Name}", instanceName, instanceName);
+        return mappingValid ? inventory.Profiles : null;
     }
 
     private async Task ReconcileMissingMovieProfileIssuesAsync(string instance, List<RadarrMovie> movies,
@@ -388,7 +490,7 @@ public class ArrSyncService
         }
     }
 
-    private async Task SyncRadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task SyncRadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)
     {
         var client = new RadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
 
@@ -434,23 +536,25 @@ public class ArrSyncService
         await ScanQueueForBlocklistAsync(
             queueItems.Select(i => (i.Id, i.DownloadId, i.Status, i.TrackedDownloadStatus, i.TrackedDownloadState, i.OutputPath, i.StatusMessages)),
             cfg,
-            (id, token) => client.DeleteFromQueueAsync(id, removeFromClient: false, blocklist: true, ct: token),
-            ct);
+            dueClients, ct);
     }
 
     // ── Sonarr ──────────────────────────────────────────────────────────────
 
-    private async Task SyncSonarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task<IReadOnlyList<QualityProfile>?> SyncSonarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
         var client = new SonarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
+        var metadataCheckStarted = DateTime.UtcNow;
 
         _logger.LogInformation("Started updating database for {Instance}", instanceName);
 
         var seriesList = await client.GetSeriesAsync(ct);
 
-        var profiles = await client.GetQualityProfilesAsync(ct);
-        var profileDict = profiles.ToDictionary(p => p.Id);
+        var profileObservedAt = DateTime.UtcNow;
+        var inventory = await client.ReadQualityProfileInventoryAsync(ct);
+        var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
+        var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
         var seriesProfileById = seriesList.ToDictionary(s => s.Id, s => s.QualityProfileId);
 
         var dbSeries = await _db.Series
@@ -472,6 +576,8 @@ public class ArrSyncService
 
             if (dbSeries.TryGetValue(series.Id, out var existing))
             {
+                if (existing.TvdbId > 0 && series.TvdbId > 0 && existing.TvdbId != series.TvdbId)
+                    ArchiveOrphanedProfile(existing, instanceName, "sonarr");
                 existing.Monitored = series.Monitored;
                 existing.TvdbId = series.TvdbId;
                 existing.QualityProfileId = series.QualityProfileId;
@@ -504,13 +610,16 @@ public class ArrSyncService
         var seriesToDelete = dbSeries.Values
             .Where(s => !apiIds.Contains(s.ArrId))
             .ToList();
-        if (seriesToDelete.Count > 0 && !ShouldSkipDestructiveDelete(seriesList.Count, dbSeries.Count, instanceName, "series"))
+        var completeInventory = seriesToDelete.Count == 0
+            || !ShouldSkipDestructiveDelete(seriesList.Count, dbSeries.Count, instanceName, "series");
+        if (seriesToDelete.Count > 0 && completeInventory)
         {
             var deleteIds = seriesToDelete.Select(s => s.EntryId).ToList();
             var orphanedEps = await _db.Episodes
                 .Where(e => e.ArrInstance == instanceName && deleteIds.Contains(e.SeriesId))
                 .ToListAsync(ct);
             _db.Episodes.RemoveRange(orphanedEps);
+            ArchiveOrphanedProfiles(seriesToDelete, instanceName, "sonarr");
             _db.Series.RemoveRange(seriesToDelete);
         }
 
@@ -520,11 +629,25 @@ public class ArrSyncService
         var episodesUpdated = 0;
         var episodesDeleted = 0;
         var episodesUnchanged = 0;
+        var unverifiedInstalledEpisodes = 0;
         var attempted = 0;
         var failed = 0;
         Exception? lastFailure = null;
-
-        foreach (var (sonarrId, seriesEntity) in entityBySonarrId)
+        var cursorKey = MaintenancePersistence.Key("", instanceName, "sonarr-file-metadata");
+        var server = ArrActivityTracking.ServerKey(cfg);
+        var previousCursor = _db.Database.IsSqlite()
+            ? MaintenancePersistence.Read<SonarrEpisodeMetadataRecovery.Cursor>(_db, cursorKey) : new();
+        var cursor = new SonarrEpisodeMetadataRecovery.Cursor { Server = server };
+        if (previousCursor.Server == server)
+        {
+            cursor.Series = previousCursor.Series;
+            cursor.Files = previousCursor.Files.Where(pair => !completeInventory || apiIds.Contains(pair.Key)).ToDictionary();
+        }
+        var legacyApp = (await client.GetApiInfoAsync(ct)).IsLegacyApp;
+        var recovery = new SonarrEpisodeMetadataRecovery(client, cursor, _logger, instanceName, legacyApp);
+        // Schedule the next series first after spending the previous cycle's bounded fallback budget.
+        foreach (var (sonarrId, seriesEntity) in entityBySonarrId.OrderBy(pair => pair.Key <= previousCursor.Series && previousCursor.Server == server)
+            .ThenBy(pair => pair.Key))
         {
             ct.ThrowIfCancellationRequested();
             attempted++;
@@ -551,7 +674,10 @@ public class ArrSyncService
                 .ToListAsync(ct);
 
             if (ShouldSkipDestructiveDelete(episodes.Count, existingEps.Count, instanceName, "episodes"))
+            {
+                completeInventory = false;
                 continue;
+            }
 
             if (episodes.Any(e => e.Id <= 0) || episodes.Select(e => e.Id).Distinct().Count() != episodes.Count)
                 throw new IOException($"Invalid or duplicate episode IDs for {instanceName}/{sonarrId}; stored episodes preserved.");
@@ -563,33 +689,56 @@ public class ArrSyncService
 
             var seriesProfileId = seriesProfileById.GetValueOrDefault(sonarrId);
             profileDict.TryGetValue(seriesProfileId, out var seriesProfile);
-            var minCfScore = seriesProfile?.MinCustomFormatScore;
-            var supplementalFiles = new Dictionary<int, EpisodeFile>();
-            if (episodes.Any(ep => ep.HasFile && ep.EpisodeFileId > 0
-                && (ep.EpisodeFile?.Id != ep.EpisodeFileId || ep.EpisodeFile.CustomFormatScore is null || ep.EpisodeFile.CustomFormats is null)))
+            var minCfScore = legacyApp ? null : seriesProfile?.MinCustomFormatScore;
+            var files = new Dictionary<int, EpisodeFile>();
+            var installedIds = episodes.Where(ep => ep.HasFile && ep.EpisodeFileId > 0).Select(ep => ep.EpisodeFileId).ToHashSet();
+            foreach (var ep in episodes.Where(ep => ep.HasFile))
+                if (recovery.Verified(ep.EpisodeFile, sonarrId, ep.EpisodeFileId))
+                    files.TryAdd(ep.EpisodeFileId, ep.EpisodeFile!);
+            if (installedIds.Any(id => !files.ContainsKey(id)))
             {
+                // Metadata degradation must not obscure the usable basic inventory or suspend missing searches.
+                using var fileObservation = FailureObservation.Begin();
+                var allowIsolation = true;
                 try
                 {
-                    supplementalFiles = (await client.GetEpisodeFilesAsync(sonarrId, ct)).ToDictionary(file => file.Id);
+                    var supplemental = await client.GetEpisodeFilesAsync(sonarrId, ct, returnInternalServerError: true);
+                    foreach (var file in supplemental)
+                        if (installedIds.Contains(file.Id) && recovery.Verified(file, sonarrId, file.Id))
+                            files.TryAdd(file.Id, file);
                 }
-                catch (Exception ex) when (ex is not OperationCanceledException)
+                catch (Exception ex) when (ex is not OperationCanceledException && !ct.IsCancellationRequested)
                 {
-                    _logger.LogWarning(ex, "Unable to read installed episode file scores for {Instance}/{SeriesId}", instanceName, sonarrId);
+                    allowIsolation = ex is ArrApiException { StatusCode: System.Net.HttpStatusCode.InternalServerError }
+                        or Newtonsoft.Json.JsonException;
+                    _logger.LogDebug("Sonarr file metadata bulk read incomplete for {Instance}/{SeriesId}: {Reason}",
+                        instanceName, sonarrId, DiagnosticText.Error(ex));
                 }
+                if (allowIsolation)
+                    await recovery.FillAsync(sonarrId, installedIds.Where(id => !files.ContainsKey(id)), files, ct);
             }
 
             foreach (var ep in episodes)
             {
-                var embeddedFile = ep.HasFile && ep.EpisodeFileId > 0 && ep.EpisodeFile?.Id == ep.EpisodeFileId ? ep.EpisodeFile : null;
-                var file = ep.HasFile ? supplementalFiles.GetValueOrDefault(ep.EpisodeFileId) : null;
-                var cfScore = file?.CustomFormatScore ?? embeddedFile?.CustomFormatScore;
-                var qualityMet = !ep.HasFile || !(ep.EpisodeFile?.QualityCutoffNotMet ?? false);
-                var customFormatMet = !ep.HasFile || !(cfScore < minCfScore);
-                var isAvailable = CheckEpisodeAvailability(ep.AirDateUtc, ep.Title ?? "Unknown", _logger);
-                var reason = DetermineReasonWithAvailability(ep.HasFile, qualityMet, customFormatMet, isAvailable, searchConfig);
-                var searched = DetermineSearched(ep.HasFile, qualityMet, customFormatMet, searchConfig);
-
+                var file = ep.HasFile ? files.GetValueOrDefault(ep.EpisodeFileId) : null;
                 var previous = previousEpisodes.GetValueOrDefault(ep.Id);
+                var metadataUnavailable = ep.HasFile && file == null;
+                var sameFileAndProfile = previous != null && ep.EpisodeFileId > 0 && previous.EpisodeFileId == ep.EpisodeFileId
+                    && previous.QualityProfileId == seriesProfileId;
+                var cfScore = legacyApp ? null : file?.CustomFormatScore;
+                var qualityMet = metadataUnavailable ? sameFileAndProfile && previous!.QualityMet
+                    : !ep.HasFile || file!.QualityCutoffNotMet == false;
+                var customFormatMet = legacyApp || (metadataUnavailable ? sameFileAndProfile && previous!.CustomFormatMet
+                    : !ep.HasFile || !(cfScore < minCfScore));
+                if (metadataUnavailable)
+                {
+                    unverifiedInstalledEpisodes++;
+                    if (!legacyApp && sameFileAndProfile) cfScore = previous!.CustomFormatScore;
+                }
+                var isAvailable = CheckEpisodeAvailability(ep.AirDateUtc, ep.Title ?? "Unknown", _logger);
+                var reason = metadataUnavailable ? SonarrSearchScope.FileMetadataUnavailable
+                    : DetermineReasonWithAvailability(ep.HasFile, qualityMet, customFormatMet, isAvailable, searchConfig);
+                var searched = metadataUnavailable || DetermineSearched(ep.HasFile, qualityMet, customFormatMet, searchConfig);
                 var unchanged = previous is not null
                     && (previous.HasFile, previous.Monitored == true, previous.QualityProfileId, previous.QualityMet, previous.CustomFormatMet, previous.Reason)
                         == (ep.HasFile, ep.Monitored, (int?)seriesProfileId, qualityMet, customFormatMet, reason);
@@ -612,7 +761,8 @@ public class ArrSyncService
                 entity.ArrSeriesId = sonarrId;
                 entity.HasFile = ep.HasFile;
                 entity.CustomFormatScore = cfScore;
-                entity.CustomFormatNames = GetCustomFormatNames([file?.CustomFormats ?? embeddedFile?.CustomFormats]);
+                entity.CustomFormatNames = legacyApp ? null : GetCustomFormatNames([file?.CustomFormats])
+                    ?? (metadataUnavailable && sameFileAndProfile ? previous!.CustomFormatNames : null);
                 entity.QualityMet = qualityMet;
                 entity.MinCustomFormatScore = minCfScore;
                 entity.CustomFormatMet = customFormatMet;
@@ -630,13 +780,52 @@ public class ArrSyncService
         }
 
         ArrClientResponse.RaiseIfAllEpisodeFetchesFailed(attempted, failed, lastFailure);
+        if (_config.IsOperationCurrent())
+        {
+            completeInventory &= failed == 0;
+            if (_db.Database.IsSqlite())
+            {
+                if (unverifiedInstalledEpisodes == 0 && completeInventory)
+                {
+                    if (previousCursor.Server.Length > 0)
+                        await MaintenancePersistence.DeleteAsync(_db, cursorKey, ct);
+                }
+                else if (cursor.Series > 0 && (cursor.Server != previousCursor.Server || cursor.Series != previousCursor.Series
+                    || cursor.Files.Count != previousCursor.Files.Count
+                    || cursor.Files.Any(pair => previousCursor.Files.GetValueOrDefault(pair.Key) != pair.Value)))
+                    MaintenancePersistence.Write(_db, cursorKey, cursor);
+            }
+            if (_issues != null)
+            {
+                var unsupportedFormats = new OperationalIssueReport("arr.sonarr.custom-formats-unsupported", "system",
+                    "Sonarr v3 does not support custom formats",
+                    "This Sonarr version cannot supply custom-format evidence for searches or minimum-score enforcement.",
+                    "Disable the custom-format settings for this instance or upgrade Sonarr. Quality and missing searches remain available.",
+                    ArrInstance: instanceName, Severity: "warning");
+                if (legacyApp && (searchConfig.CustomFormatUnmetSearch || searchConfig.ForceMinimumCustomFormat))
+                    await _issues.ReportAsync(unsupportedFormats, ct);
+                else
+                    await _issues.ResolveVerifiedAsync(unsupportedFormats, metadataCheckStarted,
+                        "The Sonarr version and current configuration do not require unavailable custom-format support.", ct);
+
+                var issue = new OperationalIssueReport("arr.sync.episode-file-metadata", "system", "Sonarr installed-file information unavailable",
+                    "Basic episode inventory is available; upgrades for episodes with unverified installed-file information are held.",
+                    "Check Sonarr's episode-file API/database errors. Torrentarr will recheck automatically.", ArrInstance: instanceName, Severity: "warning");
+                if (unverifiedInstalledEpisodes > 0)
+                    await _issues.ReportAsync(issue.WithEvidence(
+                        $"Installed episodes still awaiting verified file metadata after bounded recovery: {unverifiedInstalledEpisodes}."), ct);
+                else if (completeInventory)
+                    await _issues.ResolveVerifiedAsync(issue, metadataCheckStarted, "All current installed episode metadata verified.", ct);
+            }
+        }
 
         _logger.LogInformation("[{Instance}] ArrSyncService: Sonarr {Name} synced {SeriesCount} series - Series Added: {SeriesAdded}, Existing checked: {SeriesUpdated}, Removal candidates: {SeriesDeleted}, Episodes Added: {EpisodesAdded}, Updated: {EpisodesUpdated}, Deleted: {EpisodesDeleted}, Unchanged: {EpisodesUnchanged}",
             instanceName, instanceName, seriesList.Count, seriesAdded, seriesUpdated, seriesToDelete.Count, episodesAdded, episodesUpdated, episodesDeleted, episodesUnchanged);
         _logger.LogInformation("[{Instance}] Finished updating database for Sonarr instance {Name}", instanceName, instanceName);
+        return mappingValid ? inventory.Profiles : null;
     }
 
-    private async Task SyncSonarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task SyncSonarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)
     {
         var client = new SonarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
 
@@ -682,8 +871,7 @@ public class ArrSyncService
         await ScanQueueForBlocklistAsync(
             queueItems.Select(i => (i.Id, i.DownloadId, i.Status, i.TrackedDownloadStatus, i.TrackedDownloadState, i.OutputPath, i.StatusMessages)),
             cfg,
-            (id, token) => client.DeleteFromQueueAsync(id, removeFromClient: false, blocklist: true, ct: token),
-            ct);
+            dueClients, ct);
     }
 
     // ── Ombi / Overseerr request marking ────────────────────────────────────
@@ -695,137 +883,184 @@ public class ArrSyncService
     public Task MarkRequestsAsync(string instanceName, CancellationToken ct = default) =>
         MarkRequestsAsync(instanceName, null, ct);
 
-    internal async Task MarkRequestsAsync(string instanceName, HttpClient? requestHttp, CancellationToken ct)
+    internal async Task MarkRequestsAsync(string instanceName, HttpClient? requestHttp, CancellationToken ct, bool poll = true)
     {
+        using var configuration = _config.BeginOperation();
         using var logScope = _logger.BeginScope(new Dictionary<string, object> { ["ProcessInstance"] = instanceName });
-        _logger.LogInformation("Evaluating request marking for {Instance}", instanceName);
-        if (!_config.ArrInstances.TryGetValue(instanceName, out var arrConfig))
-            return;
+        if (!_config.ArrInstances.TryGetValue(instanceName, out var arr)) return;
+        var isMovie = arr.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase);
+        if (!isMovie && !arr.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase)) return;
 
-        if (!arrConfig.Search.SearchMissing)
+        var (useOmbi, useSeerr) = ConfiguredRequestProviders(arr);
+        if (!arr.Search.SearchMissing || !useOmbi && !useSeerr)
         {
-            _logger.LogInformation("Request marking skipped for {Instance}: SearchMissing is disabled", instanceName);
-            return; // qBitrr run_request_search requires search_missing
-        }
-
-        if (arrConfig.Type.Equals("lidarr", StringComparison.OrdinalIgnoreCase)
-            || arrConfig.Type.Equals("readarr", StringComparison.OrdinalIgnoreCase))
-        {
-            _logger.LogInformation("Request marking skipped for {Instance}: providers do not support {Type}", instanceName, arrConfig.Type);
-            return; // Ombi/Overseerr do not support Lidarr/Readarr
-        }
-
-        var ombi = arrConfig.Search.Ombi;
-        var overseerr = arrConfig.Search.Overseerr;
-        bool useOmbi = ombi?.SearchOmbiRequests == true
-            && !string.IsNullOrEmpty(ombi.OmbiURI) && ombi.OmbiURI != "CHANGE_ME"
-            && !string.IsNullOrEmpty(ombi.OmbiAPIKey) && ombi.OmbiAPIKey != "CHANGE_ME";
-        bool useOverseerr = overseerr?.SearchOverseerrRequests == true
-            && !string.IsNullOrEmpty(overseerr.OverseerrURI) && overseerr.OverseerrURI != "CHANGE_ME"
-            && !string.IsNullOrEmpty(overseerr.OverseerrAPIKey) && overseerr.OverseerrAPIKey != "CHANGE_ME";
-
-        if (!useOmbi && !useOverseerr)
-        {
-            _logger.LogInformation("Request marking skipped for {Instance}: no enabled, configured request provider", instanceName);
+            await ClearRequestFlagsAsync(instanceName, arr, ct);
             return;
         }
 
-        var requestTmdbIds = new HashSet<int>();
-        var requestTvdbIds = new HashSet<int>();
+        var ombi = arr.Search.Ombi!;
+        var seerr = arr.Search.Overseerr!;
+        var ombiId = useOmbi ? RequestProviderEvidence.Identity(arr, "ombi", ombi.OmbiURI, ombi.OmbiAPIKey,
+            ombi.ApprovedOnly, ombi.SkipTLSVerify) : null;
+        var seerrId = useSeerr ? RequestProviderEvidence.Identity(arr, "seerr", seerr.OverseerrURI, seerr.OverseerrAPIKey,
+            seerr.ApprovedOnly, seerr.SkipTLSVerify, seerr.Is4K) : null;
 
-        var ombiHttp = requestHttp ?? (ombi?.SkipTLSVerify == true ? _skipTlsHttpClient : _sharedHttpClient);
-
-        if (useOmbi)
+        async Task<RequestProviderEvidence.Source?> PollAsync(string provider, string? identity,
+            Func<Task<HashSet<RequestProviderEvidence.Item>>> read)
         {
+            if (!poll || identity == null) return null;
             try
             {
-                var isMovie = arrConfig.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase);
-                var endpoint = isMovie ? "/api/v1/Request/movie" : "/api/v1/Request/tvlite";
-                using var req = new HttpRequestMessage(HttpMethod.Get, $"{ombi!.OmbiURI.TrimEnd('/')}{endpoint}");
-                req.Headers.Add("ApiKey", ombi.OmbiAPIKey);
-                using var resp = await ombiHttp.SendAsync(req, ct);
-                resp.EnsureSuccessStatusCode();
-                var requests = JArray.Parse(await resp.Content.ReadAsStringAsync(ct));
-                var ids = isMovie ? requestTmdbIds : requestTvdbIds;
-                foreach (var entry in requests)
-                {
-                    if (entry is not JObject request)
-                        throw new Newtonsoft.Json.JsonException("Ombi response contains an invalid request.");
-                    var eligible = isMovie
-                        ? IsEligibleOmbiRequest(request, ombi.ApprovedOnly)
-                        : (request["childRequests"] as JArray)?.OfType<JObject>()
-                            .Any(child => IsEligibleOmbiRequest(child, ombi.ApprovedOnly)) == true;
-                    var id = request[isMovie ? "theMovieDbId" : "tvDbId"]?.ToObject<int?>() ?? 0;
-                    if (eligible && id > 0)
-                        ids.Add(id);
-                }
+                var items = await read();
+                if (items.Count > 100_000) throw new InvalidDataException("Request snapshot exceeds the supported size.");
+                return new(identity, items);
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                _logger.LogWarning(ex, "ArrSyncService: failed to fetch Ombi requests for {Name}", instanceName);
-                return;
+                _logger.LogWarning(ex, "Unable to verify {Provider} requests for {Instance}; keeping matching prior evidence", provider, instanceName);
+                return null;
             }
         }
 
-        if (useOverseerr)
+        var ombiNow = await PollAsync("Ombi", ombiId, () => FetchOmbiRequestsAsync(ombi, isMovie,
+            requestHttp ?? (ombi.SkipTLSVerify ? _skipTlsHttpClient : _sharedHttpClient), ct));
+        var seerrNow = await PollAsync("Seerr", seerrId, async () =>
         {
-            try
-            {
-                var mediaType = arrConfig.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase) ? "movie" : "tv";
-                var fetched = await new OverseerrRequestFetcher(_logger, requestHttp)
-                    .FetchAsync(overseerr!, mediaType, ct);
-                requestTmdbIds.UnionWith(fetched.TmdbIds);
-                requestTvdbIds.UnionWith(fetched.TvdbIds);
-            }
-            catch (Exception ex) when (!ct.IsCancellationRequested)
-            {
-                _logger.LogWarning(ex, "ArrSyncService: failed to fetch Seerr requests for {Name}", instanceName);
-                return;
-            }
-        }
+            var fetched = await new OverseerrRequestFetcher(_logger, requestHttp).FetchAsync(seerr, isMovie ? "movie" : "tv", ct);
+            return isMovie
+                ? fetched.TmdbIds.Select(id => new RequestProviderEvidence.Item(id)).ToHashSet()
+                : fetched.TvSeasons.Select(key => new RequestProviderEvidence.Item(key.TvdbId, key.Season)).ToHashSet();
+        });
 
         ct.ThrowIfCancellationRequested();
-        // ── Update DB ───────────────────────────────────────────────────────
-        try
+        if (!_config.IsOperationCurrent()) return;
+        var row = await _db.MaintenanceState.FindAsync([RequestProviderEvidence.Key(instanceName)], ct);
+        RequestProviderEvidence? previous = null;
+        if (row != null)
         {
-            if (arrConfig.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase))
+            try
             {
-                var allMovies = await _db.Movies
-                    .Where(m => m.ArrInstance == instanceName)
-                    .ToListAsync(ct);
-                foreach (var movie in allMovies)
-                {
-                    movie.IsRequest = requestTmdbIds.Contains(movie.TmdbId);
-                    _logger.LogInformation("Request marking evaluated for {Title} [id={ArrId}]: requested={Requested}; awaiting database save", movie.Title, movie.ArrId, movie.IsRequest);
-                }
-                await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
-                _logger.LogInformation("ArrSyncService: marked {Count} movies as requests for {Name}",
-                    requestTmdbIds.Count, instanceName);
+                previous = Newtonsoft.Json.JsonConvert.DeserializeObject<RequestProviderEvidence>(row.Data);
+                if (previous is { Policy: null } || previous?.Ombi is { Items: null } || previous?.Seerr is { Items: null })
+                    previous = null;
             }
-            else if (arrConfig.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase))
+            catch (Newtonsoft.Json.JsonException)
             {
-                var requestSeriesIds = await _db.Series
-                    .Where(s => s.ArrInstance == instanceName && requestTvdbIds.Contains(s.TvdbId))
-                    .Select(s => s.EntryId)
-                    .ToHashSetAsync(ct);
-                var allEps = await _db.Episodes
-                    .Where(e => e.ArrInstance == instanceName)
-                    .ToListAsync(ct);
-                foreach (var ep in allEps)
-                {
-                    ep.IsRequest = requestSeriesIds.Contains(ep.SeriesId);
-                    _logger.LogInformation("Request marking evaluated for {Title} S{Season}E{Episode} [id={ArrId}]: requested={Requested}; awaiting database save", ep.SeriesTitle, ep.SeasonNumber, ep.EpisodeNumber, ep.ArrId, ep.IsRequest);
-                }
-                await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
-                _logger.LogInformation("ArrSyncService: marked episodes for {Count} requested series for {Name}",
-                    requestSeriesIds.Count, instanceName);
+                _logger.LogWarning("Saved request evidence is unreadable for {Instance}; treating previous flags as unqualified", instanceName);
             }
         }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
+        var policy = RequestProviderEvidence.PolicyKey(ombiId, seerrId);
+        // An unchanged policy needs no write; a missing legacy snapshot is handled
+        // by the first real poll. Do not fetch any provider just to invalidate it.
+        if (!poll && (row == null || previous?.Policy == policy)) return;
+        var ombiVerified = ombiNow ?? (previous?.Ombi?.Identity == ombiId ? previous?.Ombi : null);
+        var seerrVerified = seerrNow ?? (previous?.Seerr?.Identity == seerrId ? previous?.Seerr : null);
+        // Old aggregate flags cannot be split. Hold them during an incomplete first
+        // poll only while the observed policy stays unchanged; never attribute them.
+        var legacyPending = (poll && previous == null || previous?.LegacyPending == true && previous.Policy == policy)
+            && (useOmbi && ombiVerified == null || useSeerr && seerrVerified == null);
+        var evidence = new RequestProviderEvidence(policy, legacyPending, ombiVerified, seerrVerified);
+        var data = Newtonsoft.Json.JsonConvert.SerializeObject(evidence);
+        if (row == null) _db.MaintenanceState.Add(new() { Key = RequestProviderEvidence.Key(instanceName), Data = data });
+        else if (row.Data != data) row.Data = data;
+        if (!legacyPending)
         {
-            _logger.LogError(ex, "ArrSyncService: failed to update IsRequest flags for {Name}", instanceName);
+            var items = ombiVerified?.Items.ToHashSet() ?? [];
+            if (seerrVerified != null) items.UnionWith(seerrVerified.Items);
+            await ProjectRequestFlagsAsync(instanceName, arr, items, ct);
+        }
+        using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+    }
+
+    private static async Task<HashSet<RequestProviderEvidence.Item>> FetchOmbiRequestsAsync(OmbiConfig ombi,
+        bool isMovie, HttpClient ombiHttp, CancellationToken ct)
+    {
+        var items = new HashSet<RequestProviderEvidence.Item>();
+        var endpoint = isMovie ? "/api/v1/Request/movie" : "/api/v1/Request/tv";
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"{ombi.OmbiURI.TrimEnd('/')}{endpoint}");
+        req.Headers.Add("ApiKey", ombi.OmbiAPIKey);
+        using var resp = await ombiHttp.SendAsync(req, ct);
+        resp.EnsureSuccessStatusCode();
+        var requests = JArray.Parse(await resp.Content.ReadAsStringAsync(ct));
+        foreach (var entry in requests)
+        {
+            if (entry is not JObject request)
+                throw new Newtonsoft.Json.JsonException("Ombi response contains an invalid request.");
+            var id = isMovie ? request["theMovieDbId"]?.ToObject<int?>() ?? 0 : OmbiIndex(request, "tvDbId");
+            if (id <= 0) continue;
+            if (isMovie)
+            {
+                if (IsEligibleOmbiRequest(request, ombi.ApprovedOnly))
+                    items.Add(new(id));
+                continue;
+            }
+
+            foreach (var child in OmbiItems(request, "childRequests").Where(child => IsEligibleOmbiRequest(child, ombi.ApprovedOnly)))
+                foreach (var season in OmbiItems(child, "seasonRequests"))
+                {
+                    var seasonNumber = OmbiIndex(season, "seasonNumber");
+                    foreach (var episode in OmbiItems(season, "episodes"))
+                    {
+                        var episodeNumber = OmbiIndex(episode, "episodeNumber");
+                        // Ombi stores selected episodes even before the approval path sets their requested bit.
+                        if (episode["available"]?.ToObject<bool?>() != true)
+                            items.Add(new(id, seasonNumber, episodeNumber));
+                    }
+                }
+        }
+        return items;
+    }
+
+    private static (bool Ombi, bool Seerr) ConfiguredRequestProviders(ArrInstanceConfig config)
+    {
+        static bool Configured(string? value) => !string.IsNullOrWhiteSpace(value) && value != "CHANGE_ME";
+        var ombi = config.Search.Ombi;
+        var seerr = config.Search.Overseerr;
+        return (ombi?.SearchOmbiRequests == true && Configured(ombi.OmbiURI) && Configured(ombi.OmbiAPIKey),
+            seerr?.SearchOverseerrRequests == true && Configured(seerr.OverseerrURI) && Configured(seerr.OverseerrAPIKey));
+    }
+
+    private async Task ClearRequestFlagsAsync(string instance, ArrInstanceConfig config, CancellationToken ct)
+    {
+        if (!config.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase)
+            && !config.Type.Equals("sonarr", StringComparison.OrdinalIgnoreCase)) return;
+        var snapshot = await _db.MaintenanceState.FindAsync([RequestProviderEvidence.Key(instance)], ct);
+        if (snapshot != null) _db.MaintenanceState.Remove(snapshot);
+        await ProjectRequestFlagsAsync(instance, config, [], ct);
+        using var admission = ConfigMutationGuard.EnterActionAdmission(ct);
+        await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+    }
+
+    private async Task ProjectRequestFlagsAsync(string instance, ArrInstanceConfig config,
+        HashSet<RequestProviderEvidence.Item> items, CancellationToken ct)
+    {
+        if (config.Type.Equals("radarr", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var item in await _db.Movies.Where(item => item.ArrInstance == instance
+                && (items.Count != 0 || item.IsRequest)).ToListAsync(ct))
+                item.IsRequest = items.Contains(new(item.TmdbId));
+        }
+        else
+        {
+            var series = items.Count == 0 ? new Dictionary<int, int>() : await _db.Series
+                .Where(series => series.ArrInstance == instance).ToDictionaryAsync(series => series.EntryId, series => series.TvdbId, ct);
+            foreach (var item in await _db.Episodes.Where(item => item.ArrInstance == instance
+                && (items.Count != 0 || item.IsRequest)).ToListAsync(ct))
+                item.IsRequest = series.TryGetValue(item.SeriesId, out var id)
+                    && (items.Contains(new(id, item.SeasonNumber)) || items.Contains(new(id, item.SeasonNumber, item.EpisodeNumber)));
         }
     }
+
+    private static IEnumerable<JObject> OmbiItems(JObject parent, string name) =>
+        parent[name] is JArray items && items.All(item => item is JObject)
+            ? items.Cast<JObject>()
+            : throw new Newtonsoft.Json.JsonException($"Ombi response has missing or invalid {name}.");
+
+    private static int OmbiIndex(JObject parent, string name) =>
+        parent[name] is { Type: JTokenType.Integer } index && index.Value<int>() is >= 0 and var value
+            ? value
+            : throw new Newtonsoft.Json.JsonException($"Ombi response has missing or invalid {name}.");
 
     private static bool IsEligibleOmbiRequest(JObject request, bool approvedOnly) =>
         request["denied"]?.ToObject<bool?>() != true
@@ -834,15 +1069,17 @@ public class ArrSyncService
 
     // ── Lidarr ──────────────────────────────────────────────────────────────
 
-    private async Task SyncLidarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task<IReadOnlyList<QualityProfile>?> SyncLidarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
         var client = new LidarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
 
         _logger.LogInformation("Started updating database for {Instance}", instanceName);
 
-        var qualityProfiles = await client.GetQualityProfilesAsync(ct);
-        var profileDict = qualityProfiles.ToDictionary(p => p.Id);
+        var profileObservedAt = DateTime.UtcNow;
+        var inventory = await client.ReadQualityProfileInventoryAsync(ct);
+        var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
+        var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
 
         // Fetch artists
         var artists = await client.GetArtistsAsync(ct);
@@ -899,12 +1136,22 @@ public class ArrSyncService
             .Where(a => !apiArtistIds.Contains(a.ArrId))
             .ToList();
         if (artistsToDelete.Count > 0 && !ShouldSkipDestructiveDelete(artists.Count, dbArtistsList.Count, instanceName, "artists"))
+        {
+            ArchiveOrphanedProfiles(artistsToDelete, instanceName, "lidarr");
             _db.Artists.RemoveRange(artistsToDelete);
+        }
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
         // Fetch all albums at once
+        var metadataObservedAt = DateTime.UtcNow;
         var albums = await client.GetAlbumsAsync(ct: ct);
+        var revision = _config.GetComponentRevision(instanceName);
+        var receipts = _lidarrTransitions?.TakeForCatalog(instanceName, revision);
+        var observedProfiles = new Dictionary<int, (int Profile, bool Inherited)>();
+        var trustedAlbumIdentities = albums.All(a => a.Id > 0 && !string.IsNullOrWhiteSpace(a.ForeignAlbumId))
+            && albums.Select(a => a.Id).Distinct().Count() == albums.Count
+            && albums.Select(a => a.ForeignAlbumId).Distinct(StringComparer.Ordinal).Count() == albums.Count;
 
         // Build artist name lookup from what we fetched
         var artistNameById = artists.ToDictionary(a => a.Id, a => a.ArtistName);
@@ -914,12 +1161,12 @@ public class ArrSyncService
             .Where(a => a.ArrInstance == instanceName)
             .ToDictionaryAsync(a => a.ForeignAlbumId, ct);
         var previousAlbums = dbAlbums.ToDictionary(pair => pair.Key, pair =>
-            (Eligibility: (pair.Value.HasFile, pair.Value.Monitored, pair.Value.QualityProfileId, pair.Value.QualityMet, pair.Value.CustomFormatMet, pair.Value.Reason), pair.Value.Searched, pair.Value.Upgrade));
+            (Eligibility: (pair.Value.HasFile, pair.Value.Monitored, pair.Value.QualityProfileId, pair.Value.QualityMet, pair.Value.CustomFormatMet, pair.Value.Reason), pair.Value.Searched, pair.Value.Upgrade, pair.Value.ArrId, pair.Value.ArtistId));
 
         var apiForeignIds = new HashSet<string>();
         // Track Lidarr album ID → EF entity for track sync
         var albumEntityByLidarrId = new Dictionary<int, AlbumFilesModel>();
-        var percentOfTracksByArrId = new Dictionary<int, double>();
+        var albumStats = new Dictionary<int, AlbumStatistics?>();
         var albumsAdded = 0;
         var albumsUpdated = 0;
 
@@ -927,22 +1174,24 @@ public class ArrSyncService
         {
             ct.ThrowIfCancellationRequested();
             apiForeignIds.Add(album.ForeignAlbumId);
-            percentOfTracksByArrId[album.Id] = album.Statistics?.PercentOfTracks ?? 0;
+            albumStats[album.Id] = album.Statistics;
             artistNameById.TryGetValue(album.ArtistId, out var artistName);
             var albumProfileId = album.QualityProfileId
                 ?? (artistProfileById.TryGetValue(album.ArtistId, out var ap) ? ap : 0);
 
+            observedProfiles[album.Id] = (albumProfileId, album.QualityProfileId == null && album.Artist?.Id == album.ArtistId
+                && album.Artist.QualityProfileId == albumProfileId);
             if (dbAlbums.TryGetValue(album.ForeignAlbumId, out var existing))
             {
                 existing.Title = album.Title;
                 existing.Monitored = album.Monitored;
                 existing.ReleaseDate = album.ReleaseDate;
                 existing.ArtistId = album.ArtistId;
+                existing.ArrArtistId = album.ArtistId;
                 existing.ArtistTitle = artistName;
-                existing.QualityProfileId = albumProfileId;
-                existing.QualityProfileName = profileDict.GetValueOrDefault(albumProfileId)?.Name;
                 existing.ArrId = album.Id;
-                existing.HasFile = album.Statistics?.TrackFileCount > 0;
+                if (album.Statistics?.TrackFileCount is { } fileCount)
+                    existing.HasFile = fileCount > 0;
 
                 albumEntityByLidarrId[album.Id] = existing;
                 albumsUpdated++;
@@ -957,6 +1206,7 @@ public class ArrSyncService
                     Monitored = album.Monitored,
                     ReleaseDate = album.ReleaseDate,
                     ArtistId = album.ArtistId,
+                    ArrArtistId = album.ArtistId,
                     ArtistTitle = artistName,
                     QualityProfileId = albumProfileId,
                     QualityProfileName = profileDict.GetValueOrDefault(albumProfileId)?.Name,
@@ -972,7 +1222,8 @@ public class ArrSyncService
         var albumsToDelete = dbAlbums.Values
             .Where(a => !apiForeignIds.Contains(a.ForeignAlbumId))
             .ToList();
-        if (albumsToDelete.Count > 0 && !ShouldSkipDestructiveDelete(albums.Count, dbAlbums.Count, instanceName, "albums"))
+        var suspectAlbumCatalog = ShouldSkipDestructiveDelete(albums.Count, dbAlbums.Count, instanceName, "albums");
+        if (albumsToDelete.Count > 0 && !suspectAlbumCatalog)
         {
             var deleteIds = albumsToDelete.Select(a => a.EntryId).ToList();
             var orphanedTracks = await _db.Tracks
@@ -985,6 +1236,8 @@ public class ArrSyncService
         // Save so EF Core assigns EntryId to new album rows
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
+        var unverifiedInstalledAlbums = 0;
+        var artistFiles = new Dictionary<int, ILookup<int, TrackFile>?>();
         // Compute search metadata for each album using bulk track files (one API call per album)
         foreach (var (lidarrAlbumId, albumEntity) in albumEntityByLidarrId)
         {
@@ -994,38 +1247,61 @@ public class ArrSyncService
             albumEntity.MinCustomFormatScore = minCfScore;
             albumEntity.CustomFormatNames = null;
 
-            var hasAllTracks = percentOfTracksByArrId.GetValueOrDefault(lidarrAlbumId) == 100;
+            var stats = albumStats[lidarrAlbumId];
+            var installedFilesUnverified = false;
+            var hasAllTracks = stats?.PercentOfTracks == 100;
 
-            if (albumEntity.HasFile)
+            if (stats?.TrackFileCount != 0)
             {
                 try
                 {
-                    var trackFiles = await client.GetTrackFilesByAlbumAsync(lidarrAlbumId, ct);
-                    if (trackFiles.Count > 0)
+                    List<TrackFile>? trackFiles;
+                    if (stats?.TrackFileCount == null)
                     {
+                        if (!artistFiles.TryGetValue(albumEntity.ArtistId, out var files))
+                        {
+                            artistFiles[albumEntity.ArtistId] = null;
+                            if (albumEntity.ArtistId <= 0) throw new IOException("Missing Lidarr artist identity.");
+                            var artistInventory = await client.ReadTrackFilesByArtistAsync(albumEntity.ArtistId, ct);
+                            if (artistInventory.Any(file => file == null || file.Id <= 0 || file.AlbumId <= 0
+                                || file.ArtistId > 0 && file.ArtistId != albumEntity.ArtistId)
+                                || artistInventory.Select(file => file.Id).Distinct().Count() != artistInventory.Count)
+                                throw new IOException("Lidarr returned files outside the verified artist inventory.");
+                            artistFiles[albumEntity.ArtistId] = files = artistInventory.ToLookup(file => file.AlbumId);
+                        }
+                        trackFiles = files?[lidarrAlbumId].ToList();
+                    }
+                    else trackFiles = await client.GetTrackFilesByAlbumAsync(lidarrAlbumId, ct);
+
+                    installedFilesUnverified = trackFiles == null
+                        || trackFiles.Any(file => file == null || file.Id <= 0
+                            || file.AlbumId > 0 && file.AlbumId != lidarrAlbumId
+                            || file.ArtistId > 0 && file.ArtistId != albumEntity.ArtistId)
+                        || trackFiles.Select(file => file.Id).Distinct().Count() != trackFiles.Count
+                        || trackFiles.Count == 0 && stats?.TrackFileCount > 0;
+                    if (!installedFilesUnverified && trackFiles!.Count > 0)
+                    {
+                        albumEntity.HasFile = true;
                         albumEntity.CustomFormatNames = GetCustomFormatNames(trackFiles.Select(file => file.CustomFormats));
                         albumEntity.CustomFormatScore = trackFiles.All(file => file.CustomFormatScore.HasValue)
                             ? (int)(trackFiles.Sum(file => (long)file.CustomFormatScore!.Value) / trackFiles.Count) : null;
-                        albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, trackFiles);
+                        installedFilesUnverified = stats?.PercentOfTracks == null;
+                        if (!installedFilesUnverified)
+                            albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, trackFiles);
                         albumEntity.CustomFormatMet = !(albumEntity.CustomFormatScore < minCfScore);
                     }
-                    else
-                    {
-                        albumEntity.CustomFormatScore = null;
-                        albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, trackFiles);
-                        albumEntity.CustomFormatMet = true;
-                    }
+                    else if (!installedFilesUnverified) albumEntity.HasFile = false;
+                    else albumEntity.CustomFormatScore = null;
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     _logger.LogDebug(ex, "ArrSyncService: failed to get track files for album {Id}", lidarrAlbumId);
                     albumEntity.CustomFormatScore = null;
-                    // API errors → treat quality unmet as false (QualityMet = hasAllTracks)
-                    albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, trackFiles: null);
-                    albumEntity.CustomFormatMet = true;
+                    installedFilesUnverified = true;
                 }
             }
-            else
+
+            if (!installedFilesUnverified && !albumEntity.HasFile)
             {
                 albumEntity.CustomFormatScore = null;
                 albumEntity.QualityMet = CalculateLidarrQualityMet(hasAllTracks, profile, Array.Empty<TrackFile>());
@@ -1033,14 +1309,33 @@ public class ArrSyncService
             }
 
             var isAvailable = CheckAlbumAvailability(albumEntity.ReleaseDate, albumEntity.Title ?? "Unknown", _logger);
-            albumEntity.Reason = DetermineReasonWithAvailability(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, isAvailable, searchConfig);
+            if (installedFilesUnverified) unverifiedInstalledAlbums++;
+            albumEntity.Reason = installedFilesUnverified ? SonarrSearchScope.FileMetadataUnavailable : DetermineReasonWithAvailability(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, isAvailable, searchConfig);
+            var observation = observedProfiles[lidarrAlbumId];
+            var acknowledged = trustedAlbumIdentities && observation.Inherited
+                && receipts?.GetValueOrDefault(albumEntity.ArtistId) is { } receipt
+                && receipt.To == artistProfileId && receipt.To == observation.Profile
+                && profileDict.ContainsKey(observation.Profile)
+                && receipt.Children.Contains((lidarrAlbumId, albumEntity.ForeignAlbumId))
+                && _config.GetLatestComponentRevision(instanceName) == revision;
             var unchanged = previousAlbums.TryGetValue(albumEntity.ForeignAlbumId, out var previous)
-                && previous.Eligibility == (albumEntity.HasFile, albumEntity.Monitored, albumEntity.QualityProfileId, albumEntity.QualityMet, albumEntity.CustomFormatMet, albumEntity.Reason);
+                && (previous.Eligibility.QualityProfileId == observation.Profile
+                    || (acknowledged && previous.ArrId == lidarrAlbumId && previous.ArtistId == albumEntity.ArtistId
+                        && previous.Eligibility.QualityProfileId == receipts![albumEntity.ArtistId].From))
+                && (previous.Eligibility.HasFile, previous.Eligibility.Monitored, previous.Eligibility.QualityMet,
+                    previous.Eligibility.CustomFormatMet, previous.Eligibility.Reason)
+                == (albumEntity.HasFile, albumEntity.Monitored, albumEntity.QualityMet, albumEntity.CustomFormatMet, albumEntity.Reason);
+            // Commit the observed profile together with search flags, not in the earlier insert save.
+            albumEntity.QualityProfileId = observation.Profile;
+            albumEntity.QualityProfileName = profileDict.GetValueOrDefault(observation.Profile)?.Name;
             (albumEntity.Searched, albumEntity.Upgrade) = SyncedSearchFlags(
-                DetermineSearched(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, searchConfig),
+                installedFilesUnverified || DetermineSearched(albumEntity.HasFile, albumEntity.QualityMet, albumEntity.CustomFormatMet, searchConfig),
                 unchanged, previous.Searched, previous.Upgrade);
         }
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+
+        await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledAlbums,
+            !suspectAlbumCatalog && trustedAlbumIdentities, metadataObservedAt, ct);
 
         // When albums API returned empty (delete guarded) but DB still has rows, resolve track FKs from DB.
         foreach (var album in dbAlbums.Values)
@@ -1057,7 +1352,7 @@ public class ArrSyncService
             var tracks = await client.GetTracksAsync(ct: ct, artistId: artist.Id);
             var artistAlbumIds = albumEntityByLidarrId.Values.Where(a => a.ArtistId == artist.Id).Select(a => a.EntryId).ToHashSet();
             if (ShouldSkipDestructiveDelete(tracks.Count, existingTracks.Count(t => artistAlbumIds.Contains(t.AlbumId)), instanceName, $"tracks for artist {artist.Id}"))
-                return;
+                return null;
             if (tracks.Any(t => t.ArtistId > 0 && t.ArtistId != artist.Id))
                 throw new IOException($"Track inventory for artist {artist.Id} contains another artist's tracks.");
             allTracks.AddRange(tracks);
@@ -1069,7 +1364,7 @@ public class ArrSyncService
             || mappableTrackCount != allTracks.Count)
         {
             _logger.LogWarning("[{Instance}] Track sync withheld: inventory is empty or some tracks have no known album; stored tracks preserved", instanceName);
-            return;
+            return null;
         }
 
         var byId = existingTracks.Where(t => t.ArrId > 0).ToDictionary(t => t.ArrId);
@@ -1103,9 +1398,10 @@ public class ArrSyncService
         _logger.LogInformation("[{Instance}] ArrSyncService: Lidarr {Name} synced - Artists: Added: {ArtistsAdded}, Existing checked: {ArtistsUpdated}, Removal candidates: {ArtistsDeleted} | Albums: Added: {AlbumsAdded}, Existing checked: {AlbumsUpdated}, Removal candidates: {AlbumsDeleted} | Tracks Added: {TracksAdded}, Updated: {TracksUpdated}, Deleted: {TracksDeleted}, Unchanged: {TracksUnchanged}",
             instanceName, instanceName, artistsAdded, artistsUpdated, artistsToDelete.Count, albumsAdded, albumsUpdated, albumsToDelete.Count, tracksAdded, tracksUpdated, removedTracks.Count, tracksUnchanged);
         _logger.LogInformation("Finished updating database for Lidarr instance {Name}", instanceName);
+        return mappingValid ? inventory.Profiles : null;
     }
 
-    private async Task SyncLidarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task SyncLidarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)
     {
         var client = new LidarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
 
@@ -1151,21 +1447,22 @@ public class ArrSyncService
         await ScanQueueForBlocklistAsync(
             queueItems.Select(i => (i.Id, i.DownloadId, i.Status, i.TrackedDownloadStatus, i.TrackedDownloadState, i.OutputPath, i.StatusMessages)),
             cfg,
-            (id, token) => client.DeleteFromQueueAsync(id, removeFromClient: false, blocklist: true, ct: token),
-            ct);
+            dueClients, ct);
     }
 
     // ── Readarr ─────────────────────────────────────────────────────────────
 
-    private async Task SyncReadarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task<IReadOnlyList<QualityProfile>?> SyncReadarrAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
     {
         var client = new ReadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
         var searchConfig = cfg.Search;
 
         _logger.LogInformation("Started updating database for {Instance}", instanceName);
 
-        var qualityProfiles = await client.GetQualityProfilesAsync(ct);
-        var profileDict = qualityProfiles.ToDictionary(p => p.Id);
+        var profileObservedAt = DateTime.UtcNow;
+        var inventory = await client.ReadQualityProfileInventoryAsync(ct);
+        var profileDict = inventory.Profiles.ToDictionary(p => p.Id);
+        var mappingValid = await ObserveProfileMappingsAsync(instanceName, cfg, inventory, profileObservedAt, ct);
 
         var authors = await client.GetAuthorsAsync(ct);
 
@@ -1223,12 +1520,17 @@ public class ArrSyncService
             .Where(a => !apiAuthorIds.Contains(a.ArrId))
             .ToList();
         if (authorsToDelete.Count > 0 && !ShouldSkipDestructiveDelete(authors.Count, dbAuthorsList.Count, instanceName, "authors"))
+        {
+            ArchiveOrphanedProfiles(authorsToDelete, instanceName, "readarr");
             _db.Authors.RemoveRange(authorsToDelete);
+        }
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
+        var metadataObservedAt = DateTime.UtcNow;
         var books = await client.GetBooksAsync(ct: ct);
 
+        var fileCountByBook = books.ToDictionary(book => book.Id, book => book.Statistics?.BookFileCount);
         var authorNameById = authors.ToDictionary(a => a.Id, a => a.AuthorName);
 
         var dbBooks = await _db.Books
@@ -1261,8 +1563,11 @@ public class ArrSyncService
                 existing.QualityProfileId = bookProfileId;
                 existing.QualityProfileName = profileDict.GetValueOrDefault(bookProfileId)?.Name;
                 existing.ArrId = book.Id;
-                existing.HasFile = hasFile;
-                existing.BookFileId = hasFile ? Math.Max(existing.BookFileId, 1) : 0;
+                if (book.Statistics?.BookFileCount is not null)
+                {
+                    existing.HasFile = hasFile;
+                    existing.BookFileId = hasFile ? Math.Max(existing.BookFileId, 1) : 0;
+                }
 
                 booksUpdated++;
             }
@@ -1291,32 +1596,37 @@ public class ArrSyncService
         var booksToDelete = dbBooks.Values
             .Where(b => !apiForeignIds.Contains(b.ForeignBookId))
             .ToList();
-        if (booksToDelete.Count > 0 && !ShouldSkipDestructiveDelete(books.Count, dbBooks.Count, instanceName, "books"))
+        var suspectBookCatalog = ShouldSkipDestructiveDelete(books.Count, dbBooks.Count, instanceName, "books");
+        if (booksToDelete.Count > 0 && !suspectBookCatalog)
             _db.Books.RemoveRange(booksToDelete);
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
 
         var allBooks = await _db.Books.Where(b => b.ArrInstance == instanceName).ToListAsync(ct);
 
-        var filesByBookId = new Dictionary<int, List<ReadarrBookFile>>();
+        var filesByBook = new Dictionary<(int AuthorId, int BookId), List<ReadarrBookFile>>();
         var observedAuthors = new HashSet<int>();
-        var authorIdsWithFiles = allBooks
-            .Where(b => b.HasFile && b.ArrAuthorId > 0)
+        var authorsToInspect = allBooks
+            .Where(b => b.ArrAuthorId > 0 && fileCountByBook.TryGetValue(b.ArrId, out var count) && count != 0)
             .Select(b => b.ArrAuthorId)
             .Distinct()
             .ToList();
-        foreach (var authorId in authorIdsWithFiles)
+        foreach (var authorId in authorsToInspect)
         {
             try
             {
                 var files = await client.GetBookFilesByAuthorAsync(authorId, ct);
+                if (files.Any(file => file == null || file.Id <= 0 || file.BookId <= 0
+                    || file.AuthorId > 0 && file.AuthorId != authorId)
+                    || files.Select(file => file.Id).Distinct().Count() != files.Count)
+                    throw new IOException("Readarr returned book files without verified author and book identities.");
                 observedAuthors.Add(authorId);
                 foreach (var file in files)
                 {
-                    if (!filesByBookId.TryGetValue(file.BookId, out var list))
+                    if (!filesByBook.TryGetValue((authorId, file.BookId), out var list))
                     {
                         list = [];
-                        filesByBookId[file.BookId] = list;
+                        filesByBook[(authorId, file.BookId)] = list;
                     }
                     list.Add(file);
                 }
@@ -1327,6 +1637,7 @@ public class ArrSyncService
             }
         }
 
+        var unverifiedInstalledBooks = 0;
         foreach (var bookEntity in allBooks)
         {
             authorProfileById.TryGetValue(bookEntity.ArrAuthorId, out var authorProfileId);
@@ -1335,54 +1646,56 @@ public class ArrSyncService
             bookEntity.MinCustomFormatScore = minCfScore;
             bookEntity.CustomFormatNames = null;
 
-            if (bookEntity.HasFile)
+            var hasBook = fileCountByBook.TryGetValue(bookEntity.ArrId, out var fileCount);
+            filesByBook.TryGetValue((bookEntity.ArrAuthorId, bookEntity.ArrId), out var bookFiles);
+            var hasVerifiedFiles = bookFiles is { Count: > 0 };
+            var authorObserved = observedAuthors.Contains(bookEntity.ArrAuthorId);
+            var installedFilesUnverified = !hasBook
+                || fileCount != 0 && (!authorObserved || fileCount > (bookFiles?.Count ?? 0))
+                || fileCount == 0 && hasVerifiedFiles;
+            if (hasVerifiedFiles) bookEntity.HasFile = true;
+            if (hasVerifiedFiles && !installedFilesUnverified)
             {
-                if (filesByBookId.TryGetValue(bookEntity.ArrId, out var bookFiles) && bookFiles.Count > 0)
-                {
-                    // qBitrr uses the first book file's customFormatScore (not an average).
-                    bookEntity.CustomFormatScore = bookFiles[0].CustomFormatScore;
-                    bookEntity.CustomFormatNames = GetCustomFormatNames([bookFiles[0].CustomFormats]);
-                    bookEntity.BookFileId = bookFiles[0].Id > 0 ? bookFiles[0].Id : Math.Max(bookEntity.BookFileId, 1);
-                    bookEntity.QualityMet = !bookFiles.Any(f => f.QualityCutoffNotMet);
-                    bookEntity.CustomFormatMet = !(bookEntity.CustomFormatScore < minCfScore);
-                }
-                else if (observedAuthors.Contains(bookEntity.ArrAuthorId))
-                {
-                    // Stats claimed files but none were returned — treat as missing (qBitrr parity).
-                    bookEntity.HasFile = false;
-                    bookEntity.BookFileId = 0;
-                    bookEntity.CustomFormatScore = null;
-                    bookEntity.QualityMet = true;
-                    bookEntity.CustomFormatMet = true;
-                }
-                else
-                {
-                    bookEntity.CustomFormatScore = null;
-                    bookEntity.CustomFormatMet = true;
-                }
+                // qBitrr uses the first book file's customFormatScore (not an average).
+                bookEntity.CustomFormatScore = bookFiles![0].CustomFormatScore;
+                bookEntity.CustomFormatNames = GetCustomFormatNames([bookFiles[0].CustomFormats]);
+                bookEntity.BookFileId = bookFiles[0].Id;
+                bookEntity.QualityMet = !bookFiles.Any(f => f.QualityCutoffNotMet);
+                bookEntity.CustomFormatMet = !(bookEntity.CustomFormatScore < minCfScore);
             }
             else
             {
                 bookEntity.CustomFormatScore = null;
-                bookEntity.QualityMet = true;
-                bookEntity.CustomFormatMet = true;
+                if (!installedFilesUnverified)
+                {
+                    bookEntity.HasFile = false;
+                    bookEntity.BookFileId = 0;
+                    bookEntity.QualityMet = true;
+                    bookEntity.CustomFormatMet = true;
+                }
             }
 
             var isAvailable = CheckAlbumAvailability(bookEntity.ReleaseDate, bookEntity.Title ?? "Unknown", _logger);
-            bookEntity.Reason = DetermineReasonWithAvailability(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, isAvailable, searchConfig);
+            if (installedFilesUnverified) unverifiedInstalledBooks++;
+            bookEntity.Reason = installedFilesUnverified ? SonarrSearchScope.FileMetadataUnavailable : DetermineReasonWithAvailability(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, isAvailable, searchConfig);
             var unchanged = previousBooks.TryGetValue(bookEntity.ForeignBookId, out var previous)
                 && previous.Eligibility == (bookEntity.HasFile, bookEntity.Monitored, bookEntity.QualityProfileId, bookEntity.QualityMet, bookEntity.CustomFormatMet, bookEntity.Reason);
             (bookEntity.Searched, bookEntity.Upgrade) = SyncedSearchFlags(
-                DetermineSearched(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, searchConfig),
+                installedFilesUnverified || DetermineSearched(bookEntity.HasFile, bookEntity.QualityMet, bookEntity.CustomFormatMet, searchConfig),
                 unchanged, previous.Searched, previous.Upgrade);
         }
 
         await _db.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+        var trustedBookIdentities = books.All(book => book.Id > 0 && !string.IsNullOrWhiteSpace(book.ForeignBookId))
+            && books.Select(book => book.Id).Distinct().Count() == books.Count && apiForeignIds.Count == books.Count;
+        await ObserveInstalledFileInventoryAsync(instanceName, unverifiedInstalledBooks,
+            !suspectBookCatalog && trustedBookIdentities, metadataObservedAt, ct);
         _logger.LogInformation("[{Instance}] ArrSyncService: Readarr {Name} synced - Authors: Added: {AuthorsAdded}, Existing checked: {AuthorsUpdated}, Removal candidates: {AuthorsDeleted} | Books: Added: {BooksAdded}, Existing checked: {BooksUpdated}, Removal candidates: {BooksDeleted}",
             instanceName, instanceName, authorsAdded, authorsUpdated, authorsToDelete.Count, booksAdded, booksUpdated, booksToDelete.Count);
+        return mappingValid ? inventory.Profiles : null;
     }
 
-    private async Task SyncReadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct)
+    private async Task SyncReadarrQueueAsync(string instanceName, ArrInstanceConfig cfg, CancellationToken ct, IReadOnlySet<string>? dueClients)
     {
         var client = new ReadarrClient(cfg.URI, cfg.APIKey, cfg.SkipTLSVerify);
 
@@ -1426,8 +1739,7 @@ public class ArrSyncService
         await ScanQueueForBlocklistAsync(
             queueItems.Select(i => (i.Id, i.DownloadId, i.Status, i.TrackedDownloadStatus, i.TrackedDownloadState, i.OutputPath, i.StatusMessages)),
             cfg,
-            (id, token) => client.DeleteFromQueueAsync(id, removeFromClient: false, blocklist: true, ct: token),
-            ct);
+            dueClients, ct);
     }
 
     private static void UpdateBookQueueFromReadarrApi(BookQueueModel queue, ReadarrQueueItem item)
@@ -1444,6 +1756,18 @@ public class ArrSyncService
     }
 
     // ── Helper Methods ────────────────────────────────────────────────────────
+
+    private async Task ObserveInstalledFileInventoryAsync(string instance, int unverified, bool complete, DateTime observedAt, CancellationToken ct)
+    {
+        if (_issues == null || !_config.IsOperationCurrent()) return;
+        var issue = new OperationalIssueReport("arr.sync.installed-file-metadata", "system", "Arr installed-file information unavailable",
+            "Arr did not provide consistent file or coverage evidence. Searches for affected items are held.",
+            "Check the Arr installation's file inventory. Torrentarr will recheck automatically.", ArrInstance: instance, Severity: "warning");
+        if (unverified > 0)
+            await _issues.ReportAsync(issue.WithEvidence($"Catalog items awaiting verified inventory: {unverified}."), ct);
+        else if (complete)
+            await _issues.ResolveVerifiedAsync(issue, observedAt, "Current installed-file inventory was verified.", ct);
+    }
 
     private static string DetermineReason(bool hasFile, bool qualityMet, bool customFormatMet, SearchConfig searchConfig)
     {
@@ -1798,6 +2122,45 @@ public class ArrSyncService
         queue.CustomFormatScore = item.CustomFormatScore;
     }
 
+    private void ArchiveOrphanedProfiles<T>(IEnumerable<T> rows, string instance, string type) where T : class
+    {
+        foreach (var row in rows) ArchiveOrphanedProfile(row, instance, type);
+    }
+
+    private void ArchiveOrphanedProfile<T>(T row, string instance, string type) where T : class
+    {
+        var entry = _db.Entry(row);
+        var original = entry.Property<int?>("OriginalProfileId");
+        if (!original.CurrentValue.HasValue) return;
+
+        var current = entry.Property<int?>("CurrentProfileId");
+        var binding = entry.Property<string?>("ProfileRecoveryBinding");
+        var switchedAt = entry.Property<DateTime?>("LastProfileSwitchTime");
+        var arrId = entry.Property<int>("ArrId").CurrentValue;
+        // Archive in the same commit that removes or rebinds the catalog record.
+        var evidence = new
+        {
+            Instance = instance,
+            Type = type,
+            ArrId = arrId,
+            Title = entry.Property<string?>("Title").CurrentValue,
+            CatalogMediaId = row switch { MoviesFilesModel movie => (int?)movie.TmdbId, SeriesFilesModel series => series.TvdbId, _ => null },
+            OriginalProfileId = original.CurrentValue.Value,
+            CurrentProfileId = current.CurrentValue,
+            Binding = binding.CurrentValue,
+            SwitchedAt = switchedAt.CurrentValue
+        };
+        _db.MaintenanceState.Add(new()
+        {
+            Key = MaintenancePersistence.Key(instance, Guid.NewGuid().ToString("N"), "profile-orphan"),
+            Data = Newtonsoft.Json.JsonConvert.SerializeObject(evidence)
+        });
+        original.CurrentValue = current.CurrentValue = null;
+        binding.CurrentValue = null;
+        switchedAt.CurrentValue = null;
+        _logger.LogWarning("Archiving saved temporary profile for replaced or removed {Instance}/{ArrId}; manual reconciliation required", instance, arrId);
+    }
+
     /// <summary>
     /// Refuse delete-all / mass-delete when the Arr API returns an empty catalog but the local DB still has rows.
     /// Prevents wiping SQLite on transient API failures or misconfigured responses.
@@ -1840,92 +2203,33 @@ public class ArrSyncService
     }
 
     /// <summary>
-    /// Scan freshly-synced queue items for entries matching ArrErrorCodesToBlocklist
-    /// (qBitrr: status==completed, trackedDownloadStatus==warning, trackedDownloadState==importPending,
-    /// exact message match) and blocklist+delete them, including listed files.
+    /// Scan freshly-synced queue items against the configured rejection policy.
+    /// The scanner only discovers work; the import service verifies and journals it.
     /// </summary>
     private async Task ScanQueueForBlocklistAsync(
         IEnumerable<(int Id, string? DownloadId, string Status, string? TrackedDownloadStatus, string? TrackedDownloadState, string? OutputPath, List<StatusMessage>? StatusMessages)> items,
-        ArrInstanceConfig cfg,
-        Func<int, CancellationToken, Task<bool>> deleteFromQueue,
-        CancellationToken ct)
+        ArrInstanceConfig cfg, IReadOnlySet<string>? dueClients, CancellationToken ct)
     {
-        using var configuration = _config.BeginOperation();
-        using var processing = ConfigMutationGuard.EnterProcessing();
-        if (cfg.ArrErrorCodesToBlocklist.Count == 0) return;
-
-        var codes = new HashSet<string>(cfg.ArrErrorCodesToBlocklist);
-
-        foreach (var (id, downloadId, status, trackedStatus, state, outputPath, messages) in items)
+        if (_imports is not ArrImportService imports || _deletion == null
+            || cfg.ArrErrorCodesToBlocklist.Count == 0 || cfg.Torrent.RescueBlockedImports) return;
+        var seen = new HashSet<(string Client, string Hash)>();
+        foreach (var (id, hash, status, trackedStatus, state, _, messages) in items)
         {
-            if (!string.Equals(status, "completed", StringComparison.OrdinalIgnoreCase)) continue;
-            if (!string.Equals(trackedStatus, "warning", StringComparison.OrdinalIgnoreCase)) continue;
-            if (!string.Equals(state, "importPending", StringComparison.OrdinalIgnoreCase)) continue;
-
-            var matched = false;
-            if (messages != null)
+            if (!_config.IsOperationCurrent()) return;
+            if (string.IsNullOrWhiteSpace(hash) || !ArrImportService.IsFailedImportWarning(cfg.Type, status, trackedStatus, state)
+                || !ArrImportService.MatchesQueueRejection(cfg, messages)) continue;
+            try
             {
-                foreach (var msg in messages)
-                {
-                    foreach (var line in msg.Messages ?? Enumerable.Empty<string>())
-                    {
-                        if (!codes.Contains(line))
-                            continue;
-                        matched = true;
-                    }
-                }
+                var torrent = await imports.ResolveErrorBlocklistTorrentAsync(cfg, id, hash,
+                    values => ArrImportService.MatchesQueueRejection(cfg, values), ct);
+                if (torrent == null || dueClients != null && !dueClients.Contains(torrent.ClientInstanceId)
+                    || !seen.Add((torrent.ClientInstanceId.ToUpperInvariant(), torrent.Hash.ToUpperInvariant()))) continue;
+                await imports.HandleConfiguredQueueRejectionAsync(cfg, id, torrent, _deletion, ct);
             }
-
-            if (!matched) continue;
-
-            if (_torrents == null || _deletion == null || string.IsNullOrWhiteSpace(downloadId)) continue;
-            var matches = new List<(string Instance, Torrentarr.Core.Models.TorrentInfo Torrent)>();
-            var complete = true;
-            foreach (var (instance, settings) in _config.GetAllTorrentClients())
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                if (settings.Disabled) { complete = false; break; }
-                var torrentClient = _torrents.GetClient(instance);
-                if (torrentClient == null) { complete = false; break; }
-                try
-                {
-                    foreach (var torrent in await torrentClient.GetTorrentsAsync(cancellationToken: ct))
-                    {
-                        torrent.ClientInstanceId = instance;
-                        if (torrent.Hash.Equals(downloadId, StringComparison.OrdinalIgnoreCase)
-                            && CategoryOwnershipHelper.ArrOwnsTorrent(_config, cfg, torrent)) matches.Add((instance, torrent));
-                    }
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                { _logger.LogWarning(ex, "Cannot verify Arr cleanup ownership for {Hash}", downloadId); complete = false; break; }
+                _logger.LogInformation("Arr cleanup held for {Hash}: {Reason}", hash, DiagnosticText.Error(ex));
             }
-            if (!complete || matches.Count != 1)
-            {
-                _logger.LogInformation("Arr cleanup blocked for {Hash}: owning client is unknown or ambiguous", downloadId);
-                continue;
-            }
-            if (_imports != null)
-            {
-                var rescue = await _imports.TryRescueImportAsync(matches[0].Torrent, cfg.Category, ct);
-                if (rescue is ImportRescueOutcome.Pending or ImportRescueOutcome.Confirmed) continue;
-            }
-            else if (cfg.Torrent.RescueBlockedImports) continue;
-            if (FailedTorrentRouting.Enabled(cfg))
-            {
-                if (_imports != null)
-                    await _imports.ParkFailedTorrentAsync(matches[0].Torrent, cfg.Category, blocklist: true, replace: cfg.ReSearch, ct);
-                continue;
-            }
-            var removal = await _deletion.RemoveTorrentAsync(matches[0].Instance, downloadId, true, ct);
-            if (!removal.Success)
-            {
-                _logger.LogInformation("Arr cleanup blocked for {Hash}: {Reason}", downloadId, removal.Error);
-                continue;
-            }
-            _logger.LogWarning(
-                "ArrErrorCodesToBlocklist: blocklisting queue item {Id} (hash: {DownloadId})",
-                id, downloadId);
-
-            await deleteFromQueue(id, ct);
         }
     }
 

@@ -209,7 +209,7 @@ public class ArrOpenRedirectEndpointTests : IClassFixture<ArrCatalogWebApplicati
 
     private static void ClearSonarrPosterCache()
     {
-        var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("sonarr:sonarr:1"))).ToLowerInvariant();
+        var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("v2:sonarr:http://sonarr-poster:8989:201:0:Show"))).ToLowerInvariant();
         var path = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "cache", "thumbnails", key[..40] + ".bin");
         File.Delete(path);
         File.Delete(path + ".etag");

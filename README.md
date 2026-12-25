@@ -66,7 +66,7 @@ cd Torrentarr
 # or: build.bat  # Windows
 # Or manually: cd webui && npm run build && cd .. && dotnet restore && dotnet build
 
-# Run (creates ~/config/config.toml on first run)
+# Run (creates .config/config.toml in the working directory on first run)
 dotnet run --project src/Torrentarr.Host/Torrentarr.Host.csproj
 ```
 
@@ -91,7 +91,7 @@ Access the WebUI at `http://<host>:6969/ui` after startup.
 
 ## Essential Configuration
 
-1. **Configure qBittorrent** in `~/config/config.toml`:
+1. **Configure qBittorrent** in the resolved configuration file (`.config/config.toml` by default for native first run; `/config/config.toml` in Docker):
    ```toml
    [qBit]
    Host = "localhost"
@@ -120,13 +120,13 @@ Access the WebUI at `http://<host>:6969/ui` after startup.
 Manage torrents across multiple qBittorrent instances:
 
 ```toml
-[qBit]  # Default instance (required)
+[qBit]  # Example client instance (all clients are peers)
 Host = "localhost"
 Port = 8080
 UserName = "admin"
 Password = "password"
 
-[qBit-seedbox]  # Additional instance (optional)
+[qBit-seedbox]  # Another client instance
 Host = "192.168.1.100"
 Port = 8080
 UserName = "admin"
@@ -185,7 +185,6 @@ npm run build   # Production bundle
 ## Issues & Support
 
 - **Report Bugs:** [GitHub Issues](https://github.com/Feramance/Torrentarr/issues)
-- **Discussions:** [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions)
 
 ## Contributing
 

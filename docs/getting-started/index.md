@@ -609,7 +609,6 @@ If no file exists yet, a new default is written to the first path in this list (
 
 ### Community
 
-- **GitHub Discussions** - [Ask questions, share setups](https://github.com/Feramance/Torrentarr/discussions)
 - **GitHub Issues** - [Report bugs, request features](https://github.com/Feramance/Torrentarr/issues)
 - **Discord** - Real-time community support
 

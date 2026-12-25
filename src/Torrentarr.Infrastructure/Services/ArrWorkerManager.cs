@@ -260,7 +260,7 @@ public class ArrWorkerManager : BackgroundService
         _ = ProbeArrVersionAsync(instanceName, arrCfg, ct);
 
         // §1.2: ForceResetTempProfiles — restore any profiles switched in a previous session
-        if (arrCfg.Search.UseTempForMissing && arrCfg.Search.ForceResetTempProfiles)
+        if (!arrCfg.Search.UseTempForMissing || arrCfg.Search.ForceResetTempProfiles)
         {
             try
             {
@@ -411,6 +411,8 @@ public class ArrWorkerManager : BackgroundService
         {
             while (!ct.IsCancellationRequested)
             {
+                if (_yearCursor.ObserveScope(instanceName, arrCfg))
+                    _loopCompleted[instanceName] = false;
                 using var history = WorkerHistory.Begin(_scopeFactory, _logger, instanceName, "search", arrCfg);
 
                 try
@@ -696,13 +698,16 @@ public class ArrWorkerManager : BackgroundService
         {
             using var processing = ConfigMutationGuard.EnterProcessing();
             _logger.LogInformation("Starting torrent monitoring for {Instance}", instanceName);
+            using (var queueScope = _scopeFactory.CreateScope())
+                if (queueScope.ServiceProvider.GetService<ArrSyncService>() is { } sync)
+                    await sync.SyncQueueForTorrentCycleAsync(instanceName, clientIds, ct);
             using var scope = _scopeFactory.CreateScope();
             var processor = scope.ServiceProvider.GetRequiredService<ITorrentProcessor>();
             await processor.ProcessTorrentsAsync(arrCfg.Category, clientIds, ct);
             await UpdateTorrentCountsAsync(instanceName, arrCfg, clientIds, ct);
 
             var pathTracker = scope.ServiceProvider.GetRequiredService<IImportPathTracker>();
-            ClientDownloadPaths.Clean(_config, pathTracker);
+            ClientDownloadPaths.PruneCache(_config, pathTracker);
         }
         catch (ConfigurationBusyException)
         {
@@ -822,7 +827,7 @@ public class ArrWorkerManager : BackgroundService
             // §1.2: Restore quality profiles that have timed out before starting the search cycle.
             // qBitrr still restores on timeout when KeepTempProfile is true (KeepTemp only skips
             // immediate restore after a successful search).
-            if (arrCfg.Search.UseTempForMissing && arrCfg.Search.TempProfileResetTimeoutMinutes > 0)
+            if (!arrCfg.Search.UseTempForMissing || arrCfg.Search.TempProfileResetTimeoutMinutes > 0)
             {
                 try
                 {

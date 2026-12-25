@@ -20,6 +20,10 @@ public class TorrentInfo
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public long ObservedAtUnixSeconds { get; set; }
 
+    // Assigned by the registered client adapter, never accepted from client JSON.
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public string? EndpointBinding { get; set; }
+
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public string? ObservedRetirementState { get; set; }
 
@@ -39,7 +43,11 @@ public class TorrentInfo
     public string State { get; set; } = "";
 
     [JsonProperty("category")]
-    public string Category { get; set; } = "";
+    public string Category { get => _category ?? ""; set => _category = value; }
+    private string? _category;
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public bool HasObservedCategory => _category != null;
 
     [JsonProperty("ratio")]
     public double Ratio { get; set; }
@@ -66,10 +74,17 @@ public class TorrentInfo
     public long? ObservedUploaded { get; private set; }
 
     [JsonProperty("downloaded")]
-    public long Downloaded { get; set; }
+    public long Downloaded { get => ObservedDownloaded ?? 0; set => ObservedDownloaded = value; }
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public long? ObservedDownloaded { get; private set; }
 
     [JsonProperty("tags")]
-    public string Tags { get; set; } = "";
+    public string Tags { get => _tags ?? ""; set => _tags = value; }
+    private string? _tags;
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public bool HasObservedTags => _tags != null;
 
     [JsonProperty("priority")]
     public int Priority { get; set; }
@@ -92,8 +107,12 @@ public class TorrentInfo
     [JsonProperty("content_path")]
     public string ContentPath { get; set; } = "";
 
-    [JsonProperty("amount_left")]
-    public long AmountLeft { get; set; }
+    [JsonProperty("amount_left", NullValueHandling = NullValueHandling.Ignore)]
+    public long AmountLeft { get => ObservedAmountLeft ?? 0; set => ObservedAmountLeft = value; }
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public long? ObservedAmountLeft { get; private set; }
+    public bool ShouldSerializeAmountLeft() => ObservedAmountLeft.HasValue;
 
     [JsonProperty("availability", NullValueHandling = NullValueHandling.Ignore)]
     public double Availability { get => ReportedAvailability ?? 0; set => ReportedAvailability = value; }
@@ -111,7 +130,11 @@ public class TorrentInfo
     public bool? AutoManaged { get; set; }
 
     [JsonProperty("super_seeding")]
-    public bool SuperSeeding { get; set; }
+    public bool SuperSeeding { get => _superSeeding ?? false; set => _superSeeding = value; }
+    private bool? _superSeeding;
+
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public bool HasObservedSuperSeeding => _superSeeding.HasValue;
 
     [JsonProperty("private")]
     public bool? IsPrivate { get; set; }
@@ -127,8 +150,11 @@ public class TorrentInfo
 
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
     public long? ReportedDownloadSpeed { get; private set; }
-    [JsonProperty("upspeed")]
-    public long UploadSpeed { get; set; }
+    [JsonProperty("upspeed", NullValueHandling = NullValueHandling.Ignore)]
+    public long UploadSpeed { get => ReportedUploadSpeed ?? 0; set => ReportedUploadSpeed = value; }
+    public bool ShouldSerializeUploadSpeed() => ReportedUploadSpeed.HasValue;
+    [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+    public long? ReportedUploadSpeed { get; private set; }
     [JsonProperty("num_seeds")]
     public int NumSeeds { get => ObservedConnectedSeeds ?? 0; set => ObservedConnectedSeeds = value; }
     public bool ShouldSerializeNumSeeds() => ObservedConnectedSeeds.HasValue;

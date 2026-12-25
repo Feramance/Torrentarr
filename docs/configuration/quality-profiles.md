@@ -1,5 +1,7 @@
 ﻿# Quality Profiles
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 Quality profiles in Radarr, Sonarr, and Lidarr control which media qualities are acceptable and when to upgrade. Torrentarr's temporary quality profile feature allows dynamic profile switching for hard-to-find content.
 
 ---
@@ -220,6 +222,7 @@ Temporary profiles are configured in `[<Arr>-<Name>.Search]`:
 ```toml
 [Lidarr-Music.Search]
 # Enable temporary profile switching
+
 UseTempForMissing = true
 
 # Don't keep temp profile after download
@@ -251,6 +254,14 @@ UseTempForMissing = true
 
 Enable temporary quality profile switching for missing media.
 
+Turning this off stops new temporary switches. At the next profile maintenance check, Torrentarr still attempts to restore recorded changes, even when the timeout is disabled. Restoration requires the same configured Arr endpoint and media identity, and will not overwrite a different profile selected outside Torrentarr. Older records without this identity are not restored on sight. When a missing-media search needs a temporary profile, Torrentarr can establish a new recovery record from the current Arr profile and configured mapping. If the main profile is active, it uses the configured temporary target; if the temporary profile is already active, it adopts the record only when the saved profile pair exactly matches a single, unambiguous current mapping. Changed endpoints, media identities or unrelated profiles remain protected from automatic restoration.
+
+If a verified catalog sync removes an item or detects a replacement Radarr or Sonarr record while profile recovery is still pending, Torrentarr archives the old recovery record. A replacement does not inherit the previous profile settings. The archive is not used to write to Arr. To inspect these records, open a **backup copy** of `torrentarr.db` and run the following read-only query. Verify the original endpoint and media in Arr before reconciling a profile by hand:
+
+```sql
+SELECT Data FROM torrentarr_maintenance_state WHERE Key GLOB '*|profile-orphan';
+```
+
 **When enabled:**
 
 1. Torrentarr detects missing album/movie/episode
@@ -261,6 +272,8 @@ Enable temporary quality profile switching for missing media.
 6. After import, Torrentarr switches back to main profile
 
 **Requirement:** Must configure `QualityProfileMappings`.
+
+Torrentarr checks the configured main and temporary names against the verified Arr profile inventory during catalog refresh. Missing names appear as a configuration error on the Issues page, rather than looking like an unavailable Arr service. After you correct the mapping, Torrentarr retries the affected eligible missing items and pending restorations automatically. It uses the new configured profile, retains recovery evidence until Arr confirms the change, and will not overwrite an unrelated or ambiguous profile.
 
 **Recommendation:** Great for Lidarr (rare music), less needed for Radarr/Sonarr (better availability).
 
@@ -732,7 +745,7 @@ TempProfileResetTimeoutMinutes = 525600  # 1 year
 Check logs for profile switching:
 
 ```bash
-tail -f ~/logs/Lidarr-Music.log | grep -i "profile"
+tail -f "$LOG_DIR"/worker-Lidarr-Music-$(date +%Y%m%d)*.log | grep -i "profile"
 ```
 
 **Example log output:**
@@ -793,7 +806,7 @@ curl -H "X-Api-Key: your-key" http://localhost:8686/api/v1/qualityprofile
 
 4. **Review logs:**
    ```bash
-   grep -i "profile\|switch" ~/logs/Lidarr-Music.log
+   grep -i "profile\|switch" "$LOG_DIR"/worker-Lidarr-Music-$(date +%Y%m%d)*.log
    ```
 
 ---

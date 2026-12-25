@@ -61,10 +61,14 @@ internal static class SqliteWriteRetry
                         operation, instance, client, Environment.ProcessId, failure.SqliteErrorCode, failure.SqliteExtendedErrorCode);
                     throw;
                 }
-                logger?.LogDebug("SQLite write finished: operation={Operation}, instance={Instance}, client={Client}, pid={ProcessId}, attempts={Attempts}, elapsedMs={ElapsedMs:F0}",
-                    operation, instance, client, Environment.ProcessId, attempts, started.Elapsed.TotalMilliseconds);
-                if (completedWrite?.Invoke(result) != false)
-                    await ReportAsync(issues, operation, instance, client, null, ct);
+                var completed = completedWrite?.Invoke(result) != false;
+                if (busy != null && completed)
+                    logger?.LogInformation("SQLite write recovered after contention: operation={Operation}, instance={Instance}, client={Client}, pid={ProcessId}, attempts={Attempts}, sqlite={Code}/{ExtendedCode}, elapsedMs={ElapsedMs:F0}",
+                        operation, instance, client, Environment.ProcessId, attempts, busy.SqliteErrorCode, busy.SqliteExtendedErrorCode, started.Elapsed.TotalMilliseconds);
+                else
+                    logger?.LogDebug("SQLite write finished: operation={Operation}, instance={Instance}, client={Client}, pid={ProcessId}, attempts={Attempts}, elapsedMs={ElapsedMs:F0}",
+                        operation, instance, client, Environment.ProcessId, attempts, started.Elapsed.TotalMilliseconds);
+                if (completed) await ReportAsync(issues, operation, instance, client, null, ct);
                 return result;
             }
         }

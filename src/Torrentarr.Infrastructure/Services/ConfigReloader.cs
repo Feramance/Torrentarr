@@ -19,6 +19,7 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
     private readonly ConcurrentDictionary<string, ConfigurationComponentStatus> _components = new();
     private readonly FileSystemWatcher? _watcher;
     private TaskCompletionSource _changed = NewSignal();
+    private readonly SemaphoreSlim _fileChanged = new(0, 1);
     private Dictionary<string, string> _renames = new(StringComparer.OrdinalIgnoreCase);
     private List<ConfigurationRename> _renameHistory = [];
     public string ResolveInstanceName(string name, long startingRevision = 0)
@@ -34,6 +35,7 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
     private DateTime _lastChange;
     private bool _watching;
     private long _revision;
+    private Dictionary<string, ConfigurationComponentRevision>? _componentRevisions;
     public event EventHandler<ConfigReloadedEventArgs>? ConfigReloaded;
     public event Func<TorrentarrConfig, string?>? ValidateCandidate;
     public string ConfigPath => _loader.ConfigPath;
@@ -59,17 +61,33 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
         }
     }
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private void OnChanged(object sender, FileSystemEventArgs args) => _lastChange = DateTime.UtcNow;
+    private void OnChanged(object sender, FileSystemEventArgs args)
+    {
+        _lastChange = DateTime.UtcNow;
+        // Worker snapshots are atomic replacements, so no debounce is necessary.
+        if (_worker)
+            try { _fileChanged.Release(); } catch (SemaphoreFullException) { }
+    }
     public void StartWatching() { _watching = true; if (_watcher != null) _watcher.EnableRaisingEvents = true; }
     public void StopWatching() { _watching = false; if (_watcher != null) _watcher.EnableRaisingEvents = false; }
 
     public ConfigurationApplicationStatus GetStatus()
     {
-        var components = _components.ToDictionary(p => p.Key, p => p.Value);
-        var state = _error != null || components.Values.Any(c => c.Error != null) ? "error"
-            : components.Values.Any(c => c.AppliedRevision < Revision) ? "pending" : "applied";
-        return new(Revision, state, components, _error);
+        lock (_gate)
+        {
+            var revision = Revision;
+            var components = _components.ToDictionary(p => p.Key, p => p.Value);
+            // Processing completion and connectivity are operational diagnostics, not configuration
+            // publication or worker delivery. Keep them in Components for troubleshooting.
+            var delivery = components.Where(c => IsDeliveryComponent(c.Key)).Select(c => c.Value).ToArray();
+            var state = _error != null || delivery.Any(c => c.Error != null) ? "error"
+                : delivery.Any(c => c.AppliedRevision < revision) ? "pending" : "applied";
+            return new(revision, state, components, _error);
+        }
     }
+    private static bool IsDeliveryComponent(string name) => name is not
+        ("runtime" or "torrent-policy" or "torrent-protection" or "storage-cleanup" or "auto-update");
+
     public void Acknowledge(string component, long revision, string? error = null)
     {
         lock (_gate)
@@ -92,6 +110,8 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
     {
         var result = ConfigValidationHelper.ValidateAll(candidate);
         if (!result.Ok) return result;
+        using var operation = _config.BeginOperation();
+        if (RemovalPolicyValidation.NewError(_config, candidate) is { } removalError) return (false, removalError);
         foreach (var validate in ValidateCandidate?.GetInvocationList().Cast<Func<TorrentarrConfig, string?>>() ?? [])
             if (validate(candidate) is { } error) return (false, error);
         return (true, null);
@@ -124,7 +144,8 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
                     var history = new List<ConfigurationRename>(_renameHistory);
                     if (renames != null)
                         history.AddRange(renames.Select(r => new ConfigurationRename(revision, r.Key, r.Value)));
-                    var snapshot = new ConfigurationSnapshot(revision, candidate, names, history);
+                    var components = ConfigurationDependencies.Calculate(json, revision, _componentRevisions);
+                    var snapshot = new ConfigurationSnapshot(revision, candidate, names, history, components);
                     if (!_worker)
                     {
                         // This transport contains credentials, just like config.toml.
@@ -145,12 +166,16 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
     {
         Volatile.Write(ref _renameHistory, snapshot.RenameHistory ?? []);
         Volatile.Write(ref _renames, snapshot.Renames ?? new(StringComparer.OrdinalIgnoreCase));
-        _config.Apply(snapshot.Config, snapshot.Revision);
+        _config.BindPublicationPath(ConfigPath);
+        _componentRevisions = snapshot.Components;
+        _config.Apply(snapshot.Config, snapshot.Revision, snapshot.Components);
         Interlocked.Exchange(ref _revision, snapshot.Revision);
         _effectiveDigest = json;
         if (!_worker)
         {
-            foreach (var key in _components.Keys.Where(k => k.StartsWith("worker:") && !snapshot.Config.ArrInstances.ContainsKey(k[7..])))
+            foreach (var key in _components.Keys.Where(k => k.StartsWith("worker:") &&
+                (!snapshot.Config.ArrInstances.TryGetValue(k[7..], out var instance) || !instance.Managed ||
+                 string.IsNullOrWhiteSpace(instance.URI) || instance.URI == "CHANGE_ME")))
                 _components.TryRemove(key, out _);
             foreach (var (name, instance) in snapshot.Config.ArrInstances)
                 if (_trackWorkers && instance.Managed && !string.IsNullOrWhiteSpace(instance.URI) && instance.URI != "CHANGE_ME")
@@ -178,6 +203,7 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
                             ?? throw new InvalidDataException();
                         if (snapshot.Revision > Revision)
                             Publish(snapshot, JsonConvert.SerializeObject(snapshot.Config));
+                        else _error = null;
                         return true;
                     }
                     // Do not rewrite a user's partially saved file with migration defaults.
@@ -208,7 +234,7 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
             while (!stoppingToken.IsCancellationRequested)
             {
                 var path = _worker ? SnapshotPath : ConfigPath;
-                if (DateTime.UtcNow - _lastChange >= TimeSpan.FromSeconds(1))
+                if (_worker || DateTime.UtcNow - _lastChange >= TimeSpan.FromSeconds(1))
                 {
                     try
                     {
@@ -217,7 +243,8 @@ public sealed class ConfigReloader : BackgroundService, IConfigReloader
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Fail(ex); }
                 }
-                await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
+                if (_worker) await _fileChanged.WaitAsync(TimeSpan.FromSeconds(1), stoppingToken);
+                else await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }

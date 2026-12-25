@@ -24,6 +24,7 @@ var statusPath = args.Contains("--status-path") && args.Length > Array.IndexOf(a
 var parentPid = args.Contains("--parent-pid") && args.Length > Array.IndexOf(args, "--parent-pid") + 1
     && int.TryParse(args[Array.IndexOf(args, "--parent-pid") + 1], out var parsedParentPid) ? parsedParentPid : 0;
 var runtimeMetrics = new WorkerRuntimeMetrics();
+using var heartbeatChanged = new SemaphoreSlim(0, 1);
 
 // Data directory: aligned with resolved config path (see ConfigurationLoader.GetDataDirectoryPath)
 var basePath = ConfigurationLoader.GetDataDirectoryPath();
@@ -39,6 +40,7 @@ Directory.CreateDirectory(logsPath);
 var levelSwitch = new LoggingLevelSwitch(LogEventLevel.Information);
 
 // Configure Serilog - write to .config/logs/ with process metadata enrichment
+var fileSink = new ServiceLogSink(logsPath, "Worker", waitForConfiguration: true);
 Log.Logger = new LoggerConfiguration()
     .MinimumLevel.ControlledBy(levelSwitch)
     .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
@@ -47,7 +49,7 @@ Log.Logger = new LoggerConfiguration()
     .Enrich.WithProperty("ProcessInstance", instanceName)
     .Enrich.WithProperty("ProcessId", Environment.ProcessId)
     .Enrich.WithProperty("MachineName", Environment.MachineName)
-    .WriteTo.Sink(new ServiceLogSink(logsPath, "Worker"))
+    .WriteTo.Sink(fileSink)
     .WriteTo.Console(new ServiceLogFormatter(colour: true))
     .CreateLogger();
 
@@ -107,7 +109,7 @@ try
                     {
                         Log.Warning(ex, "Unable to write worker status for {Instance}", instanceName);
                     }
-                    await Task.Delay(TimeSpan.FromSeconds(5), monitorCts.Token);
+                    await heartbeatChanged.WaitAsync(TimeSpan.FromSeconds(5), monitorCts.Token);
                 }
             }
             catch (OperationCanceledException) when (monitorCts.IsCancellationRequested) { }
@@ -138,6 +140,8 @@ try
                 await Task.Delay(250, monitorCts.Token);
             }
         }
+        fileSink.AttachConfiguration(config);
+        runtimeMetrics.HistorySource = name => config.ArrInstances.GetValueOrDefault(name);
         levelSwitch.MinimumLevel = LiveConfigurationRuntime.ParseLevel(config.Settings.ConsoleLevel);
         Log.Information("Configuration loaded successfully");
     }
@@ -193,6 +197,8 @@ try
     builder.Services.AddScoped<ITorrentProcessor, TorrentProcessor>();
     builder.Services.AddScoped<ArrSyncService>();
     builder.Services.AddSingleton<SearchSubmissionTiming>();
+    builder.Services.AddSingleton<LidarrProfileTransitions>();
+    builder.Services.AddSingleton<SonarrSearchHolds.ReleaseRetries>();
     builder.Services.AddScoped<ISearchExecutor, SearchExecutor>();
     builder.Services.AddScoped<QualityProfileSwitcherService>();
     builder.Services.AddScoped<IArrMediaService, ArrMediaService>();
@@ -211,13 +217,19 @@ try
     builder.Services.AddHostedService<ArrWorkerService>();
 
     using var host = builder.Build();
+    TorrentCommandProcessOwner.Start(basePath, Environment.GetEnvironmentVariable(WorkerHeartbeat.LaunchOwnerVariable));
     runtimeMetrics.PendingIssues = () => host.Services.GetRequiredService<IOperationalIssueReporter>().Pending;
 
     await ArrWorkerService.LoadSearchActivityAsync(host.Services, instanceName, runtimeMetrics, Log.Logger, monitorCts.Token);
     var liveConfig = host.Services.GetRequiredService<IConfigReloader>();
     liveConfig.ConfigReloaded += (_, args) =>
     {
-        if (args.Success) levelSwitch.MinimumLevel = LiveConfigurationRuntime.ParseLevel(config.Settings.ConsoleLevel);
+        if (args.Success)
+        {
+            levelSwitch.MinimumLevel = LiveConfigurationRuntime.ParseLevel(config.GetLatestConsoleLevel());
+            Interlocked.Exchange(ref runtimeMetrics.LoadedConfigRevision, args.Revision);
+            try { heartbeatChanged.Release(); } catch (SemaphoreFullException) { }
+        }
     };
     var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
     using var stoppingRegistration = lifetime.ApplicationStopping.Register(monitorCts.Cancel);
@@ -234,6 +246,11 @@ try
                 {
                     lifetime.StopApplication();
                     break;
+                }
+                if (command.Equals("config-reload", StringComparison.OrdinalIgnoreCase))
+                {
+                    liveConfig.ReloadConfig();
+                    continue;
                 }
                 if (command.StartsWith("reconnect:", StringComparison.OrdinalIgnoreCase))
                 {
@@ -374,7 +391,8 @@ class ArrWorkerService : BackgroundService
         initialization.CancelAfter(WorkerLoopProgress.CycleTimeout);
         try
         {
-            await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), initialization.Token);
+            if (!_instanceConfig.SearchOnly)
+                await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), initialization.Token);
             await InitializeAsync(initialization.Token);
             _initialized = true;
         }
@@ -446,7 +464,7 @@ class ArrWorkerService : BackgroundService
         var scannedConnectionRevision = _qbitManager.ConnectionRevision;
         while (!cancellationToken.IsCancellationRequested)
         {
-            using var configuration = _config.BeginOperation();
+            using var configuration = _config.BeginOperation(_context.InstanceName);
             using var identity = _context.BeginOperation();
             _runtimeMetrics.InstanceName = _context.InstanceName;
             using var history = WorkerHistory.Begin(_serviceProvider.GetRequiredService<IServiceScopeFactory>(), _logger,
@@ -468,12 +486,11 @@ class ArrWorkerService : BackgroundService
             var outcome = "cancelled";
             var connectionRevision = _qbitManager.ConnectionRevision;
             _logger.LogInformation("Torrent cycle started for {Instance}; configurationRevision={Revision}", _context.InstanceName, _config.Revision);
-            using var cycle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            cycle.CancelAfter(WorkerLoopProgress.CycleTimeout);
+            using var cycle = _config.BeginCycle(cancellationToken, WorkerLoopProgress.CycleTimeout);
             _runtimeMetrics.Torrent = new("Running", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Torrent.LastSuccess);
             try
             {
-                if (!await _connectivityService.IsConnectedAsync(cycle.Token))
+                if (!_instanceConfig.SearchOnly && !await _connectivityService.IsConnectedAsync(cycle.Token))
                 {
                     outcome = "waiting for connectivity";
                     await SleepLoopAsync("Torrent", "Waiting for connectivity", TimeSpan.FromSeconds(_config.Settings.NoInternetSleepTimer), cancellationToken);
@@ -481,10 +498,24 @@ class ArrWorkerService : BackgroundService
                 }
                 using var processing = ConfigMutationGuard.EnterProcessing();
                 RequireCurrentConfiguration();
+                cycle.Token.ThrowIfCancellationRequested();
                 Interlocked.Exchange(ref _runtimeMetrics.TorrentRevision, _config.Revision);
+                if (_instanceConfig.SearchOnly)
+                {
+                    // RSS sync and refresh-download commands use the configured Arr only.
+                    await RunPeriodicCommandsAsync(cycle.Token);
+                    // Reporter admission is best-effort; retry this exact idempotent retirement each cycle.
+                    await ObserveLoopAsync("torrent", true, cycle.Token, resolution: "Torrent processing disabled by search-only mode");
+                    processing.Dispose();
+                    _consecutiveErrors = 0;
+                    outcome = "search only";
+                    scans.Reset();
+                    await SleepLoopAsync("Torrent", "Search only", PeriodicCommandDelay(scans.Delay), cancellationToken);
+                    continue;
+                }
                 await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), cycle.Token);
                 connectionRevision = _qbitManager.ConnectionRevision;
-                if (!_initialized || _initializedRevision != _config.Revision)
+                if (!_initialized || _initializedRevision != _config.GetComponentRevision(_context.InstanceName))
                 {
                     _qbitSetupComplete = false;
                     _serviceProvider.GetRequiredService<ITorrentCacheService>().Clear();
@@ -493,7 +524,7 @@ class ArrWorkerService : BackgroundService
                     if (!_initialized) await InitializeAsync(cycle.Token);
                     else _qbitSetupComplete = await EnsureQBitSetupAsync(cycle.Token);
                     _initialized = true;
-                    _initializedRevision = _config.Revision;
+                    _initializedRevision = _config.GetComponentRevision(_context.InstanceName);
                 }
                 else if (!_qbitSetupComplete)
                 {
@@ -509,7 +540,7 @@ class ArrWorkerService : BackgroundService
                 }
                 if (connectionRevision != scannedConnectionRevision) scans.Reset();
                 scannedConnectionRevision = connectionRevision;
-                due = scans.TakeDue(intervals, _config.Revision);
+                due = scans.TakeDue(intervals, _config.GetComponentRevision(_context.InstanceName));
                 if (due.Count > 0) await ProcessTorrentsAsync(cycle.Token, due);
                 else await RunPeriodicCommandsAsync(cycle.Token);
                 _consecutiveErrors = 0;
@@ -521,6 +552,11 @@ class ArrWorkerService : BackgroundService
                 outcome = due.Count > 0 ? "success" : "idle";
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
+            catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested)
+            {
+                outcome = "configuration changed";
+                continue;
+            }
             catch (TorrentProcessingUnavailableException ex)
             {
                 outcome = "waiting for torrent client";
@@ -559,7 +595,7 @@ class ArrWorkerService : BackgroundService
     {
         while (!cancellationToken.IsCancellationRequested)
         {
-            using var configuration = _config.BeginOperation();
+            using var configuration = _config.BeginOperation(_context.InstanceName);
             using var identity = _context.BeginOperation();
             _runtimeMetrics.InstanceName = _context.InstanceName;
             using var history = WorkerHistory.Begin(_serviceProvider.GetRequiredService<IServiceScopeFactory>(), _logger,
@@ -578,18 +614,18 @@ class ArrWorkerService : BackgroundService
             var cycleStart = System.Diagnostics.Stopwatch.GetTimestamp();
             var outcome = "cancelled";
             _logger.LogInformation("Search cycle started for {Instance}; configurationRevision={Revision}", _context.InstanceName, _config.Revision);
-            using var cycle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            cycle.CancelAfter(WorkerLoopProgress.CycleTimeout);
+            using var cycle = _config.BeginCycle(cancellationToken, WorkerLoopProgress.CycleTimeout);
             _runtimeMetrics.Search = new("Running", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Search.LastSuccess);
             try
             {
-                if (!_initialized)
+                if (!_instanceConfig.SearchOnly && !_initialized)
                 {
                     outcome = "initializing";
                     await SleepLoopAsync("Search", "Initializing", TimeSpan.FromSeconds(2), cancellationToken);
                     continue;
                 }
-                if (!await _connectivityService.IsConnectedAsync(cycle.Token))
+                // The local Arr and per-operation capacity checks decide search-only work.
+                if (!_instanceConfig.SearchOnly && !await _connectivityService.IsConnectedAsync(cycle.Token))
                 {
                     outcome = "waiting for connectivity";
                     await SleepLoopAsync("Search", "Waiting for connectivity", TimeSpan.FromSeconds(_config.Settings.NoInternetSleepTimer), cancellationToken);
@@ -604,6 +640,7 @@ class ArrWorkerService : BackgroundService
                 }
                 using var processing = ConfigMutationGuard.EnterProcessing();
                 RequireCurrentConfiguration();
+                cycle.Token.ThrowIfCancellationRequested();
                 Interlocked.Exchange(ref _runtimeMetrics.SearchRevision, _config.Revision);
                 var result = await ProcessSearchAsync(cycle.Token, DateTimeOffset.UtcNow + WorkerLoopProgress.CycleTimeout - System.Diagnostics.Stopwatch.GetElapsedTime(cycleStart));
                 if (result?.Errors.Count > 0)
@@ -620,6 +657,11 @@ class ArrWorkerService : BackgroundService
                 await ObserveLoopAsync("search", true, cycle.Token);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { break; }
+            catch (OperationCanceledException) when (cycle.ConfigurationChanged.IsCancellationRequested)
+            {
+                outcome = "configuration changed";
+                continue;
+            }
             catch (ConfigurationBusyException)
             {
                 outcome = "configuration pending";
@@ -630,7 +672,7 @@ class ArrWorkerService : BackgroundService
                 outcome = cycle.IsCancellationRequested ? "timed out" : "failed";
                 _runtimeMetrics.Search = new(cycle.IsCancellationRequested ? "Timed out" : "Error", DateTimeOffset.UtcNow, LastSuccess: _runtimeMetrics.Search.LastSuccess);
                 _logger.LogError(ex, "Error searching for {Instance}", _context.InstanceName);
-                await ObserveLoopAsync("search", false, cancellationToken);
+                await ObserveLoopAsync("search", false, cancellationToken, ex);
                 HandleSearchError();
             }
             finally
@@ -648,7 +690,7 @@ class ArrWorkerService : BackgroundService
     private void RequireCurrentConfiguration()
     {
         // A rename may have completed while this cycle was awaiting connectivity.
-        if (_reloader != null && (!_reloader.ReloadConfig() || _config.Revision != _config.LatestRevision))
+        if (_reloader != null && (!_reloader.ReloadConfig() || !_config.IsOperationCurrent()))
             throw new ConfigurationBusyException("Configuration changed before processing started.");
     }
 
@@ -730,13 +772,17 @@ class ArrWorkerService : BackgroundService
             _consecutiveSearchErrors, _backoffDelays[Math.Min(_consecutiveSearchErrors - 1, _backoffDelays.Count - 1)]);
     }
 
-    private Task ObserveLoopAsync(string loop, bool healthy, CancellationToken ct)
+    private Task ObserveLoopAsync(string loop, bool healthy, CancellationToken ct, Exception? error = null, string? resolution = null)
     {
         var reporter = _serviceProvider.GetService<IOperationalIssueReporter>();
         if (reporter == null) return Task.CompletedTask;
         var issue = new OperationalIssueReport("worker." + loop, "system", "Worker " + loop + " cycle failed",
             "This loop could not complete its work; the worker will retry with backoff.", "Inspect worker logs and Arr/client connectivity.", ArrInstance: _context.InstanceName, SubjectType: "loop", SubjectId: loop, Target: "processes");
-        return healthy ? reporter.ResolveAsync(issue, ct) : reporter.ReportAsync(issue, ct);
+        if (error != null)
+            issue = issue.WithFailure(error, "Arr", loop).WithEvidence(DiagnosticText.Error(error));
+        if (!healthy) return reporter.ReportAsync(issue, ct);
+        return resolution == null ? reporter.ResolveAsync(issue, ct)
+            : reporter.ResolveVerifiedAsync(issue, DateTime.UtcNow, resolution, ct);
     }
 
     private readonly Dictionary<string, (int Total, int Downloading, int Seeding, DateTimeOffset ObservedAt)> _torrentCounts = new(StringComparer.OrdinalIgnoreCase);
@@ -770,10 +816,15 @@ class ArrWorkerService : BackgroundService
             _logger.LogWarning(ex, "Periodic Arr command failed; continuing torrent processing for {Instance}", _context.InstanceName);
         }
 
-        // Process all torrents for this category (excluding special categories which are handled globally)
+        // A fresh configured Arr rejection takes precedence over futile manual import.
         if (!_instanceConfig.SearchOnly)
+        {
+            using (var queueScope = _serviceProvider.CreateScope())
+                if (queueScope.ServiceProvider.GetService<ArrSyncService>() is { } sync)
+                    await sync.SyncQueueForTorrentCycleAsync(_context.InstanceName, clientIds, cancellationToken);
             if (clientIds == null) await torrentProcessor.ProcessTorrentsAsync(_instanceConfig.Category, cancellationToken);
             else await torrentProcessor.ProcessTorrentsAsync(_instanceConfig.Category, clientIds, cancellationToken);
+        }
 
         try
         {
@@ -808,7 +859,7 @@ class ArrWorkerService : BackgroundService
         if (!_instanceConfig.SearchOnly)
         {
             var pathTracker = scope.ServiceProvider.GetRequiredService<IImportPathTracker>();
-            ClientDownloadPaths.Clean(_config, pathTracker);
+            ClientDownloadPaths.PruneCache(_config, pathTracker);
         }
 
     }
@@ -818,10 +869,12 @@ class ArrWorkerService : BackgroundService
 
     internal async Task<SearchResult?> ProcessSearchAsync(CancellationToken cancellationToken, DateTimeOffset? deadline)
     {
+        if (_yearCursor.ObserveScope(_context.InstanceName, _instanceConfig))
+            _searchLoopCompleted = false;
         using var scope = _serviceProvider.CreateScope();
         var syncService = scope.ServiceProvider.GetRequiredService<ArrSyncService>();
         var arrMediaService = scope.ServiceProvider.GetRequiredService<IArrMediaService>();
-        if (_instanceConfig.Search.UseTempForMissing && _instanceConfig.Search.TempProfileResetTimeoutMinutes > 0)
+        if (!_instanceConfig.Search.UseTempForMissing || _instanceConfig.Search.TempProfileResetTimeoutMinutes > 0)
         {
             try
             {
@@ -838,20 +891,36 @@ class ArrWorkerService : BackgroundService
             }
         }
 
+        var capacityUnavailable = false;
         using (var configuration = _config.BeginOperation())
         {
             var retryConfig = _instanceConfig;
-            if (retryConfig.ReSearch && await SonarrRetryQueue.ExecuteAsync(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
+            var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+            // A failed catalog refresh or an empty candidate set can prevent the usual command read.
+            if (await db.OperationalIssues.AsNoTracking().AnyAsync(i => i.ArrInstance == _context.InstanceName
+                && i.Code == "search.capacity" && i.ResolvedAt == null, cancellationToken))
+            {
+                var executor = scope.ServiceProvider.GetRequiredService<ISearchExecutor>();
+                using var probe = _config.BeginCycle(cancellationToken, TimeSpan.FromSeconds(30));
+                try { await executor.GetActiveCommandCountAsync(_context.InstanceName, probe.Token); }
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested && _config.IsOperationCurrent())
+                {
+                    _logger.LogDebug(ex, "Search capacity remains unavailable for {Instance}", _context.InstanceName);
+                    capacityUnavailable = true;
+                }
+            }
+            if (!capacityUnavailable && retryConfig.ReSearch)
+                capacityUnavailable = await SonarrRetryQueue.ExecuteAsync(db,
                     scope.ServiceProvider.GetRequiredService<ISearchExecutor>(), _context.InstanceName, _logger, cancellationToken,
-                    retryConfig, scope.ServiceProvider.GetService<IOperationalIssueReporter>(), deadline))
-                return new SearchResult { CapacityUnavailable = true };
+                    retryConfig, scope.ServiceProvider.GetService<IOperationalIssueReporter>(), deadline);
         }
         if (CatalogSyncDue)
         {
             await syncService.SyncAsync(_context.InstanceName, cancellationToken);
             _lastCatalogSync = Clock.GetUtcNow();
-            _catalogRevision = _config.Revision;
+            _catalogRevision = _config.GetComponentRevision(_context.InstanceName);
         }
+        if (capacityUnavailable) return new SearchResult { CapacityUnavailable = true };
         if (_instanceConfig.Search.SearchMissing && !_instanceConfig.ProcessingOnly && SearchDispatchDue)
             await syncService.MarkRequestsAsync(_context.InstanceName, cancellationToken);
 
@@ -886,6 +955,7 @@ class ArrWorkerService : BackgroundService
 
                 // QualityUnmetSearch / CustomFormatUnmetSearch are always additive
                 if (searchResult?.BudgetExhausted != true && searchResult?.CapacityUnavailable != true
+                    && (searchResult is null or { Errors.Count: 0 })
                     && (_instanceConfig.Search.QualityUnmetSearch || _instanceConfig.Search.CustomFormatUnmetSearch))
                 {
                     var upgradeResult = await (deadline.HasValue
@@ -983,8 +1053,9 @@ class ArrWorkerService : BackgroundService
 
     private async Task InitializeAsync(CancellationToken cancellationToken)
     {
-        _qbitSetupComplete = await EnsureQBitSetupAsync(cancellationToken);
-        if (_instanceConfig.Search.UseTempForMissing && _instanceConfig.Search.ForceResetTempProfiles)
+        if (!_instanceConfig.SearchOnly)
+            _qbitSetupComplete = await EnsureQBitSetupAsync(cancellationToken);
+        if (!_instanceConfig.Search.UseTempForMissing || _instanceConfig.Search.ForceResetTempProfiles)
         {
             using var scope = _serviceProvider.CreateScope();
             try
@@ -1080,7 +1151,7 @@ class ArrWorkerService : BackgroundService
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
     private DateTimeOffset? _lastCatalogSync;
     private long _catalogRevision;
-    internal bool CatalogSyncDue => !_lastCatalogSync.HasValue || _catalogRevision != _config.Revision
+    internal bool CatalogSyncDue => !_lastCatalogSync.HasValue || _catalogRevision != _config.GetComponentRevision(_context.InstanceName)
         || Clock.GetUtcNow() - _lastCatalogSync.Value >= TimeSpan.FromSeconds(Math.Max(0, _config.Settings.LoopSleepTimer));
     internal int SearchTickSeconds => Math.Max(5, _instanceConfig.Search.SearchRequestsEvery);
     internal TimeSpan SearchLoopDelay
@@ -1126,8 +1197,10 @@ sealed class WorkerRuntimeMetrics
 {
     public Func<IReadOnlyList<PendingOperationalIssue>> PendingIssues { get; set; } = () => [];
     public string? InstanceName { get; set; }
+    public Func<string, ArrInstanceConfig?> HistorySource { get; set; } = _ => null;
     public long TorrentRevision;
     public long SearchRevision;
+    public long LoadedConfigRevision;
     private WorkerLoopProgress _torrent = new("Initializing", DateTimeOffset.UtcNow);
     private WorkerLoopProgress _search = new("Initializing", DateTimeOffset.UtcNow);
     public WorkerLoopProgress Torrent { get => Volatile.Read(ref _torrent); set => Volatile.Write(ref _torrent, value); }
@@ -1142,14 +1215,17 @@ sealed class WorkerRuntimeMetrics
     {
         var revision = Math.Min(Interlocked.Read(ref TorrentRevision), Interlocked.Read(ref SearchRevision));
         var queueDepth = Volatile.Read(ref _queueDepth);
+        var historySource = HistorySource(instance);
         return new()
         {
             PendingIssues = PendingIssues(),
             Instance = instance,
             Pid = Environment.ProcessId,
+            LaunchOwner = Environment.GetEnvironmentVariable(WorkerHeartbeat.LaunchOwnerVariable),
             Heartbeat = DateTimeOffset.UtcNow,
             RestartRequested = restartRequested,
             ConfigRevision = revision,
+            LoadedConfigRevision = Interlocked.Read(ref LoadedConfigRevision),
             SearchesTriggered = SearchesTriggered,
             ItemsSearched = ItemsSearched,
             DownloadingCount = DownloadingCount,
@@ -1161,8 +1237,8 @@ sealed class WorkerRuntimeMetrics
             QueueCount = queueDepth?.Revision == revision ? queueDepth.Count : null,
             CategoryCount = CategoryCount,
             MetricType = MetricType,
-            Torrent = WorkerHistory.Describe(instance, "torrent", Torrent),
-            Search = WorkerHistory.Describe(instance, "search", Search)
+            Torrent = WorkerHistory.Describe(instance, "torrent", Torrent, historySource),
+            Search = WorkerHistory.Describe(instance, "search", Search, historySource)
         };
     }
 

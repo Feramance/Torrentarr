@@ -1,0 +1,154 @@
+name: Native build and tests
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+      release_build:
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: ${{ inputs.revision }}
+        persist-credentials: false
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      with:
+        node-version-file: .node-version
+        cache: npm
+        cache-dependency-path: webui/package-lock.json
+    - name: Validate frontend
+      working-directory: webui
+      run: |
+        npm ci
+        npm run lint
+        npm test -- --run
+        npm run build
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: webui
+        path: src/Torrentarr.Host/wwwroot/
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: true
+
+  native:
+    name: Native build (${{ matrix.rid }}${{ matrix.shard && format(', {0}', matrix.shard) || '' }})
+    needs: frontend
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - runner: ubuntu-24.04
+          rid: linux-x64
+        - runner: ubuntu-24.04-arm
+          rid: linux-arm64
+        - runner: windows-2025
+          rid: win-x64
+        # The two complementary filters partition all non-live Intel macOS tests.
+        - runner: macos-15-intel
+          rid: osx-x64
+          filter: Category!=Live&FullyQualifiedName!~ImportPreflightTests&FullyQualifiedName!~ReauditRegressionTests&FullyQualifiedName!~SonarrApiDiscoveryTests
+        - runner: macos-15-intel
+          rid: osx-x64
+          shard: slow-tests
+          filter: Category!=Live&(FullyQualifiedName~ImportPreflightTests|FullyQualifiedName~ReauditRegressionTests|FullyQualifiedName~SonarrApiDiscoveryTests)
+        - runner: macos-15
+          rid: osx-arm64
+    env:
+      RID: ${{ matrix.rid }}
+      RELEASE_BUILD: ${{ inputs.release_build }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: ${{ inputs.revision }}
+        persist-credentials: false
+    - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      with:
+        name: webui
+        path: src/Torrentarr.Host/wwwroot/
+    - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+      with:
+        global-json-file: .github/dotnet-sdk.json
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      with:
+        node-version-file: .node-version
+    - name: Check config schema and build solution
+      env:
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        case "$RID/$RUNNER_OS_NAME/$RUNNER_ARCH_NAME" in
+          linux-x64/Linux/X64|linux-arm64/Linux/ARM64|win-x64/Windows/X64|osx-x64/macOS/X64|osx-arm64/macOS/ARM64) ;;
+          *) echo "Unexpected native runner for $RID" >&2; exit 1 ;;
+        esac
+        dotnet --version
+        dotnet restore
+        dotnet run --project tools/Torrentarr.ConfigSchemaGenerator/Torrentarr.ConfigSchemaGenerator.csproj -- --check
+        dotnet build -c Release --no-restore
+    - name: Publish native Host and Worker
+      run: bash scripts/publish-standalone.sh "$RID" "$RUNNER_TEMP/torrentarr-standalone" "$RELEASE_BUILD"
+    - name: Smoke-test native package
+      env:
+        TORRENTARR_UPDATER_TEST_ASSEMBLY: ${{ runner.os == 'macOS' && format('{0}/tests/Torrentarr.Host.Tests/bin/Release/net10.0/Torrentarr.Host.Tests.dll', github.workspace) || '' }}
+      run: |
+        package="$RUNNER_TEMP/torrentarr-standalone"
+        if [[ "$RID" == win-* ]]; then
+          pwsh -NoLogo -NoProfile -NonInteractive -File scripts/smoke-standalone.ps1 -Binary "$package/Torrentarr.Host.exe" -WorkerBinary "$package/Torrentarr.Workers.exe"
+        else
+          bash scripts/smoke-standalone.sh "$package/Torrentarr.Host" 6969 "$package/Torrentarr.Workers"
+        fi
+    - name: Run .NET tests (non-live)
+      env:
+        TEST_PROJECT: ${{ matrix.shard && 'tests/Torrentarr.Infrastructure.Tests/' || '.' }}
+        TEST_FILTER: ${{ matrix.filter || 'Category!=Live' }}
+        TORRENTARR_PACKAGED_HOST: ${{ runner.temp }}/torrentarr-standalone/Torrentarr.Host${{ runner.os == 'Windows' && '.exe' || '' }}
+      run: dotnet test "$TEST_PROJECT" -c Release --no-build --logger trx --results-directory "$RUNNER_TEMP/test-results" --filter "$TEST_FILTER"
+    - name: Upload test results
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: test-results-${{ matrix.rid }}${{ matrix.shard && format('-{0}', matrix.shard) || '' }}
+        path: ${{ runner.temp }}/test-results/
+        if-no-files-found: ignore
+        retention-days: 7
+        overwrite: true
+    - name: Name release assets
+      if: inputs.release_build && !matrix.shard
+      run: |
+        package="$RUNNER_TEMP/torrentarr-standalone"
+        mkdir -p release
+        case "$RID" in
+          linux-x64|linux-arm64) host="$RID"; worker="$RID"; suffix="" ;;
+          win-x64) host=windows-x64.exe; worker=windows-x64.exe; suffix=.exe ;;
+          osx-x64) host=macos-x64; worker=osx-x64; suffix="" ;;
+          osx-arm64) host=macos-arm64; worker=osx-arm64; suffix="" ;;
+          *) exit 1 ;;
+        esac
+        cp "$package/Torrentarr.Host$suffix" "release/torrentarr-$host"
+        cp "$package/Torrentarr.Workers$suffix" "release/torrentarr-workers-$worker"
+    - name: Upload tested release assets
+      if: inputs.release_build && !matrix.shard
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: release-${{ matrix.rid }}
+        path: release/
+        if-no-files-found: error
+        retention-days: 30
+        overwrite: true

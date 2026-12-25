@@ -137,14 +137,158 @@ public sealed class ArrActivityTests : IDisposable
     [InlineData("radarr", "downloadFolderImported", true)]
     [InlineData("sonarr", "downloadFolderImported", true)]
     [InlineData("lidarr", "downloadImported", true)]
-    [InlineData("readarr", "downloadImported", true)]
+    [InlineData("readarr", "downloadImported", false)]
+    [InlineData("readarr", "8", false)]
+    [InlineData("readarr", "bookFileImported", true)]
+    [InlineData("readarr", "3", true)]
     [InlineData("lidarr", "trackFileImported", false)]
     [InlineData("readarr", "bookImportIncomplete", false)]
     public void Imports_UseTypeSpecificBatchEvidence(string type, string eventType, bool expected)
     {
         var operation = Operation(1, "import", "HASH"); operation.Type = type;
-        var evidence = new JObject { ["id"] = 2, ["downloadId"] = "HASH", ["eventType"] = eventType, ["date"] = Now.ToString("O") };
+        var evidence = new JObject
+        {
+            ["id"] = 2,
+            ["downloadId"] = "HASH",
+            ["eventType"] = eventType,
+            ["date"] = Now.ToString("O"),
+            ["bookId"] = 12,
+            ["data"] = new JObject { ["droppedPath"] = "/downloads/book.epub" }
+        };
         ArrActivityCollector.PositiveImport(evidence, operation).Should().Be(expected);
+    }
+
+    [Fact]
+    public async Task ReadarrActivityRequiresConfirmedPlanAndEachCommandFileHistory()
+    {
+        await using var db = Db();
+        var operation = Operation(1, "import", "HASH");
+        operation.Type = "readarr"; operation.ClientInstance = "client";
+        db.Add(operation); await db.SaveChangesAsync();
+        var commands = JArray.Parse("[{\"id\":1,\"status\":\"completed\"}]");
+        var files = new List<ImportPlanFile>
+        {
+            new() { CommandId = 1, SubmittedAt = operation.SubmittedAt, Path = "/downloads/first.m4b", MediaIds = [12], State = "confirmed" },
+            new() { CommandId = 1, SubmittedAt = operation.SubmittedAt, Path = "/downloads/second.m4b", MediaIds = [12], State = "pending" }
+        };
+        var plan = new ImportPlanReceipt
+        {
+            Type = "readarr",
+            Server = operation.Server,
+            Instance = operation.Instance,
+            Client = "client",
+            Hash = "hash",
+            AddedOn = operation.SubmittedAt - 100,
+            State = "pending",
+            Files = files
+        };
+        JObject Event(int id, string path) => new()
+        {
+            ["id"] = id,
+            ["downloadId"] = "HASH",
+            ["eventType"] = "bookFileImported",
+            ["date"] = Now.ToString("O"),
+            ["bookId"] = 12,
+            ["data"] = new JObject { ["droppedPath"] = path }
+        };
+        var history = new JArray(Event(2, files[0].Path));
+        await ArrActivityCollector.ReconcileAsync(db, [operation], commands, history, Now, importPlans: [plan]);
+        operation.Outcome.Should().Be("pending");
+        files[1].State = "confirmed"; plan.State = "confirmed";
+        await ArrActivityCollector.ReconcileAsync(db, [operation], commands, history, Now, importPlans: [plan]);
+        operation.Outcome.Should().Be("pending", "one book file does not prove a two-file command");
+        history.Add(Event(3, files[1].Path));
+        await ArrActivityCollector.ReconcileAsync(db, [operation], commands, history, Now);
+        operation.Outcome.Should().Be("pending", "the receipt must also prove the submission");
+        await ArrActivityCollector.ReconcileAsync(db, [operation], commands, history, Now, importPlans: [plan]);
+        operation.Outcome.Should().Be("completed");
+    }
+
+    [Fact]
+    public async Task ReadarrCollectorUsesDurableFileDispatchAndFenceBeforeLateCommandResponse()
+    {
+        _settings.Type = "readarr";
+        await using var db = Db();
+        var operation = Operation(1, "import", "HASH"); operation.Type = "readarr"; operation.ClientInstance = "client";
+        var dispatch = operation.SubmittedAt - 30;
+        var fence = operation.SubmittedAt - 10;
+        var files = new List<ImportPlanFile>
+        {
+            new() { CommandId = 1, SubmittedAt = dispatch, Path = "/downloads/first.m4b", Source = "first", MediaIds = [12], State = "confirmed" },
+            new() { CommandId = 1, SubmittedAt = dispatch, HistoryNotBefore = fence, Path = "/downloads/second.m4b", Source = "second", MediaIds = [12], State = "confirmed" }
+        };
+        var plan = new ImportPlanReceipt
+        {
+            Type = "readarr",
+            Server = operation.Server,
+            Instance = operation.Instance,
+            Client = operation.ClientInstance,
+            Hash = "hash",
+            AddedOn = dispatch - 100,
+            State = "confirmed",
+            ContentPath = "/downloads",
+            SavePath = "/downloads",
+            Files = files
+        };
+        MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", "HASH", "import-plan"), plan);
+        db.Add(operation); await db.SaveChangesAsync();
+        JObject Event(int id, string path, long time) => new()
+        {
+            ["id"] = id,
+            ["downloadId"] = "HASH",
+            ["eventType"] = "bookFileImported",
+            ["bookId"] = 12,
+            ["date"] = DateTimeOffset.FromUnixTimeSeconds(time).ToString("O"),
+            ["data"] = new JObject { ["droppedPath"] = path }
+        };
+        var history = new JArray(Event(2, files[0].Path, dispatch - 1), Event(3, files[1].Path, fence - 1),
+            Event(4, "/downloads/unrelated.m4b", operation.SubmittedAt + 1));
+        var queryTimes = new List<long>();
+        Task<JArray> Read(ArrInstanceConfig _, string resource, CancellationToken ct)
+        {
+            if (resource == "command") return Task.FromResult(JArray.Parse("[{\"id\":1,\"status\":\"completed\"}]"));
+            resource.Should().EndWith("&eventType=3");
+            queryTimes.Add(DateTimeOffset.Parse(Uri.UnescapeDataString(resource.Split("date=")[1].Split('&')[0]),
+                System.Globalization.CultureInfo.InvariantCulture).ToUnixTimeSeconds());
+            // Return stale rows too: the local verifier must enforce each file's own floor.
+            return Task.FromResult((JArray)history.DeepClone());
+        }
+        var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config, NullLogger<ArrActivityCollector>.Instance);
+        var statuses = new Dictionary<string, ProcessStatus>();
+        await collector.CollectAsync(Now, statuses, Read);
+        (await db.ArrActivityOperations.AsNoTracking().SingleAsync()).Outcome.Should().Be("pending");
+        history.Add(Event(10, files[0].Path, dispatch + 1));
+        await collector.CollectAsync(Now.AddMinutes(1), statuses, Read);
+        (await db.ArrActivityOperations.AsNoTracking().SingleAsync()).Outcome.Should().Be("pending", "second history is older than its file fence");
+        history.Add(Event(11, files[1].Path, fence + 1));
+        await collector.CollectAsync(Now.AddMinutes(2), statuses, Read);
+        var confirmed = await db.ArrActivityOperations.AsNoTracking().SingleAsync();
+        confirmed.Outcome.Should().Be("completed");
+        confirmed.EvidenceId.Should().Be("history:10", "only an exact command-file proof can be claimed, even when the response arrived later");
+        queryTimes.Should().Equal(dispatch, dispatch, dispatch);
+    }
+
+    [Theory]
+    [InlineData("sonarr", "downloadFolderImported", 3)]
+    [InlineData("radarr", "downloadFolderImported", 3)]
+    [InlineData("lidarr", "downloadImported", 8)]
+    public async Task OtherArrCollectorsKeepTheirActivityResponseTimeBound(string type, string eventType, int numeric)
+    {
+        _settings.Type = type;
+        await using var db = Db();
+        var operation = Operation(1, "import", "HASH"); operation.Type = type;
+        db.Add(operation); await db.SaveChangesAsync();
+        string? query = null;
+        Task<JArray> Read(ArrInstanceConfig _, string resource, CancellationToken ct)
+        {
+            if (resource == "command") return Task.FromResult(JArray.Parse("[{\"id\":1,\"status\":\"completed\"}]"));
+            query = resource;
+            return Task.FromResult(new JArray(new JObject { ["id"] = 5, ["downloadId"] = "HASH", ["eventType"] = eventType, ["date"] = Now.ToString("O") }));
+        }
+        var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config, NullLogger<ArrActivityCollector>.Instance);
+        await collector.CollectAsync(Now, new Dictionary<string, ProcessStatus>(), Read);
+        query.Should().Be($"history/since?date={Uri.EscapeDataString(DateTimeOffset.FromUnixTimeSeconds(operation.SubmittedAt).ToString("O"))}&eventType={numeric}");
+        (await db.ArrActivityOperations.AsNoTracking().SingleAsync()).Outcome.Should().Be("completed");
     }
 
     [Fact]
@@ -166,13 +310,58 @@ public sealed class ArrActivityTests : IDisposable
         rows[1].QueueDepth.Should().BeNull(); rows[1].CompletionObserved.Should().BeFalse();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RepointedWorkerSamplesAndCompletedEventsAreNotMixedWithReplacement(bool changeTypeAtSameUri)
+    {
+        await using var db = Db();
+        var original = Operation(1);
+        original.Outcome = "completed";
+        original.ConfirmedAt = Now.AddSeconds(1).ToUnixTimeSeconds();
+        db.Add(original);
+        await db.SaveChangesAsync();
+        var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config,
+            NullLogger<ArrActivityCollector>.Instance);
+        var statuses = new Dictionary<string, ProcessStatus> { ["Sonarr-one"] = new() { IsAlive = true, LastHeartbeat = Now.UtcDateTime, QueueCount = 7 } };
+        Task<JArray> Read(ArrInstanceConfig _, string resource, CancellationToken ct) => Task.FromResult(new JArray());
+        await collector.CollectAsync(Now, statuses, Read);
+        var replacement = new TorrentarrConfig();
+        replacement.ArrInstances["Sonarr-one"] = new()
+        {
+            Type = changeTypeAtSameUri ? "radarr" : "sonarr",
+            URI = changeTypeAtSameUri ? _settings.URI : "http://replacement",
+            Managed = true
+        };
+        _config.Apply(replacement, 1);
+        var current = Operation(changeTypeAtSameUri ? 1 : 2);
+        current.Server = ArrActivityTracking.ServerKey(replacement.ArrInstances["Sonarr-one"]);
+        current.Type = replacement.ArrInstances["Sonarr-one"].Type;
+        current.Outcome = "completed";
+        current.ConfirmedAt = Now.AddSeconds(5).ToUnixTimeSeconds();
+        db.Add(current);
+        await db.SaveChangesAsync();
+        statuses["Sonarr-one"] = new() { IsAlive = true, ConfigRevision = 1, LastHeartbeat = Now.AddSeconds(10).UtcDateTime, QueueCount = 2 };
+        await collector.CollectAsync(Now.AddSeconds(10), statuses, Read);
+        var history = await ArrActivityApi.QueryAsync(db, _config, "1h", "Sonarr-one", Now.AddMinutes(1));
+        var series = history.Series.Single();
+        series.Type.Should().Be(replacement.ArrInstances["Sonarr-one"].Type);
+        var point = series.Points.Last();
+        point.QueueDepth.Should().Be(2);
+        point.QueueSamples.Should().Be(1);
+        point.SearchesCompleted.Should().Be(1);
+        (await db.ArrActivitySamples.AsNoTracking().CountAsync()).Should().Be(2);
+        var retired = await ArrActivityApi.QueryAsync(db, new TorrentarrConfig(), "1h", null, Now.AddMinutes(1));
+        retired.Series.Single().Points.Last().Should().Be(point);
+    }
+
     [Fact]
     public async Task Query_RoundsQueueAveragesSumsConfirmedEventsAndPreservesUnknownAndZero()
     {
         await using var db = Db(); var minute = Now.ToUnixTimeSeconds() / 60;
-        db.AddRange(new ArrActivitySample { Instance = "Sonarr-one", Type = "sonarr", Minute = minute - 5, QueueDepth = 4, CompletionObserved = true },
-            new ArrActivitySample { Instance = "Sonarr-one", Type = "sonarr", Minute = minute - 4, QueueDepth = 8, CompletionObserved = true },
-            new ArrActivitySample { Instance = "Sonarr-one", Type = "sonarr", Minute = minute - 3, QueueDepth = 8, CompletionObserved = true });
+        db.AddRange(new ArrActivitySample { Instance = "Sonarr-one", Server = ArrActivityTracking.ServerKey(_settings), Type = "sonarr", Minute = minute - 5, QueueDepth = 4, CompletionObserved = true },
+            new ArrActivitySample { Instance = "Sonarr-one", Server = ArrActivityTracking.ServerKey(_settings), Type = "sonarr", Minute = minute - 4, QueueDepth = 8, CompletionObserved = true },
+            new ArrActivitySample { Instance = "Sonarr-one", Server = ArrActivityTracking.ServerKey(_settings), Type = "sonarr", Minute = minute - 3, QueueDepth = 8, CompletionObserved = true });
         var operation = Operation(1); operation.Outcome = "completed"; operation.ConfirmedAt = Now.AddMinutes(-2).ToUnixTimeSeconds(); db.Add(operation);
         await db.SaveChangesAsync();
         var history = await ArrActivityApi.QueryAsync(db, _config, "24h", null, Now);
@@ -182,6 +371,48 @@ public sealed class ArrActivityTests : IDisposable
         history.Series.Single().Points.First().SearchesCompleted.Should().BeNull();
         foreach (var range in new[] { "1h", "24h", "7d" })
             (await ArrActivityApi.QueryAsync(db, _config, range, null, Now)).Series.Single().Points.Count.Should().Be(range switch { "1h" => 60, "24h" => 24, _ => 168 });
+    }
+
+    [Fact]
+    public async Task Query_KeepsBothRepeatedLocalHoursSeparateAndExcludesTheOpenUtcHour()
+    {
+        await using var db = Db();
+        // Europe/Malta's fall-back hour repeats 02:30. The first is also in the UTC midnight bucket.
+        var first = new DateTimeOffset(2026, 10, 25, 2, 30, 0, TimeSpan.FromHours(2));
+        var second = new DateTimeOffset(first.DateTime, TimeSpan.FromHours(1));
+        var now = new DateTimeOffset(2026, 10, 25, 3, 5, 0, TimeSpan.FromHours(1));
+
+        for (var i = 0; i < 3; i++)
+        {
+            var time = i switch { 0 => first, 1 => second, _ => now };
+            db.Add(new ArrActivitySample
+            {
+                Instance = "Sonarr-one",
+                Server = ArrActivityTracking.ServerKey(_settings),
+                Type = "sonarr",
+                Minute = time.ToUnixTimeSeconds() / 60,
+                QueueDepth = 7 + i,
+                CompletionObserved = true
+            });
+            var operation = Operation(i + 1);
+            operation.SubmittedAt = time.AddMinutes(-1).ToUnixTimeSeconds();
+            operation.ConfirmedAt = time.ToUnixTimeSeconds();
+            operation.Outcome = "completed";
+            db.Add(operation);
+        }
+        await db.SaveChangesAsync();
+
+        var points = (await ArrActivityApi.QueryAsync(db, _config, "24h", "Sonarr-one", now)).Series.Single().Points;
+        var utcPoints = (await ArrActivityApi.QueryAsync(db, _config, "24h", "Sonarr-one", now.ToUniversalTime())).Series.Single().Points;
+
+        points.Should().HaveCount(24).And.Equal(utcPoints);
+        points.Take(22).Should().OnlyContain(point => point.QueueDepth == null && point.SearchesCompleted == null);
+        points[^2].Timestamp.Should().BeExactly(new DateTimeOffset(2026, 10, 25, 0, 0, 0, TimeSpan.Zero));
+        points[^1].Timestamp.Should().BeExactly(new DateTimeOffset(2026, 10, 25, 1, 0, 0, TimeSpan.Zero));
+        points.Skip(22).Select(point => point.QueueDepth).Should().Equal(7, 8);
+        points.Skip(22).Should().OnlyContain(p => p.SearchesCompleted == 1 && p.QueueSamples == 1 && p.ExpectedSamples == 60);
+        (await db.ArrActivitySamples.CountAsync()).Should().Be(3);
+        (await db.ArrActivityOperations.CountAsync()).Should().Be(3);
     }
 
     [Fact]
@@ -234,8 +465,8 @@ public sealed class ArrActivityTests : IDisposable
         ManualSqliteMigrations.Apply(db);
         var oldest = Now.AddDays(-7).ToUnixTimeSeconds();
         db.AddRange(
-            new ArrActivitySample { Instance = "Sonarr-one", Type = "sonarr", Minute = oldest / 60 - 1 },
-            new ArrActivitySample { Instance = "Sonarr-one", Type = "sonarr", Minute = oldest / 60, QueueDepth = 5 });
+            new ArrActivitySample { Instance = "Sonarr-one", Server = ArrActivityTracking.ServerKey(_settings), Type = "sonarr", Minute = oldest / 60 - 1 },
+            new ArrActivitySample { Instance = "Sonarr-one", Server = ArrActivityTracking.ServerKey(_settings), Type = "sonarr", Minute = oldest / 60, QueueDepth = 5 });
         var expired = Operation(10);
         expired.SubmittedAt = oldest;
         var retained = Operation(11);
@@ -257,6 +488,41 @@ public sealed class ArrActivityTests : IDisposable
         var first = history.Series.Single().Points[0];
         first.QueueDepth.Should().Be(5);
         first.SearchesCompleted.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task CollectorDoesNotPublishOldNameAfterConfigurationChangesDuringRead()
+    {
+        await using var db = Db();
+        db.Add(Operation(42));
+        await db.SaveChangesAsync();
+        var renamed = new TorrentarrConfig();
+        renamed.ArrInstances["Sonarr-after"] = _settings;
+        var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config, NullLogger<ArrActivityCollector>.Instance);
+        await collector.CollectAsync(Now, new Dictionary<string, ProcessStatus>(), (_, _, _) =>
+        {
+            _config.Apply(renamed, 1);
+            return Task.FromResult(JArray.Parse("""[{"id":42,"status":"completed","result":"successful"}]"""));
+        });
+        db.ChangeTracker.Clear();
+        (await db.ArrActivitySamples.AnyAsync()).Should().BeFalse();
+        (await db.ArrActivityOperations.SingleAsync()).Outcome.Should().Be("pending");
+    }
+
+    [Fact]
+    public async Task ExpiredPendingHistoryHasRetentionFromUnknownOutcome()
+    {
+        await using var db = Db();
+        _config.ArrInstances.Clear();
+        _config.Settings.HistoryRetentionDays = 1;
+        db.WorkerHistory.Add(new WorkerHistoryEvent { Timestamp = Now.AddDays(-8), Outcome = "submitted", Instance = "old" });
+        await db.SaveChangesAsync();
+        var collector = new ArrActivityCollector(_services.GetRequiredService<IServiceScopeFactory>(), _services, _config, NullLogger<ArrActivityCollector>.Instance);
+        await collector.CollectAsync(Now, new Dictionary<string, ProcessStatus>(), (_, _, _) => throw new InvalidOperationException("no workers configured"));
+        db.ChangeTracker.Clear();
+        var entry = await db.WorkerHistory.SingleAsync();
+        entry.Outcome.Should().Be("unknown");
+        entry.CompletedAt.Should().Be(Now);
     }
 
     [Fact]
@@ -319,13 +585,53 @@ public sealed class ArrActivityTests : IDisposable
     }
 
     [Fact]
+    public async Task MigrationPreservesLegacySamplesAndCommandIdsWithoutAttributingUnknownEndpoints()
+    {
+        await using var db = Db();
+        var original = Operation(1);
+        original.Outcome = "completed";
+        original.ConfirmedAt = Now.AddMinutes(-1).ToUnixTimeSeconds();
+        db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_arr_samples");
+        db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_arr_operations");
+        db.Database.ExecuteSqlRaw("""
+            CREATE TABLE torrentarr_arr_samples (
+                Instance TEXT NOT NULL, Minute INTEGER NOT NULL, Type TEXT NOT NULL, QueueDepth INTEGER, CompletionObserved INTEGER NOT NULL,
+                PRIMARY KEY (Instance, Minute)
+            );
+            CREATE TABLE torrentarr_arr_operations (
+                Instance TEXT NOT NULL, CommandId INTEGER NOT NULL, Type TEXT NOT NULL, Kind TEXT NOT NULL, Server TEXT NOT NULL,
+                ClientInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, SubmittedAt INTEGER NOT NULL, ConfirmedAt INTEGER,
+                Outcome TEXT NOT NULL, EvidenceId TEXT, PRIMARY KEY (Instance, Server, CommandId)
+            );
+            """);
+        var minute = Now.AddMinutes(-1).ToUnixTimeSeconds() / 60;
+        db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_arr_samples (rowid, Instance, Minute, Type, QueueDepth, CompletionObserved) VALUES (123, 'Sonarr-one', {minute}, 'sonarr', 99, 1)");
+        db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_arr_operations (rowid, Instance, CommandId, Type, Kind, Server, ClientInstance, DownloadId, SubmittedAt, ConfirmedAt, Outcome) VALUES (321, {original.Instance}, {original.CommandId}, {original.Type}, {original.Kind}, {original.Server}, '', '', {original.SubmittedAt}, {original.ConfirmedAt}, 'completed')");
+        ManualSqliteMigrations.Apply(db);
+        ManualSqliteMigrations.Apply(db);
+        db.Database.SqlQueryRaw<long>("SELECT rowid AS Value FROM torrentarr_arr_samples").Single().Should().Be(123);
+        db.Database.SqlQueryRaw<long>("SELECT rowid AS Value FROM torrentarr_arr_operations").Single().Should().Be(321);
+        (await db.ArrActivitySamples.AsNoTracking().SingleAsync()).Server.Should().BeEmpty();
+        var replacement = Operation(1);
+        replacement.Type = "radarr";
+        db.Add(replacement);
+        db.Add(new ArrActivitySample { Instance = "Sonarr-one", Server = original.Server, Type = "sonarr", Minute = minute, QueueDepth = 5, CompletionObserved = true });
+        await db.SaveChangesAsync();
+        (await db.ArrActivityOperations.CountAsync()).Should().Be(2);
+        var report = await ArrActivityApi.QueryAsync(db, _config, "1h", "Sonarr-one", Now);
+        report.Series.Single().Points.Last().QueueDepth.Should().Be(5);
+        report.Series.Single().Points.Last().QueueSamples.Should().Be(1);
+        report.Series.Single().Points.Last().SearchesCompleted.Should().Be(1);
+    }
+
+    [Fact]
     public async Task Migration_AddsActivityTablesToExistingDatabaseWithoutLosingData()
     {
         await using var db = Db();
         db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_arr_samples");
         db.Database.ExecuteSqlRaw("DROP TABLE torrentarr_arr_operations");
         ManualSqliteMigrations.Apply(db); ManualSqliteMigrations.Apply(db);
-        db.Add(Operation(1)); db.Add(new ArrActivitySample { Instance = "Sonarr-one", Type = "sonarr", Minute = 123 });
+        db.Add(Operation(1)); db.Add(new ArrActivitySample { Instance = "Sonarr-one", Server = ArrActivityTracking.ServerKey(_settings), Type = "sonarr", Minute = 123 });
         await db.SaveChangesAsync(); ManualSqliteMigrations.Apply(db);
         (await db.ArrActivityOperations.SingleAsync()).CommandId.Should().Be(1);
         (await db.ArrActivitySamples.SingleAsync()).Minute.Should().Be(123);

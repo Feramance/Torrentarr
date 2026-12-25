@@ -11,10 +11,8 @@ import {
   getTagMigrationStatus,
   migrateTorrentTags,
 } from "../../api/client";
-import {
-  TagMigrationPrompt,
-  useTagMigration,
-} from "../../components/TagMigrationPrompt";
+import { TagMigrationPrompt } from "../../components/TagMigrationPrompt";
+import { useTagMigration } from "../../hooks/useTagMigration";
 import { ToastProvider } from "../../context/ToastContext";
 
 vi.mock("../../api/client", () => ({

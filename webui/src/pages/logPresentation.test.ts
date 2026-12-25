@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { colourLog, logLevel, newestAggregate } from "./logPresentation";
+import {
+  colourLog,
+  logFileLabel,
+  logLevel,
+  newestAggregate,
+  newestStreamLog,
+} from "./logPresentation";
 
 const ANSI_STRIP = new RegExp(String.fromCharCode(27) + "\\[[0-9;]*m", "g");
 
@@ -14,6 +20,23 @@ describe("log presentation", () => {
       ]),
     ).toBe("all-20261030.log");
   });
+  it("uses the newest daily rollover and gives retained log files distinct labels", () => {
+    const files = [
+      "All.log",
+      "all-20261029.log",
+      "all-20261030.log",
+      "all-20261030_002.log",
+      "all-20261030_001.log",
+    ];
+    expect(newestAggregate(files)).toBe("all-20261030_002.log");
+    expect(newestStreamLog(files, "all", "20261029")).toBe("all-20261029.log");
+    expect(logFileLabel("worker-Sonarr-20261030_002.log")).toBe(
+      "Sonarr worker · 2026-10-30 · Roll 2",
+    );
+    expect(logFileLabel("All.log.1")).toBe("All logs · Legacy · Archive 1");
+    expect(logLevel("    at Reporter.Show([ERROR])")).toBeUndefined();
+  });
+
   it.each([true, false])(
     "colours plain logs and exception continuations (dark=%s)",
     (dark) => {

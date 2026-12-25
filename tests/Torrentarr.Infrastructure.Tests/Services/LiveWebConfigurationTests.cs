@@ -4,6 +4,7 @@ using System.Text.Json;
 using FluentAssertions;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Moq;
@@ -16,6 +17,59 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public class LiveWebConfigurationTests
 {
+    [Theory]
+    [InlineData(9696)]
+    [InlineData(9797)]
+    public async Task AuthenticationStaysOnWhenRequestedLoopbackListenerIsNotEffective(int requestedPort)
+    {
+        // Model the effective listener without opening a socket or using a deployed instance.
+        var live = new LiveWebConfiguration(WebApplication.CreateBuilder().WebHost, new WebUIConfig
+        {
+            Host = "0.0.0.0",
+            Port = 9696
+        });
+        var candidate = new TorrentarrConfig
+        {
+            WebUI = new() { Host = "127.0.0.1", Port = requestedPort, AuthDisabled = true }
+        };
+        live.ValidateAuthenticationChange(candidate).Should().NotBeNull();
+
+        using var services = new ServiceCollection().AddSingleton(candidate).BuildServiceProvider();
+        var pipeline = new ApplicationBuilder(services);
+        pipeline.UseWebUIAccessControl();
+        pipeline.Run(context => { context.Response.StatusCode = StatusCodes.Status204NoContent; return Task.CompletedTask; });
+        var request = new DefaultHttpContext { RequestServices = services };
+        request.Features.Set(live);
+        request.Connection.LocalIpAddress = IPAddress.Loopback;
+        request.Connection.LocalPort = 9696;
+        request.Request.Path = "/web/config";
+        request.Request.Headers.Accept = "application/json";
+        await using var body = new MemoryStream();
+        request.Response.Body = body;
+        await pipeline.Build()(request);
+        request.Response.StatusCode.Should().Be(StatusCodes.Status401Unauthorized);
+
+        candidate.WebUI.AllowInsecureExposure = true;
+        live.ValidateAuthenticationChange(candidate).Should().BeNull();
+        live.AllowsOpenAccess(candidate.WebUI, IPAddress.Loopback, 9696).Should().BeTrue();
+    }
+
+    [Fact]
+    public void EffectiveLoopbackAndUnchangedLegacyPublicBindingKeepExistingAuthBehavior()
+    {
+        var builder = WebApplication.CreateBuilder();
+        var loopback = new WebUIConfig { Host = "::1", Port = 9696, AuthDisabled = true, AllowInsecureExposure = false };
+        var loopbackListener = new LiveWebConfiguration(builder.WebHost, loopback);
+        loopbackListener.AllowsOpenAccess(loopback, IPAddress.IPv6Loopback, 9696).Should().BeTrue();
+        loopbackListener.AllowsOpenAccess(loopback, IPAddress.IPv6Loopback, 9797).Should().BeFalse();
+
+        var legacy = new WebUIConfig { Host = "0.0.0.0", Port = 9696, AuthDisabled = true };
+        var legacyListener = new LiveWebConfiguration(WebApplication.CreateBuilder().WebHost, legacy);
+        legacyListener.AllowsOpenAccess(legacy, IPAddress.Loopback, 9696).Should().BeTrue();
+        legacy.AuthDisabled = false;
+        legacyListener.AllowsOpenAccess(legacy, IPAddress.Loopback, 9696).Should().BeFalse();
+    }
+
     [Fact]
     public async Task ListenerChange_IsSentBeforeOldListenerCloses_AndNewListenerServes()
     {

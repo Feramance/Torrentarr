@@ -11,6 +11,100 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public class SharedFileFilterServiceTests
 {
     [Fact]
+    public async Task HostedRefreshUsesStartupConfigAndReplacesChangedSourceWithoutReloadingForPresentation()
+    {
+        var config = new TorrentarrConfig();
+        static TorrentarrConfig Candidate(string source, string theme) => new()
+        {
+            Settings = new() { SharedFileFilters = [new() { Name = "shared", Source = source }] },
+            WebUI = new() { Theme = theme }
+        };
+
+        config.Apply(Candidate("first.txt", "light"), 1);
+        using var stop = new CancellationTokenSource();
+        var reads = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var loaded = System.Threading.Channels.Channel.CreateUnbounded<OperationalIssueReport>();
+        var issues = new Mock<IOperationalIssueReporter>();
+        issues.Setup(service => service.ResolveAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()))
+            .Callback((OperationalIssueReport report, CancellationToken _) => loaded.Writer.TryWrite(report))
+            .Returns(Task.CompletedTask);
+        using var service = new SharedFileFilterService(config, issues.Object, NullLogger<SharedFileFilterService>.Instance);
+        var torrent = new TorrentConfig { SharedFileFilters = ["shared"] };
+        var loop = service.RunAsync("", (source, _, _) =>
+        {
+            reads.Enqueue(source);
+            return Task.FromResult(source == "first.txt" ? "first" : "second");
+        }, stop.Token);
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            await loaded.Reader.ReadAsync(timeout.Token);
+            service.Capture(torrent).Lists.Single().Insensitive.Single().ToString().Should().Be("first");
+            var startupRead = service.Status.Single().LoadedAt;
+            config.Apply(Candidate("first.txt", "dark"), 2);
+            // Allow the generation notification to run while the source stays unchanged.
+            await Task.Delay(TimeSpan.FromMilliseconds(100), timeout.Token);
+            reads.Should().Equal("first.txt");
+            service.Status.Single().LoadedAt.Should().Be(startupRead);
+            config.Apply(Candidate("second.txt", "dark"), 3);
+            await loaded.Reader.ReadAsync(timeout.Token);
+            reads.Should().Equal("first.txt", "second.txt");
+            service.Capture(torrent).Lists.Single().Insensitive.Single().ToString().Should().Be("second");
+        }
+        finally
+        {
+            stop.Cancel();
+            await loop.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
+    public async Task HostedRefreshDoesNotPublishSourceSupersededDuringRead()
+    {
+        var config = new TorrentarrConfig();
+        static TorrentarrConfig Candidate(string source) => new()
+        {
+            Settings = new() { SharedFileFilters = [new() { Name = "shared", Source = source }] }
+        };
+
+        config.Apply(Candidate("old.txt"), 1);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var stop = new CancellationTokenSource();
+        var firstStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSecond = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var service = new SharedFileFilterService(config, Mock.Of<IOperationalIssueReporter>(), NullLogger<SharedFileFilterService>.Instance);
+        var loop = service.RunAsync("", async (source, _, ct) =>
+        {
+            if (source == "old.txt")
+            {
+                firstStarted.TrySetResult();
+                await releaseFirst.Task.WaitAsync(ct);
+                return "old";
+            }
+
+            secondStarted.TrySetResult();
+            await releaseSecond.Task.WaitAsync(ct);
+            return "new";
+        }, stop.Token);
+
+        try
+        {
+            await firstStarted.Task.WaitAsync(timeout.Token);
+            config.Apply(Candidate("new.txt"), 2);
+            releaseFirst.TrySetResult();
+            await secondStarted.Task.WaitAsync(timeout.Token);
+            service.Status.Should().BeEmpty();
+        }
+        finally
+        {
+            stop.Cancel();
+            await loop.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
+    [Fact]
     public async Task RefreshActivatesWholeListForBothInstancesAndRetainsLastValidOnFailure()
     {
         var directory = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));

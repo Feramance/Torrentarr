@@ -68,9 +68,10 @@ When downloads fail, Torrentarr automatically triggers new searches to find alte
 ReSearch = true
 
 # Error codes that trigger re-search
+ArrBlocklistSelectionsVersion = 1
 ArrErrorCodesToBlocklist = [
-  "Not an upgrade for existing movie file(s)",
-  "Unable to determine if file is a sample"
+  "arr-rule:movie-quality",
+  "arr-rule:sample-indeterminate"
 ]
 ```
 
@@ -603,7 +604,7 @@ Detailed guides for each feature:
 - [Configuration Guide](../configuration/index.md) - Learn how to configure features
 - [Troubleshooting](../troubleshooting/index.md) - Common issues and solutions
 - [FAQ](../faq.md) - Frequently asked questions
-- [GitHub Issues](https://github.com/Drapersniper/Torrentarr/issues) - Report bugs or request features
+- [GitHub Issues](https://github.com/Feramance/Torrentarr/issues) - Report bugs or request features
 
 ---
 

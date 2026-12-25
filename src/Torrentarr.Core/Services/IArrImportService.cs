@@ -18,8 +18,12 @@ public interface IArrImportService
 
     Task ParkFailedTorrentAsync(TorrentInfo torrent, string category, bool blocklist, bool replace,
         CancellationToken ct = default) => Task.CompletedTask;
+    Task ParkFailedTorrentAsync(TorrentInfo torrent, string category, bool blocklist, bool replace,
+        TorrentRemovalIntent intent, CancellationToken ct = default) => Task.CompletedTask;
 
     Task ReconcileFailedTorrentMovesAsync(string category, CancellationToken ct = default) => Task.CompletedTask;
+
+    Task ReconcilePreparedQueueAttributionAsync(string instance, CancellationToken ct = default) => Task.CompletedTask;
 
     Task ReconcileImportRescuesAsync(string category, CancellationToken ct = default) => Task.CompletedTask;
 
@@ -41,6 +45,8 @@ public interface IArrImportService
     /// </summary>
     Task PrepareStalledBlocklistAsync(TorrentInfo torrent, string category, CancellationToken ct = default)
         => Task.CompletedTask;
+    Task PrepareStalledBlocklistAsync(TorrentInfo torrent, string category, TorrentRemovalIntent intent, CancellationToken ct = default)
+        => Task.CompletedTask;
     Task ProcessStalledBlocklistAsync(TorrentInfo torrent, string category, bool removed, CancellationToken ct = default)
         => Task.CompletedTask;
 
@@ -48,12 +54,13 @@ public interface IArrImportService
         => Task.CompletedTask;
 }
 
-public enum ImportRescueOutcome { NotApplicable, Pending, Confirmed, Unconfirmed }
+public enum ImportRescueOutcome { NotApplicable, Pending, Confirmed, Unconfirmed, PayloadChanged }
 
 public class ImportResult
 {
     public bool Success { get; set; }
     public bool Deferred { get; set; }
+    public bool RoutineDeferral { get; init; }
     public string Message { get; set; } = "";
     public int? CommandId { get; set; }
 }

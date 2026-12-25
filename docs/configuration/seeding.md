@@ -14,8 +14,36 @@ configured AND/OR combination and any legacy minimum seeding requirements. Incom
 torrents must pass minimum age and stalled grace: `StalledDelay = -1` holds them indefinitely,
 `0` adds no stalled grace, and positive values require that many idle minutes.
 Custom-format failures, failed categories, missing files, Arr errors, and maintenance actions
-cannot bypass these checks. HnR always retains its own veto. Changed torrent activity,
+cannot bypass these checks. HnR retains its veto for all remaining or unverified registrations.
+
+A real tracker that explicitly reports the torrent deleted, not found, or unregistered
+in a failure response no longer contributes a protection obligation or tracker-specific
+seeding override, but only when every announce URL for that host confirms the loss.
+Authentication failures, network errors, unknown statuses and other tracker obligations
+remain protected. Tracker recovery reinstates its policy. For a completed torrent with
+all real registrations definitively lost, verified zero connected peers and no upload activity,
+ratio and seeding-time targets no longer delay configured removal; Never remove and other
+ordinary safeguards still apply. In automatically managed categories, an incomplete
+torrent whose real trackers all confirm registration loss and whose fresh reported speed
+is 0–1,024 B/s may use failed-download handling without the stalled timer. Minimum age,
+Never remove, exclusions, free-space and recovery guards, import and shared-file checks,
+and configured failed-category routing or recycling still apply. Changed torrent activity,
 category, location, or re-addition invalidates an earlier removal decision.
+
+## Persistent idle and stall deadlines
+
+Torrentarr stores idle upload, metadata and stalled-download timer start and expiry
+as UTC timestamps in its database, scoped to the client, torrent hash, addition
+time and timer type. Restarting or replacing the container does not restart an
+unchanged timer; changing the grace duration recalculates its deadline. Client-reported seeding time and valid download activity timestamps are preferred.
+An unavailable connection, failed response or omitted torrent in a category-filtered result cannot prove disappearance.
+A complete authoritative client inventory or verified lookup can invalidate an absent or replaced torrent; fresh
+progress, observed interruption, or a resumed download resets the applicable clock.
+An expired timer is only a reason to reevaluate the current torrent: the final
+client, storage, import and HnR checks still apply. Time offline is not proof of
+tracker seeding credit. A deliberate database-only backup restore is different from
+a normal restart: a backup cannot atomically include concurrent on-disk interruption
+receipts, so restored observational clocks are conservatively re-established.
 
 ## Finished uploads that are paused
 
@@ -57,45 +85,38 @@ Protection = { Enabled = false }
 
 [[Trackers]]
 ClientIds = ["seedbox"]
-Name = 'TorrentLeech Power User'
-URI = 'https://tracker.torrentleech.org'
-Priority = 0
-Protection = { Enabled = true, Policy = 'torrentleech-power', AllowClientRatioClearance = false, AdditionalSeedHours = 6.0, AccountingGraceMinutes = 60, RecoveryReserveHours = 6.0 }
-
-[[Trackers]]
-ClientIds = ["seedbox"]
-Name = 'TorrentLeech alternate host'
-URI = 'https://tracker.tleechreload.org'
-Protection = { Enabled = true, Policy = 'torrentleech-power', AllowClientRatioClearance = false }
-
-[[Trackers]]
-ClientIds = ["seedbox"]
-Name = 'OnlyEncodes'
-URI = 'https://tracker.onlyencodes.cc'
-Protection = { Enabled = true, Policy = 'onlyencodes', AllowClientRatioClearance = false, FulfillmentHours = 168.0, DeadlineStart = 'added', AdditionalSeedHours = 6.0, AccountingGraceMinutes = 60, RecoveryReserveHours = 6.0 }
+Name = 'My private tracker'
+URI = 'https://tracker.example'
+Protection = { Enabled = true, CompletionMode = 'time', MinimumSeedHours = 36.0, DownloadThresholdPercent = 10.0, AdditionalSeedHours = 6.0, AccountingGraceMinutes = 60 }
 ```
 
-Replace the example tracker hosts with the hosts actually reported by your client;
-this file does not discover tracker accounts or rules. Configure every reported private tracker alias, including alternate TorrentLeech hosts; an unconfigured alias preserves protection. A host matches itself and
-subdomains, never unrelated suffixes. New protection is opt-in by adding Protection.
-Before enabling automation, preview its decisions. Adding a policy begins conservative
-observations; it does not invent past tracker credit.
+Replace the example host and numbers with the hostname and rules reported by your
+own tracker. Torrentarr does not discover tracker accounts, requirements, or
+alternate domains. List every separate private tracker domain that the client
+reports. A configured host matches itself and subdomains, never unrelated suffixes.
+An unmatched private tracker keeps the torrent protected. Preview protection
+decisions before enabling automatic removal.
 
 ## Tracker protection
 
-| Tracker | Completed torrent clearance | Partial download | Fulfillment deadline |
-| --- | --- | --- | --- |
-| TorrentLeech Power User | Eight days of seeding OR tracker-recorded ratio 1.0 | At or above 10%, preserve until complete; neither ratio nor time clears an incomplete download | Eight days is a minimum, not a deadline |
-| OnlyEncodes | 48 hours after completion, regardless of ratio and freeleech | At or above 10%, preserve until complete; incomplete downloads cannot clear by ratio/time | User-supplied text says both 198 hours and seven days; default warnings use 168 hours from start, awaiting confirmation |
-| Unknown private tracker | Preserve and report until configured | Preserve and report | Unknown |
-
-TorrentLeech rules are documented in its [HnR rules](https://wiki.torrentleech.org/doku.php/hnr)
-and [user classes](https://wiki.torrentleech.org/doku.php/user_classes). Freeleech
-remains protected. OnlyEncodes rules above are supplied by the account owner; its
-0.4 overall account-ratio requirement is separate from per-torrent seed-time clearance.
 A matching tracker with no configured protection inherits client/category protection.
 `Protection.Enabled = false` explicitly disables that rule's inherited requirement;
 other applicable tracker obligations still apply. Unknown private trackers remain preserved.
+No tracker brand has a built-in policy.
+
+### Upgrading from named presets
+
+Torrentarr converts recognized legacy protection presets already present in
+`config.toml` to explicit rules and keeps the original as `config.toml.bak`.
+The migration applies even if the file already declares the current schema
+version. It does not configure new trackers or add hostname aliases. Review
+the explicit settings against your provider's current requirements. Unknown
+preset values still fail validation rather than weakening a protection rule.
+
+Seeding observations restart for the converted rule without reusing the old
+preset's seeding credit. Previously observed download thresholds remain in
+effect. Time-only presets that required active seeding through accounting
+grace keep that requirement as an explicit setting.
 
 ### Protection controls
 
@@ -105,13 +126,12 @@ Each tracker row may have a Protection table. New tracker policies use the follo
 | --- | --- |
 | Enabled | Omitted fields inherit. The root default is true; false explicitly disables the inherited requirement |
 | CompletionMode | `or` by default; `time`, `ratio`, `and`, or `or` for completed torrents only |
-| Policy | `custom`; also `torrentleech-power` and `onlyencodes` |
-| MinimumSeedHours | 48 hours for custom; presets enforce 192/48 hours respectively |
-| MinimumRatio | 1.0 for custom; TorrentLeech preset uses 1.0 |
-| AllowClientRatioClearance | false; client ratio alone does not prove tracker acceptance; OnlyEncodes never clears by ratio |
-| DownloadThresholdPercent | 10%; presets enforce 10%. Preservation starts at exactly the threshold for every policy |
-| FulfillmentHours | absent means no deadline for custom/TorrentLeech; OnlyEncodes defaults to an unconfirmed 168-hour warning window |
-| DeadlineStart | `added`; optional `completed` for a configured custom deadline |
+| MinimumSeedHours | 48 hours unless set explicitly; enter the tracker's requirement |
+| MinimumRatio | 1.0; enter the tracker's requirement if ratio clearance applies |
+| AllowClientRatioClearance | false; client ratio alone does not prove tracker acceptance |
+| DownloadThresholdPercent | 10%; preservation starts at exactly the configured threshold |
+| FulfillmentHours | Absent means no deadline |
+| DeadlineStart | `added`; optional `completed` for a configured deadline |
 | AdditionalSeedHours | Six additional observed hours after the mandatory minimum |
 | AccountingGraceMinutes | 60 minutes of consecutive healthy accounting evidence after requirements are met |
 | RecoveryReserveHours | Six hours reserved before the fulfillment boundary for recovery |
@@ -190,6 +210,14 @@ separate from mandatory completion-based protection observations.
 ### RemoveTorrent
 
 -1 never; 1 ratio; 2 time; 3 either; 4 both. HnR protection still gates removal.
+
+The effective mode is checked after client, category, Arr, and tracker overrides.
+Ratio-only requires a positive ratio, time-only requires a positive duration,
+either requires at least one positive limit, and both requires both. An
+existing contradictory configuration is shown in Issues without preventing
+startup. Saving a new contradiction is rejected. To retire ordinary torrents
+that never attract peers, configure mode 3 with a positive time; it does not
+waive any HnR obligations.
 
 ### Retirement guards
 
@@ -295,9 +323,9 @@ to resume. Review client global stop/queue settings separately.
 ## Troubleshooting
 
 Before changing a policy, inspect tracker messages, privacy, completion timestamp,
-current state, client counter resets, and the labeled protection evidence. Roughly
-seven days does not satisfy the TorrentLeech Power User eight-day time route.
-OnlyEncodes mandatory time begins at completion, not when a torrent was added.
+current state, client counter resets, and the labeled protection evidence.
+Mandatory completed seeding time is separate from the optional fulfillment
+deadline and is not measured from when a torrent was added.
 Client upload/download counters and screenshots cannot establish the exact cause
 of a tracker warning. Do not remove/re-add a torrent to try to erase an obligation.
 

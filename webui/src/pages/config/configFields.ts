@@ -55,6 +55,9 @@ function fields(
           ? (value) => Number(value)
           : undefined,
       options: f.options,
+      ruleOptions: f.ruleOptions?.filter(
+        (option) => !arrType || option.arrKinds.includes(arrType),
+      ),
       placeholder: f.placeholder,
       description:
         f.description ??

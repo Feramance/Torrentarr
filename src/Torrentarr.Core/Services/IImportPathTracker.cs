@@ -6,11 +6,11 @@ namespace Torrentarr.Core.Services;
 public interface IImportPathTracker
 {
     bool IsPathAlreadyScanned(string instanceId, string normalizedPath);
+    string? GetScannedHash(string instanceId, string normalizedPath);
     bool IsHashAlreadyScanned(string instanceId, string hash);
     DateTimeOffset? GetScanStartedAt(string instanceId, string hash);
     void Clear();
     void InvalidateTorrent(string instanceId, string hash);
     void MarkScanned(string instanceId, string normalizedPath, string hash, DateTimeOffset? submittedAt = null);
-    void RemoveEmptyPathsUnder(string completedFolderRoot);
-    void ClearIfFolderEmpty(string completedFolderRoot);
+    void PruneMissingPathsUnder(string root);
 }

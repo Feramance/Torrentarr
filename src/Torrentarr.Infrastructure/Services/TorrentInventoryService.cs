@@ -1,3 +1,4 @@
+using System.Net;
 using Torrentarr.Core.Configuration;
 using Microsoft.Extensions.Logging;
 using Torrentarr.Core.Interfaces;
@@ -41,7 +42,8 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                 Issue("file-enumeration-unsupported", "Client cannot enumerate file ownership.");
             var local = required.HasFlag(InventoryRequirements.LocalFiles);
             if (local)
-                foreach (var error in paths.Validate(cfg.Maintenance.PathMappings)) Issue("invalid-mapping", error);
+                foreach (var error in paths.Validate(cfg.Maintenance.PathMappings))
+                    Issue(error.StartsWith("inaccessible-local-root", StringComparison.Ordinal) ? "inaccessible-local-root" : "invalid-mapping", error);
             List<TorrentInfo> torrents;
             try { torrents = await client.GetTorrentsAsync(cancellationToken: ct); }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -70,11 +72,32 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                     await InspectTorrentAsync(torrent);
             }
 
-            async Task InspectTorrentAsync(TorrentInfo torrent, Task<List<TorrentFileRecord>?>? fileList = null)
+            async Task InspectTorrentAsync(TorrentInfo torrent, Task<(List<TorrentFileRecord>? Files, bool Missing)>? fileList = null)
             {
                 ct.ThrowIfCancellationRequested();
                 torrent.ClientInstanceId = id;
                 var item = new TorrentInventoryItem { Torrent = torrent, Client = new(client.Identity, client.Capabilities) };
+                var filesRequired = required.HasFlag(InventoryRequirements.Files) && client.Capabilities.FileEnumeration;
+                var (files, filesNotFound) = filesRequired
+                    ? await (fileList ?? FetchFilesAsync(torrent)) : (null, false);
+                if (filesNotFound && (await RecheckAsync(torrent)).Absent) return;
+
+                if (required.HasFlag(InventoryRequirements.Trackers))
+                {
+                    try { item.Trackers.AddRange(await client.GetTorrentTrackersAsync(torrent.Hash, ct)); item.TrackersComplete = true; }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        if (IsNotFound(ex))
+                        {
+                            var (absent, ownershipUncertain) = await RecheckAsync(torrent);
+                            if (absent) return;
+                            // The earlier file list cannot prove ownership if we cannot establish the same incarnation.
+                            if (ownershipUncertain) files = null;
+                        }
+                        Issue("tracker-list-failed", "Tracker inspection failed.", torrent, blocksOwnership: false);
+                    }
+                }
+
                 result.Torrents.Add(item);
                 if (required.HasFlag(InventoryRequirements.Properties) && !torrent.IsPrivate.HasValue)
                 {
@@ -89,9 +112,6 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                     {
                         try
                         {
-                            var files = fileList == null
-                                ? await client.GetTorrentFilesAsync(torrent.Hash, ct)
-                                : await fileList;
                             if (files == null) throw new IOException("Torrent file enumeration failed.");
                             item.FilesComplete = files.Count > 0 || torrent.Size == 0;
                             item.RecycleFilesComplete = item.LocalFilesComplete = local && item.FilesComplete;
@@ -119,7 +139,9 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                                     if (code != null)
                                     {
                                         item.LocalFilesComplete = false;
-                                        expectedMissing = code == "missing-file" && (file.Priority == 0 || file.Progress < 1 && !file.IsSeed);
+                                        expectedMissing = code == "missing-file" && (file.Priority == 0
+                                            || file.Progress < 1 && !file.IsSeed
+                                                && !torrent.State.Equals("missingFiles", StringComparison.OrdinalIgnoreCase));
                                         if (!expectedMissing)
                                         {
                                             item.RecycleFilesComplete = false;
@@ -138,18 +160,24 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
                         }
                     }
                 }
-                if (required.HasFlag(InventoryRequirements.Trackers))
-                {
-                    try { item.Trackers.AddRange(await client.GetTorrentTrackersAsync(torrent.Hash, ct)); item.TrackersComplete = true; }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    { Issue("tracker-list-failed", "Tracker inspection failed.", torrent, blocksOwnership: false); }
-                }
             }
 
-            async Task<List<TorrentFileRecord>?> FetchFilesAsync(TorrentInfo torrent)
+            async Task<(List<TorrentFileRecord>? Files, bool Missing)> FetchFilesAsync(TorrentInfo torrent)
             {
-                try { return await client.GetTorrentFilesAsync(torrent.Hash, ct); }
-                catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
+                try { return (await client.GetTorrentFilesAsync(torrent.Hash, ct), false); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { return (null, IsNotFound(ex)); }
+            }
+
+            async Task<(bool Absent, bool OwnershipUncertain)> RecheckAsync(TorrentInfo torrent)
+            {
+                try
+                {
+                    var current = await client.GetTorrentAsync(torrent.Hash, ct);
+                    ct.ThrowIfCancellationRequested();
+                    return current == null ? (true, false) : (false, current.AddedOn != torrent.AddedOn
+                        || current.SavePath != torrent.SavePath || current.ContentPath != torrent.ContentPath);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException) { return (false, true); }
             }
 
             void Issue(string code, string message, TorrentInfo? torrent = null, string? clientPath = null,
@@ -188,6 +216,10 @@ public sealed class TorrentInventoryService(ITorrentClientRegistry registry, Tor
         result.Warnings.AddRange(result.Diagnostics.Select(d => $"[{d.ClientInstanceId}] {d.Message} ({d.AffectedFiles} files, {d.AffectedTorrents} torrents)"));
         return result;
     }
+    internal static bool IsMappingBlocker(string code) =>
+        code is "missing-mapping" or "unmatched-prefix" or "invalid-mapping" or "inaccessible-local-root";
+
+    private static bool IsNotFound(Exception ex) => ex is HttpRequestException { StatusCode: HttpStatusCode.NotFound };
     private static bool HasEndpoint(TorrentClientInstanceConfig cfg) => !string.IsNullOrWhiteSpace(cfg.Host) && cfg.Host != "CHANGE_ME";
     private static string LocalError(string code) => code switch
     {

@@ -80,6 +80,208 @@ public class ArrSyncSearchProgressTests
     }
 
     [Fact]
+    public async Task LidarrCatalogRefreshSuppliesStockArtistIdToMissingAlbumSearch()
+    {
+        using var api = new ArrSyncStub();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new()
+        {
+            Type = "lidarr",
+            URI = api.Url,
+            Category = "test",
+            APIKey = "test",
+            Search = new() { SearchMissing = true, SearchByYear = false }
+        };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        db.Artists.Add(new() { EntryId = 101, ArrInstance = "Other", ArrId = 1 });
+        await db.SaveChangesAsync();
+
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator());
+        var executor = new Moq.Mock<Torrentarr.Core.Services.ISearchExecutor>();
+        List<Torrentarr.Core.Services.SearchCandidate> candidates = [];
+        executor.Setup(x => x.ExecuteSearchesAsync("Test",
+                Moq.It.IsAny<IEnumerable<Torrentarr.Core.Services.SearchCandidate>>(), Moq.It.IsAny<CancellationToken>()))
+            .Callback<string, IEnumerable<Torrentarr.Core.Services.SearchCandidate>, CancellationToken>((_, items, _) => candidates = items.ToList())
+            .Returns(Task.FromResult(new Torrentarr.Core.Services.SearchResult()));
+        var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor.Object, sync);
+        await sync.SyncAsync("Test");
+        await media.SearchMissingMediaAsync("test");
+        candidates.Should().ContainSingle().Which.ArtistId.Should().Be(1);
+        var album = await db.Albums.SingleAsync(a => a.ArrInstance == "Test");
+        (await db.Artists.SingleAsync(a => a.ArrInstance == "Test")).EntryId.Should().NotBe(1);
+        album.ArtistId.Should().Be(1);
+
+        // A pre-upgrade catalog can still have a zero external owner until its next normal sync.
+        album.ArrArtistId = 0;
+        await db.SaveChangesAsync();
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        candidates.Clear();
+        await media.SearchMissingMediaAsync("test");
+        candidates.Should().ContainSingle().Which.ArtistId.Should().Be(1);
+        (await db.Albums.SingleAsync(a => a.ArrInstance == "Test")).ArrArtistId.Should().Be(1);
+    }
+
+    [Theory]
+    [InlineData("lidarr", false, false)]
+    [InlineData("lidarr", true, false)]
+    [InlineData("lidarr", false, true)]
+    [InlineData("readarr", false, false)]
+    [InlineData("readarr", true, false)]
+    [InlineData("readarr", false, true)]
+    public async Task ConflictingInstalledFileEvidenceHoldsSearchUntilCatalogRecovery(string type, bool wrongOwner, bool incompleteInventory)
+    {
+        using var api = new ArrSyncStub();
+        var lidarr = type == "lidarr";
+        var kind = lidarr ? "album" : "book";
+        var owner = lidarr ? "artist" : "author";
+        var fileResource = lidarr ? "trackfile" : "bookfile";
+        string Media(int? count) => JsonSerializer.Serialize(new[] { new Dictionary<string, object>
+        {
+            ["id"] = 1, [lidarr ? "foreignAlbumId" : "foreignBookId"] = "media", ["title"] = "Media",
+            [owner + "Id"] = 1, ["monitored"] = true, ["qualityProfileId"] = 1, ["releaseDate"] = "2000-01-01T00:00:00Z",
+            ["statistics"] = count == null ? null! : new Dictionary<string, object>
+            {
+                [lidarr ? "trackFileCount" : "bookFileCount"] = count.Value, ["percentOfTracks"] = 100
+            }
+        } });
+        string Files(int ownerId, int copies = 1) => JsonSerializer.Serialize(Enumerable.Repeat(new Dictionary<string, object>
+        {
+            ["id"] = 71,
+            [kind + "Id"] = 1,
+            [owner + "Id"] = ownerId,
+            ["customFormatScore"] = 13
+        }, copies));
+
+        // Lidarr counts tracks with files, not unique physical files. Duplicate file IDs, not this count, prove a malformed response.
+        api.Responses[kind] = Media(incompleteInventory && !lidarr ? 2 : 1);
+        api.Responses[fileResource] = wrongOwner ? Files(2) : incompleteInventory ? Files(1, lidarr ? 2 : 1) : "[]";
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new()
+        {
+            Type = type,
+            URI = api.Url,
+            Category = "test",
+            APIKey = "test",
+            Search = new() { SearchMissing = true, DoUpgradeSearch = true, SearchByYear = false }
+        };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var issues = new Moq.Mock<Torrentarr.Core.Services.IOperationalIssueReporter>();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(),
+            null, null, issues.Object);
+        var executor = new Moq.Mock<Torrentarr.Core.Services.ISearchExecutor>();
+        List<Torrentarr.Core.Services.SearchCandidate> candidates = [];
+        executor.Setup(x => x.ExecuteSearchesAsync("Test",
+                Moq.It.IsAny<IEnumerable<Torrentarr.Core.Services.SearchCandidate>>(), Moq.It.IsAny<CancellationToken>()))
+            .Callback<string, IEnumerable<Torrentarr.Core.Services.SearchCandidate>, CancellationToken>((_, items, _) => candidates.AddRange(items))
+            .Returns(Task.FromResult(new Torrentarr.Core.Services.SearchResult()));
+        var media = new ArrMediaService(NullLogger<ArrMediaService>.Instance, db, config, executor.Object, sync);
+
+        await sync.SyncAsync("Test");
+        var held = lidarr
+            ? await db.Albums.Select(a => new { a.HasFile, a.Reason, a.Searched, a.CustomFormatScore }).SingleAsync()
+            : await db.Books.Select(b => new { b.HasFile, b.Reason, b.Searched, b.CustomFormatScore }).SingleAsync();
+        held.HasFile.Should().BeTrue();
+        held.Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        held.Searched.Should().BeTrue();
+        held.CustomFormatScore.Should().BeNull();
+        if (lidarr)
+        {
+            var album = await db.Albums.SingleAsync();
+            album.Searched = false;
+            album.CustomFormatMet = false;
+        }
+        else
+        {
+            var book = await db.Books.SingleAsync();
+            book.Searched = false;
+            book.CustomFormatMet = false;
+        }
+        await db.SaveChangesAsync();
+        (await media.GetCustomFormatUnmetMediaAsync("test")).UnmetMedia.Should().BeEmpty();
+        await media.SearchMissingMediaAsync("test");
+        await media.SearchQualityUpgradesAsync("test");
+        candidates.Should().BeEmpty();
+        issues.Verify(r => r.ReportAsync(Moq.It.Is<Torrentarr.Core.Services.OperationalIssueReport>(
+            r => r.Code == "arr.sync.installed-file-metadata"), Moq.It.IsAny<CancellationToken>()), Moq.Times.Once());
+
+        api.Responses[kind] = Media(lidarr ? 2 : 1);
+        api.Responses[fileResource] = Files(1);
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        await media.SearchQualityUpgradesAsync("test");
+        candidates.Should().ContainSingle().Which.Reason.Should().Be("Upgrade");
+        issues.Verify(r => r.ResolveVerifiedAsync(Moq.It.Is<Torrentarr.Core.Services.OperationalIssueReport>(
+            r => r.Code == "arr.sync.installed-file-metadata"), Moq.It.IsAny<DateTime>(), Moq.It.IsAny<string>(),
+            Moq.It.IsAny<CancellationToken>()), Moq.Times.Once());
+
+        api.Responses[kind] = Media(null);
+        api.Responses[fileResource] = "null";
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        var retained = lidarr
+            ? await db.Albums.Select(a => new { a.HasFile, a.Reason }).SingleAsync()
+            : await db.Books.Select(b => new { b.HasFile, b.Reason }).SingleAsync();
+        retained.HasFile.Should().BeTrue();
+        retained.Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+
+        api.Responses[fileResource] = Files(1);
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        var known = lidarr
+            ? await db.Albums.Select(a => new { a.HasFile, a.CustomFormatScore, a.Reason }).SingleAsync()
+            : await db.Books.Select(b => new { b.HasFile, b.CustomFormatScore, b.Reason }).SingleAsync();
+        known.HasFile.Should().BeTrue();
+        known.CustomFormatScore.Should().Be(13);
+        // File presence does not tell Lidarr whether all tracks are present.
+        known.Reason.Should().Be(lidarr ? SonarrSearchScope.FileMetadataUnavailable : "Upgrade");
+
+        api.Responses[fileResource] = "[]";
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        candidates.Clear();
+        await media.SearchMissingMediaAsync("test");
+        candidates.Should().ContainSingle().Which.Reason.Should().Be("Missing");
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("[{\"id\":1,\"albumId\":999}]")]
+    public async Task LidarrAlbumMetadataIssuesReconcileWhenTrackInventoryIsWithheld(string trackResponse)
+    {
+        using var api = new ArrSyncStub();
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Test"] = new() { Type = "lidarr", URI = api.Url, Category = "test", APIKey = "test" };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var issues = new Moq.Mock<Torrentarr.Core.Services.IOperationalIssueReporter>();
+        var sync = new ArrSyncService(NullLogger<ArrSyncService>.Instance, config, db, new DatabaseRestartCoordinator(), null, null, issues.Object);
+        await sync.SyncAsync("Test");
+        issues.Invocations.Clear();
+        db.ChangeTracker.Clear();
+
+        api.Responses["album"] = """[{"id":1,"foreignAlbumId":"album","title":"Album","artistId":1,"monitored":true,"qualityProfileId":1,"statistics":{"trackFileCount":1,"percentOfTracks":100}}]""";
+        api.Responses["track"] = trackResponse;
+        api.Responses["trackfile"] = "[]";
+        await sync.SyncAsync("Test");
+        (await db.Albums.SingleAsync()).Reason.Should().Be(SonarrSearchScope.FileMetadataUnavailable);
+        (await db.Tracks.SingleAsync()).ArrId.Should().Be(1);
+        issues.Verify(r => r.ReportAsync(Moq.It.Is<Torrentarr.Core.Services.OperationalIssueReport>(r => r.Code == "arr.sync.installed-file-metadata"), Moq.It.IsAny<CancellationToken>()), Moq.Times.Once());
+
+        api.Responses["trackfile"] = """[{"id":71,"albumId":1,"artistId":1,"customFormatScore":13}]""";
+        db.ChangeTracker.Clear();
+        await sync.SyncAsync("Test");
+        (await db.Albums.SingleAsync()).Reason.Should().NotBe(SonarrSearchScope.FileMetadataUnavailable);
+        (await db.Tracks.SingleAsync()).ArrId.Should().Be(1);
+        issues.Verify(r => r.ResolveVerifiedAsync(Moq.It.Is<Torrentarr.Core.Services.OperationalIssueReport>(r => r.Code == "arr.sync.installed-file-metadata"), Moq.It.IsAny<DateTime>(), Moq.It.IsAny<string>(), Moq.It.IsAny<CancellationToken>()), Moq.Times.Once());
+    }
+
+    [Fact]
     public async Task Tracks_LegacyTransitionUpdatesAndRemovalsStayWithinInstance()
     {
         using var api = new ArrSyncStub();

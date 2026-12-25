@@ -32,6 +32,24 @@ public class SonarrSearchScopeTests
     private List<SonarrSearchPlan> Plan(List<EpisodeFilesModel> episodes, List<SearchCandidate>? requested = null) =>
         SonarrSearchScope.Plan(requested ?? Needs(episodes), episodes, _series, _config, Now);
 
+    [Theory]
+    [InlineData("series")]
+    [InlineData("season")]
+    [InlineData("smart")]
+    public void UnverifiedInstalledMetadataNeverBroadensMissingSearch(string mode)
+    {
+        _config.SearchBySeries = mode;
+        _config.SearchMissing = true;
+        _config.QualityUnmetSearch = true;
+        var episodes = Episodes(3, 2);
+        episodes[2].QualityMet = false;
+        episodes[2].Reason = SonarrSearchScope.FileMetadataUnavailable;
+        Needs(episodes).Should().HaveCount(2).And.OnlyContain(c => c.Reason == "Missing");
+        Plan(episodes).Should().HaveCount(2).And.OnlyContain(p => p.Command == "EpisodeSearch");
+        episodes[2].Reason = "Quality";
+        Needs(episodes).Should().HaveCount(3);
+    }
+
     [Fact]
     public void UnknownAirdate_WaitsForReleaseButAllowsUpgradeAndExplicitRetry()
     {

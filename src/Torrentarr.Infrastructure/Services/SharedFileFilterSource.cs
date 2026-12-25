@@ -56,8 +56,8 @@ internal static class SharedFileFilterSource
     private static SafeFileHandle OpenUnixFile(string directory, string relativePath)
     {
         var mac = OperatingSystem.IsMacOS();
-        var noFollow = mac ? 0x100 : 0x20000;
-        var directoryOnly = mac ? 0x100000 : 0x10000;
+        var noFollow = mac ? 0x100 : LinuxOpenFlags.Current.NoFollow;
+        var directoryOnly = mac ? 0x100000 : LinuxOpenFlags.Current.DirectoryOnly;
         var closeOnExec = mac ? 0x1000000 : 0x80000;
         var nonBlocking = mac ? 0x4 : 0x800;
         var handle = new SafeFileHandle((IntPtr)OpenAt(mac ? -2 : -100, directory, directoryOnly | closeOnExec), ownsHandle: true);
@@ -75,7 +75,7 @@ internal static class SharedFileFilterSource
 
             if (handle.IsInvalid) throw new IOException("Cannot open shared list file.");
             var regular = mac
-                ? Fstat(handle, out var macMetadata) == 0 && (macMetadata.Mode & 0xf000) == 0x8000
+                ? IsMacRegularFile(handle)
                 : Statx(handle, "", 0x1000, 1, out var metadata) == 0
                     && (metadata.Mask & 1) != 0 && (metadata.Mode & 0xf000) == 0x8000;
             if (!regular) throw new IOException("Shared list source must be a regular file.");
@@ -102,8 +102,21 @@ internal static class SharedFileFilterSource
         [FieldOffset(4)] public ushort Mode;
     }
 
+    private static bool IsMacRegularFile(SafeFileHandle handle)
+    {
+        MacFileMetadata metadata;
+        // Intel Darwin retains the legacy fstat ABI alongside the 64-bit inode variant.
+        var result = RuntimeInformation.ProcessArchitecture == Architecture.X64
+            ? FstatInode64(handle, out metadata)
+            : Fstat(handle, out metadata);
+        return result == 0 && (metadata.Mode & 0xf000) == 0x8000;
+    }
+
     [DllImport("libc", EntryPoint = "fstat", SetLastError = true)]
     private static extern int Fstat(SafeFileHandle handle, out MacFileMetadata metadata);
+
+    [DllImport("libc", EntryPoint = "fstat$INODE64", SetLastError = true)]
+    private static extern int FstatInode64(SafeFileHandle handle, out MacFileMetadata metadata);
 
     [DllImport("libc", EntryPoint = "openat", SetLastError = true)]
     private static extern int OpenAt(int directoryHandle, [MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);

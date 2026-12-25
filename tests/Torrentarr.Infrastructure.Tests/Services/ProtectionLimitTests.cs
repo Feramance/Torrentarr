@@ -71,7 +71,7 @@ public sealed class ProtectionLimitTests
     public void HistoricalThresholdEvidenceSurvivesButSeedingCreditRestarts(double progress, double historicalPercent, bool observe)
     {
         var config = new TorrentarrConfig();
-        config.TorrentClients["client"] = new() { Trackers = [new() { Uri = "tracker.example", Protection = new() { Policy = "onlyencodes" } }] };
+        config.TorrentClients["client"] = new() { Trackers = [new() { Uri = "tracker.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 } }] };
         var (service, _, db) = Create(config);
         using var database = db;
         MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", "hash", "protection:tracker.example:old-policy"),
@@ -109,7 +109,7 @@ public sealed class ProtectionLimitTests
     public void ReaddedTorrentDoesNotInheritAnOlderIncarnationsThreshold()
     {
         var config = new TorrentarrConfig();
-        config.TorrentClients["client"] = new() { Trackers = [new() { Uri = "tracker.example", Protection = new() { Policy = "onlyencodes" } }] };
+        config.TorrentClients["client"] = new() { Trackers = [new() { Uri = "tracker.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 } }] };
         var (service, _, db) = Create(config);
         using var database = db;
         MaintenancePersistence.Write(db, MaintenancePersistence.Key("client", "hash", "protection-progress"),
@@ -150,11 +150,68 @@ public sealed class ProtectionLimitTests
     }
 
     [Fact]
+    public async Task UnhealthyTrackerAtDeadlineRestartsGraceBeforeRemovalIsEligible()
+    {
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new()
+        {
+            Trackers = [new()
+            {
+                Uri = "https://tracker.example/announce",
+                Protection = new()
+                {
+                    CompletionMode = "and", AllowClientRatioClearance = true, MinimumRatio = 2,
+                    MinimumSeedHours = 10 / 3600d, AdditionalSeedHours = 0,
+                    AccountingGraceMinutes = 1, FulfillmentHours = 12 / 3600d, DeadlineStart = "completed"
+                }
+            }]
+        };
+        var clock = new TestClock();
+        var (service, client, db) = Create(config, clock);
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            Progress = 1,
+            CompletionOn = clock.GetUtcNow().ToUnixTimeSeconds(),
+            State = "uploading",
+            IsPrivate = true,
+            Ratio = 2
+        };
+        var tracker = new TorrentTracker { Url = "https://tracker.example/announce", Status = 2 };
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync([tracker]);
+
+        async Task<ProtectionDecision> Observe(int elapsedSeconds, int status, bool allowed)
+        {
+            clock.Advance(TimeSpan.FromSeconds(elapsedSeconds));
+            torrent.SeedingTime += elapsedSeconds;
+            tracker.Status = status;
+            var decision = service.GetProtectionDecisions(torrent, [tracker], observe: true).Should().ContainSingle().Subject;
+            (await service.HnrAllowsDeleteAsync(torrent, "maintenance preview")).Should().Be(allowed);
+            return decision;
+        }
+
+        await Observe(0, 2, false);
+        (await Observe(10, 2, false)).ObservedSeedSeconds.Should().Be(10);
+        var expired = await Observe(2, 4, false);
+        expired.State.Should().Be("unknown");
+        expired.DeadlineMissed.Should().BeTrue();
+        (await Observe(2, 2, false)).ObservedSeedSeconds.Should().Be(10);
+        await Observe(59, 2, false);
+        await Observe(1, 2, true);
+        await Observe(1, 4, false);
+        client.Verify(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Exactly(7));
+        client.VerifyNoOtherCalls();
+    }
+
+    [Fact]
     public void ShortScanIntervalCreditsHealthySeedingAcrossBudgetedInspectionSweepsButNotLongGaps()
     {
         var config = new TorrentarrConfig();
         config.TorrentClients["client"] = new() { TorrentScanIntervalSeconds = 15 };
-        config.Trackers = [new() { ClientIds = ["client"], Uri = "tracker.example", Protection = new() { Policy = "onlyencodes" } }];
+        config.Trackers = [new() { ClientIds = ["client"], Uri = "tracker.example", Protection = new() { CompletionMode = "time", FulfillmentHours = 168 } }];
         var clock = new TestClock();
         var (service, _, db) = Create(config, clock);
         using var database = db;

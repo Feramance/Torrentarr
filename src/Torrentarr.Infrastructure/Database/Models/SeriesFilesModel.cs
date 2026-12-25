@@ -49,6 +49,8 @@ public class SeriesFilesModel
     [Column("originalprofileid")]
     public int? OriginalProfileId { get; set; }
 
+    public string? ProfileRecoveryBinding { get; set; }
+
     [Column("arrid")]
     public int ArrId { get; set; }
 }

@@ -18,6 +18,28 @@ internal static class TrackerRecovery
 {
     internal static bool RegistrationFailure(string? message) => SeedingService.TrackerMessageIndicatesDead(message);
 
+    internal static bool TorrentRegistrationLost(int? status, string? message) =>
+        TorrentTracker.IsFailureStatus(status) && message?.Trim().TrimEnd('.', '!').ToLowerInvariant() is
+            ("unregistered torrent" or "torrent not registered" or "torrent is not registered"
+            or "torrent not found" or "torrent has been deleted" or "torrent does not exist"
+            or "this torrent does not exist" or "torrent not registered with this tracker"
+            or "infohash not found" or "info hash not found");
+
+    internal static HashSet<string> LostRegistrationHosts(IReadOnlyList<TorrentTracker> trackers) => trackers
+        .Where(t => t.Tier >= 0).GroupBy(t => SeedingService.ExtractTrackerHost(t.Url))
+        .Where(g => g.Key.Length > 0 && g.All(t => TorrentRegistrationLost(t.Status, t.Msg)))
+        .Select(g => g.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    internal static IReadOnlyList<TorrentTracker> WithoutLostRegistrations(IReadOnlyList<TorrentTracker> trackers)
+    {
+        var lost = LostRegistrationHosts(trackers);
+        return lost.Count == 0 ? trackers : trackers.Where(t => t.Tier < 0 || !lost.Contains(SeedingService.ExtractTrackerHost(t.Url))).ToList();
+    }
+
+    internal static bool AllRegistrationsLost(IReadOnlyList<TorrentTracker>? trackers) =>
+        trackers != null && trackers.Any(t => t.Tier >= 0) && trackers.Where(t => t.Tier >= 0)
+            .All(t => SeedingService.ExtractTrackerHost(t.Url).Length > 0 && TorrentRegistrationLost(t.Status, t.Msg));
+
     private static bool Contains(string? message, string[] terms) => terms.Any(term =>
         message?.Contains(term, StringComparison.OrdinalIgnoreCase) == true);
 
@@ -82,7 +104,7 @@ internal static class TrackerRecovery
     {
         if (settings.Disabled) return "The torrent client is disabled.";
         if (requireTrackerRecovery && !settings.TrackerRecoveryEnabled) return "Automatic tracker recovery is disabled for this client.";
-        if (config.Revision != config.LatestRevision) return "Waiting for the latest configuration to take effect.";
+        if (!config.IsOperationCurrent()) return "Waiting for the latest configuration to take effect.";
         if (torrent.IsAutomationExcluded()) return "A manual ignore or recovery hold tag excludes this torrent from automation.";
         if (settings.Maintenance.ExcludedCategories.Contains(torrent.Category, StringComparer.OrdinalIgnoreCase))
             return $"Category '{DiagnosticText.Safe(torrent.Category)}' is excluded from automatic recovery.";
@@ -157,7 +179,7 @@ internal static class TrackerRecovery
         }
         var ownerKey = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
         var owner = MaintenancePersistence.Read<PauseOwnership>(db, ownerKey);
-        if (!stopped && owner.Owned)
+        if (!stopped && owner.Owned && owner.Matches(torrent) && TorrentStateCommands.PendingCommand(db, torrent)?.Kind != TorrentStateCommands.RoutinePause)
             await MaintenancePersistence.DeleteAsync(db, ownerKey, ct);
         // Reannounce affects every tracker on the torrent, so never repeat a definitive rejection.
         if (real.Any(t => PermanentRejection(t.Msg)))
@@ -180,9 +202,11 @@ internal static class TrackerRecovery
             if (decisions.Any(d => d.StoragePauseRisk)
                 || TorrentTags.Has(torrent.Tags, TorrentTags.FreeSpacePaused)
                 || FreeSpaceService.OwnsStoragePause(torrent, torrent.ClientInstanceId, db)
-                || db.TorrentLibrary.Any(t => t.QbitInstance == torrent.ClientInstanceId && t.Hash == torrent.Hash && t.FreeSpacePaused))
+                || FreeSpacePauseGuard.IsTaglessMarked(db, torrent))
             { Describe("Torrentarr paused this torrent for storage. It will resume when the allocator can fit it above the configured reserve."); return false; }
-            if (!owner.Owned || owner.AddedOn != torrent.AddedOn)
+            if (!settings.AutoResume)
+            { Describe("Automatic resume is disabled for this torrent client."); return false; }
+            if (!owner.Owned || !owner.Matches(torrent))
             { Describe("Paused torrent has no Torrentarr pause ownership; automatic resume withheld."); return false; }
             if (torrent.Progress < 1 && settings.FreeSpace.Any(m => m.Enabled))
             { Describe("Waiting for the free-space allocator before resuming."); return false; }
@@ -190,6 +214,7 @@ internal static class TrackerRecovery
             { Describe("Waiting for fresh inventory to confirm native stop limits are cleared."); return false; }
             if (notBefore > now)
             { Describe("Waiting for the tracker announce cooldown before resuming.", notBefore); return false; }
+            var observedAt = DateTime.UtcNow.Ticks;
             var current = (await client.GetTorrentsAsync(cancellationToken: ct)).FirstOrDefault(t =>
                 t.Hash.Equals(torrent.Hash, StringComparison.OrdinalIgnoreCase));
             if (current == null || !SeedingService.SameRemovalCandidate(torrent, current)
@@ -197,10 +222,11 @@ internal static class TrackerRecovery
                 || current.RatioLimit != -1 || current.SeedingTimeLimit != -1 || current.InactiveSeedingTimeLimit is not (null or -1)
                 || current.IsAutomationExcluded() || TorrentTags.Has(current.Tags, TorrentTags.FreeSpacePaused)
                 || TorrentTags.MatchAny(current.Tags, settings.Maintenance.ExcludedTags) != null
-                || config.Revision != config.LatestRevision)
+                || !config.IsOperationCurrent())
             { Describe("Fresh torrent state does not permit automatic resume."); return false; }
-            Describe(await client.ResumeTorrentAsync(torrent.Hash, ct)
-                ? "Resume requested; waiting for a fresh observation." : "Client did not confirm automatic resume. " + failureObservation.Failure?.Summary);
+            current.ClientInstanceId = torrent.ClientInstanceId;
+            Describe(await TorrentStateCommands.SetRunningAsync(db, client, current, true, observedAt, ct)
+                ? "Resume requested; waiting for a fresh observation." : "Automatic resume was deferred or not confirmed.");
             return false;
         }
         if (stopped || torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase)

@@ -1,5 +1,7 @@
 # Health Monitoring
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../troubleshooting/debug-logging.md).
+
 Torrentarr continuously monitors the health of your torrents, detecting and handling issues automatically to ensure smooth media downloads.
 
 ---
@@ -199,6 +201,15 @@ ReSearchStalled = false
   client removal before blocklisting. Arr `ReSearch` controls replacement searches.
 - Cleanup still requires minimum age, applicable removal rules, and verified HnR
   clearance. A recovered torrent that was already blocklisted may need manual import.
+- If Arr reports the download client, Torrentarr matches the queue row by that
+  client and hash, even before Arr reports an output path. The reported client
+  must map to exactly one configured endpoint. Arr rows without a client name
+  still need unambiguous output-path evidence. This match alone neither removes
+  files nor overrides any pause, stall, or seeding rule.
+- When Arr and its download client use different mount paths, a client-specific
+  Arr Remote Path Mapping can provide that evidence. Torrentarr verifies the
+  translated full path against fresh client inventories. A basename match,
+  a conflicting mapping, or incomplete inventory is not proof.
 
 ## Slow Torrent Handling
 
@@ -705,7 +716,7 @@ graph LR
 
 4. **Check logs for detection:**
    ```bash
-   tail -f ~/logs/Radarr-Movies.log | grep -i stall
+   tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i stall
    ```
 
 ---
@@ -738,7 +749,7 @@ graph LR
 
 4. **Review validation logs:**
    ```bash
-   grep -i ffprobe ~/logs/Main.log
+   grep -i ffprobe "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log
    ```
 
 ---

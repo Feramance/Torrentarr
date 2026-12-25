@@ -4,6 +4,8 @@
     <FileVersion>7.1.0.1</FileVersion>
     <AssemblyVersion>7.1.0.1</AssemblyVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <!-- Avoid parallel test projects racing to generate optional FluentAssertions agent files. -->
+    <FluentAssertionsSkill>false</FluentAssertionsSkill>
     <Company>Torrentarr</Company>
     <Product>Torrentarr</Product>
     <Copyright>Copyright (c) 2024 Torrentarr Contributors</Copyright>

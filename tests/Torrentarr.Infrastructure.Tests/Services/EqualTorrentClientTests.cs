@@ -138,7 +138,17 @@ public class EqualTorrentClientTests
         var first = Client(id, new TorrentInfo { Hash = "abc", Category = "movies/4k", Ratio = 4, State = "uploading", Size = 10 });
         var second = Client("other", new TorrentInfo { Hash = "abc", Category = "movies", Ratio = 5, State = "uploading", Size = 20 });
         var registry = Registry((id, first), ("other", second));
-        var status = JsonSerializer.SerializeToElement(await TorrentClientApiBuilder.StatusAsync(config, registry.Object));
+        var factory = new Mock<ITorrentClientFactory>();
+        factory.SetupGet(f => f.Type).Returns("qbittorrent");
+        factory.Setup(f => f.Create(It.IsAny<string>(), It.IsAny<TorrentClientInstanceConfig>()))
+            .Returns((string name, TorrentClientInstanceConfig _) => name == id ? first.Object : second.Object);
+        first.Setup(c => c.LoginAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        second.Setup(c => c.LoginAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        using var manager = new QBittorrentConnectionManager(NullLogger<QBittorrentConnectionManager>.Instance, [factory.Object], config);
+        (await manager.EnsureAllConnectedAsync(config.GetAllTorrentClients())).Should().Be(2);
+        var status = JsonSerializer.SerializeToElement(TorrentClientApiBuilder.Status(config, manager));
+        first.Verify(c => c.GetVersionAsync(It.IsAny<CancellationToken>()), Times.Once);
+        second.Verify(c => c.GetVersionAsync(It.IsAny<CancellationToken>()), Times.Once);
         status.GetProperty(id).GetProperty("version").GetString().Should().Be(id + "-version");
         status.GetProperty("other").GetProperty("port").GetInt32().Should().Be(9090);
         status.GetProperty("disabled").GetProperty("alive").GetBoolean().Should().BeFalse();

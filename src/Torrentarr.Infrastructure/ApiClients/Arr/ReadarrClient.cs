@@ -12,10 +12,10 @@ public partial class ReadarrClient : IArrActivityClient
     private readonly RestClient _client;
     private readonly string _apiKey;
 
-    public ReadarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false)
+    public ReadarrClient(string baseUrl, string apiKey, bool skipTlsVerify = false, bool followRedirects = true)
     {
         _apiKey = apiKey;
-        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify));
+        _client = new RestClient(Torrentarr.Infrastructure.Http.TlsSkipHelper.CreateRestOptions(baseUrl, skipTlsVerify, followRedirects: followRedirects));
     }
 
     public async Task<List<ReadarrAuthor>> GetAuthorsAsync(CancellationToken ct = default)
@@ -74,22 +74,26 @@ public partial class ReadarrClient : IArrActivityClient
         return JsonConvert.DeserializeObject<List<ReadarrBook>>(response.Content) ?? new List<ReadarrBook>();
     }
 
-    public async Task<bool> SearchAuthorAsync(int authorId, CancellationToken ct = default)
+    public async Task<bool> SearchAuthorAsync(int authorId, CancellationToken ct = default) =>
+        (await SubmitAuthorSearchAsync(authorId, ct)).IsSuccessful;
+
+    internal Task<RestResponse> SubmitAuthorSearchAsync(int authorId, CancellationToken ct = default)
     {
         var request = new RestRequest("/api/v1/command", Method.Post);
         AddApiKeyHeader(request);
         request.AddJsonBody(new { name = "AuthorSearch", authorId });
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
+        return ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
     }
 
-    public async Task<bool> SearchBookAsync(List<int> bookIds, CancellationToken ct = default)
+    public async Task<bool> SearchBookAsync(List<int> bookIds, CancellationToken ct = default) =>
+        (await SubmitBookSearchAsync(bookIds, ct)).IsSuccessful;
+
+    internal Task<RestResponse> SubmitBookSearchAsync(List<int> bookIds, CancellationToken ct = default)
     {
         var request = new RestRequest("/api/v1/command", Method.Post);
         AddApiKeyHeader(request);
         request.AddJsonBody(new { name = "BookSearch", bookIds });
-        var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
-        return response.IsSuccessful;
+        return ArrClientResponse.ExecuteOnceAsync(_client, request, ct);
     }
 
     public async Task<ReadarrAuthor?> UpdateAuthorAsync(ReadarrAuthor author, CancellationToken ct = default)
@@ -108,8 +112,9 @@ public partial class ReadarrClient : IArrActivityClient
         return null;
     }
 
-    public Task<bool> UpdateAuthorQualityProfileAsync(int authorId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null) =>
-        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/author/{authorId}", qualityProfileId, ct, expectedProfileId);
+    public Task<bool> UpdateAuthorQualityProfileAsync(int authorId, int qualityProfileId, CancellationToken ct = default, int? expectedProfileId = null, string? expectedMedia = null) =>
+        ArrQualityProfilePut.UpdateAsync(_client, _apiKey, $"/api/v1/author/{authorId}", qualityProfileId, ct, expectedProfileId, singleSubmission: expectedMedia != null, matchesMedia: expectedMedia == null ? null : resource => resource.Value<int?>("id") == authorId
+            && resource.Value<string>("foreignAuthorId") == expectedMedia);
 
     /// <summary>
     /// Sets <c>qualityProfileId</c> on a raw Readarr author payload so a PUT keeps
@@ -224,17 +229,16 @@ public partial class ReadarrClient : IArrActivityClient
     }
 
     public async Task<List<QualityProfile>> GetQualityProfilesAsync(CancellationToken ct = default)
+        => (await ReadQualityProfileInventoryAsync(ct)).Profiles;
+
+    internal async Task<ArrQualityProfileInventory> ReadQualityProfileInventoryAsync(CancellationToken ct)
     {
         var request = new RestRequest("/api/v1/qualityprofile", Method.Get);
         AddApiKeyHeader(request);
 
         var response = await ArrClientResponse.ExecuteAsync(_client, request, ct);
         ArrClientResponse.EnsureSuccess(response, "GET /api/v1/qualityprofile");
-
-        if (string.IsNullOrEmpty(response.Content))
-            return new List<QualityProfile>();
-
-        return JsonConvert.DeserializeObject<List<QualityProfile>>(response.Content) ?? new List<QualityProfile>();
+        return ArrQualityProfileInventory.Read(response);
     }
 
     public async Task<List<ReadarrBookFile>> GetBookFilesByAuthorAsync(int authorId, CancellationToken ct = default)
@@ -330,7 +334,7 @@ public class ReadarrBook
 public class ReadarrBookStatistics
 {
     [JsonProperty("bookFileCount")]
-    public int BookFileCount { get; set; }
+    public int? BookFileCount { get; set; }
 
     [JsonProperty("sizeOnDisk")]
     public long SizeOnDisk { get; set; }
@@ -385,6 +389,9 @@ public class ReadarrQueueItem
 
     [JsonProperty("outputPath")]
     public string? OutputPath { get; set; }
+
+    [JsonProperty("downloadClient")]
+    public string? DownloadClient { get; set; }
 }
 
 public class ReadarrBookFile

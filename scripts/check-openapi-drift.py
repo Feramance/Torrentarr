@@ -389,10 +389,14 @@ def main(argv: list[str]) -> int:
     if len(argv) != 3:
         print(f"usage: {argv[0]} TORRENTARR_SPEC QBITRR_SPEC", file=sys.stderr)
         return 2
-    torrentarr = load(argv[1])
-    qbitrr = load(argv[2])
-    apply_web_auth(qbitrr)
-    errors = compare(torrentarr, qbitrr) + maintenance_drift(torrentarr) + statistics_drift(torrentarr)
+    try:
+        torrentarr = load(argv[1])
+        qbitrr = load(argv[2])
+        apply_web_auth(qbitrr)
+        errors = compare(torrentarr, qbitrr) + maintenance_drift(torrentarr) + statistics_drift(torrentarr)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(f"OpenAPI comparison could not run: {error}", file=sys.stderr)
+        return 2
     if errors:
         print(f"OpenAPI parity failed with {len(errors)} difference(s):")
         for error in errors:

@@ -22,15 +22,16 @@ internal sealed class RecycleLedger(IServiceScopeFactory? scopes)
             {
                 var entry = JsonConvert.DeserializeObject<RecycleEntry>(s.Data) ?? throw new InvalidDataException("Invalid recycle evidence; purge blocked.");
                 if (string.IsNullOrWhiteSpace(entry.ClientInstanceId) || !Path.IsPathFullyQualified(entry.Destination)
+                    || entry.StorageRoot is { } root && !Path.IsPathFullyQualified(root)
                     || entry.RecycledAt == default || entry.Key != s.Key || entry.Key != Key(entry.ClientInstanceId, entry.Destination)
                     || entry.State is not ("preparing" or "committed" or "needs-recovery" or "restored" or "purged"))
                     throw new InvalidDataException("Invalid recycle identity or timestamp; purge blocked.");
                 return entry;
             }).ToList();
     }
-    public RecycleEntry Prepare(string client, string source, string destination, string? hash = null)
+    public RecycleEntry Prepare(string client, string source, string destination, string storageRoot, string? hash = null)
     {
-        var entry = new RecycleEntry(Key(client, destination), client, source, destination, DateTimeOffset.UtcNow, "preparing", hash);
+        var entry = new RecycleEntry(Key(client, destination), client, source, destination, DateTimeOffset.UtcNow, "preparing", hash) { StorageRoot = storageRoot };
         Write(entry); return entry;
     }
     public void Write(RecycleEntry entry)

@@ -71,9 +71,12 @@ public class ArrMediaServiceSearchByYearTests
         filtered.Should().HaveCount(2);
     }
 
-    [Fact]
-    public async Task CollectYears_IgnoresUnmonitoredRows()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CollectYears_UsesTheCandidateMonitoringOption(bool unmonitored)
     {
+        var search = new SearchConfig { Unmonitored = unmonitored };
         var (svc, db) = Create(new SearchYearCursor());
         db.Movies.AddRange(
             new MoviesFilesModel { Title = "Unmon", ArrInstance = "Radarr", Year = 1999, ArrId = 1, Monitored = false },
@@ -98,12 +101,12 @@ public class ArrMediaServiceSearchByYearTests
         await db.SaveChangesAsync();
 
         var movieYears = await svc.CollectYearsAsync(
-            "Radarr", new ArrInstanceConfig { Type = "radarr" }, CancellationToken.None);
-        movieYears.Should().Equal(2020);
+            "Radarr", new ArrInstanceConfig { Type = "radarr", Search = search }, CancellationToken.None);
+        movieYears.Should().Equal(unmonitored ? [1999, 2020] : [2020]);
 
         var bookYears = await svc.CollectYearsAsync(
-            "Readarr", new ArrInstanceConfig { Type = "readarr" }, CancellationToken.None);
-        bookYears.Should().Equal(2018);
+            "Readarr", new ArrInstanceConfig { Type = "readarr", Search = search }, CancellationToken.None);
+        bookYears.Should().Equal(unmonitored ? [2001, 2018] : [2018]);
 
         var futureYear = DateTime.UtcNow.Year + 1;
         db.Episodes.AddRange(
@@ -155,8 +158,13 @@ public class ArrMediaServiceSearchByYearTests
 
         var episodeYears = await svc.CollectYearsAsync(
             "Sonarr",
-            new ArrInstanceConfig { Type = "sonarr", Search = new SearchConfig { SearchInReverse = true } },
+            new ArrInstanceConfig { Type = "sonarr", Search = new SearchConfig { SearchInReverse = true, Unmonitored = unmonitored } },
             CancellationToken.None);
-        episodeYears.Should().Equal(2020);
+        episodeYears.Should().Equal(unmonitored ? [2020, 2010, 1999] : [2020]);
+
+        search.SearchByYear = true;
+        var selected = await svc.ApplySearchByYearAsync("Radarr", new() { Type = "radarr", Search = search },
+            [new() { Year = 1999 }, new() { Year = 2020 }], CancellationToken.None);
+        selected.Should().ContainSingle().Which.Year.Should().Be(unmonitored ? 1999 : 2020);
     }
 }

@@ -1,5 +1,7 @@
 # Seerr Integration
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](../../troubleshooting/debug-logging.md).
+
 !!! tip "Requestrr Integration"
     Want Discord-based requests? You can use Requestrr with an Overseerr backend,
     then Torrentarr will automatically process those requests.
@@ -44,6 +46,15 @@ graph LR
 5. **Efficient Polling**: Caches release dates to avoid redundant API calls
 
 ---
+
+When Ombi and Seerr are both enabled, either can give an item request priority.
+Torrentarr saves their verified requests separately per Arr instance. A failed
+poll keeps the last verified requests from that provider; disabling it removes
+its contribution without clearing the other provider's. Changing Seerr's 4K
+setting does not carry priority across the two modes. On upgrade, older flags
+without provider attribution can remain during an incomplete first refresh
+while the observed policy stays unchanged; Torrentarr never assigns them to
+either provider.
 
 ## Configuration
 
@@ -202,7 +213,7 @@ Check logs for Seerr activity:
 docker logs -f torrentarr 2>&1 | grep -i seerr
 
 # Native
-tail -f ~/logs/Radarr-Movies.log | grep -i seerr
+tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i seerr
 ```
 
 Expected log entries:
@@ -402,7 +413,7 @@ Is4K = true  # Separate 4K flag
    ```
 5. ✅ Check Torrentarr logs for Seerr errors:
    ```bash
-   tail -f ~/logs/Radarr-Movies.log | grep -i seerr
+   tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i seerr
    ```
 6. ✅ Verify content has been **released** (not scheduled for future date)
 
@@ -441,7 +452,7 @@ Is4K = true  # Separate 4K flag
 3. ✅ Ensure Seerr requests are marked correctly (4K flag set)
 4. ✅ Review Torrentarr logs for request filtering:
    ```bash
-   tail -f ~/logs/Radarr-4K.log | grep -i "4k\|is4k"
+   tail -f "$LOG_DIR"/worker-Radarr-4K-$(date +%Y%m%d)*.log | grep -i "4k\|is4k"
    ```
 
 ---
@@ -463,7 +474,7 @@ Is4K = true  # Separate 4K flag
    ```
 4. ✅ Check logs for release date detection:
    ```bash
-   tail -f ~/logs/Radarr-Movies.log | grep -i "release"
+   tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i "release"
    ```
 
 ---
@@ -480,7 +491,7 @@ Is4K = true  # Separate 4K flag
 4. ✅ Check Radarr/Sonarr has the content as "Monitored"
 5. ✅ Review Torrentarr search logs:
    ```bash
-   tail -f ~/logs/Radarr-Movies.log | grep -i "search\|seerr"
+   tail -f "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log | grep -i "search\|seerr"
    ```
 
 ---

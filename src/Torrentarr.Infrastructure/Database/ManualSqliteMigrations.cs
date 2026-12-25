@@ -19,10 +19,12 @@ public static class ManualSqliteMigrations
                 Instance TEXT NOT NULL, Loop TEXT NOT NULL, Type TEXT NOT NULL, Source TEXT NOT NULL,
                 SubjectType TEXT NOT NULL, SubjectId TEXT NOT NULL, Summary TEXT NOT NULL,
                 Outcome TEXT NOT NULL, Details TEXT NOT NULL, ClientInstance TEXT NOT NULL,
-                Server TEXT NOT NULL, CommandId INTEGER, SubmittedAt INTEGER, CompletedAt INTEGER
+                Server TEXT NOT NULL, CommandId INTEGER, SubmittedAt INTEGER, CompletedAt INTEGER, ReconciliationInstance TEXT, ArrType TEXT
             );
             """);
         AddColumnIfMissing(db, "torrentarr_worker_history", "RunId", "TEXT NOT NULL DEFAULT ''");
+        AddColumnIfMissing(db, "torrentarr_worker_history", "ReconciliationInstance", "TEXT");
+        AddColumnIfMissing(db, "torrentarr_worker_history", "ArrType", "TEXT");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_instance ON torrentarr_worker_history (Instance, Id)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_loop ON torrentarr_worker_history (Instance, Loop, Id)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_history_type ON torrentarr_worker_history (Type, Id)");
@@ -42,7 +44,24 @@ public static class ManualSqliteMigrations
         AddColumnIfMissing(db, "torrentarr_operational_issues", "EvidenceJson", "TEXT");
         AddColumnIfMissing(db, "torrentarr_operational_issues", "DismissedAt", "TEXT");
         db.Database.ExecuteSqlRaw("UPDATE torrentarr_operational_issues SET Category = 'system' WHERE Code = 'shared-file-filter' AND Category = 'configuration'");
+        CreateTableIfMissing(db, "torrentarr_operational_repair_attempts", """
+            CREATE TABLE IF NOT EXISTS torrentarr_operational_repair_attempts (
+                Id INTEGER PRIMARY KEY AUTOINCREMENT, IssueId INTEGER NOT NULL,
+                StartedAt TEXT NOT NULL, FinishedAt TEXT NOT NULL, Outcome TEXT NOT NULL, Detail TEXT,
+                FOREIGN KEY(IssueId) REFERENCES torrentarr_operational_issues(Id) ON DELETE CASCADE
+            );
+            """);
+        db.Database.ExecuteSqlRaw("CREATE UNIQUE INDEX IF NOT EXISTS IX_torrentarr_operational_repair_attempts_IssueId_StartedAt_Outcome ON torrentarr_operational_repair_attempts(IssueId, StartedAt, Outcome)");
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_operational_repair_attempts_FinishedAt ON torrentarr_operational_repair_attempts(FinishedAt)");
         ApplyIssueAlertTriggers(db);
+        CreateTableIfMissing(db, "torrentarr_timers", """
+            CREATE TABLE IF NOT EXISTS torrentarr_timers (
+                Client TEXT NOT NULL, Hash TEXT NOT NULL, AddedOn INTEGER NOT NULL,
+                Kind TEXT NOT NULL, Category TEXT NOT NULL, Evidence TEXT NOT NULL,
+                ObservedAtUtc INTEGER NOT NULL, StartedAtUtc INTEGER NOT NULL, ExpiresAtUtc INTEGER NOT NULL,
+                PRIMARY KEY (Client, Hash, AddedOn, Kind)
+            );
+            """);
         CreateTableIfMissing(db, "torrentarr_retirement_upload", """
             CREATE TABLE IF NOT EXISTS torrentarr_retirement_upload (
                 Client TEXT NOT NULL, Hash TEXT NOT NULL, Identity TEXT NOT NULL, Category TEXT NOT NULL,
@@ -50,6 +69,9 @@ public static class ManualSqliteMigrations
                 PRIMARY KEY (Client, Hash)
             );
             """);
+        AddColumnIfMissing(db, "moviesfilesmodel", "ProfileRecoveryBinding", "TEXT");
+        AddColumnIfMissing(db, "seriesfilesmodel", "ProfileRecoveryBinding", "TEXT");
+        AddColumnIfMissing(db, "artistfilesmodel", "ProfileRecoveryBinding", "TEXT");
         AddColumnIfMissing(db, "seriesfilesmodel", "tvdbid", "INTEGER NOT NULL DEFAULT 0");
 
         AddColumnIfMissing(db, "moviesfilesmodel", "InCinemas", "TEXT");
@@ -70,8 +92,7 @@ public static class ManualSqliteMigrations
         AddColumnIfMissing(db, "albumfilesmodel", "MinimumAvailability", "TEXT");
         AddColumnIfMissing(db, "albumfilesmodel", "customformatnames", "TEXT");
 
-        CreateTableIfMissing(db, "torrentarr_arr_samples", "CREATE TABLE IF NOT EXISTS torrentarr_arr_samples (Instance TEXT NOT NULL, Minute INTEGER NOT NULL, Type TEXT NOT NULL, QueueDepth INTEGER, CompletionObserved INTEGER NOT NULL, PRIMARY KEY (Instance, Minute));");
-        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_samples_Minute ON torrentarr_arr_samples (Minute)");
+        MigrateArrActivitySamples(db);
         MigrateArrActivityOperations(db);
         CreateTableIfMissing(db, "torrentarr_search_decisions", """
             CREATE TABLE IF NOT EXISTS torrentarr_search_decisions (
@@ -84,8 +105,7 @@ public static class ManualSqliteMigrations
         AddColumnIfMissing(db, "torrentlibrary", "autodeletependingaddedon", "INTEGER");
         AddColumnIfMissing(db, "torrentlibrary", "importsubmittedat", "INTEGER");
         AddColumnIfMissing(db, "torrentlibrary", "torrentaddedon", "INTEGER");
-        CreateTableIfMissing(db, "torrentarr_transfer_samples", "CREATE TABLE IF NOT EXISTS torrentarr_transfer_samples (ClientInstance TEXT NOT NULL, Minute INTEGER NOT NULL, DownloadRate INTEGER NOT NULL, UploadRate INTEGER NOT NULL, PRIMARY KEY (ClientInstance, Minute));");
-        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_transfer_samples_Minute ON torrentarr_transfer_samples (Minute)");
+        MigrateTransferSamples(db);
         CreateTableIfMissing(db, "torrentarr_maintenance_state", "CREATE TABLE IF NOT EXISTS torrentarr_maintenance_state (Key TEXT NOT NULL PRIMARY KEY, Data TEXT NOT NULL DEFAULT '{}');");
 
         db.Database.ExecuteSqlRaw("""
@@ -244,6 +264,7 @@ public static class ManualSqliteMigrations
         CreateIndexIfMissing(db, "idx_arrinstance_artists", "artistfilesmodel", "arrinstance");
         CreateIndexIfMissing(db, "idx_arrinstance_tracks", "trackfilesmodel", "arrinstance");
         CreateIndexIfMissing(db, "idx_arrinstance_books", "bookfilesmodel", "arrinstance");
+        AddColumnIfMissing(db, "authorfilesmodel", "ProfileRecoveryBinding", "TEXT");
         CreateIndexIfMissing(db, "idx_arrinstance_authors", "authorfilesmodel", "arrinstance");
         CreateIndexIfMissing(db, "idx_arrinstance_moviequeue", "moviequeuemodel", "arrinstance");
         CreateIndexIfMissing(db, "idx_arrinstance_episodequeue", "episodequeuemodel", "arrinstance");
@@ -316,28 +337,79 @@ public static class ManualSqliteMigrations
         transaction.Commit();
     }
 
+    private static void MigrateTransferSamples(TorrentarrDbContext db)
+    {
+        using var transaction = db.Database.BeginTransaction();
+        const string createTable = """
+            CREATE TABLE IF NOT EXISTS torrentarr_transfer_samples (
+                ClientInstance TEXT NOT NULL, EndpointBinding TEXT NOT NULL DEFAULT '', Minute INTEGER NOT NULL,
+                DownloadRate INTEGER NOT NULL, UploadRate INTEGER NOT NULL, PRIMARY KEY (ClientInstance, EndpointBinding, Minute)
+            );
+            """;
+        db.Database.ExecuteSqlRaw(createTable);
+        var hasBindingKey = db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_transfer_samples') WHERE name = 'EndpointBinding' AND pk > 0").Single() > 0;
+        if (!hasBindingKey)
+        {
+            db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_transfer_samples RENAME TO torrentarr_transfer_samples_legacy");
+            db.Database.ExecuteSqlRaw(createTable);
+            // Preserve row ids for any pending rename recovery; old endpoint identity is unknown.
+            db.Database.ExecuteSqlRaw("""
+                INSERT INTO torrentarr_transfer_samples (rowid, ClientInstance, EndpointBinding, Minute, DownloadRate, UploadRate)
+                    SELECT rowid, ClientInstance, '', Minute, DownloadRate, UploadRate FROM torrentarr_transfer_samples_legacy;
+                DROP TABLE torrentarr_transfer_samples_legacy;
+                """);
+        }
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_transfer_samples_Minute ON torrentarr_transfer_samples (Minute)");
+        transaction.Commit();
+    }
+
+    private static void MigrateArrActivitySamples(TorrentarrDbContext db)
+    {
+        using var transaction = db.Database.BeginTransaction();
+        const string createTable = """
+            CREATE TABLE IF NOT EXISTS torrentarr_arr_samples (
+                Instance TEXT NOT NULL, Server TEXT NOT NULL DEFAULT '', Type TEXT NOT NULL, Minute INTEGER NOT NULL,
+                QueueDepth INTEGER, CompletionObserved INTEGER NOT NULL, PRIMARY KEY (Instance, Server, Type, Minute)
+            );
+            """;
+        db.Database.ExecuteSqlRaw(createTable);
+        var hasServerKey = db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_arr_samples') WHERE name = 'Server' AND pk > 0").Single() > 0;
+        if (!hasServerKey)
+        {
+            db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_arr_samples RENAME TO torrentarr_arr_samples_legacy");
+            db.Database.ExecuteSqlRaw(createTable);
+            db.Database.ExecuteSqlRaw("""
+                INSERT INTO torrentarr_arr_samples (rowid, Instance, Server, Type, Minute, QueueDepth, CompletionObserved)
+                    SELECT rowid, Instance, '', Type, Minute, QueueDepth, CompletionObserved FROM torrentarr_arr_samples_legacy;
+                DROP TABLE torrentarr_arr_samples_legacy;
+                """);
+        }
+        db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_samples_Minute ON torrentarr_arr_samples (Minute)");
+        transaction.Commit();
+    }
+
     private static void MigrateArrActivityOperations(TorrentarrDbContext db)
     {
         using var transaction = db.Database.BeginTransaction();
         const string createTable = """
-            CREATE TABLE IF NOT EXISTS torrentarr_arr_operations (Instance TEXT NOT NULL, CommandId INTEGER NOT NULL, Type TEXT NOT NULL, Kind TEXT NOT NULL, Server TEXT NOT NULL, ClientInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, SubmittedAt INTEGER NOT NULL, ConfirmedAt INTEGER, Outcome TEXT NOT NULL DEFAULT 'pending', EvidenceId TEXT, PRIMARY KEY (Instance, Server, CommandId));
+            CREATE TABLE IF NOT EXISTS torrentarr_arr_operations (Instance TEXT NOT NULL, CommandId INTEGER NOT NULL, Type TEXT NOT NULL, Kind TEXT NOT NULL, Server TEXT NOT NULL, ClientInstance TEXT NOT NULL, DownloadId TEXT NOT NULL, SubmittedAt INTEGER NOT NULL, ConfirmedAt INTEGER, Outcome TEXT NOT NULL DEFAULT 'pending', EvidenceId TEXT, PRIMARY KEY (Instance, Server, Type, CommandId));
             """;
         db.Database.ExecuteSqlRaw(createTable);
-        var hasServerKey = db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_arr_operations') WHERE name = 'Server' AND pk > 0").Single() > 0;
-        if (!hasServerKey)
+        var hasTypeKey = db.Database.SqlQueryRaw<int>("SELECT COUNT(*) AS Value FROM pragma_table_info('torrentarr_arr_operations') WHERE name = 'Type' AND pk > 0").Single() > 0;
+        if (!hasTypeKey)
         {
             db.Database.ExecuteSqlRaw("""
                 ALTER TABLE torrentarr_arr_operations RENAME TO torrentarr_arr_operations_legacy;
                 """);
             db.Database.ExecuteSqlRaw(createTable);
             db.Database.ExecuteSqlRaw("""
-                INSERT INTO torrentarr_arr_operations (Instance, CommandId, Type, Kind, Server, ClientInstance, DownloadId, SubmittedAt, ConfirmedAt, Outcome, EvidenceId)
-                    SELECT Instance, CommandId, Type, Kind, Server, ClientInstance, DownloadId, SubmittedAt, ConfirmedAt, Outcome, EvidenceId
+                INSERT INTO torrentarr_arr_operations (rowid, Instance, CommandId, Type, Kind, Server, ClientInstance, DownloadId, SubmittedAt, ConfirmedAt, Outcome, EvidenceId)
+                    SELECT rowid, Instance, CommandId, Type, Kind, Server, ClientInstance, DownloadId, SubmittedAt, ConfirmedAt, Outcome, EvidenceId
                     FROM torrentarr_arr_operations_legacy;
                 DROP TABLE torrentarr_arr_operations_legacy;
                 """);
         }
-        db.Database.ExecuteSqlRaw("CREATE UNIQUE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Instance_Server_EvidenceId ON torrentarr_arr_operations (Instance, Server, EvidenceId)");
+        db.Database.ExecuteSqlRaw("CREATE UNIQUE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Instance_Server_Type_EvidenceId ON torrentarr_arr_operations (Instance, Server, Type, EvidenceId)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_SubmittedAt ON torrentarr_arr_operations (SubmittedAt)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_ConfirmedAt ON torrentarr_arr_operations (ConfirmedAt)");
         db.Database.ExecuteSqlRaw("CREATE INDEX IF NOT EXISTS IX_torrentarr_arr_operations_Instance_DownloadId ON torrentarr_arr_operations (Instance, DownloadId)");
@@ -382,6 +454,8 @@ public static class ManualSqliteMigrations
             db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries ADD COLUMN Server TEXT");
         if (!columns.Contains("OwnerCategory"))
             db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries ADD COLUMN OwnerCategory TEXT");
+        if (!columns.Contains("RetryAfterUnixSeconds"))
+            db.Database.ExecuteSqlRaw("ALTER TABLE torrentarr_sonarr_search_retries ADD COLUMN RetryAfterUnixSeconds INTEGER");
         if (addScope) RecoverReplacementRetryScope(db);
         transaction.Commit();
     }

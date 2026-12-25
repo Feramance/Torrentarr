@@ -46,7 +46,6 @@ public sealed class ProtectionObservation
     public double SeedSeconds { get; set; }
     public bool HealthySeeding { get; set; }
     public long ClientSeedSeconds { get; set; }
-    public DateTimeOffset? SeedCounterCheckpoint { get; set; }
     public double ClientRatio { get; set; }
     public long CompletionOn { get; set; }
     public double MaximumDownloadPercent { get; set; }
@@ -64,10 +63,10 @@ public static class TrackerProtectionEvaluator
     {
         if (!EvidenceMatches(observation, torrent))
             observation = new() { MaximumDownloadPercent = observation.AddedOn == torrent.AddedOn ? observation.MaximumDownloadPercent : 0 };
-        var threshold = policy.Policy is "onlyencodes" or "torrentleech-power" ? 10 : policy.DownloadThresholdPercent;
-        var completionMode = policy.Policy switch { "onlyencodes" => "time", "torrentleech-power" => "or", _ => policy.CompletionMode };
-        var minimumRatio = policy.Policy == "torrentleech-power" ? 1 : policy.MinimumRatio;
-        var requiredHours = policy.Policy switch { "onlyencodes" => 48, "torrentleech-power" => 192, _ => completionMode == "ratio" ? 0 : policy.MinimumSeedHours };
+        var threshold = policy.DownloadThresholdPercent;
+        var completionMode = policy.CompletionMode;
+        var minimumRatio = policy.MinimumRatio;
+        var requiredHours = completionMode == "ratio" ? 0 : policy.MinimumSeedHours;
         var required = requiredHours > 0 ? (requiredHours + policy.AdditionalSeedHours) * 3600 : 0;
         var result = new ProtectionDecision
         {
@@ -77,6 +76,12 @@ public static class TrackerProtectionEvaluator
             ObservedSeedSeconds = double.IsFinite(observation.SeedSeconds) ? observation.SeedSeconds : 0,
             RemainingSeedSeconds = Math.Max(0, required - (double.IsFinite(observation.SeedSeconds) ? observation.SeedSeconds : 0))
         };
+        if (policy.Policy != "custom")
+        {
+            result.UnknownReason = "explicit-tracker-rules-required";
+            result.Reason = "Named tracker presets are no longer supported; define the tracker requirements explicitly.";
+            return result;
+        }
         if (!policy.Enabled) { result.State = "eligible"; result.RemainingSeedSeconds = 0; result.Reason = "Protection is explicitly disabled."; return result; }
         if (!double.IsFinite(observation.SeedSeconds) || observation.SeedSeconds < 0
             || !double.IsFinite(observation.MaximumDownloadPercent) || observation.MaximumDownloadPercent is < 0 or > 100
@@ -97,16 +102,15 @@ public static class TrackerProtectionEvaluator
         hasObligation |= observation.SeedSeconds > 0 || observation.CompletionOn > 0;
         var ratioMet = minimumRatio > 0 && policy.AllowClientRatioClearance && double.IsFinite(torrent.Ratio) && torrent.Ratio >= minimumRatio;
         var seedMet = !partial && required > 0 && observation.SeedSeconds >= required;
-        var meets = !hasObligation || !partial && (policy.Policy == "onlyencodes" ? seedMet
-            : completionMode switch
-            {
-                "time" => seedMet,
-                "ratio" => ratioMet,
-                "and" => (required > 0 || minimumRatio > 0) && (required <= 0 || seedMet) && (minimumRatio <= 0 || ratioMet),
-                "or" => seedMet || ratioMet,
-                _ => false
-            });
-        if (meets && (ratioMet && policy.Policy != "onlyencodes" || !hasObligation))
+        var meets = !hasObligation || !partial && (completionMode switch
+        {
+            "time" => seedMet,
+            "ratio" => ratioMet,
+            "and" => (required > 0 || minimumRatio > 0) && (required <= 0 || seedMet) && (minimumRatio <= 0 || ratioMet),
+            "or" => seedMet || ratioMet,
+            _ => false
+        });
+        if (meets && (ratioMet || !hasObligation))
             result.RemainingSeedSeconds = 0;
         var confirmedAt = maximumGap.HasValue ? observation.LastObserved : now;
         var continuous = !maximumGap.HasValue || confirmedAt is { } last && now >= last
@@ -115,7 +119,8 @@ public static class TrackerProtectionEvaluator
         result.State = "protected";
         result.Reason = partial ? "Partial download cannot clear through elapsed seeding time." : "Mandatory observed seeding or accounting requirements remain unmet.";
         if (!hasObligation) { result.State = "eligible"; result.Reason = "Download threshold has not been reached."; }
-        else if (meets && healthy && (checkingRequirements || continuous && observation.EligibleSince is { } since && confirmedAt >= since.AddMinutes(policy.AccountingGraceMinutes)))
+        else if (meets && healthy && (!policy.RequireActiveSeedingDuringGrace || IsActivelySeeding(torrent, now))
+            && (checkingRequirements || continuous && observation.EligibleSince is { } since && confirmedAt >= since.AddMinutes(policy.AccountingGraceMinutes)))
         { result.State = "eligible"; result.Reason = "Configured requirements and accounting grace met using conservative local observations."; }
         else if (!healthy)
         {
@@ -132,7 +137,7 @@ public static class TrackerProtectionEvaluator
         if (result.SeedingInProgress && required > 0 && completionMode == "time")
             result.EstimatedLocalClearance = now.AddSeconds(result.RemainingSeedSeconds).Add(remainingGrace);
 
-        var hours = policy.FulfillmentHours ?? (policy.Policy == "onlyencodes" ? 168 : (double?)null);
+        var hours = policy.FulfillmentHours;
         var start = policy.DeadlineStart == "completed" ? torrent.CompletionOn : torrent.AddedOn;
         if (hours.HasValue && start > 0 && start <= now.ToUnixTimeSeconds())
         {
@@ -164,39 +169,26 @@ public static class TrackerProtectionEvaluator
     }
 
     public static void Observe(ProtectionObservation observation, TorrentInfo torrent, bool healthy, DateTimeOffset now,
-        TimeSpan maximumGap, bool batchedSeedCounter = false)
+        TimeSpan maximumGap)
     {
         if (!EvidenceMatches(observation, torrent))
         {
-            if (!batchedSeedCounter || observation.AddedOn != torrent.AddedOn || observation.CompletionOn != torrent.CompletionOn)
-                observation.SeedSeconds = 0;
+            observation.SeedSeconds = 0;
             observation.EligibleSince = null;
             observation.HealthySeeding = false;
             observation.LastObserved = null;
-            observation.SeedCounterCheckpoint = null;
         }
         if (observation.AddedOn != torrent.AddedOn) observation.MaximumDownloadPercent = 0;
         observation.AddedOn = torrent.AddedOn;
         var seeding = healthy && IsActivelySeeding(torrent, now);
         var continuous = seeding && observation.HealthySeeding && observation.LastObserved is { } last
             && now >= last && now - last <= maximumGap;
-        if (batchedSeedCounter)
-        {
-            if (!continuous || observation.SeedCounterCheckpoint is not { } checkpoint
-                || now < checkpoint || now - checkpoint > TimeSpan.FromHours(2))
-                observation.SeedCounterCheckpoint = seeding ? now : null;
-            else if (torrent.SeedingTime > observation.ClientSeedSeconds)
-            {
-                observation.SeedSeconds += Math.Min((now - checkpoint).TotalSeconds, torrent.SeedingTime - observation.ClientSeedSeconds);
-                observation.SeedCounterCheckpoint = now;
-            }
-        }
-        else if (continuous)
+        if (continuous)
             observation.SeedSeconds += Math.Min((now - observation.LastObserved!.Value).TotalSeconds, torrent.SeedingTime - observation.ClientSeedSeconds);
         if (double.IsFinite(torrent.Progress)) observation.MaximumDownloadPercent = Math.Max(observation.MaximumDownloadPercent, torrent.Progress * 100);
         observation.CompletionOn = torrent.CompletionOn;
         observation.ClientSeedSeconds = torrent.SeedingTime;
-        if (!healthy || batchedSeedCounter && !seeding) observation.EligibleSince = null;
+        if (!healthy) observation.EligibleSince = null;
         observation.HealthySeeding = seeding;
         observation.LastObserved = now;
     }

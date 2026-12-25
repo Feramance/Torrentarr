@@ -83,6 +83,7 @@ public static class UnifiedProtectionMigration
                 }
                 if (protection != null)
                 {
+                    changed |= MigrateNamedPreset(protection);
                     if (oldSchema && existing != null && !legacy && !protection.ContainsKey("Enabled"))
                     { protection["Enabled"] = true; changed = true; }
                     foreach (var key in new[] { "RequireLegacyClearance", "PartialPolicy", "ThresholdInclusive" })
@@ -94,5 +95,34 @@ public static class UnifiedProtectionMigration
         }
         Visit(root);
         return changed;
+    }
+
+    private static bool MigrateNamedPreset(TomlTable protection)
+    {
+        // Compatibility only: convert policies users already selected, never create new ones.
+        var preset = Value(protection, "Policy") as string;
+        if (preset is not ("onlyencodes" or "torrentleech-power")) return false;
+
+        var timeOnly = preset == "onlyencodes";
+        protection["Policy"] = "custom";
+        protection["CompletionMode"] = timeOnly ? "time" : Value(protection, "CompletionMode") ?? "or";
+        AtLeast("MinimumSeedHours", timeOnly ? 48.0 : 192.0);
+        if (Value(protection, "DownloadThresholdPercent") is not { } threshold || Convert.ToDouble(threshold) > 10)
+            protection["DownloadThresholdPercent"] = 10.0;
+        protection["RequireActiveSeedingDuringGrace"] = timeOnly;
+        if (timeOnly)
+        {
+            protection["AllowClientRatioClearance"] = false;
+            protection.TryAdd("FulfillmentHours", 168.0);
+        }
+        else
+            AtLeast("MinimumRatio", 1.0);
+        return true;
+
+        void AtLeast(string key, double minimum)
+        {
+            var configured = Convert.ToDouble(Value(protection, key) ?? 0);
+            if (configured >= 0 && configured < minimum) protection[key] = minimum;
+        }
     }
 }

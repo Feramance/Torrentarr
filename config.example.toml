@@ -98,6 +98,8 @@ ViewDensity = "Comfortable"
 CorsAllowedOrigins = []
 
 [qBit]
+# Automatically resume eligible paused torrents; ignored torrents and safety holds are preserved.
+AutoResume = true
 # Default path as seen by this torrent client (category creation uses this root).
 DownloadPath = "/downloads/completed"
 # Paths as seen by Torrentarr. One manager shares budgets across clients on the same filesystem.
@@ -168,6 +170,9 @@ SearchOnly = false
 
 # Processing only mode (no searches)
 ProcessingOnly = false
+# Optional. Leave omitted or empty to disable blocklisting.
+# ArrBlocklistSelectionsVersion = 1
+# ArrErrorCodesToBlocklist = ["arr-rule:custom-format-upgrade"]
 
 [Radarr-Movies.Torrent]
 StallCheckAvailability = true
@@ -188,6 +193,9 @@ Managed = true
 Category = "sonarr-tv"
 SearchOnly = false
 ProcessingOnly = false
+# Optional. Leave omitted or empty to disable blocklisting.
+# ArrBlocklistSelectionsVersion = 1
+# ArrErrorCodesToBlocklist = ["arr-rule:custom-format-upgrade"]
 
 # Example Lidarr instance for music
 [Lidarr-Music]

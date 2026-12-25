@@ -39,6 +39,76 @@ if (firstArg == "--backup-database")
         logging.CreateLogger("Torrentarr.Backup")) ? 0 : 1;
 }
 
+if (firstArg is "--sonarr-search-holds" or "--radarr-search-holds" or "--other-arr-search-holds")
+{
+    var radarr = firstArg == "--radarr-search-holds";
+    var other = firstArg == "--other-arr-search-holds";
+    var source = radarr ? "Radarr" : other ? "Lidarr/Readarr" : "Sonarr";
+    var release = Guid.Empty;
+    if (cmdArgs.Count != 1 && (cmdArgs.Count != 3 || cmdArgs[1] != "--release" ||
+        !Guid.TryParse(cmdArgs[2], out release) || release == Guid.Empty))
+    {
+        Console.Error.WriteLine($"Usage: Torrentarr.Host {firstArg} [--release HOLD_ID]");
+        return 2;
+    }
+    try
+    {
+        var path = Path.Combine(ConfigurationLoader.GetDataDirectoryPath(), "torrentarr.db");
+        if (!File.Exists(path))
+        {
+            Console.Error.WriteLine("No Torrentarr database found in the selected data directory.");
+            return 1;
+        }
+        var mode = release == Guid.Empty ? Microsoft.Data.Sqlite.SqliteOpenMode.ReadOnly : Microsoft.Data.Sqlite.SqliteOpenMode.ReadWrite;
+        var configPath = ConfigurationLoader.GetDefaultConfigPath();
+        using var ownership = HostConfigOwnership.Acquire(configPath);
+        using var mutation = release == Guid.Empty ? null : ConfigMutationGuard.EnterMutation(configPath);
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder { DataSource = path, Mode = mode }.ToString()).Options);
+        if (release != Guid.Empty)
+        {
+            if (!(radarr ? await RadarrSearchReceipt.ReleaseOfflineAsync(db, release)
+                         : other ? await OtherArrSearchReceipt.ReleaseOfflineAsync(db, release)
+                         : await SonarrSearchHolds.ReleaseOfflineAsync(db, release)))
+            {
+                Console.Error.WriteLine($"No unique matching {source} search hold found; nothing changed.");
+                return 1;
+            }
+            Console.WriteLine("Hold released. No search was sent.");
+            return 0;
+        }
+        if (radarr)
+        {
+            foreach (var hold in await RadarrSearchReceipt.ListOfflineAsync(db))
+                Console.WriteLine($"{hold.Id:D} {DiagnosticText.Safe(hold.Instance)} movie {hold.MovieId}");
+            return 0;
+        }
+        if (other)
+        {
+            foreach (var hold in await OtherArrSearchReceipt.ListOfflineAsync(db))
+                Console.WriteLine($"{hold.Id:D} {DiagnosticText.Safe(hold.Instance)} {hold.Command} {hold.MediaId}");
+            return 0;
+        }
+        foreach (var hold in await SonarrSearchHolds.ListAsync(db))
+        {
+            var scope = hold.Command switch
+            {
+                "SeriesSearch" => $"series {hold.Series}",
+                "SeasonSearch" => $"series {hold.Series} season {hold.Season}",
+                _ => $"episodes {string.Join(",", hold.Episodes)}"
+            };
+            if (hold.EndpointWide) scope += " (blocks all searches on this endpoint)";
+            Console.WriteLine($"{hold.Id:D} {hold.Created:O} {DiagnosticText.Safe(hold.Instance)} {scope}");
+        }
+        return 0;
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"{source} search holds unavailable: {DiagnosticText.Error(ex)}");
+        return 1;
+    }
+}
+
 if (firstArg == "--healthcheck" && cmdArgs.Count == 1)
 {
     try
@@ -75,6 +145,8 @@ if (firstArg is "--help" or "-h" or "--version" or "-v" or "--source" or "-s" or
         Console.WriteLine("  --gen-config, -gc    Generate default configuration.");
         Console.WriteLine("  --repair-database    Checkpoint the database WAL and check integrity.");
         Console.WriteLine("  --backup-database [destination]  Back up the database.");
+        Console.WriteLine("  --radarr-search-holds [--release HOLD_ID]  List or release an unresolved Radarr search offline.");
+        Console.WriteLine("  --sonarr-search-holds [--release HOLD_ID]  List or release an unresolved Sonarr search offline.");
         return 0;
     }
     // --version / -v: print version and exit (qBitrr parity)
@@ -106,8 +178,6 @@ if (firstArg is "--help" or "-h" or "--version" or "-v" or "--source" or "-s" or
 var basePath = ConfigurationLoader.GetDataDirectoryPath();
 var logsPath = Path.Combine(basePath, "logs");
 var dbPath = Path.Combine(basePath, "torrentarr.db");
-Directory.CreateDirectory(basePath);
-Directory.CreateDirectory(logsPath);
 
 // Config web: placeholder for redacted secrets; must be in scope before any handler that uses it
 const string REDACTED_PLACEHOLDER = "[redacted]";
@@ -116,7 +186,7 @@ const string REDACTED_PLACEHOLDER = "[redacted]";
 var levelSwitch = new LoggingLevelSwitch(LogEventLevel.Information);
 
 // Create custom sink for per-worker log files
-var workerSink = new WorkerLogEventSink(logsPath);
+var workerSink = new WorkerLogEventSink(logsPath, waitForConfiguration: true);
 
 // Configure Serilog - write to .config/logs/ (same path as API reads from) with process metadata enrichment
 Log.Logger = new LoggerConfiguration()
@@ -133,11 +203,13 @@ Log.Logger = new LoggerConfiguration()
 
 try
 {
+    Directory.CreateDirectory(logsPath);
     Log.Information("Torrentarr starting...");
 
     // TestServer clones share a fixture config; the existing test override never applies in production.
     using var ownership = ConfigurationLoader.TestConfigPathOverride != null
         ? null : HostConfigOwnership.Acquire(ConfigurationLoader.GetDefaultConfigPath());
+    var pendingUpdate = UpdateService.RecoverUpdateOnStartup();
     await InstanceRenamePersistence.RecoverAsync(ConfigurationLoader.GetDefaultConfigPath(), dbPath);
 
     // Load configuration
@@ -148,6 +220,7 @@ try
     try
     {
         (config, createdDefault) = configLoader.LoadOrCreate();
+        workerSink.AttachConfiguration(config);
 
         if (createdDefault)
             Log.Information("Created default configuration at: {Path}", ConfigurationLoader.GetDefaultConfigPath());
@@ -257,6 +330,7 @@ try
     builder.Services.AddScoped<ITorrentProcessor, TorrentProcessor>();
     builder.Services.AddScoped<IArrMediaService, ArrMediaService>();
     builder.Services.AddSingleton<SearchSubmissionTiming>();
+    builder.Services.AddSingleton<SonarrSearchHolds.ReleaseRetries>();
     builder.Services.AddScoped<ISearchExecutor, SearchExecutor>();
     builder.Services.AddScoped<QualityProfileSwitcherService>();
     builder.Services.AddSingleton<ITorrentCacheService, TorrentCacheService>();
@@ -277,6 +351,7 @@ try
     // §6.10 / §1.8: update check + auto-update
     builder.Services.AddSingleton<UpdateService>();
     builder.Services.AddHostedService<AutoUpdateBackgroundService>();
+    builder.Services.AddHostedService<FfprobeAutoUpdateService>();
 
     builder.Services.AddSingleton<IPasswordHasher, BCryptPasswordHasher>();
     builder.Services.AddSingleton<OperationalIssueReporter>();
@@ -284,7 +359,8 @@ try
     builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueReporter>());
     builder.Services.AddSingleton<SharedFileFilterService>();
     builder.Services.AddHostedService(sp => sp.GetRequiredService<SharedFileFilterService>());
-    builder.Services.AddHostedService<OperationalIssueMonitor>();
+    builder.Services.AddSingleton<OperationalIssueMonitor>();
+    builder.Services.AddHostedService(sp => sp.GetRequiredService<OperationalIssueMonitor>());
     builder.Services.AddHostedService<IssueAlertDispatcher>();
     builder.Services.AddHttpClient();
     builder.Services.AddHttpClient("ArrOpen").ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
@@ -408,6 +484,12 @@ try
         db.ConfigureWalMode();
         // Manual migrations for columns added after initial release (existing DBs skip EnsureCreated)
         ManualSqliteMigrations.Apply(db);
+        if (ownership != null)
+        {
+            TorrentCommandProcessOwner.Start(basePath);
+            await TorrentCommandProcessOwner.RecoverExitedAsync(db);
+            await SearchPredispatchOwnership.RecoverStartupPredispatchAsync(db, ConfigurationLoader.GetDefaultConfigPath(), basePath);
+        }
     }
 
     app.UseSwagger();
@@ -464,7 +546,7 @@ try
 
     app.UseWebUIAccessControl();
 
-    app.UseConfigPublication(ConfigurationLoader.GetDefaultConfigPath(), host: true);
+    app.UseConfigPublication(ConfigurationLoader.GetDefaultConfigPath());
 
     static bool MetaForceAllowed(HttpContext ctx, TorrentarrConfig cfg)
     {
@@ -485,6 +567,8 @@ try
     app.MapOperationalIssueEndpoints("/api");
     app.MapTorrentTagMigrationEndpoints("/api");
     app.MapConfigurationRenameEndpoints("/api");
+    app.MapArrRejectionRuleEndpoints("/web");
+    app.MapArrRejectionRuleEndpoints("/api");
     app.MapIssueAlertTest("/web");
     app.MapIssueAlertTest("/api");
     app.MapStatisticsEndpoints();
@@ -499,6 +583,7 @@ try
     app.MapSharedFileFilters("/api");
     app.MapFailedTorrentDestinations("/api");
     app.MapArrCatalogEndpoints();
+    app.MapLidarrCatalogEndpoints();
     app.MapRadarrMoviesEndpoints();
 
     // Home redirect: / → /ui
@@ -520,30 +605,8 @@ try
 
     foreach (var prefix in new[] { "/api", "/web" })
     {
-        app.MapGet(prefix + "/torrent-clients", async (ITorrentClientRegistry registry, TorrentarrConfig cfg) =>
-        {
-            var clients = new List<object>();
-            foreach (var (id, clientCfg) in cfg.GetAllTorrentClients())
-            {
-                var client = registry.GetClient(id);
-                string? version = null;
-                if (client != null)
-                {
-                    try { version = await client.GetVersionAsync(); } catch { /* reflected by connection state */ }
-                }
-                clients.Add(new
-                {
-                    id,
-                    QbitInstance = id,
-                    type = clientCfg.Type,
-                    connected = client != null && !string.IsNullOrWhiteSpace(version),
-                    version,
-                    capabilities = client?.Capabilities ?? TorrentClientCapabilities.None,
-                    managedCategories = clientCfg.ManagedCategories
-                });
-            }
-            return Results.Ok(clients);
-        });
+        app.MapGet(prefix + "/torrent-clients", (QBittorrentConnectionManager manager, TorrentarrConfig cfg) =>
+            Results.Ok(TorrentClientApiBuilder.Clients(cfg, manager).ToList()));
         app.MapTorrentMaintenanceEndpoints(prefix);
         app.MapPost(prefix + "/torrent-clients/{id}/reconnect", async (string id, TorrentarrConfig cfg,
             QBittorrentConnectionManager manager, WorkerProcessSupervisor workers, CancellationToken ct) =>
@@ -579,32 +642,25 @@ try
 
     // Web Meta — fetches latest release from GitHub and compares with current version
     // §6.10: GET /web/meta — version info + update state + auth flags (MetaResponse-compatible)
-    app.MapGet("/web/meta", async (HttpContext ctx, UpdateService updater, TorrentarrConfig cfg, int? force) =>
+    app.MapGet("/web/meta", async (HttpContext ctx, UpdateService updater, TorrentarrConfig cfg, IHostApplicationLifetime lifetime, int? force) =>
     {
         var forceRefresh = force.GetValueOrDefault() != 0;
         if (forceRefresh && !MetaForceAllowed(ctx, cfg))
             return Results.Json(new { error = "rate_limited", message = "Too many force refresh requests" }, statusCode: 429);
-        await updater.CheckForUpdateAsync(forceRefresh: forceRefresh);
+        if (forceRefresh) await updater.CheckForUpdateAsync(forceRefresh: true, ctx.RequestAborted);
+        else updater.QueueUpdateCheck(lifetime.ApplicationStopping);
         return Results.Ok(updater.BuildMetaResponse(cfg.WebUI));
     });
 
     // Web Status — matches TypeScript StatusResponse (no extra webui field)
-    app.MapGet("/web/status", async (TorrentarrConfig cfg, ITorrentClientRegistry registry, CancellationToken ct) =>
-    {
-        var qbitInstances = await TorrentClientApiBuilder.StatusAsync(cfg, registry, ct);
-        return Results.Ok(new
+    app.MapGet("/web/status", async (TorrentarrConfig cfg, QBittorrentConnectionManager manager, IProcessOrchestrator workers) =>
+        Results.Ok(new
         {
-            qbitInstances,
-            arrs = cfg.ArrInstances.Select(kvp => new
-            {
-                category = kvp.Value.Category,
-                name = kvp.Key,
-                type = kvp.Value.Type,
-                alive = kvp.Value.URI != "CHANGE_ME"
-            }).ToList(),
+            qbitInstances = TorrentClientApiBuilder.Status(cfg, manager),
+            arrs = TorrentClientApiBuilder.ArrStatus(cfg, await workers.GetProcessStatusAsync()).ToList(),
+            workerSupervisionSupported = true,
             ready = true
-        });
-    });
+        }));
 
     // Web Qbit Categories — full QbitCategory shape
     // Only returns categories that are configured to be monitored:
@@ -621,7 +677,7 @@ try
     // Web Processes — host tasks and real worker heartbeats; clients use /web/status.
     app.MapGet("/web/processes", async (ProcessStateManager stateMgr, TorrentarrConfig cfg, WorkerProcessSupervisor workers, TorrentarrDbContext db) =>
     {
-        var lastActions = await WorkerHistory.LastActionsAsync(db, cfg.ArrInstances.Keys);
+        var lastActions = await WorkerHistory.LastActionsAsync(db, cfg.ArrInstances);
         var processes = stateMgr.GetAll().Select(s => new
         {
             category = s.Category,
@@ -651,7 +707,7 @@ try
         }).ToList<object>();
 
         foreach (var status in (await workers.GetProcessStatusAsync()).Values)
-            processes.Add(new { category = cfg.ArrInstances.GetValueOrDefault(status.Name)?.Category ?? status.Name, name = status.Name, kind = status.Kind, pid = status.ProcessId, alive = status.IsAlive, rebuilding = false, searchesTriggered = status.SearchesTriggered, itemsSearched = status.ItemsSearched, downloadingCount = status.DownloadingCount, seedingCount = status.SeedingCount, observedAt = status.ObservedAt, observationError = status.ObservationError, pausedLastPass = status.PausedLastPass, resumedLastPass = status.ResumedLastPass, handledLastPass = status.HandledLastPass, searchSummary = status.SearchSummary, searchTimestamp = status.SearchTimestamp, queueCount = status.QueueCount, categoryCount = status.CategoryCount, metricType = status.MetricType, status = status.Status ?? (status.IsAlive ? "Running" : "Stopped"), restartKey = status.Name, restartable = true, torrent = WorkerHistory.RestoreLast(status.Torrent, status.IsAlive, status.Name, "torrent", lastActions), search = WorkerHistory.RestoreLast(status.Search, status.IsAlive, status.Name, "search", lastActions) });
+            processes.Add(new { category = cfg.ArrInstances.GetValueOrDefault(status.Name)?.Category ?? status.Name, name = status.Name, kind = status.Kind, pid = status.ProcessId, alive = status.IsAlive, rebuilding = false, searchesTriggered = status.SearchesTriggered, itemsSearched = status.ItemsSearched, downloadingCount = status.DownloadingCount, seedingCount = status.SeedingCount, observedAt = status.ObservedAt, observationError = status.ObservationError, pausedLastPass = status.PausedLastPass, resumedLastPass = status.ResumedLastPass, handledLastPass = status.HandledLastPass, searchSummary = status.SearchSummary, searchTimestamp = status.SearchTimestamp, queueCount = status.QueueCount, categoryCount = status.CategoryCount, metricType = status.MetricType, status = status.Status ?? (status.IsAlive ? "Running" : "Stopped"), restartKey = status.Name, restartable = true, torrent = WorkerHistory.RestoreLast(status.Torrent, status.IsAlive, status.Name, "torrent", lastActions, status.ConfigRevision >= cfg.Revision), search = WorkerHistory.RestoreLast(status.Search, status.IsAlive, status.Name, "search", lastActions, status.ConfigRevision >= cfg.Revision) });
 
         return Results.Ok(new { processes });
     });
@@ -699,7 +755,7 @@ try
         var files = new List<object>();
         if (Directory.Exists(logsPath))
         {
-            foreach (var file in Directory.GetFiles(logsPath, "*.log").OrderByDescending(f => f))
+            foreach (var file in LogFileApi.ListFiles(logsPath))
             {
                 var fi = new FileInfo(file);
                 files.Add(new { name = fi.Name, size = fi.Length, modified = fi.LastWriteTimeUtc.ToString("o") });
@@ -714,7 +770,7 @@ try
         if (request.Query["format"] == "json")
             return await LogFileApi.TailFromRequestAsync(logsPath, name, request, request.HttpContext.RequestAborted);
 
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         var logFile = Path.Combine(logsPath, name);
         if (!File.Exists(logFile))
@@ -727,7 +783,7 @@ try
     // Web Log Download
     app.MapGet("/web/logs/{name}/download", async (string name, HttpContext context) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         var logFile = Path.Combine(logsPath, name);
         try
@@ -741,14 +797,14 @@ try
 
     app.MapGet("/web/logs/{name}/search", (string name, HttpRequest request) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         return LogFileApi.SearchFromRequest(logsPath, name, request);
     });
 
     app.MapGet("/web/logs/{name}/stream", async (string name, HttpContext ctx) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
         {
             ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
             await ctx.Response.WriteAsJsonAsync(new { error = "Invalid log file name" });
@@ -782,206 +838,6 @@ try
         };
 
         return Results.Ok(new { arr, ready = true, counts });
-    });
-
-    // Web Lidarr Albums — tracks populated from tracks table
-    app.MapGet("/web/lidarr/{category}/albums", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, CatalogRollupService rollups, int? page, int? page_size, string? q, bool? monitored, bool? has_file, bool? quality_met, bool? is_request, bool? flat_mode) =>
-    {
-        var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
-        var currentPage = page ?? 0;
-        var currentPageSize = page_size ?? 50;
-        var skip = currentPage * currentPageSize;
-
-        var baseQuery = db.Albums.Where(a => keys.Contains(a.ArrInstance));
-        var query = baseQuery;
-        if (!string.IsNullOrEmpty(q))
-            query = query.Where(a => a.Title.Contains(q));
-        if (monitored.HasValue)
-            query = query.Where(a => a.Monitored == monitored.Value);
-        if (has_file.HasValue)
-            query = query.Where(a => has_file.Value ? a.AlbumFileId != 0 : a.AlbumFileId == 0);
-        if (quality_met.HasValue)
-            query = query.Where(a => a.QualityMet == quality_met.Value);
-        if (is_request.HasValue)
-            query = query.Where(a => a.IsRequest == is_request.Value);
-
-        // flat_mode=true: return tracks instead of album-grouped response
-        if (flat_mode == true)
-        {
-            var (_, _, trackRollupsFlat) = await rollups.GetLidarrRollupsAsync(keys);
-            var trackBaseQuery = db.Tracks.Where(t => keys.Contains(t.ArrInstance));
-            var trackTotal = await trackBaseQuery.CountAsync();
-            var trackAvailable = trackRollupsFlat.Available;
-            var trackMonitored = trackRollupsFlat.Monitored;
-            var tracksFlat = await (
-                from t in trackBaseQuery
-                join a in db.Albums on t.AlbumId equals a.EntryId into aj
-                from album in aj.DefaultIfEmpty()
-                orderby t.TrackNumber
-                select new
-                {
-                    id = t.EntryId,
-                    trackNumber = t.TrackNumber,
-                    title = t.Title,
-                    hasFile = t.HasFile,
-                    duration = t.Duration,
-                    monitored = t.Monitored,
-                    trackFileId = t.TrackFileId,
-                    albumId = t.AlbumId,
-                    albumTitle = album != null ? album.Title : null,
-                    artistTitle = album != null ? album.ArtistTitle : null,
-                    artistId = album != null ? (int?)album.ArtistId : null
-                })
-                .Skip(skip).Take(currentPageSize).ToListAsync();
-            return Results.Ok(new
-            {
-                category,
-                counts = new { available = trackAvailable, monitored = trackMonitored },
-                total = trackTotal,
-                page = currentPage,
-                page_size = currentPageSize,
-                tracks = tracksFlat
-            });
-        }
-
-        var total = await baseQuery.CountAsync();
-        var (albumRollups, _, trackRollups) = await rollups.GetLidarrRollupsAsync(keys);
-
-        var albumPage = await query
-            .OrderBy(a => a.Title)
-            .Skip(skip)
-            .Take(currentPageSize)
-            .Select(a => new
-            {
-                a.EntryId,
-                a.Title,
-                a.ArtistId,
-                a.ArtistTitle,
-                a.ReleaseDate,
-                a.Monitored,
-                a.AlbumFileId,
-                a.Reason,
-                a.QualityProfileId,
-                a.QualityProfileName
-            })
-            .ToListAsync();
-
-        var albumIds = albumPage.Select(a => a.EntryId).ToList();
-
-        var tracksForPage = await db.Tracks
-            .Where(t => keys.Contains(t.ArrInstance) && albumIds.Contains(t.AlbumId))
-            .OrderBy(t => t.TrackNumber)
-            .Select(t => new
-            {
-                albumId = t.AlbumId,
-                id = t.EntryId,
-                trackNumber = t.TrackNumber,
-                title = t.Title,
-                hasFile = t.HasFile,
-                duration = t.Duration,
-                monitored = t.Monitored,
-                trackFileId = t.TrackFileId
-            })
-            .ToListAsync();
-
-        var albums = albumPage.Select(a => new
-        {
-            album = new
-            {
-                id = a.EntryId,
-                title = a.Title,
-                artistId = a.ArtistId,
-                artistName = a.ArtistTitle,
-                releaseDate = a.ReleaseDate,
-                monitored = a.Monitored,
-                hasFile = a.AlbumFileId != 0,
-                reason = a.Reason,
-                qualityProfileId = a.QualityProfileId,
-                qualityProfileName = a.QualityProfileName
-            },
-            totals = new
-            {
-                available = tracksForPage.Count(t => t.albumId == a.EntryId && t.hasFile),
-                monitored = a.Monitored ? 1 : 0,
-                missing = tracksForPage.Count(t => t.albumId == a.EntryId && !t.hasFile)
-            },
-            tracks = tracksForPage.Where(t => t.albumId == a.EntryId).Cast<object>().ToList()
-        }).ToList();
-
-        return Results.Ok(new
-        {
-            category,
-            counts = new
-            {
-                available = albumRollups.Available,
-                monitored = albumRollups.Monitored,
-                missing = albumRollups.Missing,
-                quality_met = albumRollups.QualityMet,
-                requests = albumRollups.Requests
-            },
-            counts_tracks = new
-            {
-                available = trackRollups.Available,
-                monitored = trackRollups.Monitored,
-                missing = trackRollups.Missing
-            },
-            total,
-            page = currentPage,
-            page_size = currentPageSize,
-            albums
-        });
-    });
-
-    // Web Lidarr Tracks — paginated flat track list for a Lidarr instance
-    app.MapGet("/web/lidarr/{category}/tracks", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, int? page, int? page_size, string? q) =>
-    {
-        var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
-        var currentPage = page ?? 0;
-        var currentPageSize = page_size ?? 50;
-        var skip = currentPage * currentPageSize;
-
-        var baseQuery = db.Tracks.Where(t => keys.Contains(t.ArrInstance));
-        var query = baseQuery;
-        if (!string.IsNullOrEmpty(q))
-            query = query.Where(t => t.Title != null && t.Title.Contains(q));
-
-        var total = await baseQuery.CountAsync();
-        var availableCount = await baseQuery.CountAsync(t => t.HasFile);
-        var monitoredCount = await baseQuery.CountAsync(t => t.Monitored);
-
-        // Left join with albums for album/artist context
-        var tracksPage = await (
-            from t in query
-            join a in db.Albums on t.AlbumId equals a.EntryId into aj
-            from album in aj.DefaultIfEmpty()
-            orderby t.TrackNumber
-            select new
-            {
-                id = t.EntryId,
-                trackNumber = t.TrackNumber,
-                title = t.Title,
-                hasFile = t.HasFile,
-                duration = t.Duration,
-                monitored = t.Monitored,
-                trackFileId = t.TrackFileId,
-                albumId = t.AlbumId,
-                albumTitle = album != null ? album.Title : null,
-                artistTitle = album != null ? album.ArtistTitle : null,
-                artistId = album != null ? (int?)album.ArtistId : null
-            })
-            .Skip(skip)
-            .Take(currentPageSize)
-            .ToListAsync();
-
-        return Results.Ok(new
-        {
-            category,
-            counts = new { available = availableCount, monitored = monitoredCount, missing = total - availableCount },
-            total,
-            page = currentPage,
-            page_size = currentPageSize,
-            tracks = tracksPage
-        });
     });
 
     // Web Arr Restart
@@ -1051,6 +907,7 @@ try
                 return Results.BadRequest(new { error = "Invalid config payload" });
 
             TrackerRules.NormalizeNested(updatedConfig);
+            ArrBlocklistRules.Normalize(updatedConfig);
             InstanceRenamePersistence.Validate(cfg, updatedConfig, renames);
             TrackerRules.RenameReferences(cfg, updatedConfig, renames);
             FailedTorrentRouting.RenameReferences(cfg, updatedConfig, renames);
@@ -1240,35 +1097,28 @@ try
 
     // ==================== /api/* endpoints (Bearer token protected via middleware) ====================
 
-    app.MapGet("/api/meta", async (HttpContext ctx, UpdateService updater, TorrentarrConfig cfg, int? force) =>
+    app.MapGet("/api/meta", async (HttpContext ctx, UpdateService updater, TorrentarrConfig cfg, IHostApplicationLifetime lifetime, int? force) =>
     {
         var forceRefresh = force.GetValueOrDefault() != 0;
         if (forceRefresh && !MetaForceAllowed(ctx, cfg))
             return Results.Json(new { error = "rate_limited", message = "Too many force refresh requests" }, statusCode: 429);
-        await updater.CheckForUpdateAsync(forceRefresh: forceRefresh);
+        if (forceRefresh) await updater.CheckForUpdateAsync(forceRefresh: true, ctx.RequestAborted);
+        else updater.QueueUpdateCheck(lifetime.ApplicationStopping);
         return Results.Ok(updater.BuildMetaResponse());
     });
 
-    app.MapGet("/api/status", async (TorrentarrConfig cfg, ITorrentClientRegistry registry, CancellationToken ct) =>
-    {
-        var qbitInstances = await TorrentClientApiBuilder.StatusAsync(cfg, registry, ct);
-        return Results.Ok(new
+    app.MapGet("/api/status", async (TorrentarrConfig cfg, QBittorrentConnectionManager manager, IProcessOrchestrator workers) =>
+        Results.Ok(new
         {
-            qbitInstances,
-            arrs = cfg.ArrInstances.Select(kvp => new
-            {
-                category = kvp.Value.Category,
-                name = kvp.Key,
-                type = kvp.Value.Type,
-                alive = kvp.Value.URI != "CHANGE_ME"
-            }).ToList(),
+            qbitInstances = TorrentClientApiBuilder.Status(cfg, manager),
+            arrs = TorrentClientApiBuilder.ArrStatus(cfg, await workers.GetProcessStatusAsync()).ToList(),
+            workerSupervisionSupported = true,
             ready = true
-        });
-    });
+        }));
 
     app.MapGet("/api/processes", async (ProcessStateManager stateMgr, TorrentarrConfig cfg, WorkerProcessSupervisor workers, TorrentarrDbContext db) =>
     {
-        var lastActions = await WorkerHistory.LastActionsAsync(db, cfg.ArrInstances.Keys);
+        var lastActions = await WorkerHistory.LastActionsAsync(db, cfg.ArrInstances);
         var processes = stateMgr.GetAll().Select(s => new
         {
             category = s.Category,
@@ -1297,7 +1147,7 @@ try
             status = s.Status
         }).ToList<object>();
         foreach (var status in (await workers.GetProcessStatusAsync()).Values)
-            processes.Add(new { category = cfg.ArrInstances.GetValueOrDefault(status.Name)?.Category ?? status.Name, name = status.Name, kind = status.Kind, pid = status.ProcessId, alive = status.IsAlive, rebuilding = false, searchesTriggered = status.SearchesTriggered, itemsSearched = status.ItemsSearched, downloadingCount = status.DownloadingCount, seedingCount = status.SeedingCount, observedAt = status.ObservedAt, observationError = status.ObservationError, pausedLastPass = status.PausedLastPass, resumedLastPass = status.ResumedLastPass, handledLastPass = status.HandledLastPass, searchSummary = status.SearchSummary, searchTimestamp = status.SearchTimestamp, queueCount = status.QueueCount, categoryCount = status.CategoryCount, metricType = status.MetricType, status = status.Status ?? (status.IsAlive ? "Running" : "Stopped"), restartKey = status.Name, restartable = true, torrent = WorkerHistory.RestoreLast(status.Torrent, status.IsAlive, status.Name, "torrent", lastActions), search = WorkerHistory.RestoreLast(status.Search, status.IsAlive, status.Name, "search", lastActions) });
+            processes.Add(new { category = cfg.ArrInstances.GetValueOrDefault(status.Name)?.Category ?? status.Name, name = status.Name, kind = status.Kind, pid = status.ProcessId, alive = status.IsAlive, rebuilding = false, searchesTriggered = status.SearchesTriggered, itemsSearched = status.ItemsSearched, downloadingCount = status.DownloadingCount, seedingCount = status.SeedingCount, observedAt = status.ObservedAt, observationError = status.ObservationError, pausedLastPass = status.PausedLastPass, resumedLastPass = status.ResumedLastPass, handledLastPass = status.HandledLastPass, searchSummary = status.SearchSummary, searchTimestamp = status.SearchTimestamp, queueCount = status.QueueCount, categoryCount = status.CategoryCount, metricType = status.MetricType, status = status.Status ?? (status.IsAlive ? "Running" : "Stopped"), restartKey = status.Name, restartable = true, torrent = WorkerHistory.RestoreLast(status.Torrent, status.IsAlive, status.Name, "torrent", lastActions, status.ConfigRevision >= cfg.Revision), search = WorkerHistory.RestoreLast(status.Search, status.IsAlive, status.Name, "search", lastActions, status.ConfigRevision >= cfg.Revision) });
         return Results.Ok(new { processes });
     });
 
@@ -1339,7 +1189,7 @@ try
         var files = new List<string>();
         if (Directory.Exists(logsPath))
         {
-            foreach (var file in Directory.GetFiles(logsPath, "*.log").OrderByDescending(f => f))
+            foreach (var file in LogFileApi.ListFiles(logsPath))
                 files.Add(Path.GetFileName(file));
         }
         return Results.Ok(new { files });
@@ -1350,7 +1200,7 @@ try
         if (request.Query["format"] == "json")
             return await LogFileApi.TailFromRequestAsync(logsPath, name, request, request.HttpContext.RequestAborted);
 
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         var logFile = Path.Combine(logsPath, name);
         if (!File.Exists(logFile))
@@ -1361,7 +1211,7 @@ try
 
     app.MapGet("/api/logs/{name}/download", async (string name, HttpContext context) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         var logFile = Path.Combine(logsPath, name);
         try
@@ -1375,14 +1225,14 @@ try
 
     app.MapGet("/api/logs/{name}/search", (string name, HttpRequest request) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
             return Results.BadRequest(new { error = "Invalid log file name" });
         return LogFileApi.SearchFromRequest(logsPath, name, request);
     });
 
     app.MapGet("/api/logs/{name}/stream", async (string name, HttpContext ctx) =>
     {
-        if (!IsValidLogFileName(name))
+        if (!LogFileApi.IsValidLogFileName(name))
         {
             ctx.Response.StatusCode = StatusCodes.Status400BadRequest;
             await ctx.Response.WriteAsJsonAsync(new { error = "Invalid log file name" });
@@ -1422,203 +1272,6 @@ try
         if (instanceName != null)
             await workerMgr.RestartWorkerAsync(instanceName);
         return Results.Ok(new { success = instanceName != null, message = instanceName != null ? $"Restarted {instanceName}" : $"No worker found for category '{section}'" });
-    });
-
-    app.MapGet("/api/lidarr/{category}/albums", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, CatalogRollupService rollups, int? page, int? page_size, string? q, bool? monitored, bool? has_file, bool? quality_met, bool? is_request, bool? flat_mode) =>
-    {
-        var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
-        var currentPage = page ?? 0;
-        var currentPageSize = page_size ?? 50;
-        var skip = currentPage * currentPageSize;
-
-        var baseQuery = db.Albums.Where(a => keys.Contains(a.ArrInstance));
-        var query = baseQuery;
-        if (!string.IsNullOrEmpty(q))
-            query = query.Where(a => a.Title.Contains(q));
-        if (monitored.HasValue)
-            query = query.Where(a => a.Monitored == monitored.Value);
-        if (has_file.HasValue)
-            query = query.Where(a => has_file.Value ? a.AlbumFileId != 0 : a.AlbumFileId == 0);
-        if (quality_met.HasValue)
-            query = query.Where(a => a.QualityMet == quality_met.Value);
-        if (is_request.HasValue)
-            query = query.Where(a => a.IsRequest == is_request.Value);
-
-        // flat_mode=true: return tracks instead of album-grouped response
-        if (flat_mode == true)
-        {
-            var (_, _, trackRollupsApiFlat) = await rollups.GetLidarrRollupsAsync(keys);
-            var trackBaseQuery = db.Tracks.Where(t => keys.Contains(t.ArrInstance));
-            var trackTotal = await trackBaseQuery.CountAsync();
-            var trackAvailable = trackRollupsApiFlat.Available;
-            var trackMonitored = trackRollupsApiFlat.Monitored;
-            var tracksFlat = await (
-                from t in trackBaseQuery
-                join a in db.Albums on t.AlbumId equals a.EntryId into aj
-                from album in aj.DefaultIfEmpty()
-                orderby t.TrackNumber
-                select new
-                {
-                    id = t.EntryId,
-                    trackNumber = t.TrackNumber,
-                    title = t.Title,
-                    hasFile = t.HasFile,
-                    duration = t.Duration,
-                    monitored = t.Monitored,
-                    trackFileId = t.TrackFileId,
-                    albumId = t.AlbumId,
-                    albumTitle = album != null ? album.Title : null,
-                    artistTitle = album != null ? album.ArtistTitle : null,
-                    artistId = album != null ? (int?)album.ArtistId : null
-                })
-                .Skip(skip).Take(currentPageSize).ToListAsync();
-            return Results.Ok(new
-            {
-                category,
-                counts = new { available = trackAvailable, monitored = trackMonitored },
-                total = trackTotal,
-                page = currentPage,
-                page_size = currentPageSize,
-                tracks = tracksFlat
-            });
-        }
-
-        var total = await baseQuery.CountAsync();
-        var (albumRollupsApi, _, trackRollupsApi) = await rollups.GetLidarrRollupsAsync(keys);
-
-        var albumPage = await query
-            .OrderBy(a => a.Title)
-            .Skip(skip)
-            .Take(currentPageSize)
-            .Select(a => new
-            {
-                a.EntryId,
-                a.Title,
-                a.ArtistId,
-                a.ArtistTitle,
-                a.ReleaseDate,
-                a.Monitored,
-                a.AlbumFileId,
-                a.Reason,
-                a.QualityProfileId,
-                a.QualityProfileName
-            })
-            .ToListAsync();
-
-        var albumIds = albumPage.Select(a => a.EntryId).ToList();
-
-        var tracksForPage = await db.Tracks
-            .Where(t => keys.Contains(t.ArrInstance) && albumIds.Contains(t.AlbumId))
-            .OrderBy(t => t.TrackNumber)
-            .Select(t => new
-            {
-                albumId = t.AlbumId,
-                id = t.EntryId,
-                trackNumber = t.TrackNumber,
-                title = t.Title,
-                hasFile = t.HasFile,
-                duration = t.Duration,
-                monitored = t.Monitored,
-                trackFileId = t.TrackFileId
-            })
-            .ToListAsync();
-
-        var albums = albumPage.Select(a => new
-        {
-            album = new
-            {
-                id = a.EntryId,
-                title = a.Title,
-                artistId = a.ArtistId,
-                artistName = a.ArtistTitle,
-                releaseDate = a.ReleaseDate,
-                monitored = a.Monitored,
-                hasFile = a.AlbumFileId != 0,
-                reason = a.Reason,
-                qualityProfileId = a.QualityProfileId,
-                qualityProfileName = a.QualityProfileName
-            },
-            totals = new
-            {
-                available = tracksForPage.Count(t => t.albumId == a.EntryId && t.hasFile),
-                monitored = a.Monitored ? 1 : 0,
-                missing = tracksForPage.Count(t => t.albumId == a.EntryId && !t.hasFile)
-            },
-            tracks = tracksForPage.Where(t => t.albumId == a.EntryId).Cast<object>().ToList()
-        }).ToList();
-
-        return Results.Ok(new
-        {
-            category,
-            counts = new
-            {
-                available = albumRollupsApi.Available,
-                monitored = albumRollupsApi.Monitored,
-                missing = albumRollupsApi.Missing,
-                quality_met = albumRollupsApi.QualityMet,
-                requests = albumRollupsApi.Requests
-            },
-            counts_tracks = new
-            {
-                available = trackRollupsApi.Available,
-                monitored = trackRollupsApi.Monitored,
-                missing = trackRollupsApi.Missing
-            },
-            total,
-            page = currentPage,
-            page_size = currentPageSize,
-            albums
-        });
-    });
-
-    app.MapGet("/api/lidarr/{category}/tracks", async (string category, TorrentarrConfig cfg, TorrentarrDbContext db, int? page, int? page_size, string? q) =>
-    {
-        var keys = ArrCatalogIdentity.QueryKeys(cfg, category);
-        var currentPage = page ?? 0;
-        var currentPageSize = page_size ?? 50;
-        var skip = currentPage * currentPageSize;
-
-        var baseQuery = db.Tracks.Where(t => keys.Contains(t.ArrInstance));
-        var query = baseQuery;
-        if (!string.IsNullOrEmpty(q))
-            query = query.Where(t => t.Title != null && t.Title.Contains(q));
-
-        var total = await baseQuery.CountAsync();
-        var availableCount = await baseQuery.CountAsync(t => t.HasFile);
-        var monitoredCount = await baseQuery.CountAsync(t => t.Monitored);
-
-        var tracksPage = await (
-            from t in query
-            join a in db.Albums on t.AlbumId equals a.EntryId into aj
-            from album in aj.DefaultIfEmpty()
-            orderby t.TrackNumber
-            select new
-            {
-                id = t.EntryId,
-                trackNumber = t.TrackNumber,
-                title = t.Title,
-                hasFile = t.HasFile,
-                duration = t.Duration,
-                monitored = t.Monitored,
-                trackFileId = t.TrackFileId,
-                albumId = t.AlbumId,
-                albumTitle = album != null ? album.Title : null,
-                artistTitle = album != null ? album.ArtistTitle : null,
-                artistId = album != null ? (int?)album.ArtistId : null
-            })
-            .Skip(skip)
-            .Take(currentPageSize)
-            .ToListAsync();
-
-        return Results.Ok(new
-        {
-            category,
-            counts = new { available = availableCount, monitored = monitoredCount, missing = total - availableCount },
-            total,
-            page = currentPage,
-            page_size = currentPageSize,
-            tracks = tracksPage
-        });
     });
 
     app.MapGet("/api/config", (TorrentarrConfig cfg) =>
@@ -1684,6 +1337,9 @@ try
     Log.Information("Torrentarr WebUI starting on http://localhost:{Port}", config.WebUI.Port);
     Log.Information("Access the WebUI at: http://localhost:{Port}", config.WebUI.Port);
 
+    if (pendingUpdate != null)
+        app.Lifetime.ApplicationStarted.Register(() => _ = app.Services.GetRequiredService<UpdateService>()
+            .ConfirmAfterStartupAsync(pendingUpdate, app.Services.GetRequiredService<WorkerProcessSupervisor>(), app.Lifetime.ApplicationStopping));
     await app.RunAsync();
 }
 catch (Exception ex)
@@ -1699,17 +1355,6 @@ finally
 return 0;
 
 // ── Log file helpers ──────────────────────────────────────────────────────
-
-/// <summary>
-/// Validates that a log file name is a plain filename ending in .log with no path components.
-/// Prevents directory traversal attacks.
-/// </summary>
-static bool IsValidLogFileName(string name) =>
-    !string.IsNullOrWhiteSpace(name)
-    && !name.Contains('/')
-    && !name.Contains('\\')
-    && !name.Contains("..")
-    && name.EndsWith(".log", StringComparison.OrdinalIgnoreCase);
 
 /// <summary>
 /// Reads the last <paramref name="maxLines"/> lines from a log file efficiently,
@@ -1762,21 +1407,11 @@ static async Task<IResult> HandleTestConnection(TestConnectionRequest req, Torre
     {
         var uri = req.Uri;
         var apiKey = req.ApiKey;
-        var skipTls = req.SkipTlsVerify ?? false;
-
-        // When instanceKey is provided, load URI and APIKey from config (e.g. when API key is redacted in UI)
-        if (!string.IsNullOrEmpty(req.InstanceKey))
-        {
-            if (string.IsNullOrEmpty(req.ArrType))
-                return Results.BadRequest(new { success = false, message = "Missing required field: arrType" });
-
-            if (!cfg.ArrInstances.TryGetValue(req.InstanceKey, out var arrCfg))
-                return Results.Ok(new { success = false, message = "Instance not found or missing URI/APIKey in config" });
-
-            uri = req.Uri ?? arrCfg.URI;
-            apiKey = arrCfg.APIKey;
-            skipTls = req.SkipTlsVerify ?? arrCfg.SkipTLSVerify;
-        }
+        var skipTlsVerify = req.SkipTlsVerify;
+        if (ArrConnectionTestCredentials.Resolve(cfg, req.InstanceKey, req.ArrType,
+                ref uri, ref apiKey, ref skipTlsVerify) is { } credentialError)
+            return Results.Ok(new { success = false, message = credentialError });
+        var skipTls = skipTlsVerify ?? false;
 
         if (string.IsNullOrEmpty(req.ArrType) || string.IsNullOrEmpty(uri) || string.IsNullOrEmpty(apiKey))
             return Results.Ok(new { success = false, message = "Missing required fields: arrType, uri, or apiKey" });
@@ -1797,22 +1432,22 @@ static async Task<IResult> HandleTestConnection(TestConnectionRequest req, Torre
         switch (arrType)
         {
             case "radarr":
-                var radarr = new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(uri, apiKey, skipTls);
+                var radarr = new Torrentarr.Infrastructure.ApiClients.Arr.RadarrClient(uri, apiKey, skipTls, followRedirects: false);
                 getSystemInfo = () => radarr.GetSystemInfoAsync();
                 getProfiles = () => radarr.GetQualityProfilesAsync();
                 break;
             case "sonarr":
-                var sonarr = new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(uri, apiKey, skipTls);
+                var sonarr = new Torrentarr.Infrastructure.ApiClients.Arr.SonarrClient(uri, apiKey, skipTls, followRedirects: false);
                 getSystemInfo = () => sonarr.GetSystemInfoAsync();
                 getProfiles = () => sonarr.GetQualityProfilesAsync();
                 break;
             case "lidarr":
-                var lidarr = new Torrentarr.Infrastructure.ApiClients.Arr.LidarrClient(uri, apiKey, skipTls);
+                var lidarr = new Torrentarr.Infrastructure.ApiClients.Arr.LidarrClient(uri, apiKey, skipTls, followRedirects: false);
                 getSystemInfo = () => lidarr.GetSystemInfoAsync();
                 getProfiles = () => lidarr.GetQualityProfilesAsync();
                 break;
             case "readarr":
-                var readarr = new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(uri, apiKey, skipTls);
+                var readarr = new Torrentarr.Infrastructure.ApiClients.Arr.ReadarrClient(uri, apiKey, skipTls, followRedirects: false);
                 getSystemInfo = () => readarr.GetSystemInfoAsync();
                 getProfiles = () => readarr.GetQualityProfilesAsync();
                 break;
@@ -2133,6 +1768,7 @@ class ProcessOrchestratorService : BackgroundService
     private bool _qbitConfigured;
     private readonly IConfigReloader? _reloader;
     private readonly SemaphoreSlim _configurationChanged = new(0, 1);
+    private long _automationRevision;
     private readonly Dictionary<string, (int Failed, int Recheck)> _specialCategoryCounts = new(StringComparer.OrdinalIgnoreCase);
     internal TimeProvider Clock { get; set; } = TimeProvider.System;
 
@@ -2152,10 +1788,16 @@ class ProcessOrchestratorService : BackgroundService
         _scopeFactory = scopeFactory;
         _stateManager = stateManager;
         _safeDeletion = safeDeletion;
+        _automationRevision = config.GetLatestComponentRevision(string.Empty);
         RefreshConfiguration();
     }
 
-    private void OnConfigurationChanged(object? sender, ConfigReloadedEventArgs args) { if (args.Success) NotifyConfigurationChanged(); }
+    private void OnConfigurationChanged(object? sender, ConfigReloadedEventArgs args)
+    {
+        if (!args.Success) return;
+        var revision = _config.GetLatestComponentRevision(string.Empty);
+        if (Interlocked.Exchange(ref _automationRevision, revision) != revision) NotifyConfigurationChanged();
+    }
 
     public void NotifyConfigurationChanged()
     {
@@ -2232,35 +1874,40 @@ class ProcessOrchestratorService : BackgroundService
                 var connectionRevision = (_qbitManager as QBittorrentConnectionManager)?.ConnectionRevision;
                 var intervals = new Dictionary<string, int>();
                 var due = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var freeSpaceEnabled = false;
+                var allocateStorage = false;
                 try
                 {
-                    using var configuration = _config.BeginOperation();
+                    using var configuration = _config.BeginAutomationOperation();
+                    passRevision = _config.Revision;
+                    using var cycle = _config.BeginCycle(stoppingToken);
                     RefreshConfiguration();
                     intervals = TorrentScanSchedule.Intervals(_config);
-                    freeSpaceEnabled = TorrentPolicyHelper.EnableFreeSpace(_config);
+                    var freeSpaceEnabled = TorrentPolicyHelper.EnableFreeSpace(_config);
                     if (!freeSpaceEnabled) _stateManager.Update("FreeSpaceManager", state => state.Alive = false);
                     if (_qbitConfigured)
                     {
-                        await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), stoppingToken);
+                        await _qbitManager.EnsureAllConnectedAsync(_config.GetAllTorrentClients(), cycle.Token);
                         var latest = (_qbitManager as QBittorrentConnectionManager)?.ConnectionRevision;
                         if (refresh || latest != connectionRevision)
                         { scans.Reset(); storageScans.Reset(); refresh = true; }
                         connectionRevision = latest;
-                        due = scans.TakeDue(intervals, passRevision);
+                        due = scans.TakeDue(intervals, _config.GetComponentRevision(string.Empty));
+                        var managedCategories = TorrentPolicyHelper.GetAllMonitoredPolicyCategories(_config);
                         if (_qbitManager.IsConnected())
                         {
-                            if (due.Count > 0) await ProcessSpecialCategoriesAsync(stoppingToken, due);
-                            var managedCategories = TorrentPolicyHelper.GetAllMonitoredPolicyCategories(_config);
+                            if (due.Count > 0) await ProcessSpecialCategoriesAsync(cycle.Token, due);
                             var sort = due.Count > 0 && TorrentPolicyHelper.EnableTrackerSort(_config);
                             if (managedCategories.Count > 0 && sort)
-                                await ProcessTorrentPolicyAsync(managedCategories, due, stoppingToken);
-                            if (managedCategories.Count > 0 && freeSpaceEnabled && (refresh || storageScans.Delay <= TimeSpan.Zero))
-                                await ProcessFreeSpaceManagerAsync(managedCategories, stoppingToken, storageScans);
+                                await ProcessTorrentPolicyAsync(managedCategories, due, cycle.Token);
                         }
+                        allocateStorage = managedCategories.Count > 0 && freeSpaceEnabled;
+                        if (allocateStorage ? refresh || storageScans.Delay <= TimeSpan.Zero : refresh || due.Count > 0)
+                            await ProcessFreeSpaceManagerAsync(managedCategories, cycle.Token, storageScans);
                     }
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { throw; }
+                catch (OperationCanceledException) when (passRevision != _config.LatestRevision)
+                { refresh = true; continue; }
                 catch (Exception ex)
                 {
                     _logger.LogError(ex, "Error in orchestrator loop");
@@ -2269,7 +1916,7 @@ class ProcessOrchestratorService : BackgroundService
                 refresh = false;
                 _reloader?.Acknowledge("torrent-policy", passRevision);
                 var delay = scans.Delay;
-                if (freeSpaceEnabled && storageScans.Delay < delay) delay = storageScans.Delay;
+                if (allocateStorage && storageScans.Delay < delay) delay = storageScans.Delay;
                 if (delay <= TimeSpan.Zero) delay = TimeSpan.FromSeconds(5);
                 var sleepUntil = Clock.GetUtcNow() + delay;
                 while (sleepUntil > Clock.GetUtcNow())
@@ -2309,8 +1956,9 @@ class ProcessOrchestratorService : BackgroundService
             {
                 using var recoveryScope = _scopeFactory.CreateScope();
                 var recoveryDb = recoveryScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
-                var allTorrents = await client.GetTorrentsAsync(cancellationToken: cancellationToken);
-                MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, _config.Settings.RecheckCategory);
+                var allTorrents = await ReadObservedInventoryAsync(recoveryScope.ServiceProvider, instanceName, null,
+                    () => client.GetTorrentsAsync(cancellationToken: cancellationToken), cancellationToken);
+                MaintenanceRecovery.ObserveExplicitExits(recoveryDb, instanceName, allTorrents, _config.Settings.RecheckCategory, client);
                 var failedTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && t.Category.Equals(_config.Settings.FailedCategory, StringComparison.OrdinalIgnoreCase)).ToList();
                 var recheckTorrents = allTorrents.Where(t => !t.IsAutomationExcluded() && t.Category.Equals(_config.Settings.RecheckCategory, StringComparison.OrdinalIgnoreCase)).ToList();
                 _specialCategoryCounts[instanceName] = (failedTorrents.Count, recheckTorrents.Count);
@@ -2407,9 +2055,11 @@ class ProcessOrchestratorService : BackgroundService
                 List<TorrentInfo> torrents;
                 try
                 {
-                    torrents = await client.GetTorrentsAsync(category, cancellationToken: cancellationToken);
+                    using var inventoryScope = _scopeFactory.CreateScope();
+                    torrents = await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, category,
+                        () => client.GetTorrentsAsync(category, cancellationToken: cancellationToken), cancellationToken);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
                 {
                     _logger.LogDebug(ex, "[{Instance}] Pre-sort sync: skip category {Category}", instanceName, category);
                     continue;
@@ -2451,6 +2101,31 @@ class ProcessOrchestratorService : BackgroundService
         });
     }
 
+    private Task<List<TorrentInfo>> ReadObservedInventoryAsync(IServiceProvider services, string clientId,
+        string? category, Func<Task<List<TorrentInfo>>> read, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        return AutomationInventoryObservation.ReadAsync(services.GetRequiredService<TorrentarrDbContext>(), clientId, category, read,
+            TimeProvider.System, ct, _logger, services.GetService<IOperationalIssueReporter>());
+    }
+
+    internal static async Task<List<TorrentTracker>?> ReadTrackersForSortAsync(
+        ITorrentClient client, string hash, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await client.GetTorrentTrackersAsync(hash, cancellationToken);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            // A proxy can also return 404. Only skip after a successful lookup confirms removal.
+            var torrent = await client.GetTorrentAsync(hash, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (torrent == null) return null;
+            throw;
+        }
+    }
+
     /// <summary>
     /// qBitrr <c>Arr._sort_torrents_by_tracker_priority</c> when <c>categories</c> is set (TorrentPolicyManager).
     /// </summary>
@@ -2462,16 +2137,18 @@ class ProcessOrchestratorService : BackgroundService
         {
             try
             {
-                List<TorrentInfo> torrentList;
-                try
-                {
-                    torrentList = await client.GetTorrentsAsync(category: null, "priority", cancellationToken);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    _logger.LogDebug(ex, "[{Instance}] SortTorrents: falling back to added_on sort", instanceName);
-                    torrentList = await client.GetTorrentsAsync(category: null, "added_on", cancellationToken);
-                }
+                using var inventoryScope = _scopeFactory.CreateScope();
+                var torrentList = await ReadObservedInventoryAsync(inventoryScope.ServiceProvider, instanceName, null,
+                    async () =>
+                    {
+                        try { return await client.GetTorrentsAsync(category: null, "priority", cancellationToken); }
+                        catch (Exception ex) when (ex is not OperationCanceledException && !cancellationToken.IsCancellationRequested)
+                        {
+                            _logger.LogDebug(ex, "[{Instance}] SortTorrents: falling back to added_on sort", instanceName);
+                            cancellationToken.ThrowIfCancellationRequested();
+                            return await client.GetTorrentsAsync(category: null, "added_on", cancellationToken);
+                        }
+                    }, cancellationToken);
 
                 torrentList = torrentList
                     .Where(t => !t.IsAutomationExcluded() && !string.IsNullOrEmpty(t.Category) && managedCategories.Contains(t.Category))
@@ -2484,7 +2161,8 @@ class ProcessOrchestratorService : BackgroundService
                 {
                     var rules = TrackerRules.ForTorrent(_config, torrent).Where(rule => rule.SortTorrents).ToList();
                     if (rules.Count == 0) continue;
-                    var announces = await client.GetTorrentTrackersAsync(torrent.Hash, cancellationToken);
+                    var announces = await ReadTrackersForSortAsync(client, torrent.Hash, cancellationToken);
+                    if (announces == null) continue;
                     var tags = torrent.Tags.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                         .ToHashSet(StringComparer.OrdinalIgnoreCase);
                     var priorities = rules.Where(rule => SeedingService.MatchesTracker(rule, announces) ||

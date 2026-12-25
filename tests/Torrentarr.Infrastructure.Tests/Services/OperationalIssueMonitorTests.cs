@@ -13,6 +13,163 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public sealed class OperationalIssueMonitorTests
 {
     [Fact]
+    public async Task ConfigPublicationWakesOperationalReconciliationWithoutWaitingForPoll()
+    {
+        var config = new TorrentarrConfig();
+        using var stopping = new CancellationTokenSource();
+        var wait = OperationalIssueMonitor.WaitForConfigurationOrIntervalAsync(config.GetConfigurationChangedToken(), stopping.Token);
+        wait.IsCompleted.Should().BeFalse();
+        config.Apply(new TorrentarrConfig(), config.Revision + 1);
+        await wait.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+
+    [Theory]
+    [InlineData("unchanged", false)]
+    [InlineData("endpoint", true)]
+    [InlineData("removed-arr", true)]
+    [InlineData("disabled-arr", true)]
+    [InlineData("removed-client", true)]
+    public async Task StartupReportsPendingImportsWithObsoleteConfigurationWithoutAnActiveTorrent(string change, bool expected)
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var arr = new ArrInstanceConfig { Managed = true, Type = "sonarr", URI = "http://original.invalid" };
+        var config = new TorrentarrConfig();
+        config.ArrInstances["Fixture"] = arr;
+        config.TorrentClients["client"] = new() { Host = "http://client.invalid" };
+        var torrent = new Torrentarr.Core.Models.TorrentInfo { Hash = "AABB", ClientInstanceId = "client" };
+        var key = ImportPlanReceipt.Key(torrent);
+        var receipt = new ImportPlanReceipt
+        {
+            Hash = torrent.Hash,
+            Client = torrent.ClientInstanceId,
+            ClientEndpointBinding = new string('A', 64),
+            Instance = "Fixture",
+            Server = ArrActivityTracking.ServerKey(arr),
+            Type = "sonarr",
+            AddedOn = 42,
+            ContentPath = "/fixture/pack",
+            SavePath = "/fixture",
+            State = "pending",
+            Files = [new() { State = "pending", SubmittedAt = 50, MediaIds = [1], Source = "fingerprint" }]
+        };
+        MaintenancePersistence.Write(db, key, receipt);
+        var before = (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data;
+        if (change == "endpoint") arr.URI = "http://replacement.invalid";
+        if (change == "removed-arr") config.ArrInstances.Remove("Fixture");
+        if (change == "disabled-arr") arr.Managed = false;
+        if (change == "removed-client") config.TorrentClients.Remove("client");
+
+        var reporter = new Mock<IOperationalIssueReporter>();
+        await using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(),
+            reporter.Object, config, NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectPendingImportScopesAsync(db, clients: null, default);
+        reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "import.pending-scope"
+            && i.ClientInstance == "client" && i.SubjectId == "AABB"
+            && !i.Evidence!.Detail!.Contains(".invalid")), It.IsAny<CancellationToken>()), expected ? Times.Once() : Times.Never());
+        (await db.MaintenanceState.AsNoTracking().SingleAsync()).Data.Should().Be(before);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecheckProgressDistinguishesActiveBlockedWaitingAndVerified(bool inventoryThrows)
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var probe = new TaskCompletionSource<Torrentarr.Core.Models.TorrentInventory>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var inventory = new Mock<ITorrentInventoryService>();
+        var report = new OperationalIssueReport("maintenance.preview.file-list-failed", "automation", "File list", "", "",
+            ClientInstance: "fixture", SubjectType: "preview");
+        inventory.Setup(m => m.CollectAsync(It.IsAny<IReadOnlyDictionary<string, Torrentarr.Core.Models.InventoryRequirements>>(),
+                It.IsAny<CancellationToken>(), It.IsAny<string?>()))
+            .Returns(() => { started.TrySetResult(); return probe.Task; });
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(inventory.Object).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        var config = new TorrentarrConfig();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, config, NullLogger<OperationalIssueMonitor>.Instance);
+        await reporter.ReportAsync(report);
+        var issue = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        monitor.RepairProgress(issue).Should().BeNull("no attempt has been observed");
+        var now = DateTime.UtcNow.AddSeconds(1);
+        var check = monitor.RecheckPreviewIssuesAsync(now, default);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        monitor.RepairProgress(issue).Should().BeEquivalentTo(new { State = "checking", NextAttemptAt = (DateTimeOffset?)null });
+        if (inventoryThrows)
+        {
+            probe.SetException(new IOException("Disposable inventory could not be read"));
+            await Assert.ThrowsAsync<IOException>(() => check);
+        }
+        else
+        {
+            probe.SetResult(new());
+            await check;
+        }
+        monitor.RepairProgress(issue)!.State.Should().Be("blocked");
+        monitor.RepairProgress(issue)!.NextAttemptAt.Should().BeOnOrAfter(new DateTimeOffset(now.AddMinutes(1)));
+
+        inventory.Setup(m => m.CollectAsync(It.IsAny<IReadOnlyDictionary<string, Torrentarr.Core.Models.InventoryRequirements>>(),
+                It.IsAny<CancellationToken>(), It.IsAny<string?>())).ReturnsAsync(new Torrentarr.Core.Models.TorrentInventory
+                {
+                    InspectedClients = { "fixture" },
+                    Diagnostics = { new() { Code = "file-list-failed", ClientInstanceId = "fixture" } }
+                });
+        await monitor.RecheckPreviewIssuesAsync(now.AddMinutes(2), default);
+        monitor.RepairProgress(issue)!.State.Should().Be("waiting");
+        inventory.Setup(m => m.CollectAsync(It.IsAny<IReadOnlyDictionary<string, Torrentarr.Core.Models.InventoryRequirements>>(),
+                It.IsAny<CancellationToken>(), It.IsAny<string?>())).ReturnsAsync(new Torrentarr.Core.Models.TorrentInventory { InspectedClients = { "fixture" } });
+        await monitor.RecheckPreviewIssuesAsync(now.AddMinutes(5), default);
+        var resolved = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        resolved.ResolvedAt.Should().NotBeNull();
+        monitor.RepairProgress(resolved)!.State.Should().Be("verified");
+        monitor.RepairProgress(issue).Should().BeNull("in-memory checking state must not survive completion");
+        var history = await db.OperationalRepairAttempts.AsNoTracking().Where(a => a.IssueId == issue.Id)
+            .OrderBy(a => a.StartedAt).Select(a => a.Outcome).ToListAsync();
+        history.Should().Equal("blocked", "not-verified", "verified");
+    }
+
+    [Fact]
+    public async Task ConfigChangeRechecksPreviewIssueBeforeOldBackoffExpires()
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var config = new TorrentarrConfig();
+        config.TorrentClients["fixture"] = new();
+        var fixedConfig = new TorrentarrConfig();
+        fixedConfig.TorrentClients["fixture"] = new() { Maintenance = new() { PathMappings = [new() { ClientPath = "/client", LocalPath = "/local" }] } };
+        var inventory = new Mock<ITorrentInventoryService>();
+        inventory.Setup(m => m.CollectAsync(It.IsAny<IReadOnlyDictionary<string, Torrentarr.Core.Models.InventoryRequirements>>(), It.IsAny<CancellationToken>(), It.IsAny<string?>()))
+            .ReturnsAsync(() => config.TorrentClients["fixture"].Maintenance.PathMappings.Count == 0
+                ? new Torrentarr.Core.Models.TorrentInventory { InspectedClients = { "fixture" }, Diagnostics = { new() { ClientInstanceId = "fixture", Code = "missing-mapping" } } }
+                : new Torrentarr.Core.Models.TorrentInventory { InspectedClients = { "fixture" } });
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(inventory.Object).BuildServiceProvider();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, config);
+        using var monitor = new OperationalIssueMonitor(scopes, reporter, config, NullLogger<OperationalIssueMonitor>.Instance);
+        await reporter.ReportAsync(new("maintenance.preview.missing-mapping", "automation", "Missing mapping", "", "", ClientInstance: "fixture", SubjectType: "preview"));
+        var now = DateTime.UtcNow.AddSeconds(1);
+        await monitor.RecheckPreviewIssuesAsync(now, default);
+        var issue = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        issue.ResolvedAt.Should().BeNull();
+        monitor.RepairProgress(issue)!.NextAttemptAt.Should().BeOnOrAfter(new DateTimeOffset(now.AddMinutes(1)));
+        await monitor.RecheckPreviewIssuesAsync(now.AddSeconds(1), default);
+        inventory.Invocations.Should().ContainSingle();
+        config.Apply(fixedConfig, config.Revision + 1);
+        await monitor.RecheckPreviewIssuesAsync(now.AddSeconds(2), default);
+        inventory.Invocations.Should().HaveCount(2);
+        (await db.OperationalIssues.AsNoTracking().SingleAsync()).ResolvedAt.Should().NotBeNull();
+    }
+
+    [Fact]
     public void NetworkIncidentsIncludeDisabledPoliciesButKeepIndependentTrackerRejections()
     {
         var failures = new[] { "first.example", "second.example" }.Select(host => new Torrentarr.Core.Models.ProtectionDecision
@@ -66,8 +223,11 @@ public sealed class OperationalIssueMonitorTests
 
     [Theory]
     [InlineData("none", false, false)]
-    [InlineData("warning", false, true)]
+    [InlineData("warning", false, false)]
+    [InlineData("critical", false, false)]
+    [InlineData("unachievable", false, false)]
     [InlineData("none", true, true)]
+    [InlineData("unachievable", true, true)]
     public void StoragePauseOnlyNeedsAnIssueWhenThereIsAnActionableProtectionRisk(string deadline, bool nativeLimit, bool reported)
     {
         var decision = new Torrentarr.Core.Models.ProtectionDecision
@@ -77,12 +237,18 @@ public sealed class OperationalIssueMonitorTests
             Tracker = "tracker.example",
             State = "unknown",
             UnknownReason = "tracker-accounting-unconfirmed",
-            TrackerStatus = 4,
+            TrackerStatus = 1,
             StoragePauseRisk = true,
             DeadlineRisk = deadline,
             NativeStopLimitRisk = nativeLimit
         };
         OperationalIssueMonitor.ProtectionIssues([decision]).Should().HaveCount(reported ? 1 : 0);
+        decision.StoragePauseRisk = false;
+        OperationalIssueMonitor.ProtectionIssues([decision]).Should().HaveCount(nativeLimit || deadline != "none" ? 1 : 0);
+        decision.StoragePauseRisk = true;
+        decision.TrackerStatus = 4;
+        decision.TrackerMessage = "Host not found";
+        OperationalIssueMonitor.TrackerAccountingIssues([decision]).Should().ContainSingle();
     }
 
     [Fact]
@@ -468,6 +634,167 @@ public sealed class OperationalIssueMonitorTests
         issue.Occurrences.Should().Be(2);
     }
 
+    [Theory]
+    [InlineData("clean", true)]
+    [InlineData("fresh-report", true)]
+    [InlineData("reported-late-restart", true)]
+    [InlineData("reported-late-wrong-id", false)]
+    [InlineData("reported-late-no-id", false)]
+    [InlineData("unrelated", false)]
+    [InlineData("different-client", false)]
+    [InlineData("newer-report", false)]
+    [InlineData("newer-historical-claim", false)]
+    [InlineData("manual", false)]
+    [InlineData("cancelled", false)]
+    [InlineData("skipped", false)]
+    [InlineData("blocked", false)]
+    [InlineData("pending", false)]
+    [InlineData("preview-partial", false)]
+    [InlineData("no-preview", false)]
+    [InlineData("error", false)]
+    [InlineData("failed", false)]
+    public async Task ScheduledClaimFailure_OnlyRecoversAfterLaterCleanAdmittedPartial(string scenario, bool recovered)
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var failureFinished = DateTimeOffset.UtcNow.AddHours(-2);
+        var started = failureFinished.AddHours(1);
+        const string claimFailure = "The schedule claim could not be saved.";
+        if (scenario != "fresh-report")
+        {
+            db.OperationalIssues.Add(new()
+            {
+                Code = "maintenance.run",
+                SubjectType = "maintenance",
+                SubjectId = "[\"ONE\"]",
+                LastObserved = (scenario == "newer-report" ? started.AddSeconds(1)
+                    : scenario.StartsWith("reported-late-", StringComparison.Ordinal) ? started.AddMinutes(3)
+                    : scenario == "newer-historical-claim" ? started.AddMinutes(4) : failureFinished.AddSeconds(1)).UtcDateTime,
+                Impact = scenario == "unrelated" ? "5 action(s) failed for one. Remote removal failed." : "5 action(s) failed for one. " + claimFailure,
+                EvidenceJson = scenario is "reported-late-restart" or "reported-late-wrong-id"
+                    ? System.Text.Json.JsonSerializer.Serialize(new IssueEvidence(Detail: "Maintenance schedule claim run: " +
+                        (scenario == "reported-late-restart" ? "claim-failed" : "newer-failure"))) : null,
+                Occurrences = 1
+            });
+            await db.SaveChangesAsync();
+        }
+        var client = scenario == "different-client" ? "two" : "one";
+        var failure = new Torrentarr.Core.Models.MaintenanceRunSummary
+        {
+            RunId = "claim-failed",
+            ClientInstanceIds = ["one"],
+            Trigger = "scheduled",
+            Failed = 5,
+            Result = "failed",
+            Errors = [claimFailure],
+            StartedAt = failureFinished.AddMinutes(-1),
+            CompletedAt = failureFinished
+        };
+        var partial = new Torrentarr.Core.Models.MaintenanceRunSummary
+        {
+            RunId = "later-run",
+            ClientInstanceIds = [client],
+            Trigger = scenario == "manual" ? "manual" : "scheduled",
+            Result = scenario is "cancelled" or "skipped" ? scenario : "partial",
+            StartedAt = started,
+            CompletedAt = started.AddMinutes(2),
+            Planned = scenario == "pending" ? 4 : 3,
+            Applied = 1,
+            Skipped = 2,
+            Blocked = scenario == "blocked" ? 1 : 0,
+            Failed = scenario == "failed" ? 1 : 0,
+            Errors = scenario == "error" ? ["Other maintenance error"] : [],
+            OperationResults = scenario == "no-preview" ? [] :
+                [new() { ClientInstanceId = client, State = scenario == "preview-partial" ? "partial" : "ready" }]
+        };
+        var maintenance = new Mock<IMaintenanceCoordinator>();
+        maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns(scenario switch
+        {
+            "fresh-report" or "reported-late-restart" or "reported-late-wrong-id" or "reported-late-no-id" => [failure, partial],
+            "newer-historical-claim" => [failure, partial, new()
+            {
+                RunId = "newer-failure", ClientInstanceIds = ["one"], Trigger = "scheduled", Failed = 5, Result = "failed",
+                Errors = [claimFailure], StartedAt = started.AddMinutes(2), CompletedAt = started.AddMinutes(3)
+            }],
+            _ => [partial]
+        });
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(maintenance.Object).BuildServiceProvider();
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, new());
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, new(), NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectAsync(default);
+        await monitor.InspectAsync(default);
+        using var restarted = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter, new(), NullLogger<OperationalIssueMonitor>.Instance);
+        await restarted.InspectAsync(default);
+        db.ChangeTracker.Clear();
+        var issue = await db.OperationalIssues.SingleAsync(i => i.SubjectId == "[\"ONE\"]");
+        (issue.ResolvedAt != null).Should().Be(recovered);
+        if (recovered)
+        {
+            issue.Occurrences.Should().Be(1);
+            issue.Impact.Should().Be("5 action(s) failed for one. " + claimFailure);
+            issue.Resolution.Should().Contain("schedule claim recovered");
+            if (scenario is "fresh-report" or "reported-late-restart")
+                issue.Evidence?.Detail.Should().Be("Maintenance schedule claim run: claim-failed");
+        }
+    }
+
+    [Theory]
+    [InlineData("pending-only", true)]
+    [InlineData("matching-old", true)]
+    [InlineData("matching-newer", false)]
+    [InlineData("unrelated", false)]
+    [InlineData("flushed-unrelated", false)]
+    public async Task ScheduleClaimRecovery_RespectsUnflushedIssueEvidence(string scenario, bool recovered)
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var started = DateTimeOffset.UtcNow.AddMinutes(-5);
+        const string impact = "5 action(s) failed for one. The schedule claim could not be saved.";
+        if (scenario != "pending-only")
+        {
+            db.OperationalIssues.Add(new()
+            {
+                Code = "maintenance.run",
+                SubjectType = "maintenance",
+                SubjectId = "[\"ONE\"]",
+                LastObserved = started.UtcDateTime.AddMinutes(-1),
+                Impact = impact
+            });
+            await db.SaveChangesAsync();
+        }
+        var report = new OperationalIssueReport("maintenance.run", "system", "Maintenance execution failed",
+            scenario == "unrelated" ? "Other execution failure" : impact, "fixture", SubjectType: "maintenance", SubjectId: "[\"ONE\"]");
+        var reporter = new Mock<IOperationalIssueReporter>();
+        reporter.SetupGet(r => r.Pending).Returns(() =>
+        {
+            if (scenario == "flushed-unrelated")
+            {
+                // The pending observation becomes durable immediately before reading the backlog.
+                var item = db.OperationalIssues.Single();
+                item.Impact = "Other execution failure";
+                item.LastObserved = started.UtcDateTime.AddSeconds(-1);
+                db.SaveChanges();
+                return [];
+            }
+            return [new(report, false, started.UtcDateTime.AddSeconds(scenario == "matching-newer" ? 1 : -1))];
+        });
+        var maintenance = new Mock<IMaintenanceCoordinator>();
+        maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns([new()
+        {
+            Trigger = "scheduled", Result = "partial", ClientInstanceIds = ["one"], StartedAt = started,
+            CompletedAt = started.AddMinutes(1), Planned = 1, Skipped = 1,
+            OperationResults = [new() { ClientInstanceId = "one", State = "ready" }]
+        }]);
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(maintenance.Object).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter.Object, new(), NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectAsync(default);
+        reporter.Verify(r => r.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(i => i.Code == "maintenance.run"),
+            started.UtcDateTime, It.Is<string>(reason => reason.Contains("schedule claim recovered")), It.IsAny<CancellationToken>()),
+            recovered ? Times.Once() : Times.Never());
+    }
+
     [Fact]
     public async Task Restart_DoesNotReplayPersistedMaintenanceFailuresAsNewObservations()
     {
@@ -508,8 +835,59 @@ public sealed class OperationalIssueMonitorTests
         OperationalIssueMonitor.HasHealthyProgress(state, now).Should().BeFalse();
     }
 
-    [Fact]
-    public async Task CompletedMaintenanceRuns_AreNotReplayedAcrossInspections()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LegacyImportRescuePreDispatchHoldIsNotReportedAsExecutionFailure(bool mixed)
+    {
+        var reporter = new Mock<IOperationalIssueReporter>();
+        var maintenance = new Mock<IMaintenanceCoordinator>();
+        var run = new Torrentarr.Core.Models.MaintenanceRunSummary { ClientInstanceIds = ["one"], Failed = mixed ? 2 : 1, Result = "partial", CompletedAt = DateTimeOffset.UtcNow };
+        run.Errors.Add("one: RemoveUnregisteredEntry (fixture): import.rescue: Import rescue is pending or this failed outcome has already been rescued Next: Wait for reconciliation and preserve confirmed imports from failed outcomes.");
+        if (mixed) run.Errors.Add("one: RemoveUnregisteredEntry (other): operation failed");
+        maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns([run]);
+        await using var services = new ServiceCollection().AddSingleton(maintenance.Object).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter.Object, new(), NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectAsync(default);
+        reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "maintenance.run"), It.IsAny<CancellationToken>()), mixed ? Times.Once() : Times.Never());
+        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "maintenance.run"), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Restart_ReclassifiesOnlyTheMatchingHistoricalImportRescueHold(bool matching)
+    {
+        await using var db = new Torrentarr.Infrastructure.Database.TorrentarrDbContext(new DbContextOptionsBuilder<Torrentarr.Infrastructure.Database.TorrentarrDbContext>()
+            .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+        var completed = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var reporter = new Mock<IOperationalIssueReporter>();
+        var maintenance = new Mock<IMaintenanceCoordinator>();
+        var legacy = new Torrentarr.Core.Models.MaintenanceRunSummary { ClientInstanceIds = ["one"], Failed = 1, Result = "partial", CompletedAt = completed };
+        legacy.Errors.Add("one: RemoveUnregisteredEntry (fixture): import.rescue: Import rescue is pending or this failed outcome has already been rescued Next: Wait for reconciliation and preserve confirmed imports from failed outcomes.");
+        db.OperationalIssues.Add(new()
+        {
+            Code = "maintenance.run",
+            SubjectType = "maintenance",
+            SubjectId = "[\"ONE\"]",
+            LastObserved = completed.UtcDateTime.AddSeconds(1),
+            Impact = matching ? "1 action(s) failed for one. " + legacy.Errors.Single() : "Genuine failure in the same scope."
+        });
+        await db.SaveChangesAsync();
+        maintenance.Setup(m => m.GetHistory(It.IsAny<int>())).Returns([legacy]);
+        await using var services = new ServiceCollection().AddSingleton(db).AddSingleton(maintenance.Object).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter.Object, new(), NullLogger<OperationalIssueMonitor>.Instance);
+        await monitor.InspectAsync(default);
+        reporter.Verify(r => r.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(i => i.Code == "maintenance.run"), It.IsAny<DateTime>(),
+            It.Is<string>(reason => reason.Contains("Reclassified historical pre-dispatch")), It.IsAny<CancellationToken>()), matching ? Times.Once() : Times.Never());
+        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "import.preflight"), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Theory]
+    [InlineData("failed", 1, false)]
+    [InlineData("failed", 0, true)]
+    [InlineData("partial", 0, true)]
+    public async Task CompletedMaintenanceRuns_AreNotReplayedAcrossInspections(string result, int failedActions, bool runError)
     {
         var reports = new List<OperationalIssueReport>();
         var resolutions = new List<OperationalIssueReport>();
@@ -521,7 +899,8 @@ public sealed class OperationalIssueMonitorTests
         var finished = DateTimeOffset.UtcNow;
         var history = new List<Torrentarr.Core.Models.MaintenanceRunSummary>
         {
-            new() { RunId = "failed-first", ClientInstanceIds = ["one"], Failed = 1, Result = "failed", CompletedAt = finished },
+            new() { RunId = "failed-first", ClientInstanceIds = ["one"], Failed = failedActions, Result = result, CompletedAt = finished,
+                Errors = runError ? ["Maintenance run did not finish."] : [] },
             new() { RunId = "success-second", ClientInstanceIds = ["one"], Result = "success", CompletedAt = finished.AddSeconds(1) }
         };
         var maintenance = new Mock<IMaintenanceCoordinator>();
@@ -531,6 +910,7 @@ public sealed class OperationalIssueMonitorTests
             new(), NullLogger<OperationalIssueMonitor>.Instance);
         await monitor.InspectAsync(default);
         reports.Should().ContainSingle(r => r.Code == "maintenance.run");
+        if (runError) reports.Single().Impact.Should().Contain("Maintenance run did not finish.").And.NotContain("0 action(s) failed");
         resolutions.Should().Contain(r => r.Code == "maintenance.run" && r.SubjectType == "maintenance");
         var previousResolutions = resolutions.Count;
         await monitor.InspectAsync(default);
@@ -677,12 +1057,12 @@ public sealed class OperationalIssueMonitorTests
         using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(),
             reporter.Object, new(), NullLogger<OperationalIssueMonitor>.Instance);
 
-        observations.Set("client", "/downloads", new(0, 0, DateTimeOffset.UtcNow, "Client rejected pause.", EnforcementFailed: true));
+        observations.Set("client", "/downloads", 0, new(0, 0, DateTimeOffset.UtcNow, "Client rejected pause.", EnforcementFailed: true));
         await monitor.InspectAsync(default);
         reporter.Verify(r => r.ReportAsync(It.Is<OperationalIssueReport>(i => i.Code == "storage.reserve"
             && i.Impact.Contains("Client rejected pause.")), It.IsAny<CancellationToken>()), Times.Once);
 
-        observations.Set("client", "/downloads", new(0, 0, DateTimeOffset.UtcNow, "Insufficient space above the reserve."));
+        observations.Set("client", "/downloads", 0, new(0, 0, DateTimeOffset.UtcNow, "Insufficient space above the reserve."));
         await monitor.InspectAsync(default);
         reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "storage.reserve"),
             It.IsAny<CancellationToken>()), Times.Once);

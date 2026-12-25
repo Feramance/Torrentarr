@@ -14,10 +14,10 @@ public static class SonarrRetryQueue
 {
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> Gates = new(StringComparer.OrdinalIgnoreCase);
     private static SemaphoreSlim Gate(string instance) => Gates.GetOrAdd(instance, _ => new(1, 1));
-    private static OperationalIssueReport Issue(string instance, string hash) => new("import.replacement", "automation",
+    private static OperationalIssueReport Issue(SonarrSearchRetry retry) => new("import.replacement", "automation",
         "Replacement search could not complete", "The replacement request is preserved for retry; completion has not been confirmed.",
         "Check Arr connectivity, command access and Logs. Torrentarr retries the saved request after recovery.",
-        ArrInstance: instance, SubjectType: "torrent", SubjectId: hash);
+        ArrInstance: retry.ArrInstance, SubjectType: SubjectType(retry), SubjectId: Subject(retry));
 
     internal static Task EnqueueVerifiedAsync(TorrentarrDbContext db, string instance, string hash, string actionId,
         string server, string ownerCategory, IReadOnlyList<SearchCandidate> candidates, CancellationToken ct)
@@ -44,7 +44,10 @@ public static class SonarrRetryQueue
         await gate.WaitAsync(ct);
         try
         {
-            var pending = await db.SonarrSearchRetries.Where(r => r.ArrInstance == instanceName).ToListAsync(ct);
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            var pending = await db.SonarrSearchRetries.Where(r => r.ArrInstance == instanceName
+                    && (r.RetryAfterUnixSeconds == null || r.RetryAfterUnixSeconds <= now))
+                .OrderBy(r => r.RetryAfterUnixSeconds ?? long.MaxValue).ThenBy(r => r.DownloadId).ThenBy(r => r.ActionId).ToListAsync(ct);
             logger.LogDebug("Replacement retry queue for {Instance}: pending={Count}; deadline={Deadline:O}", instanceName, pending.Count, deadline);
             foreach (var retry in pending)
             {
@@ -53,11 +56,12 @@ public static class SonarrRetryQueue
                 if (deadline is { } end && end - DateTimeOffset.UtcNow <= TimeSpan.FromMinutes(1))
                 { logger.LogDebug("Replacement retry deferred: less than one minute remains before deadline {Deadline:O}", end); break; }
                 await db.Entry(retry).ReloadAsync(ct);
-                if (db.Entry(retry).State == EntityState.Detached) continue;
+                if (db.Entry(retry).State == EntityState.Detached || retry.RetryAfterUnixSeconds > now) continue;
                 string? failure = null;
                 var completed = false;
                 var stop = false;
                 var capacityUnavailable = false;
+                var candidateRejected = false;
                 if (retry.BlocklistPending)
                 {
                     if (issues != null)
@@ -76,6 +80,7 @@ public static class SonarrRetryQueue
                 }
                 try
                 {
+                    using var searchHolds = new SonarrSearchHolds.RetryCompletion(Subject(retry));
                     var candidates = JsonSerializer.Deserialize<List<SearchCandidate>>(retry.CandidatesJson)!;
                     var result = await (deadline.HasValue
                         ? executor.ExecuteSearchesAsync(instanceName, candidates, deadline, ct)
@@ -85,13 +90,15 @@ public static class SonarrRetryQueue
                     else
                         retry.CandidatesJson = JsonSerializer.Serialize((result.RetryCandidates ?? candidates)
                             .Where(c => !result.SearchedIds.Contains(c.ArrId)));
-                    await db.SaveChangesAsync(ct);
+                    await searchHolds.CommitProgressAsync(db, ct);
+                    await searchHolds.ReleaseRecordedSonarrHoldsAsync(db, logger);
                     completed = result.LoopCompleted;
                     capacityUnavailable = result.CapacityUnavailable;
                     logger.LogDebug("Replacement retry result: commandsAccepted={Accepted}; itemsSearched={Items}; completed={Completed}; budgetExhausted={BudgetExhausted}; onlyRetryResolutionFailed={ResolutionOnly}",
                         result.SearchesTriggered, result.ItemsSearched, completed, result.BudgetExhausted, result.OnlyRetryResolutionFailed);
                     if (!completed && result.Errors.Count > 0) failure = string.Join("; ", result.Errors);
-                    stop = !completed && !result.OnlyRetryResolutionFailed;
+                    candidateRejected = result.CandidateRejected && !result.CapacityUnavailable && !result.BudgetExhausted;
+                    stop = !completed && !result.OnlyRetryResolutionFailed && !candidateRejected;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
@@ -99,25 +106,39 @@ public static class SonarrRetryQueue
                     // Discard uncommitted search changes before recording the failed attempt.
                     await db.Entry(retry).ReloadAsync(ct);
                     failure = DiagnosticText.Error(ex);
+                    stop = true;
                 }
                 if (completed)
                 {
                     if (issues != null)
                     {
-                        await issues.ResolveAsync(Issue(instanceName, retry.DownloadId), ct);
-                        await issues.ResolveAsync(ScopeIssue(retry), ct);
+                        var issue = Issue(retry);
+                        var scopeIssue = ScopeIssue(retry);
+                        if (!string.IsNullOrEmpty(retry.ActionId))
+                        {
+                            await issues.ResolveAsync(issue, ct);
+                            await issues.ResolveAsync(scopeIssue with { SubjectType = "torrent" }, ct);
+                        }
+                        await issues.ResolveAsync(scopeIssue, ct);
+                        // Older failures were keyed by torrent, not action. A sibling may still need recovery.
+                        if (!await db.SonarrSearchRetries.AnyAsync(row => row.ArrInstance == retry.ArrInstance
+                            && row.DownloadId == retry.DownloadId, ct))
+                            await issues.ResolveAsync(issue with { SubjectType = "torrent", SubjectId = retry.DownloadId }, ct);
                     }
                 }
                 else
                 {
-                    retry.ConsecutiveFailures = failure == null ? 0 : retry.ConsecutiveFailures + 1;
+                    retry.ConsecutiveFailures = failure == null ? 0 : Math.Min(retry.ConsecutiveFailures, int.MaxValue - 1) + 1;
+                    retry.RetryAfterUnixSeconds = candidateRejected
+                        ? DateTimeOffset.UtcNow.AddMinutes(Math.Min(60, Math.Max(1, retry.ConsecutiveFailures) * 5L)).ToUnixTimeSeconds()
+                        : null;
                     await db.SaveChangesAsync(ct);
                     if (failure != null)
                     {
                         var evidence = $"Phase=search; hash={retry.DownloadId}; category={config?.Category ?? "unavailable"}; failed attempts={retry.ConsecutiveFailures}; {failure}";
                         logger.LogWarning("Replacement search for {Instance} retained for retry: {Evidence}", instanceName, evidence);
                         if (issues != null && retry.ConsecutiveFailures >= 3)
-                            await issues.ReportAsync(Issue(instanceName, retry.DownloadId).WithEvidence(evidence), ct);
+                            await issues.ReportAsync(Issue(retry).WithEvidence(evidence), ct);
                     }
                 }
                 // Capacity limits retain work without creating an operational issue.
@@ -133,6 +154,12 @@ public static class SonarrRetryQueue
         "Replacement search needs Arr ownership verification",
         "The saved replacement is held because its original Arr endpoint or category could not be verified.",
         "Restore the original endpoint and category. For a retry without verified scope, review the release and search manually.",
-        ArrInstance: retry.ArrInstance, SubjectType: "torrent",
-        SubjectId: string.IsNullOrEmpty(retry.ActionId) ? retry.DownloadId : $"{retry.DownloadId}/{retry.ActionId}");
+        ArrInstance: retry.ArrInstance, SubjectType: SubjectType(retry),
+        SubjectId: Subject(retry));
+
+    private static string SubjectType(SonarrSearchRetry retry) =>
+        string.IsNullOrEmpty(retry.ActionId) ? "torrent" : "replacement-action";
+
+    private static string Subject(SonarrSearchRetry retry) =>
+        string.IsNullOrEmpty(retry.ActionId) ? retry.DownloadId : $"{retry.DownloadId}/{retry.ActionId}";
 }

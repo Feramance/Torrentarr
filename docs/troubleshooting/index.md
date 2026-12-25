@@ -1,5 +1,7 @@
 # Troubleshooting
 
+> In native file-log commands below, set `LOG_DIR` to the resolved configuration data directory’s `logs` subdirectory (for example `LOG_DIR=/path/to/data/logs`). Substitute the configured worker name as needed. See [log locations and naming](debug-logging.md).
+
 Having issues with Torrentarr? This section provides solutions to common problems and debugging techniques.
 
 ## Quick Links
@@ -91,8 +93,8 @@ Torrentarr logs provide detailed information about operations:
 
 === "Native (dotnet/binary)"
     ```bash
-    # Logs are in ~/config/logs/
-    tail -f ~/config/logs/Main.log
+    # LOG_DIR is the resolved data directory’s logs subdirectory
+    tail -f "$LOG_DIR"/torrentarr-$(date +%Y%m%d)*.log
     ```
 
 ### 2. Verify Configuration
@@ -174,12 +176,10 @@ docker exec torrentarr ls -la /downloads
 
 3. **Search existing issues:**
    - [GitHub Issues](https://github.com/Feramance/Torrentarr/issues)
-   - [Discussions](https://github.com/Feramance/Torrentarr/discussions)
 
 ### Where to Get Help
 
-- **GitHub Issues** - For bugs and feature requests
-- **GitHub Discussions** - For questions and community support
+- **GitHub Issues** - For bugs, feature requests and support questions
 - **Discord** - Real-time help from the community
 
 ### Creating a Good Issue Report
@@ -604,7 +604,7 @@ Category = "radarr"             # REQUIRED (must match qBit download client)
 
 4. **Review search logs:**
    ```bash
-   grep -i "search" ~/config/logs/Radarr-Movies.log
+   grep -i "search" "$LOG_DIR"/worker-Radarr-Movies-$(date +%Y%m%d)*.log
    ```
 
 5. **Check for rate limiting:**
@@ -747,10 +747,12 @@ Category = "radarr"             # REQUIRED (must match qBit download client)
 
 === "Native (dotnet/binary)"
     ```
-    ~/config/logs/
-    ├── Main.log
-    ├── WebUI.log
-    └── Radarr-Movies.log
+    <resolved data directory>/logs/
+    ├── all-YYYYMMDD.log
+    ├── torrentarr-YYYYMMDD.log
+    ├── webui-YYYYMMDD.log
+    ├── worker-Radarr-Movies-YYYYMMDD.log
+    └── freespace-YYYYMMDD.log
     ```
 
 === "Systemd"
@@ -853,6 +855,6 @@ If you've tried the troubleshooting steps and still have issues:
 1. Review [Common Issues](common-issues.md) for detailed solutions
 2. Check [Docker-specific issues](docker.md) if using Docker
 3. Search [GitHub Issues](https://github.com/Feramance/Torrentarr/issues)
-4. Ask in [GitHub Discussions](https://github.com/Feramance/Torrentarr/discussions)
+4. Open a new issue if no existing report addresses the problem
 
 We're here to help! 🚀

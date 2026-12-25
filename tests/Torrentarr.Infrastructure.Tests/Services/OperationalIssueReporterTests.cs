@@ -1,3 +1,6 @@
+using Moq;
+using Torrentarr.Core.Interfaces;
+using Torrentarr.Core.Models;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -12,6 +15,91 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class OperationalIssueReporterTests
 {
+    [Fact]
+    public async Task ColdRereportPreservesActiveDisplayAndAttributionButNotAfterReopen()
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+        using var read = services.CreateScope();
+        var db = read.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var factory = services.GetRequiredService<IServiceScopeFactory>();
+        var config = new TorrentarrConfig();
+        var cache = new TorrentCacheService(NullLogger<TorrentCacheService>.Instance);
+        const string hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        cache.SetName("client", hash, "Observed display");
+        cache.SetCategory("client", hash, "");
+        var report = new OperationalIssueReport("import.stalled-blocklist", "automation", "Delayed", "", "",
+            ClientInstance: "client", SubjectType: "torrent", SubjectId: hash);
+        using var warm = new OperationalIssueReporter(factory, NullLogger<OperationalIssueReporter>.Instance, config, cache: cache);
+        using var cold = new OperationalIssueReporter(factory, NullLogger<OperationalIssueReporter>.Instance, config);
+        await warm.ReportAsync(report);
+        var attribution = ArrImportService.QueueAttributionScope(config);
+        await db.Database.ExecuteSqlInterpolatedAsync($"""
+            UPDATE torrentarr_operational_issues
+            SET EvidenceJson=json_set(EvidenceJson, '$.AffectedArrInstances', json_array('Fixture Arr'),
+                '$.AffectedArrCheckedAt', '2026-12-18T10:00:00Z', '$.AffectedArrScanOffset', 2, '$.AffectedArrScope', {attribution})
+            """);
+        await cold.ReportAsync(report.WithEvidence("New failure detail"));
+
+        var active = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        active.Evidence!.TorrentSubject!.Name.Should().Be("Observed display");
+        active.Evidence.TorrentSubject.Category.Should().Be("");
+        active.Evidence.AffectedArrInstances.Should().Equal("Fixture Arr");
+        active.Evidence.AffectedArrScanOffset.Should().Be(2);
+        active.Evidence.Detail.Should().Be("New failure detail");
+
+        await cold.ResolveAsync(report);
+        await cold.ReportAsync(report.WithEvidence("Reopened without new observation"));
+        var reopened = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        reopened.ResolvedAt.Should().BeNull();
+        reopened.Evidence!.TorrentSubject.Should().BeNull();
+        reopened.Evidence.AffectedArrInstances.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task StandaloneSubjectWarmerMakesOneScopedLookupAndNeverFallsThroughToSibling()
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        const string hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        db.OperationalIssues.AddRange(
+            new() { SubjectType = "torrent", ClientInstance = "one", SubjectId = hash },
+            new() { SubjectType = "torrent", ClientInstance = "two", SubjectId = hash },
+            new() { SubjectType = "torrent", ClientInstance = "", SubjectId = hash });
+        await db.SaveChangesAsync();
+        var one = new Mock<ITorrentClient>();
+        one.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("one", "qbittorrent"));
+        one.Setup(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new TorrentInfo { Hash = hash, Name = "First password=secret-value", Category = "one" });
+        var two = new Mock<ITorrentClient>();
+        two.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("two", "qbittorrent"));
+        two.Setup(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new TorrentInfo { Hash = "different", Name = "Not the requested entry", Category = "two" });
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("one")).Returns(one.Object);
+        registry.Setup(r => r.GetClient("two")).Returns(two.Object);
+        var config = new TorrentarrConfig();
+        config.QBitInstances["one"] = new QBitConfig();
+        config.QBitInstances["two"] = new QBitConfig();
+        var lookup = new StandaloneIssueSubjectLookup(config, registry.Object);
+
+        await lookup.WarmAsync(db, default);
+        lookup.Get("one", hash)!.Name.Should().StartWith("First").And.NotContain("secret-value");
+        lookup.Get("two", hash).Should().BeNull();
+        two.Verify(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        await lookup.WarmAsync(db, default);
+        lookup.Get("two", hash).Should().BeNull("the remote inventory did not match the requested hash");
+        lookup.Get("one", hash)!.Category.Should().Be("one");
+        await lookup.WarmAsync(db, default);
+        registry.Verify(r => r.GetClient(""), Times.Never);
+        one.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Once);
+        two.Verify(c => c.GetTorrentAsync(hash, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
     [Fact]
     public async Task ConsolidationIsRecordedWithoutClaimingHnrRecovery()
     {
@@ -116,6 +204,54 @@ public sealed class OperationalIssueReporterTests
     }
 
     [Fact]
+    public async Task DelayedVerificationDoesNotResolveNewerFailureReportedByAnotherWorker()
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection)).BuildServiceProvider();
+        using var read = services.CreateScope();
+        var db = read.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        await db.Database.EnsureCreatedAsync();
+        var clock = new IssueClock(new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero));
+        var config = new TorrentarrConfig();
+        var scopes = services.GetRequiredService<IServiceScopeFactory>();
+        using var verifier = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, config, clock);
+        using var worker = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, config, clock);
+        var issue = new OperationalIssueReport("test.health", "automation", "First failure", "Work held", "Retry", ArrInstance: "Arr");
+        await worker.ReportAsync(issue);
+        clock.Advance();
+        var oldVerification = clock.GetUtcNow().UtcDateTime;
+        config.Apply(config, 2);
+        clock.Advance();
+        var newFailure = clock.GetUtcNow().UtcDateTime;
+        await worker.ReportAsync(issue with { Title = "Newer failure" });
+        clock.Advance();
+
+        await verifier.ResolveVerifiedAsync(issue, oldVerification, "Old check completed");
+
+        var active = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        active.ResolvedAt.Should().BeNull();
+        active.LastObserved.Should().Be(newFailure);
+        active.Title.Should().Be("Newer failure");
+        active.Occurrences.Should().Be(2);
+
+        var freshVerification = clock.GetUtcNow().UtcDateTime;
+        clock.Advance();
+        await verifier.ResolveVerifiedAsync(issue, freshVerification, "New check confirmed recovery");
+        var recovered = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        recovered.ResolvedAt.Should().Be(clock.GetUtcNow().UtcDateTime);
+        recovered.Resolution.Should().Be("New check confirmed recovery");
+    }
+
+    private sealed class IssueClock(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+        public void Advance() => Shift(10);
+        public void Shift(int seconds) => now = now.AddSeconds(seconds);
+    }
+
+    [Fact]
     public async Task RetentionKeepsActiveIssues_AndRemovedInstancesAreExplicitlyRetired()
     {
         var path = Path.Combine(Path.GetTempPath(), "issues-retention-" + Guid.NewGuid().ToString("N") + ".db");
@@ -186,6 +322,46 @@ public sealed class OperationalIssueReporterTests
             reporter.Pending.Should().BeEmpty();
         }
         finally { File.Delete(path); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PendingIssueOrderingUsesEvidenceTimeDuringDatabaseOutage(bool verifiedRecovery)
+    {
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        await using var services = new ServiceCollection()
+            .AddDbContext<TorrentarrDbContext>(options => options.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
+        var clock = new IssueClock(new DateTimeOffset(2026, 1, 1, 12, 0, 0, TimeSpan.Zero));
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<OperationalIssueReporter>.Instance, new(), clock);
+        var issue = new OperationalIssueReport("test.health", "automation", "Newer failure", "Work held", "Retry");
+        await reporter.ReportAsync(issue);
+        var originalAt = clock.GetUtcNow().UtcDateTime;
+        if (verifiedRecovery)
+        {
+            clock.Advance();
+            var verificationStarted = clock.GetUtcNow().UtcDateTime;
+            clock.Advance();
+            await reporter.ResolveVerifiedAsync(issue, verificationStarted, "Deferred recovery");
+            clock.Shift(-5); // Failure occurred after verification started, before its result was queued.
+        }
+        else
+            clock.Shift(-10);
+        var delayedAt = clock.GetUtcNow().UtcDateTime;
+        await reporter.ReportAsync(issue with { Title = "Delayed failure" });
+
+        await db.Database.EnsureCreatedAsync();
+        await reporter.FlushAsync(default);
+
+        var active = await db.OperationalIssues.AsNoTracking().SingleAsync();
+        active.Title.Should().Be(verifiedRecovery ? "Delayed failure" : "Newer failure");
+        active.LastObserved.Should().Be(verifiedRecovery ? delayedAt : originalAt);
+        active.ResolvedAt.Should().BeNull();
+        reporter.Pending.Should().BeEmpty();
     }
 
     [Fact]

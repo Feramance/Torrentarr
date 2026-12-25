@@ -92,7 +92,7 @@ public class WorkerSetupTests
     }
 
     [Fact]
-    public void CleanupUsesMappedRootsOnce_AndSkipsDisabledClients()
+    public void CachePruningUsesMappedRootsOnce_AndSkipsDisabledClients()
     {
         var root = Path.Combine(Directory.GetCurrentDirectory(), "storage-cleanup-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -108,12 +108,35 @@ public class WorkerSetupTests
                 };
             config.TorrentClients["disabled"] = new() { Disabled = true, DownloadPath = root + "-other" };
             var tracker = new Mock<Torrentarr.Core.Services.IImportPathTracker>();
-            ClientDownloadPaths.Clean(config, tracker.Object);
-            tracker.Verify(t => t.RemoveEmptyPathsUnder(root), Times.Once);
-            tracker.Verify(t => t.ClearIfFolderEmpty(root), Times.Once);
+            ClientDownloadPaths.PruneCache(config, tracker.Object);
+            tracker.Verify(t => t.PruneMissingPathsUnder(root), Times.Once);
             tracker.VerifyNoOtherCalls();
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void CachePruningPreservesUnrelatedFoldersAndExpiresMissingImportPaths()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(TestPaths.TempPath, $"torrentarr-import-path-{Guid.NewGuid():N}"));
+        try
+        {
+            var empty = Directory.CreateDirectory(Path.Combine(root.FullName, "unrelated", "empty"));
+            var missing = Path.Combine(root.FullName, "previous-import");
+            var tracker = new ImportPathTracker();
+            tracker.MarkScanned("client", missing, "old");
+            tracker.MarkScanned("client", empty.FullName, "present");
+            var config = new TorrentarrConfig();
+            config.TorrentClients["client"] = new() { DownloadPath = root.FullName };
+
+            ClientDownloadPaths.PruneCache(config, tracker);
+
+            Directory.Exists(empty.FullName).Should().BeTrue();
+            tracker.IsHashAlreadyScanned("client", "present").Should().BeTrue();
+            tracker.IsPathAlreadyScanned("client", missing).Should().BeFalse();
+            tracker.IsHashAlreadyScanned("client", "old").Should().BeFalse();
+        }
+        finally { root.Delete(recursive: true); }
     }
 
 }
