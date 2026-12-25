@@ -26,6 +26,7 @@ import {
   getReadarrAuthorDetail,
   searchLogs,
   getQbitOverview,
+  getTorrentAutomationStatus,
   getConfigSchema,
   getLogStreamUrl,
   getReadarrOpenAuthorUrl,
@@ -56,6 +57,21 @@ it("prefixes config, authentication and asset links with the configured URL base
   expect(getReadarrOpenAuthorUrl("Readarr-Test", 1)).toContain(
     "/torrentarr/web/arr/",
   );
+});
+
+it("status requests honor the caller's cancellation signal", async () => {
+  const status = { protection: [], recovery: [], inspections: [] };
+  server.use(
+    http.get("/web/torrent-automation/status", () => HttpResponse.json(status)),
+  );
+  const controller = new AbortController();
+  controller.abort();
+  await expect(
+    getTorrentAutomationStatus(controller.signal),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  await expect(
+    getTorrentAutomationStatus(new AbortController().signal),
+  ).resolves.toEqual(status);
 });
 
 // ── getQbitCategories ────────────────────────────────────────────────────────

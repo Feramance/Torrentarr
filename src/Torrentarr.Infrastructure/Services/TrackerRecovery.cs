@@ -226,10 +226,26 @@ internal static class TrackerRecovery
                 || !config.IsOperationCurrent())
             { Describe("Fresh torrent state does not permit automatic resume."); return false; }
             current.ClientInstanceId = torrent.ClientInstanceId;
-            Describe(await TorrentStateCommands.SetRunningAsync(db, config, registry, client, current, true, observedAt, ct,
-                authorizeCurrent: fresh => fresh.ReportedRatioLimit == -1 && fresh.ReportedSeedingTimeLimit == -1
+            TrackerObservation.ResumeProof? resumeProof = null;
+            async Task<bool> PrepareResumeAsync(CancellationToken token)
+            {
+                var latest = await SeedingService.ReadMutationTargetAsync(config, registry, client, current, token, exactRemovalCandidate: true);
+                if (latest == null) return false;
+                resumeProof = await TrackerObservation.ReadResumeProofAsync(client, latest, token);
+                return true;
+            }
+            bool AuthorizeResume(TorrentInfo fresh)
+            {
+                var latestOwner = MaintenancePersistence.Read<PauseOwnership>(db, ownerKey);
+                return latestOwner.Owned && latestOwner.Matches(fresh)
+                    && fresh.ReportedRatioLimit == -1 && fresh.ReportedSeedingTimeLimit == -1
                     && (fresh.InactiveSeedingTimeLimit == -1 || fresh.HasVerifiedNoInactiveSeedingTimeLimit)
-                    && settings.AutoResume && TorrentTags.MatchAny(fresh.Tags, settings.Maintenance.ExcludedTags) == null)
+                    && settings.AutoResume && ExclusionReason(config, settings, fresh) == null
+                    && resumeProof?.Allows(db, fresh, null, now) == true
+                    && !resumeProof.Trackers.Any(t => t.Tier >= 0 && PermanentRejection(t.Msg));
+            }
+            Describe(await TorrentStateCommands.SetRunningAsync(db, config, registry, client, current, true, observedAt, ct,
+                authorizeCurrent: AuthorizeResume, prepareEligibility: PrepareResumeAsync)
                 ? "Resume requested; waiting for a fresh observation." : "Automatic resume was deferred or not confirmed.");
             return false;
         }

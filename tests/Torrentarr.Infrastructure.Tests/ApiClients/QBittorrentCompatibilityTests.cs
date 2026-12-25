@@ -1084,6 +1084,65 @@ public sealed class QBittorrentCompatibilityTests
             "/api/v2/app/version", "/api/v2/torrents/info?hashes=" + Hash, "/api/v2/torrents/info");
     }
 
+    [Theory]
+    [InlineData("added", false)]
+    [InlineData("healthy", false)]
+    [InlineData("unchanged", true)]
+    public async Task NativeLimitRestorationRechecksAllTrackersAfterVersionProof(string change, bool restores)
+    {
+        var row = Newtonsoft.Json.Linq.JObject.Parse(Torrent(Hash));
+        row["private"] = true;
+        row["tracker"] = "https://first.example/announce";
+        row["amount_left"] = 0;
+        row["ratio_limit"] = -1;
+        row["seeding_time_limit"] = -1;
+        row["inactive_seeding_time_limit"] = -1;
+        row["share_limit_action"] = "RemoveWithContent";
+        row["share_limits_mode"] = "MatchAny";
+        const string deleted = """{"url":"https://first.example/announce","status":4,"tier":0,"msg":"torrent has been deleted"}""";
+        const string healthy = """{"url":"https://first.example/announce","status":2,"tier":0,"msg":""}""";
+        const string additional = """{"url":"https://second.example/announce","status":2,"tier":1,"msg":""}""";
+        await using var server = new QBitServer("v5.3.0") { Inventory = JsonConvert.SerializeObject(new[] { row }), Trackers = "[" + deleted + "]" };
+        using var registered = new RegisteredTorrentClient(server.Client());
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("qBit")).Returns(registered);
+        var config = new TorrentarrConfig();
+        config.TorrentClients["qBit"] = new()
+        {
+            Host = "fixture",
+            Trackers = [new() { Uri = "first.example", Protection = new() { MinimumSeedHours = 48 } },
+                new() { Uri = "second.example", Protection = new() { MinimumSeedHours = 48 } }]
+        };
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        var expected = (await registered.GetTorrentAsync(Hash))!;
+        expected.ClientInstanceId = "qBit";
+        var key = MaintenancePersistence.Key("qBit", Hash, "native-limits:" + expected.EndpointBinding);
+        MaintenancePersistence.Write(db, key, new ProtectionObservation
+        {
+            AddedOn = expected.AddedOn,
+            PreviousRatioLimit = 1,
+            PreviousTimeLimit = 120,
+            PreviousInactiveTimeLimit = 30,
+            NativeLimitsObserved = true
+        });
+        var initial = await registered.GetTorrentTrackersAsync(Hash);
+        server.BeforeVersionResponse = () =>
+        {
+            if (change == "added") server.Trackers = "[" + deleted + "," + additional + "]";
+            else if (change == "healthy") server.Trackers = "[" + healthy + "]";
+        };
+        var seeding = new SeedingService(NullLogger<SeedingService>.Instance, db, config, registry.Object);
+
+        await seeding.ReconcileProtectionLimitsAsync(expected, initial, default);
+
+        server.Requests.Count(r => r.Path.EndsWith("/version")).Should().Be(1);
+        server.Requests.Count(r => r.Path.EndsWith("/setShareLimits")).Should().Be(restores ? 1 : 0);
+        MaintenancePersistence.Read<ProtectionObservation>(db, key).PreviousRatioLimit.Should().Be(1);
+    }
+
     [Fact]
     public async Task CompleteModernInventoryNeedsNoVersionProofOrSecondRead()
     {

@@ -858,6 +858,30 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     [Theory]
+    [InlineData("native-risk", false)]
+    [InlineData("cooldown", false)]
+    [InlineData("unchanged", true)]
+    public async Task StorageResumeRechecksTrackerProtectionAfterClaim(string scenario, bool allowed)
+    {
+        var torrent = new TorrentInfo { Hash = "protected", AddedOn = 1, State = "pausedDL", Category = "movies", Tags = "", AmountLeft = 1, IsPrivate = true };
+        var client = Client("one", true, torrent);
+        var postClaim = false;
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            postClaim = TorrentStateCommands.PendingCommand(_db, torrent) != null;
+            return [new TorrentTracker { Url = "https://tracker.example/announce", Status = 2,
+                MinAnnounce = postClaim && scenario == "cooldown" ? DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds() : null }];
+        });
+        var seeding = new Mock<Torrentarr.Core.Services.ISeedingService>();
+        seeding.Setup(s => s.GetProtectionDecisions(It.IsAny<TorrentInfo>(), It.IsAny<IReadOnlyList<TorrentTracker>>(), false))
+            .Returns(() => [new() { State = "protected", NativeStopLimitRisk = postClaim && scenario == "native-risk" }]);
+        var service = new FreeSpaceService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, seeding: seeding.Object);
+        (await service.ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(allowed ? 1 : 0);
+        client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), allowed ? Times.Once() : Times.Never());
+        postClaim.Should().BeTrue();
+    }
+
+    [Theory]
     [InlineData(true, "", false, true)]
     [InlineData(false, "", false, false)]
     [InlineData(true, TorrentTags.Ignored, false, false)]
@@ -2199,6 +2223,44 @@ public sealed class FreeSpaceReviewTests : IDisposable
         }
         else logger.Entries.Should().OnlyContain(e => e.Exception == null);
         (resume ? result.Resumed : result.Paused).Should().Be(accepted ? 1 : 0);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task FreeSpaceRefreshesAfterFinalNativeRead(bool remounted, bool unchanged)
+    {
+        var torrent = new TorrentInfo
+        {
+            Hash = "late-space",
+            ClientInstanceId = "one",
+            AddedOn = 1,
+            State = "stoppedDL",
+            Category = "movies",
+            AmountLeft = 40
+        };
+        var client = Client("one", true, torrent);
+        SetLimit("10");
+        var finalRead = false;
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (TorrentStateCommands.PendingCommand(_db, torrent) != null) finalRead = true;
+            return torrent;
+        });
+        var observations = new FreeSpaceObservations();
+        var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, observations,
+            read: _ => new(finalRead && remounted ? "other-disk" : "diagnostic-disk", 1000, finalRead && !unchanged && !remounted ? 30 : 100));
+        var result = await service.ProcessAsync(new HashSet<string> { "movies" });
+        finalRead.Should().BeTrue();
+        result.Resumed.Should().Be(unchanged ? 1 : 0);
+        client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), unchanged ? Times.Once() : Times.Never());
+        (TorrentStateCommands.PendingCommand(_db, torrent) != null).Should().Be(unchanged);
+        var receipt = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentStateCommands.Receipt>(_db.MaintenanceState.AsNoTracking()
+            .Single(row => row.Key == MaintenancePersistence.Key("one", torrent.Hash, "state-command")).Data)!;
+        receipt.Stage.Should().Be(unchanged ? "awaiting-observation" : "not-dispatched");
+        if (!remounted)
+            observations.Get("one", Path.GetTempPath(), _config.Revision)!.CommittedBytes.Should().Be(unchanged ? 40 : 0);
     }
 
     [Theory]

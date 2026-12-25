@@ -140,7 +140,33 @@ public partial class TorrentProcessor : ITorrentProcessor
                 return;
             }
         }
-        await SetRoutineRunningAsync(client, current, true, observedAt, "resume", ct);
+        await ResumeWithCurrentTrackerProofAsync(client, current, observedAt, "resume", ct);
+    }
+
+    private Task<bool> ResumeWithCurrentTrackerProofAsync(ITorrentClient client, TorrentInfo torrent, long observedAt,
+        string action, CancellationToken ct, bool requireProtected = false)
+    {
+        if (_seedingService == null) return SetRoutineRunningAsync(client, torrent, true, observedAt, action, ct);
+        TrackerObservation.ResumeProof? proof = null;
+        async Task<bool> PrepareAsync(CancellationToken token)
+        {
+            var current = await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, client, torrent, token, exactRemovalCandidate: true);
+            if (current == null || !CanResumeAutomatically(current)) return false;
+            proof = await TrackerObservation.ReadResumeProofAsync(client, current, token);
+            return true;
+        }
+        bool AuthorizeResume(TorrentInfo latest)
+        {
+            if (requireProtected)
+            {
+                var owner = MaintenancePersistence.Read<PauseOwnership>(_dbContext,
+                    MaintenancePersistence.Key(latest.ClientInstanceId, latest.Hash, "routine-pause"));
+                if (!owner.Owned || !owner.Matches(latest)
+                    || _config.GetTorrentClient(latest.ClientInstanceId)?.TrackerRecoveryEnabled != true) return false;
+            }
+            return proof?.Allows(_dbContext, latest, _seedingService, _clock.GetUtcNow(), requireProtected) == true;
+        }
+        return SetRoutineRunningAsync(client, torrent, true, observedAt, action, ct, PrepareAsync, AuthorizeResume);
     }
 
     private async Task PauseForSeedingLimitsAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
@@ -194,7 +220,7 @@ public partial class TorrentProcessor : ITorrentProcessor
         if (TrackerRecovery.ResumeCooldownActive(_dbContext, current.ClientInstanceId, trackers, _clock.GetUtcNow()))
             return true;
         if (!_config.IsOperationCurrent()) return false;
-        return await SetRoutineRunningAsync(client, current, true, observedAt, "resume for HnR", ct);
+        return await ResumeWithCurrentTrackerProofAsync(client, current, observedAt, "resume for HnR", ct, requireProtected: true);
     }
 
     private bool LogActionResult(TorrentInfo torrent, string action, bool accepted)

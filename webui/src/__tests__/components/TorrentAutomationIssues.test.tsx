@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
+import type { TorrentAutomationStatus } from "../../api/types";
 import { TorrentAutomationIssues } from "../../components/TorrentAutomationIssues";
 import { getTorrentAutomationStatus } from "../../api/client";
 
@@ -7,6 +8,134 @@ vi.mock("../../api/client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../api/client")>()),
   getTorrentAutomationStatus: vi.fn(),
 }));
+
+const recoveredStatus: TorrentAutomationStatus = {
+  protectionIssues: [],
+  protection: [],
+  recovery: [],
+  inspections: [],
+};
+const oldIssueStatus: TorrentAutomationStatus = {
+  ...recoveredStatus,
+  protectionIssues: [
+    {
+      clientInstanceId: "client",
+      code: "automation.client-network",
+      subject: "client",
+      title: "Old tracker failure",
+      affectedTorrents: 1,
+    },
+  ],
+};
+
+it.each(["success", "error"])(
+  "ignores stale %s after a newer poll confirms recovery",
+  async (oldOutcome) => {
+    vi.useFakeTimers();
+    const mock = vi.mocked(getTorrentAutomationStatus).mockReset();
+    let complete!: (status: TorrentAutomationStatus) => void;
+    let fail!: (error: Error) => void;
+    mock
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            complete = resolve;
+            fail = reject;
+          }),
+      )
+      .mockResolvedValue(recoveredStatus);
+    const view = render(<TorrentAutomationIssues clientId="client" />);
+    try {
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      expect(
+        screen.getByText(/^Torrent automation · 0 issues$/),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText("No reported recovery or protection issues."),
+      ).toBeInTheDocument();
+      await act(async () => {
+        if (oldOutcome === "success") complete(oldIssueStatus);
+        else fail(new Error("Old poll failed"));
+      });
+      expect(
+        screen.getByText(/^Torrent automation · 0 issues$/),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Old tracker failure")).not.toBeInTheDocument();
+      expect(screen.queryByRole("status")).not.toBeInTheDocument();
+      const [oldSignal] = mock.mock.calls[0]!;
+      const [currentSignal] = mock.mock.calls[1]!;
+      expect(oldSignal?.aborted).toBe(true);
+      expect(currentSignal?.aborted).toBe(false);
+      view.unmount();
+      expect(currentSignal?.aborted).toBe(true);
+    } finally {
+      view.unmount();
+      vi.useRealTimers();
+      mock.mockReset();
+    }
+  },
+);
+
+it("retains the current failure instead of displaying a stale success", async () => {
+  vi.useFakeTimers();
+  const mock = vi.mocked(getTorrentAutomationStatus).mockReset();
+  let complete!: (status: TorrentAutomationStatus) => void;
+  mock
+    .mockImplementationOnce(
+      () => new Promise((resolve) => (complete = resolve)),
+    )
+    .mockRejectedValue(new Error("Current poll failed"));
+  const view = render(<TorrentAutomationIssues clientId="client" />);
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Torrent automation status is unavailable",
+    );
+    await act(async () => complete(oldIssueStatus));
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Torrent automation status is unavailable",
+    );
+    expect(screen.queryByText("Old tracker failure")).not.toBeInTheDocument();
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+    mock.mockReset();
+  }
+});
+
+it("cancels hanging polls and stops polling after unmount", async () => {
+  vi.useFakeTimers();
+  const mock = vi.mocked(getTorrentAutomationStatus).mockReset();
+  mock.mockImplementation(
+    (signal) =>
+      new Promise((_, reject) => {
+        signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("Aborted", "AbortError")),
+          { once: true },
+        );
+      }),
+  );
+  const view = render(<TorrentAutomationIssues clientId="client" />);
+  try {
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(mock).toHaveBeenCalledTimes(3);
+    expect(mock.mock.calls.map(([signal]) => signal?.aborted)).toEqual([
+      true,
+      true,
+      false,
+    ]);
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    view.unmount();
+    expect(mock.mock.calls[2]![0]?.aborted).toBe(true);
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(mock).toHaveBeenCalledTimes(3);
+  } finally {
+    view.unmount();
+    vi.useRealTimers();
+    mock.mockReset();
+  }
+});
 
 it("counts a shared client outage once across sixteen affected torrents", async () => {
   vi.mocked(getTorrentAutomationStatus).mockResolvedValue({

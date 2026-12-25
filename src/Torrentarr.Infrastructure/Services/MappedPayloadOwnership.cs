@@ -7,7 +7,7 @@ internal sealed class MappedPayloadOwnership
     private readonly HashSet<string> _paths;
     private readonly HashSet<string> _objects = new(StringComparer.Ordinal);
     private readonly HashSet<string> _entries = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, (string? Object, string? Entry)> _captured = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Parent, string File, long Length, long Modified)> _captured = new(StringComparer.Ordinal);
     private bool _complete = true;
     private readonly Func<string, bool, string?> _read;
     private readonly CancellationToken _ct;
@@ -23,17 +23,26 @@ internal sealed class MappedPayloadOwnership
         _paths = originals.Select(Key).ToHashSet(SafeDeletionService.OrphanOwnershipComparer);
         foreach (var path in originals)
         {
+            // A filesystem may provide reliable identity for this path without proving independence across mounts.
+            try
+            {
+                if (ReadSource(path) is { } source) _captured[Path.GetFullPath(path)] = source;
+            }
+            catch (Exception ex) when (IsUnknown(ex)) { }
+            if (!_complete) continue;
             try
             {
                 var (obj, entry) = Inspect(path);
-                _captured[Path.GetFullPath(path)] = (obj, entry);
                 if (obj != null) _objects.Add(obj);
                 if (entry != null) _entries.Add(entry);
             }
-            catch (Exception ex) when (IsUnknown(ex)) { _complete = false; break; }
+            catch (Exception ex) when (IsUnknown(ex)) { _complete = false; }
         }
+        AllSourcesCaptured = originals.All(path => _captured.ContainsKey(Path.GetFullPath(path)));
         _parents.Clear();
     }
+
+    internal bool AllSourcesCaptured { get; }
 
     // True is positive shared ownership; false is verified independence; null is unknown.
     internal bool? HasOtherOwner(IEnumerable<string> paths)
@@ -59,14 +68,24 @@ internal sealed class MappedPayloadOwnership
 
     internal bool SourceIsUnchanged(string path)
     {
-        if (!_captured.TryGetValue(Path.GetFullPath(path), out var original)) return !_complete;
+        if (!_captured.TryGetValue(Path.GetFullPath(path), out var original)) return false;
         try
         {
-            _parents.Clear();
             _budget.Restart();
-            return original == Inspect(path);
+            return ReadSource(path) is { } current && original == current;
         }
         catch (Exception ex) when (IsUnknown(ex)) { return false; }
+    }
+
+    private (string Parent, string File, long Length, long Modified)? ReadSource(string path)
+    {
+        CheckBudget();
+        var file = new FileInfo(path);
+        if (!file.Exists || (file.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0) return null;
+        var parent = RecycleFileIdentity.ReadBackupIdentity(Path.GetDirectoryName(file.FullName)!, directory: true);
+        var identity = RecycleFileIdentity.ReadBackupIdentity(file.FullName, directory: false);
+        return parent is { Length: > 0 } && identity is { Length: > 0 }
+            ? (parent, identity, file.Length, file.LastWriteTimeUtc.Ticks) : null;
     }
 
     private (string? Object, string? Entry) Inspect(string path)

@@ -108,6 +108,7 @@ public partial class TorrentProcessor
         // then evaluate it against the common final target read and actual current time before dispatch.
         NativeShareLimits? dispatchLimits = null;
         TorrentInfo? dispatchObservation = null;
+        TrackerObservation.ResumeProof? resumeProof = null;
         async Task<bool> PrepareEligibilityAsync(CancellationToken token)
         {
             dispatchObservation = await ReadPausedUploadAsync(client, final, token);
@@ -115,6 +116,7 @@ public partial class TorrentProcessor
                 return false;
             try
             {
+                resumeProof = await TrackerObservation.ReadResumeProofAsync(client, dispatchObservation, token);
                 dispatchLimits = await ResolveNativeLimitsAsync(client, dispatchObservation, token);
                 if (dispatchObservation.SeedingTime < 0)
                     await TrackerObservation.RefreshPropertiesAsync(client, dispatchObservation, token, readSeedingTime: true);
@@ -134,7 +136,13 @@ public partial class TorrentProcessor
             // Legacy list results lack seeding time; this invocation just obtained native properties
             // on the same paused incarnation, before the final exact identity check.
             if (latest.SeedingTime < 0 && dispatchObservation.SeedingTime >= 0) latest.SeedingTime = dispatchObservation.SeedingTime;
-            return !NativeLimitsBlockResume(latest, dispatchLimits, _clock.GetUtcNow().ToUnixTimeSeconds());
+            if (resumeProof?.Allows(_dbContext, latest, _seedingService, _clock.GetUtcNow()) != true
+                || NativeLimitsBlockResume(latest, dispatchLimits, _clock.GetUtcNow().ToUnixTimeSeconds())) return false;
+            var limitsMet = _seedingService.FinishedUploadLimitsMet(latest, resumeProof.Trackers);
+            if (!limitsMet.HasValue) return false;
+            if (!removalDue && !limitsMet.Value) return true;
+            var protection = _seedingService.GetProtectionDecisions(latest, resumeProof.Trackers);
+            return protection.Any(decision => decision.State == "protected") && !protection.Any(decision => decision.State == "unknown");
         }
         if (await SetRoutineRunningAsync(client, final, true, observedAt, "resume finished upload", ct,
             PrepareEligibilityAsync, AuthorizeEligibility))
@@ -147,7 +155,7 @@ public partial class TorrentProcessor
         torrent.InactiveSeedingTimeLimit ?? (torrent.HasVerifiedNoInactiveSeedingTimeLimit ? -1 : null),
         torrent.ShareLimitsMode, torrent.ShareLimitAction);
 
-    private static bool SameNativeLimits(TorrentInfo first, TorrentInfo second)
+    internal static bool SameNativeLimits(TorrentInfo first, TorrentInfo second)
         => NativeLimits(first) == NativeLimits(second)
             && first.EffectiveRatioLimit == second.EffectiveRatioLimit
             && first.EffectiveSeedingTimeLimit == second.EffectiveSeedingTimeLimit
@@ -157,7 +165,7 @@ public partial class TorrentProcessor
     internal static async Task<bool> NativeLimitsBlockResumeAsync(ITorrentClient client, TorrentInfo torrent, long now, CancellationToken ct)
         => NativeLimitsBlockResume(torrent, await ResolveNativeLimitsAsync(client, torrent, ct), now);
 
-    private static async Task<NativeShareLimits?> ResolveNativeLimitsAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
+    internal static async Task<NativeShareLimits?> ResolveNativeLimitsAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
     {
         var (ratio, time, inactive, mode, action) = NativeLimits(torrent);
         if (ratio == null || time == null || inactive == null) return null;
@@ -219,7 +227,7 @@ public partial class TorrentProcessor
         static string? InheritOption(string? option, string? parent) => option == "Default" ? parent : option;
     }
 
-    private static bool NativeLimitsBlockResume(TorrentInfo torrent, NativeShareLimits? limits, long now)
+    internal static bool NativeLimitsBlockResume(TorrentInfo torrent, NativeShareLimits? limits, long now)
     {
         if (limits == null) return true;
         var (ratio, time, inactive, mode, action) = limits;

@@ -175,6 +175,36 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
             : UseAsync(() => client is QBittorrentClient qbit
                 ? qbit.SetShareLimitsVerifiedAsync(expected, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, isCurrent, ct)
                 : client.SetShareLimitsAsync(expected, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, ct));
+    internal static Task<bool> SetProtectedShareLimitsAsync(ITorrentClient client, TorrentInfo expected, double ratioLimit,
+        long seedingTimeLimit, long? inactiveSeedingTimeLimit, Func<TorrentInfo, CancellationToken, Task<bool>> authorize,
+        Func<TorrentInfo, bool> finalCheck, CancellationToken ct)
+        => client is RegisteredTorrentClient registered
+            ? registered.SetRegisteredProtectedShareLimitsAsync(expected, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, authorize, finalCheck, ct)
+            : SetTransportProtectedShareLimitsAsync(client, expected, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, authorize, finalCheck, null, ct);
+
+    private Task<bool> SetRegisteredProtectedShareLimitsAsync(TorrentInfo expected, double ratioLimit, long seedingTimeLimit,
+        long? inactiveSeedingTimeLimit, Func<TorrentInfo, CancellationToken, Task<bool>> authorize, Func<TorrentInfo, bool> finalCheck, CancellationToken ct)
+        => expected.EndpointBinding != EndpointBinding ? Task.FromResult(false)
+            : UseAsync(() => SetTransportProtectedShareLimitsAsync(client, expected, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit,
+                authorize, finalCheck, () => { lock (_gate) return !_retired && (isCurrent == null || isCurrent()); }, ct));
+
+    private static async Task<bool> SetTransportProtectedShareLimitsAsync(ITorrentClient client, TorrentInfo expected,
+        double ratioLimit, long seedingTimeLimit, long? inactiveSeedingTimeLimit,
+        Func<TorrentInfo, CancellationToken, Task<bool>> authorize, Func<TorrentInfo, bool> finalCheck, Func<bool>? isCurrent, CancellationToken ct)
+    {
+        if (client is QBittorrentClient qbit)
+            return await qbit.SetShareLimitsVerifiedAsync(expected, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, isCurrent, ct, authorize, finalCheck);
+        var current = await client.GetTorrentAsync(expected.Hash, ct);
+        if (current == null) return false;
+        current.ClientInstanceId = expected.ClientInstanceId;
+        if (!await authorize(current, ct)) return false;
+        var latest = await client.GetTorrentAsync(expected.Hash, ct);
+        if (latest == null) return false;
+        latest.ClientInstanceId = expected.ClientInstanceId;
+        if (!finalCheck(latest) || isCurrent != null && !isCurrent()) return false;
+        return await client.SetShareLimitsAsync(latest, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, ct);
+    }
+
     public Task<bool> SetDownloadLimitAsync(string hash, long limit, CancellationToken ct = default) => UseAsync(() => client.SetDownloadLimitAsync(hash, limit, ct));
     public Task<bool> SetUploadLimitAsync(string hash, long limit, CancellationToken ct = default) => UseAsync(() => client.SetUploadLimitAsync(hash, limit, ct));
     public Task<bool> SetSuperSeedingAsync(string hash, bool enabled, CancellationToken ct = default) => UseAsync(() => client.SetSuperSeedingAsync(hash, enabled, ct));

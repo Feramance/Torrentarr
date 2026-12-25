@@ -745,9 +745,9 @@ public class FreeSpaceService(
                         if (reserved) Reserve(needed);
                         if (stopped && safe && config.GetTorrentClient(item.InstanceName)?.AutoResume == true)
                         {
-                            List<TorrentTracker>? resumeTrackers = null;
+                            TrackerObservation.ResumeProof? resumeProof = null;
                             async Task<FreeSpaceTorrent?> FindEligibleResumeAsync(TorrentStateCommands.Dispatch? admitted = null,
-                                TorrentInfo? nativeEvidence = null, bool? expectedUnverifiedMarker = null)
+                                bool? expectedUnverifiedMarker = null)
                             {
                                 if (config.GetTorrentClient(item.InstanceName)?.AutoResume != true) return null;
                                 FreeSpaceTorrent? fresh;
@@ -811,16 +811,11 @@ public class FreeSpaceService(
                                         requireTrackerRecovery: routineOwned && !marked) != null) return null;
                                 if (seeding != null)
                                 {
-                                    if (admitted == null) resumeTrackers = await TrackerObservation.ReadAsync(item.Client, current, cancellationToken, readPrivacy: true);
-                                    else if (nativeEvidence == null || !SameResumePolicyEvidence(nativeEvidence, current)) return null;
-                                    if (resumeTrackers == null || TrackerRecovery.ResumeCooldownActive(db, item.InstanceName, resumeTrackers, DateTimeOffset.UtcNow))
+                                    if (admitted == null)
+                                        resumeProof = await TrackerObservation.ReadResumeProofAsync(item.Client, current, cancellationToken);
+                                    if (resumeProof?.Allows(db, current, seeding, DateTimeOffset.UtcNow) != true)
                                     {
-                                        logger.LogInformation("FreeSpace: [{Client}] Resume withheld for {Hash}: tracker announce cooldown is active", item.InstanceName, torrent.Hash);
-                                        return null;
-                                    }
-                                    if (admitted == null && seeding.GetProtectionDecisions(current, resumeTrackers)?.Any(d => d.NativeStopLimitRisk) == true)
-                                    {
-                                        logger.LogInformation("FreeSpace: [{Client}] HnR resume withheld for {Hash}: native stop limits require verification", item.InstanceName, torrent.Hash);
+                                        logger.LogInformation("FreeSpace: [{Client}] Resume withheld for {Hash}: tracker cooldown or native stop limits require verification", item.InstanceName, torrent.Hash);
                                         return null;
                                     }
                                 }
@@ -863,20 +858,36 @@ public class FreeSpaceService(
                                 {
                                     var dispatchResume = await RegisteredTorrentClient.PrepareRunningCommandAsync(fresh.Client,
                                         current.Hash, true, cancellationToken, single: true);
-                                    // Admission and native route discovery may wait. Re-measure the budget and re-read the target.
-                                    var monitor = itemMonitors[item];
-                                    var sample = ReadSpace(monitor.Config.Path);
-                                    if (sample.Identity != monitor.Space?.Identity
-                                        || Match(fresh, borrowingStorage ? activeMonitors : monitors,
-                                            recoveryOnly || borrowingStorage || unverifiedMarker, out _)?.Space?.Identity != sample.Identity)
-                                        throw new IOException("Storage identity changed while allocating free space.");
-                                    if (sample.FreeBytes < available)
+                                    if (seeding != null)
                                     {
-                                        var decrease = available - sample.FreeBytes;
-                                        remaining = decrease > remaining ? -1 : remaining - decrease;
-                                        available = sample.FreeBytes;
+                                        var freshEvidence = await ReadCurrentAsync(fresh, cancellationToken, includeExcluded: true);
+                                        resumeProof = freshEvidence == null ? null : await TrackerObservation.ReadResumeProofAsync(fresh.Client, freshEvidence.Torrent, cancellationToken);
                                     }
-                                    var latest = await FindEligibleResumeAsync(command, current, unverifiedMarker);
+                                    var latest = await FindEligibleResumeAsync(command, unverifiedMarker);
+                                    // Admission, route discovery and tracker/target reads may wait. Sample the physical capacity last.
+                                    if (latest != null)
+                                    {
+                                        var monitor = itemMonitors[item];
+                                        var sample = ReadSpace(monitor.Config.Path);
+                                        if (sample.Identity != monitor.Space?.Identity
+                                            || Match(latest, borrowingStorage ? activeMonitors : monitors,
+                                                recoveryOnly || borrowingStorage || unverifiedMarker, out _)?.Space?.Identity != sample.Identity)
+                                            throw new IOException("Storage identity changed while allocating free space.");
+                                        if (sample.FreeBytes < available)
+                                        {
+                                            var decrease = available - sample.FreeBytes;
+                                            remaining = decrease > remaining ? -1 : remaining - decrease;
+                                            available = sample.FreeBytes;
+                                        }
+                                    }
+                                    if (latest != null && command.Persisted && TorrentStateCommands.PendingCommand(db, latest.Torrent) != command.Receipt)
+                                    {
+                                        unknownCommitment = true;
+                                        safe = false;
+                                        latest = null;
+                                    }
+                                    if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                                        || !ReferenceEquals(registry.GetClient(fresh.InstanceName), fresh.Client)) latest = null;
                                     if (latest == null || remaining < 0 || !reserved && remaining <= needed)
                                     {
                                         if (latest != null) capacityBlocked = true;
@@ -1007,18 +1018,6 @@ public class FreeSpaceService(
     private static bool HasVerifiedMutationMetadata(FreeSpaceTorrent item) =>
         item.Torrent.EndpointBinding == null || item.Torrent.AddedOn > 0 && item.Torrent.HasObservedCategory
             && (!item.Client.Capabilities.Tags || item.Torrent.HasObservedTags);
-
-    private static bool SameResumePolicyEvidence(TorrentInfo expected, TorrentInfo current) =>
-        current.Progress == expected.Progress && current.SuperSeeding == expected.SuperSeeding
-        && (expected.Ratio < 0 || current.Ratio >= expected.Ratio)
-        && (expected.SeedingTime < 0 || current.SeedingTime < 0 || current.SeedingTime >= expected.SeedingTime)
-        && (!current.IsPrivate.HasValue || current.IsPrivate == expected.IsPrivate)
-        && current.ReportedRatioLimit == expected.ReportedRatioLimit && current.ReportedSeedingTimeLimit == expected.ReportedSeedingTimeLimit
-        && current.InactiveSeedingTimeLimit == expected.InactiveSeedingTimeLimit
-        && current.HasVerifiedNoInactiveSeedingTimeLimit == expected.HasVerifiedNoInactiveSeedingTimeLimit
-        && current.ShareLimitAction == expected.ShareLimitAction && current.ShareLimitsMode == expected.ShareLimitsMode
-        && current.EffectiveRatioLimit == expected.EffectiveRatioLimit && current.EffectiveSeedingTimeLimit == expected.EffectiveSeedingTimeLimit
-        && current.EffectiveInactiveSeedingTimeLimit == expected.EffectiveInactiveSeedingTimeLimit;
 
     private bool OwnsRoutinePause(FreeSpaceTorrent item)
     {

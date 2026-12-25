@@ -1167,7 +1167,22 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                             authorizeProtection: ProtectionStillClearedAsync, onDeferred: () => parkDeferred = true);
                         return parkDeferred ? new(false, true, 0, "Torrent state or protection clearance changed before the park request was sent.", Deferred: true) : Result(parked);
                     }
-                    return Result(await TorrentStateCommands.SetRunningAsync(db, _config, _registry, client, torrent, true, observedAt, ct));
+                    TrackerObservation.ResumeProof? resumeProof = null;
+                    NativeShareLimits? resumeLimits = null;
+                    async Task<bool> PrepareResumeAsync(CancellationToken token)
+                    {
+                        var current = await SeedingService.ReadMutationTargetAsync(_config, _registry, client, torrent, token, exactRemovalCandidate: true);
+                        if (current == null || current.Progress != 1 || current.ObservedAmountLeft != 0) return false;
+                        resumeProof = await TrackerObservation.ReadResumeProofAsync(client, current, token);
+                        resumeLimits = await TorrentProcessor.ResolveNativeLimitsAsync(client, current, token);
+                        return true;
+                    }
+                    var resumeDeferred = false;
+                    var resumed = await TorrentStateCommands.SetRunningAsync(db, _config, _registry, client, torrent, true, observedAt, ct,
+                        authorizeCurrent: latest => resumeProof?.Allows(db, latest, seeding, DateTimeOffset.UtcNow) == true
+                            && !TorrentProcessor.NativeLimitsBlockResume(latest, resumeLimits, DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
+                        onDeferred: () => resumeDeferred = true, prepareEligibility: PrepareResumeAsync);
+                    return resumeDeferred ? new(false, true, 0, "Resume deferred: current tracker protection or native stop limits could not be verified.", Deferred: true) : Result(resumed);
                 }
             case MaintenanceActionKind.RemoveUnregisteredEntry:
                 return await _deletion.RemoveUnregisteredTorrentAsync(action.ClientInstanceId, action.TorrentHash!, inventory,

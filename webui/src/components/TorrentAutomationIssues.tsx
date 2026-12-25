@@ -51,18 +51,26 @@ export function TorrentAutomationIssues({
       summary.current?.focus();
     }
   }, [protectionRequest, clientId]);
+  const request = useRef<AbortController | null>(null);
   const refresh = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     try {
-      setStatus(await getTorrentAutomationStatus());
+      const next = await getTorrentAutomationStatus(controller.signal);
+      if (controller.signal.aborted) return;
+      setStatus(next);
       setError("");
     } catch {
-      setError(
-        "Torrent automation status is unavailable. Previous observations do not authorize changes.",
-      );
+      if (!controller.signal.aborted)
+        setError(
+          "Torrent automation status is unavailable. Previous observations do not authorize changes.",
+        );
     }
   }, []);
   useEffect(() => {
     void refresh();
+    return () => request.current?.abort();
   }, [refresh]);
   useInterval(() => {
     void refresh();

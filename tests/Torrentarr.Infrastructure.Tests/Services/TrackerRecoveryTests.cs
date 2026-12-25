@@ -42,6 +42,7 @@ public sealed class TrackerRecoveryTests : IDisposable
         _client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
         _client.Setup(c => c.ReannounceTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
         _client.Setup(c => c.GetTorrentsAsync(null, null, It.IsAny<CancellationToken>())).ReturnsAsync([_torrent]);
+        _client.Setup(c => c.GetTorrentTrackersAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(_trackers);
         _client.Setup(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>())).ReturnsAsync(true);
     }
     private Task<bool> Recover(DateTimeOffset now, bool budget = true, CancellationToken ct = default) =>
@@ -262,6 +263,28 @@ public sealed class TrackerRecoveryTests : IDisposable
         await Recover(DateTimeOffset.UtcNow);
         _client.Verify(c => c.ResumeTorrentsAsync(It.Is<List<string>>(hashes => hashes.Count == 1 && hashes[0] == "hash"), It.IsAny<CancellationToken>()), Times.Once());
         _decisions[0].State.Should().Be("unknown");
+    }
+
+    [Theory]
+    [InlineData("cooldown", false)]
+    [InlineData("permanent-rejection", false)]
+    [InlineData("unchanged", true)]
+    public async Task TrackerRecoveryResumeRechecksTrackerAfterClaim(string scenario, bool allowed)
+    {
+        _torrent.State = "pausedUP";
+        MaintenancePersistence.Write(_db, MaintenancePersistence.Key("client", "hash", "routine-pause"), new PauseOwnership { Owned = true, AddedOn = 1 });
+        var now = DateTimeOffset.UtcNow;
+        var postClaim = false;
+        _client.Setup(c => c.GetTorrentTrackersAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            postClaim = TorrentStateCommands.PendingCommand(_db, _torrent) != null;
+            return [new TorrentTracker { Url = "https://tracker.example/announce", Status = 4,
+                Msg = postClaim && scenario == "permanent-rejection" ? "invalid passkey" : "Connection timed out",
+                MinAnnounce = postClaim && scenario == "cooldown" ? now.AddHours(1).ToUnixTimeSeconds() : null }];
+        });
+        await Recover(now);
+        _client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), allowed ? Times.Once() : Times.Never());
+        postClaim.Should().BeTrue();
     }
 
     [Fact]

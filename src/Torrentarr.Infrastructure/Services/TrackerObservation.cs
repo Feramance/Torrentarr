@@ -36,6 +36,32 @@ public static class TrackerObservation
         if (torrent.SeedingTime < 0 && properties.SeedingTime >= 0) torrent.SeedingTime = properties.SeedingTime;
     }
 
+    internal sealed record ResumeProof(TorrentInfo Observed, IReadOnlyList<TorrentTracker> Trackers)
+    {
+        internal bool Allows(TorrentarrDbContext db, TorrentInfo latest, ISeedingService? seeding, DateTimeOffset now,
+            bool requireProtected = false)
+        {
+            if (!SeedingService.SameRemovalCandidate(Observed, latest) || latest.Tags != Observed.Tags
+                || latest.SuperSeeding != Observed.SuperSeeding || latest.ObservedAmountLeft != Observed.ObservedAmountLeft
+                || latest.CompletionOn != Observed.CompletionOn || latest.Tracker != Observed.Tracker
+                || !TorrentProcessor.SameNativeLimits(Observed, latest)
+                || Observed.Ratio >= 0 && latest.Ratio < Observed.Ratio
+                || latest.SeedingTime >= 0 && latest.SeedingTime < Observed.SeedingTime
+                || latest.IsPrivate.HasValue && latest.IsPrivate != Observed.IsPrivate)
+                return false;
+            // Legacy stock list omits these properties; the same incarnation was just read above.
+            latest.IsPrivate ??= Observed.IsPrivate;
+            if (latest.SeedingTime < 0) latest.SeedingTime = Observed.SeedingTime;
+            if (TrackerRecovery.ResumeCooldownActive(db, latest.ClientInstanceId, Trackers, now)) return false;
+            var decisions = seeding?.GetProtectionDecisions(latest, Trackers);
+            return decisions?.Any(d => d.NativeStopLimitRisk) != true
+                && (!requireProtected || decisions?.Any(d => d.State != "eligible") == true);
+        }
+    }
+
+    internal static async Task<ResumeProof> ReadResumeProofAsync(ITorrentClient client, TorrentInfo current, CancellationToken ct)
+        => new(current, await ReadAsync(client, current, ct, readPrivacy: true));
+
     internal static async Task<List<TorrentTracker>> ReadAsync(ITorrentClient client,
         TorrentInfo torrent, CancellationToken ct, bool readPrivacy = false)
     {

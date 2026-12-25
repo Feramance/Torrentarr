@@ -984,11 +984,13 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         => SetShareLimitsCoreAsync(expected.Hash, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, ct, expected);
 
     internal Task<bool> SetShareLimitsVerifiedAsync(TorrentInfo expected, double ratioLimit, long seedingTimeLimit,
-        long? inactiveSeedingTimeLimit, Func<bool>? isCurrent, CancellationToken ct)
-        => SetShareLimitsCoreAsync(expected.Hash, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, ct, expected, isCurrent);
+        long? inactiveSeedingTimeLimit, Func<bool>? isCurrent, CancellationToken ct,
+        Func<TorrentInfo, CancellationToken, Task<bool>>? authorize = null, Func<TorrentInfo, bool>? finalCheck = null)
+        => SetShareLimitsCoreAsync(expected.Hash, ratioLimit, seedingTimeLimit, inactiveSeedingTimeLimit, ct, expected, isCurrent, authorize, finalCheck);
 
     private async Task<bool> SetShareLimitsCoreAsync(string hash, double ratio, long time, long? inactive, CancellationToken ct,
-        TorrentInfo? expected = null, Func<bool>? isCurrent = null)
+        TorrentInfo? expected = null, Func<bool>? isCurrent = null,
+        Func<TorrentInfo, CancellationToken, Task<bool>>? authorize = null, Func<TorrentInfo, bool>? finalCheck = null)
     {
         var version = expected == null ? await DetectVersionAsync(ct) : await ReadExactVersionAsync(ct);
         if (version == null)
@@ -1032,6 +1034,22 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                 return false;
             }
         }
+        if (authorize != null)
+        {
+            if (expected == null || current == null || finalCheck == null) return false;
+            // The exact native version/layout is now prepared. Fetch HnR proof before the last target read.
+            current.ClientInstanceId = expected.ClientInstanceId;
+            current.EndpointBinding = expected.EndpointBinding;
+            if (current.SeedingTime < 0 && verifiedLegacySeedingTime.HasValue) current.SeedingTime = verifiedLegacySeedingTime.Value;
+            if (!await authorize(current, ct)) return false;
+            var latest = await GetTorrentForVersionAsync(hash, ct, version);
+            if (latest == null || !MatchesShareLimitTarget(expected, latest, version, inactive)) return false;
+            latest.ClientInstanceId = expected.ClientInstanceId;
+            latest.EndpointBinding = expected.EndpointBinding;
+            if (latest.SeedingTime < 0 && current.SeedingTime >= 0 && version <= new Version(4, 3, 3))
+                latest.SeedingTime = current.SeedingTime;
+            current = latest;
+        }
         if (restoring)
         {
             // Restoring a native limit may activate its removal action immediately.
@@ -1052,6 +1070,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             request.AddParameter("shareLimitAction", current!.ShareLimitAction);
         if (supportsMode)
             request.AddParameter("shareLimitsMode", current!.ShareLimitsMode);
+        if (finalCheck != null && (current == null || !finalCheck(current))) return false;
         if (isCurrent != null && !isCurrent()) return false;
         return await ExecuteMutationAsync(request, hash, ct);
     }

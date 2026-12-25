@@ -1614,10 +1614,9 @@ public class SeedingService : ISeedingService
         if (Blocked(torrent, decisions) ? NativeLimitsUnlimited(torrent) : !HasPrior()) return;
 
         // Only candidates that may need a mutation get additional fresh tracker and identity reads.
-        var trackers = await ReadTrackerEvidenceAsync(client, torrent, ct);
         var current = await ReadMutationTargetAsync(client, torrent, ct);
         if (current == null || !NativeLimitsKnown(current)) return;
-        await TrackerObservation.RefreshPropertiesAsync(client, current, ct, readPrivacy: true, readSeedingTime: true);
+        var trackers = await ReadTrackerEvidenceAsync(client, current, ct, readPrivacy: true);
         if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending() || !ReferenceEquals(GetClient(torrent), client)) return;
         var blocked = Blocked(current, GetProtectionDecisions(current, trackers));
 
@@ -1631,19 +1630,84 @@ public class SeedingService : ISeedingService
                 || current.InactiveSeedingTimeLimit == state.PreviousInactiveTimeLimit);
         bool Current() => _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
             && ReferenceEquals(GetClient(torrent), client);
+        string? claim = null;
         async Task<bool> ClaimAsync()
         {
             state.NativeLimitAttempt = Guid.NewGuid().ToString("N");
             var value = Newtonsoft.Json.JsonConvert.SerializeObject(state);
-            return Current() && await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
+            if (!Current() || await _dbContext.Database.ExecuteSqlInterpolatedAsync($"""
                     INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({key}, {value})
                     ON CONFLICT(Key) DO UPDATE SET Data=excluded.Data WHERE Data={previous ?? ""}
-                    """, ct) == 1;
+                    """, ct) != 1) return false;
+            claim = value;
+            return true;
+        }
+
+        // Snapshot value equality also protects against adapters reusing the same mutable torrent object.
+        static object LimitScope(TorrentInfo target) => new
+        {
+            target.Hash,
+            target.ClientInstanceId,
+            target.EndpointBinding,
+            target.AddedOn,
+            target.Category,
+            target.SavePath,
+            target.ContentPath,
+            target.Tags,
+            target.SuperSeeding,
+            target.AutoManaged,
+            target.Tracker,
+            target.HasObservedCategory,
+            target.HasObservedTags,
+            target.HasObservedSuperSeeding,
+            target.ReportedHasMetadata,
+            target.ReportedRatioLimit,
+            target.ReportedSeedingTimeLimit,
+            target.InactiveSeedingTimeLimit,
+            target.HasVerifiedNoInactiveSeedingTimeLimit,
+            target.ShareLimitAction,
+            target.ShareLimitsMode,
+            target.EffectiveRatioLimit,
+            target.EffectiveSeedingTimeLimit,
+            target.EffectiveInactiveSeedingTimeLimit
+        };
+        static object Payload(TorrentInfo target) => new { target.Progress, target.CompletionOn, target.ObservedAmountLeft, target.ObservedDownloaded };
+        var expectedScope = LimitScope(current);
+        var expectedPayload = Payload(current);
+        List<TorrentTracker>? freshTrackers = null;
+        (double Ratio, long SeedingTime, long? Uploaded, bool? IsPrivate)? authorized = null;
+        bool ReceiptCurrent() => Current() && saved.SingleOrDefault() == (claim ?? previous);
+        bool SameScope(TorrentInfo target) => !target.IsAutomationExcluded() && NativeLimitsKnown(target)
+            && expectedScope.Equals(LimitScope(target)) && (blocked || expectedPayload.Equals(Payload(target)));
+        async Task<bool> AuthorizeAsync(TorrentInfo candidate, CancellationToken token)
+        {
+            if (!SameScope(candidate) || !ReceiptCurrent()) return false;
+            freshTrackers = await ReadTrackerEvidenceAsync(client, candidate, token, readPrivacy: true);
+            if (!SameScope(candidate) || !ReceiptCurrent() || Blocked(candidate, GetProtectionDecisions(candidate, freshTrackers)) != blocked)
+                return false;
+            authorized = (candidate.Ratio, candidate.SeedingTime, candidate.ObservedUploaded, candidate.IsPrivate);
+            return true;
+        }
+        bool FinalCheck(TorrentInfo latest)
+        {
+            if (authorized is not { } proof || freshTrackers == null || !SameScope(latest) || !ReceiptCurrent()
+                || latest.IsPrivate.HasValue && latest.IsPrivate != proof.IsPrivate
+                || proof.Ratio >= 0 && (!double.IsFinite(latest.Ratio) || latest.Ratio < proof.Ratio)
+                || proof.Uploaded.HasValue && (!latest.ObservedUploaded.HasValue || latest.ObservedUploaded < proof.Uploaded))
+                return false;
+            latest.IsPrivate ??= proof.IsPrivate;
+            if (latest.SeedingTime < 0 && latest.HasVerifiedNoInactiveSeedingTimeLimit && proof.SeedingTime >= 0)
+                latest.SeedingTime = proof.SeedingTime;
+            return (proof.SeedingTime < 0 || latest.SeedingTime >= proof.SeedingTime)
+                && Blocked(latest, GetProtectionDecisions(latest, freshTrackers)) == blocked && ReceiptCurrent();
         }
         async Task ForgetAsync()
         {
-            if (previous != null && _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
-                && ReferenceEquals(GetClient(torrent), client))
+            if (previous == null || !ReceiptCurrent()) return;
+            var candidate = await ReadMutationTargetAsync(client, current, ct);
+            if (candidate == null || !await AuthorizeAsync(candidate, ct)) return;
+            var latest = await ReadMutationTargetAsync(client, current, ct);
+            if (latest != null && FinalCheck(latest))
                 await MaintenancePersistence.FinishClaimAsync(_dbContext, key, previous, null);
         }
 
@@ -1664,7 +1728,8 @@ public class SeedingService : ISeedingService
                 state.PreviousInactiveTimeLimit = current.InactiveSeedingTimeLimit;
             state.NativeLimitsObserved = true;
             if (!await ClaimAsync() || !Current()) return;
-            if (!await client.SetShareLimitsAsync(current, -1, -1, current.InactiveSeedingTimeLimit.HasValue ? -1 : null, ct))
+            if (!await RegisteredTorrentClient.SetProtectedShareLimitsAsync(client, current, -1, -1,
+                current.InactiveSeedingTimeLimit.HasValue ? -1 : null, AuthorizeAsync, FinalCheck, ct))
                 _logger.LogWarning("Unable to clear conflicting native stop limits for {Hash}; protection remains active", torrent.Hash);
         }
         else if (HasPrior())
@@ -1686,8 +1751,9 @@ public class SeedingService : ISeedingService
                     && current.InactiveSeedingTimeLimit != -1 && current.InactiveSeedingTimeLimit != state.PreviousInactiveTimeLimit))
             { await ForgetAsync(); return; }
             if (!await ClaimAsync() || !Current()) return;
-            if (!await client.SetShareLimitsAsync(current, state.PreviousRatioLimit!.Value, state.PreviousTimeLimit!.Value,
-                current.InactiveSeedingTimeLimit.HasValue ? state.PreviousInactiveTimeLimit ?? current.InactiveSeedingTimeLimit : null, ct))
+            if (!await RegisteredTorrentClient.SetProtectedShareLimitsAsync(client, current, state.PreviousRatioLimit!.Value, state.PreviousTimeLimit!.Value,
+                current.InactiveSeedingTimeLimit.HasValue ? state.PreviousInactiveTimeLimit ?? current.InactiveSeedingTimeLimit : null,
+                AuthorizeAsync, FinalCheck, ct))
                 _logger.LogWarning("Unable to restore native stop limits for {Hash}; original limits remain pending", torrent.Hash);
         }
     }

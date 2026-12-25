@@ -333,11 +333,117 @@ public sealed class ProtectionLimitTests
         MaintenancePersistence.Read<ProtectionObservation>(db, key).PreviousInactiveTimeLimit.Should().BeNull();
     }
 
-    private static (SeedingService Service, Mock<ITorrentClient> Client, TorrentarrDbContext Db) Create(
-        TorrentarrConfig? config = null, TimeProvider? clock = null)
+    [Theory]
+    [InlineData("added", false)]
+    [InlineData("healthy", false)]
+    [InlineData("unchanged", true)]
+    [InlineData("clear-became-eligible", false)]
+    [InlineData("ignored", false)]
+    [InlineData("superseded", false)]
+    public async Task NativeLimitActionRechecksTrackerProtectionAfterDurableClaim(string change, bool allowed)
     {
-        var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
-            .UseSqlite("Data Source=:memory:").Options);
+        var clear = change == "clear-became-eligible";
+        var config = new TorrentarrConfig();
+        config.TorrentClients["client"] = new()
+        {
+            Trackers = [new() { Uri = "first.example", Protection = new() { MinimumSeedHours = 48 } },
+                new() { Uri = "second.example", Protection = new() { MinimumSeedHours = 48 } }]
+        };
+        var observer = new NativeLimitClaimObserver();
+        var (service, client, db) = Create(config, interceptor: observer);
+        using var database = db;
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "client",
+            Hash = "hash",
+            AddedOn = 1,
+            IsPrivate = true,
+            Progress = 1,
+            State = "uploading",
+            Category = "media",
+            Tags = "",
+            Tracker = "https://first.example/announce",
+            RatioLimit = clear ? 1 : -1,
+            SeedingTimeLimit = clear ? 120 : -1,
+            InactiveSeedingTimeLimit = clear ? 30 : -1
+        };
+        List<TorrentTracker> Deleted() => [new() { Url = torrent.Tracker, Status = 4, Msg = "torrent has been deleted" }];
+        List<TorrentTracker> Healthy() => [new() { Url = torrent.Tracker, Status = 2 }];
+        var trackers = clear ? Healthy() : Deleted();
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var key = MaintenancePersistence.Key("client", "hash", "native-limits");
+        var claimed = false;
+        var superseded = false;
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (claimed && change == "superseded" && !superseded)
+            {
+                superseded = true;
+                MaintenancePersistence.Write(db, key, new ProtectionObservation
+                {
+                    AddedOn = 1,
+                    PreviousRatioLimit = 7,
+                    PreviousTimeLimit = 90,
+                    PreviousInactiveTimeLimit = 30,
+                    NativeLimitsObserved = true
+                });
+            }
+            return trackers;
+        });
+        if (!clear)
+            MaintenancePersistence.Write(db, key, new ProtectionObservation
+            {
+                AddedOn = 1,
+                PreviousRatioLimit = 1,
+                PreviousTimeLimit = 120,
+                PreviousInactiveTimeLimit = 30,
+                NativeLimitsObserved = true
+            });
+        observer.OnClaim = () =>
+        {
+            claimed = true;
+            if (change == "added")
+                trackers = [.. Deleted(), new() { Url = "https://second.example/announce", Status = 2 }];
+            else if (change == "healthy") trackers = Healthy();
+            else if (change == "ignored") torrent.Tags = TorrentTags.Ignored;
+            else if (clear) trackers = Deleted();
+        };
+
+        await service.ReconcileProtectionLimitsAsync(torrent, trackers, default);
+        claimed.Should().BeTrue();
+        client.Verify(c => c.SetShareLimitsAsync(It.IsAny<TorrentInfo>(), It.IsAny<double>(), It.IsAny<long>(), It.IsAny<long?>(), It.IsAny<CancellationToken>()),
+            allowed ? Times.Once() : Times.Never());
+        var saved = MaintenancePersistence.Read<ProtectionObservation>(db, key);
+        superseded.Should().Be(change == "superseded");
+        saved.PreviousRatioLimit.Should().Be(superseded ? 7 : 1);
+        saved.PreviousTimeLimit.Should().Be(superseded ? 90 : 120);
+        saved.PreviousInactiveTimeLimit.Should().Be(30);
+    }
+
+    private sealed class NativeLimitClaimObserver : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        public Action? OnClaim { get; set; }
+        public override ValueTask<Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int>> NonQueryExecutingAsync(
+            System.Data.Common.DbCommand command, Microsoft.EntityFrameworkCore.Diagnostics.CommandEventData eventData,
+            Microsoft.EntityFrameworkCore.Diagnostics.InterceptionResult<int> result, CancellationToken cancellationToken = default)
+        {
+            if (OnClaim is { } notify && command.Parameters.Cast<System.Data.Common.DbParameter>()
+                .Any(parameter => parameter.Value is string value && value.Contains("\"NativeLimitAttempt\":\"", StringComparison.Ordinal)))
+            {
+                OnClaim = null;
+                notify();
+            }
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    private static (SeedingService Service, Mock<ITorrentClient> Client, TorrentarrDbContext Db) Create(
+        TorrentarrConfig? config = null, TimeProvider? clock = null,
+        Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor? interceptor = null)
+    {
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:");
+        if (interceptor != null) options.AddInterceptors(interceptor);
+        var db = new TorrentarrDbContext(options.Options);
         db.Database.OpenConnection();
         db.Database.EnsureCreated();
         var client = new Mock<ITorrentClient>();

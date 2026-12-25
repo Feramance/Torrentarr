@@ -183,8 +183,8 @@ internal static class RootHardlinkInspector
     private static void EnsureSupported(SafeFileHandle handle)
     {
         if (Fstatfs(handle, out var filesystem) != 0
-            || filesystem.Type is not (0xef53 or 0x58465342 or 0x9123683e or 0x01021994 or 0x794c7630))
-            throw new IOException("Filesystem identity is unsupported; use a local ext4, XFS, Btrfs, tmpfs, or OverlayFS mount.");
+            || filesystem.Type is not (0xef53 or 0x58465342 or 0x9123683e or 0x01021994 or 0x858458f6 or 0x794c7630))
+            throw new IOException("Filesystem identity is unsupported; use a local ext4, XFS, Btrfs, tmpfs, ramfs, or OverlayFS mount.");
     }
 
     [StructLayout(LayoutKind.Explicit, Size = 256)]

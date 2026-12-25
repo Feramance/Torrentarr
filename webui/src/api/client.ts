@@ -1218,9 +1218,10 @@ export async function watchConfiguration(
   });
 }
 
-export const getTorrentAutomationStatus = (): Promise<
-  import("./types").TorrentAutomationStatus
-> => fetchJson("/web/torrent-automation/status");
+export const getTorrentAutomationStatus = (
+  signal?: AbortSignal,
+): Promise<import("./types").TorrentAutomationStatus> =>
+  fetchJson("/web/torrent-automation/status", signal ? { signal } : undefined);
 
 export async function getIssues(
   filters: Record<string, string | number> = {},

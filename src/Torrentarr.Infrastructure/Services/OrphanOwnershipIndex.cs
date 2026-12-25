@@ -9,6 +9,7 @@ internal sealed class OrphanOwnershipIndex
     private readonly HashSet<string> _paths = new(SafeDeletionService.OrphanOwnershipComparer);
     private readonly HashSet<string> _objects = new(StringComparer.Ordinal);
     private readonly HashSet<string> _reservedDirectories = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _reservedPaths = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _directories = new(StringComparer.Ordinal);
     private FreeSpaceService.LinuxStorageMount[]? _mounts;
     private readonly HashSet<(string Device, string Root)> _reservedMountRoots = [];
@@ -23,8 +24,9 @@ internal sealed class OrphanOwnershipIndex
         try
         {
             var visited = new HashSet<string>(StringComparer.Ordinal);
-            var reserved = (reservedPaths ?? []).Select(path => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path))).ToHashSet(StringComparer.Ordinal);
-            foreach (var path in inventory.LocalPathReferences.Keys.Concat(reserved))
+            foreach (var path in reservedPaths ?? [])
+                _reservedPaths.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)));
+            foreach (var path in inventory.LocalPathReferences.Keys.Concat(_reservedPaths))
             {
                 ct.ThrowIfCancellationRequested();
                 for (string? owner = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path)); !string.IsNullOrEmpty(owner) && visited.Add(owner);
@@ -40,7 +42,7 @@ internal sealed class OrphanOwnershipIndex
                     var directory = attributes.HasFlag(FileAttributes.Directory);
                     var identity = ReadObject(owner, directory);
                     _objects.Add(identity);
-                    if (directory && reserved.Contains(owner)) AddReservedDirectory(owner, identity);
+                    if (directory && _reservedPaths.Contains(owner)) AddReservedDirectory(owner, identity);
                 }
             }
             _complete = true;
@@ -101,24 +103,43 @@ internal sealed class OrphanOwnershipIndex
 
     internal bool IsComplete => _complete;
 
-    internal bool? CanRemove(string path, bool directory)
+    internal bool? CanRemove(string path, bool directory, bool allowMissing = false)
     {
+        if (SafeDeletionService.OrphanPathIsReserved(_reservedPaths, path, directory)) return false;
         if (!_complete) return null;
         if (_paths.Contains(SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(path)))) return false;
         _budget.Start();
         try
         {
-            if (_objects.Contains(ReadObject(path, directory))) return false;
+            var missing = false;
+            if (allowMissing)
+            {
+                try { _ = File.GetAttributes(path); }
+                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { missing = true; }
+            }
+            if (!missing && _objects.Contains(ReadObject(path, directory))) return false;
             if (_reservedMountRoots.Count > 0)
             {
                 var candidate = MountCoordinate(path);
                 if (_reservedMountRoots.Any(root => root.Device == candidate.Device && ContainsLinuxPath(root.Root, candidate.Root))) return false;
             }
-            if (_reservedDirectories.Count > 0)
+            // Native deletion can name a presently absent file (including partial/parts names).
+            // Its closest existing parent must still prove a safe filesystem, and reserved aliases
+            // in the parent chain remain protected even when the candidate itself does not exist.
+            if (_reservedDirectories.Count > 0 || missing)
                 for (var parent = Path.GetDirectoryName(path); parent != null && Path.GetDirectoryName(parent) != null;
                      parent = Path.GetDirectoryName(parent))
+                {
+                    if (allowMissing)
+                    {
+                        try { _ = File.GetAttributes(parent); }
+                        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { continue; }
+                    }
                     if (_reservedDirectories.Contains(ReadObject(parent, directory: true))) return false;
-            return true;
+                    missing = false;
+                    if (_reservedDirectories.Count == 0) break;
+                }
+            return missing ? null : true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { return null; }
         finally { _budget.Stop(); }
