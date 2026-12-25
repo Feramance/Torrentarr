@@ -104,7 +104,40 @@ public partial class TorrentProcessor
             || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
             return;
 
-        if (await SetRoutineRunningAsync(client, final, true, observedAt, "resume finished upload", ct))
+        // A durable claim and native route discovery may wait. Resolve the inherited policy again,
+        // then evaluate it against the common final target read and actual current time before dispatch.
+        NativeShareLimits? dispatchLimits = null;
+        TorrentInfo? dispatchObservation = null;
+        async Task<bool> PrepareEligibilityAsync(CancellationToken token)
+        {
+            dispatchObservation = await ReadPausedUploadAsync(client, final, token);
+            if (dispatchObservation == null || dispatchObservation.Tags != final.Tags || !SameNativeLimits(dispatchObservation, final))
+                return false;
+            try
+            {
+                dispatchLimits = await ResolveNativeLimitsAsync(client, dispatchObservation, token);
+                if (dispatchObservation.SeedingTime < 0)
+                    await TrackerObservation.RefreshPropertiesAsync(client, dispatchObservation, token, readSeedingTime: true);
+                return !NativeLimitsBlockResume(dispatchObservation, dispatchLimits, _clock.GetUtcNow().ToUnixTimeSeconds());
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning("Finished upload {Hash} on {Client} remains paused because native limits could not be verified: {Reason}",
+                    dispatchObservation.Hash, dispatchObservation.ClientInstanceId, DiagnosticText.Error(ex));
+                return false;
+            }
+        }
+        bool AuthorizeEligibility(TorrentInfo latest)
+        {
+            if (dispatchObservation == null || latest.Tags != dispatchObservation.Tags || !SameNativeLimits(latest, dispatchObservation)
+                || !IsFinishedPausedUpload(latest) || !StalledUploadTracker.HasVerifiedIdlePayload(latest)) return false;
+            // Legacy list results lack seeding time; this invocation just obtained native properties
+            // on the same paused incarnation, before the final exact identity check.
+            if (latest.SeedingTime < 0 && dispatchObservation.SeedingTime >= 0) latest.SeedingTime = dispatchObservation.SeedingTime;
+            return !NativeLimitsBlockResume(latest, dispatchLimits, _clock.GetUtcNow().ToUnixTimeSeconds());
+        }
+        if (await SetRoutineRunningAsync(client, final, true, observedAt, "resume finished upload", ct,
+            PrepareEligibilityAsync, AuthorizeEligibility))
             _cache.AddToIgnoreCache(current.ClientInstanceId, current.Hash, TimeSpan.FromSeconds(Math.Max(0, ignoreYoungerThan)));
     }
 
@@ -122,12 +155,13 @@ public partial class TorrentProcessor
             && first.HasVerifiedNoInactiveSeedingTimeLimit == second.HasVerifiedNoInactiveSeedingTimeLimit;
 
     internal static async Task<bool> NativeLimitsBlockResumeAsync(ITorrentClient client, TorrentInfo torrent, long now, CancellationToken ct)
+        => NativeLimitsBlockResume(torrent, await ResolveNativeLimitsAsync(client, torrent, ct), now);
+
+    private static async Task<NativeShareLimits?> ResolveNativeLimitsAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
     {
         var (ratio, time, inactive, mode, action) = NativeLimits(torrent);
-        if (ratio == null || time == null || inactive == null) return true;
-        if (ratio == -1 && time == -1 && inactive == -1)
-            return Disagrees(torrent.EffectiveRatioLimit, ratio) || Disagrees(torrent.EffectiveSeedingTimeLimit, time)
-                || Disagrees(torrent.EffectiveInactiveSeedingTimeLimit, inactive);
+        if (ratio == null || time == null || inactive == null) return null;
+        if (ratio == -1 && time == -1 && inactive == -1) return new(ratio, time, inactive, mode, action);
 
         // Older versions have neither category share limits nor per-torrent action/mode.
         // Missing fields on a modern client are uncertainty, not permission to inherit.
@@ -139,14 +173,14 @@ public partial class TorrentProcessor
                 || version < new Version(4, 1, 0)
                 || mode == null && version >= new Version(5, 3)
                 || action == null && version >= new Version(5, 2))
-                return true;
+                return null;
             supportsCategories = version >= new Version(5, 2);
             mode ??= "MatchAny";
             action ??= "Default";
         }
         if (mode is not ("Default" or "MatchAny" or "MatchAll")
             || action is not ("Default" or "Stop" or "Remove" or "RemoveWithContent" or "EnableSuperSeeding"))
-            return true;
+            return null;
 
         if (supportsCategories && torrent.Category.Length > 0
             && (ratio == -2 || time == -2 || inactive == -2 || mode == "Default" || action == "Default"))
@@ -156,7 +190,7 @@ public partial class TorrentProcessor
             while (category.Length > 0 && (ratio == -2 || time == -2 || inactive == -2 || mode == "Default" || action == "Default"))
             {
                 if (!categories.TryGetValue(category, out var entry) || entry.ShareLimits is not { } limits)
-                    return true;
+                    return null;
                 ratio = Inherit(ratio, limits.Ratio);
                 time = Inherit(time, limits.SeedingMinutes);
                 inactive = Inherit(inactive, limits.InactiveMinutes);
@@ -170,19 +204,29 @@ public partial class TorrentProcessor
         if (ratio == -2 || time == -2 || inactive == -2 || mode == "Default" || action == "Default")
         {
             var global = await client.GetGlobalShareLimitsAsync(ct);
-            if (global == null) return true;
+            if (global == null) return null;
             ratio = Inherit(ratio, global.Ratio);
             time = Inherit(time, global.SeedingMinutes);
             inactive = Inherit(inactive, global.InactiveMinutes);
             mode = InheritOption(mode, global.Mode);
             action = InheritOption(action, global.Action);
         }
+        if (mode is not ("MatchAny" or "MatchAll")
+            || action is not ("Stop" or "Remove" or "RemoveWithContent" or "EnableSuperSeeding")) return null;
+        return new(ratio, time, inactive, mode, action);
+
+        static double? Inherit(double? limit, double? parent) => limit == -2 ? parent : limit;
+        static string? InheritOption(string? option, string? parent) => option == "Default" ? parent : option;
+    }
+
+    private static bool NativeLimitsBlockResume(TorrentInfo torrent, NativeShareLimits? limits, long now)
+    {
+        if (limits == null) return true;
+        var (ratio, time, inactive, mode, action) = limits;
         if (!Valid(ratio) || !Valid(time) || !Valid(inactive)
             || Disagrees(torrent.EffectiveRatioLimit, ratio) || Disagrees(torrent.EffectiveSeedingTimeLimit, time)
-            || Disagrees(torrent.EffectiveInactiveSeedingTimeLimit, inactive)
-            || mode is not ("MatchAny" or "MatchAll")
-            || action is not ("Stop" or "Remove" or "RemoveWithContent" or "EnableSuperSeeding"))
-            return true;
+            || Disagrees(torrent.EffectiveInactiveSeedingTimeLimit, inactive)) return true;
+        if (ratio == -1 && time == -1 && inactive == -1) return false;
 
         var reached = new List<bool>(3);
         if (ratio >= 0)
@@ -202,8 +246,6 @@ public partial class TorrentProcessor
         }
         return action != "EnableSuperSeeding" && reached.Contains(true) && !(mode == "MatchAll" && reached.Contains(false));
 
-        static double? Inherit(double? limit, double? parent) => limit == -2 ? parent : limit;
-        static string? InheritOption(string? option, string? parent) => option == "Default" ? parent : option;
         static bool Valid(double? value) => value == -1 || value is >= 0 && double.IsFinite(value.Value);
         static bool Disagrees(double? observed, double? resolved) => observed != null && observed != resolved;
     }

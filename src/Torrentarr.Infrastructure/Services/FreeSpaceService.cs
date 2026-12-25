@@ -645,7 +645,9 @@ public class FreeSpaceService(
                                 throw new IOException("Free-space pause admission was superseded.");
                             }
                             command = dispatching ?? command;
-                            // The journal can wait for SQLite's writer. Observe the target after that wait.
+                            var dispatchPause = await RegisteredTorrentClient.PrepareRunningCommandAsync(current.Client,
+                                current.Torrent.Hash, false, cancellationToken, single: true);
+                            // The journal and native version probe can wait. Observe the target after both.
                             FreeSpaceTorrent? ready;
                             try { ready = await ReadCurrentAsync(current, cancellationToken, includeExcluded: true); }
                             catch { unknownCommitment = true; latestRemaining = null; throw; }
@@ -687,7 +689,7 @@ public class FreeSpaceService(
                             if (readyNeeded is >= 0) needed = readyNeeded.Value;
                             else unknownCommitment = true;
                             sent = true;
-                            var accepted = await current.Client.PauseTorrentAsync(current.Torrent.Hash, cancellationToken);
+                            var accepted = await dispatchPause();
                             if (!accepted && TorrentStateCommands.IsDefinitiveRejection(failure.Failure))
                             {
                                 outcomeRecorded = true;
@@ -859,7 +861,9 @@ public class FreeSpaceService(
                                 var beforeSend = (Remaining: remaining, Committed: committed);
                                 try
                                 {
-                                    // Admission may wait on the writer. Re-measure budget and then re-read the target.
+                                    var dispatchResume = await RegisteredTorrentClient.PrepareRunningCommandAsync(fresh.Client,
+                                        current.Hash, true, cancellationToken, single: true);
+                                    // Admission and native route discovery may wait. Re-measure the budget and re-read the target.
                                     var monitor = itemMonitors[item];
                                     var sample = ReadSpace(monitor.Config.Path);
                                     if (sample.Identity != monitor.Space?.Identity
@@ -884,7 +888,7 @@ public class FreeSpaceService(
                                     beforeSend = (Remaining: remaining, Committed: committed);
                                     if (!reserved) Reserve(needed);
                                     sent = true;
-                                    if (!await latest.Client.ResumeTorrentAsync(latest.Torrent.Hash, cancellationToken))
+                                    if (!await dispatchResume())
                                     {
                                         TorrentStateCommands.RecordOutcome(db, command,
                                             TorrentStateCommands.IsDefinitiveRejection(failure.Failure) ? "rejected" : "uncertain");

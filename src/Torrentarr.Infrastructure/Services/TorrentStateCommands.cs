@@ -215,19 +215,24 @@ internal static class TorrentStateCommands
 
     internal static async Task<bool> SetRunningAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry, ITorrentClient client,
         TorrentInfo torrent, bool run, long observedAt, CancellationToken ct, bool ownRoutinePause = false,
-        Func<TorrentInfo, bool>? authorizeCurrent = null)
+        Func<TorrentInfo, bool>? authorizeCurrent = null,
+        Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null, Action? onDeferred = null,
+        Func<CancellationToken, Task<bool>>? prepareEligibility = null)
     {
         ct.ThrowIfCancellationRequested();
         var kind = run ? RoutineResume : RoutinePause;
         Reconcile(db, torrent, observedAt, nonStorageOnly: true);
         var command = TryDispatch(db, torrent, kind, observationStartedAt: observedAt);
-        if (command == null) return false;
+        if (command == null) { onDeferred?.Invoke(); return false; }
 
         RoutinePauseClaim? claim = null;
         bool ready;
+        Func<Task<bool>> dispatch;
         try
         {
-            ready = (!ownRoutinePause || run || TryStageRoutinePause(db, torrent, command, out claim))
+            dispatch = await RegisteredTorrentClient.PrepareRunningCommandAsync(client, torrent.Hash, run, ct);
+            ready = (prepareEligibility == null || await prepareEligibility(ct))
+                && (!ownRoutinePause || run || TryStageRoutinePause(db, torrent, command, out claim))
                 && await VerifyBeforeStateDispatchAsync(db, config, registry, client, torrent, command, ct, current =>
                     IsPaused(current) == run && !current.SuperSeeding
                     && current.ObservedAmountLeft == torrent.ObservedAmountLeft
@@ -240,7 +245,7 @@ internal static class TorrentStateCommands
                     && current.EffectiveRatioLimit == torrent.EffectiveRatioLimit && current.EffectiveSeedingTimeLimit == torrent.EffectiveSeedingTimeLimit
                     && current.EffectiveInactiveSeedingTimeLimit == torrent.EffectiveInactiveSeedingTimeLimit
                     && (!run || !FreeSpacePauseGuard.IsOwnedOrMarked(db, current))
-                    && (authorizeCurrent == null || authorizeCurrent(current)));
+                    && (authorizeCurrent == null || authorizeCurrent(current)), authorizeProtection);
         }
         catch
         {
@@ -250,6 +255,7 @@ internal static class TorrentStateCommands
         if (!ready)
         {
             FinishKnownRoutineOutcome(db, command, claim, "not-dispatched");
+            onDeferred?.Invoke();
             return false;
         }
 
@@ -257,9 +263,7 @@ internal static class TorrentStateCommands
         bool accepted;
         try
         {
-            accepted = run
-                ? await client.ResumeTorrentsAsync([torrent.Hash], ct)
-                : await client.PauseTorrentsAsync([torrent.Hash], ct);
+            accepted = await dispatch();
         }
         catch (Exception ex)
         {
@@ -275,7 +279,8 @@ internal static class TorrentStateCommands
     }
 
     internal static async Task<SafeDeletionResult> ChangePlacementAsync(TorrentarrDbContext db, TorrentarrConfig config,
-        ITorrentClientRegistry registry, ITorrentClient client, TorrentInfo torrent, string? category, long observedAt, CancellationToken ct)
+        ITorrentClientRegistry registry, ITorrentClient client, TorrentInfo torrent, string? category, long observedAt, CancellationToken ct,
+        Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null)
     {
         ct.ThrowIfCancellationRequested();
         Reconcile(db, torrent, observedAt, nonStorageOnly: true);
@@ -286,7 +291,7 @@ internal static class TorrentStateCommands
         try
         {
             ready = await VerifyBeforeStateDispatchAsync(db, config, registry, client, torrent, command, ct, current =>
-                current.AutoManaged == torrent.AutoManaged && !FreeSpacePauseGuard.IsOwnedOrMarked(db, current));
+                current.AutoManaged == torrent.AutoManaged && !FreeSpacePauseGuard.IsOwnedOrMarked(db, current), authorizeProtection);
         }
         catch
         {
@@ -320,16 +325,27 @@ internal static class TorrentStateCommands
 
     private static async Task<bool> VerifyBeforeStateDispatchAsync(TorrentarrDbContext db, TorrentarrConfig config,
         ITorrentClientRegistry registry, ITorrentClient client, TorrentInfo expected, Dispatch command,
-        CancellationToken ct, Func<TorrentInfo, bool> authorize)
+        CancellationToken ct, Func<TorrentInfo, bool> authorize,
+        Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null)
     {
+        bool Ready(TorrentInfo current) => !MaintenanceRecovery.HasPendingRecheck(db, current) && authorize(current)
+            && (!command.Persisted || PendingCommand(db, current) == command.Receipt)
+            && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
+            && ReferenceEquals(registry.GetClient(expected.ClientInstanceId), client);
         try
         {
             var current = await SeedingService.ReadMutationTargetAsync(config, registry, client, expected, ct, exactRemovalCandidate: true);
             ct.ThrowIfCancellationRequested();
-            return current != null && !MaintenanceRecovery.HasPendingRecheck(db, current) && authorize(current)
-                && (!command.Persisted || PendingCommand(db, current) == command.Receipt)
-                && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
-                && ReferenceEquals(registry.GetClient(expected.ClientInstanceId), client);
+            if (current == null) return false;
+            if (authorizeProtection != null)
+            {
+                // The durable claim may have waited behind a writer. Recheck HnR on this incarnation, then re-read before dispatch.
+                if (current.Tags != expected.Tags || current.AutoManaged != expected.AutoManaged || !Ready(current)) return false;
+                current = await SeedingService.ReadHnrAuthorizedTargetAsync(config, registry, client, current, authorizeProtection, ct);
+                if (current == null || current.Tags != expected.Tags) return false;
+            }
+            ct.ThrowIfCancellationRequested();
+            return Ready(current);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) when (ex is IOException or HttpRequestException or TimeoutException or ObjectDisposedException

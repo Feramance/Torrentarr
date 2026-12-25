@@ -191,9 +191,6 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     private static bool IsIntegerInRange(JToken? token, long min, long max) =>
         token is JValue { Type: JTokenType.Integer, Value: long number } && number >= min && number <= max;
 
-    private async Task<bool> IsVerifiedLegacyVersionAsync(Version min, Version max, CancellationToken ct)
-        => await ReadExactVersionAsync(ct) is { } version && version >= min && version <= max;
-
     private async Task<Version?> ReadExactVersionAsync(CancellationToken ct)
     {
         // Legacy wire layouts require a fresh exact version, not the cached mutation compatibility version.
@@ -206,7 +203,8 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     private static bool IsPseudoTracker(JObject row) =>
         row["url"]?.Value<string>() is "** [DHT] **" or "** [PeX] **" or "** [LSD] **";
 
-    private async Task<List<TorrentTracker>> ReadTrackerInventoryAsync(RestResponse response, CancellationToken ct)
+    private async Task<List<TorrentTracker>> ReadTrackerInventoryAsync(RestResponse response, CancellationToken ct,
+        Func<Task<RestResponse>> readAgain, Version? verifiedLegacy = null)
     {
         try
         {
@@ -223,8 +221,10 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                 && row["status"]?.Type == JTokenType.String
                 && row.Property("tier", StringComparison.OrdinalIgnoreCase) == null))
             {
-                if (!await IsVerifiedLegacyVersionAsync(new Version(4, 1, 0), new Version(4, 1, 4), ct))
+                var version = verifiedLegacy ?? await ReadExactVersionAsync(ct);
+                if (version == null || version < new Version(4, 1, 0) || version > new Version(4, 1, 4))
                     throw new JsonSerializationException("Unverified legacy tracker layout.");
+                if (verifiedLegacy == null) return await ReadTrackerInventoryAsync(await readAgain(), ct, readAgain, version);
                 foreach (var row in rows) { row["tier"] = 0; row["status"] = -1; }
             }
             else
@@ -244,9 +244,12 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                 var pseudo = rows.Where(IsPseudoTracker).ToArray();
                 if (pseudo.Any(row => row["tier"]!.Type == JTokenType.String))
                 {
-                    if (pseudo.Any(row => row["tier"]!.Type != JTokenType.String)
-                        || !await IsVerifiedLegacyVersionAsync(new Version(4, 1, 5), new Version(4, 3, 9), ct))
+                    if (pseudo.Any(row => row["tier"]!.Type != JTokenType.String))
                         throw new JsonSerializationException("Unverified legacy pseudo-tracker layout.");
+                    var version = verifiedLegacy ?? await ReadExactVersionAsync(ct);
+                    if (version == null || version < new Version(4, 1, 5) || version > new Version(4, 3, 9))
+                        throw new JsonSerializationException("Unverified legacy pseudo-tracker layout.");
+                    if (verifiedLegacy == null) return await ReadTrackerInventoryAsync(await readAgain(), ct, readAgain, version);
                     foreach (var row in pseudo) row["tier"] = -1;
                 }
             }
@@ -264,7 +267,8 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         }
     }
 
-    private async Task<List<TorrentFile>> ReadFileInventoryAsync(RestResponse response, CancellationToken ct)
+    private async Task<List<TorrentFile>> ReadFileInventoryAsync(RestResponse response, CancellationToken ct,
+        Func<Task<RestResponse>> readAgain, Version? verifiedLegacy = null)
     {
         try
         {
@@ -280,8 +284,10 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             // 4.1.0–4.3.4 returns the unfiltered file array in native index order without the index field.
             if (rows.Length > 0 && rows.All(row => row.Property("index", StringComparison.OrdinalIgnoreCase) == null))
             {
-                if (!await IsVerifiedLegacyVersionAsync(new Version(4, 1, 0), new Version(4, 3, 4), ct))
+                var version = verifiedLegacy ?? await ReadExactVersionAsync(ct);
+                if (version == null || version < new Version(4, 1, 0) || version > new Version(4, 3, 4))
                     throw new JsonSerializationException("Unverified legacy file layout.");
+                if (verifiedLegacy == null) return await ReadFileInventoryAsync(await readAgain(), ct, readAgain, version);
                 for (var index = 0; index < rows.Length; index++) rows[index]["index"] = index;
             }
             else if (rows.Any(row => !IsIntegerInRange(row["index"], 0, rows.Length - 1))
@@ -322,7 +328,9 @@ public class QBittorrentClient : ITorrentClient, IDisposable
         return true;
     }
 
-    private async Task<List<TorrentInfo>> ReadTorrentInventoryAsync(RestResponse response, CancellationToken ct, Version? verifiedVersion = null)
+    private async Task<(List<TorrentInfo> Torrents, Version? VerifiedVersion, bool VersionChecked)> ReadTorrentInventoryAsync(
+        RestResponse response, CancellationToken ct, Func<Task<RestResponse>> readAgain,
+        Version? verifiedVersion = null, bool versionChecked = false)
     {
         try
         {
@@ -368,9 +376,18 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                     && (time.Name != "seeding_time" || !IsIntegerInRange(time.Value, 0, long.MaxValue)))
                     throw new JsonSerializationException("Invalid native seeding time.");
             }
-            if (rows.Any(row => row["seeding_time"] == null))
+            var missingSeedingTime = rows.Any(row => row["seeding_time"] == null);
+            if (verifiedVersion == null && !versionChecked && (missingSeedingTime || possiblyLegacyInactive.Count > 0))
             {
-                verifiedVersion ??= await ReadExactVersionAsync(ct);
+                try { verifiedVersion = await ReadExactVersionAsync(ct); }
+                catch (HttpRequestException) when (!missingSeedingTime) { /* Optional native fields remain unknown. */ }
+                if (missingSeedingTime && (verifiedVersion == null || verifiedVersion < new Version(4, 1, 0) || verifiedVersion > new Version(4, 3, 3)))
+                    throw new JsonSerializationException("Unverified missing native seeding time.");
+                // The exact version request can outlast the first inventory's identity/state evidence.
+                return await ReadTorrentInventoryAsync(await readAgain(), ct, readAgain, verifiedVersion, versionChecked: true);
+            }
+            if (missingSeedingTime)
+            {
                 if (verifiedVersion == null || verifiedVersion < new Version(4, 1, 0) || verifiedVersion > new Version(4, 3, 3))
                     throw new JsonSerializationException("Unverified missing native seeding time.");
                 foreach (var row in rows.Where(row => row["seeding_time"] == null))
@@ -380,14 +397,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                     if (row["completion_on"]!.Value<long>() == uint.MaxValue) row["completion_on"] = -1;
                 }
             }
-            var legacyInactive = false;
-            if (possiblyLegacyInactive.Count > 0)
-                try
-                {
-                    verifiedVersion ??= await ReadExactVersionAsync(ct);
-                    legacyInactive = verifiedVersion != null && verifiedVersion >= new Version(4, 1, 0) && verifiedVersion < new Version(4, 6);
-                }
-                catch (HttpRequestException) { /* Unverified optional native fields remain unknown. */ }
+            var legacyInactive = verifiedVersion != null && verifiedVersion >= new Version(4, 1, 0) && verifiedVersion < new Version(4, 6);
             var inventory = rows.Select(row =>
             {
                 var torrent = row.ToObject<TorrentInfo>()!;
@@ -397,7 +407,7 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             if (inventory.Any(t => t.Hash is not { Length: 40 or 64 } hash || !hash.All(Uri.IsHexDigit))
                 || inventory.Select(t => t.Hash).Distinct(StringComparer.OrdinalIgnoreCase).Count() != inventory.Count)
                 throw new JsonSerializationException("Invalid or duplicated torrent identity.");
-            return inventory;
+            return (inventory, verifiedVersion, versionChecked || verifiedVersion != null);
         }
         catch (Exception ex) when (ex is JsonException or OverflowException or InvalidCastException)
         {
@@ -542,18 +552,17 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
     private async Task<List<TorrentInfo>> GetTorrentInventoryAsync(string? category, string? sort, CancellationToken cancellationToken, Version? verifiedVersion = null)
     {
-        var request = new RestRequest("/api/v2/torrents/info", Method.Get);
-        AddAuthCookie(request);
-
-        if (!string.IsNullOrEmpty(category))
-            request.AddQueryParameter("category", category);
-        if (!string.IsNullOrEmpty(sort))
-            request.AddQueryParameter("sort", sort);
-
-        var response = await ExecuteAuthenticatedAsync(request, cancellationToken);
-        cancellationToken.ThrowIfCancellationRequested();
-
-        return await ReadTorrentInventoryAsync(response, cancellationToken, verifiedVersion);
+        async Task<RestResponse> ReadAsync()
+        {
+            var request = new RestRequest("/api/v2/torrents/info", Method.Get);
+            AddAuthCookie(request);
+            if (!string.IsNullOrEmpty(category)) request.AddQueryParameter("category", category);
+            if (!string.IsNullOrEmpty(sort)) request.AddQueryParameter("sort", sort);
+            var response = await ExecuteAuthenticatedAsync(request, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            return response;
+        }
+        return (await ReadTorrentInventoryAsync(await ReadAsync(), cancellationToken, ReadAsync, verifiedVersion)).Torrents;
     }
 
     public virtual Task<TorrentInfo?> GetTorrentAsync(string hash, CancellationToken ct = default)
@@ -563,27 +572,23 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     {
         if (hash.Length is not (40 or 64) || !hash.All(Uri.IsHexDigit))
             throw new ArgumentException("Expected a torrent info hash.", nameof(hash));
-        var request = new RestRequest("/api/v2/torrents/info", Method.Get).AddQueryParameter("hashes", hash);
-        AddAuthCookie(request);
-        var response = await ExecuteAuthenticatedAsync(request, ct);
-        ct.ThrowIfCancellationRequested();
-        var inventory = await ReadTorrentInventoryAsync(response, ct, verifiedVersion);
+        async Task<RestResponse> ReadAsync()
+        {
+            var request = new RestRequest("/api/v2/torrents/info", Method.Get).AddQueryParameter("hashes", hash);
+            AddAuthCookie(request);
+            var response = await ExecuteAuthenticatedAsync(request, ct);
+            ct.ThrowIfCancellationRequested();
+            return response;
+        }
+        var (inventory, exactVersion, versionChecked) = await ReadTorrentInventoryAsync(await ReadAsync(), ct, ReadAsync, verifiedVersion);
         if (inventory.Count == 0) return null;
         if (inventory.Count == 1 && string.Equals(inventory[0].Hash, hash, StringComparison.OrdinalIgnoreCase))
             return inventory[0];
-        // 4.1.0 ignores the hashes filter; 4.1.1 introduced it. Verify the exact version
-        // only on a mismatched response and obtain a fresh, explicitly unfiltered inventory.
-        if (verifiedVersion != null)
-        {
-            if (verifiedVersion == new Version(4, 1, 0))
-                return (await GetTorrentInventoryAsync(null, null, ct, verifiedVersion)).SingleOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
-        }
-        else
-        {
-            var version = (await GetVersionAsync(ct)).Trim();
-            if (version.Equals("v4.1.0", StringComparison.OrdinalIgnoreCase) || version == "4.1.0")
-                return (await GetTorrentsAsync(cancellationToken: ct)).SingleOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
-        }
+        // 4.1.0 ignores the hashes filter; 4.1.1 introduced it. Reuse an exact
+        // layout proof if already observed, then fetch the explicitly unfiltered inventory.
+        if (!versionChecked) exactVersion = await ReadExactVersionAsync(ct);
+        if (exactVersion == new Version(4, 1, 0))
+            return (await GetTorrentInventoryAsync(null, null, ct, exactVersion)).SingleOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase));
         throw new DependencyHttpException(FailureDiagnostics.Create("qBittorrent", "read torrent by hash", "malformed-response"));
     }
 
@@ -638,32 +643,27 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             response.ErrorException, response.StatusCode);
     }
 
-    /// <summary>
-    /// Pause torrents
-    /// </summary>
+    /// <summary>Pause torrents.</summary>
     public async Task<bool> PauseTorrentsAsync(List<string> hashes, CancellationToken ct = default)
-    {
-        var version = await DetectVersionAsync(ct);
-        var request = new RestRequest(version?.Major >= 5 ? "/api/v2/torrents/stop" : "/api/v2/torrents/pause", Method.Post);
-        AddAuthCookie(request);
+        => await (await PrepareRunningMutationAsync(hashes, false, ct))();
 
-        request.AddParameter("hashes", string.Join("|", hashes));
-
-        return await ExecuteMutationAsync(request, string.Join("|", hashes), ct);
-    }
-
-    /// <summary>
-    /// Resume torrents
-    /// </summary>
+    /// <summary>Resume torrents.</summary>
     public async Task<bool> ResumeTorrentsAsync(List<string> hashes, CancellationToken ct = default)
+        => await (await PrepareRunningMutationAsync(hashes, true, ct))();
+
+    // Resolve the native route before the caller's final torrent authorization, not after it.
+    internal async Task<Func<Task<bool>>> PrepareRunningMutationAsync(List<string> hashes, bool run, CancellationToken ct)
     {
+        var targets = string.Join("|", hashes);
         var version = await DetectVersionAsync(ct);
-        var request = new RestRequest(version?.Major >= 5 ? "/api/v2/torrents/start" : "/api/v2/torrents/resume", Method.Post);
-        AddAuthCookie(request);
-
-        request.AddParameter("hashes", string.Join("|", hashes));
-
-        return await ExecuteMutationAsync(request, string.Join("|", hashes), ct);
+        var action = version?.Major >= 5 ? (run ? "start" : "stop") : (run ? "resume" : "pause");
+        return () =>
+        {
+            var request = new RestRequest($"/api/v2/torrents/{action}", Method.Post);
+            AddAuthCookie(request);
+            request.AddParameter("hashes", targets);
+            return ExecuteMutationAsync(request, targets, ct);
+        };
     }
 
     /// <summary>
@@ -701,10 +701,20 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     /// </summary>
     public async Task<Dictionary<string, CategoryInfo>> GetCategoriesAsync(CancellationToken ct = default)
     {
-        var request = new RestRequest("/api/v2/torrents/categories", Method.Get);
-        AddAuthCookie(request);
+        async Task<RestResponse> ReadAsync()
+        {
+            var request = new RestRequest("/api/v2/torrents/categories", Method.Get);
+            AddAuthCookie(request);
+            var response = await ExecuteAuthenticatedAsync(request, ct);
+            ct.ThrowIfCancellationRequested();
+            return response;
+        }
+        return await ReadCategoriesAsync(await ReadAsync(), ct, ReadAsync);
+    }
 
-        var response = await ExecuteAuthenticatedAsync(request, ct);
+    private async Task<Dictionary<string, CategoryInfo>> ReadCategoriesAsync(RestResponse response, CancellationToken ct,
+        Func<Task<RestResponse>> readAgain, Version? legacy = null)
+    {
         if (!response.IsSuccessful)
             throw new DependencyHttpException(ResponseFailure.Diagnose(response, "qBittorrent", "categories")!, response.ErrorException);
         try
@@ -712,7 +722,6 @@ public class QBittorrentClient : ITorrentClient, IDisposable
             if (ReadStrictJson(response.Content) is not JObject categories)
                 throw new JsonSerializationException("Invalid category inventory.");
             var result = new Dictionary<string, CategoryInfo>(StringComparer.Ordinal);
-            Version? legacy = null;
             foreach (var property in categories.Properties())
             {
                 if (property.Value is not JObject row || HasAmbiguousFields(row)
@@ -722,9 +731,10 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                 var names = new[] { "ratio_limit", "seeding_time_limit", "inactive_seeding_time_limit", "share_limit_action", "share_limits_mode" };
                 if (names.All(name => row.Property(name, StringComparison.OrdinalIgnoreCase) == null))
                 {
-                    legacy ??= await ReadExactVersionAsync(ct);
-                    if (legacy == null || legacy < new Version(4, 1, 0) || legacy >= new Version(5, 2))
+                    var version = legacy ?? await ReadExactVersionAsync(ct);
+                    if (version == null || version < new Version(4, 1, 0) || version >= new Version(5, 2))
                         throw new JsonSerializationException("Unverified category share limits.");
+                    if (legacy == null) return await ReadCategoriesAsync(await readAgain(), ct, readAgain, version);
                     // Before 5.2 categories had no native share limits.
                     result.Add(property.Name, new CategoryInfo
                     {
@@ -741,9 +751,10 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
                 if (row.Property("share_limits_mode", StringComparison.OrdinalIgnoreCase) == null)
                 {
-                    legacy ??= await ReadExactVersionAsync(ct);
-                    if (legacy == null || legacy < new Version(5, 2) || legacy >= new Version(5, 3))
+                    var version = legacy ?? await ReadExactVersionAsync(ct);
+                    if (version == null || version < new Version(5, 2) || version >= new Version(5, 3))
                         throw new JsonSerializationException("Unverified category mode.");
+                    if (legacy == null) return await ReadCategoriesAsync(await readAgain(), ct, readAgain, version);
                     row["share_limits_mode"] = "Default";
                 }
                 if (!IsNativeRatioLimit(row["ratio_limit"], true)
@@ -850,15 +861,18 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20), Clock);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
-        var request = new RestRequest("api/v2/torrents/trackers", Method.Get);
-        AddAuthCookie(request);
-        request.AddQueryParameter("hash", hash);
-
-        try
+        async Task<RestResponse> ReadAsync()
         {
+            var request = new RestRequest("api/v2/torrents/trackers", Method.Get);
+            AddAuthCookie(request);
+            request.AddQueryParameter("hash", hash);
             var response = await ExecuteAuthenticatedAsync(request, linked.Token);
             linked.Token.ThrowIfCancellationRequested();
-            return await ReadTrackerInventoryAsync(response, linked.Token);
+            return response;
+        }
+        try
+        {
+            return await ReadTrackerInventoryAsync(await ReadAsync(), linked.Token, ReadAsync);
         }
         catch (Exception ex) when (ex is OperationCanceledException ||
             ex is MutationNotDispatchedException && linked.IsCancellationRequested)
@@ -1157,14 +1171,16 @@ public class QBittorrentClient : ITorrentClient, IDisposable
     /// </summary>
     public virtual async Task<List<TorrentFile>> GetTorrentFilesAsync(string hash, CancellationToken ct = default)
     {
-        var request = new RestRequest("api/v2/torrents/files", Method.Get);
-        AddAuthCookie(request);
-        request.AddQueryParameter("hash", hash);
-
-        var response = await ExecuteAuthenticatedAsync(request, ct);
-        ct.ThrowIfCancellationRequested();
-
-        return await ReadFileInventoryAsync(response, ct);
+        async Task<RestResponse> ReadAsync()
+        {
+            var request = new RestRequest("api/v2/torrents/files", Method.Get);
+            AddAuthCookie(request);
+            request.AddQueryParameter("hash", hash);
+            var response = await ExecuteAuthenticatedAsync(request, ct);
+            ct.ThrowIfCancellationRequested();
+            return response;
+        }
+        return await ReadFileInventoryAsync(await ReadAsync(), ct, ReadAsync);
     }
 
     /// <summary>
@@ -1245,9 +1261,20 @@ public class QBittorrentClient : ITorrentClient, IDisposable
 
     public async Task<NativeShareLimits?> GetGlobalShareLimitsAsync(CancellationToken ct = default)
     {
-        var request = new RestRequest("api/v2/app/preferences");
-        AddAuthCookie(request);
-        var response = await ExecuteAuthenticatedAsync(request, ct);
+        async Task<RestResponse> ReadAsync()
+        {
+            var request = new RestRequest("api/v2/app/preferences");
+            AddAuthCookie(request);
+            var response = await ExecuteAuthenticatedAsync(request, ct);
+            ct.ThrowIfCancellationRequested();
+            return response;
+        }
+        return await ReadGlobalShareLimitsAsync(await ReadAsync(), ct, ReadAsync);
+    }
+
+    private async Task<NativeShareLimits?> ReadGlobalShareLimitsAsync(RestResponse response, CancellationToken ct,
+        Func<Task<RestResponse>> readAgain, Version? legacy = null)
+    {
         if (!response.IsSuccessful || string.IsNullOrEmpty(response.Content)) return null;
 
         try
@@ -1265,21 +1292,22 @@ public class QBittorrentClient : ITorrentClient, IDisposable
                     throw new JsonSerializationException("Inconsistent global share limit.");
                 return limit;
             }
-            Version? legacy = null;
             if (preferences.Property("max_inactive_seeding_time", StringComparison.OrdinalIgnoreCase) == null
                 && preferences.Property("max_inactive_seeding_time_enabled", StringComparison.OrdinalIgnoreCase) == null)
             {
-                legacy = await ReadExactVersionAsync(ct);
-                if (legacy == null || legacy < new Version(4, 1, 0) || legacy >= new Version(4, 6))
+                var version = legacy ?? await ReadExactVersionAsync(ct);
+                if (version == null || version < new Version(4, 1, 0) || version >= new Version(4, 6))
                     throw new JsonSerializationException("Unverified missing global inactive seeding limit.");
+                if (legacy == null) return await ReadGlobalShareLimitsAsync(await readAgain(), ct, readAgain, version);
                 preferences["max_inactive_seeding_time"] = -1;
                 preferences["max_inactive_seeding_time_enabled"] = false;
             }
             if (preferences.Property("share_limits_mode", StringComparison.OrdinalIgnoreCase) == null)
             {
-                legacy ??= await ReadExactVersionAsync(ct);
-                if (legacy == null || legacy < new Version(4, 1, 0) || legacy >= new Version(5, 3))
+                var version = legacy ?? await ReadExactVersionAsync(ct);
+                if (version == null || version < new Version(4, 1, 0) || version >= new Version(5, 3))
                     throw new JsonSerializationException("Unverified missing global share limit mode.");
+                if (legacy == null) return await ReadGlobalShareLimitsAsync(await readAgain(), ct, readAgain, version);
                 preferences["share_limits_mode"] = "MatchAny";
             }
             if (!IsShareLimitMode(preferences["share_limits_mode"], false)

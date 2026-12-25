@@ -59,7 +59,7 @@ public partial class ArrImportService
     private static bool StalledQueueApplies(StalledQueueAction? action, TorrentInfo torrent) =>
         action == null || !QueueReceiptEndpointScope.Different(action.NativeEndpointBinding, torrent);
 
-    private bool OtherEndpointHasUnconfirmedQueueRows(TorrentInfo torrent, string server, IEnumerable<int> rows)
+    private bool OtherEndpointHasUnconfirmedQueueRows(TorrentInfo torrent, string server, IEnumerable<int> rows, string? ownClaimKey = null)
     {
         if (!QueueReceiptEndpointScope.Known(torrent.EndpointBinding)) return false;
         var ids = rows.ToHashSet();
@@ -69,9 +69,10 @@ public partial class ArrImportService
         if (FailedTorrentReceipt.Rows(_dbContext, torrent).AsEnumerable()
             .Select(row => FailedTorrentReceipt.Parse(row.Data, row.Key)).Any(receipt => receipt.Server == server
                 && (receipt.NativeEndpointBinding == null || QueueReceiptEndpointScope.Different(receipt.NativeEndpointBinding, torrent))
-                && (receipt.AttemptedQueueIds ?? []).Except(receipt.ConfirmedQueueIds ?? []).Any(ids.Contains)))
+                && (receipt is { Blocklist: false, Stage: "queue", AttemptedQueueIds: null }
+                    ? receipt.QueueIds : receipt.AttemptedQueueIds ?? []).Except(receipt.ConfirmedQueueIds ?? []).Any(ids.Contains)))
             return true;
-        return StalledQueueReceipts(_dbContext, torrent).AsEnumerable()
+        return StalledQueueReceipts(_dbContext, torrent).Where(row => row.Key != ownClaimKey).AsEnumerable()
             .Select(row => ReadStalledQueueReceipt(row.Key, row.Data)).Any(action => action == null
                 || action.Server == server && (action.NativeEndpointBinding == null || QueueReceiptEndpointScope.Different(action.NativeEndpointBinding, torrent))
                 && (action.InFlightRow is > 0 ? new[] { action.InFlightRow.Value }
@@ -315,8 +316,9 @@ public partial class ArrImportService
                 || action.RequireClientRoute && (!arr.Managed || arr.SearchOnly))
                 throw new IOException("The Arr instance or category changed after queue verification.");
             var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
-            var registered = _qbitManager.GetClient(torrent.ClientInstanceId) as RegisteredTorrentClient;
-            if (settings == null || !StalledQueueEndpointMatches(action, torrent, settings)
+            var ownerClient = _qbitManager.GetClient(torrent.ClientInstanceId);
+            var registered = ownerClient as RegisteredTorrentClient;
+            if (ownerClient == null || settings == null || !StalledQueueEndpointMatches(action, torrent, settings)
                 || registered != null && registered.EndpointBinding != torrent.EndpointBinding
                 || action.ContentPath != QueuePayloadPath(torrent.ContentPath))
                 throw new IOException("The owning torrent client or payload changed after queue verification.");
@@ -345,14 +347,18 @@ public partial class ArrImportService
                     throw new IOException("An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.");
                 if (!removed && !await VerifyQueueBlocklistStateAsync(torrent, lifecycle, current!, action.RequireStall, ct)) return;
                 var confirmed = action.ConfirmedRows ?? [];
-                if (OtherEndpointHasUnconfirmedQueueRows(torrent, action.Server, rows.Select(row => row.Id)))
-                    throw new IOException("An earlier client endpoint has an uncertain Arr outcome for a matching queue row.");
-                if (action.ConfiguredQueueRejection && (arr.Torrent.RescueBlockedImports || rows.Any(row => !IsConfiguredQueueRejection(arr, row))))
-                    throw new IOException("The Arr queue is no longer a confirmed configured rejection; not sending a blocklist request.");
-                if (rows.Any(row => !action.QueueEvidence.TryGetValue(row.Id, out var savedRow)
-                        || !MatchesQueueRowEvidence(row, savedRow) || confirmed.Contains(row.Id))
-                    || action.Rows.Except(confirmed).Except(rows.Select(row => row.Id)).Any())
-                    throw new IOException("The verified Arr queue rows changed before blocklisting could be confirmed.");
+                void VerifyRows(ParkingQueueRow[] observed, string? ownClaimKey = null)
+                {
+                    if (OtherEndpointHasUnconfirmedQueueRows(torrent, action.Server, observed.Select(row => row.Id), ownClaimKey))
+                        throw new IOException("An earlier client endpoint has an uncertain Arr outcome for a matching queue row.");
+                    if (action.ConfiguredQueueRejection && (arr.Torrent.RescueBlockedImports || observed.Any(row => !IsConfiguredQueueRejection(arr, row))))
+                        throw new IOException("The Arr queue is no longer a confirmed configured rejection; not sending a blocklist request.");
+                    if (observed.Any(row => !action.QueueEvidence.TryGetValue(row.Id, out var savedRow)
+                            || !MatchesQueueRowEvidence(row, savedRow) || confirmed.Contains(row.Id))
+                        || action.Rows.Except(confirmed).Except(observed.Select(row => row.Id)).Any())
+                        throw new IOException("The verified Arr queue rows changed before blocklisting could be confirmed.");
+                }
+                VerifyRows(rows);
                 if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return;
 
                 if (removed && action.Stage != "removed")
@@ -376,8 +382,29 @@ public partial class ArrImportService
                     raw = JsonConvert.SerializeObject(action);
                     await rowTransaction.CommitAsync(ct);
                 }
+                var dispatched = false;
                 try
                 {
+                    // The claim can wait behind another database writer. Verify the same Arr rows
+                    // and originating client after admission; a removed target must still be absent.
+                    if (!ReferenceEquals(ownerClient, _qbitManager.GetClient(torrent.ClientInstanceId))) return;
+                    var (freshRows, freshCurrent, _) = await ReadOwnedQueueAsync(queue, torrent, removed, ct,
+                        requireClientRoute: action.RequireClientRoute);
+                    VerifyRows(freshRows, ownClaimKey: key);
+                    if (!freshRows.Any(candidate => candidate.Id == row.Id)) return;
+                    if (!removed)
+                    {
+                        if (!await VerifyQueueBlocklistStateAsync(torrent, lifecycle, freshCurrent!, action.RequireStall, ct)) return;
+                        var final = await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, ownerClient, freshCurrent!, ct,
+                            exactRemovalCandidate: true);
+                        if (final == null || final.ObservedAmountLeft != freshCurrent!.ObservedAmountLeft
+                            || FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, final) || TorrentStateCommands.PendingCommand(_dbContext, final) != null) return;
+                    }
+                    if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                        || !ReferenceEquals(ownerClient, _qbitManager.GetClient(torrent.ClientInstanceId))
+                        || _dbContext.MaintenanceState.AsNoTracking().Where(saved => saved.Key == key).Select(saved => saved.Data).SingleOrDefault() != raw) return;
+                    ct.ThrowIfCancellationRequested();
+                    dispatched = true;
                     if (!await queue.Remove(row.Id, true, ct))
                         throw new IOException("Arr did not confirm the queue-only blocklist.");
                 }
@@ -388,10 +415,15 @@ public partial class ArrImportService
                         or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden
                     })
                 {
-                    await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw,
-                        JsonConvert.SerializeObject(action with { InFlightRow = null }));
+                    dispatched = false;
                     if (ex is MutationNotDispatchedException) return;
                     throw;
+                }
+                finally
+                {
+                    if (!dispatched)
+                        await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw,
+                            JsonConvert.SerializeObject(action with { InFlightRow = null }));
                 }
                 action = action with
                 {

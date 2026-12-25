@@ -729,6 +729,125 @@ public sealed class TorrentProcessorTests : IDisposable
 
     // ── Constructor ────────────────────────────────────────────────────────────
 
+    [Theory]
+    [InlineData(false, "tracker-after-claim")]
+    [InlineData(false, "ratio-after-proof")]
+    [InlineData(false, "seed-after-proof")]
+    [InlineData(false, "readded-after-proof")]
+    [InlineData(false, "unchanged")]
+    [InlineData(true, "tracker-after-claim")]
+    [InlineData(true, "ratio-after-proof")]
+    [InlineData(true, "seed-after-proof")]
+    [InlineData(true, "readded-after-proof")]
+    [InlineData(true, "competing-check")]
+    [InlineData(true, "superseded-claim")]
+    [InlineData(true, "unchanged")]
+    public async Task ProcessorInterruptionRechecksHnrAfterDurableAdmission(bool recheck, string scenario)
+    {
+        var config = new TorrentarrConfig(); config.Settings.Tagless = true;
+        config.TorrentClients["client"] = new()
+        {
+            Host = "fixture",
+            ManagedCategories = ["movies"],
+            CategorySeeding = new() { RemoveTorrent = -1 },
+            Trackers = [new() { Uri = "https://protected.example", Protection = new() { Enabled = true, CompletionMode = "time", MinimumSeedHours = 48 } }]
+        };
+        var torrent = new TorrentInfo
+        {
+            Hash = "state-command-fixture",
+            ClientInstanceId = "client",
+            Name = "Fixture",
+            Category = recheck ? config.Settings.RecheckCategory : "movies",
+            State = "uploading",
+            Tags = "",
+            Progress = 1,
+            AmountLeft = 0,
+            UploadSpeed = 0,
+            DownloadSpeed = 0,
+            Downloaded = 4,
+            Size = 4,
+            TotalSize = 4,
+            Ratio = 2,
+            SeedingTime = 3600,
+            AddedOn = 1,
+            CompletionOn = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds(),
+            LastActivity = 1,
+            IsPrivate = false,
+            SavePath = "/downloads",
+            ContentPath = "/downloads/fixture.mkv"
+        };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("client")).Returns(client.Object);
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["client"] = client.Object });
+        var seeding = new SeedingService(NullLogger<SeedingService>.Instance, _db, config, registry.Object);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, _db, config,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), seedingService: seeding);
+        var trackers = new List<TorrentTracker> { new() { Url = "https://public.example/announce", Status = 2 } };
+        var changed = false;
+        var checking = false;
+        string? superseded = null;
+        var recoveryKey = MaintenancePersistence.Key("client", torrent.Hash, "recovery:ExplicitRecheck");
+        TorrentInfo Snapshot()
+        {
+            var copy = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentInfo>(Newtonsoft.Json.JsonConvert.SerializeObject(torrent))!;
+            copy.ClientInstanceId = torrent.ClientInstanceId;
+            copy.EndpointBinding = torrent.EndpointBinding;
+            return copy;
+        }
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(Snapshot);
+        client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+            checking ? [Snapshot(), new() { Hash = "other", State = "checkingUP", ClientInstanceId = "client", AddedOn = 1 }] : [Snapshot()]);
+        client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (!changed && (recheck ? MaintenanceRecovery.HasPendingRecheck(_db, torrent) : TorrentStateCommands.PendingCommand(_db, torrent) != null))
+            {
+                changed = true;
+                switch (scenario)
+                {
+                    case "tracker-after-claim": trackers.Add(new() { Url = "https://protected.example/announce", Status = 4, Msg = "connection timed out" }); break;
+                    case "ratio-after-proof": torrent.Ratio = .1; break;
+                    case "seed-after-proof": torrent.SeedingTime = 0; break;
+                    case "readded-after-proof": torrent.AddedOn++; break;
+                    case "competing-check": checking = true; break;
+                    case "superseded-claim":
+                        var newer = MaintenanceRecovery.Read(_db, torrent, "ExplicitRecheck");
+                        newer.Attempts++;
+                        MaintenancePersistence.Write(_db, recoveryKey, newer);
+                        superseded = Newtonsoft.Json.JsonConvert.SerializeObject(newer);
+                        break;
+                }
+            }
+            return trackers;
+        });
+        client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        client.Setup(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        if (recheck) await processor.ProcessTorrentAsync(torrent.Hash);
+        else
+        {
+            var pause = typeof(TorrentProcessor).GetMethod("PauseForSeedingLimitsAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+            await (Task)pause.Invoke(processor, [client.Object, Snapshot(), CancellationToken.None])!;
+        }
+        var allowed = scenario == "unchanged";
+        changed.Should().BeTrue("the tracker evidence must be acquired after the durable admission");
+        client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), !recheck && allowed ? Times.Once() : Times.Never());
+        client.Verify(c => c.RecheckTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), recheck && allowed ? Times.Once() : Times.Never());
+        if (recheck)
+        {
+            var raw = _db.MaintenanceState.AsNoTracking().Where(row => row.Key == recoveryKey).Select(row => row.Data).SingleOrDefault();
+            if (allowed) Newtonsoft.Json.JsonConvert.DeserializeObject<RecoveryIncident>(raw!)!.Stage.Should().Be("requested");
+            else if (superseded != null) raw.Should().Be(superseded);
+            else raw.Should().BeNull("known-unsent rejection restores the previous absent recovery receipt");
+        }
+        else
+        {
+            var raw = _db.MaintenanceState.AsNoTracking().Single(row => row.Key == MaintenancePersistence.Key("client", torrent.Hash, "state-command")).Data;
+            Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentStateCommands.Receipt>(raw)!.Stage.Should().Be(allowed ? "awaiting-observation" : "not-dispatched");
+            MaintenancePersistence.Read<PauseOwnership>(_db, MaintenancePersistence.Key("client", torrent.Hash, "routine-pause")).Owned.Should().Be(allowed);
+        }
+    }
+
     [Fact]
     public async Task RoutinePause_RequiresHnrService()
     {

@@ -742,6 +742,60 @@ public sealed class ReauditRegressionTests
     }
 
     [Theory]
+    [InlineData("distinct", true)]
+    [InlineData("unbound", true)]
+    [InlineData("different-row", false)]
+    [InlineData("different-server", false)]
+    [InlineData("known-unsent", false)]
+    [InlineData("confirmed", false)]
+    public async Task LegacyParkingQueueDeleteHoldsOnlyUncertainMatchingArrRowAcrossEndpoints(string scope, bool held)
+    {
+        using var arr = new ArrStub();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        await db.Database.EnsureCreatedAsync();
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances["Primary"] = Config("radarr", arr.Url);
+        cfg.ArrInstances["Primary"].Torrent.ReSearchStalled = true;
+        cfg.TorrentClients["owner"] = new() { Host = "fixture" };
+        var oldBinding = scope == "unbound" ? null : new string('A', 64);
+        var torrent = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "owner",
+            Category = "media",
+            Tags = "",
+            AddedOn = 42,
+            State = "stalledDL",
+            AmountLeft = 1,
+            ContentPath = "/downloads/current",
+            SavePath = "/downloads",
+            LastActivity = 100,
+            ObservedAtUnixSeconds = 3700,
+            EndpointBinding = new string('B', 64)
+        };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
+        var server = scope == "different-server" ? new string('D', 64) : ArrActivityTracking.ServerKey(cfg.ArrInstances["Primary"]);
+        var old = new FailedTorrentReceipt(torrent.AddedOn, server, new string('F', 64), "MEDIA", "media", "parked",
+            torrent.SavePath, torrent.ContentPath, "queue", [scope == "different-row" ? 99 : 1], false, false, Candidates,
+            AttemptedQueueIds: scope == "known-unsent" ? [] : null, ConfirmedQueueIds: scope == "confirmed" ? [1] : null,
+            NativeEndpointBinding: oldBinding);
+        var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, oldBinding == null ? "failed-parking" : $"endpoint:{oldBinding}|failed-parking");
+        MaintenancePersistence.Write(db, key, old);
+        var original = (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data;
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
+        await imports.PrepareStalledBlocklistAsync(torrent, "media");
+        (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data.Should().Be(original);
+        (await db.MaintenanceState.AsNoTracking().AnyAsync(row => row.Key.EndsWith("|stalled-queue"))).Should().Be(!held);
+        arr.DeleteAttempts.Should().Be(0);
+    }
+
+    [Theory]
     [InlineData(false, "unchanged")]
     [InlineData(true, "unchanged")]
     [InlineData(true, "alias")]
@@ -1094,6 +1148,99 @@ public sealed class ReauditRegressionTests
         }
 
         stub.Deletes.Should().Be(expectedDeletes);
+    }
+
+    private sealed class StalledClaimObserver(Action onClaim) : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        public override ValueTask<int> NonQueryExecutedAsync(System.Data.Common.DbCommand command,
+            Microsoft.EntityFrameworkCore.Diagnostics.CommandExecutedEventData eventData, int result, CancellationToken cancellationToken = default)
+        {
+            if (result == 1 && command.Parameters.Cast<System.Data.Common.DbParameter>().Any(parameter =>
+                parameter.Value is string value && value.Contains("\"InFlightRow\":1", StringComparison.Ordinal)))
+                onClaim();
+            return ValueTask.FromResult(result);
+        }
+    }
+
+    [Theory]
+    [InlineData("same", false)]
+    [InlineData("same", true)]
+    [InlineData("row", false)]
+    [InlineData("row", true)]
+    [InlineData("replacement", false)]
+    [InlineData("replacement", true)]
+    [InlineData("recovered", false)]
+    [InlineData("registry", true)]
+    public async Task StalledBlocklistRechecksNativeAndQueueEvidenceAfterClaim(string change, bool removed)
+    {
+        using var stub = new ArrStub();
+        await using var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=:memory:");
+        await connection.OpenAsync();
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances["Arr"] = Config("radarr", stub.Url);
+        cfg.ArrInstances["Arr"].Torrent.ReSearchStalled = true;
+        cfg.ArrInstances["Arr"].Torrent.StalledDelay = 15;
+        cfg.TorrentClients["owner"] = new() { Host = "http://owner.example" };
+        var torrent = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "owner",
+            Category = "media",
+            AddedOn = 42,
+            ContentPath = "/downloads/current",
+            State = "stalledDL",
+            AmountLeft = 1,
+            LastActivity = 100,
+            ObservedAtUnixSeconds = 3700
+        };
+        TorrentInfo? current = torrent;
+        var client = new Mock<ITorrentClient>();
+        client.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(() => current);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
+        var claimObserved = false;
+        var options = new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite(connection)
+            .AddInterceptors(new StalledClaimObserver(() =>
+            {
+                if (claimObserved) return;
+                claimObserved = true;
+                switch (change)
+                {
+                    case "row": stub.QueueId = 2; break;
+                    case "replacement":
+                        current = new TorrentInfo
+                        {
+                            Hash = torrent.Hash,
+                            Category = torrent.Category,
+                            AddedOn = 43,
+                            ContentPath = torrent.ContentPath
+                        }; break;
+                    case "recovered": current = JObject.FromObject(torrent).ToObject<TorrentInfo>()!; current.State = "downloading"; break;
+                    case "registry": registry.Setup(r => r.GetClient("owner")).Returns(new Mock<ITorrentClient>().Object); break;
+                }
+            })).Options;
+        await using var db = new TorrentarrDbContext(options);
+        await db.Database.EnsureCreatedAsync();
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
+        if (removed) await imports.PreparePostImportBlocklistAsync(torrent, "media");
+        else await imports.PrepareStalledBlocklistAsync(torrent, "media");
+        if (removed) current = null;
+        await imports.ProcessStalledBlocklistAsync(torrent, "media", removed);
+        claimObserved.Should().BeTrue();
+        stub.DeleteAttempts.Should().Be(change == "same" ? 1 : 0);
+        var data = (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key.EndsWith("|stalled-queue"))).Data;
+        JObject.Parse(data)["InFlightRow"]!.Type.Should().Be(JTokenType.Null);
+        (await db.SonarrSearchRetries.CountAsync()).Should().Be(change == "same" ? 1 : 0);
+        if (change != "same")
+        {
+            // Nothing was dispatched, so a later exact observation may retry the original intent.
+            stub.QueueId = 1;
+            current = removed ? null : torrent;
+            registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
+            await imports.ProcessStalledBlocklistAsync(torrent, "media", removed);
+            stub.DeleteAttempts.Should().Be(1);
+            (await db.SonarrSearchRetries.CountAsync()).Should().Be(1);
+        }
     }
 
     [Theory]

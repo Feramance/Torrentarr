@@ -876,7 +876,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     {
                         _logger.LogInformation("Maintenance action requested: {ActionId}; kind={Kind}; name={Name}", action.Id, action.Kind, action.TorrentName);
                         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-                        try { result = await ApplyActionAsync(action, inventory, linked.Token, once); }
+                        try { result = await ApplyActionAsync(action, inventory, seeding, linked.Token, once); }
                         finally
                         {
                             if (action.Kind is MaintenanceActionKind.QuarantineFile or MaintenanceActionKind.DeleteOrphanFile or MaintenanceActionKind.DeleteEmptyOrphanDirectory)
@@ -1015,7 +1015,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         return true;
     }
 
-    private async Task<SafeDeletionResult> ApplyActionAsync(MaintenanceAction action, TorrentInventory inventory, CancellationToken ct, bool once)
+    private async Task<SafeDeletionResult> ApplyActionAsync(MaintenanceAction action, TorrentInventory inventory, ISeedingService seeding, CancellationToken ct, bool once)
     {
         if (action.Kind == MaintenanceActionKind.RegisterRecycleEntry)
         {
@@ -1139,16 +1139,35 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         || action.Kind == MaintenanceActionKind.ParkTorrent && !MaintenanceRecovery.CanParkDownload(torrent))
                         return new(false, true, 0, "Torrent state changed after review.", Deferred: true);
                     torrent.ClientInstanceId = action.ClientInstanceId;
+                    async Task<bool> ProtectionStillClearedAsync(TorrentInfo current, CancellationToken token)
+                    {
+                        if (!await seeding.HnrAllowsDeleteAsync(current, "maintenance interruption or policy change", token)) return false;
+                        if (action.Kind != MaintenanceActionKind.ParkTorrent) return true;
+                        if (_config.GetTorrentClient(action.ClientInstanceId) is not { Disabled: false } settings
+                            || !MaintenanceRecovery.CanParkDownload(current) || !MaintenanceRecovery.ShouldParkIncomplete(current, settings.Maintenance.Unregistered)
+                            || !action.Arguments.TryGetValue("registration", out var registration)) return false;
+                        // A now-healthy registration must not be parked. Use the same latest tracker response for both checks.
+                        var trackers = await TrackerObservation.ReadAsync(client, current, token);
+                        return MaintenanceRecovery.RegistrationStillRejected(trackers, settings.Maintenance.Unregistered, registration)
+                            && seeding.HnrAllowsDelete(current, trackers);
+                    }
                     if (action.Kind == MaintenanceActionKind.SetCategory)
                     {
                         if (!action.Arguments.TryGetValue("category", out var category) || category == null)
                             return new(false, true, 0, "A category change requires an explicit target category.", Deferred: true);
-                        return await TorrentStateCommands.ChangePlacementAsync(db, _config, _registry, client, torrent, category, observedAt, ct);
+                        return await TorrentStateCommands.ChangePlacementAsync(db, _config, _registry, client, torrent, category, observedAt, ct, ProtectionStillClearedAsync);
                     }
                     if (action.Kind == MaintenanceActionKind.SetAutomaticManagement)
-                        return await TorrentStateCommands.ChangePlacementAsync(db, _config, _registry, client, torrent, null, observedAt, ct);
-                    return Result(await TorrentStateCommands.SetRunningAsync(db, _config, _registry, client, torrent,
-                        action.Kind == MaintenanceActionKind.Resume, observedAt, ct));
+                        return await TorrentStateCommands.ChangePlacementAsync(db, _config, _registry, client, torrent, null, observedAt, ct, ProtectionStillClearedAsync);
+                    if (action.Kind == MaintenanceActionKind.ParkTorrent)
+                    {
+                        var parkDeferred = false;
+                        var parked = await TorrentStateCommands.SetRunningAsync(db, _config, _registry, client, torrent, false, observedAt, ct,
+                            authorizeCurrent: current => MaintenanceRecovery.CanParkDownload(current) && !FreeSpacePauseGuard.IsOwnedOrMarked(db, current),
+                            authorizeProtection: ProtectionStillClearedAsync, onDeferred: () => parkDeferred = true);
+                        return parkDeferred ? new(false, true, 0, "Torrent state or protection clearance changed before the park request was sent.", Deferred: true) : Result(parked);
+                    }
+                    return Result(await TorrentStateCommands.SetRunningAsync(db, _config, _registry, client, torrent, true, observedAt, ct));
                 }
             case MaintenanceActionKind.RemoveUnregisteredEntry:
                 return await _deletion.RemoveUnregisteredTorrentAsync(action.ClientInstanceId, action.TorrentHash!, inventory,

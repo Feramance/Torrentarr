@@ -179,9 +179,9 @@ public partial class ArrImportService
             {
                 if (legacyMove && (receipt!.AttemptedQueueIds is { Length: > 0 } || receipt.ConfirmedQueueIds is { Length: > 0 }))
                     throw new IOException("An older move has an uncertain Arr outcome and requires review.");
-                var matches = await ReadOwnedQueueRowsAsync(queue, current!, removed: false, token);
+                var (matches, _, otherRows) = await ReadOwnedQueueAsync(queue, current!, removed: false, token);
                 var queueIds = matches.Select(row => row.Id).ToArray();
-                if (matches.Length == 0 || queueIds.Any(id => id <= 0) || queueIds.Distinct().Count() != matches.Length
+                if (otherRows || matches.Length == 0 || queueIds.Any(id => id <= 0) || queueIds.Distinct().Count() != matches.Length
                     || legacyMove && !queueIds.ToHashSet().SetEquals(receipt!.QueueIds)
                     || OtherEndpointHasUnconfirmedQueueRows(expected, server, queueIds))
                     throw new IOException("The Arr queue entries for this move could not be verified.");
@@ -317,7 +317,7 @@ public partial class ArrImportService
                 id.Equals(row.Key[..separator], StringComparison.OrdinalIgnoreCase)) ?? row.Key[..separator];
             var hashEnd = row.Key.IndexOf('|', separator + 1);
             if (hashEnd <= separator + 1) continue;
-            var hash = row.Key[(separator + 1)..hashEnd];
+            var hash = row.Key[(separator + 1)..hashEnd].ToLowerInvariant();
             try
             {
                 var receipt = FailedTorrentReceipt.Parse(row.Data, row.Key);
@@ -327,7 +327,7 @@ public partial class ArrImportService
                 if (current == null || QueueReceiptEndpointScope.Different(receipt.NativeEndpointBinding, current)) continue;
                 TorrentStateCommands.Reconcile(_dbContext, current, observedAt, TorrentStateCommands.Park);
                 using var queue = OpenParkingQueue(arr);
-                await FinishParkingAsync(row.Key, instance, arr, clientId, hash, receipt, queue, budget.Token);
+                await FinishParkingAsync(row.Key, instance, arr, clientId, current.Hash, receipt, queue, budget.Token);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { break; }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -380,72 +380,170 @@ public partial class ArrImportService
             {
                 Stage = "queue",
                 NativeEndpointBinding = QueueReceiptEndpointScope.Known(current!.EndpointBinding)
-                ? current.EndpointBinding : null
+                ? current.EndpointBinding : null,
+                AttemptedQueueIds = receipt.Stage == "moving" ? receipt.AttemptedQueueIds ?? [] : receipt.AttemptedQueueIds
             };
             if (!await StoreParkingAsync(key, receipt, raw, ct)) return;
             raw = JsonConvert.SerializeObject(receipt);
         }
+        var parkedClient = _qbitManager.GetClient(clientId) ?? throw new IOException("The retained torrent client is unavailable.");
+        var parkedTarget = new TorrentInfo
+        {
+            Hash = hash,
+            ClientInstanceId = clientId,
+            AddedOn = receipt.AddedOn,
+            Category = receipt.Destination,
+            SavePath = receipt.SavePath,
+            ContentPath = receipt.ContentPath,
+            EndpointBinding = current!.EndpointBinding
+        };
+        bool ParkedTargetAllowed(TorrentInfo? live) => SameParkingPayload(parkedTarget, live)
+            && live!.Category == receipt.Destination && _config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
+            && ReferenceEquals(_qbitManager.GetClient(clientId), parkedClient)
+            && _config.GetTorrentClient(clientId) is { } configured && FailedTorrentRouting.InScope(configured)
+            && ParkingReceiptEndpointMatches(receipt, live, configured)
+            && ArrActivityTracking.ServerKey(arr) == receipt.Server
+            && CategoryPathHelper.NormalizeCategory(arr.Category).ToUpperInvariant() == receipt.OwnerCategory
+            && FailedTorrentRouting.DestinationError(_config, arr, clientId, receipt.Destination) == null
+            && !FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, live)
+            && !MaintenanceRecovery.HasPendingRecheck(_dbContext, live)
+            && !ImportRescueReceipt.BlocksRemoval(_dbContext, live, TorrentRemovalIntent.RejectedByAllowlist,
+                configuredQueueRejection: receipt.ConfiguredQueueRejection);
+
+        async Task<(ParkingQueueRow[] Rows, TorrentInfo? Live)> ReadVerifiedRowsAsync()
+        {
+            var (rows, live, otherRows) = await ReadOwnedQueueAsync(queue, parkedTarget, removed: false, ct);
+            if (!ParkedTargetAllowed(live)) return ([], null);
+            if (otherRows || rows.Any(row => row.Id <= 0) || rows.Select(row => row.Id).Distinct().Count() != rows.Length
+                || receipt.QueueEvidence == null || rows.Any(row =>
+                    !receipt.QueueEvidence.TryGetValue(row.Id, out var savedRow) || !MatchesQueueRowEvidence(row, savedRow))
+                || rows.Any(row => receipt.ConfirmedQueueIds?.Contains(row.Id) == true)
+                || OtherEndpointHasUnconfirmedQueueRows(parkedTarget, receipt.Server, rows.Select(row => row.Id)))
+                throw new IOException("Arr queue identity could not be verified after the move.");
+            return (rows, live);
+        }
+
+        Task<bool> ConfiguredRejectionStillValidAsync(TorrentInfo live, ParkingQueueRow[] matches)
+            => !receipt.ConfiguredQueueRejection ? Task.FromResult(true) : VerifyConfiguredRejectionAsync(live, matches);
+
+        async Task<bool> VerifyConfiguredRejectionAsync(TorrentInfo live, ParkingQueueRow[] matches) =>
+            !arr.Torrent.RescueBlockedImports && !HasUnsettledQueueRejectionImport(live)
+            && matches.All(row => IsConfiguredQueueRejection(arr, row)) && await IsImportInactiveAsync(_config, arr, live, ct)
+            && await ConfirmedImportStillAllowsRemovalAsync(_dbContext, parkedClient, _config, live, ct, _sharedFilters,
+                _qbitManager, configuredQueueRejection: true, originalCategory: receipt.Source)
+            && await ReconciledQueueRejectionHistoryStillClearAsync(arr, live, matches.Select(row => row.OutputPath), ct);
+
+        static bool SameRows(ParkingQueueRow[] before, ParkingQueueRow[] after)
+        {
+            if (before.Length != after.Length) return false;
+            var evidence = before.ToDictionary(row => row.Id);
+            return after.All(row => evidence.TryGetValue(row.Id, out var old)
+                && QueueRowEvidence(row) == QueueRowEvidence(old)
+                && QueuePayloadPath(row.OutputPath) == QueuePayloadPath(old.OutputPath)
+                && row.Status == old.Status && row.TrackedStatus == old.TrackedStatus && row.State == old.State);
+        }
+
         while (true)
         {
-            var (matches, liveTorrent, _) = await ReadOwnedQueueAsync(queue, current, removed: false, ct);
-            if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, liveTorrent!)) return;
-            if (receipt.QueueEvidence == null || matches.Any(row =>
-                !receipt.QueueEvidence.TryGetValue(row.Id, out var savedRow) || !MatchesQueueRowEvidence(row, savedRow))
-                || OtherEndpointHasUnconfirmedQueueRows(current!, receipt.Server, matches.Select(row => row.Id)))
-                throw new IOException("Arr queue identity could not be verified after the move.");
-            if (receipt.Blocklist && receipt.AttemptedQueueIds?.Except(receipt.ConfirmedQueueIds ?? []).Any() == true)
-                throw new IOException("An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.");
-            if (matches.Any(row => receipt.ConfirmedQueueIds?.Contains(row.Id) == true))
-                throw new IOException("A confirmed Arr queue row reappeared.");
+            var (matches, liveTorrent) = await ReadVerifiedRowsAsync();
+            if (liveTorrent == null) return;
+            // Older queue-only receipts had no sent/unsent journal. Only verified
+            // absence of every original row can reconcile such a receipt safely.
+            if (!receipt.Blocklist && receipt.AttemptedQueueIds == null)
+            {
+                var snapshot = await queue.Read(ct);
+                if (snapshot.Any(row => row.Id <= 0 || receipt.QueueIds.Contains(row.Id))
+                    || !ParkedTargetAllowed(await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, parkedClient, parkedTarget, ct)))
+                    throw new IOException("An older queue removal has an unverified outcome. Verify the Arr queue before retrying.");
+                receipt = receipt with
+                {
+                    AttemptedQueueIds = [],
+                    ConfirmedQueueIds = (receipt.ConfirmedQueueIds ?? []).Concat(receipt.QueueIds).Distinct().ToArray()
+                };
+                var recovered = JsonConvert.SerializeObject(receipt);
+                if (!await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw, recovered)) return;
+                raw = recovered;
+                continue;
+            }
+
+            var pending = (receipt.AttemptedQueueIds ?? []).Except(receipt.ConfirmedQueueIds ?? []).ToArray();
+            if (pending.Length > 0)
+            {
+                if (receipt.Blocklist)
+                    throw new IOException("An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.");
+                // A queue-only removal has no blocklist side effect. A complete raw
+                // queue read can verify absence, but never retry a still-present row.
+                var snapshot = await queue.Read(ct);
+                if (snapshot.Any(row => row.Id <= 0 || pending.Contains(row.Id))
+                    || !ParkedTargetAllowed(await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, parkedClient, parkedTarget, ct)))
+                    throw new IOException("An earlier queue removal response is uncertain. Verify the Arr queue before retrying.");
+                receipt = receipt with { ConfirmedQueueIds = [.. receipt.ConfirmedQueueIds ?? [], .. pending] };
+                var recovered = JsonConvert.SerializeObject(receipt);
+                if (!await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw, recovered)) return;
+                raw = recovered;
+                continue;
+            }
             if (matches.Length == 0)
             {
                 if (receipt.Blocklist && receipt.QueueIds.Except(receipt.ConfirmedQueueIds ?? []).Any())
                     throw new IOException("The Arr queue cleared before all blocklist actions were confirmed.");
                 break;
             }
-            if (receipt.ConfiguredQueueRejection && (arr.Torrent.RescueBlockedImports || HasUnsettledQueueRejectionImport(liveTorrent!)
-                || matches.Any(row => !IsConfiguredQueueRejection(arr, row)) || !await IsImportInactiveAsync(_config, arr, liveTorrent!, ct)
-                || _qbitManager.GetClient(clientId) is not { } parkingClient
-                || !await ConfirmedImportStillAllowsRemovalAsync(_dbContext, parkingClient, _config, liveTorrent!, ct, _sharedFilters,
-                    _qbitManager, configuredQueueRejection: true, originalCategory: receipt.Source)
-                || !await ReconciledQueueRejectionHistoryStillClearAsync(arr, liveTorrent!, matches.Select(row => row.OutputPath), ct))) return;
+            if (!await ConfiguredRejectionStillValidAsync(liveTorrent, matches) || !_config.IsOperationCurrent()) return;
+
             var rowId = matches[0].Id;
-            if (!_config.IsOperationCurrent()) return;
-            if (receipt.Blocklist)
-            {
-                // Reserve this side effect before sending it so ambiguous responses cannot double-blocklist.
-                receipt = receipt with { AttemptedQueueIds = [.. receipt.AttemptedQueueIds ?? [], rowId] };
-                if (!await StoreParkingAsync(key, receipt, raw, ct)) return;
-                raw = JsonConvert.SerializeObject(receipt);
-            }
+            var beforeAttempt = receipt;
+            receipt = receipt with { AttemptedQueueIds = [.. receipt.AttemptedQueueIds ?? [], rowId] };
+            if (!await StoreParkingAsync(key, receipt, raw, ct)) return;
+            raw = JsonConvert.SerializeObject(receipt);
+            var dispatched = false;
+            ParkingQueueRow[] finalRows;
             try
             {
+                // A durable claim can wait behind a writer. Re-read the exact row,
+                // route and retained payload before admitting the external DELETE.
+                var (freshRows, freshTorrent) = await ReadVerifiedRowsAsync();
+                if (freshTorrent == null || !SameRows(matches, freshRows)
+                    || !await ConfiguredRejectionStillValidAsync(freshTorrent, freshRows)) return;
+                if (receipt.ConfiguredQueueRejection)
+                {
+                    var (latestRows, latestTorrent) = await ReadVerifiedRowsAsync();
+                    if (latestTorrent == null || !SameRows(freshRows, latestRows)
+                        || latestRows.Any(row => !IsConfiguredQueueRejection(arr, row))) return;
+                    freshRows = latestRows;
+                }
+                if (await ReadParkingReceiptAsync(key, ct) != raw) return;
+                var finalTorrent = await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, parkedClient, parkedTarget, ct);
+                if (!ParkedTargetAllowed(finalTorrent)
+                    || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                    || !ReferenceEquals(_qbitManager.GetClient(clientId), parkedClient)) return;
+                ct.ThrowIfCancellationRequested();
+                finalRows = freshRows;
+                dispatched = true;
                 if (!await queue.Remove(rowId, receipt.Blocklist, ct))
                     throw new IOException("Arr did not confirm the queue-only removal.");
             }
-            catch (Exception ex) when (receipt.Blocklist && (ex is MutationNotDispatchedException
-                || ex is ArrApiException
-                {
-                    StatusCode: System.Net.HttpStatusCode.BadRequest
-                    or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden
-                }))
+            catch (Exception ex) when (ex is MutationNotDispatchedException || ex is ArrApiException
             {
-                var released = receipt with { AttemptedQueueIds = receipt.AttemptedQueueIds!.Where(id => id != rowId).ToArray() };
-                await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw, JsonConvert.SerializeObject(released));
+                StatusCode: System.Net.HttpStatusCode.BadRequest
+                    or System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden
+            })
+            {
+                dispatched = false;
                 if (ex is MutationNotDispatchedException) return;
                 throw;
             }
-            if (receipt.Blocklist)
+            finally
             {
-                receipt = receipt with
-                {
-                    ConfirmedQueueIds = ConfirmBlocklistRows(queue, matches, receipt.ConfirmedQueueIds ?? [])
-                };
-                var confirmed = JsonConvert.SerializeObject(receipt);
-                if (!await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw, confirmed)) return;
-                raw = confirmed;
+                if (!dispatched)
+                    await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw, JsonConvert.SerializeObject(beforeAttempt));
             }
-            if ((await queue.Read(ct)).Any(row => HashMatches(row.Hash, hash) && row.Id == rowId))
+
+            receipt = receipt with { ConfirmedQueueIds = ConfirmBlocklistRows(queue, finalRows, receipt.ConfirmedQueueIds ?? []) };
+            var confirmed = JsonConvert.SerializeObject(receipt);
+            if (!await MaintenancePersistence.FinishClaimAsync(_dbContext, key, raw, confirmed)) return;
+            raw = confirmed;
+            if ((await queue.Read(ct)).Any(row => row.Id == rowId))
                 throw new IOException("Arr still reports the queue row after removal.");
         }
 
@@ -478,7 +576,10 @@ public partial class ArrImportService
     private static bool HashMatches(string? left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 
     private static bool SameParkingPayload(TorrentInfo expected, TorrentInfo? current) =>
-        current != null && !current.IsAutomationExcluded() && expected.AddedOn > 0 && current.AddedOn == expected.AddedOn && current.AutoManaged == false
+        current != null && !current.IsAutomationExcluded() && HashMatches(current.Hash, expected.Hash)
+        && HashMatches(current.ClientInstanceId, expected.ClientInstanceId)
+        && (expected.EndpointBinding == null || current.EndpointBinding == expected.EndpointBinding)
+        && expected.AddedOn > 0 && current.AddedOn == expected.AddedOn && current.AutoManaged == false
         && current.State?.ToLowerInvariant() is not (null or "" or "unknown" or "moving" or "checkingup" or "checkingdl" or "checkingresumedata")
         && IsAbsoluteParkingPath(expected.SavePath) && IsAbsoluteParkingPath(expected.ContentPath)
         && string.Equals(expected.SavePath, current.SavePath, StringComparison.Ordinal)
@@ -491,20 +592,25 @@ public partial class ArrImportService
 
     private async Task<TorrentInfo?> ReadParkingTorrentAsync(string clientId, string hash, CancellationToken ct)
     {
-        TorrentInfo? match = null;
-        foreach (var (id, settings) in _config.GetAllTorrentClients())
-        {
-            if (!FailedTorrentRouting.InScope(settings)) continue;
-            var client = _qbitManager.GetClient(id) ?? throw new IOException("A configured qBittorrent client is unavailable.");
-            foreach (var torrent in await client.GetTorrentsAsync(cancellationToken: ct))
-            {
-                if (!HashMatches(torrent.Hash, hash)) continue;
-                if (match != null || !id.Equals(clientId, StringComparison.OrdinalIgnoreCase))
-                    throw new IOException("Torrent identity is ambiguous across clients.");
-                torrent.ClientInstanceId = id;
-                match = torrent;
-            }
-        }
+        if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+            || _config.GetTorrentClient(clientId) is not { } settings || !FailedTorrentRouting.InScope(settings)
+            || _qbitManager.GetClient(clientId) is not { } client
+            || client.Identity is { } identity && !HashMatches(identity.InstanceId, clientId))
+            throw new IOException("The configured download client is unavailable or changed.");
+
+        // Arr's named client route identifies this client independently. Path-only
+        // ambiguity is still checked by ReadOwnedQueueAsync across all clients.
+        var match = await client.GetTorrentAsync(hash, ct);
+        if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+            || !ReferenceEquals(_qbitManager.GetClient(clientId), client))
+            throw new IOException("The configured download client changed during verification.");
+        if (match == null) return null;
+        if (!HashMatches(match.Hash, hash) || match.AddedOn <= 0
+            || client is RegisteredTorrentClient registered && (!QueueReceiptEndpointScope.Known(registered.EndpointBinding)
+                || match.EndpointBinding != registered.EndpointBinding)
+            || match.EndpointBinding != null && (!match.HasObservedCategory || client.Capabilities.Tags && !match.HasObservedTags))
+            throw new IOException("The original torrent or native endpoint evidence could not be verified.");
+        match.ClientInstanceId = clientId;
         return match;
     }
 

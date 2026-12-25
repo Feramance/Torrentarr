@@ -606,6 +606,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
             string? stateBeforeOwnedPause = null;
             try
             {
+                var dispatchPause = Stopped(expected) ? null
+                    : await RegisteredTorrentClient.PrepareRunningCommandAsync(client, hash, false, ct);
                 await RequireProtectionAsync(clientInstanceId, hash, ct, expected, intent: intent, allowUnconfirmedImport: allowUnconfirmedImport, configuredQueueRejection: verifyQueueRejection != null);
                 var current = (await ReadObservedInventoryAsync(clientInstanceId, client, ct))
                     .FirstOrDefault(t => t.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase))
@@ -626,8 +628,8 @@ public sealed class SafeDeletionService : ISafeDeletionService
                 if (!Stopped(current))
                 {
                     var beforePause = current.State;
-                    if (!await ConfigMutationGuard.AdmitAction(() => CurrentClient()
-                        ? client.PauseTorrentsAsync([hash], ct) : Task.FromResult(false), ct))
+                    if (dispatchPause == null || !await ConfigMutationGuard.AdmitAction(() => CurrentClient()
+                        ? dispatchPause() : Task.FromResult(false), ct))
                         throw new IOException("Torrent client rejected pause or the current client changed.");
                     pausedForRecycle = true;
                     for (var attempt = 0; ; attempt++)
@@ -782,10 +784,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
                     var resumed = false;
                     try
                     {
-                        var stopped = observedOwnedPause && (movedPaths.Count == 0 || ownershipVerifiedAfterStaging)
-                            ? await ReadInspectedPayloadAsync(CancellationToken.None) : null;
+                        var dispatchResume = observedOwnedPause && (movedPaths.Count == 0 || ownershipVerifiedAfterStaging)
+                            ? await RegisteredTorrentClient.PrepareRunningCommandAsync(client, hash, true, CancellationToken.None) : null;
+                        var stopped = dispatchResume != null ? await ReadInspectedPayloadAsync(CancellationToken.None) : null;
                         resumed = stopped != null && Stopped(stopped) && await ConfigMutationGuard.AdmitAction(() => CurrentClient()
-                            ? client.ResumeTorrentsAsync([hash], CancellationToken.None) : Task.FromResult(false));
+                            ? dispatchResume!() : Task.FromResult(false));
                         if (!resumed) errors.Add("Content restored; resume was deferred or rejected.");
                     }
                     catch (Exception resumeEx) { errors.Add($"Content restored, but resume failed: {resumeEx.Message}"); }
@@ -1308,8 +1311,11 @@ public sealed class SafeDeletionService : ISafeDeletionService
             yield return Path.Combine(data, name);
         foreach (var path in ApplicationArtifactPaths.Probe(MediaValidationService.ProbeDirectory))
             yield return path;
-        foreach (var path in ApplicationArtifactPaths.Update(Environment.ProcessPath,
-            Environment.GetEnvironmentVariable("TORRENTARR_WORKER_PATH"), data))
+        var entry = System.Reflection.Assembly.GetEntryAssembly();
+        var application = entry?.GetName().Name is "Torrentarr.Host" or "Torrentarr.WebUI";
+        foreach (var path in ApplicationArtifactPaths.Update(application ? Environment.ProcessPath : null,
+            Environment.GetEnvironmentVariable("TORRENTARR_WORKER_PATH"), data,
+            application ? entry!.Location : null, application ? AppContext.BaseDirectory : null))
             yield return path;
         foreach (var definition in config.Settings.SharedFileFilters)
         {

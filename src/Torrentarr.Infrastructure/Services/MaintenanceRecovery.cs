@@ -287,7 +287,8 @@ public static class MaintenanceRecovery
     }
 
     public static async Task<SafeDeletionResult> RequestWithResultAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
-        ITorrentClient client, TorrentInfo torrent, string kind, ErrorRecoveryConfig cfg, CancellationToken ct)
+        ITorrentClient client, TorrentInfo torrent, string kind, ErrorRecoveryConfig cfg, CancellationToken ct,
+        Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null)
     {
         using var operation = config.BeginOperation();
         var key = Key(torrent, kind);
@@ -363,6 +364,21 @@ public static class MaintenanceRecovery
             // authorizes rechecking a replacement or a torrent that now opts out.
             checking = (await client.GetTorrentsAsync(cancellationToken: ct)).Any(t => t.State.Contains("checking", StringComparison.OrdinalIgnoreCase));
             current = checking ? null : await SeedingService.ReadMutationTargetAsync(config, registry, client, torrent, ct, exactRemovalCandidate: true);
+            if (current != null && authorizeProtection != null)
+            {
+                if (!RecheckStillEligible(config, registry, client, current, kind) || current.Tags != torrent.Tags)
+                    return await NotSentAsync("Recheck deferred: the torrent identity or eligibility changed after admission.");
+                // Only callers that already require HnR permission supply this callback, including the processor's explicit category.
+                async Task<bool> ProtectionAndAvailabilityAsync(TorrentInfo candidate, CancellationToken token)
+                {
+                    if (!await authorizeProtection(candidate, token)) return false;
+                    checking = (await client.GetTorrentsAsync(cancellationToken: token)).Any(t => t.State.Contains("checking", StringComparison.OrdinalIgnoreCase));
+                    return !checking;
+                }
+                current = await SeedingService.ReadHnrAuthorizedTargetAsync(config, registry, client, current, ProtectionAndAvailabilityAsync, ct);
+                if (current != null && db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault() != claimed)
+                    return await NotSentAsync("Recheck deferred: this prepared recovery claim is no longer current.");
+            }
             ct.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException)
@@ -376,8 +392,9 @@ public static class MaintenanceRecovery
         }
         if (checking)
             return await NotSentAsync("Another recheck is active on this client; retry after it completes.");
-        if (current == null || !RecheckStillEligible(config, registry, client, current, kind))
-            return await NotSentAsync("Recheck deferred: the torrent identity, configuration or repair eligibility changed after admission.");
+        if (current == null || !RecheckStillEligible(config, registry, client, current, kind)
+            || authorizeProtection != null && current.Tags != torrent.Tags)
+            return await NotSentAsync("Recheck deferred: the torrent identity, configuration, protection or repair eligibility changed after admission.");
 
         using var failureObservation = FailureObservation.Begin();
         bool accepted;
@@ -427,9 +444,9 @@ public static class MaintenanceRecovery
         return Read(db, torrent, "ErrorRecovery").RequestedAt != previousRequest;
     }
 
-    public static Task<bool> RequestExplicitAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
-        ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
-        => RequestAsync(db, config, registry, client, torrent, "ExplicitRecheck", new ErrorRecoveryConfig(), ct);
+    public static async Task<bool> RequestExplicitAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry,
+        ITorrentClient client, TorrentInfo torrent, CancellationToken ct, Func<TorrentInfo, CancellationToken, Task<bool>>? authorizeProtection = null)
+        => (await RequestWithResultAsync(db, config, registry, client, torrent, "ExplicitRecheck", new ErrorRecoveryConfig(), ct, authorizeProtection)).Success;
 
     public static void ObserveExplicitExits(TorrentarrDbContext db, string client, IReadOnlyList<TorrentInfo> torrents, string recheckCategory, ITorrentClient? connection = null)
     {

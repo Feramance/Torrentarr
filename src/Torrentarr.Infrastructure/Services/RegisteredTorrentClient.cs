@@ -84,10 +84,34 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
         });
     public Task<bool> AddTorrentAsync(string url, string? category = null, string? savePath = null, CancellationToken ct = default) => UseAsync(() => client.AddTorrentAsync(url, category, savePath, ct));
     public Task<bool> DeleteTorrentsAsync(List<string> hashes, bool deleteFiles = false, CancellationToken ct = default) => UseAsync(() => client.DeleteTorrentsAsync(hashes, deleteFiles, ct));
-    public Task<bool> PauseTorrentsAsync(List<string> hashes, CancellationToken ct = default) => UseAsync(() => client.PauseTorrentsAsync(hashes, ct));
-    public Task<bool> ResumeTorrentsAsync(List<string> hashes, CancellationToken ct = default) => UseAsync(() => client.ResumeTorrentsAsync(hashes, ct));
-    public Task<bool> PauseTorrentAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.PauseTorrentAsync(hash, ct));
-    public Task<bool> ResumeTorrentAsync(string hash, CancellationToken ct = default) => UseAsync(() => client.ResumeTorrentAsync(hash, ct));
+    public async Task<bool> PauseTorrentsAsync(List<string> hashes, CancellationToken ct = default)
+        => await (await PrepareRegisteredRunningAsync(hashes, false, ct))();
+    public async Task<bool> ResumeTorrentsAsync(List<string> hashes, CancellationToken ct = default)
+        => await (await PrepareRegisteredRunningAsync(hashes, true, ct))();
+    public async Task<bool> PauseTorrentAsync(string hash, CancellationToken ct = default)
+        => await (await PrepareRegisteredRunningAsync([hash], false, ct, single: true))();
+    public async Task<bool> ResumeTorrentAsync(string hash, CancellationToken ct = default)
+        => await (await PrepareRegisteredRunningAsync([hash], true, ct, single: true))();
+
+    internal static Task<Func<Task<bool>>> PrepareRunningCommandAsync(ITorrentClient client, string hash, bool run,
+        CancellationToken ct, bool single = false)
+        => client is RegisteredTorrentClient registered ? registered.PrepareRegisteredRunningAsync([hash], run, ct, single)
+            : PrepareTransportRunningAsync(client, [hash], run, ct, single);
+
+    private async Task<Func<Task<bool>>> PrepareRegisteredRunningAsync(List<string> hashes, bool run, CancellationToken ct, bool single = false)
+    {
+        var dispatch = await UseAsync(() => PrepareTransportRunningAsync(client, hashes, run, ct, single));
+        // The route probe does not admit a mutation; a retired reference must refuse at actual dispatch.
+        return () => UseAsync(dispatch);
+    }
+
+    private static Task<Func<Task<bool>>> PrepareTransportRunningAsync(ITorrentClient client, List<string> hashes, bool run,
+        CancellationToken ct, bool single)
+        => client is QBittorrentClient qbit ? qbit.PrepareRunningMutationAsync(hashes, run, ct)
+            : Task.FromResult<Func<Task<bool>>>(() => run
+                ? single ? client.ResumeTorrentAsync(hashes[0], ct) : client.ResumeTorrentsAsync(hashes, ct)
+                : single ? client.PauseTorrentAsync(hashes[0], ct) : client.PauseTorrentsAsync(hashes, ct));
+
     public Task<bool> SetCategoryAsync(List<string> hashes, string category, CancellationToken ct = default) => UseAsync(() => client.SetCategoryAsync(hashes, category, ct));
     public Task<Dictionary<string, TorrentClientCategory>> GetCategoriesAsync(CancellationToken ct = default) => UseAsync(() => client.GetCategoriesAsync(ct));
     public Task<bool> AddTagsAsync(List<string> hashes, List<string> tags, CancellationToken ct = default)

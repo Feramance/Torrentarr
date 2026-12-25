@@ -61,6 +61,8 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     private bool _emptyMovieCatalog;
     private int _movieCatalogStatus = 200;
     private int _queueReads;
+    private Action? _onQueueRead;
+    private bool _retainOtherQueueRowsOnDelete;
     private int _previewReads;
     private string? _caseSensitivePreviewId;
     private bool _refreshNormalizesDownloadId;
@@ -1403,6 +1405,151 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     }
 
     [Theory]
+    [InlineData("named-duplicate", true)]
+    [InlineData("named-offline", true)]
+    [InlineData("unnamed-duplicate", false)]
+    [InlineData("unnamed-offline", false)]
+    [InlineData("unverified-name", false)]
+    public async Task ParkingUsesVerifiedClientRouteInsteadOfGlobalHashUniqueness(string scenario, bool allowed)
+    {
+        EnableParking();
+        _config.TorrentClients["second"] = new() { Host = "second" };
+        var otherTorrent = new TorrentInfo
+        {
+            Hash = _torrent.Hash,
+            ClientInstanceId = "second",
+            Category = "movies",
+            AddedOn = 2,
+            SavePath = _torrent.SavePath,
+            ContentPath = _torrent.ContentPath
+        };
+        var other = new Mock<ITorrentClient>();
+        other.Setup(c => c.GetTorrentAsync(otherTorrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(otherTorrent);
+        other.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([otherTorrent]);
+        if (!scenario.EndsWith("offline", StringComparison.Ordinal))
+            _registry.Setup(r => r.GetClient("second")).Returns(other.Object);
+
+        if (scenario.StartsWith("named", StringComparison.Ordinal) || scenario == "unverified-name")
+        {
+            JObject Route(string label, string host, int id) => new()
+            {
+                ["id"] = id,
+                ["name"] = label,
+                ["implementation"] = "QBittorrent",
+                ["fields"] = new JArray(new JObject { ["name"] = "host", ["value"] = host },
+                    new JObject { ["name"] = "port", ["value"] = 8080 }, new JObject { ["name"] = "useSsl", ["value"] = false })
+            };
+            _downloadClients = [Route("First", "fixture", 10), Route("Second", "second", 11)];
+            _queue[0]!["downloadClient"] = scenario == "unverified-name" ? "Unknown" : "First";
+            var sibling = _queue[0]!.DeepClone();
+            sibling["id"] = 8;
+            sibling["downloadClient"] = "Second";
+            _queue.Add(sibling);
+            _retainOtherQueueRowsOnDelete = true;
+        }
+
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: false);
+
+        _torrent.Category.Should().Be(allowed ? "parked" : "movies");
+        _client.Verify(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "parked", It.IsAny<CancellationToken>()),
+            allowed ? Times.Once() : Times.Never());
+        _queueDeletes.Should().HaveCount(allowed ? 1 : 0);
+        other.Verify(c => c.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never());
+        if (allowed)
+        {
+            other.Verify(c => c.GetTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never());
+            _queue.Select(row => row.Value<int>("id")).Should().Equal(8);
+        }
+        otherTorrent.Category.Should().Be("movies");
+        File.ReadAllText(Path.Combine(_directory, "Movie", "video.mkv")).Should().Be("data");
+    }
+
+    [Theory]
+    [InlineData(true, "row")]
+    [InlineData(false, "row")]
+    [InlineData(true, "readd")]
+    [InlineData(false, "category")]
+    [InlineData(true, "route")]
+    [InlineData(true, "unchanged")]
+    [InlineData(false, "unchanged")]
+    public async Task ParkingRechecksQueueAndNativeIdentityAfterDurableDeleteClaim(bool blocklist, string scenario)
+    {
+        EnableParking();
+        var key = FailedTorrentReceipt.Key(_torrent);
+        var interleaved = false;
+        _onQueueRead = () =>
+        {
+            if (interleaved || _queue.Count == 0) return;
+            using var observer = OpenDb();
+            var raw = observer.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
+            if (raw == null || FailedTorrentReceipt.Parse(raw).AttemptedQueueIds?.Contains(7) != true) return;
+            interleaved = true;
+            if (scenario == "row") _queue[0]!["movieId"] = 99;
+            if (scenario == "readd") _torrent.AddedOn++;
+            if (scenario == "category") _torrent.Category = "another";
+            if (scenario == "route") _queue[0]!["downloadClient"] = "Unverified changed route";
+        };
+
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist, replace: false);
+
+        var allowed = scenario == "unchanged";
+        _queueDeletes.Should().HaveCount(allowed ? 1 : 0);
+        interleaved.Should().BeTrue();
+        var receipt = FailedTorrentReceipt.Parse((await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data);
+        receipt.Stage.Should().Be(allowed ? "done" : "queue");
+        (receipt.AttemptedQueueIds ?? []).Should().HaveCount(allowed ? 1 : 0);
+        (receipt.ConfirmedQueueIds ?? []).Should().HaveCount(allowed ? 1 : 0);
+        File.ReadAllText(Path.Combine(_directory, "Movie", "video.mkv")).Should().Be("data");
+    }
+
+    [Fact]
+    public async Task ParkingQueueOnlyUnknownDeleteNeverReplaysAndCanConfirmAbsentRow()
+    {
+        EnableParking();
+        _queueDeleteStatus = 500;
+        var key = FailedTorrentReceipt.Key(_torrent);
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: false, replace: false);
+        _queueDeleteStatus = 200;
+        await Service().ReconcileFailedTorrentMovesAsync("movies");
+        _queueDeletes.Should().ContainSingle();
+        var pending = FailedTorrentReceipt.Parse((await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data);
+        pending.Stage.Should().Be("queue");
+        pending.AttemptedQueueIds.Should().Equal(7);
+        (pending.ConfirmedQueueIds ?? []).Should().BeEmpty();
+
+        _queue = [];
+        await Service().ReconcileFailedTorrentMovesAsync("movies");
+        _queueDeletes.Should().ContainSingle();
+        var confirmed = FailedTorrentReceipt.Parse((await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data);
+        confirmed.Stage.Should().Be("done");
+        confirmed.ConfirmedQueueIds.Should().Equal(7);
+        File.ReadAllText(Path.Combine(_directory, "Movie", "video.mkv")).Should().Be("data");
+    }
+
+    [Fact]
+    public async Task ParkingLegacyQueueOnlyReceiptWithoutDispatchEvidenceDoesNotReplay()
+    {
+        EnableParking();
+        _queueDeleteStatus = 403;
+        var key = FailedTorrentReceipt.Key(_torrent);
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: false, replace: false);
+        var saved = FailedTorrentReceipt.Parse((await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data);
+        MaintenancePersistence.Write(_db, key, saved with { AttemptedQueueIds = null });
+        _queueDeleteStatus = 200;
+
+        await Service().ReconcileFailedTorrentMovesAsync("movies");
+        _queueDeletes.Should().ContainSingle();
+        _queue = [];
+        await Service().ReconcileFailedTorrentMovesAsync("movies");
+
+        _queueDeletes.Should().ContainSingle();
+        var confirmed = FailedTorrentReceipt.Parse((await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data);
+        confirmed.Stage.Should().Be("done");
+        confirmed.ConfirmedQueueIds.Should().Equal(7);
+        File.ReadAllText(Path.Combine(_directory, "Movie", "video.mkv")).Should().Be("data");
+    }
+
+    [Theory]
     [InlineData(false, 1, 1)]
     [InlineData(true, 0, 0)]
     public async Task ParkingSonarrBlocklistsOneDownloadWithMultipleEpisodeRows(bool otherPath, int deletes, int retries)
@@ -1547,6 +1694,7 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                     case "/api/v3/remotepathmapping" when _pathMappings != null:
                         Interlocked.Increment(ref _mappingReads); response = _pathMappings.DeepClone(); break;
                     case "/api/v3/queue":
+                        _onQueueRead?.Invoke();
                         if (Interlocked.Increment(ref _queueReads) == 2 && _refreshNormalizesDownloadId)
                         {
                             _caseSensitivePreviewId = _torrent.Hash;
@@ -1558,7 +1706,11 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                         _queueDeletes.Enqueue((context.Request.QueryString["removeFromClient"],
                             context.Request.QueryString["blocklist"], context.Request.QueryString["skipRedownload"]));
                         context.Response.StatusCode = _queueDeleteStatus;
-                        if (_queueDeleteStatus == 200) _queue = [];
+                        if (_queueDeleteStatus == 200)
+                        {
+                            if (_retainOtherQueueRowsOnDelete) _queue = new JArray(_queue.Where(row => row.Value<int>("id") != 7).Select(row => row.DeepClone()));
+                            else _queue = [];
+                        }
                         response = new JObject();
                         break;
                     case "/api/v3/movie":

@@ -356,6 +356,39 @@ public class SeedingService : ISeedingService
         return current;
     }
 
+    internal static async Task<TorrentInfo?> ReadHnrAuthorizedTargetAsync(TorrentarrConfig config, ITorrentClientRegistry registry,
+        ITorrentClient client, TorrentInfo current, Func<TorrentInfo, CancellationToken, Task<bool>> authorizeProtection, CancellationToken ct)
+    {
+        var ratio = current.Ratio;
+        var seedTime = current.SeedingTime;
+        if (!await authorizeProtection(current, ct)) return null;
+        ratio = Math.Max(ratio, current.Ratio);
+        seedTime = Math.Max(seedTime, current.SeedingTime);
+        if (!double.IsFinite(ratio) || ratio < 0 || seedTime < 0) return null;
+        var latest = await ReadMutationTargetAsync(config, registry, client, current, ct, exactRemovalCandidate: true);
+        if (latest == null) return null;
+        if (latest.SeedingTime < 0)
+        {
+            await TrackerObservation.RefreshPropertiesAsync(client, latest, ct, readSeedingTime: true);
+            if (latest.SeedingTime < seedTime) return null;
+            var final = await ReadMutationTargetAsync(config, registry, client, current, ct, exactRemovalCandidate: true);
+            if (final == null) return null;
+            // The older client omitted list seeding time; this exact-incarnation native properties read supplies it.
+            if (final.SeedingTime < 0) final.SeedingTime = latest.SeedingTime;
+            latest = final;
+        }
+        if (!double.IsFinite(latest.Ratio) || latest.Ratio < ratio || latest.SeedingTime < seedTime
+            || latest.CompletionOn != current.CompletionOn || latest.ObservedAmountLeft != current.ObservedAmountLeft
+            || latest.ObservedDownloaded != current.ObservedDownloaded
+            || current.ObservedUploaded.HasValue && (!latest.ObservedUploaded.HasValue || latest.ObservedUploaded < current.ObservedUploaded)
+            || latest.Tags != current.Tags || latest.AutoManaged != current.AutoManaged
+            || latest.Tracker != current.Tracker || latest.SuperSeeding != current.SuperSeeding
+            || current.HasObservedSuperSeeding && !latest.HasObservedSuperSeeding
+            || current.ReportedHasMetadata.HasValue && latest.ReportedHasMetadata != current.ReportedHasMetadata
+            || latest.IsPrivate.HasValue && latest.IsPrivate != current.IsPrivate) return null;
+        return latest;
+    }
+
     private async Task<List<TorrentTracker>> ReadTrackerEvidenceAsync(ITorrentClient client, TorrentInfo torrent,
         CancellationToken ct, bool readPrivacy = false)
     {

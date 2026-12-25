@@ -98,10 +98,13 @@ public partial class TorrentProcessor : ITorrentProcessor
             return false;
         }
         current.ClientInstanceId = torrent.ClientInstanceId;
-        if (!SeedingService.SameRemovalCandidate(torrent, current) || current.SuperSeeding
-            || current.State.Equals("forcedUP", StringComparison.OrdinalIgnoreCase)) return false;
-        return _seedingService != null && await _seedingService.HnrAllowsDeleteAsync(current, "routine pause", ct);
+        if (!SeedingService.SameRemovalCandidate(torrent, current)) return false;
+        return await HnrAllowsRoutineInterruptionAsync(current, ct);
     }
+
+    private async Task<bool> HnrAllowsRoutineInterruptionAsync(TorrentInfo current, CancellationToken ct)
+        => !current.SuperSeeding && !current.State.Equals("forcedUP", StringComparison.OrdinalIgnoreCase)
+            && _seedingService != null && await _seedingService.HnrAllowsDeleteAsync(current, "routine pause", ct);
 
     private bool CanResumeAutomatically(TorrentInfo torrent) =>
         _config.GetTorrentClient(torrent.ClientInstanceId) is { Disabled: false, AutoResume: true } settings
@@ -148,14 +151,17 @@ public partial class TorrentProcessor : ITorrentProcessor
     }
 
     private async Task<bool> SetRoutineRunningAsync(ITorrentClient client, TorrentInfo torrent, bool run,
-        long observedAt, string action, CancellationToken ct)
+        long observedAt, string action, CancellationToken ct, Func<CancellationToken, Task<bool>>? prepareEligibility = null,
+        Func<TorrentInfo, bool>? authorizeEligibility = null)
     {
         if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
             || run && !CanResumeAutomatically(torrent)) return false;
         return LogActionResult(torrent, action, await TorrentStateCommands.SetRunningAsync(
             _dbContext, _config, _qbitManager, client, torrent, run, observedAt, ct, ownRoutinePause: true,
-            authorizeCurrent: run ? CanResumeAutomatically : current => !current.SuperSeeding
-                && !current.State.Equals("forcedUP", StringComparison.OrdinalIgnoreCase)));
+            authorizeCurrent: run ? current => CanResumeAutomatically(current) && (authorizeEligibility == null || authorizeEligibility(current))
+                : current => !current.SuperSeeding && !current.State.Equals("forcedUP", StringComparison.OrdinalIgnoreCase),
+            authorizeProtection: run ? null : HnrAllowsRoutineInterruptionAsync,
+            prepareEligibility: prepareEligibility));
     }
 
     private async Task<bool> HandleProtectedPauseAsync(ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
@@ -1222,7 +1228,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             _logger.LogInformation("Re-checking manually set torrent: [{Name}] | Hash[{Hash}]", torrent.Name, torrent.Hash);
             if (client.Capabilities.Recheck && await MayPauseAsync(client, torrent, ct))
-                LogActionResult(torrent, "recheck", await MaintenanceRecovery.RequestExplicitAsync(_dbContext, _config, _qbitManager, client, torrent, ct));
+                LogActionResult(torrent, "recheck", await MaintenanceRecovery.RequestExplicitAsync(_dbContext, _config, _qbitManager, client, torrent, ct,
+                    HnrAllowsRoutineInterruptionAsync));
         }
         // Branch 5: Missing files → delete from client, no blacklist (qBitrr line 6116-6118)
         else if (IsMissingFilesTorrent(torrent, state))

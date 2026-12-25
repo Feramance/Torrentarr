@@ -25,15 +25,44 @@ internal static class ApplicationArtifactPaths
             yield return path;
     }
 
-    internal static IEnumerable<string> Update(string? host, string? configuredWorker, string dataDirectory)
+    internal static IEnumerable<string> Update(string? host, string? configuredWorker, string dataDirectory,
+        string? entryAssemblyPath = null, string? baseDirectory = null)
     {
         var result = Path.Combine(dataDirectory, "update-result.json");
         foreach (var path in Generated(dataDirectory, Path.GetFileName(result) + ".new-"))
             yield return path;
         foreach (var path in Generated(dataDirectory, Path.GetFileName(result) + ".", ".tmp"))
             yield return path;
-        if (string.IsNullOrEmpty(host)) yield break;
-        host = Path.GetFullPath(host);
+        if (!string.IsNullOrWhiteSpace(entryAssemblyPath))
+            foreach (var path in ManagedAssemblyArtifacts(entryAssemblyPath)) yield return path;
+        if (!string.IsNullOrEmpty(host) && !IsDotnet(host))
+        {
+            host = Path.GetFullPath(host);
+            if (ExistingArtifact(host) is { } activeHost && !IsDotnet(activeHost)) yield return activeHost;
+        }
+        else host = null;
+        var workerDirectory = baseDirectory ?? (host != null ? Path.GetDirectoryName(host) : Path.GetDirectoryName(entryAssemblyPath));
+        if (workerDirectory != null)
+        {
+            var launch = WorkerProcessSupervisor.ResolveWorkerLaunch(configuredWorker, workerDirectory);
+            if (launch.Dll != null)
+                foreach (var path in ManagedAssemblyArtifacts(launch.Dll)) yield return path;
+            else if (!IsDotnet(launch.Executable))
+            {
+                foreach (var executable in ExecutableCandidates(launch.Executable))
+                {
+                    if (ExistingArtifact(executable) is not { } activeWorker || IsDotnet(activeWorker)) continue;
+                    yield return activeWorker;
+                    if (Path.GetExtension(executable).Equals(".dll", StringComparison.OrdinalIgnoreCase))
+                        foreach (var path in ManagedAssemblyArtifacts(executable)) yield return path;
+                    else
+                        foreach (var location in new[] { executable, activeWorker }.Distinct(StringComparer.Ordinal))
+                            foreach (var path in ManagedAssemblyArtifacts(Path.Combine(Path.GetDirectoryName(location)!, "Torrentarr.Workers.dll")))
+                                yield return path;
+                }
+            }
+        }
+        if (host == null) yield break;
         var directory = Path.GetDirectoryName(host)!;
         var platform = OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "osx" : "linux";
         var arch = RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "arm64" : "x64";
@@ -47,7 +76,7 @@ internal static class ApplicationArtifactPaths
         if (Exists(pending)) yield return pending;
         foreach (var target in new[] { host, worker })
         {
-            if (hasUpdateState && Exists(target)) yield return target;
+            if (hasUpdateState && ExistingArtifact(target) is { } updateTarget) yield return updateTarget;
             foreach (var prefix in new[] { ".new-", ".bak-" })
                 foreach (var path in Generated(Path.GetDirectoryName(target)!, Path.GetFileName(target) + prefix))
                     yield return path;
@@ -60,6 +89,104 @@ internal static class ApplicationArtifactPaths
             yield return journal.Worker + ".new-" + journal.Suffix;
             yield return journal.Worker + ".bak-" + journal.Suffix;
         }
+    }
+
+    private static bool IsDotnet(string executable)
+        => Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase);
+
+    private static IEnumerable<string> ExecutableCandidates(string executable)
+    {
+        yield return Path.GetFullPath(executable);
+        if (!string.IsNullOrEmpty(Path.GetDirectoryName(executable))) yield break;
+        // A bare worker command may be resolved through PATH by Process.Start.
+        foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = Path.GetFullPath(Path.Combine(directory, executable));
+            yield return candidate;
+            if (OperatingSystem.IsWindows() && !Path.HasExtension(executable)) yield return candidate + ".exe";
+        }
+    }
+
+    private static IEnumerable<string> ManagedAssemblyArtifacts(string assemblyPath)
+    {
+        assemblyPath = Path.GetFullPath(assemblyPath);
+        if (ExistingArtifact(assemblyPath) is not { } assembly) yield break;
+        yield return assembly;
+        foreach (var location in new[] { assemblyPath, assembly }.Distinct(StringComparer.Ordinal))
+        {
+            if (ExistingArtifact(Path.ChangeExtension(location, ".runtimeconfig.json")) is { } runtimeConfig) yield return runtimeConfig;
+            if (ExistingArtifact(Path.ChangeExtension(location, ".deps.json")) is not { } manifest) continue;
+            yield return manifest;
+            foreach (var dependency in DependencyArtifacts(manifest, Path.GetDirectoryName(location)!))
+                yield return dependency;
+        }
+    }
+
+    private static IReadOnlyCollection<string> DependencyArtifacts(string manifest, string directory)
+    {
+        try
+        {
+            var identity = RecycleFileIdentity.ReadIndependentFile(manifest)
+                ?? throw new IOException("Application dependency evidence is not on a verifiable local filesystem.");
+            var lastWrite = File.GetLastWriteTimeUtc(manifest);
+            using var stream = new FileStream(manifest, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (stream.Length is <= 0 or > 4 * 1024 * 1024) throw new IOException("Application dependency evidence exceeds its inspection limit.");
+            var bytes = new byte[(int)stream.Length];
+            stream.ReadExactly(bytes);
+            if (stream.ReadByte() != -1) throw new IOException("Application dependency evidence changed during inspection.");
+            using var json = JsonDocument.Parse(bytes, new JsonDocumentOptions { AllowDuplicateProperties = false });
+            var root = json.RootElement;
+            var targetName = root.GetProperty("runtimeTarget").GetProperty("name").GetString();
+            if (string.IsNullOrWhiteSpace(targetName)) throw new IOException("Application dependency evidence has no active runtime target.");
+            var target = root.GetProperty("targets").GetProperty(targetName);
+            var candidates = new HashSet<string>(StringComparer.Ordinal);
+            var inspected = 0;
+            foreach (var library in target.EnumerateObject())
+                foreach (var kind in new[] { "runtime", "native", "resources", "runtimeTargets" })
+                {
+                    if (!library.Value.TryGetProperty(kind, out var assets)) continue;
+                    foreach (var asset in assets.EnumerateObject())
+                    {
+                        if (++inspected > 4096) throw new IOException("Application dependency inspection reached its limit.");
+                        var parts = AssetPathParts(asset.Name);
+                        if (parts[^1] == "_._") continue;
+                        // SDK builds/publishes retain native runtime paths, but flatten managed assets.
+                        candidates.Add(Path.Combine(directory, Path.Combine(parts)));
+                        candidates.Add(Path.Combine(directory, parts[^1]));
+                        if (asset.Value.TryGetProperty("locale", out var locale))
+                        {
+                            var culture = AssetPathParts(locale.GetString() ?? "");
+                            if (culture.Length != 1) throw new IOException("Invalid application dependency resource locale.");
+                            candidates.Add(Path.Combine(directory, culture[0], parts[^1]));
+                        }
+                    }
+                }
+            if (RecycleFileIdentity.ReadIndependentFile(manifest) != identity || File.GetLastWriteTimeUtc(manifest) != lastWrite)
+                throw new IOException("Application dependency evidence changed during inspection.");
+            return candidates.Select(ExistingArtifact).OfType<string>().ToArray();
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or ArgumentException)
+        { throw new IOException("Application dependency evidence could not be verified.", ex); }
+    }
+
+    private static string[] AssetPathParts(string path)
+    {
+        var parts = path.Split('/');
+        if (parts.Any(part => string.IsNullOrWhiteSpace(part) || part is "." or ".."
+            || part.EndsWith('.') || part.EndsWith(' ') || part.IndexOfAny(['\\', ':']) >= 0
+            || part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
+            throw new IOException("Invalid application dependency asset path.");
+        return parts;
+    }
+
+    private static string? ExistingArtifact(string path)
+    {
+        if (!Exists(path)) return null;
+        FileSystemInfo file = new FileInfo(path);
+        if (file.Attributes.HasFlag(FileAttributes.ReparsePoint))
+            file = file.ResolveLinkTarget(returnFinalTarget: true)
+                ?? throw new IOException("An active application executable link could not be resolved.");
+        return file.Attributes.HasFlag(FileAttributes.Directory) ? null : file.FullName;
     }
 
     private static (string Worker, string Suffix)? ReadPending(string path)

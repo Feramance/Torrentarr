@@ -1800,6 +1800,179 @@ public sealed class MaintenanceSafetyTests : IDisposable
         foreach (var path in independent) ownership.CanRemove(path, directory: false).Should().BeTrue();
     }
 
+    [Theory]
+    [InlineData("configured")]
+    [InlineData("release")]
+    [InlineData("apphost")]
+    [InlineData("dll")]
+    public void PhysicalOrphanInstallationArtifacts_ReserveActiveInstallationWithoutUpdateState(string layout)
+    {
+        var install = Directory.CreateDirectory(Path.Combine(_root, "active-installation")).FullName;
+        var host = Path.Combine(install, "host-fixture");
+        var apphost = Path.Combine(install, OperatingSystem.IsWindows() ? "Torrentarr.Workers.exe" : "Torrentarr.Workers");
+        var dll = Path.Combine(install, "Torrentarr.Workers.dll");
+        var release = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture switch
+        {
+            System.Runtime.InteropServices.Architecture.Arm64 when OperatingSystem.IsLinux() => "linux-arm64",
+            System.Runtime.InteropServices.Architecture.Arm64 => "osx-arm64",
+            _ when OperatingSystem.IsWindows() => "windows-x64.exe",
+            _ when OperatingSystem.IsMacOS() => "osx-x64",
+            _ => "linux-x64"
+        };
+        var worker = layout switch
+        {
+            "configured" => Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "configured")).FullName, "custom-worker"),
+            "release" => Path.Combine(install, $"torrentarr-workers-{release}"),
+            "apphost" => apphost,
+            _ => dll
+        };
+        var independent = Path.Combine(install, "not-an-install-artifact.bin");
+        foreach (var path in new[] { host, worker, independent }) File.WriteAllText(path, "fixture");
+        if (layout == "apphost") File.WriteAllText(dll, "fixture");
+        var reserved = ApplicationArtifactPaths.Update(host, layout == "configured" ? worker : null, _root).ToArray();
+        reserved.Should().Contain(new[] { host, worker });
+        if (layout == "apphost") reserved.Should().Contain(dll);
+        var ownership = new OrphanOwnershipIndex(new TorrentInventory(), CancellationToken.None, reserved);
+        ownership.IsComplete.Should().BeTrue();
+        ownership.CanRemove(host, directory: false).Should().BeFalse();
+        ownership.CanRemove(worker, directory: false).Should().BeFalse();
+        ownership.CanRemove(independent, directory: false).Should().BeTrue();
+    }
+
+    [Fact]
+    public void PhysicalOrphanInstallationArtifacts_ReserveSourceWorkerWithoutBlanketDirectories()
+    {
+        var hostDirectory = Directory.CreateDirectory(Path.Combine(_root, "src", "Torrentarr.Host", "bin", "Release", "net10.0")).FullName;
+        var workerDirectory = Directory.CreateDirectory(Path.Combine(_root, "src", "Torrentarr.Workers", "bin", "Release", "net10.0")).FullName;
+        var host = Path.Combine(hostDirectory, "host-fixture");
+        var worker = Path.Combine(workerDirectory, "Torrentarr.Workers.dll");
+        var unrelated = Path.Combine(workerDirectory, "unrelated.bin");
+        var apphost = Path.Combine(hostDirectory, OperatingSystem.IsWindows() ? "Torrentarr.Workers.exe" : "Torrentarr.Workers");
+        foreach (var path in new[] { host, worker, unrelated, apphost, Path.Combine(hostDirectory, "Torrentarr.Workers.runtimeconfig.json") })
+            File.WriteAllText(path, "fixture");
+
+        var reserved = ApplicationArtifactPaths.Update(host, null, _root).ToArray();
+        reserved.Should().Contain(new[] { host, worker });
+        var ownership = new OrphanOwnershipIndex(new TorrentInventory(), CancellationToken.None, reserved);
+        ownership.IsComplete.Should().BeTrue();
+        ownership.CanRemove(worker, directory: false).Should().BeFalse();
+        ownership.CanRemove(unrelated, directory: false).Should().BeTrue();
+
+        var invalidWorker = ApplicationArtifactPaths.Update(host, workerDirectory, _root).ToArray();
+        invalidWorker.Should().NotContain(workerDirectory);
+    }
+
+    [Fact]
+    public void PhysicalOrphanInstallationArtifacts_ReserveManagedApplicationWithoutSystemRuntime()
+    {
+        var install = Directory.CreateDirectory(Path.Combine(_root, "managed-installation")).FullName;
+        var runtime = Path.Combine(Directory.CreateDirectory(Path.Combine(_root, "runtime")).FullName,
+            OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet");
+        var entry = Path.Combine(install, "Torrentarr.Host.dll");
+        var worker = Path.Combine(install, "Torrentarr.Workers.dll");
+        var protectedPaths = new[] { entry, worker, Path.ChangeExtension(entry, ".deps.json"),
+            Path.ChangeExtension(entry, ".runtimeconfig.json"), Path.ChangeExtension(worker, ".deps.json"),
+            Path.ChangeExtension(worker, ".runtimeconfig.json") };
+        var unrelated = Path.Combine(install, "unrelated.bin");
+        foreach (var path in protectedPaths.Concat(new[] { runtime, unrelated })) File.WriteAllText(path, "fixture");
+        foreach (var assembly in new[] { entry, worker })
+            File.WriteAllText(Path.ChangeExtension(assembly, ".deps.json"),
+                """{"runtimeTarget":{"name":"target"},"targets":{"target":{}}}""");
+
+        var reserved = ApplicationArtifactPaths.Update(runtime, null, _root, entry, install).ToArray();
+        reserved.Should().Contain(protectedPaths);
+        reserved.Should().NotContain(runtime);
+        var ownership = new OrphanOwnershipIndex(new TorrentInventory(), CancellationToken.None, reserved);
+        ownership.IsComplete.Should().BeTrue();
+        foreach (var path in protectedPaths) ownership.CanRemove(path, directory: false).Should().BeFalse();
+        ownership.CanRemove(runtime, directory: false).Should().BeTrue();
+        ownership.CanRemove(unrelated, directory: false).Should().BeTrue();
+    }
+
+    [Fact]
+    public void PhysicalOrphanInstallationArtifacts_ReserveDependencyManifestAssetsWithoutSiblingFiles()
+    {
+        var install = Directory.CreateDirectory(Path.Combine(_root, "managed-dependencies")).FullName;
+        var entry = Path.Combine(install, "Torrentarr.Host.dll");
+        var worker = Path.Combine(install, "Torrentarr.Workers.dll");
+        var hostManifest = Path.ChangeExtension(entry, ".deps.json");
+        var workerManifest = Path.ChangeExtension(worker, ".deps.json");
+        var dependency = Path.Combine(install, "Torrentarr.Infrastructure.dll");
+        var workerDependency = Path.Combine(install, "WorkerDependency.dll");
+        var native = Path.Combine(install, "runtimes", "linux-x64", "native", "fixture.so");
+        var flattenedNative = Path.Combine(install, "flattened.so");
+        var resource = Path.Combine(install, "fr", "Fixture.resources.dll");
+        var unrelated = Path.Combine(install, "unrelated.dll");
+        foreach (var path in new[] { entry, worker, dependency, workerDependency, native, flattenedNative, resource, unrelated })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, "fixture");
+        }
+        File.WriteAllText(hostManifest, """
+            {"runtimeTarget":{"name":".NETCoreApp,Version=v10.0"},"targets":{".NETCoreApp,Version=v10.0":{
+              "Host/1":{"runtime":{"Torrentarr.Host.dll":{},"lib/net10.0/Torrentarr.Infrastructure.dll":{}},
+                "runtimeTargets":{"runtimes/linux-x64/native/fixture.so":{"rid":"linux-x64","assetType":"native"},
+                    "runtimes/linux-x64/native/flattened.so":{"rid":"linux-x64","assetType":"native"}},
+                "resources":{"lib/net10.0/fr/Fixture.resources.dll":{"locale":"fr"}}}
+            }}}
+            """);
+        File.WriteAllText(workerManifest, """
+            {"runtimeTarget":{"name":".NETCoreApp,Version=v10.0"},"targets":{".NETCoreApp,Version=v10.0":{
+              "Worker/1":{"runtime":{"Torrentarr.Workers.dll":{},"lib/net10.0/WorkerDependency.dll":{}}}
+            }}}
+            """);
+
+        var reserved = ApplicationArtifactPaths.Update(entry, null, _root, entry, install).ToArray();
+        var protectedPaths = new[] { entry, worker, hostManifest, workerManifest, dependency, workerDependency, native, flattenedNative, resource };
+        reserved.Should().Contain(protectedPaths);
+        var ownership = new OrphanOwnershipIndex(new TorrentInventory(), CancellationToken.None, reserved);
+        ownership.IsComplete.Should().BeTrue();
+        foreach (var path in protectedPaths) ownership.CanRemove(path, directory: false).Should().BeFalse();
+        ownership.CanRemove(unrelated, directory: false).Should().BeTrue();
+    }
+
+    [Theory]
+    [InlineData("{\"runtimeTarget\":{\"name\":\"target\"},\"targets\":{}}")]
+    [InlineData("{\"runtimeTarget\":{\"name\":\"target\"},\"targets\":{\"target\":{\"App/1\":{\"runtime\":{\"../outside.dll\":{}}}}}}")]
+    [InlineData("{\"runtimeTarget\":{\"name\":\"target\"},\"targets\":{\"target\":{},\"target\":{}}}")]
+    public void PhysicalOrphanInstallationArtifacts_InvalidDependencyManifestCannotAuthorizeCleanup(string manifest)
+    {
+        var entry = Path.Combine(_root, "Torrentarr.Host.dll");
+        File.WriteAllText(entry, "fixture");
+        File.WriteAllText(Path.ChangeExtension(entry, ".deps.json"), manifest);
+        var read = () => ApplicationArtifactPaths.Update(entry, null, _root, entry, _root).ToArray();
+        read.Should().Throw<IOException>();
+    }
+
+    [SkippableFact]
+    public void PhysicalOrphanInstallationArtifacts_ReserveLinkedWorkerExecutableTarget()
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Requires POSIX symbolic link creation.");
+        var host = Path.Combine(_root, "host-fixture");
+        var worker = Path.Combine(_root, "linked-worker");
+        var actualDirectory = Directory.CreateDirectory(Path.Combine(_root, "actual-worker-directory")).FullName;
+        var target = Path.Combine(actualDirectory, "actual-worker");
+        var assembly = Path.Combine(actualDirectory, "Torrentarr.Workers.dll");
+        var dependency = Path.Combine(actualDirectory, "WorkerDependency.dll");
+        var manifest = Path.ChangeExtension(assembly, ".deps.json");
+        foreach (var path in new[] { host, target, assembly, dependency }) File.WriteAllText(path, "fixture");
+        File.WriteAllText(manifest,
+            """{"runtimeTarget":{"name":"target"},"targets":{"target":{"Worker/1":{"runtime":{"WorkerDependency.dll":{}}}}}}""");
+        File.CreateSymbolicLink(worker, target);
+
+        var reserved = ApplicationArtifactPaths.Update(host, worker, _root).ToArray();
+        reserved.Should().Contain(new[] { host, target, assembly, manifest, dependency });
+        var ownership = new OrphanOwnershipIndex(new TorrentInventory(), CancellationToken.None, reserved);
+        ownership.IsComplete.Should().BeTrue();
+        ownership.CanRemove(target, directory: false).Should().BeFalse();
+        ownership.CanRemove(dependency, directory: false).Should().BeFalse();
+        var runtime = Path.Combine(_root, "dotnet");
+        var runtimeLink = Path.Combine(_root, "runtime-link");
+        File.WriteAllText(runtime, "fixture");
+        File.CreateSymbolicLink(runtimeLink, runtime);
+        ApplicationArtifactPaths.Update(host, runtimeLink, _root).Should().NotContain(runtime);
+    }
+
     [SkippableFact]
     public void PhysicalOrphanInstallationArtifacts_LinkedProbeReservesItsActualExecutable()
     {
@@ -7060,6 +7233,156 @@ public sealed class MaintenanceSafetyTests : IDisposable
         var plan = await Preview(operation);
         plan.CriticalErrors.Should().BeEmpty();
         plan.OperationResults.Should().ContainSingle(result => result.Operation == operation && result.State != "disabled");
+    }
+
+    [Theory]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "tracker-after-claim")]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "ratio-after-claim")]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "seed-after-claim")]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "ratio-after-proof")]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "seed-after-proof")]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "readded-after-proof")]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "registry-after-proof")]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "legacy-counter")]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "legacy-counter-reset")]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "unchanged")]
+    [InlineData(MaintenanceOperation.AutomaticManagement, "tracker-after-claim")]
+    [InlineData(MaintenanceOperation.AutomaticManagement, "ratio-after-claim")]
+    [InlineData(MaintenanceOperation.AutomaticManagement, "seed-after-claim")]
+    [InlineData(MaintenanceOperation.AutomaticManagement, "ratio-after-proof")]
+    [InlineData(MaintenanceOperation.AutomaticManagement, "seed-after-proof")]
+    [InlineData(MaintenanceOperation.AutomaticManagement, "readded-after-proof")]
+    [InlineData(MaintenanceOperation.AutomaticManagement, "registry-after-proof")]
+    [InlineData(MaintenanceOperation.AutomaticManagement, "unchanged")]
+    [InlineData(MaintenanceOperation.UnregisteredCleanup, "tracker-after-claim")]
+    [InlineData(MaintenanceOperation.UnregisteredCleanup, "ratio-after-proof")]
+    [InlineData(MaintenanceOperation.UnregisteredCleanup, "seed-after-proof")]
+    [InlineData(MaintenanceOperation.UnregisteredCleanup, "recovered-after-claim")]
+    [InlineData(MaintenanceOperation.UnregisteredCleanup, "active-after-proof")]
+    [InlineData(MaintenanceOperation.UnregisteredCleanup, "readded-after-proof")]
+    [InlineData(MaintenanceOperation.UnregisteredCleanup, "registry-after-proof")]
+    [InlineData(MaintenanceOperation.UnregisteredCleanup, "storage-after-proof")]
+    [InlineData(MaintenanceOperation.UnregisteredCleanup, "unchanged")]
+    public async Task MaintenanceInterruptionRequiresFreshHnrAfterDurableClaim(MaintenanceOperation operation, string scenario)
+    {
+        var torrent = AddTorrent(); torrent.AutoManaged = false;
+        var park = operation == MaintenanceOperation.UnregisteredCleanup;
+        var category = operation == MaintenanceOperation.CategoryReconcile;
+        ClientConfig.Maintenance.Operations[operation.ToString()] = new() { Enabled = true, ExecutionMode = "manual" };
+        ClientConfig.Maintenance.CategoryMappings = [new() { ClientPath = "/downloads", Category = "seed" }];
+        ClientConfig.Maintenance.Unregistered.Enabled = true;
+        ClientConfig.Maintenance.Unregistered.CompletedOnly = true;
+        ClientConfig.Maintenance.Unregistered.ParkIncomplete = true;
+        if (park)
+        {
+            torrent.Progress = .25;
+            torrent.AmountLeft = 3;
+            torrent.DownloadSpeed = 0;
+            torrent.State = "downloading";
+        }
+        var trackers = new List<TorrentTracker>
+        {
+            new() { Url = "https://public.example/announce", Status = park ? 4 : 2, Msg = park ? "unregistered torrent" : "" }
+        };
+        ClientConfig.Trackers = [new() { Uri = "https://protected.example", Protection = new() { Enabled = true, CompletionMode = "time", MinimumSeedHours = 48 } }];
+        if (!park && scenario is ("ratio-after-proof" or "seed-after-proof" or "ratio-after-claim" or "seed-after-claim"))
+        {
+            torrent.IsPrivate = true;
+            torrent.State = "uploading";
+            torrent.CompletionOn = _hnrClock.Now.AddHours(-2).ToUnixTimeSeconds();
+            ClientConfig.Trackers.Add(new()
+            {
+                Uri = "https://public.example",
+                Protection = new()
+                {
+                    Enabled = true,
+                    CompletionMode = scenario.StartsWith("ratio-", StringComparison.Ordinal) ? "ratio" : "time",
+                    AllowClientRatioClearance = true,
+                    MinimumRatio = 1,
+                    MinimumSeedHours = 1.0 / 3600,
+                    AdditionalSeedHours = 0,
+                    AccountingGraceMinutes = 0
+                }
+            });
+            for (var scan = 0; scan < 3; scan++)
+            {
+                _seeding.GetProtectionDecisions(torrent, trackers, observe: true);
+                _hnrClock.Now = _hnrClock.Now.AddSeconds(1);
+                torrent.SeedingTime++;
+            }
+        }
+        var changed = false;
+        var postClaimProtectionChecked = false;
+        var legacy = scenario.StartsWith("legacy-", StringComparison.Ordinal);
+        var nativeSeedTime = torrent.SeedingTime;
+        if (legacy)
+        {
+            torrent.SeedingTime = -1;
+            _client.Setup(c => c.GetTorrentPropertiesAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+                new TorrentPropertiesRecord { AdditionDate = torrent.AddedOn, IsPrivate = false, SeedingTime = nativeSeedTime });
+        }
+        TorrentInfo Snapshot()
+        {
+            if (!changed && scenario is ("ratio-after-claim" or "seed-after-claim") && TorrentStateCommands.PendingCommand(_db, torrent) != null)
+            {
+                changed = true;
+                if (scenario == "ratio-after-claim") torrent.Ratio = .1;
+                else torrent.SeedingTime = 0;
+            }
+            var copy = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!;
+            copy.ClientInstanceId = torrent.ClientInstanceId;
+            copy.EndpointBinding = torrent.EndpointBinding;
+            return copy;
+        }
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(Snapshot);
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            var claimed = TorrentStateCommands.PendingCommand(_db, torrent) != null;
+            if (claimed) postClaimProtectionChecked = true;
+            if (!changed && claimed)
+            {
+                changed = true;
+                switch (scenario)
+                {
+                    case "tracker-after-claim":
+                        trackers = [.. trackers, new() { Url = "https://protected.example/announce", Status = 4, Msg = "connection timed out" }];
+                        break;
+                    case "ratio-after-proof": torrent.Ratio = .1; break;
+                    case "seed-after-proof": torrent.SeedingTime = 0; break;
+                    case "readded-after-proof": torrent.AddedOn++; break;
+                    case "registry-after-proof": _registry.Setup(r => r.GetClient("one")).Returns(Mock.Of<ITorrentClient>()); break;
+                    case "active-after-proof": torrent.DownloadSpeed = 1; break;
+                    case "recovered-after-claim": trackers = [new() { Url = "https://public.example/announce", Status = 2 }]; break;
+                    case "storage-after-proof":
+                        MaintenancePersistence.Write(_db, FreeSpacePauseGuard.Key(torrent), new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn, PauseObserved = true });
+                        break;
+                    case "legacy-counter-reset": nativeSeedTime = 0; break;
+                }
+            }
+            return trackers;
+        });
+        _client.Setup(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "seed", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _client.Setup(c => c.SetAutomaticManagementAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var plan = await Preview(operation);
+        var kind = park ? MaintenanceActionKind.ParkTorrent : category ? MaintenanceActionKind.SetCategory : MaintenanceActionKind.SetAutomaticManagement;
+        plan.Actions.Should().ContainSingle(action => action.Kind == kind && action.BlockedReason == null);
+        var result = await Apply(plan);
+        var allowed = scenario is "unchanged" or "legacy-counter";
+        result.Applied.Should().Be(allowed ? 1 : 0, string.Join("; ", result.SkippedReasons.Concat(result.Errors)));
+        changed.Should().BeTrue("the fixture must observe the durable state claim");
+        postClaimProtectionChecked.Should().BeTrue("HnR must be rechecked after the durable state claim");
+        if (!allowed)
+        {
+            result.Skipped.Should().Be(1);
+            result.Failed.Should().Be(0);
+            var command = _db.MaintenanceState.AsNoTracking().Single(row => row.Key == MaintenancePersistence.Key("one", torrent.Hash, "state-command"));
+            JsonConvert.DeserializeObject<TorrentStateCommands.Receipt>(command.Data)!.Stage.Should().Be("not-dispatched");
+        }
+        _client.Verify(c => c.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), allowed && category ? Times.Once() : Times.Never());
+        _client.Verify(c => c.SetAutomaticManagementAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), allowed && !park && !category ? Times.Once() : Times.Never());
+        _client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), allowed && park ? Times.Once() : Times.Never());
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
     }
 
     [Theory]

@@ -667,11 +667,15 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
 
     internal static ProcessStartInfo ResolveWorkerStartInfo(string instanceName, string? baseDirectory = null)
     {
-        var configured = Environment.GetEnvironmentVariable("TORRENTARR_WORKER_PATH");
-        if (!string.IsNullOrWhiteSpace(configured))
-            return Build(configured, instanceName);
+        var (executable, dll) = ResolveWorkerLaunch(Environment.GetEnvironmentVariable("TORRENTARR_WORKER_PATH"),
+            baseDirectory ?? AppContext.BaseDirectory);
+        return Build(executable, instanceName, dll);
+    }
 
-        var baseDir = baseDirectory ?? AppContext.BaseDirectory;
+    internal static (string Executable, string? Dll) ResolveWorkerLaunch(string? configured, string baseDir)
+    {
+        if (!string.IsNullOrWhiteSpace(configured)) return (configured, null);
+
         var releaseName = RuntimeInformation.ProcessArchitecture switch
         {
             Architecture.Arm64 when OperatingSystem.IsLinux() => "linux-arm64",
@@ -681,16 +685,16 @@ public sealed class WorkerProcessSupervisor : BackgroundService, IProcessOrchest
             _ => "linux-x64"
         };
         var releasedWorker = Path.Combine(baseDir, $"torrentarr-workers-{releaseName}");
-        if (File.Exists(releasedWorker)) return Build(releasedWorker, instanceName);
+        if (File.Exists(releasedWorker)) return (releasedWorker, null);
         var executable = Path.Combine(baseDir, OperatingSystem.IsWindows() ? "Torrentarr.Workers.exe" : "Torrentarr.Workers");
         var dll = Path.Combine(baseDir, "Torrentarr.Workers.dll");
         // A source project reference copies the apphost but can omit its DLL.
         if (File.Exists(executable) && (File.Exists(dll) || !File.Exists(Path.Combine(baseDir, "Torrentarr.Workers.runtimeconfig.json"))))
-            return Build(executable, instanceName);
-        if (File.Exists(dll)) return Build("dotnet", instanceName, dll);
+            return (executable, null);
+        if (File.Exists(dll)) return ("dotnet", dll);
         var configuration = new DirectoryInfo(baseDir).Parent?.Name == "Release" ? "Release" : "Debug";
         var devDll = Path.GetFullPath(Path.Combine(baseDir, "..", "..", "..", "..", "Torrentarr.Workers", "bin", configuration, "net10.0", "Torrentarr.Workers.dll"));
-        return Build(File.Exists(devDll) ? "dotnet" : "Torrentarr.Workers", instanceName, File.Exists(devDll) ? devDll : null);
+        return File.Exists(devDll) ? ("dotnet", devDll) : ("Torrentarr.Workers", null);
     }
 
     private static ProcessStartInfo Build(string executable, string instance, string? dll = null)
