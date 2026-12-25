@@ -394,11 +394,20 @@ public class FreeSpaceService(
                     && monitors.All(m => m.Space != null);
             }
             var pending = items.ToDictionary(i => i, i => TorrentStateCommands.PendingCommand(db, i.Torrent));
-            foreach (var item in items.Where(i => !Managed(i) && (pending[i] != null
-                || TorrentPolicyHelper.IsFreeSpaceDownloadState(i.Torrent.State)
-                    && !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(i.Torrent.State)))) Reserve(Math.Max(0, item.Torrent.AmountLeft));
+            bool Committed(FreeSpaceTorrent item) => pending[item] != null
+                || TorrentPolicyHelper.IsFreeSpaceDownloadState(item.Torrent.State)
+                    && !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(item.Torrent.State);
+            var unknownCommitment = items.Any(i => Committed(i) && i.Torrent.ObservedAmountLeft is not >= 0);
+            var unknownPaused = false;
+            if (unknownCommitment)
+            {
+                resumesWithheld = true;
+                logger.LogWarning("FreeSpace: storage {Storage} has a download with unknown remaining bytes; resumes withheld", group.Key);
+            }
+            foreach (var item in items.Where(i => !Managed(i) && Committed(i)))
+                if (item.Torrent.ObservedAmountLeft is >= 0 and { } bytes) Reserve(bytes);
 
-            var safe = rows.All(m => m.Space != null) && pathsResolved;
+            var safe = rows.All(m => m.Space != null) && pathsResolved && !unknownCommitment;
             var capacityBlocked = false;
             var actionFailed = false;
             var allocationUncertain = false;
@@ -443,8 +452,20 @@ public class FreeSpaceService(
                     var stopped = TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(torrent.State);
                     var recoveryOnly = itemMonitors[item].RecoveryOnly;
                     var borrowingStorage = retiredClients.Contains(item.InstanceName) && !recoveryOnly;
-                    var needed = Math.Max(0, torrent.AmountLeft);
-                    var fits = rows[0].Space != null && remaining > planned && remaining - planned > needed;
+                    var knownNeeded = torrent.ObservedAmountLeft is >= 0;
+                    if (!knownNeeded && (download || pending[item] != null))
+                    {
+                        if (stopped && pending[item] == null) unknownPaused = true;
+                        resumesWithheld = true;
+                        // Unknown bytes alone do not justify pausing. Still protect a demonstrably breached reserve.
+                        if (!download || stopped || pending[item] != null || rows[0].Space != null && remaining > 0)
+                        {
+                            logger.LogInformation("FreeSpace: [{Client}] Skipping {Hash}: remaining bytes are unavailable", item.InstanceName, torrent.Hash);
+                            continue;
+                        }
+                    }
+                    var needed = Math.Max(0, torrent.ObservedAmountLeft.GetValueOrDefault());
+                    var fits = knownNeeded && rows[0].Space != null && remaining > planned && remaining - planned > needed;
 
                     var retryInterval = config.GetTorrentClient(item.InstanceName)!.TorrentScanIntervalSeconds;
                     var retry = pending[item] is { } prior && download
@@ -476,7 +497,7 @@ public class FreeSpaceService(
                     {
                         if (marked && torrent.State.Contains("checking", StringComparison.OrdinalIgnoreCase))
                             ClaimPause(item);
-                        else if (torrent.Progress >= 1 && torrent.AmountLeft == 0
+                        else if (torrent.Progress >= 1 && torrent.ObservedAmountLeft == 0
                             && TorrentPolicyHelper.IsQueueSeedingForSort(torrent.State))
                             await ClearPauseAsync(item, cancellationToken);
 
@@ -588,13 +609,27 @@ public class FreeSpaceService(
                                     throw new IOException("Unable to confirm the paused download still belongs to this storage allocation.");
                                 }
                                 var current = fresh.Torrent;
-                                if (!TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(current.State))
+                                var currentStopped = TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(current.State);
+                                if (current.ObservedAmountLeft is not >= 0)
                                 {
-                                    // A newly running torrent still consumes capacity even though we will not send a resume.
-                                    Reserve(Math.Max(0, Math.Max(0, current.AmountLeft) - (reserved ? needed : 0)));
+                                    if (!currentStopped && TorrentPolicyHelper.IsFreeSpaceDownloadState(current.State)
+                                        || TorrentStateCommands.PendingCommand(db, current) != null)
+                                    {
+                                        unknownCommitment = true;
+                                        safe = false;
+                                        resumesWithheld = true;
+                                        throw new IOException("A download may now consume storage but its remaining bytes are unavailable.");
+                                    }
+                                    if (currentStopped) { unknownPaused = true; resumesWithheld = true; }
                                     return null;
                                 }
-                                if (current.IsAutomationExcluded() || current.AmountLeft != torrent.AmountLeft
+                                if (!currentStopped)
+                                {
+                                    // A newly running torrent still consumes capacity even though we will not send a resume.
+                                    Reserve(Math.Max(0, current.ObservedAmountLeft.Value - (reserved ? needed : 0)));
+                                    return null;
+                                }
+                                if (current.IsAutomationExcluded() || current.ObservedAmountLeft != torrent.ObservedAmountLeft
                                     || (borrowingStorage || recoveryOnly)
                                         && (monitors.Any(m => m.Space == null)
                                             || !ReferenceEquals(registry.GetClient(fresh.InstanceName), fresh.Client))
@@ -706,7 +741,7 @@ public class FreeSpaceService(
                     resumesWithheld = true;
                     if (TorrentPolicyHelper.IsFreeSpaceDownloadState(item.Torrent.State)
                         && !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(item.Torrent.State))
-                        Reserve(Math.Max(0, item.Torrent.AmountLeft));
+                        Reserve(Math.Max(0, item.Torrent.ObservedAmountLeft.GetValueOrDefault()));
                     logger.LogWarning(ex, "FreeSpace: [{Client}] {Operation} failed for torrent {Hash}; shared-storage resumes withheld", item.InstanceName, operation, item.Torrent.Hash);
                 }
             }
@@ -724,14 +759,17 @@ public class FreeSpaceService(
                 }
             var reason = rows.Any(m => m.Space == null) ? "Storage is unavailable."
                 : !pathsResolved ? "An active download's storage path could not be matched; resumes withheld."
+                : unknownCommitment ? "An active or pending download has unknown remaining bytes; storage resumes withheld."
                 : actionFailed ? "A client action or marker update failed; resumes withheld."
                 : allocationUncertain ? "A pending pause-state reconciliation prevents a safe allocation."
                 : capacityBlocked || remaining < 0 ? "Remaining downloads exceed the space available above the reserve."
+                : unknownPaused ? "A paused download has unknown remaining bytes; its resume is withheld."
                 : null;
             foreach (var row in rows.Where(row => !row.RecoveryOnly))
-                observations?.Set(row.Client, row.Config.Path, revision, new(committed, Math.Max(0, remaining), DateTimeOffset.UtcNow,
+                observations?.Set(row.Client, row.Config.Path, revision, new(unknownCommitment ? null : committed,
+                    unknownCommitment ? null : Math.Max(0, remaining), DateTimeOffset.UtcNow,
                     reason ?? (inventory.FailedClients.Contains(row.Client) ? "Client inventory unavailable; only reachable clients are counted." : null),
-                    !pathsResolved || actionFailed));
+                    !pathsResolved || actionFailed || unknownCommitment));
         }
         if (due != null) schedule!.Complete(due, intervals);
         var markedCount = 0;

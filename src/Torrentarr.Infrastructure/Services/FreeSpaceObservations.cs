@@ -5,7 +5,7 @@ namespace Torrentarr.Infrastructure.Services;
 /// <summary>Last completed allocations, shared between the scoped allocator and WebUI.</summary>
 public sealed class FreeSpaceObservations
 {
-    public sealed record Allocation(long CommittedBytes, long RemainingBytes, DateTimeOffset CompletedAt, string? BlockedReason,
+    public sealed record Allocation(long? CommittedBytes, long? RemainingBytes, DateTimeOffset CompletedAt, string? BlockedReason,
         bool EnforcementFailed = false);
     private sealed record Observation(long Revision, Allocation Allocation);
     private readonly ConcurrentDictionary<(string Client, string Path), Observation> _allocations = new();

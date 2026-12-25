@@ -1545,6 +1545,95 @@ public sealed class FreeSpaceReviewTests : IDisposable
     }
 
     [Theory]
+    [InlineData(null, false, "movies")]
+    [InlineData(-1L, false, "movies")]
+    [InlineData(null, false, "unmanaged")]
+    [InlineData(-1L, false, "unmanaged")]
+    [InlineData(null, true, "movies")]
+    [InlineData(-1L, true, "unmanaged")]
+    public async Task UnknownCommitmentHoldsOnlyItsSharedStorageResumes(long? amount, bool separateDisk, string category)
+    {
+        var active = new TorrentInfo { Hash = "active-unknown", State = "downloading", Category = category, AddedOn = 1 };
+        if (amount.HasValue) active.AmountLeft = amount.Value;
+        var paused = new TorrentInfo { Hash = "paused-known", State = "pausedDL", Category = "movies", Tags = TorrentTags.FreeSpacePaused, AmountLeft = 20, AddedOn = 2 };
+        var first = Client("one", true, active);
+        var second = Client("two", true, paused);
+        var other = Path.Combine(Path.GetTempPath(), "other-disk");
+        if (separateDisk)
+        {
+            active.SavePath = other;
+            _config.TorrentClients["one"].FreeSpace[0].Path = other;
+        }
+        var service = new SharedDiskService(_config, _registry.Object, _db, other);
+        (await service.ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(separateDisk ? 1 : 0);
+        second.Verify(c => c.ResumeTorrentAsync(paused.Hash, It.IsAny<CancellationToken>()), Times.Exactly(separateDisk ? 1 : 0));
+        first.Verify(c => c.ResumeTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(-1L)]
+    public async Task UnknownRemainingBytesStillAllowProtectivePauseBelowKnownReserve(long? amount)
+    {
+        var active = new TorrentInfo { Hash = "unknown", State = "downloading", Category = "movies", AddedOn = 1 };
+        if (amount.HasValue) active.AmountLeft = amount.Value;
+        var client = Client("one", true, active);
+        SetLimit("110");
+        var service = new SharedDiskService(_config, _registry.Object, _db, "other-disk");
+        (await service.ProcessAsync(new HashSet<string> { "movies" })).Paused.Should().Be(1);
+        client.Verify(c => c.PauseTorrentAsync(active.Hash, It.IsAny<CancellationToken>()), Times.Once);
+        client.Verify(c => c.ResumeTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task UnknownCommitmentDoesNotPublishInventedZeroBytes()
+    {
+        var active = new TorrentInfo { Hash = "unknown", State = "downloading", Category = "movies", AddedOn = 1 };
+        Client("one", true, active);
+        var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, new());
+        await service.ProcessAsync(new HashSet<string> { "movies" });
+        var stats = (await service.GetFreeSpaceStatsAsync()).Single();
+        stats.CommittedBytes.Should().BeNull();
+        stats.RemainingAllocationBytes.Should().BeNull();
+        stats.BlockedReason.Should().Contain("unknown remaining bytes");
+        active.AmountLeft = 20;
+        await service.ProcessAsync(new HashSet<string> { "movies" });
+        stats = (await service.GetFreeSpaceStatsAsync()).Single();
+        stats.CommittedBytes.Should().Be(20);
+        stats.RemainingAllocationBytes.Should().Be(79);
+        stats.BlockedReason.Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(-1L)]
+    public async Task PausedDownloadWithUnknownBytesIsNeverResumed(long? amount)
+    {
+        var paused = new TorrentInfo { Hash = "paused-unknown", State = "pausedDL", Category = "movies", Tags = TorrentTags.FreeSpacePaused, AddedOn = 1 };
+        if (amount.HasValue) paused.AmountLeft = amount.Value;
+        var client = Client("one", true, paused);
+        var service = new SharedDiskService(_config, _registry.Object, _db, "other-disk");
+        (await service.ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(0);
+        client.Verify(c => c.ResumeTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(-1L)]
+    public async Task UnknownBytesOnFreshlyRunningDownloadHoldRemainingResumes(long? amount)
+    {
+        var first = new TorrentInfo { Hash = "first", State = "pausedDL", Category = "movies", Tags = TorrentTags.FreeSpacePaused, AmountLeft = 20, AddedOn = 1 };
+        var second = new TorrentInfo { Hash = "second", State = "pausedDL", Category = "movies", Tags = TorrentTags.FreeSpacePaused, AmountLeft = 20, AddedOn = 2 };
+        var client = Client("one", true, first, second);
+        var running = new TorrentInfo { Hash = first.Hash, State = "downloading", Category = first.Category, AddedOn = first.AddedOn, SavePath = first.SavePath };
+        if (amount.HasValue) running.AmountLeft = amount.Value;
+        client.SetupSequence(c => c.GetTorrentAsync(first.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(first).ReturnsAsync(running);
+        var service = new SharedDiskService(_config, _registry.Object, _db, "other-disk");
+        (await service.ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(0);
+        client.Verify(c => c.ResumeTorrentAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
     [InlineData("downloading", false)]
     [InlineData("queuedDL", false)]
     [InlineData("pausedDL", true)]
