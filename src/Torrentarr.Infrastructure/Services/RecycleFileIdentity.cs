@@ -12,10 +12,12 @@ internal static class RecycleFileIdentity
 
     // Distinct IDs prove independence only on known local filesystems. Remote
     // exports of one file can expose different local volume and inode identities.
-    internal static string? ReadIndependentFile(string path)
+    internal static string? ReadIndependentFile(string path) => ReadIndependentPath(path, directory: false);
+
+    internal static string? ReadIndependentPath(string path, bool directory)
     {
         if (OperatingSystem.IsLinux())
-            return RootHardlinkInspector.ReadOrphanIdentity(path, directory: false, includeFileChangeTime: false,
+            return RootHardlinkInspector.ReadOrphanIdentity(path, directory, includeFileChangeTime: false,
                 requireSupportedFilesystem: true);
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsMacOS()) return null;
 
@@ -27,7 +29,7 @@ internal static class RecycleFileIdentity
         if (OperatingSystem.IsWindows() && !new[] { "NTFS", "ReFS" }.Contains(format, StringComparer.OrdinalIgnoreCase)
             || OperatingSystem.IsMacOS() && !new[] { "apfs", "hfs", "hfsplus" }.Contains(format, StringComparer.OrdinalIgnoreCase))
             return null;
-        return Read(path);
+        return Read(path, directory);
     }
 
     internal static string? ReadBackupIdentity(string path, bool directory)

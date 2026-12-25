@@ -7,6 +7,7 @@ using Moq;
 using Torrentarr.Core.Configuration;
 using Torrentarr.Core.Interfaces;
 using Torrentarr.Core.Models;
+using Torrentarr.Core.Services;
 using Torrentarr.Infrastructure.Database;
 using Torrentarr.Infrastructure.Database.Models;
 using Torrentarr.Infrastructure.Services;
@@ -16,6 +17,47 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 
 public sealed class ProcessingIssueReconciliationTests
 {
+    [Theory]
+    [InlineData("fresh", true)]
+    [InlineData("newer", false)]
+    [InlineData("lost-client", false)]
+    public async Task RemovedTorrentIssueRequiresCurrentInventoryWatermark(string observation, bool resolves)
+    {
+        await using var connection = new SqliteConnection("Data Source=:memory:"); await connection.OpenAsync();
+        await using var services = new ServiceCollection().AddDbContext<TorrentarrDbContext>(o => o.UseSqlite(connection)).BuildServiceProvider();
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(); await db.Database.EnsureCreatedAsync();
+        var cfg = new TorrentarrConfig(); cfg.Settings.Tagless = true;
+        cfg.QBitInstances.Clear(); cfg.QBitInstances["healthy"] = new();
+        cfg.ArrInstances["Arr"] = new() { Type = "radarr", Category = "media" };
+        using var reporter = new OperationalIssueReporter(services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, cfg);
+        var old = new OperationalIssueReport("torrent.processing", "automation", "Older processing fault", "", "",
+            ArrInstance: "Arr", ClientInstance: "healthy", SubjectType: "torrent", SubjectId: "gone");
+        await reporter.ReportAsync(old);
+        await reporter.ReportAsync(old with { SubjectId = "" });
+        var client = new Mock<ITorrentClient>();
+        ITorrentClient? current = client.Object;
+        client.Setup(c => c.GetTorrentsAsync("media", It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        client.Setup(c => c.GetTorrentsAsync(null, It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .Returns(async (string? category, string? sort, CancellationToken ct) =>
+            {
+                _ = category; _ = sort;
+                if (observation == "newer") await reporter.ReportAsync(old with { Title = "New processing failure during inventory" }, ct);
+                if (observation == "lost-client") current = null;
+                return [];
+            });
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetAllClients()).Returns(new Dictionary<string, ITorrentClient> { ["healthy"] = client.Object });
+        registry.Setup(r => r.GetClient("healthy")).Returns(() => current);
+        var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, cfg,
+            new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), issues: reporter);
+        await processor.ProcessTorrentsAsync("media");
+        var rows = await db.OperationalIssues.AsNoTracking().Where(i => i.SubjectType == "torrent").ToListAsync();
+        rows.Single(i => i.SubjectId == "gone").ResolvedAt.HasValue.Should().Be(resolves);
+        rows.Single(i => i.SubjectId == "").ResolvedAt.Should().BeNull("an empty subject cannot establish the absent torrent identity");
+        if (observation == "newer") rows.Single(i => i.SubjectId == "gone").Occurrences.Should().Be(2);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

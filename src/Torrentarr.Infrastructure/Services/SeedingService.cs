@@ -592,15 +592,15 @@ public class SeedingService : ISeedingService
         return decisions;
     }
 
-    private async Task RemoveAnnounceUrlsAsync(ITorrentClient client, TorrentInfo torrent,
+    private async Task<bool> RemoveAnnounceUrlsAsync(ITorrentClient client, TorrentInfo torrent,
         IReadOnlyCollection<string> requested, CancellationToken ct)
     {
-        if (!client.Capabilities.TrackerMutation || requested.Count == 0) return;
+        if (!client.Capabilities.TrackerMutation || requested.Count == 0) return false;
         var current = await ReadMutationTargetAsync(client, torrent, ct, exactRemovalCandidate: true);
-        if (current == null) return;
+        if (current == null) return false;
         var announces = (await ReadTrackerEvidenceAsync(client, current, ct, readPrivacy: true))
             .Where(t => t.Tier >= 0 && ExtractTrackerHost(t.Url).Length != 0).ToList();
-        if (!HnrAllowsDelete(current, announces)) return;
+        if (!HnrAllowsDelete(current, announces)) return false;
         var remaining = announces.Select(t => t.Url).ToHashSet(StringComparer.Ordinal);
         var remove = new List<string>();
         foreach (var tracker in announces)
@@ -610,13 +610,14 @@ public class SeedingService : ISeedingService
             remaining.Remove(tracker.Url);
             remove.Add(tracker.Url);
         }
-        if (remove.Count == 0) return;
+        if (remove.Count == 0) return false;
         var latest = await ReadMutationTargetAsync(client, current, ct, exactRemovalCandidate: true);
-        if (latest == null || latest.IsPrivate.HasValue && latest.IsPrivate != current.IsPrivate) return;
+        if (latest == null || latest.IsPrivate.HasValue && latest.IsPrivate != current.IsPrivate) return false;
         latest.IsPrivate ??= current.IsPrivate;
-        if (!HnrAllowsDelete(latest, announces)) return;
+        if (!HnrAllowsDelete(latest, announces)) return false;
         if (!await client.RemoveTrackersAsync(latest.Hash, remove, ct))
             throw new IOException("Torrent client rejected tracker removal.");
+        return true;
     }
 
     /// <summary>
@@ -947,6 +948,7 @@ public class SeedingService : ISeedingService
             || current.ObservedDownloaded != authorized.ObservedDownloaded
             || authorized.ObservedUploaded.HasValue && (!current.ObservedUploaded.HasValue || current.ObservedUploaded < authorized.ObservedUploaded)
             || current.Tags != authorized.Tags || current.SuperSeeding
+            || authorized.HasObservedSuperSeeding && !current.HasObservedSuperSeeding
             || current.IsPrivate.HasValue && current.IsPrivate != authorized.IsPrivate
             || !double.IsFinite(current.Ratio) || current.Ratio < authorized.Ratio
             || current.SeedingTime < authorized.SeedingTime
@@ -1727,24 +1729,29 @@ public class SeedingService : ISeedingService
         }
     }
 
-    private async Task UpdateSingleTorrentSeedingTagAsync(
-        ITorrentClient client,
-        TorrentInfo torrent,
-        CancellationToken cancellationToken)
+    private async Task<(TorrentInfo Current, bool MeetsRequirements)?> ReadSeedingTagDecisionAsync(
+        ITorrentClient client, TorrentInfo torrent, CancellationToken ct)
     {
-        var current = await ReadMutationTargetAsync(client, torrent, cancellationToken);
-        if (current == null || current.Progress < 1 || HasTag(current, FreeSpacePausedTag)) return;
-        await TrackerObservation.RefreshPropertiesAsync(client, current, cancellationToken, readSeedingTime: true);
+        var current = await ReadMutationTargetAsync(client, torrent, ct);
+        if (current == null || current.Progress < 1 || HasTag(current, FreeSpacePausedTag)) return null;
+        await TrackerObservation.RefreshPropertiesAsync(client, current, ct, readSeedingTime: true);
         IReadOnlyList<TorrentTracker> announces = _config.Settings.TrackerRules is { Count: > 0 }
-            ? await ReadTrackerEvidenceAsync(client, current, cancellationToken) : [];
+            ? await ReadTrackerEvidenceAsync(client, current, ct) : [];
         var observedSeedingTime = current.SeedingTime;
-        current = await ReadMutationTargetAsync(client, current, cancellationToken);
-        if (current == null || current.Progress < 1 || HasTag(current, FreeSpacePausedTag)) return;
+        current = await ReadMutationTargetAsync(client, current, ct);
+        if (current == null || current.Progress < 1 || HasTag(current, FreeSpacePausedTag)) return null;
         if (current.SeedingTime < 0) current.SeedingTime = observedSeedingTime;
         var stats = GetSeedingStats(current, announces);
-        var meetsRequirements = stats.MeetsTimeRequirement && stats.MeetsRatioRequirement;
-        var hasAllowedSeedingTag = HasTag(current, AllowedSeedingTag);
-        if (meetsRequirements == hasAllowedSeedingTag) return;
+        return (current, stats.MeetsTimeRequirement && stats.MeetsRatioRequirement);
+    }
+
+    private async Task UpdateSingleTorrentSeedingTagAsync(
+        ITorrentClient client, TorrentInfo torrent, CancellationToken cancellationToken)
+    {
+        var decision = await ReadSeedingTagDecisionAsync(client, torrent, cancellationToken);
+        if (decision is not { } inspected) return;
+        var (current, meetsRequirements) = inspected;
+        if (meetsRequirements == HasTag(current, AllowedSeedingTag)) return;
 
         if (_config.Settings.Tagless || !client.Capabilities.Tags)
         {
@@ -1754,9 +1761,20 @@ public class SeedingService : ISeedingService
         }
         else
         {
-            var accepted = meetsRequirements
-                ? await client.AddTagsAsync([current.Hash], [AllowedSeedingTag], cancellationToken)
-                : await client.RemoveTagsAsync([current.Hash], TorrentTags.ForRemoval(current.Tags, AllowedSeedingTag), cancellationToken);
+            var deferred = false;
+            async Task<bool> CanDispatchAsync()
+            {
+                var latest = await ReadSeedingTagDecisionAsync(client, current, cancellationToken);
+                deferred = latest is not { } verified || verified.MeetsRequirements != meetsRequirements
+                    || HasTag(verified.Current, AllowedSeedingTag) == meetsRequirements;
+                return !deferred;
+            }
+            List<string> tags = meetsRequirements ? [AllowedSeedingTag] : TorrentTags.ForRemoval(current.Tags, AllowedSeedingTag);
+            var accepted = client is RegisteredTorrentClient registered
+                ? await registered.UpdateVerifiedTagsAsync(current.Hash, tags, meetsRequirements, CanDispatchAsync, cancellationToken)
+                : meetsRequirements ? await client.AddTagsAsync([current.Hash], tags, cancellationToken)
+                    : await client.RemoveTagsAsync([current.Hash], tags, cancellationToken);
+            if (deferred) return;
             if (!accepted) throw new IOException("Torrent client rejected the seeding tag update.");
         }
         _logger.LogInformation("AllowedSeeding updated for torrent {Name}: {Allowed} (Tagless={Tagless})",
@@ -1930,6 +1948,10 @@ public class SeedingService : ISeedingService
             .Select(t => TorrentTags.Canonical(t.Trim()))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         var tagsToAdd = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var removedTrackerOrigins = new HashSet<TrackerConfig>();
+        static IEnumerable<string> ConfiguredTags(TrackerConfig rule) => rule.AddTags
+            .SelectMany(value => value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            .Select(TorrentTags.Canonical);
         bool? superSeedMode = null;
 
         foreach (var cfg in actionTrackers)
@@ -1941,8 +1963,9 @@ public class SeedingService : ISeedingService
             var matchingTrackers = torrentTrackers.Where(t => t.Tier >= 0 &&
                 TrackerHostMatches(ExtractTrackerHost(t.Url), cfgHost)).ToList();
             var isPresent = matchingTrackers.Count > 0;
-            if (cfg.RemoveIfExists && isPresent)
-                await RemoveAnnounceUrlsAsync(client, torrent, matchingTrackers.Select(t => t.Url).ToList(), ct);
+            if (cfg.RemoveIfExists && isPresent
+                && await RemoveAnnounceUrlsAsync(client, torrent, matchingTrackers.Select(t => t.Url).ToList(), ct))
+                removedTrackerOrigins.Add(cfg);
 
             // AddTrackerIfMissing: torrent lacks this tracker → inject it
             if (client.Capabilities.TrackerMutation && cfg.AddTrackerIfMissing && !cfg.RemoveIfExists && !isPresent && !string.IsNullOrEmpty(cfg.Uri))
@@ -1955,10 +1978,7 @@ public class SeedingService : ISeedingService
 
             // AddTags: active tracker match → queue user-defined tags
             if (cfg.AddTags.Count > 0 && isPresent)
-            {
-                foreach (var tag in cfg.AddTags.SelectMany(value => value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)))
-                    tagsToAdd.Add(TorrentTags.Canonical(tag));
-            }
+                tagsToAdd.UnionWith(ConfiguredTags(cfg));
 
             if (cfg.SuperSeedMode.HasValue && MatchesTracker(cfg, applicableTrackers)) superSeedMode ??= cfg.SuperSeedMode.Value;
         }
@@ -1977,7 +1997,23 @@ public class SeedingService : ISeedingService
         {
             if (await ReadMutationTargetAsync(client, torrent, ct) == null) return;
             _logger.LogInformation("AddTags: adding {Tags} to [{Name}]", string.Join(", ", newTags), torrent.Name);
-            if (!await client.AddTagsAsync(new List<string> { torrent.Hash }, newTags, ct)) throw new IOException("Torrent client rejected tracker tag update.");
+            var deferred = false;
+            async Task<bool> CanDispatchAsync()
+            {
+                var current = await ReadMutationTargetAsync(client, torrent, ct);
+                if (current == null) { deferred = true; return false; }
+                var freshTrackers = await ReadTrackerEvidenceAsync(client, current, ct);
+                var applicableTags = actionTrackers.Where(rule => removedTrackerOrigins.Contains(rule)
+                        || MatchesTracker(rule, freshTrackers))
+                    .SelectMany(ConfiguredTags).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                deferred = !newTags.All(applicableTags.Contains) || await ReadMutationTargetAsync(client, current, ct) == null;
+                return !deferred;
+            }
+            var accepted = client is RegisteredTorrentClient registered
+                ? await registered.UpdateVerifiedTagsAsync(torrent.Hash, newTags, true, CanDispatchAsync, ct)
+                : await client.AddTagsAsync([torrent.Hash], newTags, ct);
+            if (deferred) return;
+            if (!accepted) throw new IOException("Torrent client rejected tracker tag update.");
             _logger.LogInformation("Client accepted tracker tag update for {Hash} on {Client}", torrent.Hash, torrent.ClientInstanceId);
         }
     }

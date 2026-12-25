@@ -414,9 +414,14 @@ public partial class TorrentProcessor : ITorrentProcessor
                     && ReferenceEquals(_qbitManager.GetClient(instance), client) && _config.IsOperationCurrent() && !hashes.Contains(t.Hash)))
                     entry.AutoDeletePendingAddedOn = null;
                 if (_issues != null)
-                    foreach (var issue in issues[instance].Where(i => i.LastObserved <= observedAt && !hashes.Contains(i.SubjectId)))
-                        await _issues.ResolveAsync(new(issue.Code, issue.Category, issue.Title, issue.Impact, issue.Remediation,
-                            issue.ArrInstance, issue.ClientInstance, issue.SubjectType, issue.SubjectId, issue.Severity, issue.Target), ct);
+                    foreach (var issue in issues[instance].Where(i => i.LastObserved < observedAt
+                        && !string.IsNullOrWhiteSpace(i.SubjectId) && !hashes.Contains(i.SubjectId)))
+                    {
+                        if (!ReferenceEquals(_qbitManager.GetClient(instance), client) || !_config.IsOperationCurrent()) break;
+                        await _issues.ResolveVerifiedAsync(new(issue.Code, issue.Category, issue.Title, issue.Impact, issue.Remediation,
+                            issue.ArrInstance, issue.ClientInstance, issue.SubjectType, issue.SubjectId, issue.Severity, issue.Target),
+                            observedAt, "Confirmed torrent absence from current complete client inventory", ct);
+                    }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -1499,13 +1504,26 @@ public partial class TorrentProcessor : ITorrentProcessor
             var hasAllowedSeeding = HasTag(torrent, AllowedSeedingTag);
             var hasFreeSpacePaused = HasTag(torrent, FreeSpacePausedTag);
 
+            async Task<bool> StillWantsSeedingTagAsync(TorrentInfo latest, bool adding)
+            {
+                var latestState = ParseTorrentState(latest.State);
+                if (latest.SuperSeeding || latestState == TorrentState.ForcedUploading) return false;
+                latest.ObservedAtUnixSeconds = _clock.GetUtcNow().ToUnixTimeSeconds();
+                // Re-evaluate the ordinary seeding limit and HnR decision after tag receipt admission.
+                var removal = await _seedingService.ShouldRemoveTorrentAsync(latest, ct);
+                var freeSpacePaused = HasTag(latest, FreeSpacePausedTag);
+                var allowed = HasTag(latest, AllowedSeedingTag);
+                var keepSeeding = !(IsUploadingState(latestState) && removal) || freeSpacePaused;
+                return adding ? keepSeeding && !allowed && !freeSpacePaused : !keepSeeding && allowed || freeSpacePaused;
+            }
+
             if (leaveAlone && !hasAllowedSeeding && !hasFreeSpacePaused)
             {
-                await AddTagAsync(torrent, client, AllowedSeedingTag, ct);
+                await UpdateRoutineTagAsync(torrent, client, AllowedSeedingTag, true, latest => StillWantsSeedingTagAsync(latest, true), ct);
             }
             else if ((!leaveAlone && hasAllowedSeeding) || hasFreeSpacePaused)
             {
-                await RemoveTagAsync(torrent, client, AllowedSeedingTag, ct);
+                await UpdateRoutineTagAsync(torrent, client, AllowedSeedingTag, false, latest => StillWantsSeedingTagAsync(latest, false), ct);
             }
         }
 
@@ -1799,6 +1817,12 @@ public partial class TorrentProcessor : ITorrentProcessor
         var isIgnored = HasTag(torrent, IgnoredTag);
         var isFreeSpacePaused = HasTag(torrent, FreeSpacePausedTag);
 
+        bool SameStallTagEvidence(TorrentInfo latest) => latest.State == torrent.State && latest.Progress == torrent.Progress
+            && latest.LastActivity == torrent.LastActivity && latest.ObservedAmountLeft == torrent.ObservedAmountLeft
+            && AvailabilityIndicatesStall(latest, arrCfg) == AvailabilityIndicatesStall(torrent, arrCfg)
+            && AvailabilityStallUnknown(latest, arrCfg) == AvailabilityStallUnknown(torrent, arrCfg)
+            && HasTag(latest, FreeSpacePausedTag) == isFreeSpacePaused;
+
         var isStalledState = (state is TorrentState.MetadataDownloading or TorrentState.ForcedMetaDL
             or TorrentState.StalledDownloading)
             && !isIgnored && !isFreeSpacePaused;
@@ -1820,7 +1844,8 @@ public partial class TorrentProcessor : ITorrentProcessor
                 {
                     var client = _qbitManager.GetClient(torrent.QBitInstanceName);
                     if (client != null)
-                        await RemoveStalledTagAsync(torrent, client, ct);
+                        await UpdateRoutineTagAsync(torrent, client, AllowedStalledTag, false,
+                            latest => Task.FromResult(SameStallTagEvidence(latest)), ct);
                 }
                 return false;
             }
@@ -1830,10 +1855,11 @@ public partial class TorrentProcessor : ITorrentProcessor
                 ? torrent.AddedOn
                 : torrent.LastActivity;
             stallReference = Math.Max(stallReference, pause.ResumedAt);
-            var graceMet = !_dbContext.Database.IsSqlite()
-                ? timeNow >= stallReference + stalledDelaySeconds
+            var deadline = !_dbContext.Database.IsSqlite()
+                ? stallReference + stalledDelaySeconds
                 : await PersistedTorrentTimers.RetryAsync(_dbContext, torrent, () => DownloadStallTracker.ObserveDeadline(_dbContext, _config.GetTorrentClient(torrent.ClientInstanceId),
-                    torrent, timeNow, pause.ResumedAt, stalledDelaySeconds, additional: false), ct, _logger, _issues) is { } expiry && timeNow >= expiry;
+                    torrent, timeNow, pause.ResumedAt, stalledDelaySeconds, additional: false), ct, _logger, _issues);
+            var graceMet = deadline is { } expiry && timeNow >= expiry;
             if (stalledDelay > 0 && graceMet)
             {
                 _logger.LogInformation("Stalled delay expired for [{Name}]", torrent.Name);
@@ -1845,7 +1871,9 @@ public partial class TorrentProcessor : ITorrentProcessor
             {
                 var client = _qbitManager.GetClient(torrent.QBitInstanceName);
                 if (client != null)
-                    await AddStalledTagAsync(torrent, client, ct);
+                    await UpdateRoutineTagAsync(torrent, client, AllowedStalledTag, true, latest => Task.FromResult(
+                        SameStallTagEvidence(latest) && !FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, latest)
+                        && (stalledDelay < 0 || !deadline.HasValue || _clock.GetUtcNow().ToUnixTimeSeconds() < deadline.Value)), ct);
 
             }
             if (!continuousStallHold && _importService != null && arrCfg?.Torrent.ReSearchStalled == true && !FailedTorrentRouting.Enabled(arrCfg)
@@ -1871,7 +1899,8 @@ public partial class TorrentProcessor : ITorrentProcessor
         {
             var client = _qbitManager.GetClient(torrent.QBitInstanceName);
             if (client != null)
-                await RemoveStalledTagAsync(torrent, client, ct);
+                await UpdateRoutineTagAsync(torrent, client, AllowedStalledTag, false,
+                    latest => Task.FromResult(SameStallTagEvidence(latest)), ct);
             return false;
         }
 
@@ -2321,10 +2350,8 @@ public partial class TorrentProcessor : ITorrentProcessor
     // TAG HELPERS
     // ========================================================================================
 
-    /// <summary>
-    /// Add a tag to a torrent (respects tagless mode).
-    /// </summary>
-    private async Task AddTagAsync(TorrentInfo torrent, ITorrentClient client, string tag, CancellationToken ct)
+    private async Task UpdateRoutineTagAsync(TorrentInfo torrent, ITorrentClient client, string tag, bool adding,
+        Func<TorrentInfo, Task<bool>> stillApplies, CancellationToken ct)
     {
         if (!TorrentLibraryIdentity.IsBound(torrent) || !await LibraryTargetCurrentAsync(client, torrent, ct)) return;
         if (_config.Settings.Tagless || _qbitManager.GetClient(torrent.QBitInstanceName)?.Capabilities.Tags == false)
@@ -2334,44 +2361,41 @@ public partial class TorrentProcessor : ITorrentProcessor
             {
                 switch (tag)
                 {
-                    case AllowedSeedingTag: entry.AllowedSeeding = true; break;
-                    case AllowedStalledTag: entry.AllowedStalled = true; break;
-                    case FreeSpacePausedTag: entry.FreeSpacePaused = true; break;
+                    case AllowedSeedingTag: entry.AllowedSeeding = adding; break;
+                    case AllowedStalledTag: entry.AllowedStalled = adding; break;
+                    case FreeSpacePausedTag: entry.FreeSpacePaused = adding; break;
                 }
                 await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
             }
         }
         else
         {
-            if (!await client.AddTagsAsync(new List<string> { torrent.Hash }, new List<string> { tag }, ct))
-                throw new IOException("Torrent client did not apply the requested tag update.");
-        }
-    }
-
-    /// <summary>
-    /// Remove a tag from a torrent (respects tagless mode).
-    /// </summary>
-    private async Task RemoveTagAsync(TorrentInfo torrent, ITorrentClient client, string tag, CancellationToken ct)
-    {
-        if (!TorrentLibraryIdentity.IsBound(torrent) || !await LibraryTargetCurrentAsync(client, torrent, ct)) return;
-        if (_config.Settings.Tagless || _qbitManager.GetClient(torrent.QBitInstanceName)?.Capabilities.Tags == false)
-        {
-            var entry = await TorrentLibraryIdentity.BoundRows(_dbContext, torrent, _config).FirstOrDefaultAsync(ct);
-            if (entry != null)
+            var deferred = false;
+            var owner = TorrentLibraryIdentity.Owner(_config, torrent);
+            async Task<bool> CanDispatchAsync()
             {
-                switch (tag)
+                var current = await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, client, torrent, ct);
+                if (current == null || TorrentLibraryIdentity.Owner(_config, current) != owner
+                    || HasTag(current, tag) == adding || !await stillApplies(current))
                 {
-                    case AllowedSeedingTag: entry.AllowedSeeding = false; break;
-                    case AllowedStalledTag: entry.AllowedStalled = false; break;
-                    case FreeSpacePausedTag: entry.FreeSpacePaused = false; break;
+                    deferred = true;
+                    return false;
                 }
-                await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
+                // The HnR/policy read can await external evidence; fence that exact native snapshot again.
+                var final = tag == AllowedSeedingTag && current.Progress == 1 && current.ObservedAmountLeft == 0
+                    ? await SeedingService.ReadRemovalTargetAsync(_config, _qbitManager, client, current,
+                        TorrentRemovalIntent.SeedingLimit, registrationLossRetirement: false, ct)
+                    : await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, client, current, ct, exactRemovalCandidate: true);
+                deferred = final == null || final.Tags != current.Tags || TorrentLibraryIdentity.Owner(_config, final) != owner
+                    || tag == AllowedStalledTag && !await stillApplies(final);
+                return !deferred;
             }
-        }
-        else
-        {
-            if (!await client.RemoveTagsAsync([torrent.Hash], TorrentTags.ForRemoval(torrent.Tags, tag), ct))
-                throw new IOException("Torrent client did not apply the requested tag update.");
+            List<string> tags = adding ? [tag] : TorrentTags.ForRemoval(torrent.Tags, tag);
+            var accepted = client is RegisteredTorrentClient registered
+                ? await registered.UpdateVerifiedTagsAsync(torrent.Hash, tags, adding, CanDispatchAsync, ct)
+                : adding ? await client.AddTagsAsync([torrent.Hash], tags, ct) : await client.RemoveTagsAsync([torrent.Hash], tags, ct);
+            if (deferred) return;
+            if (!accepted) throw new IOException("Torrent client did not apply the requested tag update.");
         }
     }
 
@@ -2924,48 +2948,4 @@ public partial class TorrentProcessor : ITorrentProcessor
 
     private string? FileExclusionReason(string filePath, TorrentConfig cfg, RegexOptions regexOptions, SharedFileFilterService.View? view = null)
         => FileFilterMatcher.LocalReason(filePath, cfg, regexOptions) ?? (cfg.SharedFileFilters.Count == 0 ? null : (view ?? _sharedFilters?.Capture(cfg))?.Match(filePath));
-
-    /// <summary>
-    /// Add torrentarr-allowed_stalled tag (or set DB column in tagless mode).
-    /// </summary>
-    private async Task AddStalledTagAsync(TorrentInfo torrent, ITorrentClient client, CancellationToken ct)
-    {
-        if (!TorrentLibraryIdentity.IsBound(torrent) || !await LibraryTargetCurrentAsync(client, torrent, ct)) return;
-        if (_config.Settings.Tagless || _qbitManager.GetClient(torrent.QBitInstanceName)?.Capabilities.Tags == false)
-        {
-            var entry = await TorrentLibraryIdentity.BoundRows(_dbContext, torrent, _config).FirstOrDefaultAsync(ct);
-            if (entry != null)
-            {
-                entry.AllowedStalled = true;
-                await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
-            }
-        }
-        else
-        {
-            if (!await client.AddTagsAsync(new List<string> { torrent.Hash }, new List<string> { AllowedStalledTag }, ct))
-                throw new IOException("Torrent client did not apply the requested tag update.");
-        }
-    }
-
-    /// <summary>
-    /// Remove torrentarr-allowed_stalled tag (or clear DB column in tagless mode).
-    /// </summary>
-    private async Task RemoveStalledTagAsync(TorrentInfo torrent, ITorrentClient client, CancellationToken ct)
-    {
-        if (!TorrentLibraryIdentity.IsBound(torrent) || !await LibraryTargetCurrentAsync(client, torrent, ct)) return;
-        if (_config.Settings.Tagless || _qbitManager.GetClient(torrent.QBitInstanceName)?.Capabilities.Tags == false)
-        {
-            var entry = await TorrentLibraryIdentity.BoundRows(_dbContext, torrent, _config).FirstOrDefaultAsync(ct);
-            if (entry != null)
-            {
-                entry.AllowedStalled = false;
-                await _dbContext.SaveChangesWithRetryAsync(_logger, _restartCoordinator, cancellationToken: ct);
-            }
-        }
-        else
-        {
-            if (!await client.RemoveTagsAsync([torrent.Hash], TorrentTags.ForRemoval(torrent.Tags, AllowedStalledTag), ct))
-                throw new IOException("Torrent client did not apply the requested tag update.");
-        }
-    }
 }

@@ -818,6 +818,8 @@ public sealed class TorrentProcessorImportAllowlistTests : IDisposable
         AddedOn = 1,
         Name = "Movie",
         Category = "radarr",
+        Tags = "",
+        SuperSeeding = false,
         AmountLeft = 1,
         ContentPath = contentPath,
         SavePath = Path.GetDirectoryName(contentPath) ?? contentPath,

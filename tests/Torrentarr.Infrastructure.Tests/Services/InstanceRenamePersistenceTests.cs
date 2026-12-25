@@ -164,15 +164,26 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         _db.MaintenanceState.AsNoTracking().Should().NotContain(row => row.Key.StartsWith("QBIT-BEFORE|"));
     }
 
-    [Fact]
-    public async Task RenameUpdatesBothOwnersOfAnInFlightQueueAction()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RenameUpdatesBothOwnersOfAnInFlightQueueAction(bool scoped)
     {
         _before.ArrInstances["Radarr-before"] = new();
         _after.ArrInstances["Radarr-after"] = new();
         _loader.SaveConfig(_before);
         _renames["Radarr-before"] = "Radarr-after";
-        var oldKey = MaintenancePersistence.Key("qBit-before", "abc", "stalled-queue");
-        MaintenancePersistence.Write(_db, oldKey, new { Client = "qBit-before", Arr = "Radarr-before", Stage = "removing", Server = "same-server" });
+        var binding = scoped ? new string('B', 64) : null;
+        var kind = binding == null ? "stalled-queue" : "endpoint:" + binding + "|stalled-queue";
+        var oldKey = MaintenancePersistence.Key("qBit-before", "abc", kind);
+        MaintenancePersistence.Write(_db, oldKey, new
+        {
+            Client = "qBit-before",
+            Arr = "Radarr-before",
+            Stage = "removing",
+            Server = "same-server",
+            NativeEndpointBinding = binding
+        });
 
         _db.SonarrSearchRetries.AddRange(
             new SonarrSearchRetry { ArrInstance = "Radarr-before", DownloadId = "abc", BlocklistPending = true },
@@ -182,7 +193,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
 
         await InstanceRenamePersistence.SaveAsync(_before, _after, _renames, _loader, _db);
 
-        var key = MaintenancePersistence.Key("qBit-after", "abc", "stalled-queue");
+        var key = MaintenancePersistence.Key("qBit-after", "abc", kind);
         var row = await _db.MaintenanceState.AsNoTracking().SingleAsync();
         row.Key.Should().Be(key);
         var receipt = JObject.Parse(row.Data);
@@ -190,6 +201,7 @@ public sealed class InstanceRenamePersistenceTests : IDisposable
         receipt.Value<string>("Arr").Should().Be("Radarr-after");
         receipt.Value<string>("Stage").Should().Be("removing");
         receipt.Value<string>("Server").Should().Be("same-server");
+        receipt.Value<string>("NativeEndpointBinding").Should().Be(binding);
         var renamedRetries = await _db.SonarrSearchRetries.AsNoTracking().ToListAsync();
         renamedRetries.Should().OnlyContain(retry => retry.ArrInstance == "Radarr-after");
         renamedRetries.Select(retry => retry.ActionId).Should().BeEquivalentTo(new[] { "", "first", "second" });

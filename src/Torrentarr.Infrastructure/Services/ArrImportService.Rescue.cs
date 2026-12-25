@@ -342,8 +342,8 @@ public partial class ArrImportService
             {
                 Task<JToken> Read(string resource) => importClient.ReadImportAsync(resource, token);
                 var movie = await Read($"movie/{freshQueue[0].MovieId}");
-                if (movie is not JObject current || current["id"]?.Value<int?>() != freshQueue[0].MovieId
-                    || current["movieFileId"]?.Value<int?>() != 0 || current["hasFile"]?.Value<bool?>() == true)
+                if (movie is not JObject current || !ExactMedia(current, freshQueue[0].MovieId!.Value)
+                    || await ReadMovieFileIdAsync(Read, current, freshQueue[0].MovieId!.Value) != 0)
                     return ImportRescueOutcome.NotApplicable;
                 if (arr.Search.ForceMinimumCustomFormat)
                 {
@@ -514,16 +514,19 @@ public partial class ArrImportService
         var candidatePath = ClientPathKey(candidate["path"]?.Value<string>());
         var contentPath = ClientPathKey(queue.OutputPath);
         if (candidatePath != contentPath && !candidatePath.StartsWith(contentPath + "/", StringComparison.Ordinal)) return null;
-        if (candidate["movie"]?["id"]?.Value<int?>() != queue.MovieId || candidate["movieFileId"]?.Value<int?>() > 0
+        if (ArrQueuePaging.HasAmbiguousFields(candidate) || queue.MovieId is not (> 0 and var movieId) || !ExactMedia(candidate["movie"], movieId)
+            || !ExactOptionalField(candidate, "movieFileId") || !ArrCatalogInventory.OptionalInteger(candidate["movieFileId"], 0)
+            || FormatInteger(candidate["movieFileId"]) > 0 || candidate["downloadId"]?.Type != JTokenType.String
             || !string.Equals(candidate["downloadId"]?.Value<string>(), torrent.Hash, StringComparison.OrdinalIgnoreCase)
-            || candidate["rejections"] is not JArray { Count: 0 } || candidate["quality"] is not JObject
-            || candidate["quality"]?["quality"]?["id"]?.Value<int?>() is not > 0 || candidate["languages"] is not JArray { Count: > 0 }) return null;
+            || candidate["rejections"] is not JArray { Count: 0 } || candidate["quality"] is not JObject quality || ArrQueuePaging.HasAmbiguousFields(quality)
+            || quality["quality"] is not JObject qualityType || ArrQueuePaging.HasAmbiguousFields(qualityType)
+            || FormatInteger(qualityType["id"]) is not > 0 || candidate["languages"] is not JArray { Count: > 0 }) return null;
         var owned = eligible[candidatePath];
         if (owned.File.Progress is not >= 1 || owned.LocalPath == null || owned.LocalRoot == null
             || paths.ValidateLocalPath(owned.LocalPath, owned.LocalRoot, true) != null) return null;
         var info = new FileInfo(owned.LocalPath);
         if (!info.Exists || info.Length <= 0 || owned.File.Size <= 0 || info.Length != owned.File.Size
-            || candidate["size"]?.Value<long?>() != info.Length) return null;
+            || candidate["size"] is not JValue { Type: JTokenType.Integer, Value: long size } || size != info.Length) return null;
         var payload = new JObject
         {
             ["path"] = candidate["path"]!.DeepClone(),

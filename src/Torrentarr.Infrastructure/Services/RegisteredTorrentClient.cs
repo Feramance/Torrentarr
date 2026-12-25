@@ -29,9 +29,7 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
     {
         lock (_gate)
         {
-            if (isCurrent != null && !isCurrent())
-                throw new MutationNotDispatchedException("The torrent client connection configuration has changed.");
-            if (_retired) throw new ObjectDisposedException(nameof(RegisteredTorrentClient));
+            RequireCurrent();
             _active++;
         }
         try { return await request(); }
@@ -43,6 +41,13 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
                 DisposeIfIdle();
             }
         }
+    }
+
+    // Caller holds the request gate; retirement before admission has no remote outcome.
+    private void RequireCurrent()
+    {
+        if (_retired || isCurrent != null && !isCurrent())
+            throw new MutationNotDispatchedException("The torrent client connection has been retired or changed.");
     }
 
     public void Dispose()
@@ -101,7 +106,11 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
 
     internal Task<bool> UpdateVerifiedTagAsync(string hash, string tag, bool adding, Func<Task<bool>> canDispatch,
         CancellationToken ct, bool exactRemoval = false)
-        => UpdateAssignmentsAsync([hash], [tag], adding, ct, canDispatch, exactRemoval);
+        => UpdateVerifiedTagsAsync(hash, [tag], adding, canDispatch, ct, exactRemoval);
+
+    internal Task<bool> UpdateVerifiedTagsAsync(string hash, List<string> tags, bool adding, Func<Task<bool>> canDispatch,
+        CancellationToken ct, bool exactRemoval = false)
+        => UpdateAssignmentsAsync([hash], tags, adding, ct, canDispatch, exactRemoval);
 
     private Task<bool> UpdateAssignmentsAsync(List<string> hashes, List<string> tags, bool adding, CancellationToken ct,
         Func<Task<bool>>? canDispatch = null, bool exactRemoval = false)
@@ -110,12 +119,18 @@ internal sealed class RegisteredTorrentClient(ITorrentClient client, TorrentClie
         if (allowed.Count == 0) return Task.FromResult(true);
         return UseAsync(async () =>
         {
+            async Task<bool> CurrentAssignmentAsync()
+            {
+                if (canDispatch != null && !await canDispatch()) return false;
+                lock (_gate) RequireCurrent();
+                return true;
+            }
             if (scopes == null)
-                return (canDispatch == null || await canDispatch())
+                return await CurrentAssignmentAsync()
                     && (adding ? await client.AddTagsAsync(hashes, allowed, ct) : await client.RemoveTagsAsync(hashes, allowed, ct));
             await using var scope = scopes.CreateAsyncScope();
             return await TagAssignmentCommands.ApplyAsync(scope.ServiceProvider.GetRequiredService<TorrentarrDbContext>(),
-                _tagScope, client, hashes, allowed, adding, ct, canDispatch, exactRemoval);
+                _tagScope, client, hashes, allowed, adding, ct, CurrentAssignmentAsync, exactRemoval);
         });
     }
 

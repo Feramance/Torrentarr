@@ -55,8 +55,8 @@ public interface ISafeDeletionService
     Task<SafeDeletionResult> RemoveUnregisteredTorrentAsync(string clientInstanceId, string hash, TorrentInventory inventory, string trackerKey, CancellationToken ct = default)
         => Task.FromResult(new SafeDeletionResult(false, true, 0, "Registration cleanup is unsupported by this deletion service."));
     Task<SafeDeletionResult> QuarantineFileAsync(string clientInstanceId, string localPath, CancellationToken ct = default, string? reviewedIdentity = null);
-    Task<SafeDeletionResult> DeleteOrphanFileAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default, string? reviewedIdentity = null);
-    Task<SafeDeletionResult> DeleteEmptyOrphanDirectoryAsync(string clientInstanceId, string localPath, TorrentInventory inventory, CancellationToken ct = default, string? reviewedIdentity = null);
+    Task<SafeDeletionResult> DeleteOrphanFileAsync(string clientInstanceId, string localPath, TorrentInventory? inventory, CancellationToken ct = default, string? reviewedIdentity = null);
+    Task<SafeDeletionResult> DeleteEmptyOrphanDirectoryAsync(string clientInstanceId, string localPath, TorrentInventory? inventory, CancellationToken ct = default, string? reviewedIdentity = null);
     IReadOnlyList<string> GetRecoveryPaths() => [];
     IReadOnlyList<RecycleEntry> InspectRecycleEntries(string clientInstanceId) => [];
     IReadOnlyList<RecycleFileSnapshot> InspectRecycleFiles(RecycleEntry entry) => [];

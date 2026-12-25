@@ -21,40 +21,86 @@ public partial class ArrImportService
     private sealed record StalledQueueAction(string Arr, string Server, string Category, long AddedOn,
         string ClientEndpoint, string Client, string Hash, string TorrentCategory, int[] Rows, SearchCandidate[] Candidates, bool Replace, string Stage,
         string? ContentPath = null, bool RequireStall = true, int? InFlightRow = null, int[]? ConfirmedRows = null, Dictionary<int, string>? QueueEvidence = null, string? ActionId = null, bool UnregisteredDownload = false,
-        bool RequireClientRoute = false, bool AttributionPending = false, string? ArrType = null, bool ConfiguredQueueRejection = false);
+        bool RequireClientRoute = false, bool AttributionPending = false, string? ArrType = null, bool ConfiguredQueueRejection = false, string? NativeEndpointBinding = null);
 
-    private static string StalledQueueKey(TorrentInfo torrent) =>
-        MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "stalled-queue");
+    private static string StalledQueueKey(TorrentInfo torrent) => QueueReceiptEndpointScope.Key(torrent, "stalled-queue");
 
-    private static string StalledQueueServerKey(TorrentInfo torrent, ArrInstanceConfig arr) =>
-        StalledQueueKey(torrent) + ":" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+    private static string LegacyStalledQueueKey(TorrentInfo torrent) =>
+        QueueReceiptEndpointScope.LegacyKey(torrent, "stalled-queue");
+
+    private static string StalledQueueServerKey(TorrentInfo torrent, ArrInstanceConfig arr, bool legacy = false) =>
+        (legacy ? LegacyStalledQueueKey(torrent) : StalledQueueKey(torrent)) + ":" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Encoding.UTF8.GetBytes(RadarrSearchReceipt.CanonicalEndpoint(arr.URI))));
 
     private static IQueryable<Database.Models.MaintenanceState> StalledQueueReceipts(TorrentarrDbContext db, TorrentInfo torrent)
     {
-        var key = StalledQueueKey(torrent);
-        return db.MaintenanceState.AsNoTracking().Where(row => row.Key == key || row.Key.StartsWith(key + ":"));
+        var key = LegacyStalledQueueKey(torrent);
+        var scoped = QueueReceiptEndpointScope.ScopedPrefix(torrent);
+        return db.MaintenanceState.AsNoTracking().Where(row => row.Key == key || row.Key.StartsWith(key + ":")
+            || row.Key.StartsWith(scoped) && (row.Key.EndsWith("|stalled-queue") || row.Key.Contains("|stalled-queue:")));
+    }
+
+    private static StalledQueueAction? ReadStalledQueueReceipt(string key, string raw)
+    {
+        try
+        {
+            var action = JsonConvert.DeserializeObject<StalledQueueAction>(raw);
+            return action != null && (action.NativeEndpointBinding == null || QueueReceiptEndpointScope.Known(action.NativeEndpointBinding))
+                && QueueReceiptEndpointScope.KeyMatches(key, action.NativeEndpointBinding) ? action : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    private static bool StalledQueueEndpointMatches(StalledQueueAction action, TorrentInfo torrent, TorrentClientInstanceConfig settings) =>
+        HashMatches(action.Hash, torrent.Hash) && HashMatches(action.Client, torrent.ClientInstanceId)
+        && (action.NativeEndpointBinding == null ? action.ClientEndpoint == ParkingClientIdentity(settings)
+            : QueueReceiptEndpointScope.AppliesToCurrent(action.NativeEndpointBinding, torrent));
+
+    private static bool StalledQueueApplies(StalledQueueAction? action, TorrentInfo torrent) =>
+        action == null || !QueueReceiptEndpointScope.Different(action.NativeEndpointBinding, torrent);
+
+    private bool OtherEndpointHasUnconfirmedQueueRows(TorrentInfo torrent, string server, IEnumerable<int> rows)
+    {
+        if (!QueueReceiptEndpointScope.Known(torrent.EndpointBinding)) return false;
+        var ids = rows.ToHashSet();
+        if (ids.Count == 0) return false;
+        // A previous or unbound torrent endpoint cannot make an in-flight
+        // external Arr mutation safe to repeat on the same server and row ID.
+        if (FailedTorrentReceipt.Rows(_dbContext, torrent).AsEnumerable()
+            .Select(row => FailedTorrentReceipt.Parse(row.Data, row.Key)).Any(receipt => receipt.Server == server
+                && (receipt.NativeEndpointBinding == null || QueueReceiptEndpointScope.Different(receipt.NativeEndpointBinding, torrent))
+                && (receipt.AttemptedQueueIds ?? []).Except(receipt.ConfirmedQueueIds ?? []).Any(ids.Contains)))
+            return true;
+        return StalledQueueReceipts(_dbContext, torrent).AsEnumerable()
+            .Select(row => ReadStalledQueueReceipt(row.Key, row.Data)).Any(action => action == null
+                || action.Server == server && (action.NativeEndpointBinding == null || QueueReceiptEndpointScope.Different(action.NativeEndpointBinding, torrent))
+                && (action.InFlightRow is > 0 ? new[] { action.InFlightRow.Value }
+                    : action.Stage is "attempted" or "removed-attempted" ? action.Rows ?? [] : [])
+                .Except(action.ConfirmedRows ?? []).Any(ids.Contains));
     }
 
     private static bool CanDeferStalledQueueAction(StalledQueueAction? action) =>
-        action is { InFlightRow: null, AttributionPending: false } && (action.Stage == "done" || action.Stage == "prepared"
+        action is { InFlightRow: null, AttributionPending: false }
+        && (action.NativeEndpointBinding == null || QueueReceiptEndpointScope.Known(action.NativeEndpointBinding))
+        && (action.Stage == "done" || action.Stage == "prepared"
             && action.ContentPath != null && action.QueueEvidence != null && action.ConfirmedRows is not { Length: > 0 });
 
     internal static bool CanDeferStalledQueueIssue(TorrentarrDbContext db, TorrentInfo torrent) =>
-        StalledQueueReceipts(db, torrent).Select(row => row.Data).AsEnumerable()
-            .Select(JsonConvert.DeserializeObject<StalledQueueAction>)
-            .Where(action => action == null || torrent.AddedOn <= 0 || action.AddedOn <= 0 || action.AddedOn == torrent.AddedOn)
-            .All(CanDeferStalledQueueAction);
+        StalledQueueReceipts(db, torrent).AsEnumerable()
+            .Select(row => ReadStalledQueueReceipt(row.Key, row.Data))
+            .Where(action => StalledQueueApplies(action, torrent)
+                && (action == null || torrent.AddedOn <= 0 || action.AddedOn <= 0 || action.AddedOn == torrent.AddedOn))
+            .All(action => CanDeferStalledQueueAction(action) && (!QueueReceiptEndpointScope.Known(torrent.EndpointBinding)
+                || QueueReceiptEndpointScope.Known(action!.NativeEndpointBinding)));
 
     internal static bool HasPendingSecondaryQueueAttribution(TorrentarrDbContext db, TorrentInfo torrent)
     {
         if (!db.Database.IsSqlite()) return false;
-        var prefix = StalledQueueKey(torrent) + ":";
-        return db.MaintenanceState.AsNoTracking().Where(row => row.Key.StartsWith(prefix))
-            .Select(row => row.Data).AsEnumerable()
-            .Select(JsonConvert.DeserializeObject<StalledQueueAction>)
-            .Any(action => action == null || action.AddedOn == torrent.AddedOn
-                && (action.AttributionPending || action.InFlightRow.HasValue || action.Stage is "attempted" or "removed-attempted"));
+        return StalledQueueReceipts(db, torrent).Where(row => row.Key.Contains("|stalled-queue:"))
+            .AsEnumerable().Select(row => ReadStalledQueueReceipt(row.Key, row.Data))
+            .Any(action => StalledQueueApplies(action, torrent) && (action == null
+                || (torrent.AddedOn <= 0 || action.AddedOn <= 0 || action.AddedOn == torrent.AddedOn)
+                    && (action.AttributionPending || action.InFlightRow.HasValue || action.Stage is "attempted" or "removed-attempted")));
     }
 
     public Task PrepareStalledBlocklistAsync(TorrentInfo torrent, string category, CancellationToken ct = default) =>
@@ -75,21 +121,44 @@ public partial class ArrImportService
         if (instance == null || !_config.ArrInstances.TryGetValue(instance, out var arr) || requireStall && FailedTorrentRouting.Enabled(arr))
             return;
 
-        var legacyKey = StalledQueueKey(torrent);
-        var scopedPrimary = StalledQueueServerKey(torrent, arr);
-        var primaryKey = await _dbContext.MaintenanceState.AnyAsync(row => row.Key == scopedPrimary, ct)
-            ? scopedPrimary : legacyKey;
+        var legacyKey = LegacyStalledQueueKey(torrent);
+        var currentKey = StalledQueueKey(torrent);
+        var applicable = (await StalledQueueReceipts(_dbContext, torrent).ToListAsync(ct))
+            .Select(row => (row.Key, Action: ReadStalledQueueReceipt(row.Key, row.Data)))
+            .Where(row => StalledQueueApplies(row.Action, torrent)
+                && (row.Action == null || row.Action.Stage != "done" || row.Action.AddedOn == torrent.AddedOn)).ToArray();
+        if (applicable.Any(row => row.Action == null))
+        {
+            await ReportStalledQueueHoldAsync(torrent, instance, new IOException("An earlier queue action has contradictory or missing endpoint evidence."), ct);
+            return;
+        }
+        string? ExistingKey(ArrInstanceConfig target, params string[] candidates)
+        {
+            var existing = applicable.Where(row => candidates.Contains(row.Key)).ToArray();
+            var server = ArrActivityTracking.ServerKey(target);
+            var forServer = existing.Where(row => row.Action == null || row.Action.Server == server).ToArray();
+            if (forServer.Length == 1) return forServer[0].Key;
+            if (existing.Length == 1) return existing[0].Key;
+            if (existing.Length > 1) return null;
+            return candidates[0];
+        }
+        var primaryKey = ExistingKey(arr, currentKey, StalledQueueServerKey(torrent, arr), legacyKey, StalledQueueServerKey(torrent, arr, legacy: true));
+        if (primaryKey == null)
+        {
+            await ReportStalledQueueHoldAsync(torrent, instance, new IOException("Multiple primary queue action receipts require verification."), ct);
+            return;
+        }
         await PrepareArrQueueBlocklistAsync(torrent, instance, arr, arr, requireStall, unregisteredDownload,
             primaryKey, requireClientRoute: false, ct, configuredQueueRejection);
-        var legacyJson = await ReadParkingReceiptAsync(legacyKey, ct);
-        var legacy = legacyJson == null ? null : JsonConvert.DeserializeObject<StalledQueueAction>(legacyJson);
+        var legacyJson = await ReadParkingReceiptAsync(primaryKey, ct);
+        var legacy = legacyJson == null ? null : ReadStalledQueueReceipt(primaryKey, legacyJson);
         // The synchronized queue is discovery only. Each matching server must prove
         // its own route with a live queue read before we record or mutate an action.
         var candidates = await QueueArrCandidatesAsync(torrent.Hash, ct);
-        var existingServers = (await StalledQueueReceipts(_dbContext, torrent).Select(row => row.Data).ToListAsync(ct))
-            .Select(JsonConvert.DeserializeObject<StalledQueueAction>)
+        var existingServers = (await StalledQueueReceipts(_dbContext, torrent).ToListAsync(ct))
+            .Select(row => ReadStalledQueueReceipt(row.Key, row.Data))
             .OfType<StalledQueueAction>()
-            .Where(action => action.AddedOn == torrent.AddedOn && action.RequireClientRoute && action.Stage == "prepared")
+            .Where(action => StalledQueueApplies(action, torrent) && action.AddedOn == torrent.AddedOn && action.RequireClientRoute && action.Stage == "prepared")
             .Select(action => action.Arr);
         var servers = new HashSet<string>(StringComparer.Ordinal) { RadarrSearchReceipt.CanonicalEndpoint(arr.URI) };
         foreach (var name in candidates.Concat(existingServers).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase))
@@ -101,12 +170,18 @@ public partial class ArrImportService
                 || !servers.Add(RadarrSearchReceipt.CanonicalEndpoint(other.URI))) continue;
             // Do not create a second receipt if this server was previously the
             // primary integration for this same torrent incarnation.
-            if (legacy?.AddedOn == torrent.AddedOn && (legacy.Server == ArrActivityTracking.ServerKey(other)
+            if (legacy?.AddedOn == torrent.AddedOn && StalledQueueApplies(legacy, torrent) && (legacy.Server == ArrActivityTracking.ServerKey(other)
                 || _config.ArrInstances.TryGetValue(legacy.Arr, out var previously) && legacy.Server == ArrActivityTracking.ServerKey(previously)
                     && RadarrSearchReceipt.CanonicalEndpoint(previously.URI) == RadarrSearchReceipt.CanonicalEndpoint(other.URI)))
                 continue;
+            var otherKey = ExistingKey(other, StalledQueueServerKey(torrent, other), StalledQueueServerKey(torrent, other, legacy: true));
+            if (otherKey == null)
+            {
+                await ReportStalledQueueHoldAsync(torrent, name, new IOException("Multiple secondary queue action receipts require verification."), ct);
+                continue;
+            }
             await PrepareArrQueueBlocklistAsync(torrent, name, other, arr, requireStall, unregisteredDownload,
-                StalledQueueServerKey(torrent, other), requireClientRoute: true, ct, configuredQueueRejection);
+                otherKey, requireClientRoute: true, ct, configuredQueueRejection);
         }
     }
 
@@ -131,8 +206,22 @@ public partial class ArrImportService
         try
         {
             prior = await ReadParkingReceiptAsync(key, ct);
-            old = prior == null ? null : JsonConvert.DeserializeObject<StalledQueueAction>(prior);
+            old = prior == null ? null : ReadStalledQueueReceipt(key, prior);
+            var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
+            if (settings == null || prior != null && (old == null || !StalledQueueEndpointMatches(old, torrent, settings)))
+                throw new IOException("An earlier queue action has unverified torrent-client endpoint evidence.");
+            if (old != null && old.AddedOn != torrent.AddedOn && !CanDeferStalledQueueAction(old))
+                throw new IOException("An earlier torrent incarnation has an uncertain Arr queue outcome.");
             readReceipt = true;
+            if (old != null && prior != null && old.NativeEndpointBinding == null && QueueReceiptEndpointScope.Known(torrent.EndpointBinding))
+            {
+                var client = _qbitManager.GetClient(torrent.ClientInstanceId);
+                if (client == null || await SeedingService.ReadMutationTargetAsync(_config, _qbitManager, client, torrent, ct) == null)
+                    throw new IOException("The legacy queue action could not be tied to the current native torrent endpoint.");
+                old = old with { NativeEndpointBinding = torrent.EndpointBinding };
+                if (!await WriteStalledQueueActionAsync(key, old, prior, ct)) return;
+                prior = JsonConvert.SerializeObject(old);
+            }
             if (old?.AddedOn == torrent.AddedOn
                 && (old.Server != ArrActivityTracking.ServerKey(arr) || old.ArrType != null && !string.Equals(old.ArrType, arr.Type, StringComparison.OrdinalIgnoreCase)
                     || old.Stage != "prepared" || old.InFlightRow.HasValue
@@ -142,7 +231,7 @@ public partial class ArrImportService
             var (rows, current, otherRows) = await ReadOwnedQueueAsync(queue, torrent, removed: false, ct, requireClientRoute: requireClientRoute);
             if (!await VerifyQueueBlocklistStateAsync(torrent, lifecycle, current!, requireStall && !unregisteredDownload, ct)) return;
             if (unregisteredDownload && (_seedingService == null || (await _seedingService.EvaluateRemovalAsync(current!, TorrentRemovalIntent.UnregisteredDownload, ct))?.Allowed != true)) return;
-            var endpoint = ParkingClientIdentity(_config.GetTorrentClient(torrent.ClientInstanceId)!);
+            var endpoint = ParkingClientIdentity(settings);
             if (otherRows && (requireClientRoute || rows.Length == 0))
                 throw new IOException("The Arr output path does not match the torrent's payload.");
             if (rows.Length == 0)
@@ -152,6 +241,8 @@ public partial class ArrImportService
                     await MaintenancePersistence.FinishClaimAsync(_dbContext, key, prior, next: null);
                 return;
             }
+            if (OtherEndpointHasUnconfirmedQueueRows(torrent, ArrActivityTracking.ServerKey(arr), rows.Select(row => row.Id)))
+                throw new IOException("An earlier client endpoint has an uncertain Arr outcome for a matching queue row.");
             if (configuredQueueRejection && (arr.Torrent.RescueBlockedImports || rows.Any(row => !IsConfiguredQueueRejection(arr, row))))
                 throw new IOException("An affected Arr queue row is not a configured rejection.");
             if ((requireClientRoute && !requireStall || configuredQueueRejection) && !await IsImportInactiveAsync(_config, arr, torrent, ct))
@@ -167,7 +258,8 @@ public partial class ArrImportService
                 QueueEvidence: rows.ToDictionary(row => row.Id, QueueRowEvidence),
                 ActionId: (old?.AddedOn == torrent.AddedOn ? old.ActionId : null) ?? Guid.NewGuid().ToString("N"),
                 UnregisteredDownload: unregisteredDownload, RequireClientRoute: requireClientRoute, ArrType: arr.Type,
-                ConfiguredQueueRejection: configuredQueueRejection);
+                ConfiguredQueueRejection: configuredQueueRejection,
+                NativeEndpointBinding: QueueReceiptEndpointScope.Known(torrent.EndpointBinding) ? torrent.EndpointBinding : null);
             await WriteStalledQueueActionAsync(key, action, prior, ct);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -183,7 +275,8 @@ public partial class ArrImportService
                         arr.Category, torrent.AddedOn, ParkingClientIdentity(settings), torrent.ClientInstanceId, torrent.Hash,
                         torrent.Category, [], [], arr.ReSearch, "prepared", QueuePayloadPath(torrent.ContentPath), requireStall,
                         UnregisteredDownload: unregisteredDownload, RequireClientRoute: true, ArrType: arr.Type,
-                        ConfiguredQueueRejection: configuredQueueRejection);
+                        ConfiguredQueueRejection: configuredQueueRejection,
+                        NativeEndpointBinding: QueueReceiptEndpointScope.Known(torrent.EndpointBinding) ? torrent.EndpointBinding : null);
                     await WriteStalledQueueActionAsync(key, hold with { AttributionPending = true }, prior, ct);
                 }
             }
@@ -209,8 +302,9 @@ public partial class ArrImportService
             using var processing = ConfigMutationGuard.EnterProcessing();
             if (!_config.IsOperationCurrent()) return;
             var raw = await ReadParkingReceiptAsync(key, ct);
-            var action = raw == null ? null : JsonConvert.DeserializeObject<StalledQueueAction>(raw);
-            if (action == null || action.AddedOn != torrent.AddedOn || action.Stage == "done") return;
+            var action = raw == null ? null : ReadStalledQueueReceipt(key, raw);
+            if (raw != null && action == null) throw new IOException("The saved queue action has unverified endpoint evidence.");
+            if (action == null || !StalledQueueApplies(action, torrent) || action.AddedOn != torrent.AddedOn || action.Stage == "done") return;
             instance = action.Arr;
             if (action.AttributionPending || action.ConfiguredQueueRejection && action.Stage == "prepared") return;
             if (action.ContentPath == null || action.QueueEvidence == null || action.Stage is "attempted" or "removed-attempted")
@@ -221,7 +315,9 @@ public partial class ArrImportService
                 || action.RequireClientRoute && (!arr.Managed || arr.SearchOnly))
                 throw new IOException("The Arr instance or category changed after queue verification.");
             var settings = _config.GetTorrentClient(torrent.ClientInstanceId);
-            if (settings == null || action.ClientEndpoint != ParkingClientIdentity(settings)
+            var registered = _qbitManager.GetClient(torrent.ClientInstanceId) as RegisteredTorrentClient;
+            if (settings == null || !StalledQueueEndpointMatches(action, torrent, settings)
+                || registered != null && registered.EndpointBinding != torrent.EndpointBinding
                 || action.ContentPath != QueuePayloadPath(torrent.ContentPath))
                 throw new IOException("The owning torrent client or payload changed after queue verification.");
             if (action.RequireStall && FailedTorrentRouting.Enabled(arr)) return;
@@ -249,6 +345,8 @@ public partial class ArrImportService
                     throw new IOException("An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.");
                 if (!removed && !await VerifyQueueBlocklistStateAsync(torrent, lifecycle, current!, action.RequireStall, ct)) return;
                 var confirmed = action.ConfirmedRows ?? [];
+                if (OtherEndpointHasUnconfirmedQueueRows(torrent, action.Server, rows.Select(row => row.Id)))
+                    throw new IOException("An earlier client endpoint has an uncertain Arr outcome for a matching queue row.");
                 if (action.ConfiguredQueueRejection && (arr.Torrent.RescueBlockedImports || rows.Any(row => !IsConfiguredQueueRejection(arr, row))))
                     throw new IOException("The Arr queue is no longer a confirmed configured rejection; not sending a blocklist request.");
                 if (rows.Any(row => !action.QueueEvidence.TryGetValue(row.Id, out var savedRow)
@@ -341,13 +439,14 @@ public partial class ArrImportService
             {
                 if (!_config.IsOperationCurrent()) return;
                 cursor.Position = row.Key;
-                var action = JsonConvert.DeserializeObject<StalledQueueAction>(row.Data)!;
-                if (action.AttributionPending) continue;
+                var action = ReadStalledQueueReceipt(row.Key, row.Data);
+                if (action == null || action.AttributionPending) continue;
                 await ProcessArrQueueBlocklistAsync(row.Key, new TorrentInfo
                 {
                     Hash = action.Hash,
                     ClientInstanceId = action.Client,
                     AddedOn = action.AddedOn,
+                    EndpointBinding = action.NativeEndpointBinding,
                     Category = action.TorrentCategory,
                     ContentPath = action.ContentPath ?? ""
                 }, removed: false, budget.Token);
@@ -385,9 +484,8 @@ public partial class ArrImportService
             {
                 if (!_config.IsOperationCurrent()) return;
                 cursor.Position = row.Key;
-                StalledQueueAction? action;
-                try { action = JsonConvert.DeserializeObject<StalledQueueAction>(row.Data); }
-                catch (JsonException)
+                var action = ReadStalledQueueReceipt(row.Key, row.Data);
+                if (action == null)
                 {
                     _logger.LogWarning("A prepared Arr queue receipt is unreadable; preserving its hold.");
                     continue;
@@ -476,11 +574,17 @@ public partial class ArrImportService
                 {
                     var current = await client.GetTorrentAsync(hold.SubjectId, ct);
                     if (current != null) current.ClientInstanceId = hold.ClientInstance;
-                    var subject = new TorrentInfo { ClientInstanceId = hold.ClientInstance, Hash = hold.SubjectId };
-                    var actions = (await StalledQueueReceipts(_dbContext, subject).Select(row => row.Data).ToListAsync(ct))
-                        .Select(JsonConvert.DeserializeObject<StalledQueueAction>)
-                        .Where(action => action == null || (current == null || action.AddedOn <= 0 || action.AddedOn == current.AddedOn)
-                            && (string.IsNullOrEmpty(action.Server) || action.Server == ArrActivityTracking.ServerKey(arr)));
+                    var subject = new TorrentInfo
+                    {
+                        ClientInstanceId = hold.ClientInstance,
+                        Hash = hold.SubjectId,
+                        EndpointBinding = current?.EndpointBinding ?? (client as RegisteredTorrentClient)?.EndpointBinding
+                    };
+                    var actions = (await StalledQueueReceipts(_dbContext, subject).ToListAsync(ct))
+                        .Select(row => ReadStalledQueueReceipt(row.Key, row.Data))
+                        .Where(action => StalledQueueApplies(action, subject)
+                            && (action == null || (current == null || action.AddedOn <= 0 || action.AddedOn == current.AddedOn)
+                                && (string.IsNullOrEmpty(action.Server) || action.Server == ArrActivityTracking.ServerKey(arr))));
                     if (!actions.All(CanDeferStalledQueueAction)) continue;
                     if (stillQueued)
                     {
@@ -789,14 +893,17 @@ public partial class ArrImportService
         async Task<bool> PreparedAndStillRejected(CancellationToken token, bool final = false)
         {
             if (HasUnsettledQueueRejectionImport(torrent)) return false;
-            var actions = (await StalledQueueReceipts(_dbContext, torrent).Select(row => row.Data).ToListAsync(token))
-                .Select(JsonConvert.DeserializeObject<StalledQueueAction>).OfType<StalledQueueAction>()
-                .Where(action => action.AddedOn == torrent.AddedOn).ToArray();
+            var applicableActions = (await StalledQueueReceipts(_dbContext, torrent).ToListAsync(token))
+                .Select(row => ReadStalledQueueReceipt(row.Key, row.Data)).Where(action => StalledQueueApplies(action, torrent)).ToArray();
+            if (applicableActions.Any(action => action == null || action.NativeEndpointBinding != null
+                && !QueueReceiptEndpointScope.Known(action.NativeEndpointBinding))) return false;
+            var actions = applicableActions.OfType<StalledQueueAction>().Where(action => action.AddedOn == torrent.AddedOn).ToArray();
             if (!actions.Any(action => action.Arr == instance && action.ConfiguredQueueRejection && action.Stage is "prepared" or "removing")
                 || actions.Any(action => action.AttributionPending || action.InFlightRow.HasValue)) return false;
             foreach (var action in actions.Where(action => action.ConfiguredQueueRejection && action.Stage is "prepared" or "removing"))
             {
-                if (!_config.ArrInstances.TryGetValue(action.Arr, out var affected) || !affected.Managed
+                if (_config.GetTorrentClient(torrent.ClientInstanceId) is not { } settings || !StalledQueueEndpointMatches(action, torrent, settings)
+                    || !_config.ArrInstances.TryGetValue(action.Arr, out var affected) || !affected.Managed
                     || affected.SearchOnly || affected.Torrent.RescueBlockedImports || action.Server != ArrActivityTracking.ServerKey(affected)
                     || !CategoryPathHelper.CategoryEquals(action.Category, affected.Category)
                     || action.QueueEvidence == null) return false;
@@ -804,6 +911,7 @@ public partial class ArrImportService
                 var (rows, current, otherRows) = await ReadOwnedQueueAsync(queue, torrent, removed: false, token,
                     requireClientRoute: action.RequireClientRoute);
                 if (otherRows || current == null || !SeedingService.SameRemovalCandidate(torrent, current)
+                    || OtherEndpointHasUnconfirmedQueueRows(torrent, action.Server, rows.Select(row => row.Id))
                     || !action.Rows.ToHashSet().SetEquals(rows.Select(row => row.Id))
                     || rows.Any(row => !IsConfiguredQueueRejection(affected, row)
                         || !action.QueueEvidence.TryGetValue(row.Id, out var saved) || !MatchesQueueRowEvidence(row, saved))
@@ -1100,16 +1208,23 @@ public partial class ArrImportService
     {
         if (!db.Database.IsSqlite() || QueuePayloadPath(torrent.ContentPath) is not { } path) return 0;
         var key = StalledQueueKey(torrent);
+        var legacy = LegacyStalledQueueKey(torrent);
         var from = rejected ? "removing" : "prepared";
         var to = rejected ? "prepared" : "removing";
         var endpoint = ParkingClientIdentity(settings);
+        var binding = QueueReceiptEndpointScope.Known(torrent.EndpointBinding) ? torrent.EndpointBinding : null;
         return await db.Database.ExecuteSqlInterpolatedAsync($"""
-            UPDATE torrentarr_maintenance_state SET Data=json_set(Data, '$.Stage', {to})
-            WHERE (Key={key} OR substr(Key, 1, length({key}) + 1)={key + ":"})
+            UPDATE torrentarr_maintenance_state SET Data=json_set(Data, '$.Stage', {to}, '$.NativeEndpointBinding',
+                COALESCE(json_extract(Data, '$.NativeEndpointBinding'), {binding}))
+            WHERE (Key={key} OR substr(Key, 1, length({key}) + 1)={key + ":"}
+                OR Key={legacy} OR substr(Key, 1, length({legacy}) + 1)={legacy + ":"})
                 AND json_valid(Data) AND json_extract(Data, '$.Stage')={from}
                 AND COALESCE(json_extract(Data, '$.AttributionPending'), 0)=0
                 AND json_extract(Data, '$.AddedOn')={torrent.AddedOn}
-                AND json_extract(Data, '$.ClientEndpoint')={endpoint} AND json_extract(Data, '$.ContentPath')={path}
+                AND ((json_extract(Data, '$.NativeEndpointBinding') IS NULL AND json_extract(Data, '$.ClientEndpoint')={endpoint}
+                        AND (Key={legacy} OR substr(Key, 1, length({legacy}) + 1)={legacy + ":"}))
+                    OR json_extract(Data, '$.NativeEndpointBinding')={binding})
+                AND json_extract(Data, '$.ContentPath')={path}
                 AND json_extract(Data, '$.TorrentCategory')={torrent.Category}
                 AND json_extract(Data, '$.RequireStall')={(requireStall ? 1 : 0)}
                 AND COALESCE(json_extract(Data, '$.UnregisteredDownload'), 0)={(unregisteredDownload ? 1 : 0)}

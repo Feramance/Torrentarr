@@ -478,7 +478,11 @@ public static class ManualSqliteMigrations
             AND CASE WHEN json_valid(Data) THEN json_type(Data, '$.QueueEvidence') END = 'object'
             """).AsNoTracking().ToList()
             .Select(row => (Parts: row.Key.Split('|'), Receipt: JObject.Parse(row.Data)))
-            .Where(row => row.Parts.Length == 3 && row.Receipt["ActionId"]?.Type == JTokenType.String)
+            .Where(row => (row.Parts.Length == 3 || row.Parts.Length == 4
+                && row.Receipt["NativeEndpointBinding"]?.Type == JTokenType.String
+                && row.Receipt["NativeEndpointBinding"]!.Value<string>() is { Length: 64 } binding
+                && binding.All(char.IsAsciiHexDigit) && row.Parts[2] == "endpoint:" + binding)
+                && row.Receipt["ActionId"]?.Type == JTokenType.String)
             .ToLookup(row => (row.Parts[1].ToUpperInvariant(), row.Receipt["ActionId"]!.Value<string>()!));
 
         foreach (var retry in retries)
@@ -489,7 +493,7 @@ public static class ManualSqliteMigrations
             var server = ReadString(receipt, "Server");
             if (server is not { Length: 64 } || !server.All(Uri.IsHexDigit)) continue;
             string category;
-            if (parts[2] == "stalled-queue")
+            if (parts[^1] == "stalled-queue")
             {
                 if (!string.Equals(ReadString(receipt, "Arr"), retry.ArrInstance, StringComparison.OrdinalIgnoreCase)
                     || !string.Equals(ReadString(receipt, "Hash"), retry.DownloadId, StringComparison.OrdinalIgnoreCase))

@@ -22,6 +22,9 @@ public class MediaValidationService : IMediaValidationService
     private readonly IOperationalIssueReporter? _issues;
     private readonly string _ffprobePath;
     private readonly string _ffprobeVersionPath;
+    internal static string ProbeDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config", "torrentarr");
+    internal static string ProbeExecutableName => OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe";
+    internal const string ProbeVersionName = "ffprobe_info.json";
     private readonly HashSet<string> _mediaExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
         ".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".webm",
@@ -45,8 +48,8 @@ public class MediaValidationService : IMediaValidationService
         _config = config;
         _issues = issues;
 
-        _ffprobePath = Path.Combine(appDataPath, RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? "ffprobe.exe" : "ffprobe");
-        _ffprobeVersionPath = Path.Combine(appDataPath, "ffprobe_info.json");
+        _ffprobePath = Path.Combine(appDataPath, ProbeExecutableName);
+        _ffprobeVersionPath = Path.Combine(appDataPath, ProbeVersionName);
     }
 
     public async Task<MediaValidationResult> ValidateFileAsync(string filePath, CancellationToken cancellationToken = default)
@@ -473,8 +476,7 @@ public class MediaValidationService : IMediaValidationService
 
     private static string GetAppDataPath()
     {
-        var homePath = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        var configPath = Path.Combine(homePath, ".config", "torrentarr");
+        var configPath = ProbeDirectory;
 
         if (!Directory.Exists(configPath))
             Directory.CreateDirectory(configPath);

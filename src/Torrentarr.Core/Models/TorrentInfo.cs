@@ -137,6 +137,7 @@ public class TorrentInfo
 
     [JsonProperty("super_seeding")]
     public bool SuperSeeding { get => _superSeeding ?? false; set => _superSeeding = value; }
+    public bool ShouldSerializeSuperSeeding() => HasObservedSuperSeeding;
     private bool? _superSeeding;
 
     [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]

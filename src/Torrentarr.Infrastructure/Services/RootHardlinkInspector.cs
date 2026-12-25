@@ -115,8 +115,9 @@ internal static class RootHardlinkInspector
     {
         try
         {
-            using var parent = OpenPath(Path.GetDirectoryName(path)!, directory: true, identityOnly: true);
-            using var entry = OpenAt(parent, Path.GetFileName(path), directory, identityOnly: true);
+            var parentPath = Path.GetDirectoryName(path);
+            using var parent = OpenPath(parentPath ?? path, directory: true, identityOnly: true);
+            using var entry = OpenAt(parent, parentPath == null ? "." : Path.GetFileName(path), directory, identityOnly: true);
             if (requireSupportedFilesystem) EnsureSupported(entry);
             var parentId = Read(parent, "");
             var entryId = Read(entry, "");

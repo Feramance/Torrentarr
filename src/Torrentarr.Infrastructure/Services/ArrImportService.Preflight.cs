@@ -721,8 +721,13 @@ public partial class ArrImportService
             if (reason == null)
             {
                 var candidate = matches[0];
-                if (!string.Equals(candidate["downloadId"]?.Value<string>(), torrent.Hash, StringComparison.OrdinalIgnoreCase)
-                    || candidate["size"]?.Value<long?>() != info!.Length || candidate["quality"]?["quality"]?["id"]?.Value<int?>() is not > 0)
+                if (ArrQueuePaging.HasAmbiguousFields(candidate) || candidate["path"]?.Type != JTokenType.String
+                    || candidate["downloadId"]?.Type != JTokenType.String
+                    || !string.Equals(candidate["downloadId"]?.Value<string>(), torrent.Hash, StringComparison.OrdinalIgnoreCase)
+                    || candidate["size"] is not JValue { Type: JTokenType.Integer, Value: long size } || size != info!.Length
+                    || candidate["quality"] is not JObject quality || ArrQueuePaging.HasAmbiguousFields(quality)
+                    || quality["quality"] is not JObject qualityType || ArrQueuePaging.HasAmbiguousFields(qualityType)
+                    || FormatInteger(qualityType["id"]) is not > 0)
                     reason = "Arr preview lacks consistent download, size or quality evidence.";
                 else
                 {
@@ -772,6 +777,55 @@ public partial class ArrImportService
 
     internal const string SonarrInstalledFileUnavailable = "Sonarr installed-file metadata is unavailable (HTTP 500); preserve existing files and retry.";
 
+    private static bool ExactMedia(JToken? value, int id) => value is JObject item
+        && !ArrQueuePaging.HasAmbiguousFields(item) && FormatInteger(item["id"]) == id;
+
+    private static bool ExactFileOwner(JToken? value, int fileId, string ownerField, int ownerId) =>
+        ExactMedia(value, fileId) && FormatInteger(value![ownerField]) == ownerId;
+
+    private static bool ExactOptionalField(JObject item, string field) =>
+        item.Property(field, StringComparison.OrdinalIgnoreCase) is not { Name: var name } || name == field;
+
+    private static int? NativeFileId(JObject item, string kind, string ownerField, int ownerId)
+    {
+        var link = kind + "FileId";
+        var embeddedName = kind + "File";
+        if (ArrQueuePaging.HasAmbiguousFields(item) || !ExactOptionalField(item, link)
+            || !ExactOptionalField(item, embeddedName) || !ExactOptionalField(item, "hasFile")) return null;
+        var rawId = item[link];
+        var fileId = FormatInteger(rawId);
+        var presence = item["hasFile"];
+        var embedded = item[embeddedName];
+        var hasEmbedded = embedded is { Type: not JTokenType.Null };
+        if (rawId != null && fileId is not >= 0 || presence is { Type: not (JTokenType.Boolean or JTokenType.Null) }) return null;
+        if (hasEmbedded)
+        {
+            if (embedded is not JObject || FormatInteger(embedded["id"]) is not (> 0 and var embeddedId)
+                || !ExactFileOwner(embedded, embeddedId, ownerField, ownerId)
+                || fileId.HasValue && fileId != embeddedId) return null;
+            if (kind == "track" && FormatInteger(embedded["albumId"]) != FormatInteger(item["albumId"])) return null;
+            if (kind == "movie" && presence?.Type == JTokenType.Boolean) fileId ??= embeddedId;
+        }
+        if (presence?.Type == JTokenType.Boolean)
+        {
+            var installed = presence.Value<bool>();
+            // Radarr v3 has no top-level file ID, but positively reports hasFile and its embedded file.
+            if (kind == "movie" && !installed && !hasEmbedded) fileId ??= 0;
+            return fileId.HasValue && installed == (fileId > 0) && (!hasEmbedded || installed) ? fileId : null;
+        }
+        // Modern Radarr's separately loaded statistics may omit/null hasFile; its native link is authoritative.
+        return kind == "movie" && fileId.HasValue ? fileId : null;
+    }
+
+    private static async Task<int?> ReadMovieFileIdAsync(Func<string, Task<JToken>> read, JObject movie, int movieId)
+    {
+        var fileId = NativeFileId(movie, "movie", "movieId", movieId);
+        // A legacy boolean alone cannot distinguish a truncated modern response from genuine absence.
+        if (fileId == 0 && movie["movieFileId"] == null
+            && await read($"moviefile?movieId={movieId}") is not JArray { Count: 0 }) return null;
+        return fileId;
+    }
+
     private static async Task<JObject> ReadSonarrEpisodeEvidenceAsync(Func<string, Task<JToken>> read, int seriesId, int episodeId)
     {
         JToken current;
@@ -779,43 +833,82 @@ public partial class ArrImportService
         catch (ArrApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.InternalServerError)
         {
             var inventory = await read($"episode?seriesId={seriesId}") as JArray ?? throw new IOException("Missing current Sonarr episode inventory.");
-            if (inventory.Any(item => item is not JObject || item["id"]?.Value<int?>() is not > 0 || item["seriesId"]?.Value<int?>() != seriesId)
-                || inventory.Select(item => item["id"]!.Value<int>()).Distinct().Count() != inventory.Count)
+            var ids = new HashSet<int>();
+            if (inventory.Any(item => !TryReadSiblingLink(item, "seriesId", seriesId, null, "episodeFileId", out var id, out _) || !ids.Add(id)))
                 throw new IOException("Sonarr episode inventory is incomplete or ambiguous.");
-            current = inventory.SingleOrDefault(item => item["id"]?.Value<int?>() == episodeId)
+            current = inventory.SingleOrDefault(item => FormatInteger(item["id"]) == episodeId)
                 ?? throw new IOException("Missing requested Sonarr episode in its confirmed parent inventory.");
-            if (current["hasFile"]?.Type != JTokenType.Boolean || current["episodeFileId"]?.Value<int?>() is not >= 0
-                || current["hasFile"]!.Value<bool>() != (current["episodeFileId"]!.Value<int>() > 0))
-                throw new IOException("Sonarr sibling inventory did not confirm installed-file presence.");
         }
-        if (current is not JObject result || result["id"]?.Value<int?>() != episodeId || result["seriesId"]?.Value<int?>() != seriesId)
-            throw new IOException("Sonarr did not verify the current episode identity.");
+        if (current is not JObject result || !ExactMedia(result, episodeId) || FormatInteger(result["seriesId"]) != seriesId
+            || NativeFileId(result, "episode", "seriesId", seriesId) == null)
+            throw new IOException("Sonarr did not verify the current episode identity and file presence.");
         return result;
     }
 
     private static async Task<JToken> ReadLidarrTrackFileAsync(Func<string, Task<JToken>> read, int fileId, int artistId, int albumId)
     {
+        bool IsExact(JToken? file) => ExactFileOwner(file, fileId, "artistId", artistId) && FormatInteger(file!["albumId"]) == albumId;
         JToken detail;
         try { detail = await read($"trackfile/{fileId}"); }
         catch (ArrApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.InternalServerError)
         {
             // Lidarr's detail endpoint also reads audio tags; the ID-filtered list returns the scored resource without that extra read.
-            if (await read($"trackfile?trackFileIds={fileId}") is JArray { Count: 1 } files
-                && files[0] is JObject file && file["id"]?.Value<int?>() == fileId
-                && file["artistId"]?.Value<int?>() == artistId && file["albumId"]?.Value<int?>() == albumId)
-                return file;
+            if (await read($"trackfile?trackFileIds={fileId}") is JArray { Count: 1 } files && IsExact(files[0])) return files[0]!;
             throw new IOException("Lidarr did not verify the installed track file and its album.");
         }
-        if (detail is not JObject || detail["id"]?.Value<int?>() != fileId
-            || detail["artistId"]?.Value<int?>() is int reportedArtist && reportedArtist != artistId
-            || detail["albumId"]?.Value<int?>() is int reportedAlbum && reportedAlbum != albumId)
-            throw new IOException("Lidarr did not verify the installed track file and its album.");
+        if (!IsExact(detail)) throw new IOException("Lidarr did not verify the installed track file and its album.");
         return detail;
     }
 
-    private static bool ReadarrBookInventoryIncomplete(JToken book, int count) =>
-        count == 0 && book["hasFile"]?.Value<bool?>() == true
-        || book["statistics"] is JObject statistics && statistics["bookFileCount"]?.Value<int?>() > count;
+    private static async Task<JArray> ReadVerifiedReadarrFilesAsync(Func<string, Task<JToken>> read, JObject book, int bookId, int authorId)
+    {
+        var files = await ReadFormatFileListAsync(read, "bookfile", "bookId", bookId);
+        if (files.Any(file => FormatInteger(file["bookId"]) != bookId || FormatInteger(file["authorId"]) != authorId
+                || !ExactOptionalField((JObject)file, "editionId") || file["editionId"] != null && FormatInteger(file["editionId"]) is not > 0)
+            || !ExactOptionalField(book, "hasFile") || book["hasFile"] is { Type: not (JTokenType.Null or JTokenType.Boolean) }
+            || book["hasFile"]?.Value<bool?>() is bool hasFile && hasFile != (files.Count > 0)
+            || !ArrCatalogInventory.ValidFileCount(book, "bookFileCount") || !ExactOptionalField(book, "foreignEditionId")
+            || book["foreignEditionId"] is { Type: not (JTokenType.Null or JTokenType.String) })
+            throw new IOException("Book file inventory is inconsistent.");
+        var advertised = FormatInteger((book["statistics"] as JObject)?["bookFileCount"]);
+        if (files.Count == 0 && advertised == 0) return files;
+        if (advertised > files.Count) throw new IOException("Book file inventory is incomplete.");
+        var editions = await read($"edition?bookId={bookId}") as JArray ?? throw new IOException("Missing native book editions.");
+        var editionIds = new HashSet<int>();
+        var editionKeys = new HashSet<string>(StringComparer.Ordinal);
+        var monitored = new List<int>();
+        foreach (var edition in editions)
+        {
+            if (edition is not JObject item || ArrQueuePaging.HasAmbiguousFields(item)
+                || FormatInteger(item["id"]) is not (> 0 and var id) || !editionIds.Add(id) || FormatInteger(item["bookId"]) != bookId
+                || item["foreignEditionId"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace(item["foreignEditionId"]!.Value<string>())
+                || !editionKeys.Add(item["foreignEditionId"]!.Value<string>()!) || item["monitored"]?.Type != JTokenType.Boolean)
+                throw new IOException("Invalid or repeated native book edition.");
+            if (!item["monitored"]!.Value<bool>()) continue;
+            if (!string.Equals(item["foreignEditionId"]!.Value<string>(), book["foreignEditionId"]?.Value<string>(), StringComparison.Ordinal))
+                throw new IOException("Book statistics do not identify their monitored edition.");
+            monitored.Add(id);
+        }
+        // Stock Readarr reports no statistics for a book without a monitored edition.
+        if (monitored.Count == 0 && string.IsNullOrEmpty(book["foreignEditionId"]?.Value<string>()) && advertised == null && files.Count == 0) return files;
+        if (monitored.Count != 1 || advertised == null) throw new IOException("Book file inventory cannot be confirmed against a monitored edition.");
+        var monitoredId = monitored[0];
+        // Stock file resources omit editionId. Only a sole known edition makes the monitored count apply to every file.
+        if (editionIds.Count == 1 && advertised == files.Count && files.All(file => file["editionId"] == null || FormatInteger(file["editionId"]) == monitoredId)) return files;
+        bool HasEdition(JToken file) => ExactOptionalField((JObject)file, "editionId")
+            && FormatInteger(file["editionId"]) is > 0 and var id && editionIds.Contains(id);
+        if (!files.All(HasEdition) || files.Count(file => FormatInteger(file["editionId"]) == monitoredId) != advertised)
+            throw new IOException("Book file inventory does not identify all monitored edition files.");
+        // The statistics only count monitored files. Corroborate every other edition through the independent author inventory.
+        var authorFiles = await ReadFormatFileListAsync(read, "bookfile", "authorId", authorId);
+        if (authorFiles.Any(file => FormatInteger(file["authorId"]) != authorId || FormatInteger(file["bookId"]) is not > 0))
+            throw new IOException("Invalid author file inventory.");
+        var sameBook = authorFiles.Where(file => FormatInteger(file["bookId"]) == bookId).ToArray();
+        if (!sameBook.All(HasEdition) || !sameBook.Select(file => (FormatInteger(file["id"]), FormatInteger(file["editionId"])))
+                .ToHashSet().SetEquals(files.Select(file => (FormatInteger(file["id"]), FormatInteger(file["editionId"])))))
+            throw new IOException("Book file inventory is incomplete across editions.");
+        return files;
+    }
 
     private static bool TryReadSiblingLink(JToken row, string parentField, int parentId, int? albumId, string fileField,
         out int id, out int fileId)
@@ -826,7 +919,7 @@ public partial class ArrImportService
             || albumId.HasValue && (!ReadImportInteger(item["albumId"], 1, out var album) || album != albumId)
             || !ReadImportInteger(item[fileField], 0, out fileId) || item["hasFile"]?.Type != JTokenType.Boolean)
             return false;
-        return item["hasFile"]!.Value<bool>() == (fileId > 0);
+        return NativeFileId(item, fileField[..^6], parentField, parentId) == fileId;
     }
 
     private static bool ReadImportInteger(JToken? value, int minimum, out int result)
@@ -874,21 +967,29 @@ public partial class ArrImportService
         bool enforceMinimum, Func<string, Task<JToken>> read, CancellationToken ct)
     {
         var parentName = type switch { "radarr" => "movie", "sonarr" => "series", "lidarr" => "artist", _ => "author" };
-        var parentId = candidate[parentName]?["id"]?.Value<int?>();
+        var parent = candidate[parentName] as JObject;
         var childrenName = type switch { "sonarr" => "episodes", "lidarr" => "tracks", "readarr" => "books", _ => "" };
         var children = type is "radarr" or "readarr"
             ? new JArray(candidate[type == "radarr" ? "movie" : "book"]?.DeepClone() ?? JValue.CreateNull())
             : candidate[childrenName] as JArray;
-        if (parentId is not > 0 || children is not { Count: > 0 } || children.Any(child => child["id"]?.Value<int?>() is not > 0))
+        if (parent == null || ArrQueuePaging.HasAmbiguousFields(parent) || FormatInteger(parent["id"]) is not (> 0 and var parentId)
+            || children is not { Count: > 0 } || children.Any(child => child is not JObject media || ArrQueuePaging.HasAmbiguousFields(media)
+                || FormatInteger(media["id"]) is not > 0 || !ExactOptionalField(media, parentName + "Id")
+                || media[parentName + "Id"] != null && FormatInteger(media[parentName + "Id"]) != parentId))
         { decision.Reason = "Arr has not unambiguously identified the media."; return null; }
-        var ids = children.Select(child => child["id"]!.Value<int>()).Order().ToArray();
+        var ids = children.Select(child => FormatInteger(child["id"])!.Value).Order().ToArray();
         if (ids.Distinct().Count() != ids.Length) { decision.Reason = "Arr supplied duplicate media identities."; return null; }
-        decision.ParentId = parentId.Value;
+        var albumId = type == "lidarr" && candidate["album"] is JObject albumCandidate && !ArrQueuePaging.HasAmbiguousFields(albumCandidate)
+            ? FormatInteger(albumCandidate["id"]) : null;
+        var releaseId = type == "lidarr" ? FormatInteger(candidate["albumReleaseId"]) : null;
+        if (type == "lidarr" && (albumId is not > 0 || releaseId is not > 0 || children.Any(child => FormatInteger(child["albumId"]) != albumId)))
+        { decision.Reason = "Arr has not identified one album release and its tracks."; return null; }
+        if (type == "readarr" && (candidate["foreignEditionId"]?.Type != JTokenType.String || string.IsNullOrWhiteSpace(candidate["foreignEditionId"]!.Value<string>())))
+        { decision.Reason = "Arr has not identified a book edition."; return null; }
+        decision.ParentId = parentId;
         decision.MediaIds = ids;
-        var parent = await read($"{parentName}/{parentId}");
-        if (parent is not JObject || parent["id"]?.Value<int?>() != parentId) throw new IOException("Missing current media identity.");
-        if (!ArrCatalogInventory.OptionalInteger(parent["qualityProfileId"], 0)) throw new IOException("Invalid quality profile identity.");
-        var profile = SelectFormatProfile(await read("qualityprofile"), FormatInteger(parent["qualityProfileId"]));
+        var currentParent = await ReadFormatResourceAsync(read, parentName, parentId);
+        var profile = await ReadFormatProfileAsync(read, currentParent);
         var incoming = CustomFormatScore(candidate, profile);
         decision.IncomingScore = incoming;
         var existingScores = new List<int?>();
@@ -898,40 +999,31 @@ public partial class ArrImportService
         {
             ct.ThrowIfCancellationRequested();
             var childName = type switch { "radarr" => "movie", "sonarr" => "episode", "lidarr" => "track", _ => "book" };
-            var current = type == "radarr" ? parent : type == "lidarr"
+            var current = type == "radarr" ? currentParent : type == "lidarr"
                 ? (await read($"track?trackIds={id}") as JArray)?.SingleOrDefault() ?? throw new IOException("Missing current track.")
-                : type == "sonarr" ? await ReadSonarrEpisodeEvidenceAsync(read, parentId.Value, id) : await read($"{childName}/{id}");
-            if (current is not JObject || current["id"]?.Value<int?>() != id
-                || type != "radarr" && current[parentName + "Id"]?.Value<int?>() != parentId
-                || type == "lidarr" && current["albumId"]?.Value<int?>() != candidate["album"]?["id"]?.Value<int?>())
+                : type == "sonarr" ? await ReadSonarrEpisodeEvidenceAsync(read, parentId, id) : await read($"{childName}/{id}");
+            if (current is not JObject item || !ExactMedia(item, id)
+                || type != "radarr" && FormatInteger(item[parentName + "Id"]) != parentId
+                || type == "lidarr" && FormatInteger(item["albumId"]) != albumId)
                 throw new IOException("Current item does not belong to its identified parent.");
             var fileIdName = childName + "FileId";
-            var fileId = current[fileIdName]?.Value<int?>();
-            var hasFile = current["hasFile"]?.Value<bool?>();
+            int? fileId = null;
             if (type is "sonarr" or "lidarr")
             {
-                var albumId = type == "lidarr" ? candidate["album"]?["id"]?.Value<int?>() : null;
-                if (!TryReadSiblingLink(current, parentName + "Id", parentId.Value, albumId, fileIdName, out var mediaId, out var linkedFile)
+                if (!TryReadSiblingLink(item, parentName + "Id", parentId, albumId, fileIdName, out var mediaId, out var linkedFile)
                     || mediaId != id) throw new IOException("Current media file link is unavailable or inconsistent.");
                 selectedLinks.Add(id, linkedFile);
+                fileId = linkedFile;
             }
-            JArray? bookFiles = null;
-            if (type == "readarr")
-            {
-                bookFiles = await read($"bookfile?bookId={id}") as JArray ?? throw new IOException("Missing current book files.");
-                ValidateInstalledFileInventory(bookFiles, "bookId", id);
-                if (ReadarrBookInventoryIncomplete(current, bookFiles.Count)) throw new IOException("Book inventory is incomplete.");
-            }
-            if (type != "readarr" && fileId == null) throw new IOException("Missing current file identity.");
-            if (hasFile == true && fileId == 0) throw new IOException("Current file inventory is inconsistent.");
+            else if (type == "radarr") fileId = await ReadMovieFileIdAsync(read, item, id);
+            if (type != "readarr" && fileId == null) throw new IOException("Missing or inconsistent current file identity.");
             JArray existingFiles;
             try
             {
-                existingFiles = bookFiles ?? (fileId > 0
-                    ? new JArray(type == "lidarr" && candidate["album"]?["id"]?.Value<int?>() is > 0 and var albumId
-                        ? await ReadLidarrTrackFileAsync(read, fileId.Value, parentId.Value, albumId)
+                existingFiles = type == "readarr" ? await ReadVerifiedReadarrFilesAsync(read, item, id, parentId) : fileId > 0
+                    ? new JArray(type == "lidarr" ? await ReadLidarrTrackFileAsync(read, fileId.Value, parentId, albumId!.Value)
                         : await read($"{childName}file/{fileId}"))
-                    : new JArray());
+                    : new JArray();
             }
             catch (ArrApiException ex) when (type == "sonarr" && ex.StatusCode == System.Net.HttpStatusCode.InternalServerError)
             {
@@ -940,44 +1032,51 @@ public partial class ArrImportService
             }
             foreach (var existing in existingFiles)
             {
-                if (existing is not JObject || existing["id"]?.Value<int?>() is not > 0
-                    || type != "readarr" && existing["id"]?.Value<int?>() != fileId
-                    || type == "readarr" && (existing["bookId"]?.Value<int?>() is int bookOwner && bookOwner != id
-                        || existing["authorId"]?.Value<int?>() is int authorOwner && authorOwner != parentId)) throw new IOException("Missing current file metadata.");
-                fileIds.Add(existing["id"]!.Value<int>());
+                if (FormatInteger(existing["id"]) is not (> 0 and var installedId)
+                    || type != "readarr" && (installedId != fileId || !ExactFileOwner(existing, installedId, parentName + "Id", parentId)))
+                    throw new IOException("Missing current file metadata or native owner.");
+                fileIds.Add(installedId);
                 existingScores.Add(CustomFormatScore(existing, profile));
             }
         }
         if (type is "sonarr" or "lidarr" && fileIds.Count > 0)
         {
             var sonarr = type == "sonarr";
-            var albumId = sonarr ? null : candidate["album"]?["id"]?.Value<int?>();
             var inventoryResource = sonarr ? $"episode?seriesId={parentId}" : $"track?albumId={albumId}";
             var siblings = await read(inventoryResource) as JArray ?? throw new IOException("Missing current media inventory.");
             var fileField = sonarr ? "episodeFileId" : "trackFileId";
             var links = new Dictionary<int, int>();
             foreach (var sibling in siblings)
-                if (!TryReadSiblingLink(sibling, parentName + "Id", parentId.Value, albumId, fileField, out var siblingId, out var linkedFile)
+                if (!TryReadSiblingLink(sibling, parentName + "Id", parentId, albumId, fileField, out var siblingId, out var linkedFile)
                     || !links.TryAdd(siblingId, linkedFile)) throw new IOException("Invalid or repeated sibling media identity or file link.");
             if (selectedLinks.Any(pair => !links.TryGetValue(pair.Key, out var linkedFile) || linkedFile != pair.Value))
                 throw new IOException("Sibling inventory did not confirm every selected file link.");
-            var owner = sonarr ? parent : await read($"album/{albumId}");
-            if (!SiblingCountsMatch(owner, type, parentId.Value, albumId, candidate["albumReleaseId"], links))
+            var owner = sonarr ? currentParent : await read($"album/{albumId}");
+            if (!SiblingCountsMatch(owner, type, parentId, albumId, candidate["albumReleaseId"], links))
                 throw new IOException("Sibling media inventory does not match the authoritative library counts.");
             if (links.Any(pair => fileIds.Contains(pair.Value) && !selectedLinks.ContainsKey(pair.Key)))
             { decision.Reason = "Replacing a shared library file would affect media outside this source file's targets."; return null; }
         }
         if (type == "lidarr")
         {
-            var albumId = candidate["album"]?["id"]?.Value<int?>();
-            if (albumId is not > 0) { decision.Reason = "Arr has not identified the album."; return null; }
-            var album = await read($"album/{albumId}");
-            var albumFiles = await read($"trackfile?albumId={albumId}") as JArray ?? throw new IOException("Missing current album file inventory.");
-            ValidateInstalledFileInventory(albumFiles, "albumId", albumId.Value);
-            if (album["id"]?.Value<int?>() != albumId || album["artistId"]?.Value<int?>() != parentId
-                || album["releases"] is not JArray releases) throw new IOException("Missing current album release identity.");
-            if (albumFiles.Count > 0 && !releases.Any(release => release["monitored"]?.Value<bool?>() == true
-                && release["id"]?.Value<int?>() == candidate["albumReleaseId"]?.Value<int?>()))
+            var album = await ReadFormatResourceAsync(read, "album", albumId!.Value);
+            var albumFiles = await ReadFormatFileListAsync(read, "trackfile", "albumId", albumId.Value);
+            if (FormatInteger(album["artistId"]) != parentId || albumFiles.Any(file => FormatInteger(file["albumId"]) != albumId
+                || FormatInteger(file["artistId"]) != parentId) || album["releases"] is not JArray releases
+                || fileIds.Any(fileId => !albumFiles.Any(file => FormatInteger(file["id"]) == fileId)))
+                throw new IOException("Missing current album release or file identity.");
+            var releaseIds = new HashSet<int>();
+            var monitored = new List<int>();
+            foreach (var release in releases)
+            {
+                if (release is not JObject item || ArrQueuePaging.HasAmbiguousFields(item) || FormatInteger(item["id"]) is not (> 0 and var id)
+                    || !releaseIds.Add(id) || FormatInteger(item["albumId"]) != albumId || item["monitored"]?.Type != JTokenType.Boolean)
+                    throw new IOException("Missing or ambiguous native album release identity.");
+                if (item["monitored"]!.Value<bool>()) monitored.Add(id);
+            }
+            if (!releaseIds.Contains(releaseId!.Value) || monitored.Count > 1 || (monitored.Count != 1 || monitored[0] != releaseId)
+                && (albumFiles.Count > 0 || !ArrCatalogInventory.ValidFileCount(album, "trackFileCount")
+                    || FormatInteger((album["statistics"] as JObject)?["trackFileCount"]) != 0))
             { decision.Reason = "Switching an album release would change existing track identities; review the release in Arr."; return null; }
         }
         decision.ExistingScores = existingScores.ToArray();
@@ -1003,20 +1102,14 @@ public partial class ArrImportService
         if (type is "sonarr" or "lidarr") payload[type == "sonarr" ? "episodeIds" : "trackIds"] = new JArray(ids);
         if (type == "readarr")
         {
-            if (string.IsNullOrWhiteSpace(candidate["foreignEditionId"]?.Value<string>()))
-            { decision.Reason = "Arr has not identified a book edition."; return null; }
             payload["bookId"] = ids[0];
             payload["foreignEditionId"] = candidate["foreignEditionId"]!.DeepClone();
         }
         if (type == "lidarr")
         {
-            if (candidate["album"]?["id"]?.Value<int?>() is not > 0 || candidate["albumReleaseId"]?.Value<int?>() is not > 0
-                || children.Any(child => child["albumId"]?.Value<int?>() != candidate["album"]!["id"]!.Value<int>()))
-            { decision.Reason = "Arr has not identified one album release and its tracks."; return null; }
-            decision.AlbumId = candidate["album"]!["id"]!.Value<int>();
-            payload["albumId"] = candidate["album"]!["id"]!.DeepClone();
-            payload["albumReleaseId"] = candidate["albumReleaseId"]!.DeepClone();
-
+            decision.AlbumId = albumId!.Value;
+            payload["albumId"] = albumId.Value;
+            payload["albumReleaseId"] = releaseId!.Value;
         }
         foreach (var field in new[] { "languages", "releaseGroup", "folderName", "indexerFlags", "releaseType" })
             if (candidate[field] != null) payload[field] = candidate[field]!.DeepClone();

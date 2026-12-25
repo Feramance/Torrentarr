@@ -324,10 +324,20 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         MaintenanceOperation.RecycleRetention => PlanRetention(id, cfg, result, plan.Diagnostics),
                         _ => []
                     };
+                    var reviewedTorrents = inspectable.ToLookup(item => item.Torrent.Hash, StringComparer.OrdinalIgnoreCase);
                     foreach (var action in actions.Take(MaintenancePolicies.Get(cfg.Maintenance, operation)?.MaxActionsPerRun ?? int.MaxValue))
                     {
                         action.Operation = operation;
                         action.Arguments["operation"] = operation.ToString();
+                        if (action.TorrentHash != null)
+                        {
+                            var targets = reviewedTorrents[action.TorrentHash];
+                            var target = targets.Count() == 1 ? targets.First().Torrent : null;
+                            if (target != null && target.ClientInstanceId.Equals(action.ClientInstanceId, StringComparison.OrdinalIgnoreCase))
+                                action.ReviewedTorrentTarget = ReviewedTarget(target, client);
+                            if (action.ReviewedTorrentTarget == null)
+                                action.BlockedReason ??= "Torrent identity or category could not be verified during preview.";
+                        }
                         if (action.BlockedReason == null && action.Kind is (MaintenanceActionKind.RecycleContent
                             or MaintenanceActionKind.DeleteContent or MaintenanceActionKind.RemoveUnregisteredEntry))
                         {
@@ -370,7 +380,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (result.State is "disabled" or "blocked") continue;
             result.State = result.Uninspectable > 0 || result.BlockedActions > 0
                 ? result.Actionable > 0 || result.Examined > 0 && result.BlockedActions == 0 ? "partial" : "blocked" : "ready";
-            if (result.Uninspectable > 0) result.Reason = "Some torrents could not be inspected; see diagnostics.";
+            if (result.Uninspectable > 0) result.Reason ??= "Some torrents could not be inspected; see diagnostics.";
             result.Reason ??= actions.FirstOrDefault(a => a.BlockedReason != null)?.BlockedReason;
         }
         foreach (var result in plan.OperationResults)
@@ -823,9 +833,13 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                                 continue;
                             }
                             ownershipScans++;
-                            var started = System.Diagnostics.Stopwatch.GetTimestamp();
-                            try { inventory = await CollectOwnershipAsync(action, linked.Token); }
-                            finally { ownershipReadTime += System.Diagnostics.Stopwatch.GetElapsedTime(started); }
+                            // Orphan actions collect at the deletion boundary. Recycle-torrent planning still needs the inventory here.
+                            if (action.Kind == MaintenanceActionKind.RecycleContent)
+                            {
+                                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                                try { inventory = await CollectOwnershipAsync(action, linked.Token); }
+                                finally { ownershipReadTime += System.Diagnostics.Stopwatch.GetElapsedTime(started); }
+                            }
                         }
                         else if (action.TorrentHash != null)
                             inventory = await _inventory.CollectAsync(new Dictionary<string, InventoryRequirements>
@@ -861,7 +875,13 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     else
                     {
                         _logger.LogInformation("Maintenance action requested: {ActionId}; kind={Kind}; name={Name}", action.Id, action.Kind, action.TorrentName);
-                        result = await ApplyActionAsync(action, inventory, linked.Token, once);
+                        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                        try { result = await ApplyActionAsync(action, inventory, linked.Token, once); }
+                        finally
+                        {
+                            if (action.Kind is MaintenanceActionKind.QuarantineFile or MaintenanceActionKind.DeleteOrphanFile or MaintenanceActionKind.DeleteEmptyOrphanDirectory)
+                                ownershipReadTime += System.Diagnostics.Stopwatch.GetElapsedTime(started);
+                        }
                     }
                     _logger.LogInformation("Maintenance action result: {ActionId}; accepted={Accepted}; deferred={Deferred}; contentPreserved={Preserved}; bytesMoved={BytesMoved}; error={Error}", action.Id, result.Success, result.Deferred, result.ContentPreserved, result.BytesMoved, result.Error ?? "none");
                     if (result.Deferred)
@@ -897,6 +917,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                         run.Errors.Add($"{action.ClientInstanceId}: {action.Kind} ({action.TorrentName ?? action.TorrentHash ?? action.Path ?? action.Id}): {result.Error ?? "Torrent client rejected the operation."}");
                     }
                     linked.Token.ThrowIfCancellationRequested();
+                    if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
+                        throw new OperationCanceledException("Configuration changed during maintenance action.");
                 }
                 catch (ConfigurationBusyException)
                 {
@@ -914,6 +936,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     lock (_stateLock) _activeActions.Remove(action);
                 }
             }
+            linked.Token.ThrowIfCancellationRequested();
+            if (!_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
+                throw new OperationCanceledException("Configuration changed before saving maintenance inspection progress.");
             using (var cursorScope = _scopes.CreateScope())
             {
                 var db = cursorScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
@@ -1018,9 +1043,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             case MaintenanceActionKind.QuarantineFile:
                 return await _deletion.QuarantineFileAsync(action.ClientInstanceId, action.Path!, ct, action.ReviewedOrphanIdentity);
             case MaintenanceActionKind.DeleteOrphanFile:
-                return await _deletion.DeleteOrphanFileAsync(action.ClientInstanceId, action.Path!, inventory, ct, action.ReviewedOrphanIdentity);
+                return await _deletion.DeleteOrphanFileAsync(action.ClientInstanceId, action.Path!, null, ct, action.ReviewedOrphanIdentity);
             case MaintenanceActionKind.DeleteEmptyOrphanDirectory:
-                return await _deletion.DeleteEmptyOrphanDirectoryAsync(action.ClientInstanceId, action.Path!, inventory, ct, action.ReviewedOrphanIdentity);
+                return await _deletion.DeleteEmptyOrphanDirectoryAsync(action.ClientInstanceId, action.Path!, null, ct, action.ReviewedOrphanIdentity);
             case MaintenanceActionKind.AddTag:
             case MaintenanceActionKind.RemoveTag:
                 var tagTorrent = inventory.Torrents.Single(t => t.Torrent.ClientInstanceId == action.ClientInstanceId && t.Torrent.Hash == action.TorrentHash).Torrent;
@@ -1137,6 +1162,11 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         }
     }
 
+    private static (long AddedOn, string? EndpointBinding, string Category)? ReviewedTarget(TorrentInfo torrent, ITorrentClient? client) =>
+        torrent.AddedOn > 0 && torrent.HasObservedCategory
+            && (client is not RegisteredTorrentClient registered || torrent.EndpointBinding == registered.EndpointBinding)
+            ? (torrent.AddedOn, torrent.EndpointBinding, torrent.Category) : null;
+
     private async Task<string?> RevalidateActionAsync(MaintenanceAction action, TorrentInventory inventory, ISeedingService seeding, CancellationToken ct, Dictionary<string, int>? hardlinkScans = null)
     {
         var client = _registry.GetClient(action.ClientInstanceId);
@@ -1156,17 +1186,14 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             return "Client does not support native content deletion.";
         if (action.Kind is MaintenanceActionKind.QuarantineFile or MaintenanceActionKind.DeleteOrphanFile or MaintenanceActionKind.DeleteEmptyOrphanDirectory or MaintenanceActionKind.RecycleContent)
         {
-            if (!inventory.IsComplete) return "File ownership inventory is incomplete.";
+            if (action.Kind == MaintenanceActionKind.RecycleContent && !inventory.IsComplete) return "File ownership inventory is incomplete.";
             if (cfg.Maintenance.PathMappings.Count == 0)
                 return "Maintenance requires explicit local path mappings.";
         }
         if (action.Kind is MaintenanceActionKind.QuarantineFile or MaintenanceActionKind.DeleteOrphanFile or MaintenanceActionKind.DeleteEmptyOrphanDirectory && action.Path != null)
         {
             var normalized = Path.GetFullPath(action.Path);
-            if (SafeDeletionService.OrphanPathIsOwned(inventory.LocalPathReferences.Keys, normalized,
-                includeDescendants: true))
-                return "File is no longer orphaned.";
-            if (!MaintenanceRequirements.Enabled(MaintenanceOperation.OrphanScan, cfg.Maintenance) || !(action.Kind == MaintenanceActionKind.DeleteEmptyOrphanDirectory ? Directory.Exists(normalized) : File.Exists(normalized)) || SafeDeletionService.IsAutomationStorage(normalized, _config, _paths) || SafeDeletionService.OrphanPathIsReserved(_deletion.GetRecoveryPaths(), normalized, action.Kind == MaintenanceActionKind.DeleteEmptyOrphanDirectory)
+            if (!MaintenanceRequirements.Enabled(MaintenanceOperation.OrphanScan, cfg.Maintenance) || !(action.Kind == MaintenanceActionKind.DeleteEmptyOrphanDirectory ? Directory.Exists(normalized) : File.Exists(normalized)) || SafeDeletionService.IsAutomationStorage(normalized, _config) || SafeDeletionService.OrphanPathIsReserved(_deletion.GetRecoveryPaths(), normalized, action.Kind == MaintenanceActionKind.DeleteEmptyOrphanDirectory)
                 || action.Kind != MaintenanceActionKind.DeleteEmptyOrphanDirectory && File.GetLastWriteTimeUtc(normalized) > DateTime.UtcNow.AddMinutes(-cfg.Maintenance.Orphans.MinimumAgeMinutes))
                 return "Orphan eligibility changed after preview.";
             var mapping = cfg.Maintenance.PathMappings.FirstOrDefault(m => cfg.Maintenance.Orphans.ScanRoots.Contains(m.LocalPath) && _paths.IsSafeDescendant(normalized, m.LocalPath));
@@ -1176,15 +1203,13 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         }
         if (action.TorrentHash != null)
         {
-            var item = inventory.Torrents.FirstOrDefault(i => i.Torrent.ClientInstanceId.Equals(action.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
-                && i.Torrent.Hash.Equals(action.TorrentHash, StringComparison.OrdinalIgnoreCase));
-            if (item == null || !IsInScope(item.Torrent, cfg, operation: action.Operation) || !IsOperationScope(item.Torrent, cfg.Maintenance, action.Operation)) return "Torrent no longer exists or is outside maintenance scope.";
-            if (action.Kind is MaintenanceActionKind.AddTag or MaintenanceActionKind.RemoveTag
-                && action.ReviewedTagTarget != (item.Torrent.AddedOn, item.Torrent.EndpointBinding))
-                return "Torrent identity changed after preview.";
-            if (action.Kind == MaintenanceActionKind.Recheck
-                && action.ReviewedRecheckTarget != (item.Torrent.AddedOn, item.Torrent.EndpointBinding, item.Torrent.Category))
-                return "Recheck target changed after preview.";
+            var targets = inventory.Torrents.Where(i => i.Torrent.ClientInstanceId.Equals(action.ClientInstanceId, StringComparison.OrdinalIgnoreCase)
+                && i.Torrent.Hash.Equals(action.TorrentHash, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            if (targets.Length != 1) return "The reviewed torrent no longer exists or its identity is ambiguous.";
+            var item = targets[0];
+            if (action.ReviewedTorrentTarget is not { } reviewed || ReviewedTarget(item.Torrent, client) != reviewed)
+                return "Torrent identity or category changed after preview.";
+            if (!IsInScope(item.Torrent, cfg, operation: action.Operation) || !IsOperationScope(item.Torrent, cfg.Maintenance, action.Operation)) return "Torrent no longer exists or is outside maintenance scope.";
             if (action.Kind is MaintenanceActionKind.SetCategory or MaintenanceActionKind.SetAutomaticManagement or MaintenanceActionKind.ParkTorrent
                 && !await seeding.HnrAllowsDeleteAsync(item.Torrent, "maintenance interruption or policy change", ct))
                 return "HnR obligations must clear before maintenance can interrupt activity or change category protection.";
@@ -1248,20 +1273,33 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     {
         if (!inventory.IsComplete) yield break;
         if (result != null) { result.Examined = 0; result.Excluded = 0; result.Uninspectable = 0; }
-        // Preview must keep paths with exact or descendant ownership, just like fresh apply.
-        var referenced = new HashSet<string>(SafeDeletionService.OrphanOwnershipComparer);
-        foreach (var path in inventory.LocalPathReferences.Keys)
+        var recoveryPaths = _deletion.GetRecoveryPaths();
+        var storagePaths = SafeDeletionService.AutomationStoragePaths(_config).ToArray();
+        var ownership = new OrphanOwnershipIndex(inventory, ct, recoveryPaths.Concat(storagePaths));
+        if (!ownership.IsComplete)
         {
-            ct.ThrowIfCancellationRequested();
-            for (string? owner = SafeDeletionService.OrphanOwnershipKey(path); !string.IsNullOrEmpty(owner) && referenced.Add(owner);
-                 owner = Path.GetDirectoryName(owner))
-            { }
+            if (result != null)
+            {
+                result.State = "blocked";
+                result.Reason = "Physical file ownership could not be established on every mapped filesystem.";
+            }
+            yield break;
+        }
+        bool CanRemove(string path, bool directory)
+        {
+            var allowed = ownership.CanRemove(path, directory);
+            if (!allowed.HasValue && result != null)
+            {
+                result.Uninspectable++;
+                result.State = "partial";
+                result.Reason = "Some paths could not be verified using local filesystem identity.";
+            }
+            return allowed == true;
         }
         var yielded = 0;
         var inspectedPaths = new HashSet<string>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
         var plannedPaths = new HashSet<string>(inspectedPaths.Comparer);
         var inspected = 0;
-        var recoveryPaths = _deletion.GetRecoveryPaths();
         using var cursorScope = _scopes.CreateScope();
         var cursorDb = cursorScope.ServiceProvider.GetRequiredService<TorrentarrDbContext>();
         var cursorKey = MaintenancePersistence.Key(id, "", "cursor:OrphanScan");
@@ -1300,16 +1338,15 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (!inspectedPaths.Add(Path.GetFullPath(file))) continue;
             if (result != null) result.Examined++;
             if (_paths.ValidateLocalPath(file, mapping.LocalPath, requireFile: true) != null) throw new IOException("Orphan file is inaccessible or unsafe.");
-            if (SafeDeletionService.IsAutomationStorage(file, _config, _paths) || SafeDeletionService.OrphanPathIsReserved(recoveryPaths, file)) continue;
+            if (SafeDeletionService.OrphanPathIsReserved(storagePaths, file) || SafeDeletionService.OrphanPathIsReserved(recoveryPaths, file)) continue;
             var recycleRoot = cfg.Maintenance.RecycleBin.Path;
             if (string.IsNullOrWhiteSpace(recycleRoot) && cfg.Maintenance.PathMappings.Count > 0)
                 recycleRoot = Path.Combine(cfg.Maintenance.PathMappings[0].LocalPath, ".torrentarr-recycle");
             if (!string.IsNullOrWhiteSpace(recycleRoot) && _paths.IsSafeDescendant(file, recycleRoot)) continue;
-            if (referenced.Contains(SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(file)))) continue;
             var relative = Path.GetRelativePath(mapping.LocalPath, file);
             if (cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, relative, OperatingSystem.IsWindows()))) continue;
             if ((DateTime.UtcNow - File.GetLastWriteTimeUtc(file)).TotalMinutes < cfg.Maintenance.Orphans.MinimumAgeMinutes) continue;
-            if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) continue;
+            if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0 || !CanRemove(file, directory: false)) continue;
             yielded++;
             plannedPaths.Add(Path.GetFullPath(file));
             yield return new MaintenanceAction
@@ -1334,11 +1371,11 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             if (result != null) result.Examined++;
             if (cfg.Maintenance.PathMappings.Any(m => Path.TrimEndingDirectorySeparator(Path.GetFullPath(m.LocalPath)).Equals(
                     Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
-                || _paths.ValidateLocalPath(directory, root) != null || SafeDeletionService.IsAutomationStorage(directory, _config, _paths)
+                || _paths.ValidateLocalPath(directory, root) != null || SafeDeletionService.OrphanPathIsReserved(storagePaths, directory, directory: true)
                 || SafeDeletionService.OrphanPathIsReserved(recoveryPaths, directory, directory: true)
-                || referenced.Contains(SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(directory)))
                 || cfg.Maintenance.Orphans.ExcludePatterns.Any(pattern => FileSystemName.MatchesSimpleExpression(pattern, Path.GetRelativePath(root, directory), OperatingSystem.IsWindows()))
-                || Directory.EnumerateFileSystemEntries(directory).Any(p => !plannedPaths.Contains(Path.GetFullPath(p)))) continue;
+                || Directory.EnumerateFileSystemEntries(directory).Any(p => !plannedPaths.Contains(Path.GetFullPath(p)))
+                || !CanRemove(directory, directory: true)) continue;
             yielded++;
             plannedPaths.Add(Path.GetFullPath(directory));
             yield return new MaintenanceAction
@@ -1509,7 +1546,6 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             yield return new MaintenanceAction
             {
                 Kind = recycle ? cfg.Maintenance.RecycleBin.Enabled ? MaintenanceActionKind.RecycleContent : MaintenanceActionKind.DeleteContent : MaintenanceActionKind.Recheck,
-                ReviewedRecheckTarget = recycle ? null : (item.Torrent.AddedOn, item.Torrent.EndpointBinding, item.Torrent.Category),
                 ReviewedRecoveryEscalation = escalation,
                 ClientInstanceId = id,
                 TorrentHash = item.Torrent.Hash,
@@ -1529,6 +1565,15 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
     {
         foreach (var item in items)
         {
+            var assignment = cfg.Maintenance.TrackerAssignments.FirstOrDefault(rule =>
+                !string.IsNullOrWhiteSpace(rule.TrackerContains)
+                && item.Trackers.Any(t => t.Url.Contains(rule.TrackerContains, StringComparison.OrdinalIgnoreCase)));
+            // Apply tags while the torrent still has its reviewed category. A later category change
+            // invalidates other actions planned for the original category.
+            if (assignment != null)
+                foreach (var tag in assignment.Tags.Where(tag => !TorrentTags.Has(item.Torrent.Tags, tag)))
+                    yield return TagAction(id, item, tag, "Tracker assignment selected this tag.",
+                        client.Capabilities.Tags ? null : "Client does not support tags.");
             var mapping = cfg.Maintenance.CategoryMappings
                 .Where(m => !string.IsNullOrWhiteSpace(m.ClientPath))
                 .OrderByDescending(m => m.ClientPath.Length)
@@ -1541,18 +1586,9 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 && DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(item.Torrent.CompletionOn) >= TimeSpan.FromMinutes(transition.DelayMinutes))
                 yield return CategoryAction(id, item, transition.To, "Completed torrent reached its category-transition delay.",
                     client.Capabilities.Categories ? null : "Client does not support categories.");
-            var assignment = cfg.Maintenance.TrackerAssignments.FirstOrDefault(rule =>
-                !string.IsNullOrWhiteSpace(rule.TrackerContains)
-                && item.Trackers.Any(t => t.Url.Contains(rule.TrackerContains, StringComparison.OrdinalIgnoreCase)));
-            if (assignment != null)
-            {
-                if (!string.IsNullOrWhiteSpace(assignment.Category)
-                    && !item.Torrent.Category.Equals(assignment.Category, StringComparison.OrdinalIgnoreCase))
-                    yield return CategoryAction(id, item, assignment.Category, "Tracker assignment selected this category.", client.Capabilities.Categories ? null : "Client does not support categories.");
-                foreach (var tag in assignment.Tags.Where(tag => !TorrentTags.Has(item.Torrent.Tags, tag)))
-                    yield return TagAction(id, item, tag, "Tracker assignment selected this tag.",
-                        client.Capabilities.Tags ? null : "Client does not support tags.");
-            }
+            if (assignment != null && !string.IsNullOrWhiteSpace(assignment.Category)
+                && !item.Torrent.Category.Equals(assignment.Category, StringComparison.OrdinalIgnoreCase))
+                yield return CategoryAction(id, item, assignment.Category, "Tracker assignment selected this category.", client.Capabilities.Categories ? null : "Client does not support categories.");
         }
     }
 
@@ -1631,7 +1667,6 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
         bool removing = false, string? path = null) => new()
         {
             Kind = removing ? MaintenanceActionKind.RemoveTag : MaintenanceActionKind.AddTag,
-            ReviewedTagTarget = (item.Torrent.AddedOn, item.Torrent.EndpointBinding),
             Path = path,
             ClientInstanceId = id,
             TorrentHash = item.Torrent.Hash,
@@ -1651,7 +1686,6 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
             yield return new MaintenanceAction
             {
                 Kind = item.Torrent.Progress >= 1 ? MaintenanceActionKind.Resume : MaintenanceActionKind.Recheck,
-                ReviewedRecheckTarget = item.Torrent.Progress >= 1 ? null : (item.Torrent.AddedOn, item.Torrent.EndpointBinding, item.Torrent.Category),
                 ClientInstanceId = id,
                 TorrentHash = item.Torrent.Hash,
                 TorrentName = item.Torrent.Name,
@@ -1806,6 +1840,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     Evidence: new IssueEvidence(Operations: diagnostic.Operations.Select(op => op.ToString()).ToArray(),
                         AffectedFiles: diagnostic.AffectedFiles, AffectedTorrents: diagnostic.AffectedTorrents,
                         Files: diagnostic.Examples.ToArray())), ct);
+            // The critical-error path reports diagnostics but never inspected a client.
+            if (verificationStarted is not { } timestamp) return;
             var db = services.GetRequiredService<TorrentarrDbContext>();
             var clients = preview.OperationResults.Select(r => r.ClientInstanceId).Concat(inspectedClients?.AsEnumerable() ?? []).Distinct().ToList();
             var previous = await db.OperationalIssues.AsNoTracking().Where(i => i.SubjectType == "preview" && i.ResolvedAt == null && clients.Contains(i.ClientInstance)).ToListAsync(ct);
@@ -1816,7 +1852,8 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                     if (inspectedClients?.Contains(old.ClientInstance) == true
                         && !preview.Diagnostics.Any(d => d.ClientInstanceId.Equals(old.ClientInstance, StringComparison.OrdinalIgnoreCase)
                             && d.Code is "client-unavailable" or "torrent-list-failed"))
-                        await issues.ResolveAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation, old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target), ct);
+                        await issues.ResolveVerifiedAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation, old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target),
+                            timestamp, "Verified by maintenance preview", ct);
                     continue;
                 }
                 var names = old.SubjectId.Split(',');
@@ -1828,9 +1865,7 @@ public sealed class MaintenanceCoordinator : BackgroundService, IMaintenanceCoor
                 {
                     var report = new OperationalIssueReport(old.Code, old.Category, old.Title, old.Impact, old.Remediation,
                         old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target);
-                    if (verificationStarted is { } timestamp)
-                        await issues.ResolveVerifiedAsync(report, timestamp, "Verified by maintenance preview", ct);
-                    else await issues.ResolveAsync(report, ct);
+                    await issues.ResolveVerifiedAsync(report, timestamp, "Verified by maintenance preview", ct);
                 }
             }
         }

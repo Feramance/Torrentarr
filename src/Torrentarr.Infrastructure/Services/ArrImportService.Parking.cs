@@ -13,31 +13,42 @@ namespace Torrentarr.Infrastructure.Services;
 internal sealed record FailedTorrentReceipt(long AddedOn, string Server, string ClientHost, string OwnerCategory, string Source,
     string Destination, string SavePath, string ContentPath, string Stage, int[] QueueIds,
     bool Blocklist, bool Replace, SearchCandidate[] Candidates, int[]? AttemptedQueueIds = null, int[]? ConfirmedQueueIds = null, Dictionary<int, string>? QueueEvidence = null, string? ActionId = null,
-    bool UnregisteredDownload = false, bool ConfiguredQueueRejection = false)
+    bool UnregisteredDownload = false, bool ConfiguredQueueRejection = false, string? NativeEndpointBinding = null)
 {
-    internal static string Key(TorrentInfo torrent) =>
-        MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "failed-parking");
+    internal static string Key(TorrentInfo torrent) => QueueReceiptEndpointScope.Key(torrent, "failed-parking");
 
-    internal static FailedTorrentReceipt Parse(string raw)
+    internal static IQueryable<Database.Models.MaintenanceState> Rows(TorrentarrDbContext db, TorrentInfo torrent)
+    {
+        var legacy = QueueReceiptEndpointScope.LegacyKey(torrent, "failed-parking");
+        var prefix = QueueReceiptEndpointScope.ScopedPrefix(torrent);
+        return db.MaintenanceState.AsNoTracking().Where(row => row.Key == legacy
+            || row.Key.StartsWith(prefix) && row.Key.EndsWith("|failed-parking"));
+    }
+
+    internal static IEnumerable<(string Key, string Data, FailedTorrentReceipt Receipt)> Applicable(
+        IEnumerable<Database.Models.MaintenanceState> rows, TorrentInfo torrent) => rows
+        .Select(row => (row.Key, row.Data, Receipt: Parse(row.Data, row.Key)))
+        .Where(row => !QueueReceiptEndpointScope.Different(row.Receipt.NativeEndpointBinding, torrent));
+
+    internal static FailedTorrentReceipt Parse(string raw, string? key = null)
     {
         var value = JsonConvert.DeserializeObject<FailedTorrentReceipt>(raw);
         if (value == null || value.AddedOn <= 0 || string.IsNullOrEmpty(value.Server) || string.IsNullOrEmpty(value.ClientHost)
             || string.IsNullOrEmpty(value.OwnerCategory) || string.IsNullOrEmpty(value.Source) || string.IsNullOrEmpty(value.Destination)
             || string.IsNullOrEmpty(value.SavePath) || string.IsNullOrEmpty(value.ContentPath)
-            || value.Stage is not ("moving" or "queue" or "done") || value.QueueIds == null || value.Candidates == null)
+            || value.Stage is not ("moving" or "queue" or "done") || value.QueueIds == null || value.Candidates == null
+            || value.NativeEndpointBinding != null && !QueueReceiptEndpointScope.Known(value.NativeEndpointBinding)
+            || key != null && !QueueReceiptEndpointScope.KeyMatches(key, value.NativeEndpointBinding))
             throw new InvalidDataException("Failed torrent routing receipt is incomplete.");
         return value;
     }
 
     internal static bool BlocksRemoval(TorrentarrDbContext db, TorrentInfo torrent)
     {
-        var key = Key(torrent);
-        var raw = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
-        if (raw == null) return false;
         try
         {
-            var receipt = Parse(raw);
-            return receipt.Stage != "done" || torrent.AddedOn <= 0 || receipt.AddedOn == torrent.AddedOn;
+            return Applicable(Rows(db, torrent).AsEnumerable(), torrent).Any(row =>
+                row.Receipt.Stage != "done" || torrent.AddedOn <= 0 || row.Receipt.AddedOn == torrent.AddedOn);
         }
         catch (Exception ex) when (ex is JsonException or InvalidDataException) { return true; }
     }
@@ -57,12 +68,15 @@ public partial class ArrImportService
     internal static bool CanDeferParkingIssue(TorrentarrDbContext db, TorrentInfo torrent)
     {
         if (TorrentStateCommands.PendingCommand(db, torrent)?.Kind == TorrentStateCommands.Park) return false;
-        var key = FailedTorrentReceipt.Key(torrent);
-        var raw = db.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault();
-        if (raw == null) return true;
-        var receipt = FailedTorrentReceipt.Parse(raw);
-        return receipt.Stage == "done" || receipt.Stage == "moving" && receipt.QueueEvidence != null
-            && receipt.AttemptedQueueIds is not { Length: > 0 } && receipt.ConfirmedQueueIds is not { Length: > 0 };
+        try
+        {
+            return FailedTorrentReceipt.Applicable(FailedTorrentReceipt.Rows(db, torrent).AsEnumerable(), torrent)
+                .Where(row => row.Receipt.Stage != "done" || torrent.AddedOn <= 0 || row.Receipt.AddedOn == torrent.AddedOn)
+                .All(row => (!QueueReceiptEndpointScope.Known(torrent.EndpointBinding) || QueueReceiptEndpointScope.Known(row.Receipt.NativeEndpointBinding))
+                    && (row.Receipt.Stage == "done" || row.Receipt.Stage == "moving" && row.Receipt.QueueEvidence != null
+                        && row.Receipt.AttemptedQueueIds is not { Length: > 0 } && row.Receipt.ConfirmedQueueIds is not { Length: > 0 }));
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidDataException) { return false; }
     }
 
     public Task ParkFailedTorrentAsync(TorrentInfo expected, string category, bool blocklist, bool replace,
@@ -101,7 +115,8 @@ public partial class ArrImportService
             if (verify != null && !await verify(token)) return;
             using var queue = OpenParkingQueue(arr);
             var current = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
-            if (!SameParkingPayload(expected, current) || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current!))
+            if (!SameParkingPayload(expected, current) || expected.EndpointBinding != current!.EndpointBinding
+                || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, current))
                 throw new IOException("The source torrent, its ownership, or its payload changed.");
             if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, current!))
                 return;
@@ -132,19 +147,34 @@ public partial class ArrImportService
             if (!categories.Keys.Contains(destination, StringComparer.Ordinal))
                 throw new IOException("The configured destination does not exist on this client.");
             var key = FailedTorrentReceipt.Key(expected);
-            var previous = await ReadParkingReceiptAsync(key, token);
-            var receipt = previous == null ? null : FailedTorrentReceipt.Parse(previous);
+            var rows = await FailedTorrentReceipt.Rows(_dbContext, expected).ToListAsync(token);
+            var applicable = FailedTorrentReceipt.Applicable(rows, expected)
+                .Where(row => row.Receipt.Stage != "done" || row.Receipt.AddedOn == expected.AddedOn).ToArray();
+            if (applicable.Length > 1) throw new IOException("Multiple unresolved move receipts require verification.");
+            var previous = applicable.Length == 1 ? applicable[0].Data : await ReadParkingReceiptAsync(key, token);
+            var receipt = applicable.Length == 1 ? applicable[0].Receipt : previous == null ? null : FailedTorrentReceipt.Parse(previous, key);
+            if (applicable.Length == 1) key = applicable[0].Key;
             var server = ArrActivityTracking.ServerKey(arr);
             var ownerCategory = CategoryPathHelper.NormalizeCategory(arr.Category).ToUpperInvariant();
             var clientHost = ParkingClientIdentity(settings);
+            if (receipt != null && !ParkingReceiptEndpointMatches(receipt, current!, settings))
+                throw new IOException("An earlier move has unverified torrent-client endpoint evidence.");
+            if (receipt != null && previous != null && receipt.NativeEndpointBinding == null
+                && QueueReceiptEndpointScope.Known(current!.EndpointBinding))
+            {
+                receipt = receipt with { NativeEndpointBinding = current.EndpointBinding };
+                if (!await StoreParkingAsync(key, receipt, previous, token)) return;
+                previous = JsonConvert.SerializeObject(receipt);
+            }
             if (receipt != null && receipt.AddedOn == expected.AddedOn && receipt.Stage == "done") return;
             if (receipt != null && receipt.Stage != "done" && (receipt.AddedOn != expected.AddedOn
-                || receipt.Server != server || receipt.OwnerCategory != ownerCategory || receipt.ClientHost != clientHost || receipt.Source != expected.Category
+                || receipt.Server != server || receipt.OwnerCategory != ownerCategory || receipt.Source != expected.Category
                 || receipt.ConfiguredQueueRejection != (verify != null)
                 || receipt.Destination != destination || receipt.SavePath != current!.SavePath
                 || receipt.ContentPath != current.ContentPath))
                 throw new IOException("An earlier move has unresolved or changed evidence.");
             var legacyMove = receipt is { Stage: "moving", QueueEvidence: null };
+            var freshMove = receipt == null || receipt.Stage == "done";
             if (receipt == null || receipt.Stage == "done" || legacyMove)
             {
                 if (legacyMove && (receipt!.AttemptedQueueIds is { Length: > 0 } || receipt.ConfirmedQueueIds is { Length: > 0 }))
@@ -152,7 +182,8 @@ public partial class ArrImportService
                 var matches = await ReadOwnedQueueRowsAsync(queue, current!, removed: false, token);
                 var queueIds = matches.Select(row => row.Id).ToArray();
                 if (matches.Length == 0 || queueIds.Any(id => id <= 0) || queueIds.Distinct().Count() != matches.Length
-                    || legacyMove && !queueIds.ToHashSet().SetEquals(receipt!.QueueIds))
+                    || legacyMove && !queueIds.ToHashSet().SetEquals(receipt!.QueueIds)
+                    || OtherEndpointHasUnconfirmedQueueRows(expected, server, queueIds))
                     throw new IOException("The Arr queue entries for this move could not be verified.");
                 if (legacyMove)
                 {
@@ -165,13 +196,15 @@ public partial class ArrImportService
                     "moving", queueIds, blocklist, blocklist && replace,
                     matches.SelectMany(row => row.Candidates).DistinctBy(candidate => candidate.ArrId).ToArray(),
                     QueueEvidence: matches.ToDictionary(row => row.Id, QueueRowEvidence), ActionId: Guid.NewGuid().ToString("N"),
-                    UnregisteredDownload: intent == TorrentRemovalIntent.UnregisteredDownload, ConfiguredQueueRejection: verify != null);
+                    UnregisteredDownload: intent == TorrentRemovalIntent.UnregisteredDownload, ConfiguredQueueRejection: verify != null,
+                    NativeEndpointBinding: QueueReceiptEndpointScope.Known(current.EndpointBinding) ? current.EndpointBinding : null);
                 await using var claim = await _dbContext.Database.BeginTransactionAsync(token);
                 if (ImportRescueReceipt.BlocksRemoval(_dbContext, expected, TorrentRemovalIntent.RejectedByAllowlist, configuredQueueRejection: verify != null)
                     || !await StoreParkingAsync(key, receipt, previous, token)) return;
                 await claim.CommitAsync(token);
             }
             if (receipt.Stage != "moving") throw new IOException("The category no longer agrees with the saved move.");
+            var moveClaim = freshMove || legacyMove ? JsonConvert.SerializeObject(receipt) : previous!;
             if (!_config.IsOperationCurrent()) return;
             // Re-read after recording the intent. A manually managed torrent retains its storage path on category change.
             current = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
@@ -195,19 +228,54 @@ public partial class ArrImportService
             if (command == null) return;
             using var failure = FailureObservation.Begin();
             bool accepted;
+            var dispatched = false;
             try
             {
+                // The command claim can wait behind a database writer. Recheck protection and
+                // the exact original target after admission, including after the asynchronous proof.
+                var parkingIntent = receipt.UnregisteredDownload ? TorrentRemovalIntent.UnregisteredDownload : intent;
+                var final = await ReadParkingTorrentAsync(expected.ClientInstanceId, expected.Hash, token);
+                if (!SameParkingPayload(expected, final) || !SeedingService.SameRemovalCandidate(current!, final!)
+                    || verify != null && !await verify(token)
+                    || !await AllowsParkingAsync(final!, parkingIntent == TorrentRemovalIntent.UnregisteredDownload)) return;
+                final = await SeedingService.ReadRemovalTargetAsync(_config, _qbitManager, client, final!, parkingIntent,
+                    registrationLossRetirement: false, token);
+                if (final == null || !SameParkingPayload(expected, final) || final.Category != receipt.Source
+                    || !CategoryOwnershipHelper.ArrOwnsTorrent(_config, arr, final)
+                    || FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, final)
+                    || MaintenanceRecovery.HasPendingRecheck(_dbContext, final)
+                    || ImportRescueReceipt.BlocksRemoval(_dbContext, final, TorrentRemovalIntent.RejectedByAllowlist, configuredQueueRejection: verify != null)
+                    || TorrentStateCommands.PendingCommand(_dbContext, final) != command.Receipt
+                    || _dbContext.MaintenanceState.AsNoTracking().Where(row => row.Key == key).Select(row => row.Data).SingleOrDefault()
+                        != moveClaim
+                    || !_config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                    || !ReferenceEquals(_qbitManager.GetClient(expected.ClientInstanceId), client)) return;
+                token.ThrowIfCancellationRequested();
+                dispatched = true;
                 accepted = await client.SetCategoryAsync([expected.Hash], destination, token);
             }
             catch (Exception ex)
             {
-                TorrentStateCommands.RecordOutcome(_dbContext, command, ex is MutationNotDispatchedException ? "not-dispatched" : "uncertain");
+                if (ex is MutationNotDispatchedException) dispatched = false;
+                else if (dispatched) TorrentStateCommands.RecordOutcome(_dbContext, command, "uncertain");
                 throw;
+            }
+            finally
+            {
+                if (!dispatched)
+                {
+                    // Only this positively unsent command can abandon its newly staged move.
+                    // Never erase a previous moving/queue receipt with unknown external effects.
+                    await using var release = await _dbContext.Database.BeginTransactionAsync(CancellationToken.None);
+                    if (TorrentStateCommands.TryRecordOutcome(_dbContext, command, "not-dispatched") != null && freshMove)
+                        await MaintenancePersistence.FinishClaimAsync(_dbContext, key, moveClaim, previous);
+                    await release.CommitAsync(CancellationToken.None);
+                }
             }
             TorrentStateCommands.RecordOutcome(_dbContext, command, accepted ? "awaiting-observation"
                 : TorrentStateCommands.IsDefinitiveRejection(failure.Failure) ? "rejected" : "uncertain");
             if (!accepted) throw new IOException("The client did not confirm the category update.");
-            await FinishParkingAsync(instance, arr, expected.ClientInstanceId, expected.Hash, receipt, queue, token);
+            await FinishParkingAsync(key, instance, arr, expected.ClientInstanceId, expected.Hash, receipt, queue, token);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
@@ -247,17 +315,19 @@ public partial class ArrImportService
             if (separator <= 0 || row.Key.Length <= separator + 16) continue;
             var clientId = _config.GetAllTorrentClients().Keys.FirstOrDefault(id =>
                 id.Equals(row.Key[..separator], StringComparison.OrdinalIgnoreCase)) ?? row.Key[..separator];
-            var hash = row.Key[(separator + 1)..^15];
+            var hashEnd = row.Key.IndexOf('|', separator + 1);
+            if (hashEnd <= separator + 1) continue;
+            var hash = row.Key[(separator + 1)..hashEnd];
             try
             {
-                var receipt = FailedTorrentReceipt.Parse(row.Data);
+                var receipt = FailedTorrentReceipt.Parse(row.Data, row.Key);
                 var observedAt = DateTime.UtcNow.Ticks;
                 var current = await ReadParkingTorrentAsync(clientId, hash, budget.Token);
                 if (current?.IsAutomationExcluded() == true || receipt.Stage == "moving" && current?.Category == receipt.Source) continue;
-                if (current == null) continue;
+                if (current == null || QueueReceiptEndpointScope.Different(receipt.NativeEndpointBinding, current)) continue;
                 TorrentStateCommands.Reconcile(_dbContext, current, observedAt, TorrentStateCommands.Park);
                 using var queue = OpenParkingQueue(arr);
-                await FinishParkingAsync(instance, arr, clientId, hash, receipt, queue, budget.Token);
+                await FinishParkingAsync(row.Key, instance, arr, clientId, hash, receipt, queue, budget.Token);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { break; }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -271,7 +341,7 @@ public partial class ArrImportService
             MaintenancePersistence.Write(_dbContext, cursorKey, cursor);
     }
 
-    private async Task FinishParkingAsync(string instance, ArrInstanceConfig arr, string clientId, string hash,
+    private async Task FinishParkingAsync(string key, string instance, ArrInstanceConfig arr, string clientId, string hash,
         FailedTorrentReceipt receipt, ParkingQueue queue, CancellationToken ct)
     {
         var expected = new TorrentInfo
@@ -280,7 +350,8 @@ public partial class ArrImportService
             ClientInstanceId = clientId,
             AddedOn = receipt.AddedOn,
             SavePath = receipt.SavePath,
-            ContentPath = receipt.ContentPath
+            ContentPath = receipt.ContentPath,
+            EndpointBinding = receipt.NativeEndpointBinding
         };
         var observedAt = DateTime.UtcNow.Ticks;
         var current = await ReadParkingTorrentAsync(clientId, hash, ct);
@@ -288,24 +359,29 @@ public partial class ArrImportService
         if (current != null) TorrentStateCommands.Reconcile(_dbContext, current, observedAt, TorrentStateCommands.Park);
         var settings = _config.GetTorrentClient(clientId);
         if (!SameParkingPayload(expected, current) || current!.Category != receipt.Destination
-            || settings == null || ParkingClientIdentity(settings) != receipt.ClientHost
+            || settings == null || !ParkingReceiptEndpointMatches(receipt, current!, settings)
             || FailedTorrentRouting.DestinationError(_config, arr, clientId, receipt.Destination) != null
             || ImportRescueReceipt.BlocksRemoval(_dbContext, current!, TorrentRemovalIntent.RejectedByAllowlist, configuredQueueRejection: receipt.ConfiguredQueueRejection))
             throw new IOException("The moved torrent's identity, ownership or retained payload could not be verified.");
-        var key = FailedTorrentReceipt.Key(expected);
         var raw = await ReadParkingReceiptAsync(key, ct) ?? throw new IOException("The move receipt disappeared.");
-        var saved = FailedTorrentReceipt.Parse(raw);
+        var saved = FailedTorrentReceipt.Parse(raw, key);
         if (saved.Stage == "done") return;
         if (saved.QueueEvidence == null)
             throw new IOException("An older move has no verified Arr queue evidence and requires review.");
-        if (saved.AddedOn != receipt.AddedOn || saved.Destination != receipt.Destination || saved.Server != receipt.Server
+        if (!ParkingReceiptEndpointMatches(saved, current!, settings)
+            || saved.AddedOn != receipt.AddedOn || saved.Destination != receipt.Destination || saved.Server != receipt.Server
             || saved.ConfiguredQueueRejection != receipt.ConfiguredQueueRejection
             || saved.OwnerCategory != CategoryPathHelper.NormalizeCategory(arr.Category).ToUpperInvariant())
             throw new IOException("The move receipt changed.");
         receipt = saved;
-        if (receipt.Stage == "moving")
+        if (receipt.Stage == "moving" || receipt.NativeEndpointBinding == null && QueueReceiptEndpointScope.Known(current!.EndpointBinding))
         {
-            receipt = receipt with { Stage = "queue" };
+            receipt = receipt with
+            {
+                Stage = "queue",
+                NativeEndpointBinding = QueueReceiptEndpointScope.Known(current!.EndpointBinding)
+                ? current.EndpointBinding : null
+            };
             if (!await StoreParkingAsync(key, receipt, raw, ct)) return;
             raw = JsonConvert.SerializeObject(receipt);
         }
@@ -314,7 +390,8 @@ public partial class ArrImportService
             var (matches, liveTorrent, _) = await ReadOwnedQueueAsync(queue, current, removed: false, ct);
             if (FreeSpacePauseGuard.IsOwnedOrMarked(_dbContext, liveTorrent!)) return;
             if (receipt.QueueEvidence == null || matches.Any(row =>
-                !receipt.QueueEvidence.TryGetValue(row.Id, out var savedRow) || !MatchesQueueRowEvidence(row, savedRow)))
+                !receipt.QueueEvidence.TryGetValue(row.Id, out var savedRow) || !MatchesQueueRowEvidence(row, savedRow))
+                || OtherEndpointHasUnconfirmedQueueRows(current!, receipt.Server, matches.Select(row => row.Id)))
                 throw new IOException("Arr queue identity could not be verified after the move.");
             if (receipt.Blocklist && receipt.AttemptedQueueIds?.Except(receipt.ConfirmedQueueIds ?? []).Any() == true)
                 throw new IOException("An earlier blocklist response is uncertain. Verify the Arr blocklist before retrying.");
@@ -383,6 +460,10 @@ public partial class ArrImportService
         _logger.LogInformation("Retained failed torrent {Client}/{Hash} in {Category} after confirming the Arr queue outcome",
             clientId, hash, DiagnosticText.Safe(receipt.Destination));
     }
+
+    private static bool ParkingReceiptEndpointMatches(FailedTorrentReceipt receipt, TorrentInfo torrent, TorrentClientInstanceConfig settings) =>
+        receipt.NativeEndpointBinding == null ? receipt.ClientHost == ParkingClientIdentity(settings)
+            : QueueReceiptEndpointScope.AppliesToCurrent(receipt.NativeEndpointBinding, torrent);
 
     private static string ParkingClientIdentity(TorrentClientInstanceConfig settings) =>
         Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(

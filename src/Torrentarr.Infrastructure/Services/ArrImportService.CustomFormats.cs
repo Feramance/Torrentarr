@@ -262,8 +262,7 @@ public partial class ArrImportService
                 var book = await ReadFormatResourceAsync(read, "book", id);
                 if (FormatInteger(book["authorId"]) is not (> 0 and var authorId)) return null;
                 profile = await ReadFormatProfileAsync(read, await ReadFormatResourceAsync(read, "author", authorId));
-                installed = (await ReadFormatFileListAsync(read, "bookfile", "bookId", id)).Select(file => CustomFormatScore(file, profile)).ToList();
-                if (!ArrCatalogInventory.ValidFileCount(book, "bookFileCount") || ReadarrBookInventoryIncomplete(book, installed.Count)) return null;
+                installed = (await ReadVerifiedReadarrFilesAsync(read, book, id, authorId)).Select(file => CustomFormatScore(file, profile)).ToList();
                 break;
             default:
                 return null;
@@ -273,13 +272,14 @@ public partial class ArrImportService
 
     private static async Task<JObject> ReadFormatResourceAsync(Func<string, Task<JToken>> read, string kind, int id)
     {
-        if (id > 0 && await read($"{kind}/{id}") is JObject item && !ArrQueuePaging.HasAmbiguousFields(item) && FormatInteger(item["id"]) == id) return item;
+        if (id > 0 && await read($"{kind}/{id}") is JObject item && ExactMedia(item, id)) return item;
         throw new IOException("Arr did not confirm the requested media or file identity.");
     }
 
     private static async Task<JObject?> ReadFormatProfileAsync(Func<string, Task<JToken>> read, JObject item)
     {
-        if (!ArrCatalogInventory.OptionalInteger(item["qualityProfileId"], 0)) throw new IOException("Invalid quality profile identity.");
+        if (!ExactOptionalField(item, "qualityProfileId") || !ArrCatalogInventory.OptionalInteger(item["qualityProfileId"], 0))
+            throw new IOException("Invalid quality profile identity.");
         var id = FormatInteger(item["qualityProfileId"]);
         if (id is not > 0) return null;
         return SelectFormatProfile(await read("qualityprofile"), id);
@@ -290,23 +290,18 @@ public partial class ArrImportService
 
     private static async Task AddLiveFileScoreAsync(Func<string, Task<JToken>> read, string kind, JObject item, JObject? profile, List<int?> scores)
     {
-        var fileId = FormatInteger(item[kind + "FileId"]);
-        if (item["hasFile"] is { Type: not (JTokenType.Boolean or JTokenType.Null) })
-            throw new IOException("Arr did not confirm installed file presence.");
+        var ownerField = kind == "movie" ? "movieId" : "seriesId";
+        if (FormatInteger(item[kind == "movie" ? "id" : ownerField]) is not (> 0 and var owner))
+            throw new IOException("Arr did not confirm the media owner.");
+        var fileId = kind == "movie" ? await ReadMovieFileIdAsync(read, item, owner) : NativeFileId(item, kind, ownerField, owner);
         if (fileId > 0)
         {
-            if (item["hasFile"]?.Value<bool?>() == false)
-                throw new IOException("Arr reported conflicting installed file evidence.");
             var file = await ReadFormatResourceAsync(read, kind + "file", fileId.Value);
-            var ownerField = kind == "movie" ? "movieId" : "seriesId";
-            var owner = FormatInteger(item[kind == "movie" ? "id" : ownerField]);
-            if (owner is not > 0 || !ArrCatalogInventory.OptionalInteger(file[ownerField], 1)
-                || FormatInteger(file[ownerField]) is int reportedOwner && reportedOwner != owner)
+            if (!ExactFileOwner(file, fileId.Value, ownerField, owner))
                 throw new IOException("Arr returned a file belonging to a different media item.");
             scores.Add(CustomFormatScore(file, profile));
         }
-        else if (fileId != 0 || item["hasFile"]?.Value<bool?>() == true)
-            throw new IOException("Arr did not confirm whether the item has an installed file.");
+        else if (fileId != 0) throw new IOException("Arr did not confirm whether the item has an installed file.");
     }
 
     private static async Task<JArray> ReadFormatFileListAsync(Func<string, Task<JToken>> read, string kind, string target, int id)

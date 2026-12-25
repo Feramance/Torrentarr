@@ -1,0 +1,131 @@
+namespace Torrentarr.Infrastructure.Services;
+
+// A file's inode can identify an existing hardlink, but after a stage move an
+// aliased name is missing. Keep its parent directory identity plus file name too.
+internal sealed class MappedPayloadOwnership
+{
+    private readonly HashSet<string> _paths;
+    private readonly HashSet<string> _objects = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _entries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (string? Object, string? Entry)> _captured = new(StringComparer.Ordinal);
+    private bool _complete = true;
+    private readonly Func<string, bool, string?> _read;
+    private readonly CancellationToken _ct;
+    private readonly System.Diagnostics.Stopwatch _budget = System.Diagnostics.Stopwatch.StartNew();
+    private readonly Dictionary<string, string?> _parents = new(StringComparer.Ordinal);
+
+    internal MappedPayloadOwnership(IEnumerable<string> paths, CancellationToken ct,
+        Func<string, bool, string?>? read = null)
+    {
+        _ct = ct;
+        _read = read ?? RecycleFileIdentity.ReadIndependentPath;
+        var originals = paths.Distinct(StringComparer.Ordinal).ToArray();
+        _paths = originals.Select(Key).ToHashSet(SafeDeletionService.OrphanOwnershipComparer);
+        foreach (var path in originals)
+        {
+            try
+            {
+                var (obj, entry) = Inspect(path);
+                _captured[Path.GetFullPath(path)] = (obj, entry);
+                if (obj != null) _objects.Add(obj);
+                if (entry != null) _entries.Add(entry);
+            }
+            catch (Exception ex) when (IsUnknown(ex)) { _complete = false; break; }
+        }
+        _parents.Clear();
+    }
+
+    // True is positive shared ownership; false is verified independence; null is unknown.
+    internal bool? HasOtherOwner(IEnumerable<string> paths)
+    {
+        var others = paths.Distinct(StringComparer.Ordinal).ToArray();
+        if (others.Length == 0) return false;
+        if (others.Any(path => _paths.Contains(Key(path)))) return true;
+        if (!_complete) return null;
+        _parents.Clear();
+        _budget.Restart();
+        try
+        {
+            foreach (var path in others)
+            {
+                var (obj, entry) = Inspect(path);
+                if (obj != null && _objects.Contains(obj) || entry != null && _entries.Contains(entry))
+                    return true;
+            }
+            return false;
+        }
+        catch (Exception ex) when (IsUnknown(ex)) { return null; }
+    }
+
+    internal bool SourceIsUnchanged(string path)
+    {
+        if (!_captured.TryGetValue(Path.GetFullPath(path), out var original)) return !_complete;
+        try
+        {
+            _parents.Clear();
+            _budget.Restart();
+            return original == Inspect(path);
+        }
+        catch (Exception ex) when (IsUnknown(ex)) { return false; }
+    }
+
+    private (string? Object, string? Entry) Inspect(string path)
+    {
+        CheckBudget();
+        var parent = Path.GetDirectoryName(path) ?? throw new IOException("Mapped file has no parent.");
+        if (!_parents.TryGetValue(parent, out var identity))
+        {
+            identity = DirectoryIdentity(parent);
+            _parents[parent] = identity;
+        }
+
+        string? obj = null;
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                throw new IOException("Mapped file is no longer a regular file.");
+            obj = ObjectIdentity(_read(path, false));
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
+        return (obj, identity == null ? null : identity + "/" + Path.GetFileName(path).Normalize());
+    }
+
+    private string? DirectoryIdentity(string path)
+    {
+        // A missing ancestor cannot name an existing entry, but its nearest
+        // existing parent must still be on a filesystem with dependable IDs.
+        var missing = false;
+        for (; ; )
+        {
+            CheckBudget();
+            try
+            {
+                var attributes = File.GetAttributes(path);
+                if ((attributes & FileAttributes.Directory) == 0 || (attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new IOException("Mapped parent is no longer a directory.");
+                var identity = ObjectIdentity(_read(path, true));
+                return missing ? null : identity;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                path = Path.GetDirectoryName(path) ?? throw new IOException("Mapped directory identity is unavailable.");
+                missing = true;
+            }
+        }
+    }
+
+    private void CheckBudget()
+    {
+        _ct.ThrowIfCancellationRequested();
+        if (_budget.Elapsed > TimeSpan.FromSeconds(30)) throw new IOException("Mapped ownership inspection reached its budget.");
+    }
+
+    private static string Key(string path) => SafeDeletionService.OrphanOwnershipKey(Path.GetFullPath(path));
+
+    private static string ObjectIdentity(string? identity) => identity is { Length: > 0 }
+        ? identity[(identity.LastIndexOf('/') + 1)..]
+        : throw new IOException("Mapped local filesystem identity is unavailable.");
+
+    private static bool IsUnknown(Exception ex) => ex is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException;
+}

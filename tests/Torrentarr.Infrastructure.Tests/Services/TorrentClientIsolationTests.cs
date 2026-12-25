@@ -195,7 +195,7 @@ public sealed class TorrentClientIsolationTests
         await manager.ReconcileAsync([], connect: false);
         manager.GetClient("one").Should().BeNull();
         disposable.Verify(c => c.Dispose(), Times.Never);
-        await FluentActions.Awaiting(() => retained.DeleteTorrentsAsync(["abc"], true)).Should().ThrowAsync<ObjectDisposedException>();
+        await FluentActions.Awaiting(() => retained.DeleteTorrentsAsync(["abc"], true)).Should().ThrowAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>();
         client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
         if (requestFails)
         {

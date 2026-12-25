@@ -371,6 +371,72 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
+    private static IOperationalIssueReporter RaceResolutionReporter(OperationalIssueReporter actual, string code, bool newerFailure)
+    {
+        var wrapper = new Mock<IOperationalIssueReporter>();
+        var injected = 0;
+        async Task BeforeResolution(OperationalIssueReport report, CancellationToken ct)
+        {
+            if (newerFailure && report.Code == code && Interlocked.Exchange(ref injected, 1) == 0)
+                await actual.ReportAsync(report with { Title = "Newer failure during verification" }, ct);
+        }
+        wrapper.SetupGet(r => r.Pending).Returns(() => actual.Pending);
+        wrapper.Setup(r => r.ReportAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()))
+            .Returns((OperationalIssueReport report, CancellationToken ct) => actual.ReportAsync(report, ct));
+        wrapper.Setup(r => r.ResolveAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<CancellationToken>()))
+            .Returns(async (OperationalIssueReport report, CancellationToken ct) =>
+            {
+                await BeforeResolution(report, ct);
+                await actual.ResolveAsync(report, ct);
+            });
+        wrapper.Setup(r => r.ResolveVerifiedAsync(It.IsAny<OperationalIssueReport>(), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Returns(async (OperationalIssueReport report, DateTime started, string resolution, CancellationToken ct) =>
+            {
+                await BeforeResolution(report, ct);
+                await actual.ResolveVerifiedAsync(report, started, resolution, ct);
+            });
+        return wrapper.Object;
+    }
+
+    [Theory]
+    [InlineData("fresh", true)]
+    [InlineData("newer", false)]
+    [InlineData("stale-tracker", false)]
+    [InlineData("lost-client", false)]
+    public async Task HnrDeferralRecoveryUsesCurrentDispositionWithoutClosingNewerFailure(string observation, bool resolves)
+    {
+        var torrent = AddTorrent(); torrent.IsPrivate = true; torrent.Ratio = 0;
+        ClientConfig.Trackers = [new() { Uri = "https://tracker.example", Protection = new() { Enabled = true, MinimumSeedHours = 48 } }];
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 2 }]);
+        const string code = "torrent.removal.SeedingLimit";
+        var old = new OperationalIssueReport(code, "automation", "Older HnR hold", "", "",
+            ArrInstance: "Arr", ClientInstance: "one", SubjectType: "torrent", SubjectId: torrent.Hash,
+            Evidence: new(Removal: new(torrent.Name, torrent.Category, "SeedingLimit", null,
+                [new("hnr.unknown.deadline-unachievable", "Tracker credit unverified", "Keep protected")])));
+        using var actual = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await actual.ReportAsync(old);
+        using var automation = new TorrentAutomationService(_config, _registry.Object,
+            _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), RaceResolutionReporter(actual, code, observation == "newer"),
+            _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await Inspect(automation, default);
+        automation.GetStatus().Protection.Should().Contain(p => p.ClientInstanceId == "one" && p.TorrentHash == torrent.Hash);
+        if (observation == "stale-tracker")
+        {
+            var cache = AutomationField<System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset At, List<TorrentTracker> Trackers, bool? IsPrivate, long AddedOn)>>(automation, "_trackerInspections");
+            var key = "one|" + torrent.Hash;
+            var current = cache[key];
+            cache[key] = (DateTimeOffset.UtcNow.AddMinutes(-2), current.Trackers, current.IsPrivate, current.AddedOn);
+        }
+        if (observation == "lost-client") _registry.Setup(r => r.GetClient("one")).Returns((ITorrentClient?)null);
+        await monitor.InspectAsync(default);
+        var row = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        row.ResolvedAt.HasValue.Should().Be(resolves);
+        if (observation == "newer") row.Occurrences.Should().Be(2);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -395,8 +461,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
         using var monitor = new OperationalIssueMonitor(services.GetRequiredService<IServiceScopeFactory>(), reporter.Object, _config, NullLogger<OperationalIssueMonitor>.Instance);
         await Inspect(automation, default);
         await monitor.InspectAsync(default);
-        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "maintenance.preview.client-unavailable"), It.IsAny<CancellationToken>()),
-            fails ? Times.Never() : Times.Once());
+        reporter.Verify(r => r.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(i => i.Code == "maintenance.preview.client-unavailable"),
+            It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), fails ? Times.Never() : Times.Once());
     }
 
     [Theory]
@@ -1239,6 +1305,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData("skipped", false)]
     [InlineData("other-client", false)]
     [InlineData("cancelled", false)]
+    [InlineData("no-verification-start", false)]
     public async Task PreviewConnectionIssues_ResolveOnlyFromSuccessfulClientListing(string observation, bool resolves)
     {
         foreach (var code in new[] { "client-unavailable", "torrent-list-failed" })
@@ -1267,11 +1334,13 @@ public sealed class MaintenanceSafetyTests : IDisposable
         if (observation == "failed") preview.Diagnostics.Add(new() { ClientInstanceId = "one", Code = "torrent-list-failed" });
         using var cancellation = new CancellationTokenSource();
         if (observation == "cancelled") cancellation.Cancel();
-        var observe = () => MaintenanceCoordinator.ObservePreviewIssuesAsync(preview, services, cancellation.Token, inspected);
+        DateTime? verificationStarted = observation == "no-verification-start" ? null : DateTime.UtcNow;
+        var observe = () => MaintenanceCoordinator.ObservePreviewIssuesAsync(preview, services, cancellation.Token, inspected, verificationStarted);
         if (observation == "cancelled") await observe.Should().ThrowAsync<OperationCanceledException>();
         else await observe();
-        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.ClientInstance == "one"
-            && i.SubjectId == "OrphanScan,ErrorRecovery"), It.IsAny<CancellationToken>()), resolves ? Times.Exactly(2) : Times.Never());
+        reporter.Verify(r => r.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(i => i.ClientInstance == "one"
+            && i.SubjectId == "OrphanScan,ErrorRecovery"), It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            resolves ? Times.Exactly(2) : Times.Never());
     }
 
     [Theory]
@@ -1309,27 +1378,27 @@ public sealed class MaintenanceSafetyTests : IDisposable
         issue.ResolvedAt.Should().NotBeNull();
     }
 
-    [Fact]
-    public async Task EmptyTorrentListing_ResolvesOldPreviewConnectionWarnings()
+    [Theory]
+    [InlineData("torrent-list-failed", false)]
+    [InlineData("torrent-list-failed", true)]
+    [InlineData("client-unavailable", false)]
+    [InlineData("client-unavailable", true)]
+    public async Task EmptyTorrentListing_ResolvesOldPreviewConnectionWarnings(string kind, bool newerFailure)
     {
-        _db.OperationalIssues.Add(new()
-        {
-            Code = "maintenance.preview.torrent-list-failed",
-            ClientInstance = "one",
-            SubjectType = "preview",
-            SubjectId = "OrphanScan,ErrorRecovery"
-        });
-        _db.SaveChanges();
-        var reporter = new Mock<IOperationalIssueReporter>();
-        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(reporter.Object)
+        var code = "maintenance.preview." + kind;
+        using var actual = new OperationalIssueReporter(_services.GetRequiredService<IServiceScopeFactory>(), NullLogger<OperationalIssueReporter>.Instance, _config);
+        await actual.ReportAsync(new(code, "automation", "Older preview connection warning", "", "",
+            ClientInstance: "one", SubjectType: "preview", SubjectId: "OrphanScan,ErrorRecovery"));
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(RaceResolutionReporter(actual, code, newerFailure))
             .AddScoped<ISeedingService>(_ => _seeding).BuildServiceProvider();
         using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, _inventory, new PathMappingService(),
             Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance,
             services.GetRequiredService<IServiceScopeFactory>());
         ClientConfig.Maintenance.ErrorRecovery.Enabled = true;
         await maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.ErrorRecovery] });
-        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == "maintenance.preview.torrent-list-failed"),
-            It.IsAny<CancellationToken>()), Times.Once());
+        var row = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        row.ResolvedAt.HasValue.Should().Be(!newerFailure);
+        if (newerFailure) row.Occurrences.Should().Be(2);
     }
 
     [Fact]
@@ -1526,6 +1595,339 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _seeding.HnrAllowsDelete(torrent, trackers).Should().BeFalse();
         (await _seeding.HnrAllowsDeleteAsync(torrent, "cleanup")).Should().BeFalse();
         (await _seeding.IsTrackerDeadAsync(torrent, tracker)).Should().Be(allowed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PhysicalOrphanAliasPreview_HoldsSharedIdentityButDeletesIndependentFile(bool recycle)
+    {
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        AddTorrent();
+        var owned = Path.Combine(_root, "movie.mkv");
+        var alias = Path.Combine(_root, "other-name.mkv");
+        var independent = Path.Combine(_root, "independent.mkv");
+        await CreateFixtureHardlinkAsync(owned, alias);
+        File.WriteAllText(independent, "independent");
+        var plan = await Preview(MaintenanceOperation.OrphanScan);
+        plan.Actions.Should().ContainSingle().Which.Path.Should().Be(independent);
+        (await Apply(plan)).Applied.Should().Be(1);
+        File.Exists(independent).Should().BeFalse();
+        File.ReadAllText(owned).Should().Be("data");
+        File.ReadAllText(alias).Should().Be("data");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PhysicalOrphanAliasApply_RechecksNewOwnerAndDirectRemoval(bool recycle)
+    {
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        var alias = Path.Combine(_root, "alias.mkv");
+        File.WriteAllText(alias, "data");
+        var plan = await Preview(MaintenanceOperation.OrphanScan);
+        plan.Actions.Should().ContainSingle().Which.Path.Should().Be(alias);
+        var staleInventory = await _inventory.BuildAsync();
+        AddTorrent();
+        var owned = Path.Combine(_root, "movie.mkv");
+        File.Delete(owned);
+        await CreateFixtureHardlinkAsync(alias, owned);
+        var reviewed = RecycleFileIdentity.ReadOrphan(alias, directory: false);
+        var direct = recycle
+            ? await _deletion.QuarantineFileAsync("one", alias, reviewedIdentity: reviewed)
+            : await _deletion.DeleteOrphanFileAsync("one", alias, staleInventory, reviewedIdentity: reviewed);
+        direct.Success.Should().BeFalse();
+        File.Exists(alias).Should().BeTrue();
+        // Recreate the preview identity before the second owner arrives, without changing its inode.
+        _torrents.Clear();
+        var freshPlan = await Preview(MaintenanceOperation.OrphanScan);
+        freshPlan.Actions.Should().Contain(a => a.Path == alias);
+        var late = AddTorrent("late", "unrelated.bin");
+        late.ContentPath = "/downloads/movie.mkv";
+        _files[late.Hash][0].Name = "movie.mkv";
+        File.Delete(Path.Combine(_root, "unrelated.bin"));
+        (await Apply(freshPlan)).Applied.Should().Be(0);
+        File.ReadAllText(alias).Should().Be("data");
+        File.ReadAllText(owned).Should().Be("data");
+    }
+
+    [SkippableFact]
+    public async Task PhysicalOrphanAlias_UnknownFilesystemDoesNotProveIndependence()
+    {
+        Skip.IfNot(OperatingSystem.IsLinux(), "Requires a Linux filesystem without stable local ownership identity.");
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        var path = Path.Combine(_root, "independent.mkv");
+        File.WriteAllText(path, "keep");
+        var inventory = new TorrentInventory();
+        inventory.InspectedClients.Add("one");
+        inventory.LocalPathReferences["/proc/version"] = [];
+        var source = new Mock<ITorrentInventoryService>();
+        source.Setup(s => s.CollectAsync(It.IsAny<IReadOnlyDictionary<string, InventoryRequirements>>(),
+            It.IsAny<CancellationToken>(), It.IsAny<string?>())).ReturnsAsync(inventory);
+        using var maintenance = new MaintenanceCoordinator(_config, _registry.Object, source.Object, new PathMappingService(),
+            Mock.Of<IHardlinkInspector>(), _deletion, NullLogger<MaintenanceCoordinator>.Instance,
+            _services.GetRequiredService<IServiceScopeFactory>());
+        var plan = await maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.OrphanScan] });
+        plan.Actions.Should().BeEmpty();
+        plan.OperationResults.Single().State.Should().Be("blocked");
+        var result = await _deletion.DeleteOrphanFileAsync("one", path, inventory,
+            reviewedIdentity: RecycleFileIdentity.ReadOrphan(path, directory: false));
+        result.Success.Should().BeFalse();
+        File.ReadAllText(path).Should().Be("keep");
+    }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PhysicalOrphanBindAlias_PreservesRealAliasedPayloadAndExpectedDirectory(bool recycle)
+    {
+        Skip.IfNot(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("TORRENTARR_TEST_PRIVATE_MOUNTS") == "1",
+            "Run in an isolated Linux user/mount namespace to test actual bind aliases.");
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        var source = Directory.CreateDirectory(Path.Combine(_root, "native")).FullName;
+        var alias = Directory.CreateDirectory(Path.Combine(_root, "alias")).FullName;
+        var empty = Directory.CreateDirectory(Path.Combine(source, "expected")).FullName;
+        var torrent = AddTorrent(filename: "native/movie.mkv");
+        _files[torrent.Hash].Add(new() { Index = 1, Name = "native/expected/missing.mkv", Size = 0, Priority = 0 });
+        await FixtureMountAsync("mount", "--bind", source, alias);
+        try
+        {
+            var aliasFile = Path.Combine(alias, "movie.mkv");
+            var aliasDirectory = Path.Combine(alias, "expected");
+            var inventory = await _inventory.BuildAsync();
+            inventory.IsComplete.Should().BeTrue();
+            var plan = await Preview(MaintenanceOperation.OrphanScan);
+            plan.Actions.Should().NotContain(a => a.Path == aliasFile || a.Path == aliasDirectory);
+            var fileIdentity = RecycleFileIdentity.ReadOrphan(aliasFile, directory: false);
+            var result = recycle
+                ? await _deletion.QuarantineFileAsync("one", aliasFile, reviewedIdentity: fileIdentity)
+                : await _deletion.DeleteOrphanFileAsync("one", aliasFile, inventory, reviewedIdentity: fileIdentity);
+            result.Success.Should().BeFalse();
+            (await _deletion.DeleteEmptyOrphanDirectoryAsync("one", aliasDirectory, inventory,
+                reviewedIdentity: RecycleFileIdentity.ReadOrphan(aliasDirectory, directory: true))).Success.Should().BeFalse();
+            File.ReadAllText(Path.Combine(source, "movie.mkv")).Should().Be("data");
+            Directory.Exists(empty).Should().BeTrue();
+        }
+        finally { await FixtureMountAsync("umount", alias); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PhysicalOrphanStatePaths_ProtectDurableApplicationEvidenceAndItsAliases(bool recycle)
+    {
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        _config.Settings.SharedFileFilters = [new() { Name = "fixture", Source = "lists/deny.txt" }];
+        var configPath = ConfigurationLoader.TestConfigPathOverride;
+        ConfigurationLoader.TestConfigPathOverride = Path.Combine(_root, "fixture-config.toml");
+        try
+        {
+            var protectedPaths = new[]
+            {
+                "torrentarr.db.stall-interruptions/client/receipt.pending", ".torrentarr-command-owners/owner",
+                "workers/heartbeat.json", "data-protection-keys/key.xml", "cache/thumbnails/cache.jpg",
+                "backups/torrentarr.db.20261225", "logs/host.log", "update-result.json", "torrentarr.db-journal",
+                "fixture-config.toml", "fixture-config.toml.bak", "fixture-config.toml.rename-intent-lock",
+                "fixture-config.toml.write-lock", "fixture-config.toml.publish-lock",
+                $"update-result.json.new-{Guid.NewGuid():N}", $"update-result.json.{Guid.NewGuid():N}.tmp", "lists/deny.txt"
+            }.Select(name => Path.Combine(_root, name)).ToList();
+            foreach (var path in protectedPaths)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                File.WriteAllText(path, "fixture");
+            }
+            var alias = Path.Combine(_root, "aliased-filter-source");
+            await CreateFixtureHardlinkAsync(protectedPaths[^1], alias);
+            protectedPaths.Add(alias);
+            var independent = Path.Combine(_root, "independent.bin");
+            File.WriteAllText(independent, "independent");
+            var plan = await Preview(MaintenanceOperation.OrphanScan);
+            plan.Actions.Should().ContainSingle().Which.Path.Should().Be(independent);
+            (await Apply(plan)).Applied.Should().Be(1);
+            File.Exists(independent).Should().BeFalse();
+            var reviewed = RecycleFileIdentity.ReadOrphan(alias, directory: false);
+            var direct = recycle
+                ? await _deletion.QuarantineFileAsync("one", alias, reviewedIdentity: reviewed)
+                : await _deletion.DeleteOrphanFileAsync("one", alias, await _inventory.BuildAsync(), reviewedIdentity: reviewed);
+            direct.Success.Should().BeFalse();
+            foreach (var path in protectedPaths) File.ReadAllText(path).Should().Be("fixture");
+        }
+        finally { ConfigurationLoader.TestConfigPathOverride = configPath; }
+    }
+
+    [Fact]
+    public void PhysicalOrphanInstallationArtifacts_ReserveExactGeneratedAndJournaledPaths()
+    {
+        var install = Directory.CreateDirectory(Path.Combine(_root, "installation")).FullName;
+        var probe = Directory.CreateDirectory(Path.Combine(_root, "probe")).FullName;
+        var previous = Directory.CreateDirectory(Path.Combine(_root, "previous")).FullName;
+        var host = Path.Combine(install, "host-fixture");
+        var worker = Path.Combine(install, "configured-worker-fixture");
+        var oldWorker = Path.Combine(previous, "journaled-worker");
+        var suffix = Guid.NewGuid().ToString("N");
+        var executable = Path.Combine(probe, MediaValidationService.ProbeExecutableName);
+        var version = Path.Combine(probe, MediaValidationService.ProbeVersionName);
+        var protectedPaths = new[]
+        {
+            host, worker, host + ".update-lock", host + ".update-pending",
+            host + ".new-" + suffix, host + ".bak-" + suffix, worker + ".new-" + suffix, worker + ".bak-" + suffix,
+            host + ".update-pending.new-" + suffix, oldWorker, oldWorker + ".new-" + suffix, oldWorker + ".bak-" + suffix,
+            Path.Combine(_root, "update-result.json.new-" + suffix), Path.Combine(_root, $"update-result.json.{suffix}.tmp"),
+            executable, version, Path.Combine(probe, ".ffprobe-" + suffix + Path.GetExtension(executable)), version + "." + suffix + ".tmp"
+        };
+        var independent = new[]
+        {
+            Path.Combine(install, "unrelated.bin"), host + ".new-not-a-guid",
+            oldWorker + ".bak-" + Guid.NewGuid().ToString("N"), Path.Combine(probe, ".ffprobe-unrelated")
+        };
+        foreach (var path in protectedPaths.Concat(independent)) File.WriteAllText(path, "fixture");
+        File.WriteAllText(host + ".update-pending", JsonConvert.SerializeObject(new { WorkerPath = oldWorker, Suffix = suffix }));
+        var reserved = ApplicationArtifactPaths.Update(host, worker, _root).Concat(ApplicationArtifactPaths.Probe(probe)).ToArray();
+        reserved.Should().Contain(protectedPaths);
+        var ownership = new OrphanOwnershipIndex(new TorrentInventory(), CancellationToken.None, reserved);
+        ownership.IsComplete.Should().BeTrue();
+        foreach (var path in protectedPaths) ownership.CanRemove(path, directory: false).Should().BeFalse();
+        foreach (var path in independent) ownership.CanRemove(path, directory: false).Should().BeTrue();
+    }
+
+    [SkippableFact]
+    public void PhysicalOrphanInstallationArtifacts_LinkedProbeReservesItsActualExecutable()
+    {
+        Skip.If(OperatingSystem.IsWindows(), "Requires POSIX symbolic link creation.");
+        var probe = Directory.CreateDirectory(Path.Combine(_root, "probe")).FullName;
+        var target = Path.Combine(_root, "system-probe-fixture");
+        File.WriteAllText(target, "fixture");
+        File.CreateSymbolicLink(Path.Combine(probe, MediaValidationService.ProbeExecutableName), target);
+        var reserved = ApplicationArtifactPaths.Probe(probe).ToArray();
+        reserved.Should().Contain(target);
+        var ownership = new OrphanOwnershipIndex(new TorrentInventory(), CancellationToken.None, reserved);
+        ownership.IsComplete.Should().BeTrue();
+        ownership.CanRemove(target, directory: false).Should().BeFalse();
+    }
+
+    [Fact]
+    public void PhysicalOrphanInstallationArtifacts_InvalidUpdateJournalCannotAuthorizeCleanup()
+    {
+        var host = Path.Combine(_root, "host-fixture");
+        File.WriteAllText(host + ".update-pending", "{}");
+        var read = () => ApplicationArtifactPaths.Update(host, null, _root).ToArray();
+        read.Should().Throw<IOException>();
+        File.Exists(host + ".update-pending").Should().BeTrue();
+    }
+
+    [SkippableTheory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task PhysicalOrphanBindAlias_ProtectsEntireReservedDirectory(bool nested, bool nestedMount)
+    {
+        Skip.IfNot(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("TORRENTARR_TEST_PRIVATE_MOUNTS") == "1",
+            "Run in an isolated Linux user/mount namespace to test actual bind aliases.");
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        var reserved = Directory.CreateDirectory(Path.Combine(_root, "workers")).FullName;
+        var source = nested ? Directory.CreateDirectory(Path.Combine(reserved, "client")).FullName : reserved;
+        var alias = Directory.CreateDirectory(Path.Combine(_root, "alias")).FullName;
+        if (nestedMount) await FixtureMountAsync("mount", "-t", "tmpfs", "-o", "size=1m", "none", source);
+        try
+        {
+            File.WriteAllText(Path.Combine(source, "heartbeat.json"), "fixture");
+            await FixtureMountAsync("mount", "--bind", source, alias);
+            try
+            {
+                FreeSpaceService.StorageIdentity(alias).Should().Be(FreeSpaceService.StorageIdentity(source));
+                FreeSpaceService.StorageIdentity(alias, distinguishMounts: true).Should()
+                    .NotBe(FreeSpaceService.StorageIdentity(source, distinguishMounts: true));
+                var aliasedPath = Path.Combine(alias, "heartbeat.json");
+                (await Preview(MaintenanceOperation.OrphanScan)).Actions.Should().BeEmpty();
+                (await _deletion.QuarantineFileAsync("one", aliasedPath)).Success.Should().BeFalse();
+                File.ReadAllText(Path.Combine(source, "heartbeat.json")).Should().Be("fixture");
+            }
+            finally { await FixtureMountAsync("umount", alias); }
+        }
+        finally { if (nestedMount) await FixtureMountAsync("umount", source); }
+    }
+
+    [Fact]
+    public async Task PhysicalOrphanQuarantine_DirectCallRequiresEnabledScanAndRecycle()
+    {
+        var path = Path.Combine(_root, "keep.bin");
+        File.WriteAllText(path, "keep");
+        (await _deletion.QuarantineFileAsync("one", path)).Success.Should().BeFalse();
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        ClientConfig.Maintenance.RecycleBin.Enabled = false;
+        (await _deletion.QuarantineFileAsync("one", path)).Success.Should().BeFalse();
+        File.ReadAllText(path).Should().Be("keep");
+    }
+
+    [SkippableTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PhysicalOrphanRecycleCopy_RechecksNewOwnerBeforeUnlink(bool lateOwner)
+    {
+        Skip.IfNot(OperatingSystem.IsLinux() && Environment.GetEnvironmentVariable("TORRENTARR_TEST_PRIVATE_MOUNTS") == "1",
+            "Run in an isolated Linux user/mount namespace with disposable mounts.");
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
+        var source = Path.Combine(_root, "orphan.bin");
+        File.WriteAllText(source, "data");
+        var destination = Directory.CreateDirectory(Path.Combine(_root, "recycle-fallback")).FullName;
+        ClientConfig.Maintenance.RecycleBin.Path = destination;
+        await FixtureMountAsync("mount", "-t", "tmpfs", "-o", "size=1m", "none", destination);
+        try
+        {
+            var reads = 0;
+            _client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(() =>
+                {
+                    if (++reads == 3 && lateOwner)
+                    {
+                        var late = AddTorrent("late", "unrelated.bin");
+                        late.ContentPath = "/downloads/orphan.bin";
+                        _files[late.Hash][0].Name = "orphan.bin";
+                        File.Delete(Path.Combine(_root, "unrelated.bin"));
+                    }
+                    return JsonConvert.DeserializeObject<List<TorrentInfo>>(JsonConvert.SerializeObject(_torrents))!;
+                });
+            var result = await _deletion.QuarantineFileAsync("one", source,
+                reviewedIdentity: RecycleFileIdentity.ReadOrphan(source, directory: false));
+            result.Success.Should().Be(!lateOwner);
+            result.Deferred.Should().Be(lateOwner);
+            reads.Should().BeGreaterThanOrEqualTo(4);
+            if (lateOwner)
+            {
+                File.ReadAllText(source).Should().Be("data");
+                Directory.EnumerateFiles(destination, "*", SearchOption.AllDirectories).Should().BeEmpty();
+            }
+            else
+            {
+                File.Exists(source).Should().BeFalse();
+                var moved = Directory.EnumerateFiles(destination, "*", SearchOption.AllDirectories).Should().ContainSingle().Subject;
+                File.ReadAllText(moved).Should().Be("data");
+                _deletion.InspectRecycleEntries("one").Should().ContainSingle().Which.State.Should().Be("committed");
+            }
+        }
+        finally { await FixtureMountAsync("umount", destination); }
+    }
+
+    private static async Task FixtureMountAsync(string command, params string[] arguments)
+    {
+        var start = new ProcessStartInfo(command) { UseShellExecute = false };
+        foreach (var argument in arguments) start.ArgumentList.Add(argument);
+        using var process = Process.Start(start)!;
+        await process.WaitForExitAsync();
+        process.ExitCode.Should().Be(0);
     }
 
     [Theory]
@@ -2642,7 +3044,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.WriteAllText(destinationFile, "new data");
         var move = typeof(SafeDeletionService).GetMethod("MoveToRecycleAsync",
             System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-        await FluentActions.Awaiting(() => (Task<long>)move.Invoke(_deletion, [source, destination, CancellationToken.None])!)
+        await FluentActions.Awaiting(() => (Task<long>)move.Invoke(_deletion, [source, destination, CancellationToken.None, null])!)
             .Should().ThrowAsync<IOException>();
         File.ReadAllText(sourceFile).Should().Be("original data");
         File.ReadAllText(destinationFile).Should().Be("new data");
@@ -2823,6 +3225,188 @@ public sealed class MaintenanceSafetyTests : IDisposable
         Assert.Equal("restored", Assert.Single(new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>()).Read()).State);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task RecyclingPreservesPhysicalMappedOwners(bool lateOwner, bool multiFile)
+    {
+        var torrent = AddTorrent();
+        var original = Path.Combine(_root, "movie.mkv");
+        var alias = Path.Combine(_root, "alias.mkv");
+        await CreateFixtureHardlinkAsync(original, alias);
+        var other = new TorrentInfo
+        {
+            Hash = "alias-owner",
+            Name = "alias.mkv",
+            AddedOn = 7,
+            Category = "outside",
+            SavePath = "/downloads",
+            ContentPath = "/downloads/alias.mkv",
+            Size = 4,
+            Progress = 1,
+            ClientInstanceId = "one"
+        };
+        _files[other.Hash] = [new() { Name = "alias.mkv", Size = 4 }];
+        if (multiFile)
+        {
+            File.WriteAllText(Path.Combine(_root, "second.mkv"), "data");
+            torrent.ContentPath = torrent.SavePath;
+            torrent.Size = 8;
+            _files[torrent.Hash].Add(new() { Name = "second.mkv", Size = 4, Index = 1 });
+        }
+        if (!lateOwner) _torrents.Add(other);
+        else _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (!File.Exists(original) && !_torrents.Contains(other)) _torrents.Add(other);
+                return [];
+            });
+
+        var result = await _deletion.RemoveMaintenanceTorrentAsync("one", torrent.Hash, true, await _inventory.BuildAsync());
+
+        Assert.Equal(!lateOwner, result.Success);
+        Assert.True(result.ContentPreserved);
+        Assert.Equal("data", File.ReadAllText(original));
+        Assert.Equal("data", File.ReadAllText(alias));
+        if (multiFile) Assert.Equal("data", File.ReadAllText(Path.Combine(_root, "second.mkv")));
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()),
+            lateOwner ? Times.Never() : Times.Once());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RecyclingRestoresLateAliasedOwnerAfterAcknowledgedRecordRemoval(bool replacedParent)
+    {
+        var relative = "original/movie.mkv";
+        Directory.CreateDirectory(Path.Combine(_root, "original"));
+        var torrent = AddTorrent(filename: relative);
+        var original = Path.Combine(_root, relative);
+        var alias = Path.Combine(_root, "alias.mkv");
+        await CreateFixtureHardlinkAsync(original, alias);
+        var other = new TorrentInfo
+        {
+            Hash = "late-owner",
+            AddedOn = 7,
+            Name = "alias.mkv",
+            Category = "outside",
+            SavePath = "/downloads",
+            ContentPath = "/downloads/alias.mkv",
+            Size = 4,
+            Progress = 1,
+            ClientInstanceId = "one"
+        };
+        _files[other.Hash] = [new() { Name = "alias.mkv", Size = 4 }];
+        _client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                _torrents.Remove(torrent);
+                _torrents.Add(other);
+                if (replacedParent)
+                {
+                    Directory.Move(Path.Combine(_root, "original"), Path.Combine(_root, "old"));
+                    Directory.CreateDirectory(Path.Combine(_root, "original"));
+                }
+                return true;
+            });
+
+        var result = await _deletion.RemoveMaintenanceTorrentAsync("one", torrent.Hash, true,
+            await _inventory.BuildAsync());
+
+        Assert.False(result.Success);
+        Assert.Equal(!replacedParent, result.ContentPreserved);
+        Assert.Equal(!replacedParent, File.Exists(original));
+        Assert.Equal("data", File.ReadAllText(alias));
+        Assert.Equal("needs-recovery", Assert.Single(new RecycleLedger(_services.GetRequiredService<IServiceScopeFactory>()).Read()).State);
+        Assert.Contains("acknowledged", result.Error);
+        _client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Fact]
+    public async Task RecyclingNeverPausesReplacementAfterAsyncInspection()
+    {
+        var torrent = AddTorrent();
+        torrent.State = "uploading";
+        var replacement = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!;
+        replacement.ClientInstanceId = torrent.ClientInstanceId;
+        replacement.AddedOn = torrent.AddedOn + 1;
+        replacement.State = "uploading";
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                _torrents.Remove(torrent);
+                if (!_torrents.Contains(replacement)) _torrents.Add(replacement);
+                return replacement;
+            });
+
+        var result = await _deletion.RemoveMaintenanceTorrentAsync("one", torrent.Hash, true,
+            await _inventory.BuildAsync());
+
+        Assert.False(result.Success);
+        Assert.True(result.ContentPreserved);
+        Assert.Equal("data", File.ReadAllText(Path.Combine(_root, "movie.mkv")));
+        _client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Fact]
+    public async Task RecyclingNeverPausesWhenFreshNativeTagsAreUnobserved()
+    {
+        var torrent = AddTorrent();
+        torrent.State = "uploading";
+        torrent.EndpointBinding = new string('A', 64);
+        torrent.Tags = "";
+        var incomplete = new TorrentInfo
+        {
+            Hash = torrent.Hash,
+            AddedOn = torrent.AddedOn,
+            Category = torrent.Category,
+            EndpointBinding = torrent.EndpointBinding,
+            State = torrent.State,
+            SavePath = torrent.SavePath,
+            ContentPath = torrent.ContentPath,
+            ClientInstanceId = torrent.ClientInstanceId
+        };
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(incomplete);
+
+        var result = await _deletion.RemoveMaintenanceTorrentAsync("one", torrent.Hash, true,
+            await _inventory.BuildAsync());
+
+        Assert.False(result.Success);
+        Assert.True(result.ContentPreserved);
+        Assert.Equal("data", File.ReadAllText(Path.Combine(_root, "movie.mkv")));
+        _client.Verify(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.AtLeastOnce());
+        _client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
+    [Fact]
+    public async Task RecyclingRejectedRemovalDoesNotResumeReplacementTorrent()
+    {
+        var torrent = AddTorrent();
+        torrent.State = "uploading";
+        _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => { torrent.State = "pausedUP"; return true; });
+        var replacement = JsonConvert.DeserializeObject<TorrentInfo>(JsonConvert.SerializeObject(torrent))!;
+        replacement.ClientInstanceId = torrent.ClientInstanceId;
+        replacement.AddedOn = torrent.AddedOn + 1;
+        replacement.State = "pausedUP";
+        _client.Setup(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                _torrents.Remove(torrent);
+                _torrents.Add(replacement);
+                return false;
+            });
+
+        var result = await _deletion.RemoveMaintenanceTorrentAsync("one", torrent.Hash, true, await _inventory.BuildAsync());
+
+        Assert.False(result.Success);
+        Assert.True(result.ContentPreserved);
+        Assert.Equal("data", File.ReadAllText(Path.Combine(_root, "movie.mkv")));
+        _client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+    }
+
     [Fact]
     public async Task CancellationAfterStagingRestoresContentWithoutUnverifiedResume()
     {
@@ -2884,7 +3468,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         result.Success.Should().BeFalse();
         File.ReadAllText(Path.Combine(_root, "movie.mkv")).Should().Be("data");
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
-        _client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Once);
+        _client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never);
     }
 
     [Theory]
@@ -4366,6 +4950,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [InlineData(true, true, false)]
     public async Task RetentionPrerequisitesDisableStatusAndPreview(bool recycle, bool retention, bool operation)
     {
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
         var source = Path.Combine(_root, "old.mkv");
         File.WriteAllText(source, "data");
         (await _deletion.QuarantineFileAsync("one", source)).Success.Should().BeTrue();
@@ -4471,6 +5057,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [Fact]
     public async Task RetentionUsesCommittedEntryTime_AndRejectsChangedFiles()
     {
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
         var source = Path.Combine(_root, "old.mkv"); File.WriteAllText(source, "data");
         File.SetLastWriteTimeUtc(source, DateTime.UtcNow.AddYears(-5));
         (await _deletion.QuarantineFileAsync("one", source)).Success.Should().BeTrue();
@@ -4497,6 +5085,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [SkippableFact]
     public async Task QuarantineRequiresTheReviewedFileIdentityAtTheMove()
     {
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
         Skip.IfNot(RecycleFileIdentity.IsSupported, "Requires native orphan file identity.");
         var file = Path.Combine(_root, "orphan.mkv");
         var independent = Path.Combine(_root, "different.mkv");
@@ -4522,6 +5112,8 @@ public sealed class MaintenanceSafetyTests : IDisposable
     [SkippableFact]
     public async Task RetentionApply_PreservesAReplacementWithTheSameSizeAndTimestamp()
     {
+        ClientConfig.Maintenance.Orphans.Enabled = true;
+        ClientConfig.Maintenance.Orphans.MinimumAgeMinutes = 0;
         Skip.IfNot(OperatingSystem.IsLinux() || OperatingSystem.IsMacOS() || OperatingSystem.IsWindows(),
             "Requires native recycle file identity.");
         var source = Path.Combine(_root, "expired.mkv");
@@ -5177,24 +5769,29 @@ public sealed class MaintenanceSafetyTests : IDisposable
         automation.GetStatus().TrackerIssues.Should().BeEmpty();
     }
 
-    [Fact]
-    public async Task BackgroundInventory_ResolvesAnOlderPreviewListingFailure()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BackgroundInventory_ResolvesAnOlderPreviewListingFailure(bool newerFailure)
     {
+        const string code = "maintenance.preview.torrent-list-failed";
         using var automation = new TorrentAutomationService(_config, _registry.Object,
             _services.GetRequiredService<IServiceScopeFactory>(), NullLogger<TorrentAutomationService>.Instance);
-        using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
+        await using var services = new ServiceCollection().AddSingleton(_db).AddSingleton(automation).BuildServiceProvider();
         var scopes = services.GetRequiredService<IServiceScopeFactory>();
         using var reporter = new OperationalIssueReporter(scopes, NullLogger<OperationalIssueReporter>.Instance, _config);
-        using var monitor = new OperationalIssueMonitor(scopes, reporter, _config, NullLogger<OperationalIssueMonitor>.Instance);
-        await reporter.ReportAsync(new("maintenance.preview.torrent-list-failed", "automation", "Preview listing failed", "", "",
+        using var monitor = new OperationalIssueMonitor(scopes, RaceResolutionReporter(reporter, code, newerFailure), _config, NullLogger<OperationalIssueMonitor>.Instance);
+        await reporter.ReportAsync(new(code, "automation", "Preview listing failed", "", "",
             ClientInstance: "one", SubjectType: "preview", SubjectId: "UnregisteredCleanup"));
         await monitor.InspectAsync(default);
-        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "maintenance.preview.torrent-list-failed")).ResolvedAt.Should().BeNull();
+        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code)).ResolvedAt.Should().BeNull();
 
         AddTorrent();
         await Inspect(automation, default);
         await monitor.InspectAsync(default);
-        (await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == "maintenance.preview.torrent-list-failed")).ResolvedAt.Should().NotBeNull();
+        var row = await _db.OperationalIssues.AsNoTracking().SingleAsync(i => i.Code == code);
+        row.ResolvedAt.HasValue.Should().Be(!newerFailure);
+        if (newerFailure) row.Occurrences.Should().Be(2);
     }
 
     [Fact]
@@ -5677,8 +6274,9 @@ public sealed class MaintenanceSafetyTests : IDisposable
             new() { ClientInstanceId = "one", Operation = MaintenanceOperation.ErrorRecovery, State = "blocked" }
         ]
         };
-        await MaintenanceCoordinator.ObservePreviewIssuesAsync(preview, services, default);
-        reporter.Verify(r => r.ResolveAsync(It.Is<OperationalIssueReport>(i => i.Code == old.Code && i.SubjectId == "OrphanScan"), It.IsAny<CancellationToken>()), draft ? Times.Never() : Times.Once());
+        await MaintenanceCoordinator.ObservePreviewIssuesAsync(preview, services, default, verificationStarted: DateTime.UtcNow);
+        reporter.Verify(r => r.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(i => i.Code == old.Code && i.SubjectId == "OrphanScan"),
+            It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), draft ? Times.Never() : Times.Once());
     }
 
     [Theory]
@@ -6465,6 +7063,164 @@ public sealed class MaintenanceSafetyTests : IDisposable
     }
 
     [Theory]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "readded")]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "endpoint")]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "category")]
+    [InlineData(MaintenanceOperation.CategoryReconcile, "unchanged")]
+    [InlineData(MaintenanceOperation.AutomaticManagement, "readded")]
+    [InlineData(MaintenanceOperation.AutomaticManagement, "endpoint")]
+    [InlineData(MaintenanceOperation.AutomaticManagement, "category")]
+    [InlineData(MaintenanceOperation.AutomaticManagement, "unchanged")]
+    [InlineData(MaintenanceOperation.RepairPaused, "readded")]
+    [InlineData(MaintenanceOperation.RepairPaused, "endpoint")]
+    [InlineData(MaintenanceOperation.RepairPaused, "category")]
+    [InlineData(MaintenanceOperation.RepairPaused, "unchanged")]
+    public async Task MaintenancePreviewCannotAuthorizeChangedOrganizationOrResumeTarget(MaintenanceOperation operation, string change)
+    {
+        var torrent = AddTorrent();
+        torrent.Tags = "";
+        torrent.AutoManaged = false;
+        ClientConfig.ManagedCategories = ["movies", "other"];
+        ClientConfig.Maintenance.Operations[operation.ToString()] = new() { Enabled = true, ExecutionMode = "manual" };
+        ClientConfig.Maintenance.Repair.Enabled = true;
+        ClientConfig.Maintenance.Repair.ResumeCompleted = true;
+        ClientConfig.Maintenance.CategoryMappings = [new() { ClientPath = "/downloads", Category = "seed" }];
+        _client.Setup(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "seed", It.IsAny<CancellationToken>()))
+            .Callback(() => torrent.Category = "seed").ReturnsAsync(true);
+        _client.Setup(c => c.SetAutomaticManagementAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()))
+            .Callback(() => torrent.AutoManaged = true).ReturnsAsync(true);
+        _client.Setup(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .Callback(() => torrent.State = "uploading").ReturnsAsync(true);
+        var expectedKind = operation switch
+        {
+            MaintenanceOperation.CategoryReconcile => MaintenanceActionKind.SetCategory,
+            MaintenanceOperation.AutomaticManagement => MaintenanceActionKind.SetAutomaticManagement,
+            _ => MaintenanceActionKind.Resume
+        };
+        var plan = await Preview(operation);
+        plan.Actions.Should().ContainSingle(action => action.Kind == expectedKind && action.BlockedReason == null);
+        switch (change)
+        {
+            case "readded": torrent.AddedOn++; break;
+            case "endpoint": torrent.EndpointBinding = "new-endpoint"; break;
+            case "category": torrent.Category = "other"; break;
+        }
+        var run = await Apply(plan);
+        var allowed = change == "unchanged";
+        run.Applied.Should().Be(allowed ? 1 : 0, string.Join("; ", run.SkippedReasons.Concat(run.Errors)));
+        if (!allowed) run.SkippedReasons.Should().ContainSingle().Which.Should().Contain("changed after preview");
+        _client.Verify(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "seed", It.IsAny<CancellationToken>()),
+            allowed && expectedKind == MaintenanceActionKind.SetCategory ? Times.Once() : Times.Never());
+        _client.Verify(c => c.SetAutomaticManagementAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()),
+            allowed && expectedKind == MaintenanceActionKind.SetAutomaticManagement ? Times.Once() : Times.Never());
+        _client.Verify(c => c.ResumeTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()),
+            allowed && expectedKind == MaintenanceActionKind.Resume ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData(true, "readded")]
+    [InlineData(true, "endpoint")]
+    [InlineData(true, "category")]
+    [InlineData(true, "unchanged")]
+    [InlineData(false, "readded")]
+    [InlineData(false, "endpoint")]
+    [InlineData(false, "category")]
+    [InlineData(false, "unchanged")]
+    public async Task DestructiveMaintenancePreviewCannotAuthorizeAnotherEligibleIncarnation(bool recycle, string change)
+    {
+        var torrent = AddTorrent();
+        torrent.State = "error";
+        torrent.Tags = "";
+        ClientConfig.ManagedCategories = ["movies", "other"];
+        ClientConfig.Maintenance.RecycleBin.Enabled = recycle;
+        ClientConfig.Maintenance.ErrorRecovery.Enabled = true;
+        ClientConfig.Maintenance.ErrorRecovery.Outcome = "recycle";
+        _client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
+            .Callback(() => torrent.State = "pausedUP").ReturnsAsync(true);
+        _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { Url = "https://tracker.example/announce", Status = 4, Msg = "connection timed out" }]);
+        void RecordEligibleRecovery()
+        {
+            var kind = torrent.EndpointBinding == null ? "recovery:ErrorRecovery" : "endpoint:" + torrent.EndpointBinding + "|recovery:ErrorRecovery";
+            MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, kind), new RecoveryIncident
+            {
+                AddedOn = torrent.AddedOn,
+                EndpointBinding = torrent.EndpointBinding,
+                Stage = "recurring",
+                Attempts = 1,
+                CompletedAt = DateTimeOffset.UtcNow.AddDays(-2),
+                FailureSince = DateTimeOffset.UtcNow.AddDays(-2),
+                LastObserved = DateTimeOffset.UtcNow
+            });
+        }
+        RecordEligibleRecovery();
+        var plan = await Preview(MaintenanceOperation.ErrorRecovery);
+        var expectedKind = recycle ? MaintenanceActionKind.RecycleContent : MaintenanceActionKind.DeleteContent;
+        plan.Actions.Should().ContainSingle(action => action.Kind == expectedKind && action.BlockedReason == null);
+        switch (change)
+        {
+            case "readded": torrent.AddedOn++; break;
+            case "endpoint": torrent.EndpointBinding = "new-endpoint"; break;
+            case "category": torrent.Category = "other"; break;
+        }
+        // The new incarnation independently qualifies for the same action, but not under the old review.
+        if (change != "unchanged") RecordEligibleRecovery();
+        var current = await Preview(MaintenanceOperation.ErrorRecovery);
+        current.Actions.Should().ContainSingle(action => action.Kind == expectedKind && action.BlockedReason == null);
+        var run = await Apply(plan);
+        var allowed = change == "unchanged";
+        run.Applied.Should().Be(allowed ? 1 : 0, string.Join("; ", run.SkippedReasons.Concat(run.Errors)));
+        if (!allowed)
+        {
+            run.SkippedReasons.Should().ContainSingle().Which.Should().Contain("changed after preview");
+            File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
+            _deletion.InspectRecycleEntries("one").Should().BeEmpty();
+        }
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), !recycle, It.IsAny<CancellationToken>()), allowed ? Times.Once() : Times.Never());
+    }
+
+    [Theory]
+    [InlineData("readded")]
+    [InlineData("endpoint")]
+    [InlineData("category")]
+    [InlineData("unchanged")]
+    public async Task RejectedRegistrationPreviewCannotRemoveAnotherEligibleRecord(string change)
+    {
+        var torrent = AddTorrent(); torrent.Tags = "";
+        ClientConfig.ManagedCategories = ["movies", "other"];
+        ClientConfig.Maintenance.Unregistered.Enabled = true;
+        await ObserveSustainedRegistrationRejection(torrent);
+        var plan = await Preview(MaintenanceOperation.UnregisteredCleanup);
+        plan.Actions.Should().ContainSingle(action => action.Kind == MaintenanceActionKind.RemoveUnregisteredEntry && action.BlockedReason == null);
+        switch (change)
+        {
+            case "readded": torrent.AddedOn++; break;
+            case "endpoint": torrent.EndpointBinding = "new-endpoint"; break;
+            case "category": torrent.Category = "other"; break;
+        }
+        if (change is "readded" or "endpoint")
+        {
+            var now = DateTimeOffset.UtcNow;
+            MaintenancePersistence.Write(_db, MaintenancePersistence.Key("one", torrent.Hash, "tracker-registration"), new RegistrationObservation
+            {
+                AddedOn = torrent.AddedOn,
+                EndpointBinding = torrent.EndpointBinding,
+                TrackerKey = MaintenanceRecovery.RegistrationTrackerKey(new() { Url = "https://tracker.example/announce" }),
+                FirstRejected = now.AddMinutes(-3),
+                LastRejected = now
+            });
+        }
+        (await Preview(MaintenanceOperation.UnregisteredCleanup)).Actions.Should().ContainSingle(action =>
+            action.Kind == MaintenanceActionKind.RemoveUnregisteredEntry && action.BlockedReason == null);
+        var run = await Apply(plan);
+        var allowed = change == "unchanged";
+        run.Applied.Should().Be(allowed ? 1 : 0, string.Join("; ", run.SkippedReasons.Concat(run.Errors)));
+        if (!allowed) run.SkippedReasons.Should().ContainSingle().Which.Should().Contain("changed after preview");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), allowed ? Times.Once() : Times.Never());
+        File.Exists(Path.Combine(_root, "movie.mkv")).Should().BeTrue();
+    }
+
+    [Theory]
     [InlineData(MaintenanceOperation.CategoryReconcile, MaintenanceActionKind.SetCategory)]
     [InlineData(MaintenanceOperation.AutomaticManagement, MaintenanceActionKind.SetAutomaticManagement)]
     [InlineData(MaintenanceOperation.PrivateTagging, MaintenanceActionKind.AddTag)]
@@ -6786,13 +7542,40 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Setup(c => c.GetTorrentTrackersAsync(torrent.Hash, It.IsAny<CancellationToken>()))
             .ReturnsAsync([new() { Url = "https://tracker.example/announce" }]);
         _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
-        _client.Setup(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "seed", It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var steps = new List<string>();
+        _client.Setup(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "seed", It.IsAny<CancellationToken>()))
+            .Callback(() => { torrent.Category = "seed"; steps.Add("category"); }).ReturnsAsync(true);
         _client.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()))
-            .Callback((List<string> _, List<string> tags, CancellationToken _) => torrent.Tags = string.Join(",", tags)).ReturnsAsync(true);
+            .Callback((List<string> _, List<string> tags, CancellationToken _) => { torrent.Tags = string.Join(",", tags); steps.Add("tag"); }).ReturnsAsync(true);
 
         var plan = await Preview(MaintenanceOperation.CategoryReconcile);
         plan.Actions.Select(a => a.Kind).Should().BeEquivalentTo([MaintenanceActionKind.SetCategory, MaintenanceActionKind.AddTag]);
         (await Apply(plan)).Applied.Should().Be(2);
+        steps.Should().Equal("tag", "category");
+        JsonConvert.SerializeObject(plan).Should().NotContain("ReviewedTorrentTarget");
+        System.Text.Json.JsonSerializer.Serialize(plan).Should().NotContain("ReviewedTorrentTarget");
+    }
+
+    [Fact]
+    public async Task VerifiedCategoryChangeRequiresNewPreviewForOtherCategoryBoundActions()
+    {
+        var torrent = AddTorrent(); torrent.AutoManaged = false;
+        ClientConfig.ManagedCategories = ["movies", "seed"];
+        ClientConfig.Maintenance.Operations[nameof(MaintenanceOperation.CategoryReconcile)] = new() { Enabled = true, ExecutionMode = "manual" };
+        ClientConfig.Maintenance.Operations[nameof(MaintenanceOperation.AutomaticManagement)] = new() { Enabled = true, ExecutionMode = "manual" };
+        ClientConfig.Maintenance.CategoryMappings = [new() { ClientPath = "/downloads", Category = "seed" }];
+        _client.Setup(c => c.SetCategoryAsync(It.IsAny<List<string>>(), "seed", It.IsAny<CancellationToken>()))
+            .Callback(() => torrent.Category = "seed").ReturnsAsync(true);
+        _client.Setup(c => c.SetAutomaticManagementAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()))
+            .Callback(() => torrent.AutoManaged = true).ReturnsAsync(true);
+        var plan = await _maintenance.PreviewAsync(new() { ClientInstanceIds = ["one"], Operations = [MaintenanceOperation.CategoryReconcile, MaintenanceOperation.AutomaticManagement] });
+        plan.Actions.Select(action => action.Kind).Should().Equal(MaintenanceActionKind.SetCategory, MaintenanceActionKind.SetAutomaticManagement);
+        var run = await Apply(plan);
+        run.Applied.Should().Be(1);
+        run.SkippedReasons.Should().ContainSingle().Which.Should().Contain("changed after preview");
+        _client.Verify(c => c.SetAutomaticManagementAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Never);
+        (await Apply(await Preview(MaintenanceOperation.AutomaticManagement))).Applied.Should().Be(1);
+        _client.Verify(c => c.SetAutomaticManagementAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Fact]
@@ -6921,7 +7704,7 @@ public sealed class MaintenanceSafetyTests : IDisposable
         _client.Setup(c => c.DeleteTorrentsAsync(It.Is<List<string>>(h => h.SequenceEqual(new[] { torrent.Hash })),
             false, It.IsAny<CancellationToken>())).Returns(async () =>
         {
-            before = ledger.Read().Single();
+            before = ledger.Read().SingleOrDefault();
             atDispatch = File.ReadAllText(source);
             if (outcome == "lost-ack") throw new HttpRequestException("Fixture lost acknowledgment.");
             if (outcome != "visible-after-ack") _torrents.Remove(torrent);
@@ -6968,12 +7751,13 @@ public sealed class MaintenanceSafetyTests : IDisposable
         }
         if (outcome == "large-inventory-alias")
         {
-            result.Success.Should().BeFalse();
-            result.Error.Should().Contain("ownership changed before record-only removal");
+            result.Success.Should().BeTrue();
+            result.ContentPreserved.Should().BeTrue();
+            result.BytesMoved.Should().Be(0);
             File.ReadAllText(source).Should().Be("data");
             File.ReadAllText(Path.Combine(_root, "sibling-alias.bin")).Should().Be("data");
-            ledger.Read().Should().ContainSingle().Which.State.Should().Be("restored");
-            _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+            ledger.Read().Should().BeEmpty();
+            _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()), Times.Once);
             return;
         }
 
@@ -7202,6 +7986,111 @@ public sealed class MaintenanceSafetyTests : IDisposable
         File.Exists(path).Should().Be(!allowed);
         if (change == "replaced-local-file") File.ReadAllText(path).Should().Be("new!");
         _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData("selected-unavailable", false)]
+    [InlineData("other-unavailable", false)]
+    [InlineData("selected-unsupported", false)]
+    [InlineData("other-unsupported", false)]
+    [InlineData("other-io-failure", false)]
+    [InlineData("independent", true)]
+    [InlineData("sole-owner", true)]
+    public async Task OwnedFileCleanup_RequiresIndependentFilesystemIdentityForOtherMappedOwners(string outcome, bool allowed)
+    {
+        var torrent = AddTorrent();
+        ConfigureOwnedFileExclusion();
+        var path = Path.Combine(_root, "movie.mkv");
+        var otherPath = Path.Combine(_root, "other.mkv");
+        if (outcome != "sole-owner") AddTorrent("other", "other.mkv");
+        var reads = new List<string>();
+        string? ReadIndependent(string candidate)
+        {
+            reads.Add(candidate);
+            return outcome switch
+            {
+                "selected-unavailable" when candidate == path => null,
+                "other-unavailable" when candidate == otherPath => null,
+                "selected-unsupported" when candidate == path => throw new NotSupportedException(),
+                "other-unsupported" when candidate == otherPath => throw new NotSupportedException(),
+                "other-io-failure" when candidate == otherPath => throw new IOException(),
+                _ => RecycleFileIdentity.ReadIndependentFile(candidate)
+            };
+        }
+
+        (await _deletion.DeleteOwnedFileAsync(torrent, _files[torrent.Hash][0], path, ReadIndependent)).Should().Be(allowed);
+        File.Exists(path).Should().Be(!allowed);
+        if (outcome == "sole-owner") reads.Should().BeEmpty();
+        else reads.Should().Contain(path);
+        if (outcome is "other-unavailable" or "other-unsupported" or "other-io-failure" or "independent") reads.Should().Contain(otherPath);
+        if (outcome != "sole-owner") File.ReadAllText(otherPath).Should().Be("data");
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Theory]
+    [InlineData(true, "super-seeding", false)]
+    [InlineData(true, "super-seeding-missing", false)]
+    [InlineData(false, "super-seeding-missing", false)]
+    [InlineData(true, "uploaded-missing", false)]
+    [InlineData(true, "downloaded-missing", false)]
+    [InlineData(true, "downloaded-changed", false)]
+    [InlineData(true, "uploaded-reset", false)]
+    [InlineData(true, "uploaded-increased", true)]
+    [InlineData(true, "seed-time-unverified", false)]
+    [InlineData(true, "seed-time-verified", true)]
+    [InlineData(true, "legacy-unobserved", true)]
+    [InlineData(false, "legacy-unobserved", true)]
+    [InlineData(true, "unchanged", true)]
+    [InlineData(false, "unchanged", true)]
+    public async Task RemovalDispatch_RequiresLatestPreviouslyObservedProtectionEvidence(bool ownedFile, string change, bool allowed)
+    {
+        var torrent = AddTorrent();
+        if (ownedFile) ConfigureOwnedFileExclusion();
+        torrent.Tags = "";
+        torrent.EndpointBinding = "fixture-endpoint";
+        if (change != "legacy-unobserved") torrent.SuperSeeding = false;
+        torrent.Uploaded = 8;
+        torrent.Downloaded = 4;
+        var path = Path.Combine(_root, "movie.mkv");
+        var inspected = false;
+        _client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            inspected = true;
+            var json = Newtonsoft.Json.Linq.JObject.FromObject(torrent);
+            switch (change)
+            {
+                case "super-seeding": json["super_seeding"] = true; break;
+                case "legacy-unobserved":
+                case "super-seeding-missing": json.Remove("super_seeding"); break;
+                case "uploaded-missing": json.Remove("uploaded"); break;
+                case "downloaded-missing": json.Remove("downloaded"); break;
+                case "downloaded-changed": json["downloaded"] = 5; break;
+                case "uploaded-reset": json["uploaded"] = 7; break;
+                case "uploaded-increased": json["uploaded"] = 9; break;
+                case "seed-time-unverified":
+                case "seed-time-verified": json["seeding_time"] = -1; break;
+            }
+            var current = json.ToObject<TorrentInfo>()!;
+            current.ClientInstanceId = torrent.ClientInstanceId;
+            current.EndpointBinding = torrent.EndpointBinding;
+            return current;
+        });
+        if (change == "seed-time-verified")
+            _client.Setup(c => c.GetTorrentPropertiesAsync(torrent.Hash, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new TorrentPropertiesRecord { AdditionDate = torrent.AddedOn, SeedingTime = torrent.SeedingTime });
+
+        if (ownedFile)
+            (await _deletion.DeleteOwnedFileAsync(torrent, _files[torrent.Hash][0], path)).Should().Be(allowed);
+        else
+        {
+            var result = await _deletion.RemoveTorrentForIntentAsync("one", torrent.Hash, false, TorrentRemovalIntent.RejectedByAllowlist);
+            result.Success.Should().Be(allowed, result.Error);
+        }
+        inspected.Should().BeTrue("the final direct observation must occur");
+        File.Exists(path).Should().Be(!ownedFile || !allowed);
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), false, It.IsAny<CancellationToken>()),
+            !ownedFile && allowed ? Times.Once() : Times.Never());
+        _client.Verify(c => c.DeleteTorrentsAsync(It.IsAny<List<string>>(), true, It.IsAny<CancellationToken>()), Times.Never());
     }
 
     private void ConfigureOwnedFileExclusion() => _config.ArrInstances["Radarr-Movies"] = new()

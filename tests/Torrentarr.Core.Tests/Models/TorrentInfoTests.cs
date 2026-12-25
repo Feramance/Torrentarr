@@ -7,6 +7,18 @@ namespace Torrentarr.Core.Tests.Models;
 public class TorrentInfoTests
 {
     [Theory]
+    [InlineData("{}", false, false)]
+    [InlineData("{\"super_seeding\":false}", true, false)]
+    [InlineData("{\"super_seeding\":true}", true, true)]
+    public void SuperSeedingRoundTripPreservesObservation(string json, bool observed, bool superSeeding)
+    {
+        var original = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentInfo>(json)!;
+        var roundTrip = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentInfo>(Newtonsoft.Json.JsonConvert.SerializeObject(original))!;
+        roundTrip.HasObservedSuperSeeding.Should().Be(observed);
+        roundTrip.SuperSeeding.Should().Be(superSeeding);
+    }
+
+    [Theory]
     [InlineData("uploading", true)]
     [InlineData("stalledupload", true)]
     [InlineData("queuedupload", true)]

@@ -50,12 +50,10 @@ public class FreeSpaceService(
             try { path = System.Runtime.InteropServices.Marshal.PtrToStringUTF8(resolved)!; }
             finally { Free(resolved); }
             // Device numbers identify bind mounts of the same filesystem as one budget.
-            var mount = File.ReadLines("/proc/self/mountinfo")
-                .Select(line => line.Split(' '))
-                .Where(parts => parts.Length > 4 && StorageConfigMigration.Contains(UnescapeMount(parts[4]), path))
-                .OrderByDescending(parts => UnescapeMount(parts[4]).Length).FirstOrDefault();
+            var mount = ReadLinuxStorageMounts().Where(candidate => StorageConfigMigration.Contains(candidate.MountPoint, path))
+                .OrderByDescending(candidate => candidate.MountPoint.Length).FirstOrDefault();
             if (mount == null) throw new IOException("Cannot identify monitor filesystem.");
-            return mount[distinguishMounts ? 0 : 2];
+            return distinguishMounts ? mount.Id : mount.Device;
         }
         if (OperatingSystem.IsWindows()) return path.StartsWith(@"\\", StringComparison.Ordinal)
             ? Path.GetPathRoot(path)!.ToUpperInvariant() : WindowsVolume(path);
@@ -68,6 +66,12 @@ public class FreeSpaceService(
     private static extern IntPtr RealPath([System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.LPUTF8Str)] string path, IntPtr buffer);
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "free")]
     private static extern void Free(IntPtr pointer);
+
+    internal sealed record LinuxStorageMount(string Id, string Device, string Root, string MountPoint);
+    internal static IEnumerable<LinuxStorageMount> ReadLinuxStorageMounts() => File.ReadLines("/proc/self/mountinfo")
+        .Select(line => line.Split(' '))
+        .Where(parts => parts.Length > 4)
+        .Select(parts => new LinuxStorageMount(parts[0], parts[2], UnescapeMount(parts[3]), UnescapeMount(parts[4])));
 
     private static string UnescapeMount(string value) => value.Replace("\\040", " ").Replace("\\011", "\t").Replace("\\012", "\n").Replace("\\134", "\\");
     private static string WindowsVolume(string path)
@@ -458,6 +462,8 @@ public class FreeSpaceService(
                 if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending())
                     throw new ConfigurationBusyException("Free-space processing deferred for a configuration change.");
                 var operation = "read pause marker";
+                var commitmentAccounted = false;
+                var latestRemaining = item.Torrent.ObservedAmountLeft;
                 try
                 {
                     var torrent = item.Torrent;
@@ -531,14 +537,32 @@ public class FreeSpaceService(
                             && TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(running.Torrent.State))
                             await FinishResumeAsync(running, cancellationToken);
                     }
+                    var capacityBlockedBefore = capacityBlocked;
                     if (!fits) capacityBlocked = true;
                     if (!fits && !stopped)
                     {
                         operation = "mark and pause torrent";
-                        var current = await ReadCurrentAsync(item, cancellationToken);
-                        if (current == null || current.Torrent.EndpointBinding != null && current.Torrent.AddedOn <= 0
+                        FreeSpaceTorrent? current;
+                        try { current = await ReadCurrentAsync(item, cancellationToken, includeExcluded: true); }
+                        catch { latestRemaining = null; throw; }
+                        latestRemaining = current?.Torrent.ObservedAmountLeft;
+                        if (current == null || current.Torrent.IsAutomationExcluded() || !HasVerifiedMutationMetadata(current)
                             || !TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(current.Torrent.State))
                         {
+                            // A fresh invalid target is not evidence that the earlier allocation disappeared.
+                            if (current == null) unknownCommitment = true;
+                            else if (TorrentPolicyHelper.IsFreeSpaceDownloadState(current.Torrent.State)
+                                && !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(current.Torrent.State))
+                            {
+                                if (latestRemaining is >= 0)
+                                {
+                                    if (rows[0].Space != null && remaining > planned && remaining - planned > latestRemaining.Value)
+                                        capacityBlocked = capacityBlockedBefore;
+                                    Reserve(latestRemaining.Value);
+                                }
+                                else unknownCommitment = true;
+                            }
+                            else capacityBlocked = capacityBlockedBefore;
                             safe = false;
                             resumesWithheld = true;
                             continue;
@@ -553,7 +577,8 @@ public class FreeSpaceService(
                             observationStartedAt: current.ObservationStartedAt, retryIntervalSeconds: retryInterval, prepareStoragePause: true);
                         if (command == null)
                         {
-                            Reserve(needed);
+                            if (latestRemaining is >= 0) Reserve(latestRemaining.Value);
+                            else unknownCommitment = true;
                             safe = false;
                             allocationUncertain = true;
                             resumesWithheld = true;
@@ -574,10 +599,11 @@ public class FreeSpaceService(
                                     if (preparing == null && command.Persisted)
                                     {
                                         outcomeRecorded = true;
+                                        unknownCommitment = true;
                                         throw new IOException("Free-space pause preparation was superseded.");
                                     }
                                     command = preparing ?? command;
-                                    rollbackMarker = store;
+                                    rollbackMarker = store == "tag" ? null : store;
                                 }
                                 if (Tagless(current))
                                 {
@@ -587,43 +613,81 @@ public class FreeSpaceService(
                                 }
                                 else
                                 {
-                                    try { await SetClientTagAsync(current, true, cancellationToken, () => PrepareMarker("tag")); }
+                                    try
+                                    {
+                                        await SetClientTagAsync(current, true, cancellationToken, () => PrepareMarker("tag"), verified =>
+                                        {
+                                            if (command.Persisted && TorrentStateCommands.PendingCommand(db, verified) != command.Receipt)
+                                                return false;
+                                            rollbackMarker = "tag";
+                                            return true;
+                                        });
+                                    }
                                     catch (MutationNotDispatchedException)
                                     {
                                         // The tag itself was never sent. Do not remove a marker another actor may have added.
                                         rollbackMarker = null;
+                                        unknownCommitment = true;
+                                        throw;
+                                    }
+                                    catch
+                                    {
+                                        if (rollbackMarker == null) unknownCommitment = true;
                                         throw;
                                     }
                                 }
                             }
-                            if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
-                                || !ReferenceEquals(registry.GetClient(current.InstanceName), current.Client)
-                                || await ReadCurrentAsync(current, cancellationToken) is not { } ready
-                                || ready.Torrent.AddedOn != command.Receipt.AddedOn || ready.Torrent.EndpointBinding != command.Receipt.EndpointBinding
-                                || ready.Torrent.Category != command.Receipt.Category || ready.Torrent.SavePath != command.Receipt.SavePath
-                                || ready.Torrent.ContentPath != command.Receipt.ContentPath
-                                || command.Persisted && TorrentStateCommands.PendingCommand(db, ready.Torrent) != command.Receipt
-                                || !config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
-                                || !ReferenceEquals(registry.GetClient(current.InstanceName), current.Client)
-                                || !TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(ready.Torrent.State))
-                            {
-                                outcomeRecorded = true;
-                                await RollbackKnownPauseAsync(current, command, "superseded", rollbackMarker);
-                                Reserve(needed);
-                                safe = false;
-                                resumesWithheld = true;
-                                continue;
-                            }
-                            current = ready;
                             var dispatching = TorrentStateCommands.TryRecordOutcome(db, command, "dispatching");
                             if (dispatching == null && command.Persisted)
                             {
                                 outcomeRecorded = true;
+                                unknownCommitment = true;
                                 throw new IOException("Free-space pause admission was superseded.");
                             }
                             command = dispatching ?? command;
+                            // The journal can wait for SQLite's writer. Observe the target after that wait.
+                            FreeSpaceTorrent? ready;
+                            try { ready = await ReadCurrentAsync(current, cancellationToken, includeExcluded: true); }
+                            catch { unknownCommitment = true; latestRemaining = null; throw; }
+                            var readyNeeded = ready?.Torrent.ObservedAmountLeft;
+                            latestRemaining = readyNeeded;
+                            var receiptCurrent = ready != null && (!command.Persisted || TorrentStateCommands.PendingCommand(db, ready.Torrent) == command.Receipt);
+                            if (!receiptCurrent) unknownCommitment = true;
+                            var stillNeedsPause = readyNeeded is >= 0
+                                ? rows[0].Space == null || remaining <= planned || remaining - planned <= readyNeeded.Value
+                                : rows[0].Space == null || remaining <= 0;
+                            if (ready == null || !HasVerifiedMutationMetadata(ready) || ready.Torrent.IsAutomationExcluded()
+                                || ready.Torrent.AddedOn != command.Receipt.AddedOn || ready.Torrent.EndpointBinding != command.Receipt.EndpointBinding
+                                || ready.Torrent.Category != command.Receipt.Category || ready.Torrent.SavePath != command.Receipt.SavePath
+                                || ready.Torrent.ContentPath != command.Receipt.ContentPath
+                                || !receiptCurrent
+                                || !config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                                || !ReferenceEquals(registry.GetClient(current.InstanceName), current.Client)
+                                || !TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(ready.Torrent.State) || !stillNeedsPause)
+                            {
+                                outcomeRecorded = true;
+                                if (ready == null) unknownCommitment = true;
+                                else if (TorrentPolicyHelper.IsFreeSpaceDownloadState(ready.Torrent.State)
+                                    && !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(ready.Torrent.State))
+                                {
+                                    if (readyNeeded is >= 0)
+                                    {
+                                        Reserve(readyNeeded.Value);
+                                        if (!stillNeedsPause) capacityBlocked = capacityBlockedBefore;
+                                    }
+                                    else unknownCommitment = true;
+                                }
+                                commitmentAccounted = true;
+                                safe = false;
+                                resumesWithheld = true;
+                                await RollbackKnownPauseAsync(current, command, "superseded", rollbackMarker);
+                                continue;
+                            }
+                            current = ready;
+                            if (readyNeeded is >= 0) needed = readyNeeded.Value;
+                            else unknownCommitment = true;
                             sent = true;
-                            var accepted = await current.Client.PauseTorrentAsync(torrent.Hash, cancellationToken);
+                            var accepted = await current.Client.PauseTorrentAsync(current.Torrent.Hash, cancellationToken);
                             if (!accepted && TorrentStateCommands.IsDefinitiveRejection(failure.Failure))
                             {
                                 outcomeRecorded = true;
@@ -665,7 +729,8 @@ public class FreeSpaceService(
                         }
                         else
                         {
-                            Reserve(needed);
+                            if (observed?.Torrent.ObservedAmountLeft is >= 0 and { } outstanding) Reserve(outstanding);
+                            else unknownCommitment = true;
                             safe = false;
                             allocationUncertain = true;
                             resumesWithheld = true;
@@ -678,21 +743,27 @@ public class FreeSpaceService(
                         if (reserved) Reserve(needed);
                         if (stopped && safe && config.GetTorrentClient(item.InstanceName)?.AutoResume == true)
                         {
-                            async Task<FreeSpaceTorrent?> FindEligibleResumeAsync()
+                            List<TorrentTracker>? resumeTrackers = null;
+                            async Task<FreeSpaceTorrent?> FindEligibleResumeAsync(TorrentStateCommands.Dispatch? admitted = null,
+                                TorrentInfo? nativeEvidence = null, bool? expectedUnverifiedMarker = null)
                             {
                                 if (config.GetTorrentClient(item.InstanceName)?.AutoResume != true) return null;
-                                var fresh = await ReadCurrentAsync(item, cancellationToken, includeExcluded: true);
+                                FreeSpaceTorrent? fresh;
+                                try { fresh = await ReadCurrentAsync(item, cancellationToken, includeExcluded: true); }
+                                catch { unknownCommitment = true; safe = false; throw; }
                                 if (fresh == null)
                                 {
-                                    if (!reserved) Reserve(needed);
+                                    unknownCommitment = true;
+                                    safe = false;
                                     throw new IOException("Unable to confirm the paused download still belongs to this storage allocation.");
                                 }
                                 var current = fresh.Torrent;
                                 var currentStopped = TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(current.State);
                                 if (current.ObservedAmountLeft is not >= 0)
                                 {
+                                    var pendingUnknown = TorrentStateCommands.PendingCommand(db, current);
                                     if (!currentStopped && TorrentPolicyHelper.IsFreeSpaceDownloadState(current.State)
-                                        || TorrentStateCommands.PendingCommand(db, current) != null)
+                                        || pendingUnknown != null && pendingUnknown != admitted?.Receipt)
                                     {
                                         unknownCommitment = true;
                                         safe = false;
@@ -709,6 +780,7 @@ public class FreeSpaceService(
                                     return null;
                                 }
                                 if (current.IsAutomationExcluded() || current.ObservedAmountLeft != torrent.ObservedAmountLeft
+                                    || admitted != null && !HasVerifiedMutationMetadata(fresh)
                                     || (borrowingStorage || recoveryOnly)
                                         && (monitors.Any(m => m.Space == null)
                                             || !ReferenceEquals(registry.GetClient(fresh.InstanceName), fresh.Client))
@@ -716,7 +788,16 @@ public class FreeSpaceService(
                                         || config.GetTorrentClient(item.InstanceName) is not { } settings
                                         || TrackerRecovery.ExclusionReason(config, settings, current, requireTrackerRecovery: false) != null)
                                     || recoveryOnly && !IsOwnedObservedPause(fresh)) return null;
-                                if (UnverifiedPauseMarker(current) && (TorrentStateCommands.PendingCommand(db, current) != null
+                                var markerUnverified = UnverifiedPauseMarker(current);
+                                var pendingCommand = TorrentStateCommands.PendingCommand(db, current);
+                                if (admitted is { Persisted: true } && pendingCommand != admitted.Receipt)
+                                {
+                                    unknownCommitment = true;
+                                    safe = false;
+                                    return null;
+                                }
+                                if (expectedUnverifiedMarker.HasValue && expectedUnverifiedMarker.Value != markerUnverified) return null;
+                                if (markerUnverified && (pendingCommand != null && pendingCommand != admitted?.Receipt
                                     || TorrentStateCommands.HasUnresolvedCommandInOtherBindings(db, current) || VerifiedSavePath(fresh) == null))
                                 {
                                     logger.LogInformation("FreeSpace: [{Client}] Old pause marker requires independently verified storage and no pending command before resume.", item.InstanceName);
@@ -728,19 +809,27 @@ public class FreeSpaceService(
                                         requireTrackerRecovery: routineOwned && !marked) != null) return null;
                                 if (seeding != null)
                                 {
-                                    var trackers = await TrackerObservation.ReadAsync(item.Client, current, cancellationToken, readPrivacy: true);
-                                    if (TrackerRecovery.ResumeCooldownActive(db, item.InstanceName, trackers, DateTimeOffset.UtcNow))
+                                    if (admitted == null) resumeTrackers = await TrackerObservation.ReadAsync(item.Client, current, cancellationToken, readPrivacy: true);
+                                    else if (nativeEvidence == null || !SameResumePolicyEvidence(nativeEvidence, current)) return null;
+                                    if (resumeTrackers == null || TrackerRecovery.ResumeCooldownActive(db, item.InstanceName, resumeTrackers, DateTimeOffset.UtcNow))
                                     {
                                         logger.LogInformation("FreeSpace: [{Client}] Resume withheld for {Hash}: tracker announce cooldown is active", item.InstanceName, torrent.Hash);
                                         return null;
                                     }
-                                    if (seeding.GetProtectionDecisions(current, trackers)?.Any(d => d.NativeStopLimitRisk) == true)
+                                    if (admitted == null && seeding.GetProtectionDecisions(current, resumeTrackers)?.Any(d => d.NativeStopLimitRisk) == true)
                                     {
                                         logger.LogInformation("FreeSpace: [{Client}] HnR resume withheld for {Hash}: native stop limits require verification", item.InstanceName, torrent.Hash);
                                         return null;
                                     }
                                 }
-                                if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()) return null;
+                                if (admitted is { Persisted: true } && TorrentStateCommands.PendingCommand(db, current) != admitted.Receipt)
+                                {
+                                    unknownCommitment = true;
+                                    safe = false;
+                                    return null;
+                                }
+                                if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
+                                    || !ReferenceEquals(registry.GetClient(fresh.InstanceName), fresh.Client)) return null;
                                 return fresh;
                             }
 
@@ -753,42 +842,49 @@ public class FreeSpaceService(
                             async Task ResumeAsync()
                             {
                                 if (await FindEligibleResumeAsync() is not { } fresh) return;
-                                // A long inventory or another writer can make the allocation sample stale.
-                                // Only tighten the current budget; extra space is considered on the next pass.
-                                var monitor = itemMonitors[item];
-                                var sample = ReadSpace(monitor.Config.Path);
-                                if (sample.Identity != monitor.Space?.Identity
-                                    || Match(fresh, borrowingStorage ? activeMonitors : monitors,
-                                        recoveryOnly || borrowingStorage || UnverifiedPauseMarker(fresh.Torrent), out _)?.Space?.Identity != sample.Identity)
-                                    throw new IOException("Storage identity changed while allocating free space.");
-                                if (sample.FreeBytes < available)
-                                {
-                                    var decrease = available - sample.FreeBytes;
-                                    remaining = decrease > remaining ? -1 : remaining - decrease;
-                                    available = sample.FreeBytes;
-                                }
-                                if (remaining < 0 || !reserved && remaining <= needed)
-                                {
-                                    capacityBlocked = true;
-                                    return;
-                                }
                                 var current = fresh.Torrent;
-                                // From admission onward another action or a lost reply may leave a running download.
-                                if (!reserved) Reserve(needed);
                                 var unverifiedMarker = UnverifiedPauseMarker(current);
                                 var command = TorrentStateCommands.TryDispatch(db, current, TorrentStateCommands.Resume,
                                     observationStartedAt: unverifiedMarker ? 0 : fresh.ObservationStartedAt, retryIntervalSeconds: retryInterval);
                                 if (command == null)
                                 {
+                                    if (!reserved) Reserve(needed);
                                     resumesWithheld = true;
                                     logger.LogDebug("FreeSpace: [{Client}] Resume superseded by another state action for {Hash}",
                                         item.InstanceName, torrent.Hash);
                                     return;
                                 }
                                 using var failure = FailureObservation.Begin();
+                                var sent = false;
+                                var beforeSend = (Remaining: remaining, Committed: committed);
                                 try
                                 {
-                                    if (!await item.Client.ResumeTorrentAsync(torrent.Hash, cancellationToken))
+                                    // Admission may wait on the writer. Re-measure budget and then re-read the target.
+                                    var monitor = itemMonitors[item];
+                                    var sample = ReadSpace(monitor.Config.Path);
+                                    if (sample.Identity != monitor.Space?.Identity
+                                        || Match(fresh, borrowingStorage ? activeMonitors : monitors,
+                                            recoveryOnly || borrowingStorage || unverifiedMarker, out _)?.Space?.Identity != sample.Identity)
+                                        throw new IOException("Storage identity changed while allocating free space.");
+                                    if (sample.FreeBytes < available)
+                                    {
+                                        var decrease = available - sample.FreeBytes;
+                                        remaining = decrease > remaining ? -1 : remaining - decrease;
+                                        available = sample.FreeBytes;
+                                    }
+                                    var latest = await FindEligibleResumeAsync(command, current, unverifiedMarker);
+                                    if (latest == null || remaining < 0 || !reserved && remaining <= needed)
+                                    {
+                                        if (latest != null) capacityBlocked = true;
+                                        resumesWithheld = true;
+                                        TorrentStateCommands.RecordOutcome(db, command, "not-dispatched");
+                                        return;
+                                    }
+                                    // An unsent paused download is not committed; from actual dispatch onward count it.
+                                    beforeSend = (Remaining: remaining, Committed: committed);
+                                    if (!reserved) Reserve(needed);
+                                    sent = true;
+                                    if (!await latest.Client.ResumeTorrentAsync(latest.Torrent.Hash, cancellationToken))
                                     {
                                         TorrentStateCommands.RecordOutcome(db, command,
                                             TorrentStateCommands.IsDefinitiveRejection(failure.Failure) ? "rejected" : "uncertain");
@@ -799,7 +895,13 @@ public class FreeSpaceService(
                                 }
                                 catch (Exception ex)
                                 {
-                                    TorrentStateCommands.RecordOutcome(db, command, ex is MutationNotDispatchedException ? "not-dispatched" : "uncertain");
+                                    if (!sent || ex is MutationNotDispatchedException)
+                                    {
+                                        unknownCommitment = true;
+                                        safe = false;
+                                        if (sent && !reserved) (remaining, committed) = beforeSend;
+                                    }
+                                    TorrentStateCommands.RecordOutcome(db, command, !sent || ex is MutationNotDispatchedException ? "not-dispatched" : "uncertain");
                                     throw;
                                 }
                                 resumed++;
@@ -818,15 +920,19 @@ public class FreeSpaceService(
                     safe = false;
                     actionFailed = true;
                     resumesWithheld = true;
-                    if (TorrentPolicyHelper.IsFreeSpaceDownloadState(item.Torrent.State)
+                    if (!commitmentAccounted && TorrentPolicyHelper.IsFreeSpaceDownloadState(item.Torrent.State)
                         && !TorrentPolicyHelper.IsPausedDownloadStateForFreeSpace(item.Torrent.State))
-                        Reserve(Math.Max(0, item.Torrent.ObservedAmountLeft.GetValueOrDefault()));
+                    {
+                        if (latestRemaining is >= 0) Reserve(latestRemaining.Value);
+                        else unknownCommitment = true;
+                    }
                     logger.LogWarning(ex, "FreeSpace: [{Client}] {Operation} failed for torrent {Hash}; shared-storage resumes withheld", item.InstanceName, operation, item.Torrent.Hash);
                 }
             }
             if (safe)
                 foreach (var resume in resumes)
                 {
+                    if (!safe) break;
                     try { await resume.Run(); }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
@@ -893,6 +999,22 @@ public class FreeSpaceService(
         current.ClientInstanceId = item.InstanceName;
         return item with { Torrent = current, ObservationStartedAt = observedAt };
     }
+
+    private static bool HasVerifiedMutationMetadata(FreeSpaceTorrent item) =>
+        item.Torrent.EndpointBinding == null || item.Torrent.AddedOn > 0 && item.Torrent.HasObservedCategory
+            && (!item.Client.Capabilities.Tags || item.Torrent.HasObservedTags);
+
+    private static bool SameResumePolicyEvidence(TorrentInfo expected, TorrentInfo current) =>
+        current.Progress == expected.Progress && current.SuperSeeding == expected.SuperSeeding
+        && (expected.Ratio < 0 || current.Ratio >= expected.Ratio)
+        && (expected.SeedingTime < 0 || current.SeedingTime < 0 || current.SeedingTime >= expected.SeedingTime)
+        && (!current.IsPrivate.HasValue || current.IsPrivate == expected.IsPrivate)
+        && current.ReportedRatioLimit == expected.ReportedRatioLimit && current.ReportedSeedingTimeLimit == expected.ReportedSeedingTimeLimit
+        && current.InactiveSeedingTimeLimit == expected.InactiveSeedingTimeLimit
+        && current.HasVerifiedNoInactiveSeedingTimeLimit == expected.HasVerifiedNoInactiveSeedingTimeLimit
+        && current.ShareLimitAction == expected.ShareLimitAction && current.ShareLimitsMode == expected.ShareLimitsMode
+        && current.EffectiveRatioLimit == expected.EffectiveRatioLimit && current.EffectiveSeedingTimeLimit == expected.EffectiveSeedingTimeLimit
+        && current.EffectiveInactiveSeedingTimeLimit == expected.EffectiveInactiveSeedingTimeLimit;
 
     private bool OwnsRoutinePause(FreeSpaceTorrent item)
     {
@@ -980,7 +1102,7 @@ public class FreeSpaceService(
         if (receipt.EndpointBinding != null && receipt.AddedOn <= 0
             || !ReferenceEquals(registry.GetClient(item.InstanceName), item.Client)
             || await ReadCurrentAsync(item, ct, includeExcluded: true) is not { } current
-            || current.ObservationStartedAt <= receipt.RecordedAt
+            || current.ObservationStartedAt <= receipt.RecordedAt || !HasVerifiedMutationMetadata(current)
             || current.Torrent.AddedOn != receipt.AddedOn || current.Torrent.EndpointBinding != receipt.EndpointBinding
             || !ReferenceEquals(registry.GetClient(item.InstanceName), item.Client)
             || command.Persisted && TorrentStateCommands.PendingStorageRollback(db, current.Torrent) != command) return null;
@@ -1117,7 +1239,8 @@ public class FreeSpaceService(
         else await SetClientTagAsync(item, paused, ct);
     }
 
-    private async Task SetClientTagAsync(FreeSpaceTorrent item, bool paused, CancellationToken ct, Action? prepare = null)
+    private async Task SetClientTagAsync(FreeSpaceTorrent item, bool paused, CancellationToken ct, Action? prepare = null,
+        Func<TorrentInfo, bool>? admitPrepared = null)
     {
         var torrent = item.Torrent;
         // Capture identity before tag discovery/creation and any managed assignment receipt admission.
@@ -1140,17 +1263,30 @@ public class FreeSpaceService(
                 throw new IOException("Torrent client rejected free-space tag creation.");
         }
         FreeSpaceTorrent? verified = null;
-        async Task<bool> CanDispatchAsync()
+        async Task<FreeSpaceTorrent?> ReadVerifiedTargetAsync()
         {
             if (!config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
                 || !ReferenceEquals(registry.GetClient(item.InstanceName), item.Client)
                 || await ReadCurrentAsync(expected, ct) is not { } current
                 || !config.IsOperationCurrent() || ConfigMutationGuard.IsRenamePending()
-                || !ReferenceEquals(registry.GetClient(item.InstanceName), item.Client)) return false;
+                || !ReferenceEquals(registry.GetClient(item.InstanceName), item.Client)) return null;
             if (paused && (!TorrentPolicyHelper.IsActiveDownloadingStateForFreeSpace(current.Torrent.State)
-                || TorrentTags.Has(current.Torrent.Tags, PausedTag))) return false;
+                || TorrentTags.Has(current.Torrent.Tags, PausedTag))) return null;
+            return current;
+        }
+        async Task<bool> CanDispatchAsync()
+        {
+            var current = await ReadVerifiedTargetAsync();
+            if (current == null) return false;
+            if (prepare != null)
+            {
+                if (!HasVerifiedMutationMetadata(current)) return false;
+                prepare();
+                current = await ReadVerifiedTargetAsync();
+                if (current == null || !HasVerifiedMutationMetadata(current) || admitPrepared?.Invoke(current.Torrent) != true)
+                    throw new MutationNotDispatchedException("Free-space marker target or prepared claim changed before dispatch.");
+            }
             verified = current;
-            prepare?.Invoke();
             return true;
         }
 

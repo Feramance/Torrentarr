@@ -54,7 +54,8 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     private bool? _installedCutoff;
     private bool? _embeddedCutoff;
     private int? _fileMovieId = 10;
-    private int? _embeddedMovieId;
+    private int? _embeddedMovieId = 10;
+    private JObject? _movieEvidenceOverride;
     private string _serverVersion = "4.0.20.3014";
     private bool _batchUnsupported;
     private bool _emptyMovieCatalog;
@@ -1042,6 +1043,40 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         _commands.Should().BeEmpty();
     }
 
+    [Theory]
+    [InlineData("candidate-string", false)]
+    [InlineData("candidate-size", false)]
+    [InlineData("candidate-quality", false)]
+    [InlineData("candidate-file-id", false)]
+    [InlineData("string-id", false)]
+    [InlineData("string-zero", false)]
+    [InlineData("float-zero", false)]
+    [InlineData("contradictory-embedded", false)]
+    [InlineData("legacy-no-file", true)]
+    [InlineData("legacy-no-file-conflict", false)]
+    [InlineData("modern-zero", true)]
+    public async Task RescueRequiresNativePositiveNoMovieFileEvidence(string scenario, bool allowed)
+    {
+        var movie = MovieEvidence();
+        _movieEvidenceOverride = movie;
+        switch (scenario)
+        {
+            case "candidate-string": _preview[0]!["movie"]!["id"] = "10"; break;
+            case "candidate-size": _preview[0]!["size"] = "4"; break;
+            case "candidate-quality": _preview[0]!["quality"]!["quality"]!["id"] = "4"; break;
+            case "candidate-file-id": _preview[0]!["movieFileId"] = "0"; break;
+            case "string-id": movie["id"] = "10"; break;
+            case "string-zero": movie["movieFileId"] = "0"; break;
+            case "float-zero": movie["movieFileId"] = 0.0; break;
+            case "contradictory-embedded": movie["movieFile"] = new JObject { ["id"] = 100, ["movieId"] = 10 }; break;
+            case "legacy-no-file": movie.Remove("movieFileId"); break;
+            case "legacy-no-file-conflict": movie.Remove("movieFileId"); _movieFileId = 100; break;
+            case "modern-zero": movie["hasFile"] = JValue.CreateNull(); break;
+        }
+        await Service().TryRescueImportAsync(_torrent, "movies");
+        _commands.Count.Should().Be(allowed ? 1 : 0);
+    }
+
     [Fact]
     public async Task SharedExcludedExtraIsKeptWhileEligibleMediaIsSubmitted()
     {
@@ -1097,6 +1132,101 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
     }
 
     [Theory]
+    [InlineData("distinct", "done")]
+    [InlineData("distinct", "queue")]
+    [InlineData("overlap", "queue")]
+    [InlineData("different-row", "queue")]
+    [InlineData("same", "done")]
+    [InlineData("same", "queue")]
+    [InlineData("legacy", "done")]
+    [InlineData("legacy", "queue")]
+    [InlineData("contradictory", "queue")]
+    public async Task ParkingReceiptUsesNativeEndpointInsteadOfReusedHashAndTimestamp(string scope, string stage)
+    {
+        EnableParking();
+        var oldBinding = new string('A', 64);
+        _torrent.EndpointBinding = scope == "same" ? oldBinding : new string('B', 64);
+        var legacyKey = MaintenancePersistence.Key(_torrent.ClientInstanceId, _torrent.Hash,
+            scope == "contradictory" ? "endpoint:" + _torrent.EndpointBinding + "|failed-parking" : "failed-parking");
+        var old = JObject.FromObject(new
+        {
+            _torrent.AddedOn,
+            Server = ArrActivityTracking.ServerKey(_config.ArrInstances["Radarr-Movies"]),
+            ClientHost = new string('D', 64),
+            OwnerCategory = "MOVIES",
+            Source = "movies",
+            Destination = "parked",
+            _torrent.SavePath,
+            _torrent.ContentPath,
+            Stage = stage,
+            QueueIds = new[] { 1 },
+            Blocklist = true,
+            Replace = false,
+            Candidates = Array.Empty<SearchCandidate>()
+        });
+        if (scope != "legacy") old["NativeEndpointBinding"] = oldBinding;
+        if (scope is "overlap" or "different-row")
+        {
+            var attempted = scope == "overlap" ? 7 : 99;
+            old["QueueIds"] = new JArray(attempted);
+            old["AttemptedQueueIds"] = new JArray(attempted);
+        }
+        MaintenancePersistence.Write(_db, legacyKey, old);
+        var original = (await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == legacyKey)).Data;
+        var distinct = scope is "distinct" or "overlap" or "different-row";
+        var moves = distinct && scope != "overlap";
+
+        FailedTorrentReceipt.BlocksRemoval(_db, _torrent).Should().Be(!distinct);
+        ArrImportService.CanDeferParkingIssue(_db, _torrent).Should().Be(distinct || scope == "same" && stage == "done");
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: false);
+
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), "parked", It.IsAny<CancellationToken>()),
+            moves ? Times.Once() : Times.Never());
+        _queueDeletes.Should().HaveCount(moves ? 1 : 0);
+        if (moves)
+        {
+            (await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == legacyKey)).Data.Should().Be(original);
+            var current = await _db.MaintenanceState.AsNoTracking().SingleAsync(row =>
+                row.Key == FailedTorrentReceipt.Key(_torrent));
+            current.Data.Should().Contain(_torrent.EndpointBinding).And.Contain("\"Stage\":\"done\"");
+        }
+        else (await _db.MaintenanceState.AsNoTracking().CountAsync(row => row.Key.EndsWith("|failed-parking"))).Should().Be(1);
+        File.ReadAllText(Path.Combine(_directory, "Movie", "video.mkv")).Should().Be("data");
+    }
+
+    [Theory]
+    [InlineData(7, false)]
+    [InlineData(99, true)]
+    public async Task ParkingNeverReplaysTheExactUnboundStalledArrRow(int attempted, bool canMove)
+    {
+        EnableParking();
+        _torrent.EndpointBinding = new string('B', 64);
+        var key = MaintenancePersistence.Key(_torrent.ClientInstanceId, _torrent.Hash, "stalled-queue");
+        MaintenancePersistence.Write(_db, key, new
+        {
+            Arr = "Radarr-Movies",
+            Server = ArrActivityTracking.ServerKey(_config.ArrInstances["Radarr-Movies"]),
+            Category = "movies",
+            _torrent.AddedOn,
+            ClientEndpoint = new string('D', 64),
+            Client = _torrent.ClientInstanceId,
+            _torrent.Hash,
+            TorrentCategory = _torrent.Category,
+            Rows = new[] { attempted },
+            InFlightRow = attempted,
+            Stage = "attempted"
+        });
+        var original = (await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data;
+
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: false);
+
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), "parked", It.IsAny<CancellationToken>()),
+            canMove ? Times.Once() : Times.Never());
+        _queueDeletes.Should().HaveCount(canMove ? 1 : 0);
+        (await _db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == key)).Data.Should().Be(original);
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task ManagedStoragePauseDefersParkingWithoutReportingAnIssue(bool tagged)
@@ -1128,6 +1258,81 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
         _torrent.Category.Should().Be("movies");
         _queueDeletes.Should().BeEmpty();
         _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    private sealed class ParkingClaimInterceptor(Action onClaim) : Microsoft.EntityFrameworkCore.Diagnostics.DbCommandInterceptor
+    {
+        public override int NonQueryExecuted(System.Data.Common.DbCommand command,
+            Microsoft.EntityFrameworkCore.Diagnostics.CommandExecutedEventData eventData, int result)
+        {
+            if (result == 1 && command.Parameters.Cast<System.Data.Common.DbParameter>()
+                .Any(parameter => parameter.Value is string value && value.EndsWith("|state-command", StringComparison.Ordinal)))
+                onClaim();
+            return result;
+        }
+    }
+
+    [Fact]
+    public async Task ParkingNeverMovesReplacementWhileDurableClaimIsRecorded()
+    {
+        EnableParking();
+        var replacement = JObject.FromObject(_torrent).ToObject<TorrentInfo>()!;
+        replacement.AddedOn = _torrent.AddedOn + 1;
+        var replaced = false;
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite(new SqliteConnectionStringBuilder { DataSource = Path.Combine(_directory, "rescue.db"), Pooling = false }.ToString())
+            .AddInterceptors(new ParkingClaimInterceptor(() =>
+            {
+                if (replaced) return;
+                replaced = true;
+                _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                    .ReturnsAsync([replacement]);
+                _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(replacement);
+            })).Options);
+        await Service(db).ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+        replaced.Should().BeTrue();
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        _queueDeletes.Should().BeEmpty();
+        TorrentStateCommands.PendingCommand(_db, _torrent).Should().BeNull();
+        _db.MaintenanceState.AsNoTracking().Any(row => row.Key == FailedTorrentReceipt.Key(_torrent)).Should().BeFalse();
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task ParkingNeverMovesReplacementDuringProtectionProof(int replaceOnCheck)
+    {
+        EnableParking();
+        var replacement = JObject.FromObject(_torrent).ToObject<TorrentInfo>()!;
+        replacement.AddedOn = _torrent.AddedOn + 1;
+        var checks = 0;
+        _protection.Setup(service => service.HnrAllowsDeleteAsync(It.IsAny<TorrentInfo>(), "failed torrent parking", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() =>
+            {
+                if (++checks == replaceOnCheck)
+                {
+                    _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+                        .ReturnsAsync([replacement]);
+                    _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(replacement);
+                }
+                return true;
+            });
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+        checks.Should().BeGreaterThanOrEqualTo(replaceOnCheck);
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        _queueDeletes.Should().BeEmpty();
+        TorrentStateCommands.PendingCommand(_db, _torrent).Should().BeNull();
+        _db.MaintenanceState.AsNoTracking().Any(row => row.Key == FailedTorrentReceipt.Key(_torrent)).Should().BeFalse();
+
+        // The abandoned claim was known unsent, so an unchanged positively re-observed original
+        // may retry without replaying any preceding remote side effect.
+        _client.Setup(client => client.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => [_torrent]);
+        _client.Setup(client => client.GetTorrentAsync(_torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => _torrent);
+        EnableParking();
+        await Service().ParkFailedTorrentAsync(_torrent, "movies", blocklist: true, replace: true);
+        _client.Verify(client => client.SetCategoryAsync(It.IsAny<List<string>>(), "parked", It.IsAny<CancellationToken>()), Times.Once);
+        _queueDeletes.Should().HaveCount(1);
     }
 
     [Theory]
@@ -1373,13 +1578,18 @@ public sealed class ArrImportRescueTests : IAsyncDisposable
                         response = new JObject { ["id"] = 11, ["seriesId"] = 10, ["episodeFileId"] = 0, ["hasFile"] = false };
                         break;
                     case "/api/v3/movie/10":
-                        response = MovieEvidence();
+                        response = _movieEvidenceOverride?.DeepClone() ?? MovieEvidence();
                         break;
                     case "/api/v3/qualityprofile":
                         response = _scoreProfiles ?? new JArray(new JObject { ["id"] = 2, ["name"] = "HD", ["minFormatScore"] = 750 });
                         break;
                     case "/api/v3/moviefile":
                         var ids = context.Request.QueryString.GetValues("movieFileIds")?.Select(int.Parse).ToArray() ?? [];
+                        if (context.Request.QueryString["movieId"] == "10")
+                        {
+                            response = _movieFileId > 0 ? new JArray(MovieFileEvidence()) : new JArray();
+                            break;
+                        }
                         _fileBatches.Enqueue(ids);
                         if (_batchUnsupported) context.Response.StatusCode = 400;
                         response = new JArray(MovieFileEvidence(), new JObject { ["id"] = 9999, ["movieId"] = 10, ["customFormatScore"] = 9999 });

@@ -12,6 +12,36 @@ namespace Torrentarr.Infrastructure.Tests.Services;
 public class TagAssignmentConcurrencyTests
 {
     [Theory]
+    [InlineData("ordinary")]
+    [InlineData("torrentarr-custom")]
+    public async Task RetiredWrapperAfterTagPreparationCannotDispatchAndReleasesClaim(string tag)
+    {
+        await using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        await db.Database.OpenConnectionAsync();
+        await db.Database.EnsureCreatedAsync();
+        using var services = new ServiceCollection().AddSingleton(db).BuildServiceProvider();
+        var raw = new Mock<ITorrentClient>();
+        raw.SetupGet(c => c.Identity).Returns(new TorrentClientIdentity("one", "fixture"));
+        raw.Setup(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        using var registered = new RegisteredTorrentClient(raw.Object, scopes: services.GetRequiredService<IServiceScopeFactory>());
+        await Assert.ThrowsAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>(() =>
+            registered.UpdateVerifiedTagAsync("shared", tag, true, () =>
+            {
+                registered.Dispose();
+                return Task.FromResult(true);
+            }, default));
+        raw.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+        var rows = await db.MaintenanceState.AsNoTracking().ToListAsync();
+        if (tag.StartsWith("torrentarr-", StringComparison.Ordinal))
+        {
+            var receipt = Newtonsoft.Json.JsonConvert.DeserializeObject<TagAssignmentCommands.Receipt>(Assert.Single(rows).Data)!;
+            Assert.Equal("not-dispatched", receipt.Stage);
+        }
+        else Assert.Empty(rows);
+    }
+
+    [Theory]
     [InlineData("dispatching", false, false)]
     [InlineData("dispatching", true, false)]
     [InlineData("uncertain", false, true)]

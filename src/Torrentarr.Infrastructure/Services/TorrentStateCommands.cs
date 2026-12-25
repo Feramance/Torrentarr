@@ -169,6 +169,50 @@ internal static class TorrentStateCommands
     internal static bool IsPaused(TorrentInfo torrent) =>
         torrent.IsStopped || torrent.State.StartsWith("paused", StringComparison.OrdinalIgnoreCase);
 
+    private sealed record RoutinePauseClaim(string Key, string? Previous, string Staged);
+
+    private static bool TryStageRoutinePause(TorrentarrDbContext db, TorrentInfo torrent, Dispatch command,
+        out RoutinePauseClaim? claim)
+    {
+        claim = null;
+        using var transaction = db.Database.IsSqlite() ? db.Database.BeginTransaction() : null;
+        if (command.Persisted && PendingCommand(db, torrent) != command.Receipt) return false;
+        var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
+        var previous = ReadRaw(db, key);
+        var existing = previous == null ? new PauseOwnership()
+            : JsonConvert.DeserializeObject<PauseOwnership>(previous) ?? throw new InvalidDataException("Invalid routine pause evidence.");
+        if (!existing.Owned || !existing.Matches(torrent))
+        {
+            var marker = new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding };
+            claim = new(key, previous, JsonConvert.SerializeObject(marker));
+            MaintenancePersistence.Write(db, key, marker);
+        }
+        transaction?.Commit();
+        return true;
+    }
+
+    private static void FinishKnownRoutineOutcome(TorrentarrDbContext db, Dispatch command, RoutinePauseClaim? claim, string stage)
+    {
+        if (claim == null) { RecordOutcome(db, command, stage); return; }
+        using var transaction = db.Database.IsSqlite() ? db.Database.BeginTransaction() : null;
+        // A known-unsent or rejected attempt cannot erase a previous possible pause or a replacement's claim.
+        if (db.Database.IsSqlite())
+        {
+            // The marker can have the same JSON for a newer command of this incarnation.
+            if (TryRecordOutcome(db, command, stage) != null)
+            {
+                if (claim.Previous == null)
+                    db.Database.ExecuteSqlInterpolated($"DELETE FROM torrentarr_maintenance_state WHERE Key={claim.Key} AND Data={claim.Staged}");
+                else
+                    db.Database.ExecuteSqlInterpolated($"UPDATE torrentarr_maintenance_state SET Data={claim.Previous} WHERE Key={claim.Key} AND Data={claim.Staged}");
+            }
+        }
+        else if (ReadRaw(db, claim.Key) == claim.Staged)
+            MaintenancePersistence.Write(db, claim.Key, claim.Previous == null ? new PauseOwnership()
+                : JsonConvert.DeserializeObject<PauseOwnership>(claim.Previous) ?? throw new InvalidDataException("Invalid prior routine pause evidence."));
+        transaction?.Commit();
+    }
+
     internal static async Task<bool> SetRunningAsync(TorrentarrDbContext db, TorrentarrConfig config, ITorrentClientRegistry registry, ITorrentClient client,
         TorrentInfo torrent, bool run, long observedAt, CancellationToken ct, bool ownRoutinePause = false,
         Func<TorrentInfo, bool>? authorizeCurrent = null)
@@ -179,44 +223,54 @@ internal static class TorrentStateCommands
         var command = TryDispatch(db, torrent, kind, observationStartedAt: observedAt);
         if (command == null) return false;
 
-        if (!await VerifyBeforeStateDispatchAsync(db, config, registry, client, torrent, command, ct, current =>
-            IsPaused(current) == run && !current.SuperSeeding
-            && current.ObservedAmountLeft == torrent.ObservedAmountLeft
-            && (torrent.Ratio < 0 || current.Ratio >= torrent.Ratio)
-            && (torrent.SeedingTime < 0 || current.SeedingTime < 0 || current.SeedingTime >= torrent.SeedingTime)
-            && (!current.IsPrivate.HasValue || current.IsPrivate == torrent.IsPrivate)
-            && current.ReportedRatioLimit == torrent.ReportedRatioLimit && current.ReportedSeedingTimeLimit == torrent.ReportedSeedingTimeLimit
-            && current.InactiveSeedingTimeLimit == torrent.InactiveSeedingTimeLimit
-            && current.ShareLimitAction == torrent.ShareLimitAction && current.ShareLimitsMode == torrent.ShareLimitsMode
-            && current.EffectiveRatioLimit == torrent.EffectiveRatioLimit && current.EffectiveSeedingTimeLimit == torrent.EffectiveSeedingTimeLimit
-            && current.EffectiveInactiveSeedingTimeLimit == torrent.EffectiveInactiveSeedingTimeLimit
-            && (!run || !FreeSpacePauseGuard.IsOwnedOrMarked(db, current))
-            && (authorizeCurrent == null || authorizeCurrent(current)))) return false;
+        RoutinePauseClaim? claim = null;
+        bool ready;
+        try
+        {
+            ready = (!ownRoutinePause || run || TryStageRoutinePause(db, torrent, command, out claim))
+                && await VerifyBeforeStateDispatchAsync(db, config, registry, client, torrent, command, ct, current =>
+                    IsPaused(current) == run && !current.SuperSeeding
+                    && current.ObservedAmountLeft == torrent.ObservedAmountLeft
+                    && (torrent.Ratio < 0 || current.Ratio >= torrent.Ratio)
+                    && (torrent.SeedingTime < 0 || current.SeedingTime < 0 || current.SeedingTime >= torrent.SeedingTime)
+                    && (!current.IsPrivate.HasValue || current.IsPrivate == torrent.IsPrivate)
+                    && current.ReportedRatioLimit == torrent.ReportedRatioLimit && current.ReportedSeedingTimeLimit == torrent.ReportedSeedingTimeLimit
+                    && current.InactiveSeedingTimeLimit == torrent.InactiveSeedingTimeLimit
+                    && current.ShareLimitAction == torrent.ShareLimitAction && current.ShareLimitsMode == torrent.ShareLimitsMode
+                    && current.EffectiveRatioLimit == torrent.EffectiveRatioLimit && current.EffectiveSeedingTimeLimit == torrent.EffectiveSeedingTimeLimit
+                    && current.EffectiveInactiveSeedingTimeLimit == torrent.EffectiveInactiveSeedingTimeLimit
+                    && (!run || !FreeSpacePauseGuard.IsOwnedOrMarked(db, current))
+                    && (authorizeCurrent == null || authorizeCurrent(current)));
+        }
+        catch
+        {
+            FinishKnownRoutineOutcome(db, command, claim, "not-dispatched");
+            throw;
+        }
+        if (!ready)
+        {
+            FinishKnownRoutineOutcome(db, command, claim, "not-dispatched");
+            return false;
+        }
 
-        var key = MaintenancePersistence.Key(torrent.ClientInstanceId, torrent.Hash, "routine-pause");
         using var failure = FailureObservation.Begin();
         bool accepted;
         try
         {
-            if (ownRoutinePause && !run)
-                MaintenancePersistence.Write(db, key, new PauseOwnership { Owned = true, AddedOn = torrent.AddedOn, EndpointBinding = torrent.EndpointBinding });
             accepted = run
                 ? await client.ResumeTorrentsAsync([torrent.Hash], ct)
                 : await client.PauseTorrentsAsync([torrent.Hash], ct);
         }
         catch (Exception ex)
         {
-            var notDispatched = ex is MutationNotDispatchedException;
-            if (ownRoutinePause && !run && notDispatched)
-                MaintenancePersistence.Write(db, key, new PauseOwnership());
-            RecordOutcome(db, command, notDispatched ? "not-dispatched" : "uncertain");
+            if (ex is MutationNotDispatchedException) FinishKnownRoutineOutcome(db, command, claim, "not-dispatched");
+            else RecordOutcome(db, command, "uncertain");
             throw;
         }
 
         var rejected = !accepted && IsDefinitiveRejection(failure.Failure);
-        if (ownRoutinePause && rejected && !run)
-            MaintenancePersistence.Write(db, key, new PauseOwnership());
-        RecordOutcome(db, command, accepted ? "awaiting-observation" : rejected ? "rejected" : "uncertain");
+        if (rejected) FinishKnownRoutineOutcome(db, command, claim, "rejected");
+        else RecordOutcome(db, command, accepted ? "awaiting-observation" : "uncertain");
         return accepted;
     }
 
@@ -228,9 +282,22 @@ internal static class TorrentStateCommands
         var command = TryDispatch(db, torrent, category == null ? AutomaticManagement : Park, category);
         if (command == null)
             return new(false, true, 0, "A competing state command or protection requires reconciliation.", Deferred: true);
-        if (!await VerifyBeforeStateDispatchAsync(db, config, registry, client, torrent, command, ct, current =>
-            current.AutoManaged == torrent.AutoManaged && !FreeSpacePauseGuard.IsOwnedOrMarked(db, current)))
+        bool ready;
+        try
+        {
+            ready = await VerifyBeforeStateDispatchAsync(db, config, registry, client, torrent, command, ct, current =>
+                current.AutoManaged == torrent.AutoManaged && !FreeSpacePauseGuard.IsOwnedOrMarked(db, current));
+        }
+        catch
+        {
+            RecordOutcome(db, command, "not-dispatched");
+            throw;
+        }
+        if (!ready)
+        {
+            RecordOutcome(db, command, "not-dispatched");
             return new(false, true, 0, "Torrent state changed or could not be verified before the placement request was sent.", Deferred: true);
+        }
 
         using var failure = FailureObservation.Begin();
         bool accepted;
@@ -259,27 +326,18 @@ internal static class TorrentStateCommands
         {
             var current = await SeedingService.ReadMutationTargetAsync(config, registry, client, expected, ct, exactRemovalCandidate: true);
             ct.ThrowIfCancellationRequested();
-            if (current != null && !MaintenanceRecovery.HasPendingRecheck(db, current) && authorize(current)
+            return current != null && !MaintenanceRecovery.HasPendingRecheck(db, current) && authorize(current)
+                && (!command.Persisted || PendingCommand(db, current) == command.Receipt)
                 && config.IsOperationCurrent() && !ConfigMutationGuard.IsRenamePending()
-                && ReferenceEquals(registry.GetClient(expected.ClientInstanceId), client)) return true;
+                && ReferenceEquals(registry.GetClient(expected.ClientInstanceId), client);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            RecordOutcome(db, command, "not-dispatched");
-            throw;
-        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) when (ex is IOException or HttpRequestException or TimeoutException or ObjectDisposedException
             or InvalidOperationException or Newtonsoft.Json.JsonException or OperationCanceledException)
         {
-            // No mutation has been dispatched. An unavailable target cannot authorize this claim.
+            // No mutation has been dispatched. The caller finalizes the exact prepared receipt.
+            return false;
         }
-        catch
-        {
-            RecordOutcome(db, command, "not-dispatched");
-            throw;
-        }
-        RecordOutcome(db, command, "not-dispatched");
-        return false;
     }
 
     internal static async Task<bool> DeleteRecordAsync(TorrentarrDbContext db, ITorrentClient client,

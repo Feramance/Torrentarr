@@ -33,6 +33,8 @@ Custom formats are an advanced Radarr/Sonarr feature that lets you:
 
     Lidarr custom-format scoring depends on the installed version and the evidence returned by its API. Sonarr v3 and stock Readarr do not provide custom-format scores; Torrentarr does not substitute zero for unsupported or unavailable scores.
 
+    Before importing or replacing media, Torrentarr requires the Arr instance to verify current file identity and ownership. Readarr counts only the monitored edition in book statistics; if files span editions without verifiable links and a complete inventory, Torrentarr holds the affected import rather than assuming an existing book file is absent. Older Radarr versions without a top-level movie-file ID use their native embedded file or a confirmed empty file inventory.
+
 ---
 
 ## Custom Format Basics

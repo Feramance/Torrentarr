@@ -570,8 +570,10 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
                         && CanDeferFreeSpaceIssue(old, db, paused.Torrent))
                         await issues.ResolveVerifiedAsync(ReportFor(old), paused.Started,
                             "Tracked in Manage; the free-space allocator is still managing the pause", ct);
-                    else if (inspected.Contains(old.ClientInstance) && CanResolveHnrDeferral(old, state))
-                        await issues.ResolveAsync(ReportFor(old), ct);
+                    else if (inspected.Contains(old.ClientInstance) && CanResolveHnrDeferral(old, state)
+                        && automation.VerifiedDispositionAt(old, [old.SubjectId]) is { } dispositionAt)
+                        await issues.ResolveVerifiedAsync(ReportFor(old), dispositionAt,
+                            "Tracked in Manage; current HnR disposition verified, not a removal authorization", ct);
                 }
                 catch (Exception ex) when (ex is System.Text.Json.JsonException or Newtonsoft.Json.JsonException or InvalidDataException)
                 {
@@ -696,8 +698,12 @@ public sealed class OperationalIssueMonitor(IServiceScopeFactory scopes, IOperat
             }
             var listingFailures = await db.OperationalIssues.AsNoTracking()
                 .Where(i => i.ResolvedAt == null && (i.Code == "maintenance.preview.torrent-list-failed" || i.Code == "maintenance.preview.client-unavailable")).ToListAsync(ct);
-            foreach (var old in listingFailures.Where(i => automation.LastInventoryStartedAt(i.ClientInstance) > new DateTimeOffset(i.LastObserved, TimeSpan.Zero)))
-                await issues.ResolveAsync(new(old.Code, old.Category, old.Title, old.Impact, old.Remediation, old.ArrInstance, old.ClientInstance, old.SubjectType, old.SubjectId, old.Severity, old.Target), ct);
+            foreach (var old in listingFailures)
+            {
+                var started = automation.LastInventoryStartedAt(old.ClientInstance).UtcDateTime;
+                if (started > old.LastObserved)
+                    await issues.ResolveVerifiedAsync(ReportFor(old), started, VerifiedResolution, ct);
+            }
         }
         if (services.GetService<IMaintenanceCoordinator>() is { } maintenance)
         {

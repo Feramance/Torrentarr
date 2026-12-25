@@ -1,5 +1,7 @@
+using System.Data.Common;
 using FluentAssertions;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -492,6 +494,300 @@ public sealed class FreeSpaceReviewTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("current", true)]
+    [InlineData("readded", false)]
+    [InlineData("ignored", false)]
+    [InlineData("endpoint", false)]
+    [InlineData("newer-marker", false)]
+    [InlineData("superseded-claim", false)]
+    public async Task PostJournalRoutinePauseCannotAffectReplacementOrIgnoredTorrent(string change, bool accepted)
+    {
+        var torrent = new TorrentInfo
+        {
+            Hash = "routine-journal",
+            ClientInstanceId = "one",
+            AddedOn = 1,
+            EndpointBinding = "endpoint",
+            Category = "movies",
+            State = "downloading",
+            Tags = "",
+            AmountLeft = 100
+        };
+        var client = Client("one", true, torrent);
+        var key = MaintenancePersistence.Key("one", torrent.Hash, "routine-pause");
+        var current = CopyTorrent(torrent);
+        var wrote = false;
+        var newerMarker = false;
+        string? supersedingAction = null;
+        _journalWrites.Observe = command =>
+        {
+            if (wrote || !command.Parameters.Cast<DbParameter>().Any(p => p.Value is string value && value == key)) return;
+            wrote = true;
+            if (change is "readded" or "newer-marker") current.AddedOn++;
+            if (change == "endpoint") current.EndpointBinding = "replacement";
+            if (change == "ignored") current.Tags = TorrentTags.Ignored;
+        };
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            if (wrote && change == "newer-marker" && !newerMarker)
+            {
+                newerMarker = true;
+                MaintenancePersistence.Write(_db, key, new PauseOwnership
+                {
+                    Owned = true,
+                    AddedOn = current.AddedOn,
+                    EndpointBinding = current.EndpointBinding
+                });
+            }
+            if (wrote && change == "superseded-claim" && supersedingAction == null)
+            {
+                var row = _db.MaintenanceState.AsNoTracking().Single(r => r.Key.EndsWith("|state-command"));
+                var receipt = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentStateCommands.Receipt>(row.Data)!;
+                supersedingAction = Guid.NewGuid().ToString("N");
+                MaintenancePersistence.Write(_db, row.Key, receipt with { ActionId = supersedingAction });
+            }
+            return current;
+        });
+        client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        var result = await TorrentStateCommands.SetRunningAsync(_db, _config, _registry.Object, client.Object, torrent, false,
+            DateTime.UtcNow.Ticks, default, ownRoutinePause: true);
+        wrote.Should().BeTrue();
+        result.Should().Be(accepted);
+        client.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), accepted ? Times.Once() : Times.Never());
+        var marker = MaintenancePersistence.Read<PauseOwnership>(_db, key);
+        marker.Owned.Should().Be(accepted || change is "newer-marker" or "superseded-claim");
+        if (change == "newer-marker") marker.AddedOn.Should().Be(current.AddedOn);
+        if (change == "superseded-claim")
+        {
+            supersedingAction.Should().NotBeNull();
+            TorrentStateCommands.PendingCommand(_db, torrent)!.ActionId.Should().Be(supersedingAction);
+        }
+        else if (!accepted) TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
+    }
+
+    [Fact]
+    public async Task DefinitivelyRejectedRoutinePausePreservesPreviouslyUnconfirmedOwnership()
+    {
+        var torrent = new TorrentInfo
+        {
+            ClientInstanceId = "one",
+            Hash = "prior-routine",
+            AddedOn = 1,
+            EndpointBinding = "endpoint",
+            Category = "movies",
+            State = "downloading",
+            Tags = "",
+            AmountLeft = 100
+        };
+        var client = Client("one", true, torrent);
+        var key = MaintenancePersistence.Key("one", torrent.Hash, "routine-pause");
+        var previous = new PauseOwnership
+        {
+            Owned = true,
+            AddedOn = torrent.AddedOn,
+            EndpointBinding = torrent.EndpointBinding,
+            ResumedAt = 123
+        };
+        MaintenancePersistence.Write(_db, key, previous);
+        client.Setup(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        (await TorrentStateCommands.SetRunningAsync(_db, _config, _registry.Object, client.Object, torrent, false,
+            DateTime.UtcNow.Ticks, default, ownRoutinePause: true)).Should().BeFalse();
+        MaintenancePersistence.Read<PauseOwnership>(_db, key).Should().BeEquivalentTo(previous);
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
+    }
+
+    [Theory]
+    [InlineData("pause", "current", true)]
+    [InlineData("pause", "readded", false)]
+    [InlineData("pause", "ignored", false)]
+    [InlineData("pause", "remaining-fits", false)]
+    [InlineData("pause", "unknown", false)]
+    [InlineData("pause", "missing-tags", false)]
+    [InlineData("resume", "current", true)]
+    [InlineData("resume", "readded", false)]
+    [InlineData("resume", "ignored", false)]
+    [InlineData("resume", "remaining", false)]
+    [InlineData("resume", "running", false)]
+    [InlineData("resume", "unknown", false)]
+    [InlineData("resume", "missing-tags", false)]
+    [InlineData("marker", "readded", false)]
+    [InlineData("marker", "ignored", false)]
+    [InlineData("marker", "missing-tags", false)]
+    public async Task PostJournalStorageMutationRechecksActualCurrentTarget(string action, string change, bool dispatched)
+    {
+        var resume = action == "resume";
+        var torrent = new TorrentInfo
+        {
+            Hash = "storage-journal",
+            ClientInstanceId = "named",
+            AddedOn = 1,
+            EndpointBinding = "endpoint",
+            Category = "movies",
+            State = resume ? "pausedDL" : "downloading",
+            AmountLeft = resume ? 20 : 1000,
+            Tags = resume ? TorrentTags.FreeSpacePaused : ""
+        };
+        var client = Client("named", true, torrent);
+        var current = torrent;
+        client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() => current);
+        var key = MaintenancePersistence.Key("named", torrent.Hash, "free-space-pause");
+        if (resume)
+            MaintenancePersistence.Write(_db, key, new PauseOwnership
+            {
+                Owned = true,
+                AddedOn = torrent.AddedOn,
+                EndpointBinding = torrent.EndpointBinding,
+                PauseObserved = true
+            });
+        var wrote = false;
+        _journalWrites.Observe = command =>
+        {
+            if (wrote || !WritesReceipt(command, resume ? TorrentStateCommands.Resume : TorrentStateCommands.Pause,
+                action == "marker" ? "preparing-pause" : "dispatching", action == "marker" ? "tag" : null)) return;
+            wrote = true;
+            if (change == "current") return;
+            current = CopyTorrent(torrent);
+            if (change == "readded") { current.AddedOn++; current.Tags = "replacement-marker"; }
+            if (change == "ignored") current.Tags = string.Join(",", TorrentTags.Split(current.Tags).Append(TorrentTags.Ignored));
+            if (change == "remaining-fits") current.AmountLeft = 20;
+            if (change == "remaining") current.AmountLeft = 40;
+            if (change == "running") current.State = "downloading";
+            if (change is "unknown" or "missing-tags")
+            {
+                current = new TorrentInfo
+                {
+                    Hash = torrent.Hash,
+                    ClientInstanceId = "named",
+                    AddedOn = torrent.AddedOn,
+                    EndpointBinding = torrent.EndpointBinding,
+                    Category = torrent.Category,
+                    SavePath = torrent.SavePath,
+                    ContentPath = torrent.ContentPath,
+                    State = torrent.State
+                };
+                if (change == "unknown") current.Tags = torrent.Tags;
+                else current.AmountLeft = torrent.ObservedAmountLeft!.Value;
+            }
+        };
+        var observations = new FreeSpaceObservations();
+        var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, observations);
+        var result = await service.ProcessAsync(new HashSet<string> { "movies" });
+        wrote.Should().BeTrue();
+        (resume ? result.Resumed : result.Paused).Should().Be(dispatched ? 1 : 0);
+        client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), resume && dispatched ? Times.Once() : Times.Never());
+        client.Verify(c => c.PauseTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), !resume && dispatched ? Times.Once() : Times.Never());
+        if (action == "marker") client.Verify(c => c.AddTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+        if (change == "readded")
+        {
+            current.Tags.Should().Be("replacement-marker");
+            client.Verify(c => c.RemoveTagsAsync(It.IsAny<List<string>>(), It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
+        }
+        if (resume && !dispatched)
+            MaintenancePersistence.Read<PauseOwnership>(_db, key).Owned.Should().BeTrue("the old pause reason is not cleared by an unsent resume");
+        if (!dispatched)
+        {
+            var receipt = Newtonsoft.Json.JsonConvert.DeserializeObject<TorrentStateCommands.Receipt>(
+                _db.MaintenanceState.AsNoTracking().Single(row => row.Key.EndsWith("|state-command")).Data)!;
+            receipt.Stage.Should().NotBe("dispatching").And.NotBe("uncertain");
+        }
+        var stats = (await service.GetFreeSpaceStatsAsync()).Single();
+        if (change == "remaining-fits" || change == "running")
+        {
+            stats.CommittedBytes.Should().Be(20);
+            stats.BlockedReason.Should().BeNull();
+        }
+        if (resume && change == "remaining") stats.CommittedBytes.Should().Be(0);
+        if (!resume && change == "unknown") stats.CommittedBytes.Should().BeNull();
+        if (resume && change == "unknown") stats.CommittedBytes.Should().Be(0);
+    }
+
+    [Theory]
+    [InlineData("gone", null)]
+    [InlineData("readded", null)]
+    [InlineData("unavailable", null)]
+    [InlineData("missing-metadata", 20L)]
+    [InlineData("unknown-bytes", null)]
+    [InlineData("ignored", 20L)]
+    [InlineData("stopped", 0L)]
+    public async Task PreJournalPauseDeferralUsesFreshCommitment(string change, long? committed)
+    {
+        var torrent = new TorrentInfo
+        {
+            Hash = "pre-journal",
+            ClientInstanceId = "named",
+            AddedOn = 1,
+            EndpointBinding = "endpoint",
+            Category = "movies",
+            State = "downloading",
+            AmountLeft = 1000,
+            Tags = ""
+        };
+        var client = Client("named", true, torrent);
+        TorrentInfo? current = CopyTorrent(torrent);
+        current.AmountLeft = 20;
+        if (change == "gone") current = null;
+        if (change == "readded") current!.AddedOn++;
+        if (change == "ignored") current!.Tags = TorrentTags.Ignored;
+        if (change == "stopped") current!.State = "stoppedDL";
+        if (change is "missing-metadata" or "unknown-bytes")
+        {
+            current = new TorrentInfo
+            {
+                Hash = torrent.Hash,
+                ClientInstanceId = torrent.ClientInstanceId,
+                AddedOn = torrent.AddedOn,
+                EndpointBinding = torrent.EndpointBinding,
+                Category = torrent.Category,
+                SavePath = torrent.SavePath,
+                ContentPath = torrent.ContentPath,
+                State = torrent.State
+            };
+            if (change == "missing-metadata") current.AmountLeft = 20;
+        }
+        var read = client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()));
+        if (change == "unavailable") read.ThrowsAsync(new IOException("fixture read unavailable"));
+        else read.ReturnsAsync(() => current);
+        var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, new());
+
+        (await service.ProcessAsync(new HashSet<string> { "movies" })).Paused.Should().Be(0);
+        client.Verify(c => c.PauseTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Never());
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
+        (await service.GetFreeSpaceStatsAsync()).Single().CommittedBytes.Should().Be(committed);
+    }
+
+    [Theory]
+    [InlineData("gone")]
+    [InlineData("readded")]
+    [InlineData("unavailable")]
+    public async Task PreJournalResumeDeferralDoesNotClaimUnobservedCommitment(string change)
+    {
+        var torrent = new TorrentInfo
+        {
+            Hash = "pre-resume",
+            ClientInstanceId = "named",
+            AddedOn = 1,
+            EndpointBinding = "endpoint",
+            Category = "movies",
+            State = "stoppedDL",
+            AmountLeft = 20,
+            Tags = ""
+        };
+        var client = Client("named", true, torrent);
+        TorrentInfo? current = CopyTorrent(torrent);
+        if (change == "gone") current = null;
+        if (change == "readded") current!.AddedOn++;
+        var read = client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()));
+        if (change == "unavailable") read.ThrowsAsync(new IOException("fixture read unavailable"));
+        else read.ReturnsAsync(() => current);
+        var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, new());
+
+        (await service.ProcessAsync(new HashSet<string> { "movies" })).Resumed.Should().Be(0);
+        client.Verify(c => c.ResumeTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>()), Times.Never());
+        TorrentStateCommands.PendingCommand(_db, torrent).Should().BeNull();
+        (await service.GetFreeSpaceStatsAsync()).Single().CommittedBytes.Should().BeNull();
+    }
+
     [Fact]
     public async Task RecheckAndOrdinaryStateChangesDeferOnlyIncompatibleDispatch()
     {
@@ -690,19 +986,49 @@ public sealed class FreeSpaceReviewTests : IDisposable
     private readonly Mock<ITorrentClientRegistry> _registry = new();
     private readonly Dictionary<string, ITorrentClient> _clients = new(StringComparer.OrdinalIgnoreCase);
     private readonly TorrentarrDbContext _db;
+    private readonly JournalWriteObserver _journalWrites = new();
+
+    private sealed class JournalWriteObserver : DbCommandInterceptor
+    {
+        public Action<DbCommand>? Observe { get; set; }
+        public override InterceptionResult<int> NonQueryExecuting(DbCommand command, CommandEventData eventData, InterceptionResult<int> result)
+        {
+            Observe?.Invoke(command);
+            return result;
+        }
+    }
+
+    private static bool WritesReceipt(DbCommand command, string kind, string stage, string? marker = null) =>
+        command.Parameters.Cast<DbParameter>().Any(parameter => parameter.Value is string value
+            && value.Contains("\"Kind\":\"" + kind + "\"", StringComparison.Ordinal)
+            && value.Contains("\"Stage\":\"" + stage + "\"", StringComparison.Ordinal)
+            && (marker == null || value.Contains("\"RollbackMarker\":\"" + marker + "\"", StringComparison.Ordinal)));
+
+    private static TorrentInfo CopyTorrent(TorrentInfo torrent)
+    {
+        var copy = Newtonsoft.Json.Linq.JObject.FromObject(torrent).ToObject<TorrentInfo>()!;
+        copy.ClientInstanceId = torrent.ClientInstanceId;
+        copy.EndpointBinding = torrent.EndpointBinding;
+        return copy;
+    }
 
     public FreeSpaceReviewTests()
     {
         _registry.Setup(r => r.GetAllClients()).Returns(_clients);
         _registry.Setup(r => r.GetClient(It.IsAny<string>())).Returns((string id) => _clients.GetValueOrDefault(id));
-        _db = new(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").Options);
+        _db = new(new DbContextOptionsBuilder<TorrentarrDbContext>().UseSqlite("Data Source=:memory:").AddInterceptors(_journalWrites).Options);
         _db.Database.OpenConnection(); _db.Database.EnsureCreated();
     }
 
     private Mock<ITorrentClient> Client(string id, bool tags, params TorrentInfo[] torrents)
     {
         _config.TorrentClients[id] = new() { Host = "fixture", ManagedCategories = ["movies"], DownloadPath = Path.GetTempPath(), FreeSpace = [new() { Path = Path.GetTempPath(), Enabled = true, Limit = "1" }] };
-        foreach (var torrent in torrents) torrent.SavePath = Path.GetTempPath();
+        foreach (var torrent in torrents)
+        {
+            torrent.SavePath = Path.GetTempPath();
+            if (!torrent.HasObservedCategory) torrent.Category = "";
+            if (tags && !torrent.HasObservedTags) torrent.Tags = "";
+        }
         var client = new Mock<ITorrentClient>();
         client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent with { Tags = tags });
         client.Setup(c => c.GetTorrentsAsync(It.IsAny<string?>(), It.IsAny<string?>(), It.IsAny<CancellationToken>())).ReturnsAsync(torrents.ToList());
@@ -810,6 +1136,28 @@ public sealed class FreeSpaceReviewTests : IDisposable
         Assert.False(MaintenancePersistence.Read<PauseOwnership>(
             _db, MaintenancePersistence.Key("one", "shared", "routine-pause")).Owned);
         Assert.NotNull(TorrentStateCommands.TryDispatch(_db, torrent, TorrentStateCommands.Delete));
+    }
+
+    [Fact]
+    public async Task RetiredWrapperBeforeRoutineDispatchReleasesKnownUnsentPauseClaim()
+    {
+        var torrent = new TorrentInfo { ClientInstanceId = "one", Hash = "shared", AddedOn = 1, State = "downloading" };
+        var transport = Client("one", true, torrent);
+        using var registered = new RegisteredTorrentClient(transport.Object);
+        _clients["one"] = registered;
+        transport.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
+        {
+            registered.Dispose();
+            return torrent;
+        });
+
+        await Assert.ThrowsAsync<Torrentarr.Infrastructure.Http.MutationNotDispatchedException>(() =>
+            TorrentStateCommands.SetRunningAsync(_db, _config, _registry.Object, registered, torrent, false,
+                DateTime.UtcNow.Ticks, default, ownRoutinePause: true));
+        Assert.Null(TorrentStateCommands.PendingCommand(_db, torrent));
+        Assert.False(MaintenancePersistence.Read<PauseOwnership>(_db,
+            MaintenancePersistence.Key("one", "shared", "routine-pause")).Owned);
+        transport.Verify(c => c.PauseTorrentsAsync(It.IsAny<List<string>>(), It.IsAny<CancellationToken>()), Times.Never());
     }
 
     [Fact]
@@ -1656,7 +2004,7 @@ public sealed class FreeSpaceReviewTests : IDisposable
         var reads = 0;
         client.Setup(c => c.GetTorrentAsync(torrent.Hash, It.IsAny<CancellationToken>())).ReturnsAsync(() =>
         {
-            if (++reads == 3) torrent.State = "pausedDL";
+            if (++reads == 4) torrent.State = "pausedDL";
             return torrent;
         });
         var service = new DiagnosticService(NullLogger<FreeSpaceService>.Instance, _config, _registry.Object, _db, new());

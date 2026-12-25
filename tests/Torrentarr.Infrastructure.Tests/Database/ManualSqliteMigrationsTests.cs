@@ -140,8 +140,10 @@ public class ManualSqliteMigrationsTests
         db.SonarrSearchRetries.AsNoTracking().Count(retry => retry.DownloadId == "ABC").Should().Be(2);
     }
 
-    [Fact]
-    public void Apply_RecoversOnlyUniqueVerifiedRetryScopesFromCompletedReceipts()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Apply_RecoversOnlyUniqueVerifiedRetryScopesFromCompletedReceipts(bool scoped)
     {
         using var connection = new SqliteConnection("Data Source=:memory:");
         connection.Open();
@@ -158,11 +160,23 @@ public class ManualSqliteMigrationsTests
         var server = new string('A', 64);
         var parking = $$$"""{"Stage":"done","Server":"{{{server}}}","OwnerCategory":"MEDIA","Source":"Media/4K","Replace":true,"ActionId":"parked","QueueEvidence":{"1":"Movie:1"}}""";
         var stalled = $$$"""{"Stage":"done","Server":"{{{server}}}","Arr":"Arr","Hash":"ABC","Category":"Media","Replace":true,"ActionId":"stalled","QueueEvidence":{"2":"Movie:2"}}""";
+        var prefix = "";
+        if (scoped)
+        {
+            var binding = new string('B', 64);
+            prefix = "endpoint:" + binding + "|";
+            parking = parking.Insert(1, "\"NativeEndpointBinding\":\"" + binding + "\",");
+            stalled = stalled.Insert(1, "\"NativeEndpointBinding\":\"" + binding + "\",");
+            var inconsistent = stalled.Replace("\"stalled\"", "\"missing\"", StringComparison.Ordinal)
+                .Replace("\"ABC\"", "\"XYZ\"", StringComparison.Ordinal);
+            var wrongKey = "ONE|XYZ|endpoint:" + new string('C', 64) + "|stalled-queue";
+            db.Database.ExecuteSqlInterpolated($"INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES ({wrongKey}, {inconsistent})");
+        }
         var ambiguous = stalled.Replace("\"stalled\"", "\"ambiguous\"", StringComparison.Ordinal);
         db.Database.ExecuteSqlInterpolated($"""
             INSERT INTO torrentarr_maintenance_state (Key, Data) VALUES
-                ('ONE|ABC|failed-parking', {parking}), ('ONE|ABC|stalled-queue', {stalled}),
-                ('TWO|ABC|stalled-queue', {ambiguous}), ('THREE|ABC|stalled-queue', {ambiguous});
+                ({"ONE|ABC|" + prefix + "failed-parking"}, {parking}), ({"ONE|ABC|" + prefix + "stalled-queue"}, {stalled}),
+                ({"TWO|ABC|" + prefix + "stalled-queue"}, {ambiguous}), ({"THREE|ABC|" + prefix + "stalled-queue"}, {ambiguous});
             """);
 
         ManualSqliteMigrations.Apply(db);

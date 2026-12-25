@@ -646,6 +646,102 @@ public sealed class ReauditRegressionTests
     }
 
     [Theory]
+    [InlineData("distinct")]
+    [InlineData("overlap")]
+    [InlineData("different-row")]
+    [InlineData("same")]
+    [InlineData("legacy")]
+    [InlineData("contradictory")]
+    public async Task StalledQueueDoesNotInheritOldNativeEndpointReceipt(string scope)
+    {
+        using var arr = new ArrStub();
+        using var db = new TorrentarrDbContext(new DbContextOptionsBuilder<TorrentarrDbContext>()
+            .UseSqlite("Data Source=:memory:").Options);
+        db.Database.OpenConnection();
+        await db.Database.EnsureCreatedAsync();
+        var cfg = new TorrentarrConfig();
+        cfg.ArrInstances["Primary"] = Config("radarr", arr.Url);
+        cfg.TorrentClients["owner"] = new() { Host = "fixture" };
+        var oldBinding = new string('A', 64);
+        var torrent = new TorrentInfo
+        {
+            Hash = "ABC",
+            ClientInstanceId = "owner",
+            Category = "media",
+            Tags = "",
+            AddedOn = 42,
+            State = "stalledDL",
+            AmountLeft = 1,
+            ContentPath = "/downloads/current",
+            SavePath = "/downloads",
+            LastActivity = 100,
+            ObservedAtUnixSeconds = 3700,
+            EndpointBinding = scope == "same" ? oldBinding : new string('B', 64)
+        };
+        var client = new Mock<ITorrentClient>();
+        client.SetupGet(c => c.Capabilities).Returns(TorrentClientCapabilities.QBittorrent);
+        client.Setup(c => c.GetTorrentAsync("ABC", It.IsAny<CancellationToken>())).ReturnsAsync(torrent);
+        var registry = new Mock<ITorrentClientRegistry>();
+        registry.Setup(r => r.GetClient("owner")).Returns(client.Object);
+        var imports = new ArrImportService(NullLogger<ArrImportService>.Instance, cfg, registry.Object, db);
+        var legacyKey = MaintenancePersistence.Key("owner", "ABC",
+            scope == "contradictory" ? "endpoint:" + torrent.EndpointBinding + "|stalled-queue" : "stalled-queue");
+        var old = JObject.FromObject(new
+        {
+            Arr = "Primary",
+            Server = ArrActivityTracking.ServerKey(cfg.ArrInstances["Primary"]),
+            Category = "media",
+            torrent.AddedOn,
+            ClientEndpoint = new string('D', 64),
+            Client = torrent.ClientInstanceId,
+            torrent.Hash,
+            TorrentCategory = torrent.Category,
+            Rows = new[] { 1 },
+            Candidates,
+            Replace = true,
+            Stage = "done",
+            torrent.ContentPath,
+            RequireStall = true
+        });
+        if (scope != "legacy") old["NativeEndpointBinding"] = oldBinding;
+        if (scope is "overlap" or "different-row")
+        {
+            var attempted = scope == "overlap" ? 1 : 99;
+            old["Stage"] = "attempted";
+            old["Rows"] = new JArray(attempted);
+            old["InFlightRow"] = attempted;
+        }
+        var secondary = (JObject)old.DeepClone();
+        secondary["Arr"] = "Secondary";
+        secondary["Stage"] = "prepared";
+        secondary["RequireClientRoute"] = true;
+        secondary["AttributionPending"] = true;
+        MaintenancePersistence.Write(db, legacyKey, old);
+        MaintenancePersistence.Write(db, legacyKey + ":secondary", secondary);
+        var original = (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == legacyKey)).Data;
+        var distinct = scope is "distinct" or "overlap" or "different-row";
+        var prepares = distinct && scope != "overlap";
+
+        ArrImportService.HasPendingSecondaryQueueAttribution(db, torrent).Should().Be(!distinct);
+        ArrImportService.CanDeferStalledQueueIssue(db, torrent).Should().Be(distinct);
+        await imports.PrepareStalledBlocklistAsync(torrent, "media");
+        (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == legacyKey)).Data.Should().Be(original);
+        var newActions = await db.MaintenanceState.AsNoTracking().Where(row => row.Key != legacyKey && row.Key.Contains("|endpoint:")
+            && row.Key.EndsWith("|stalled-queue")).ToListAsync();
+        newActions.Should().HaveCount(prepares ? 1 : 0);
+        if (prepares)
+        {
+            newActions[0].Data.Should().Contain(torrent.EndpointBinding).And.Contain("\"Stage\":\"prepared\"");
+            (await ArrImportService.RecordStalledDeletionAsync(db, torrent, cfg.TorrentClients["owner"],
+                requireStall: true, rejected: false, default)).Should().Be(1);
+            (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == newActions[0].Key))
+                .Data.Should().Contain("\"Stage\":\"removing\"");
+            (await db.MaintenanceState.AsNoTracking().SingleAsync(row => row.Key == legacyKey)).Data.Should().Be(original);
+        }
+        arr.DeleteAttempts.Should().Be(0);
+    }
+
+    [Theory]
     [InlineData(false, "unchanged")]
     [InlineData(true, "unchanged")]
     [InlineData(true, "alias")]
@@ -1279,6 +1375,9 @@ public sealed class ReauditRegressionTests
         db.OperationalIssues.Add(new() { Code = "import.ownership", SubjectType = "torrent", SubjectId = "removed", ClientInstance = "qBit" });
         await db.SaveChangesAsync();
         var reports = new List<string>(); var resolved = new List<string>(); var reporter = Reporter(reports, resolved);
+        reporter.Setup(r => r.ResolveVerifiedAsync(It.Is<OperationalIssueReport>(issue => issue.Code == "import.ownership" && issue.ClientInstance == "qBit" && issue.SubjectId == "removed"),
+            It.IsAny<DateTime>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .Callback<OperationalIssueReport, DateTime, string, CancellationToken>((issue, _, _, _) => resolved.Add(issue.Code)).Returns(Task.CompletedTask);
         var processor = new TorrentProcessor(NullLogger<TorrentProcessor>.Instance, registry.Object, db, cfg,
             new TorrentCacheService(NullLogger<TorrentCacheService>.Instance), new(), issues: reporter.Object);
         if (unavailable) await FluentActions.Awaiting(() => processor.ProcessTorrentsAsync("autobrr")).Should().ThrowAsync<AggregateException>();
